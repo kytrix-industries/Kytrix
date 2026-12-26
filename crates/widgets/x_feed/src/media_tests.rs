@@ -1,290 +1,182 @@
-use std::{
-    io::Cursor,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+use std::{io::Cursor, sync::Arc, time::Duration};
+
+use bytes::Bytes;
+use image::{ImageFormat, Rgba, RgbaImage};
+use kytrix_model::{memory::InMemoryKytrixHub, ports::MediaStore};
+use smol_str::SmolStr;
+use ui::runtime::types::Dispatcher;
+
+use crate::media::{
+    AVATAR_MAX_DIM_PX, AVATAR_RESOURCE_ID_BASE, FOLLOW_GROUP_PALETTE_LEN, LIGHTBOX_CACHE_CAP,
+    LIGHTBOX_RESOURCE_ID_BASE, MediaController, MediaReadyEvent, MediaTier, THUMBNAIL_MAX_H_PX,
+    THUMBNAIL_MAX_W_PX, THUMBNAIL_RESOURCE_ID_BASE, avatar_palette_index, decode_for_tier,
+    initials_monogram, is_blocked_media_url,
 };
 
-use ahash::AHashSet;
-use bytes::Bytes;
-use data_core::download::BoxFuture;
-use image::{ImageFormat, Rgba, RgbaImage};
-use kytrix_model::{error::KytrixError, ports::MediaStore};
-use smol_str::SmolStr;
-use tokio_util::sync::CancellationToken;
-
-use super::media::*;
-
-struct StubMediaStore {
-    payload: Mutex<Result<Bytes, KytrixError>>,
-    evictions: Mutex<Vec<String>>,
-    fetches: AtomicUsize,
-}
-
-impl StubMediaStore {
-    fn new(payload: Result<Bytes, KytrixError>) -> Self {
-        Self {
-            payload: Mutex::new(payload),
-            evictions: Mutex::new(Vec::new()),
-            fetches: AtomicUsize::new(0),
+fn encode_test_png(width: u32, height: u32) -> Bytes {
+    let mut img = RgbaImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            img.put_pixel(
+                x,
+                y,
+                Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255]),
+            );
         }
     }
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png).expect("png");
+    Bytes::from(buf.into_inner())
 }
 
-impl MediaStore for StubMediaStore {
-    fn fetch<'a>(
-        &'a self,
-        _url: &'a str,
-        _bypass_cache: bool,
-        cancel: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<Bytes, KytrixError>> {
-        Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(KytrixError::Cancelled);
+#[test]
+fn tier_downscaling_obeys_atlas_avatar_thumbnail_and_lightbox_bounds() {
+    let rect_png = encode_test_png(640, 320);
+
+    let avatar = decode_for_tier(&rect_png, MediaTier::Avatar).expect("avatar");
+    assert_eq!(avatar.width, AVATAR_MAX_DIM_PX);
+    assert_eq!(avatar.height, AVATAR_MAX_DIM_PX);
+
+    let thumb = decode_for_tier(&rect_png, MediaTier::Thumbnail).expect("thumb");
+    assert!(thumb.width <= THUMBNAIL_MAX_W_PX);
+    assert!(thumb.height <= THUMBNAIL_MAX_H_PX);
+    assert_eq!(thumb.width, THUMBNAIL_MAX_W_PX);
+    assert_eq!(thumb.height, 260);
+
+    let lightbox = decode_for_tier(&rect_png, MediaTier::Lightbox).expect("lightbox");
+    assert_eq!(lightbox.width, 640);
+    assert_eq!(lightbox.height, 320);
+
+    assert!(decode_for_tier(b"not-a-valid-image", MediaTier::Avatar).is_none());
+}
+
+#[test]
+fn blocked_urls_monograms_and_palette_indices_are_deterministic() {
+    assert!(is_blocked_media_url(""));
+    assert!(is_blocked_media_url("ftp://example.com/a.png"));
+    assert!(is_blocked_media_url(
+        "https://abs.twimg.com/sticky/default_profile_images/default_profile_normal.png"
+    ));
+    assert!(is_blocked_media_url(
+        "https://ABS.TWIMG.COM/sticky/default_profile.png"
+    ));
+    assert!(!is_blocked_media_url(
+        "https://pbs.twimg.com/profile_images/1/pic.jpg"
+    ));
+
+    assert_eq!(
+        initials_monogram("Vitalik Buterin", "vitalik").as_str(),
+        "VB"
+    );
+    assert_eq!(initials_monogram("", "@tier10k").as_str(), "TI");
+    assert_eq!(initials_monogram("加密情报", "crypto").as_str(), "加");
+    assert_eq!(initials_monogram("", "").as_str(), "?");
+
+    let p1 = avatar_palette_index(123_456, "alice");
+    let p2 = avatar_palette_index(123_456, "alice");
+    assert_eq!(p1, p2);
+    assert!(p1 < FOLLOW_GROUP_PALETTE_LEN);
+    assert!(avatar_palette_index(0, "bob") < FOLLOW_GROUP_PALETTE_LEN);
+}
+
+#[test]
+fn media_controller_coalesces_requests_assigns_tiered_resource_ids_and_enforces_lru() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    let png = encode_test_png(200, 120);
+    let avatar_url = "https://pbs.twimg.com/profile_images/1/avatar.png";
+    let thumb_url = "https://pbs.twimg.com/media/1/thumb.png";
+    let missing_url = "https://pbs.twimg.com/media/404.png";
+    {
+        let mut st = hub.state.write();
+        st.media.insert(SmolStr::new(avatar_url), png.clone());
+        st.media.insert(SmolStr::new(thumb_url), png.clone());
+        for i in 0..(LIGHTBOX_CACHE_CAP + 3) {
+            st.media.insert(
+                SmolStr::new(format!("https://pbs.twimg.com/media/lb_{i}.png")),
+                png.clone(),
+            );
+        }
+    }
+
+    let store: Arc<dyn MediaStore> = Arc::clone(&hub) as Arc<dyn MediaStore>;
+    let mut ctrl = MediaController::new(rt.handle().clone(), Dispatcher::new());
+
+    assert!(!ctrl.request(
+        MediaTier::Avatar,
+        "https://abs.twimg.com/sticky/default.png",
+        &store
+    ));
+    assert!(ctrl.is_failed("https://abs.twimg.com/sticky/default.png"));
+
+    assert!(ctrl.request(MediaTier::Avatar, avatar_url, &store));
+    assert!(!ctrl.request(MediaTier::Avatar, avatar_url, &store));
+    assert!(ctrl.request(MediaTier::Thumbnail, thumb_url, &store));
+    assert!(ctrl.request(MediaTier::Thumbnail, missing_url, &store));
+
+    let mut events = Vec::new();
+    rt.block_on(async {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            events.extend(ctrl.poll());
+            if events.len() >= 3 {
+                break;
             }
-            self.fetches.fetch_add(1, Ordering::AcqRel);
-            self.payload.lock().expect("lock").clone()
-        })
-    }
-
-    fn evict<'a>(&'a self, url: &'a str) -> BoxFuture<'a, ()> {
-        let owned = url.to_owned();
-        Box::pin(async move {
-            self.evictions.lock().expect("lock").push(owned);
-        })
-    }
-}
-
-fn png_bytes() -> Bytes {
-    let img = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
-    let mut buf = Vec::new();
-    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
-        .expect("png");
-    Bytes::from(buf)
-}
-
-#[test]
-fn plausible_media_url_enforces_host_scheme_port_and_bounds() {
-    assert!(plausible_media_url("https://pbs.twimg.com/media/abc.jpg"));
-    assert!(plausible_media_url(
-        "https://pbs.twimg.com:443/media/abc.jpg"
-    ));
-    assert!(plausible_media_url(
-        "https://video.twimg.com/ext_tw_video/1.jpg"
-    ));
-
-    assert!(!plausible_media_url(""));
-    assert!(!plausible_media_url("http://pbs.twimg.com/media/abc.jpg"));
-    assert!(!plausible_media_url(
-        "https://pbs.twimg.com:8443/media/abc.jpg"
-    ));
-    assert!(!plausible_media_url(
-        "https://user@pbs.twimg.com/media/abc.jpg"
-    ));
-    assert!(!plausible_media_url(
-        "https://evil.example.com/media/abc.jpg"
-    ));
-    assert!(!plausible_media_url("https://pbs.twimg.com/media/a b.jpg"));
-    assert!(!plausible_media_url(&format!(
-        "https://pbs.twimg.com/{}",
-        "a".repeat(MEDIA_URL_MAX_BYTES)
-    )));
-}
-
-#[test]
-fn media_cache_evicts_unreferenced_entries_and_enforces_max_urls() {
-    let mut cache = MediaCache::new();
-    let keep = SmolStr::new_static("https://pbs.twimg.com/media/keep.png");
-    let drop_me = SmolStr::new_static("https://pbs.twimg.com/media/drop.png");
-
-    cache.insert(keep.clone(), MediaEntry::Loading);
-    cache.insert(drop_me.clone(), MediaEntry::Failed);
-    assert_eq!(cache.len(), 2);
-
-    let mut active = AHashSet::new();
-    active.insert(keep.clone());
-    let evicted = cache.retain_referenced(&active);
-    assert_eq!(evicted, 1);
-    assert!(cache.contains_key(keep.as_str()));
-    assert!(!cache.contains_key(drop_me.as_str()));
-
-    cache.clear();
-    assert!(cache.is_empty());
-}
-
-#[test]
-fn fetch_and_decode_validates_decodes_evicts_on_failure_and_respects_cancel() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let handle = rt.handle().clone();
-
-    rt.block_on(async move {
-        let ok_store = Arc::new(StubMediaStore::new(Ok(png_bytes())));
-        let cancel = CancellationToken::new();
-        let url = "https://pbs.twimg.com/media/ok.png";
-
-        let asset = fetch_and_decode(ok_store.as_ref(), url, false, &handle, &cancel)
-            .await
-            .expect("decoded");
-        assert_eq!(asset.image.width, 2);
-        assert_eq!(asset.image.height, 2);
-
-        let empty_store = Arc::new(StubMediaStore::new(Ok(Bytes::new())));
-        let err_empty = fetch_and_decode(empty_store.as_ref(), url, false, &handle, &cancel)
-            .await
-            .expect_err("empty");
-        assert_eq!(err_empty, XMediaError::Empty);
-        assert_eq!(
-            empty_store.evictions.lock().expect("lock").as_slice(),
-            &[url]
-        );
-
-        let oversized = Bytes::from(vec![0u8; MEDIA_MAX_BYTES + 1]);
-        let big_store = Arc::new(StubMediaStore::new(Ok(oversized)));
-        let err_big = fetch_and_decode(big_store.as_ref(), url, false, &handle, &cancel)
-            .await
-            .expect_err("oversize");
-        assert_eq!(err_big, XMediaError::TooLarge);
-        assert_eq!(big_store.evictions.lock().expect("lock").as_slice(), &[url]);
-
-        let bad_store = Arc::new(StubMediaStore::new(Ok(Bytes::from_static(b"not-an-image"))));
-        let err_bad = fetch_and_decode(bad_store.as_ref(), url, false, &handle, &cancel)
-            .await
-            .expect_err("corrupt");
-        assert!(matches!(err_bad, XMediaError::Decode(_)));
-        assert_eq!(bad_store.evictions.lock().expect("lock").as_slice(), &[url]);
-
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let err_cancel = fetch_and_decode(ok_store.as_ref(), url, false, &handle, &cancelled)
-            .await
-            .expect_err("cancelled");
-        assert_eq!(err_cancel, XMediaError::Cancelled);
-
-        let err_url = fetch_and_decode(
-            ok_store.as_ref(),
-            "http://evil.com/a.png",
-            false,
-            &handle,
-            &cancel,
-        )
-        .await
-        .expect_err("invalid url");
-        assert_eq!(err_url, XMediaError::InvalidUrl);
+        }
     });
-}
 
-#[test]
-fn media_cache_enforces_byte_budget_lru_and_tracks_evicted_resource_ids() {
-    let mut cache = MediaCache::with_budget_bytes(32);
-    let make_ready = |seed: u8| {
-        let rid = next_media_resource_id();
-        let img = Arc::new(ui::resources::DecodedImage {
-            width: 2,
-            height: 2,
-            pixels: Bytes::from(vec![seed; 16]),
-        });
-        (
-            rid,
-            MediaEntry::Ready {
-                resource_id: rid,
-                image: img,
-            },
-        )
-    };
+    let av_entry = ctrl
+        .get(MediaTier::Avatar, avatar_url)
+        .expect("avatar cached");
+    assert_eq!(av_entry.width, AVATAR_MAX_DIM_PX);
+    assert_eq!(
+        av_entry.resource_id.0 & 0xFFC0_0000,
+        AVATAR_RESOURCE_ID_BASE
+    );
 
-    let url1 = SmolStr::new_static("https://pbs.twimg.com/media/1.png");
-    let url2 = SmolStr::new_static("https://pbs.twimg.com/media/2.png");
-    let url3 = SmolStr::new_static("https://pbs.twimg.com/media/3.png");
+    let th_entry = ctrl
+        .get(MediaTier::Thumbnail, thumb_url)
+        .expect("thumb cached");
+    assert_eq!(
+        th_entry.resource_id.0 & 0xFFC0_0000,
+        THUMBNAIL_RESOURCE_ID_BASE
+    );
 
-    let (rid1, e1) = make_ready(1);
-    let (rid2, e2) = make_ready(2);
-    let (_, e3) = make_ready(3);
+    assert!(ctrl.is_failed(missing_url));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, MediaReadyEvent::Failed { url, .. } if url == missing_url))
+    );
 
-    cache.insert_with_tier(url1.clone(), e1, MediaTier::Avatar);
-    cache.insert_with_tier(url2.clone(), e2, MediaTier::Avatar);
-    assert_eq!(cache.used_bytes(), 32);
-
-    cache.touch(url1.as_str());
-    cache.insert_with_tier(url3.clone(), e3, MediaTier::FeedTile);
-
-    assert!(cache.used_bytes() <= cache.budget_bytes());
-    assert!(cache.contains_key(url1.as_str()));
-    assert!(!cache.contains_key(url2.as_str()));
-    assert!(cache.contains_key(url3.as_str()));
-    let evicted = cache.take_evicted_resource_ids();
-    assert_eq!(evicted, vec![rid2]);
-
-    cache.clear();
-    let cleared_evicted = cache.take_evicted_resource_ids();
-    assert!(cleared_evicted.contains(&rid1));
-    assert_eq!(cache.used_bytes(), 0);
-}
-
-#[test]
-fn fetch_and_decode_for_tier_downscales_avatar_and_feed_tile_but_keeps_lightbox_full() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("rt");
-    let handle = rt.handle().clone();
-
-    let big_img = RgbaImage::from_pixel(1_600, 800, Rgba([40, 120, 220, 255]));
-    let mut buf = Vec::new();
-    big_img
-        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
-        .expect("png");
-    let big_bytes = Bytes::from(buf);
-
-    rt.block_on(async move {
-        let store = Arc::new(StubMediaStore::new(Ok(big_bytes)));
-        let cancel = CancellationToken::new();
-        let url = "https://pbs.twimg.com/media/huge.png";
-
-        let avatar = fetch_and_decode_for_tier(
-            store.as_ref(),
-            url,
-            false,
-            MediaTier::Avatar,
-            &handle,
-            &cancel,
-        )
-        .await
-        .expect("avatar");
-        assert!(avatar.image.width <= AVATAR_MAX_EDGE_PX);
-        assert!(avatar.image.height <= AVATAR_MAX_EDGE_PX);
-        assert_eq!(avatar.image.width, 128);
-        assert_eq!(avatar.image.height, 64);
-
-        let tile = fetch_and_decode_for_tier(
-            store.as_ref(),
-            url,
-            false,
-            MediaTier::FeedTile,
-            &handle,
-            &cancel,
-        )
-        .await
-        .expect("tile");
-        assert!(tile.image.width <= FEED_TILE_MAX_EDGE_PX);
-        assert!(tile.image.height <= FEED_TILE_MAX_EDGE_PX);
-        assert_eq!(tile.image.width, 1_024);
-        assert_eq!(tile.image.height, 512);
-
-        let full = fetch_and_decode_for_tier(
-            store.as_ref(),
-            url,
-            false,
-            MediaTier::LightboxFull,
-            &handle,
-            &cancel,
-        )
-        .await
-        .expect("full");
-        assert_eq!(full.image.width, 1_600);
-        assert_eq!(full.image.height, 800);
+    for i in 0..(LIGHTBOX_CACHE_CAP + 3) {
+        let u = format!("https://pbs.twimg.com/media/lb_{i}.png");
+        assert!(ctrl.request(MediaTier::Lightbox, &u, &store));
+    }
+    rt.block_on(async {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = ctrl.poll();
+            if ctrl.cache_len(MediaTier::Lightbox) == LIGHTBOX_CACHE_CAP {
+                break;
+            }
+        }
     });
+    assert_eq!(ctrl.cache_len(MediaTier::Lightbox), LIGHTBOX_CACHE_CAP);
+    let last_lb = ctrl
+        .peek(
+            MediaTier::Lightbox,
+            &format!(
+                "https://pbs.twimg.com/media/lb_{}.png",
+                LIGHTBOX_CACHE_CAP + 2
+            ),
+        )
+        .expect("latest lightbox cached");
+    assert_eq!(
+        last_lb.resource_id.0 & 0xFFC0_0000,
+        LIGHTBOX_RESOURCE_ID_BASE
+    );
 }

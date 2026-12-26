@@ -1480,7 +1480,8 @@ fn audio_settings_controls_volume_preview_commit_and_mute() {
         "audio.cue.wallet_in_whale",
         "audio.cue.wallet_out_whale",
         "audio.cue.x_feed_post",
-        "audio.cue.x_feed_priority",
+        "audio.cue.x_feed_starred",
+        "audio.cue.x_feed_keyword",
     ] {
         let expected = tr_en.text(expected_key);
         assert!(

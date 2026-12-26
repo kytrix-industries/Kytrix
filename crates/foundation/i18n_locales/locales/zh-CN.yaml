@@ -1873,131 +1873,170 @@ widget:
     view_mode: 图表显示模式
     volume: 成交量
   x_feed:
-    account_id: 'X 用户 ID：%{id}'
-    accounts_scope: 账号范围
-    active: 已激活
-    active_filters_count: '筛选 (%{count})'
-    add_account: 增加新账号
+    account_already_followed: 已在监控列表中
+    accounts_add_title: 添加 X 账号
+    accounts_button: 账号
+    accounts_list_title: 已监控账号
+    accounts_resolve_idle_hint: 输入 @用户名、x.com/username 或 twitter.com/username，预览账号资料后添加到监控列表。
+    accounts_resolve_idle_title: 按用户名或主页链接查找
+    accounts_search_placeholder: 筛选账号...
+    accounts_title: 监控的 X 账号
+    add_account: 添加账号
     add_keyword: 添加
-    add_resolved_profile: '添加 X 账号 @%{username}'
-    add_success: 账号添加成功
-    age_date: '%{month}月%{day}日'
-    age_full_date: '%{year}年%{month}月%{day}日'
-    age_hours: '%{count}小时前'
-    age_minutes: '%{count}分钟前'
-    age_seconds: '%{count}秒前'
-    alert_scope: 提醒范围
-    alerts_sound: 声音提醒
-    alerts_toast: 弹窗通知
-    all_accounts: 全部监控账号
-    already_monitored: 已监控
+    add_success: 账号已添加
+    adding_account: 正在添加账号...
+    ai_title: AI
+    alerts_title: 提醒
+    asset_class_crypto: 加密货币优先
+    asset_class_equities: 美股优先
+    asset_class_priority: 资产类别优先级
+    author_focus_banner: '仅看 @%{handle}'
     auto_translate: 自动翻译
-    back: 回退
-    bio_empty: 暂无简介
-    confirm_delete_action: 移除
-    confirm_delete_desc_active: '确定将 %{account} 从监控列表中移除吗？此操作将消耗 1 次账号替换额度（近 30 天已用 %{used}/%{limit}）。'
-    confirm_delete_desc_paused: '确定将已暂停账号 %{account} 从监控列表中移除吗？移除已暂停账号不会消耗替换额度。'
-    confirm_delete_title: 移除监控账号
-    content_types: 内容类型
+    back_to_feed: 返回动态流
+    clear_author_focus: 清除
+    close: 关闭
     copied_toast: 已复制到剪贴板
-    ctx_copy_handle: 复制 @用户名
-    ctx_copy_link: 复制推文链接
-    ctx_copy_text: 复制正文
-    ctx_filter_author: 仅看该作者
-    ctx_mark_vip: 设为 VIP
-    ctx_mute_author: 静音该作者
-    ctx_open_x: 在 X 中打开
-    ctx_unmark_vip: 取消 VIP
-    ctx_unmute_author: 取消静音
-    delete_account: '删除监控账号 %{account}'
-    dialog_title: 监控的 X 账号
-    discard_keywords: 屏蔽关键词
+    copy_link: 复制动态链接
+    copy_text: 复制正文
+    crypto_spot_priority: 加密现货优先级
+    ctx_clear_focus_account: '取消仅看 @%{handle}'
+    ctx_focus_account: '仅看 @%{handle}'
+    ctx_mute_account: '静音 @%{handle}'
+    ctx_star_account: '特别关注 @%{handle}'
+    ctx_unmute_account: '取消静音 @%{handle}'
+    ctx_unstar_account: '取消特别关注 @%{handle}'
+    day_header_count: '%{date} (%{count})'
+    day_label: '%{year}年%{month}%{day}日 %{weekday}'
+    day_mon: '%{month}%{day}日'
+    detail_title: 动态详情
     edited_label: 已编辑
-    empty_accounts: 暂无监控账号
-    entitlement_required: 当前订阅方案不包含 X 动态权限
-    error_title: 错误
-    filter_placeholder: 筛选账号
-    filters: 筛选
-    followers_following: '%{followers} 位关注者 · 正在关注 %{following} 人'
-    followers_following_one_follower: '%{followers} 位关注者 · 正在关注 %{following} 人'
+    empty_accounts_hint: 添加 X 账号以实时监控最新动态。
+    empty_accounts_title: 暂无监控的 X 账号
+    empty_feed_hint: 监控账号的新动态将自动实时推送至此处。
+    empty_feed_title: 等待实时动态...
+    empty_filtered_hint: 尝试调整搜索关键词或筛选条件。
+    empty_filtered_title: 暂无符合条件的动态
+    filter_reset: 重置
+    filter_title: 筛选
+    followers_following: '%{followers} 关注者 · %{following} 正在关注'
     handle_not_found: 未找到该 X 账号
     highlight_keywords: 高亮关键词
     invalid_handle_or_url: 请输入有效的 X @用户名或 x.com 主页链接
-    keyword_placeholder: 输入关键词…
-    layout_card: 标准卡片
-    layout_wire: 紧凑快讯
-    lightbox_copy_url: 复制图片链接
-    lightbox_next: 下一张
-    lightbox_open_gif: 打开动图
-    lightbox_open_original: 打开原图
-    lightbox_open_tweet: 在 X 中查看
-    lightbox_prev: 上一张
+    jump_new_posts: '↑ %{count} 条新动态'
+    jump_new_posts_starred: '↑ %{count} 条新动态（%{starred} 条重点）'
+    keyword_match_sound: 关键词命中声音
+    keyword_placeholder: 输入关键词...
     lightbox_title: 媒体预览
     load_failed: 无法加载监控账号
-    loading_accounts: 正在加载监控账号
-    logged_out: 需要注册/登陆后才可以使用
-    manage: 管理 X 监控账号
-    match_highlight_only: 仅看命中高亮词的推文
-    media_collapsed: 折叠角标
-    media_gif_badge: GIF 动图
+    loading: 加载中...
+    logged_out: 需要注册/登录后才可以使用
+    logged_out_hint: 登录 Kytrix 账号以同步监控列表并接收实时动态。
+    market_title: 行情
+    media_counter: '%{current} / %{total}'
+    media_gif: GIF
     media_load_failed: 媒体加载失败
+    media_more_count: '+%{count}'
     media_only: 仅含媒体
-    media_photos_badge: '%{count} 张图片'
-    media_show: 展示媒体
-    media_video_badge: 视频
-    monitored_accounts: '已监控账号：%{current}/%{limit}'
-    monitored_active_paused: '%{active} 个激活 · %{paused} 个已暂停'
-    muted_accounts: 静音账号
-    no_filtered_posts: 暂无符合当前筛选条件的推文
+    media_video: 视频
+    month:
+      april: 4月
+      august: 8月
+      december: 12月
+      february: 2月
+      january: 1月
+      july: 7月
+      june: 6月
+      march: 3月
+      may: 5月
+      november: 11月
+      october: 10月
+      september: 9月
+    month_short:
+      april: 4月
+      august: 8月
+      december: 12月
+      february: 2月
+      january: 1月
+      july: 7月
+      june: 6月
+      march: 3月
+      may: 5月
+      november: 11月
+      october: 10月
+      september: 9月
+    move_down: 下移
+    move_up: 上移
+    mute_account: 静音账号
+    mute_keywords: 屏蔽关键词
+    muted_badge: 已静音
+    next_media: 下一张
     no_matching_accounts: 没有匹配的监控账号
-    pause_stream: 暂停实时流
+    normal_post_sound: 普通动态声音
+    open_on_x: 在 X 中打开
     paused_accounts_banner: '当前订阅额度不足，已有 %{count} 个监控账号处于暂停状态。'
-    paused_banner: 实时流已暂停
     paused_by_quota: 已暂停（超出额度）
-    protected: 受保护
+    prev_media: 上一张
     protected_account: 无法添加受保护的 X 账号
     quota_exceeded: 当前订阅等级的 X 账号额度已满
-    quote_badge: 引用
-    refresh: 刷新监控账号
-    repost_badge: 转贴
-    reposted: '%{name} 已转贴'
-    reset_filters: 重置筛选
+    quota_summary: '已监控：%{used}/%{limit}'
+    quoted_post: 引用动态
+    rate_limited: 请求过于频繁，请稍后重试。
+    remove_account: 移除
+    remove_keyword: 移除关键词
+    remove_success: 账号已移除
+    removing_account: 正在移除账号...
+    reposted_by: '%{name} 已转贴'
     resolve_action: 查询
     resolve_hint: 输入 @用户名或 x.com 主页链接，然后点击查询
     resolve_placeholder: '@用户名或 https://x.com/username'
     resolve_title: 查询 X 账号
-    resolving_handle: 正在查询 X 账号…
-    resume_stream: 恢复实时流
-    scope_all: 全部匹配动态
-    scope_off: 关闭
-    scope_vip_keyword: 仅 VIP 与高亮关键词
-    search_placeholder_feed: 搜索推文内容、@用户名…
-    show_original: 查看原文
+    resolving_handle: 正在查询 X 账号...
+    retry: 重试
+    scroll_vertical: 垂直滚动 X 动态列表
+    search_posts_placeholder: 搜索动态、@用户名... (/)
+    show_original: 原文
     show_quotes: 显示引用
     show_reposts: 显示转贴
-    show_translation: 查看译文
-    stream_unavailable: X 推文流尚未连接
-    success_title: 成功
+    show_sparklines: 显示 24h 走势图
+    show_thumbnails: 显示缩略图
+    sound_alerts: 声音提醒
+    sparkline_24h_label: '%{symbol} 24h 走势'
+    star_account: 设为特别关注
+    starred_account_sound: 特别关注声音
+    starred_badge: 特别关注
+    starred_only: 仅看特别关注
+    stream_unavailable: X 动态流尚未连接
     swaps_exceeded: '已达 30 天账号替换上限（%{used}/%{limit}）'
-    swaps_quota: '30天替换：%{used}/%{limit}'
+    swaps_summary: '30天替换：%{used}/%{limit}'
+    sync_unknown_retry: 操作状态未确认，正在重新同步监控账号...
     thread_badge: 串推
-    time_absolute: 绝对时间
-    time_relative: 相对时间
-    toast_batch_posts: '%{author} 及另外 %{count} 条新动态'
+    toast_alerts: 弹窗提醒
+    toast_keyword_post: '关键词命中：%{author}'
     toast_new_post: '%{author} 发布新动态'
-    translate: 翻译
-    translating: 翻译中…
-    translation_failed: 翻译失败
-    translation_model_required: 请先在“设置 → AI → 翻译”中加载模型
-    translation_unavailable: 当前构建不支持本地翻译
-    tweet: '%{author} 的推文，时间 %{time}'
-    unread_jump: '↑ %{count} 条新动态'
-    unread_jump_priority: '↑ %{count} 条新动态（%{priority} 条高优）'
-    view_and_alerts: 视图与提醒
-    view_plans: 查看订阅方案
-    vip_accounts: VIP 账号
-    vip_badge: VIP
-    vip_only: 仅看 VIP
+    toast_new_posts_batch: '%{author} 及另外 %{count} 条新动态'
+    toast_starred_post: '特别关注动态：%{author}'
+    today: 今天
+    translate_action: 翻译
+    translate_failed: 翻译失败
+    translate_model_missing_hint: 请前往 设置 → AI → 翻译 下载并选择本地翻译模型。
+    translate_unavailable: 本地 AI 翻译不可用
+    translating: 翻译中...
+    unentitled_hint: 升级订阅方案以监控 X 账号并接收实时动态。
+    unentitled_title: 当前订阅方案不包含 X 动态权限
+    unlinked_publish_hint: '将此面板绑定到跟随分组，即可在联动组件中打开 %{symbol}。'
+    unmute_account: 取消静音
+    unstar_account: 取消特别关注
+    upgrade_plans: 查看订阅方案
+    us_equities_spot: 美股现货
+    weekday:
+      friday: 星期五
+      monday: 星期一
+      saturday: 星期六
+      sunday: 星期日
+      thursday: 星期四
+      tuesday: 星期二
+      wednesday: 星期三
+    yesterday: 昨天
   market_heatmap:
     all_sectors: 全部板块
     area_scale: 面积缩放
@@ -2814,5 +2853,6 @@ audio:
     wallet_in_whale: 巨鲸转入
     wallet_out: 钱包转出
     wallet_out_whale: 巨鲸转出
+    x_feed_keyword: 关键词命中动态
     x_feed_post: 普通新动态
-    x_feed_priority: 高优 VIP/关键词动态
+    x_feed_starred: 特别关注动态

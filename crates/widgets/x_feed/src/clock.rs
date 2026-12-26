@@ -3,9 +3,16 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use data_core::time::UnixMillis;
 use i18n::{t, translate::Translate};
 use smol_str::{SmolStr, format_smolstr};
-use time::{OffsetDateTime, UtcOffset};
+use time::{Date, Duration, Month, OffsetDateTime, UtcOffset, Weekday};
 
-pub trait XFeedClock: Send + Sync {
+pub const MILLIS_PER_SECOND: i64 = 1_000;
+pub const MILLIS_PER_MINUTE: i64 = 60_000;
+pub const MILLIS_PER_HOUR: i64 = 3_600_000;
+pub const MILLIS_PER_DAY: i64 = 86_400_000;
+
+pub type LocalDate = (i32, u8, u8);
+
+pub trait XFeedClock: Send + Sync + 'static {
     fn now_ms(&self) -> UnixMillis;
 }
 
@@ -14,46 +21,36 @@ pub struct SystemXFeedClock;
 
 impl XFeedClock for SystemXFeedClock {
     fn now_ms(&self) -> UnixMillis {
-        UnixMillis::now()
+        let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        let ms = i64::try_from(nanos / 1_000_000).unwrap_or(0);
+        UnixMillis::new(ms).unwrap_or(UnixMillis::ZERO)
     }
 }
 
 #[derive(Debug)]
-pub struct ManualXFeedClock {
-    now_ms: AtomicI64,
-}
+pub struct ManualXFeedClock(AtomicI64);
 
 impl ManualXFeedClock {
     pub fn new(initial: UnixMillis) -> Self {
-        Self {
-            now_ms: AtomicI64::new(initial.as_i64()),
-        }
+        Self(AtomicI64::new(initial.as_i64()))
     }
 
     pub fn from_i64(initial_ms: i64) -> Self {
-        Self {
-            now_ms: AtomicI64::new(initial_ms.max(0)),
-        }
+        Self(AtomicI64::new(initial_ms.max(0)))
     }
 
-    pub fn set(&self, next: UnixMillis) {
-        self.now_ms.store(next.as_i64(), Ordering::Release);
-    }
-
-    pub fn set_i64(&self, next_ms: i64) {
-        self.now_ms.store(next_ms.max(0), Ordering::Release);
+    pub fn set_ms(&self, next: UnixMillis) {
+        self.0.store(next.as_i64(), Ordering::Release);
     }
 
     pub fn advance_ms(&self, delta_ms: i64) -> UnixMillis {
-        let mut current = self.now_ms.load(Ordering::Acquire);
+        let mut current = self.0.load(Ordering::Acquire);
         loop {
             let next = current.saturating_add(delta_ms).max(0);
-            match self.now_ms.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .0
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return UnixMillis::new(next).unwrap_or(UnixMillis::ZERO),
                 Err(actual) => current = actual,
             }
@@ -63,126 +60,172 @@ impl ManualXFeedClock {
 
 impl XFeedClock for ManualXFeedClock {
     fn now_ms(&self) -> UnixMillis {
-        let raw = self.now_ms.load(Ordering::Acquire).max(0);
+        let raw = self.0.load(Ordering::Acquire).max(0);
         UnixMillis::new(raw).unwrap_or(UnixMillis::ZERO)
     }
 }
 
-pub fn format_relative_time(
-    timestamp_ms: i64,
-    now_ms: i64,
-    zone: UtcOffset,
-    translate: &Translate,
-) -> SmolStr {
-    let delta_secs = now_ms.saturating_sub(timestamp_ms).max(0) / 1_000;
-    if delta_secs < 60 {
-        return t!(translate, "widget.x_feed.age_seconds", count = delta_secs);
-    }
-    if delta_secs < 3_600 {
-        let mins = delta_secs / 60;
-        return t!(translate, "widget.x_feed.age_minutes", count = mins);
-    }
-    if delta_secs < 86_400 {
-        let hours = delta_secs / 3_600;
-        return t!(translate, "widget.x_feed.age_hours", count = hours);
-    }
+pub fn local_date_and_hms(ts: UnixMillis, offset: UtcOffset) -> (LocalDate, u8, u8, u8) {
+    let dt = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ts.as_i64()) * 1_000_000)
+        .ok()
+        .and_then(|utc| utc.checked_to_offset(offset))
+        .unwrap_or_else(|| OffsetDateTime::UNIX_EPOCH.to_offset(offset));
+    let date = (dt.year(), u8::from(dt.month()), dt.day());
+    (date, dt.hour(), dt.minute(), dt.second())
+}
 
-    let post_dt = offset_datetime(timestamp_ms, zone);
-    let now_dt = offset_datetime(now_ms, zone);
-    match (post_dt, now_dt) {
-        (Some(dt), Some(now)) if dt.year() == now.year() => {
-            let month = u8::from(dt.month());
-            let day = dt.day();
-            t!(
-                translate,
-                "widget.x_feed.age_date",
-                month = month,
-                day = day
-            )
-        }
-        (Some(dt), _) => {
-            let year = dt.year();
-            let month = u8::from(dt.month());
-            let day = dt.day();
-            t!(
-                translate,
-                "widget.x_feed.age_full_date",
-                year = year,
-                month = month,
-                day = day
-            )
-        }
-        (None, _) => SmolStr::new_static("--"),
+pub fn local_date_of(ts: UnixMillis, offset: UtcOffset) -> LocalDate {
+    local_date_and_hms(ts, offset).0
+}
+
+pub fn local_today(now: UnixMillis, offset: UtcOffset) -> LocalDate {
+    local_date_and_hms(now, offset).0
+}
+
+pub fn yesterday_of(date: LocalDate) -> Option<LocalDate> {
+    let month = Month::try_from(date.1).ok()?;
+    let d = Date::from_calendar_date(date.0, month, date.2).ok()?;
+    let prev = d.checked_sub(Duration::days(1))?;
+    Some((prev.year(), u8::from(prev.month()), prev.day()))
+}
+
+pub const fn month_key(month: u8) -> &'static str {
+    match month {
+        1 => "widget.x_feed.month.january",
+        2 => "widget.x_feed.month.february",
+        3 => "widget.x_feed.month.march",
+        4 => "widget.x_feed.month.april",
+        5 => "widget.x_feed.month.may",
+        6 => "widget.x_feed.month.june",
+        7 => "widget.x_feed.month.july",
+        8 => "widget.x_feed.month.august",
+        9 => "widget.x_feed.month.september",
+        10 => "widget.x_feed.month.october",
+        11 => "widget.x_feed.month.november",
+        12 => "widget.x_feed.month.december",
+        _ => "widget.x_feed.month.january",
     }
 }
 
-pub fn format_absolute_time(timestamp_ms: i64, zone: UtcOffset) -> SmolStr {
-    offset_datetime(timestamp_ms, zone).map_or_else(
-        || SmolStr::new_static("--"),
-        |dt| {
-            format_smolstr!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                dt.year(),
-                u8::from(dt.month()),
-                dt.day(),
-                dt.hour(),
-                dt.minute(),
-                dt.second()
+pub const fn month_short_key(month: u8) -> &'static str {
+    match month {
+        1 => "widget.x_feed.month_short.january",
+        2 => "widget.x_feed.month_short.february",
+        3 => "widget.x_feed.month_short.march",
+        4 => "widget.x_feed.month_short.april",
+        5 => "widget.x_feed.month_short.may",
+        6 => "widget.x_feed.month_short.june",
+        7 => "widget.x_feed.month_short.july",
+        8 => "widget.x_feed.month_short.august",
+        9 => "widget.x_feed.month_short.september",
+        10 => "widget.x_feed.month_short.october",
+        11 => "widget.x_feed.month_short.november",
+        12 => "widget.x_feed.month_short.december",
+        _ => "widget.x_feed.month_short.january",
+    }
+}
+
+pub const fn weekday_key(weekday: Weekday) -> &'static str {
+    match weekday {
+        Weekday::Monday => "widget.x_feed.weekday.monday",
+        Weekday::Tuesday => "widget.x_feed.weekday.tuesday",
+        Weekday::Wednesday => "widget.x_feed.weekday.wednesday",
+        Weekday::Thursday => "widget.x_feed.weekday.thursday",
+        Weekday::Friday => "widget.x_feed.weekday.friday",
+        Weekday::Saturday => "widget.x_feed.weekday.saturday",
+        Weekday::Sunday => "widget.x_feed.weekday.sunday",
+    }
+}
+
+fn local_date_to_time_date(date: LocalDate) -> Option<Date> {
+    let month = Month::try_from(date.1).ok()?;
+    Date::from_calendar_date(date.0, month, date.2).ok()
+}
+
+pub fn format_hms_parts(h: u8, m: u8, s: u8) -> SmolStr {
+    format_smolstr!("{h:02}:{m:02}:{s:02}")
+}
+
+pub fn format_hms_local(ts: UnixMillis, offset: UtcOffset) -> SmolStr {
+    let (_, h, m, s) = local_date_and_hms(ts, offset);
+    format_hms_parts(h, m, s)
+}
+
+pub fn format_day_mon_date(date: LocalDate, tr: &Translate) -> SmolStr {
+    let month = tr.text(month_short_key(date.1));
+    t!(tr, "widget.x_feed.day_mon", day = date.2, month = month)
+}
+
+pub fn format_day_mon_local(ts: UnixMillis, offset: UtcOffset, tr: &Translate) -> SmolStr {
+    let date = local_date_of(ts, offset);
+    format_day_mon_date(date, tr)
+}
+
+pub fn format_day_label(date: LocalDate, today: LocalDate, tr: &Translate) -> SmolStr {
+    let base = match local_date_to_time_date(date) {
+        Some(d) => {
+            let weekday = tr.text(weekday_key(d.weekday()));
+            let month = tr.text(month_key(date.1));
+            t!(
+                tr,
+                "widget.x_feed.day_label",
+                weekday = weekday,
+                month = month,
+                day = date.2,
+                year = date.0
             )
-        },
+        }
+        None => format_smolstr!("{:04}-{:02}-{:02}", date.0, date.1, date.2),
+    };
+    let rel_key = if date == today {
+        Some("widget.x_feed.today")
+    } else if yesterday_of(today) == Some(date) {
+        Some("widget.x_feed.yesterday")
+    } else {
+        None
+    };
+    match rel_key {
+        Some(key) => {
+            let rel = tr.text(key);
+            format_smolstr!("{rel} · {base}")
+        }
+        None => base,
+    }
+}
+
+pub fn format_day_header(
+    date: LocalDate,
+    today: LocalDate,
+    count: usize,
+    tr: &Translate,
+) -> SmolStr {
+    let label = format_day_label(date, today, tr);
+    t!(
+        tr,
+        "widget.x_feed.day_header_count",
+        date = label,
+        count = count
     )
 }
 
-pub const MILLIS_PER_SECOND: i64 = 1_000;
-pub const MILLIS_PER_MINUTE: i64 = 60_000;
-pub const MILLIS_PER_HOUR: i64 = 3_600_000;
-pub const MILLIS_PER_DAY: i64 = 86_400_000;
-
-pub fn next_relative_bucket_boundary_ms(timestamp_ms: i64, now_ms: i64) -> Option<i64> {
-    let elapsed_ms = now_ms.saturating_sub(timestamp_ms);
-    if elapsed_ms < 0 {
-        return timestamp_ms.checked_add(MILLIS_PER_SECOND);
-    }
-    if elapsed_ms < MILLIS_PER_MINUTE {
-        let next_sec = (elapsed_ms / MILLIS_PER_SECOND) + 1;
-        return timestamp_ms.checked_add(next_sec * MILLIS_PER_SECOND);
-    }
-    if elapsed_ms < MILLIS_PER_HOUR {
-        let next_min = (elapsed_ms / MILLIS_PER_MINUTE) + 1;
-        return timestamp_ms.checked_add(next_min * MILLIS_PER_MINUTE);
-    }
-    if elapsed_ms < MILLIS_PER_DAY {
-        let next_hour = (elapsed_ms / MILLIS_PER_HOUR) + 1;
-        return timestamp_ms.checked_add(next_hour * MILLIS_PER_HOUR);
-    }
-    None
-}
-
-pub fn format_count(mut value: u64) -> SmolStr {
-    if value == 0 {
-        return SmolStr::new_static("0");
-    }
-    let mut buf = [0u8; 26];
-    let mut pos = buf.len();
-    let mut group_digits = 0usize;
-    while value > 0 {
-        if group_digits == 3 {
-            pos -= 1;
-            buf[pos] = b',';
-            group_digits = 0;
+pub fn format_full_timestamp(ts: UnixMillis, offset: UtcOffset) -> SmolStr {
+    let ((year, month, day), h, m, s) = local_date_and_hms(ts, offset);
+    let (oh, om, _) = offset.as_hms();
+    let total_secs = offset.whole_seconds();
+    if om == 0 {
+        if total_secs >= 0 {
+            format_smolstr!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC+{oh}")
+        } else {
+            format_smolstr!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC{oh}")
         }
-        pos -= 1;
-        buf[pos] = b'0' + (value % 10) as u8;
-        value /= 10;
-        group_digits += 1;
+    } else {
+        let abs_m = om.abs();
+        if total_secs >= 0 {
+            format_smolstr!(
+                "{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC+{oh}:{abs_m:02}"
+            )
+        } else {
+            format_smolstr!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02} UTC{oh}:{abs_m:02}")
+        }
     }
-    let s = std::str::from_utf8(&buf[pos..]).unwrap_or("0");
-    SmolStr::new(s)
-}
-
-fn offset_datetime(timestamp_ms: i64, zone: UtcOffset) -> Option<OffsetDateTime> {
-    let nanos = i128::from(timestamp_ms).checked_mul(1_000_000)?;
-    OffsetDateTime::from_unix_timestamp_nanos(nanos)
-        .ok()?
-        .checked_to_offset(zone)
 }

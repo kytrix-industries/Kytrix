@@ -1,142 +1,96 @@
 use data_core::time::UnixMillis;
 use i18n::{locale::Locale, translate::Translate};
-use i18n_locales::catalog::embedded;
-use time::{Date, Month, UtcOffset};
+use time::UtcOffset;
 
-use super::clock::*;
+use crate::clock::{
+    MILLIS_PER_DAY, ManualXFeedClock, SystemXFeedClock, XFeedClock, format_day_header,
+    format_day_mon_local, format_full_timestamp, format_hms_local, local_date_of, local_today,
+    yesterday_of,
+};
 
-fn test_translate(locale: Locale) -> Translate {
-    Translate::new(embedded(), locale)
-}
-
-fn utc_ms(year: i32, month: Month, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
-    Date::from_calendar_date(year, month, day)
-        .expect("date")
-        .with_hms(hour, min, sec)
-        .expect("hms")
-        .assume_utc()
-        .unix_timestamp()
-        * 1_000
+fn ts(ms: i64) -> UnixMillis {
+    UnixMillis::new(ms).expect("valid ts")
 }
 
 #[test]
-fn manual_and_system_clock_behave_deterministically() {
-    let initial = UnixMillis::new(1_750_000_000_000).expect("ts");
-    let clock = ManualXFeedClock::new(initial);
-    assert_eq!(clock.now_ms(), initial);
-
-    let next = clock.advance_ms(1_500);
-    assert_eq!(next.as_i64(), 1_750_000_001_500);
-
-    clock.set(UnixMillis::new(1_760_000_000_000).expect("ts"));
-    assert_eq!(clock.now_ms().as_i64(), 1_760_000_000_000);
-
-    clock.set_i64(-100);
-    assert_eq!(clock.now_ms().as_i64(), 0);
-
-    let sys = SystemXFeedClock;
-    assert!(sys.now_ms().as_i64() > 0);
+fn manual_clock_tracks_set_and_advance() {
+    let clock = ManualXFeedClock::from_i64(1_700_000_000_000);
+    assert_eq!(clock.now_ms(), ts(1_700_000_000_000));
+    clock.set_ms(ts(1_700_000_010_000));
+    assert_eq!(clock.now_ms(), ts(1_700_000_010_000));
+    let next = clock.advance_ms(5_000);
+    assert_eq!(next, ts(1_700_000_015_000));
+    assert_eq!(clock.now_ms(), ts(1_700_000_015_000));
+    assert!(SystemXFeedClock.now_ms().as_i64() > 0);
 }
 
 #[test]
-fn relative_time_formats_seconds_minutes_hours_dates_and_clamps_negative() {
-    let en = test_translate(Locale::En);
-    let zh = test_translate(Locale::ZhCn);
-    let now_ms = utc_ms(2026, Month::May, 14, 12, 0, 0);
+fn timezone_date_hms_and_day_mon_format_correctly() {
+    let utc = UtcOffset::UTC;
+    let plus8 = UtcOffset::from_hms(8, 0, 0).expect("utc+8");
+    let minus5 = UtcOffset::from_hms(-5, 30, 0).expect("utc-5:30");
+
+    let dec19_utc = ts(1_766_137_267_000);
+    assert_eq!(local_date_of(dec19_utc, utc), (2025, 12, 19));
+    assert_eq!(local_today(dec19_utc, utc), (2025, 12, 19));
+    assert_eq!(format_hms_local(dec19_utc, utc).as_str(), "09:41:07");
+    assert_eq!(format_hms_local(dec19_utc, plus8).as_str(), "17:41:07");
+
+    let tr_en = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+    let tr_zh = Translate::new(i18n_locales::catalog::embedded(), Locale::ZhCn);
+    assert_eq!(
+        format_day_mon_local(dec19_utc, utc, &tr_en).as_str(),
+        "19 Dec"
+    );
+    assert_eq!(
+        format_day_mon_local(dec19_utc, utc, &tr_zh).as_str(),
+        "12月19日"
+    );
 
     assert_eq!(
-        format_relative_time(now_ms + 5_000, now_ms, UtcOffset::UTC, &en),
-        "0s ago"
+        format_full_timestamp(dec19_utc, plus8).as_str(),
+        "2025-12-19 17:41:07 UTC+8"
     );
     assert_eq!(
-        format_relative_time(now_ms + 5_000, now_ms, UtcOffset::UTC, &zh),
-        "0秒前"
-    );
-    assert_eq!(
-        format_relative_time(now_ms - 42_000, now_ms, UtcOffset::UTC, &en),
-        "42s ago"
-    );
-    assert_eq!(
-        format_relative_time(now_ms - 5 * 60_000, now_ms, UtcOffset::UTC, &en),
-        "5m ago"
-    );
-    assert_eq!(
-        format_relative_time(now_ms - 3 * 3_600_000, now_ms, UtcOffset::UTC, &en),
-        "3h ago"
-    );
-
-    let same_year_ms = utc_ms(2026, Month::March, 2, 10, 0, 0);
-    assert_eq!(
-        format_relative_time(same_year_ms, now_ms, UtcOffset::UTC, &en),
-        "3/2"
-    );
-    assert_eq!(
-        format_relative_time(same_year_ms, now_ms, UtcOffset::UTC, &zh),
-        "3月2日"
-    );
-
-    let prev_year_ms = utc_ms(2025, Month::December, 31, 23, 0, 0);
-    assert_eq!(
-        format_relative_time(prev_year_ms, now_ms, UtcOffset::UTC, &en),
-        "2025/12/31"
-    );
-    assert_eq!(
-        format_relative_time(prev_year_ms, now_ms, UtcOffset::UTC, &zh),
-        "2025年12月31日"
-    );
-
-    let utc_plus_8 = UtcOffset::from_hms(8, 0, 0).expect("offset");
-    assert_eq!(
-        format_relative_time(prev_year_ms, now_ms, utc_plus_8, &en),
-        "1/1"
+        format_full_timestamp(dec19_utc, minus5).as_str(),
+        "2025-12-19 04:11:07 UTC-5:30"
     );
 }
 
 #[test]
-fn absolute_time_and_count_formatting_handle_boundaries() {
-    let ts_ms = utc_ms(2026, Month::May, 14, 18, 30, 5);
-    assert_eq!(
-        format_absolute_time(ts_ms, UtcOffset::UTC),
-        "2026-05-14 18:30:05"
-    );
-    let utc_plus_8 = UtcOffset::from_hms(8, 0, 0).expect("offset");
-    assert_eq!(
-        format_absolute_time(ts_ms, utc_plus_8),
-        "2026-05-15 02:30:05"
-    );
-    assert_eq!(format_absolute_time(i64::MAX, UtcOffset::UTC), "--");
+fn day_headers_localize_today_yesterday_and_older_dates() {
+    let tr_en = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+    let tr_zh = Translate::new(i18n_locales::catalog::embedded(), Locale::ZhCn);
 
-    assert_eq!(format_count(0), "0");
-    assert_eq!(format_count(999), "999");
-    assert_eq!(format_count(1_000), "1,000");
-    assert_eq!(format_count(1_234_567), "1,234,567");
-}
+    let today = (2025, 12, 19);
+    let yesterday = yesterday_of(today).expect("yesterday");
+    assert_eq!(yesterday, (2025, 12, 18));
+    let older = (2025, 12, 16);
 
-#[test]
-fn next_relative_bucket_boundary_handles_all_age_buckets_and_future_timestamps() {
-    let ts = 1_750_000_000_000_i64;
+    let en_today = format_day_header(today, today, 12, &tr_en);
+    assert!(en_today.starts_with("Today · "));
+    assert!(en_today.ends_with("(12)"));
+
+    let en_yest = format_day_header(yesterday, today, 4, &tr_en);
+    assert!(en_yest.starts_with("Yesterday · "));
+    assert!(en_yest.ends_with("(4)"));
+
+    let en_older = format_day_header(older, today, 2, &tr_en);
+    assert!(!en_older.contains("Today"));
+    assert!(!en_older.contains("Yesterday"));
+    assert!(en_older.contains("December 16, 2025"));
+
+    let zh_today = format_day_header(today, today, 9, &tr_zh);
+    assert!(zh_today.starts_with("今天 · "));
+    assert!(zh_today.contains("2025年12月19日"));
+    assert!(zh_today.ends_with("(9)"));
+
+    let tz_cross = ts(1_766_181_600_000);
+    let plus8 = UtcOffset::from_hms(8, 0, 0).expect("utc+8");
+    assert_eq!(local_date_of(tz_cross, UtcOffset::UTC), (2025, 12, 19));
+    assert_eq!(local_date_of(tz_cross, plus8), (2025, 12, 20));
     assert_eq!(
-        next_relative_bucket_boundary_ms(ts, ts - 5_000),
-        Some(ts + MILLIS_PER_SECOND)
-    );
-    assert_eq!(
-        next_relative_bucket_boundary_ms(ts, ts + 500),
-        Some(ts + MILLIS_PER_SECOND)
-    );
-    assert_eq!(
-        next_relative_bucket_boundary_ms(ts, ts + 59_500),
-        Some(ts + MILLIS_PER_MINUTE)
-    );
-    assert_eq!(
-        next_relative_bucket_boundary_ms(ts, ts + 65_000),
-        Some(ts + 2 * MILLIS_PER_MINUTE)
-    );
-    assert_eq!(
-        next_relative_bucket_boundary_ms(ts, ts + 3_605_000),
-        Some(ts + 2 * MILLIS_PER_HOUR)
-    );
-    assert_eq!(
-        next_relative_bucket_boundary_ms(ts, ts + MILLIS_PER_DAY),
-        None
+        local_date_of(ts(tz_cross.as_i64() - MILLIS_PER_DAY), UtcOffset::UTC),
+        (2025, 12, 18)
     );
 }

@@ -3577,3 +3577,333 @@ fn single_tab_strip_resize_avoids_double_taffy_pass_and_preview_dot_uses_pill_bo
         );
     }
 }
+
+#[derive(Default)]
+struct FollowGroupLifecycleLog {
+    dehydrate: std::sync::Mutex<Vec<(PaneId, Option<FollowGroup>)>>,
+    unmount: std::sync::Mutex<Vec<(PaneId, Option<FollowGroup>)>>,
+}
+
+struct FollowGroupPublishProbe {
+    mount_group: Option<FollowGroup>,
+    poll_group: Option<FollowGroup>,
+    theme_group: Option<FollowGroup>,
+}
+
+impl Widget for FollowGroupPublishProbe {
+    type Config = NewsCfg;
+    type Warm = ();
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("test.follow_publish_probe"),
+        "widget.mock.watch",
+        WidgetCategory::Market,
+        IconName::Eye,
+        WidgetConfigSchemaVersion::V1,
+    )
+    .with_instrument_role(InstrumentRole::PublishOnly(InstrumentCapabilitySpec::new(
+        CapabilityId::Tickers,
+    )));
+
+    fn mount(_init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let initial = ctx.follow_group();
+        assert_eq!(initial, ctx.follow_group);
+        Self {
+            mount_group: initial,
+            poll_group: None,
+            theme_group: None,
+        }
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.poll_group = ctx.follow_group();
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.theme_group = ctx.follow_group();
+    }
+
+    fn config(&self) -> Self::Config {
+        NewsCfg
+    }
+
+    fn dehydrate(&mut self, ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
+        if let Some(log) = ctx.host.service::<FollowGroupLifecycleLog>() {
+            log.dehydrate
+                .lock()
+                .expect("lock")
+                .push((ctx.pane_id.clone(), ctx.follow_group()));
+        }
+        None
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        if let Some(log) = ctx.host.service::<FollowGroupLifecycleLog>() {
+            log.unmount
+                .lock()
+                .expect("lock")
+                .push((ctx.pane_id.clone(), ctx.follow_group()));
+        }
+    }
+}
+
+struct FollowGroupPlainProbe {
+    mount_group: Option<FollowGroup>,
+}
+
+impl Widget for FollowGroupPlainProbe {
+    type Config = NewsCfg;
+    type Warm = ();
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("test.follow_plain_probe"),
+        "widget.mock.news",
+        WidgetCategory::Intelligence,
+        IconName::Bell,
+        WidgetConfigSchemaVersion::V1,
+    );
+
+    fn mount(_init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        Self {
+            mount_group: ctx.follow_group(),
+        }
+    }
+
+    fn config(&self) -> Self::Config {
+        NewsCfg
+    }
+}
+
+#[test]
+fn widget_context_follow_group_reflects_initial_and_updated_pane_group() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "WidgetContext follow_group",
+            LogicalSize::new(px(1200.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        test_translate(),
+    );
+    let log = Arc::new(FollowGroupLifecycleLog::default());
+    host.services.insert(Arc::clone(&log));
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<FollowGroupPublishProbe>()
+        .expect("publish probe");
+    registry
+        .register_widget::<FollowGroupPlainProbe>()
+        .expect("plain probe");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+
+    let pane_a = PaneId::new_static("pane-follow-a");
+    let pane_b = PaneId::new_static("pane-follow-b");
+    let pane_c = PaneId::new_static("pane-follow-c");
+    let ws_id = WorkspaceId::new_static("ws-follow-ctx");
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("FollowContext"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: SplitRatio::new(0.5).expect("ratio"),
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: pane_a.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new_static("test.follow_publish_probe"),
+                            config: None,
+                        },
+                        follow_group: None,
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Split {
+                    orientation: SplitOrientation::Vertical,
+                    ratio: SplitRatio::new(0.5).expect("ratio"),
+                    head: Box::new(WorkspaceLayout::Pane {
+                        pane: PaneSpec {
+                            id: pane_b.clone(),
+                            content: PaneContentSpec::Widget {
+                                widget_id: SmolStr::new_static("test.follow_publish_probe"),
+                                config: None,
+                            },
+                            follow_group: Some(FollowGroup::GROUP_2),
+                        },
+                    }),
+                    tail: Box::new(WorkspaceLayout::Pane {
+                        pane: PaneSpec {
+                            id: pane_c.clone(),
+                            content: PaneContentSpec::Widget {
+                                widget_id: SmolStr::new_static("test.follow_plain_probe"),
+                                config: None,
+                            },
+                            follow_group: Some(FollowGroup::GROUP_4),
+                        },
+                    }),
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+
+    let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+    let mut manager = WorkspaceManager::mount(
+        window,
+        reactive,
+        canvas,
+        doc,
+        &registry,
+        &host,
+        FollowMissingTabPolicy::PreviewSlot,
+    );
+
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<FollowGroupPublishProbe>(&pane_a)
+            .expect("pane a")
+            .mount_group,
+        None
+    );
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<FollowGroupPublishProbe>(&pane_b)
+            .expect("pane b")
+            .mount_group,
+        Some(FollowGroup::GROUP_2)
+    );
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<FollowGroupPlainProbe>(&pane_c)
+            .expect("pane c")
+            .mount_group,
+        None
+    );
+
+    assert_eq!(
+        manager
+            .stage_mut()
+            .with_pane_widget(&pane_a, window, reactive, &host, |_, ctx| ctx
+                .follow_group()),
+        Some(None)
+    );
+    assert_eq!(
+        manager
+            .stage_mut()
+            .with_pane_widget(&pane_b, window, reactive, &host, |_, ctx| ctx
+                .follow_group()),
+        Some(Some(FollowGroup::GROUP_2))
+    );
+
+    manager.tick_pending(window, reactive, &registry, &host);
+    manager.refresh_theme_or_locale(window, reactive, &host);
+    {
+        let probe_a = manager
+            .stage()
+            .pane_widget_ref::<FollowGroupPublishProbe>(&pane_a)
+            .expect("pane a");
+        assert_eq!(probe_a.poll_group, None);
+        assert_eq!(probe_a.theme_group, None);
+        let probe_b = manager
+            .stage()
+            .pane_widget_ref::<FollowGroupPublishProbe>(&pane_b)
+            .expect("pane b");
+        assert_eq!(probe_b.poll_group, Some(FollowGroup::GROUP_2));
+        assert_eq!(probe_b.theme_group, Some(FollowGroup::GROUP_2));
+    }
+
+    assert!(manager.stage_mut().set_pane_follow_group(
+        &pane_a,
+        Some(FollowGroup::GROUP_5),
+        window,
+        reactive,
+        &host,
+    ));
+    assert_eq!(
+        manager
+            .stage_mut()
+            .with_pane_widget(&pane_a, window, reactive, &host, |_, ctx| ctx
+                .follow_group()),
+        Some(Some(FollowGroup::GROUP_5))
+    );
+    manager.tick_pending(window, reactive, &registry, &host);
+    manager.refresh_theme_or_locale(window, reactive, &host);
+    {
+        let probe_a = manager
+            .stage()
+            .pane_widget_ref::<FollowGroupPublishProbe>(&pane_a)
+            .expect("pane a");
+        assert_eq!(probe_a.poll_group, Some(FollowGroup::GROUP_5));
+        assert_eq!(probe_a.theme_group, Some(FollowGroup::GROUP_5));
+    }
+
+    assert!(manager.stage_mut().set_pane_follow_group(
+        &pane_a,
+        Some(FollowGroup::GROUP_9),
+        window,
+        reactive,
+        &host,
+    ));
+    manager.tick_pending(window, reactive, &registry, &host);
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<FollowGroupPublishProbe>(&pane_a)
+            .expect("pane a")
+            .poll_group,
+        Some(FollowGroup::GROUP_9)
+    );
+
+    assert!(
+        manager
+            .stage_mut()
+            .set_pane_follow_group(&pane_a, None, window, reactive, &host)
+    );
+    assert_eq!(
+        manager
+            .stage_mut()
+            .with_pane_widget(&pane_a, window, reactive, &host, |_, ctx| ctx
+                .follow_group()),
+        Some(None)
+    );
+    manager.tick_pending(window, reactive, &registry, &host);
+    assert_eq!(
+        manager
+            .stage()
+            .pane_widget_ref::<FollowGroupPublishProbe>(&pane_a)
+            .expect("pane a")
+            .poll_group,
+        None
+    );
+
+    let _ = manager
+        .add_workspace("Second", window, reactive, &registry, &host)
+        .expect("add ws");
+    let dehydrated = log.dehydrate.lock().expect("lock").clone();
+    let unmounted = log.unmount.lock().expect("lock").clone();
+    assert!(dehydrated.contains(&(pane_a.clone(), None)));
+    assert!(dehydrated.contains(&(pane_b.clone(), Some(FollowGroup::GROUP_2))));
+    assert!(unmounted.contains(&(pane_a, None)));
+    assert!(unmounted.contains(&(pane_b, Some(FollowGroup::GROUP_2))));
+}

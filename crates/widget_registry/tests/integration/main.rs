@@ -45,7 +45,9 @@ use widget_liquidations::sound::{
 };
 use widget_news::sound::{CUE_NEWS_ALERT, NEWS_SOUND_CUES};
 use widget_registry::catalogue::build_registry;
-use widget_x_feed::sound::{CUE_X_FEED_POST, CUE_X_FEED_PRIORITY, X_FEED_SOUND_CUES};
+use widget_x_feed::sound::{
+    CUE_X_FEED_KEYWORD, CUE_X_FEED_POST, CUE_X_FEED_STARRED, X_FEED_SOUND_CUES,
+};
 
 const PERPETUAL_METRICS_IDS: [&str; 5] = [
     "kytrix.open_interest",
@@ -72,8 +74,10 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
 
     for reg in registry.iter() {
         let desc = reg.descriptor();
-        let expected_schema = if matches!(desc.id.as_str(), "kytrix.news" | "kytrix.market_indices")
-        {
+        let expected_schema = if matches!(
+            desc.id.as_str(),
+            "kytrix.news" | "kytrix.market_indices" | "kytrix.x_feed"
+        ) {
             WidgetConfigSchemaVersion::new(3)
         } else if matches!(
             desc.id.as_str(),
@@ -81,7 +85,6 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
                 | "kytrix.economic_calendar"
                 | "kytrix.fear_and_greed"
                 | "kytrix.hyperliquid_wallet"
-                | "kytrix.x_feed"
         ) {
             WidgetConfigSchemaVersion::new(2)
         } else {
@@ -95,16 +98,19 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
                     assert_eq!(spec.kind_filter, InstrumentKindFilter::PerpetualOnly);
                 }
             }
-            InstrumentRole::PublishOnly(_) => {
+            InstrumentRole::PublishOnly(spec) => {
                 publish_only_count += 1;
                 assert!(
                     matches!(
                         desc.id.as_str(),
-                        "kytrix.watchlist" | "kytrix.market_heatmap"
+                        "kytrix.watchlist" | "kytrix.market_heatmap" | "kytrix.x_feed"
                     ),
                     "unexpected publish-only widget: {}",
                     desc.id
                 );
+                if desc.id.as_str() == "kytrix.x_feed" {
+                    assert_eq!(spec.kind_filter, InstrumentKindFilter::SpotOnly);
+                }
             }
             InstrumentRole::None => {
                 none_count += 1;
@@ -123,8 +129,8 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
     }
 
     assert_eq!(tabbed_count, 9);
-    assert_eq!(publish_only_count, 2);
-    assert_eq!(none_count, 9);
+    assert_eq!(publish_only_count, 3);
+    assert_eq!(none_count, 8);
     assert_eq!(registered_crates.len(), 16);
 
     assert_eq!(registry.by_category(WidgetCategory::Market).len(), 6);
@@ -335,8 +341,8 @@ fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
     let i18n = i18n_locales::catalog::embedded();
     let leading_header_ids = ["kytrix.market_indices", "kytrix.market_heatmap"];
-    let plain_entries: Vec<(WidgetId, &'static str)> = build_registry()
-        .expect("catalogue")
+    let registry = build_registry().expect("catalogue");
+    let plain_entries: Vec<(WidgetId, &'static str)> = registry
         .iter()
         .filter(|reg| matches!(reg.descriptor().instrument_role, InstrumentRole::None))
         .map(|reg| {
@@ -344,15 +350,14 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
             (desc.id.clone(), desc.display_name_key)
         })
         .collect();
-    assert_eq!(plain_entries.len(), 9);
+    assert_eq!(plain_entries.len(), 8);
 
     let mut checked_entries = plain_entries;
-    if let Some(reg) = build_registry()
-        .expect("catalogue")
-        .get_by_str("kytrix.market_heatmap")
-    {
-        let desc = reg.descriptor();
-        checked_entries.push((desc.id.clone(), desc.display_name_key));
+    for extra_id in ["kytrix.market_heatmap", "kytrix.x_feed"] {
+        if let Some(reg) = registry.get_by_str(extra_id) {
+            let desc = reg.descriptor();
+            checked_entries.push((desc.id.clone(), desc.display_name_key));
+        }
     }
 
     let collect_subtree_texts = |w: &ui::app::Window, root: ui::tree::NodeId| -> Vec<String> {
@@ -720,13 +725,16 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
         .expect("x_feed widget registered")
         .descriptor();
     assert_eq!(x_feed_desc.sound_cues, X_FEED_SOUND_CUES);
-    assert_eq!(x_feed_desc.sound_cues.len(), 2);
+    assert_eq!(x_feed_desc.sound_cues.len(), 3);
     assert_eq!(x_feed_desc.sound_cues[0].cue_id, CUE_X_FEED_POST);
     assert_eq!(x_feed_desc.sound_cues[0].default_preset, DEFAULT_PRESET);
     assert_eq!(x_feed_desc.sound_cues[0].priority, AudioPriority::Normal);
-    assert_eq!(x_feed_desc.sound_cues[1].cue_id, CUE_X_FEED_PRIORITY);
+    assert_eq!(x_feed_desc.sound_cues[1].cue_id, CUE_X_FEED_STARRED);
     assert_eq!(x_feed_desc.sound_cues[1].default_preset, DEFAULT_PRESET);
     assert_eq!(x_feed_desc.sound_cues[1].priority, AudioPriority::High);
+    assert_eq!(x_feed_desc.sound_cues[2].cue_id, CUE_X_FEED_KEYWORD);
+    assert_eq!(x_feed_desc.sound_cues[2].default_preset, DEFAULT_PRESET);
+    assert_eq!(x_feed_desc.sound_cues[2].priority, AudioPriority::High);
 
     let cw_desc = registry
         .get_by_str("kytrix.crypto_wallets")

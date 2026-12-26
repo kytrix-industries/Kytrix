@@ -1,10 +1,7 @@
 use std::{
     hint::black_box,
     io::Cursor,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,33 +11,43 @@ use audio::{
     types::{AudioPolicyConfig, CueRoute},
 };
 use bytes::Bytes;
-use data_core::{
-    download::{BoxFuture, LocalTranslationService, LocalTranslationStatus, LocalTranslator},
-    time::UnixMillis,
-};
-use i18n::{locale::Locale, translate::Translate};
+use data_core::{decimal::Decimal, stream::PushOutcome, time::UnixMillis};
+use i18n::locale::Locale;
 use image::{ImageFormat, Rgba, RgbaImage};
 use kytrix_model::{
     domains::{
-        XFeedEvent, XMedia, XPost, XPostContent, XPostsBatch, XSelection, XSelectionStatus,
-        XTextSegment, XUserProfile,
+        XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XSelection,
+        XSelectionStatus, XTextSegment, XUserProfile,
     },
-    error::KytrixError,
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
     session::{PlanCode, PlanFeatures, SessionEntitlements},
 };
+use market_model::{
+    error::VenueLoadState,
+    instrument::{
+        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
+    },
+    market::{Candle, EquitySnapshot, EquityTradeStatus, Ticker},
+    memory::InMemoryMarketHub,
+    ports::{CatalogReader, MarketDataSource, VenueDirectory},
+    venue::{
+        BINANCE_SPOT, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_SPOT, LONGBRIDGE_US, OKX_SPOT,
+        ScopeDescriptor, VenueId, VenueMask, VenueRoute,
+    },
+};
 use platform_audio::api::NullAudioBackend;
 use smol_str::{SmolStr, format_smolstr};
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+use time::UtcOffset;
 use ui::{
-    event::{InputKind, Modifiers, ScrollDelta, ScrollPhase},
+    chart::ChartContent,
+    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalSize, px},
     perf::PerfSuite,
-    text::shaper::TextShaper,
-    theme::Theme,
+    resources::decode_image_bytes,
+    theme::{MarketColorScheme, Theme},
+    tree::NodeId,
 };
 use widget::{
     contract::Widget,
@@ -52,16 +59,16 @@ use widget::{
     registry::WidgetRegistry,
 };
 use widget_x_feed::{
-    alerts::{AlertCandidate, AlertEngine},
-    clock::{ManualXFeedClock, XFeedClock},
-    config::{AlertConfig, AlertScope, FeedLayoutMode, MediaDisplayMode, XFeedConfig},
-    engine::{
-        CompiledFilter, TweetTextLink, XFeedEngine, find_highlight_ranges,
-        merge_links_and_highlights,
-    },
+    clock::{MILLIS_PER_DAY, ManualXFeedClock, XFeedClock},
+    config::{XFeedConfig, XFeedMarketConfig},
+    engine::{MAX_SESSION_POSTS, XFeedEngine},
+    entities::{SpotCatalogIndex, extract_post_entities},
+    market::{CANDLE_BAR_DURATION_MS, SparklinePoint, SparklineSeries, SpotQuote},
+    media::{AVATAR_MAX_DIM_PX, downscale_center_crop_square},
     sound::X_FEED_SOUND_CUES,
-    translate::TranslationCache,
-    view::counters::{reset_x_feed_render_counters, x_feed_render_counters},
+    sparkline::{SparklineCache, SparklineSlot},
+    translation::XFeedTranslationController,
+    ui_types::{InspectorPresentation, ToolbarPopoverKind},
     widget::XFeedWidget,
 };
 
@@ -81,189 +88,322 @@ fn entitled_session() -> SessionEntitlements {
             market_indices: 10,
             ethereum_wallet: 10,
             solana_wallet: 10,
-            x_feed: 20,
+            x_feed: 10,
         },
         next_change_at: None,
     }
 }
 
-fn encode_png(w: u32, h: u32) -> Bytes {
-    let img = RgbaImage::from_pixel(w, h, Rgba([60, 140, 220, 255]));
-    let mut buf = Vec::new();
-    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
-        .expect("png");
-    Bytes::from(buf)
+fn make_png_bytes(width: u32, height: u32, seed: u8) -> Bytes {
+    let mut img = RgbaImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            img.put_pixel(
+                x,
+                y,
+                Rgba([
+                    ((x + u32::from(seed) * 17) % 256) as u8,
+                    ((y + u32::from(seed) * 31) % 256) as u8,
+                    ((x + y + u32::from(seed) * 43) % 256) as u8,
+                    255,
+                ]),
+            );
+        }
+    }
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png).expect("png");
+    Bytes::from(buf.into_inner())
 }
 
-fn make_500_posts(now_ms: i64) -> (Vec<XPost>, Vec<XUserProfile>, Vec<XSelection>) {
-    let mut profiles = Vec::with_capacity(12);
-    let mut selections = Vec::with_capacity(12);
-    let now = ts(now_ms);
-    for uid in 1..=12_u64 {
-        let p = XUserProfile {
-            x_user_id: uid,
-            username: format_smolstr!("trader_{uid}"),
-            display_name: format_smolstr!("Trader {uid}"),
-            avatar_url: format_smolstr!("https://pbs.twimg.com/profile/{uid}.png"),
-            verified: true,
-            revision: 1,
-            description: format_smolstr!("Macro desk #{uid}"),
-            followers_count: 10_000 + uid * 100,
-            following_count: 200,
-            protected: false,
+fn spot_listing(venue: VenueId, scope: &'static str, base: &str, quote: &str) -> ListingInfo {
+    let route = VenueRoute::new_static(venue, scope);
+    let inst = Instrument::Spot {
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        disambiguator: None,
+    };
+    ListingInfo {
+        key: inst.listing_key(route),
+        instrument: inst,
+        status: ListingStatus::Trading,
+        description: None,
+        native_symbol: SmolStr::new(format!("{base}{quote}")),
+        price_tick: Decimal::new(1, 2),
+        qty_step: Decimal::new(1, 4),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: CapabilitySet::EMPTY
+            .with(CapabilityId::Tickers)
+            .with(CapabilityId::AllTickers)
+            .with(CapabilityId::Candlesticks)
+            .with(CapabilityId::BatchEquitySnapshots),
+    }
+}
+
+fn make_24h_candles(now_ms: i64, start_cents: i64, delta_cents: i64) -> Vec<Candle> {
+    let base_ts = now_ms - 48 * CANDLE_BAR_DURATION_MS;
+    (0..48)
+        .map(|i| {
+            let idx = i as i64;
+            let open_c = (start_cents + idx * delta_cents).max(10);
+            let close_c = (open_c + delta_cents).max(10);
+            Candle {
+                open_time: ts(base_ts + idx * CANDLE_BAR_DURATION_MS),
+                open: Decimal::new(open_c, 2),
+                high: Decimal::new(open_c.max(close_c) + 20, 2),
+                low: Decimal::new((open_c.min(close_c) - 20).max(5), 2),
+                close: Decimal::new(close_c, 2),
+                volume: Decimal::new(500, 0),
+                quote_volume: Decimal::new(50_000, 0),
+                is_closed: true,
+            }
+        })
+        .collect()
+}
+
+fn setup_market_hub(now_ms: UnixMillis) -> (Arc<InMemoryMarketHub>, CatalogSnapshot) {
+    let hub = Arc::new(InMemoryMarketHub::new());
+    let bn_spot = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let okx_spot = VenueRoute::new_static(VenueId::Okx, OKX_SPOT);
+    let hl_spot = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+    let lb_us = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+
+    let listings = vec![
+        spot_listing(VenueId::Binance, BINANCE_SPOT, "BTC", "USDT"),
+        spot_listing(VenueId::Binance, BINANCE_SPOT, "ETH", "USDT"),
+        spot_listing(VenueId::Binance, BINANCE_SPOT, "TAO", "USDT"),
+        spot_listing(VenueId::Binance, BINANCE_SPOT, "DOGE", "USDT"),
+        spot_listing(VenueId::Binance, BINANCE_SPOT, "COIN", "USDT"),
+        spot_listing(VenueId::Okx, OKX_SPOT, "BTC", "USDT"),
+        spot_listing(VenueId::Okx, OKX_SPOT, "TAO", "USDT"),
+        spot_listing(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT, "BTC", "USDC"),
+        spot_listing(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT, "HYPE", "USDC"),
+        spot_listing(VenueId::Longbridge, LONGBRIDGE_US, "NVDA", "USD"),
+        spot_listing(VenueId::Longbridge, LONGBRIDGE_US, "COIN", "USD"),
+    ];
+
+    let caps = CapabilitySet::EMPTY
+        .with(CapabilityId::Tickers)
+        .with(CapabilityId::AllTickers)
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::BatchEquitySnapshots);
+    let scopes = vec![
+        ScopeDescriptor {
+            route: bn_spot.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: okx_spot.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: hl_spot.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: lb_us.clone(),
+            capabilities: caps,
+            has_catalog: true,
+        },
+    ];
+    let snap = CatalogSnapshot::new(2, scopes.clone(), listings.clone());
+    hub.set_catalog(scopes, listings.clone());
+
+    let now = now_ms.as_i64();
+    {
+        let mut st = hub.state.write();
+        let make_t = |key: &ListingKey, open: i64, last: i64| Ticker {
+            listing: key.clone(),
+            timestamp: ts(now),
+            monotonic_id: Some(1),
+            open: Decimal::new(open, 2),
+            high: None,
+            low: None,
+            last: Decimal::new(last, 2),
+            volume: Decimal::new(2_000, 0),
+            quote_volume: None,
+            mark_price: None,
+            index_price: None,
         };
-        selections.push(XSelection {
-            x_user_id: uid,
-            status: XSelectionStatus::Active,
-            swaps_used_30d: 0,
-            swaps_limit_30d: 30,
-            created_at_ms: now,
-            updated_at_ms: now,
-            profile: Some(p.clone()),
-        });
-        profiles.push(p);
+        st.all_tickers.insert(
+            bn_spot,
+            Ok(vec![
+                make_t(&listings[0].key, 9_500_000, 9_800_000),
+                make_t(&listings[1].key, 340_000, 333_000),
+                make_t(&listings[2].key, 52_000, 56_000),
+                make_t(&listings[3].key, 3_400, 3_300),
+                make_t(&listings[4].key, 28_000, 29_000),
+            ]),
+        );
+        st.all_tickers.insert(
+            okx_spot,
+            Ok(vec![
+                make_t(&listings[5].key, 9_510_000, 9_820_000),
+                make_t(&listings[6].key, 51_900, 56_200),
+            ]),
+        );
+        st.all_tickers.insert(
+            hl_spot,
+            Ok(vec![
+                make_t(&listings[7].key, 9_505_000, 9_790_000),
+                make_t(&listings[8].key, 2_400, 2_650),
+            ]),
+        );
+        st.equity_snapshots.insert(
+            lb_us,
+            Ok(vec![
+                EquitySnapshot {
+                    listing: listings[9].key.clone(),
+                    timestamp: ts(now),
+                    last: Decimal::new(14_100, 2),
+                    prev_close: Some(Decimal::new(13_500, 2)),
+                    open: Some(Decimal::new(13_500, 2)),
+                    high: None,
+                    low: None,
+                    volume: Decimal::new(40_000, 0),
+                    turnover: None,
+                    change_pct: None,
+                    market_cap: None,
+                    volume_ratio: None,
+                    turnover_rate: None,
+                    trade_status: EquityTradeStatus::Normal,
+                    pre_market: None,
+                    post_market: None,
+                    overnight: None,
+                },
+                EquitySnapshot {
+                    listing: listings[10].key.clone(),
+                    timestamp: ts(now),
+                    last: Decimal::new(26_800, 2),
+                    prev_close: Some(Decimal::new(27_500, 2)),
+                    open: Some(Decimal::new(27_500, 2)),
+                    high: None,
+                    low: None,
+                    volume: Decimal::new(30_000, 0),
+                    turnover: None,
+                    change_pct: None,
+                    market_cap: None,
+                    volume_ratio: None,
+                    turnover_rate: None,
+                    trade_status: EquityTradeStatus::Normal,
+                    pre_market: None,
+                    post_market: None,
+                    overnight: None,
+                },
+            ]),
+        );
+        for (idx, info) in listings.iter().enumerate() {
+            let delta = if idx % 2 == 0 { 120 } else { -80 };
+            st.candles
+                .insert(info.key.clone(), Ok(make_24h_candles(now, 50_000, delta)));
+        }
     }
 
-    let mut posts = Vec::with_capacity(500);
-    for i in 0..500_u64 {
-        let post_id = 1_000 + i;
-        let uid = (i % 12) + 1;
-        let ts_ms = now_ms - (500 - i as i64) * 1_000;
-        let body = if i.is_multiple_of(3) {
-            format!(
-                "Macro CPI print #{i} BTC ETF liquidity shift https://x.com/i/web/status/{post_id}"
-            )
+    for venue in [
+        VenueId::Binance,
+        VenueId::Okx,
+        VenueId::Hyperliquid,
+        VenueId::Longbridge,
+    ] {
+        hub.set_venue_state(venue, VenueLoadState::Loaded);
+    }
+
+    (hub, snap)
+}
+
+fn make_1k_posts(now_ms: UnixMillis) -> (Vec<XPost>, Vec<XUserProfile>, Vec<XSelection>) {
+    let base = now_ms.as_i64();
+    let profiles: Vec<XUserProfile> = (1u64..=4)
+        .map(|id| XUserProfile {
+            x_user_id: id,
+            username: format_smolstr!("desk_{id}"),
+            display_name: format_smolstr!("Desk {id}"),
+            avatar_url: format_smolstr!("https://pbs.twimg.com/profile_images/{id}/avatar.png"),
+            verified: id % 2 == 1,
+            revision: 1,
+            description: SmolStr::new_static("Market intelligence desk"),
+            followers_count: 50_000,
+            following_count: 100,
+            protected: false,
+        })
+        .collect();
+    let selections: Vec<XSelection> = profiles
+        .iter()
+        .cloned()
+        .map(|p| XSelection {
+            x_user_id: p.x_user_id,
+            status: XSelectionStatus::Active,
+            swaps_used_30d: 1,
+            swaps_limit_30d: 30,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            profile: Some(p),
+        })
+        .collect();
+
+    let templates = [
+        "BREAKING: $BTC spot ETF inflows accelerate while TAO and #Crypto lead volume",
+        "Desk flow: $ETH spot orderbooks hold bids across venues as COIN firms #DeFi",
+        "AI equities note: NVDA supply chain checks strengthen while $DOGE cools #Markets",
+        "Liquidity brief: watching $BTC and $ETH spot depth ahead of US close",
+    ];
+    let mut posts = Vec::with_capacity(1_000);
+    for i in 0..1_000usize {
+        let ts_ms = if i < 600 {
+            base - ((i as i64) * 35_000 + 20_000)
         } else {
-            format!("Desk note #{i}: steady volume and ETF flows across venues")
+            base - MILLIS_PER_DAY - (((i - 600) as i64) * 60_000)
         };
-        let mut p = XPost {
-            content: XPostContent {
-                post_id,
-                timestamp_ms: ts(ts_ms),
-                x_user_id: uid,
+        let uid = profiles[i % profiles.len()].x_user_id;
+        let media = if i % 10 == 0 {
+            vec![XMedia::Image {
+                image_url: SmolStr::new_static("https://pbs.twimg.com/media/photo_1.png"),
+                width: 640,
+                height: 360,
+            }]
+        } else {
+            Vec::new()
+        };
+        let reference = (i % 12 == 0).then(|| {
+            XPostReference::Quote(XPostContent {
+                post_id: 90_000 + i as u64,
+                timestamp_ms: ts(ts_ms - 60_000),
+                x_user_id: profiles[(i + 1) % profiles.len()].x_user_id,
                 text_segments: vec![XTextSegment {
-                    text: SmolStr::new(body),
+                    text: SmolStr::new_static("Quoted desk commentary on spot flows."),
                     url: None,
                 }],
                 media: Vec::new(),
+            })
+        });
+        posts.push(XPost {
+            content: XPostContent {
+                post_id: 20_000 + (1_000 - i) as u64,
+                timestamp_ms: ts(ts_ms),
+                x_user_id: uid,
+                text_segments: vec![XTextSegment {
+                    text: format_smolstr!("{} #{i:04}", templates[i % templates.len()]),
+                    url: None,
+                }],
+                media,
             },
-            edit_root_id: post_id,
+            edit_root_id: 0,
             is_self_thread: false,
-            is_backfill: false,
-            stage: 1,
-            reference: None,
-        };
-        if i % 10 == 0 {
-            p.content.media.push(XMedia::Image {
-                image_url: format_smolstr!("https://pbs.twimg.com/media/{post_id}.png"),
-                width: 800,
-                height: 600,
-            });
-        }
-        posts.push(p);
+            is_backfill: true,
+            stage: 0,
+            reference,
+        });
     }
     (posts, profiles, selections)
 }
 
-struct BenchTranslator {
-    avail_tx: watch::Sender<LocalTranslationStatus>,
-}
-
-impl BenchTranslator {
-    fn new() -> Self {
-        let (avail_tx, _) = watch::channel(LocalTranslationStatus::Ready);
-        Self { avail_tx }
-    }
-}
-
-impl LocalTranslator for BenchTranslator {
-    fn translate_batch<'a>(
-        &'a self,
-        target_language: &'a str,
-        items: Vec<(SmolStr, String)>,
-    ) -> BoxFuture<'a, Result<Vec<(SmolStr, String)>, SmolStr>> {
-        Box::pin(async move {
-            Ok(items
-                .into_iter()
-                .map(|(k, v)| (k, format!("[{target_language}] {v}")))
-                .collect())
-        })
-    }
-}
-
-impl LocalTranslationService for BenchTranslator {
-    fn status(&self) -> LocalTranslationStatus {
-        *self.avail_tx.borrow()
-    }
-
-    fn subscribe_status(&self) -> watch::Receiver<LocalTranslationStatus> {
-        self.avail_tx.subscribe()
-    }
-}
-
-struct GatedMediaStore {
-    inner: Arc<InMemoryKytrixHub>,
-    gate_tx: watch::Sender<bool>,
-    armed: AtomicBool,
-    fetch_started: AtomicBool,
-    fetch_finished: AtomicBool,
-}
-
-impl GatedMediaStore {
-    fn new(inner: Arc<InMemoryKytrixHub>) -> Self {
-        let (gate_tx, _) = watch::channel(true);
-        Self {
-            inner,
-            gate_tx,
-            armed: AtomicBool::new(false),
-            fetch_started: AtomicBool::new(false),
-            fetch_finished: AtomicBool::new(false),
-        }
-    }
-
-    fn arm(&self) {
-        self.fetch_started.store(false, Ordering::Release);
-        self.fetch_finished.store(false, Ordering::Release);
-        self.armed.store(true, Ordering::Release);
-        let _ = self.gate_tx.send(false);
-    }
-
-    fn release(&self) {
-        self.armed.store(false, Ordering::Release);
-        let _ = self.gate_tx.send(true);
-    }
-}
-
-impl MediaStore for GatedMediaStore {
-    fn fetch<'a>(
-        &'a self,
-        url: &'a str,
-        bypass_cache: bool,
-        cancel: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<Bytes, KytrixError>> {
-        let mut rx = self.gate_tx.subscribe();
-        let is_bench_target = self.armed.load(Ordering::Acquire) && url.contains("/bench_");
-        Box::pin(async move {
-            let res = self.inner.fetch(url, bypass_cache, cancel).await;
-            if is_bench_target {
-                self.fetch_started.store(true, Ordering::Release);
-                let _ = rx.wait_for(|open| *open).await;
-                self.fetch_finished.store(true, Ordering::Release);
-            }
-            res
-        })
-    }
-
-    fn evict<'a>(&'a self, url: &'a str) -> BoxFuture<'a, ()> {
-        self.inner.evict(url)
-    }
-}
-
 fn make_perf_harness(
     hub: Arc<InMemoryKytrixHub>,
-    media_store: Arc<GatedMediaStore>,
+    market_hub: Arc<InMemoryMarketHub>,
     clock: Arc<ManualXFeedClock>,
-    translator: Arc<dyn LocalTranslationService>,
     size: (f32, f32),
 ) -> (WidgetHarness, PaneId) {
     let mut registry = WidgetRegistry::new();
@@ -275,7 +415,7 @@ fn make_perf_harness(
         id: pane_id.clone(),
         content: PaneContentSpec::Widget {
             widget_id: SmolStr::new(XFeedWidget::DESCRIPTOR.id.as_str()),
-            config: Some(VersionedWidgetConfig::encode(&XFeedConfig::default()).expect("enc")),
+            config: Some(VersionedWidgetConfig::encode(&XFeedConfig::default()).expect("cfg")),
         },
         follow_group: None,
     };
@@ -296,7 +436,7 @@ fn make_perf_harness(
             (
                 desc.cue_id,
                 CueRoute {
-                    preset_idx: preset_index(desc.default_preset).expect("preset"),
+                    preset_idx: preset_index(desc.default_preset).expect("valid preset"),
                     priority: desc.priority,
                 },
             )
@@ -318,10 +458,16 @@ fn make_perf_harness(
         HeadlessBackend::Auto,
         move |_, services, host| {
             host.account.set(Some(SmolStr::new_static("perf_acct")));
+            host.venue_states.sync_from_directory(market_hub.as_ref());
             services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
-            services.insert::<dyn MediaStore>(media_store as Arc<dyn MediaStore>);
+            services.insert::<dyn MediaStore>(Arc::clone(&hub) as Arc<dyn MediaStore>);
+            services.insert::<dyn CatalogReader>(Arc::clone(&market_hub) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(
+                Arc::clone(&market_hub) as Arc<dyn MarketDataSource>
+            );
+            services
+                .insert::<dyn VenueDirectory>(Arc::clone(&market_hub) as Arc<dyn VenueDirectory>);
             services.insert::<dyn XFeedClock>(Arc::clone(&clock) as Arc<dyn XFeedClock>);
-            services.insert::<dyn LocalTranslationService>(translator);
             services.insert(audio);
         },
     );
@@ -332,788 +478,529 @@ fn widget_ref<'a>(h: &'a WidgetHarness, pane_id: &PaneId) -> &'a XFeedWidget {
     h.manager
         .stage()
         .pane_widget_ref::<XFeedWidget>(pane_id)
-        .expect("x_feed")
+        .expect("x_feed widget")
+}
+
+fn node_center(h: &WidgetHarness, node: NodeId) -> LogicalPoint {
+    let r = h.rect_of(node);
+    LogicalPoint::new(
+        px(r.origin.x.value() + r.size.width.value() * 0.5),
+        px(r.origin.y.value() + r.size.height.value() * 0.5),
+    )
+}
+
+fn inject_primary_click(h: &mut WidgetHarness, pos: LogicalPoint) {
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: pos,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: pos,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: pos,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+}
+
+fn viewport_center(h: &WidgetHarness, pane_id: &PaneId) -> LogicalPoint {
+    let vp = widget_ref(h, pane_id).view().expect("view").rows_viewport();
+    node_center(h, vp)
+}
+
+fn visible_row_points(h: &WidgetHarness, pane_id: &PaneId) -> Vec<LogicalPoint> {
+    let view = widget_ref(h, pane_id).view().expect("view");
+    let vp = h.rect_of(view.rows_viewport());
+    let vp_top = vp.origin.y.value();
+    let vp_bottom = vp_top + vp.size.height.value();
+    let layer_ty = h.window().node_motion(view.rows_layer()).translate.y;
+    let mut pts = Vec::new();
+    for idx in 0..view.row_slot_count() {
+        if view.row_slot_post_id(idx).is_none() {
+            continue;
+        }
+        let Some(root) = view.row_slot_root(idx) else {
+            continue;
+        };
+        let slot_ty = h.window().node_motion(root).translate.y;
+        let r = h.rect_of(root);
+        let top = r.origin.y.value() + layer_ty + slot_ty;
+        let cy = top + 16.0;
+        if top > vp_top + 28.0 && cy < vp_bottom - 8.0 {
+            pts.push(LogicalPoint::new(
+                px(r.origin.x.value() + (r.size.width.value() * 0.35).min(160.0)),
+                px(cy),
+            ));
+        }
+    }
+    pts
 }
 
 fn main() {
     PerfSuite::spin_warmup_cpu();
 
-    let now_ms = 1_750_000_000_000_i64;
-    let (posts_500, profiles, selections) = make_500_posts(now_ms);
-    let png_bytes = encode_png(16, 16);
+    let now_ms = ts(1_766_145_600_000);
+    let (market_hub, snap) = setup_market_hub(now_ms);
+    let (posts_1k, profiles, selections) = make_1k_posts(now_ms);
 
     let hub = Arc::new(InMemoryKytrixHub::new());
     hub.set_entitlements(Some(entitled_session()));
     {
         let mut st = hub.state.write();
+        for id in 1u8..=4 {
+            st.media.insert(
+                format_smolstr!("https://pbs.twimg.com/profile_images/{id}/avatar.png"),
+                make_png_bytes(128, 128, id * 9),
+            );
+        }
+        st.media.insert(
+            SmolStr::new_static("https://pbs.twimg.com/media/photo_1.png"),
+            make_png_bytes(640, 360, 11),
+        );
         st.x_selections = Ok(selections);
         st.x_posts = Ok(XPostsBatch {
-            posts: posts_500.clone(),
+            posts: posts_1k[..100].to_vec(),
             profiles: profiles.clone(),
         });
-        for p in &profiles {
-            st.media.insert(p.avatar_url.clone(), png_bytes.clone());
-        }
     }
 
-    let media_store = Arc::new(GatedMediaStore::new(Arc::clone(&hub)));
-    let clock = Arc::new(ManualXFeedClock::new(ts(now_ms)));
-    let translator: Arc<dyn LocalTranslationService> = Arc::new(BenchTranslator::new());
+    let clock = Arc::new(ManualXFeedClock::new(now_ms));
     let (mut harness, pane_id) = make_perf_harness(
         Arc::clone(&hub),
-        Arc::clone(&media_store),
+        Arc::clone(&market_hub),
         Arc::clone(&clock),
-        Arc::clone(&translator),
-        (1080.0, 720.0),
+        (960.0, 720.0),
     );
-    harness.pump_until(Duration::from_secs(3), |h| {
-        !widget_ref(h, &pane_id).engine().is_empty()
+    harness.pump_until(Duration::from_secs(3), |_| {
+        !hub.state.read().x_producers.is_empty()
     });
-    harness.pump_until_idle(180);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        widget_ref(h, &pane_id).engine().posts.len() >= 100
+    });
+    for chunk in posts_1k[100..].chunks(32) {
+        {
+            let st = hub.state.read();
+            for prod in &st.x_producers {
+                for post in chunk {
+                    let outcome = prod.try_push(XFeedEvent::Post {
+                        post: post.clone(),
+                        profiles: Vec::new(),
+                    });
+                    assert_eq!(outcome, PushOutcome::Delivered);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        harness.pump_frame(16.6);
+    }
+    harness.pump_until(Duration::from_secs(5), |h| {
+        widget_ref(h, &pane_id).engine().posts.len() == MAX_SESSION_POSTS
+    });
+    harness.pump_until(Duration::from_secs(3), |h| {
+        widget_ref(h, &pane_id).market().sparklines_version() > 0
+    });
+    harness.pump_until_idle(80);
 
     let backend_name = harness.window().last_render_stats().backend_name;
     let mut suite = PerfSuite::new(backend_name);
 
     {
-        let batch_500 = XPostsBatch {
-            posts: posts_500.clone(),
-            profiles,
-        };
-        let default_filter = CompiledFilter::from_config(&XFeedConfig::default(), "");
-        suite.measure_batched_us("x_feed_engine_ingest_500_posts_us", 2, 15, 800.0, || {
-            let mut eng = XFeedEngine::new();
-            eng.accept_batch(black_box(batch_500.clone()), &default_filter, false, false);
-            black_box(eng.visible_len());
-        });
-
-        let mut filter_engine = XFeedEngine::new();
-        filter_engine.accept_batch(batch_500.clone(), &default_filter, false, false);
-
-        let mut edit_round = 0_u64;
-        let mut edit_eng = XFeedEngine::new();
-        edit_eng.accept_batch(batch_500, &default_filter, false, false);
-        let mut edit_template = XPostsBatch {
-            posts: posts_500
-                .iter()
-                .map(|p| {
-                    let mut c = p.clone();
-                    c.edit_root_id = p.content.post_id;
-                    c
-                })
-                .collect(),
-            profiles: Vec::new(),
-        };
-        suite.measure_batched_us("x_feed_engine_edit_upsert_500_us", 2, 15, 400.0, || {
-            edit_round += 1;
-            let offset = edit_round * 1_000;
-            for (idx, p) in edit_template.posts.iter_mut().enumerate() {
-                p.content.post_id = 10_000 + offset + idx as u64;
-            }
-            edit_eng.accept_batch(
-                black_box(edit_template.clone()),
-                &default_filter,
-                false,
-                true,
-            );
-            black_box(edit_eng.visible_len());
-        });
-        let vip_kw_cfg = XFeedConfig {
-            vip_accounts: vec![1, 2, 3],
-            highlight_keywords: vec![
-                SmolStr::new_static("cpi"),
-                SmolStr::new_static("btc"),
-                SmolStr::new_static("etf"),
-            ],
-            discard_keywords: vec![SmolStr::new_static("spam")],
-            ..XFeedConfig::default()
-        };
-        let vip_filter = CompiledFilter::from_config(&vip_kw_cfg, "liquidity");
-        let mut f_toggle = false;
-        suite.measure_batched_us(
-            "x_feed_engine_filter_500_keywords_vip_us",
-            5,
-            25,
-            100.0,
-            || {
-                f_toggle = !f_toggle;
-                let f = if f_toggle {
-                    &vip_filter
-                } else {
-                    &default_filter
-                };
-                filter_engine.rebuild_visible(black_box(f));
-                black_box(filter_engine.visible_len());
-            },
-        );
-        filter_engine.rebuild_visible(&default_filter);
-
-        let sample_texts: Vec<(&str, Vec<TweetTextLink>)> = posts_500
+        let connected = VenueMask::from_slice(&[
+            VenueId::Binance,
+            VenueId::Okx,
+            VenueId::Hyperliquid,
+            VenueId::Longbridge,
+        ]);
+        let index = SpotCatalogIndex::build(&snap, connected, &XFeedMarketConfig::default(), 1);
+        let texts: Vec<&str> = posts_1k
             .iter()
-            .take(50)
-            .map(|p| {
-                let txt = p.content.text_segments[0].text.as_str();
-                let links = txt
-                    .find("https://")
-                    .map(|idx| {
-                        vec![TweetTextLink {
-                            range: idx..txt.len(),
-                            url: SmolStr::new(&txt[idx..]),
-                        }]
-                    })
-                    .unwrap_or_default();
-                (txt, links)
-            })
+            .map(|p| p.content.text_segments[0].text.as_str())
             .collect();
-        let needles = vec![
-            SmolStr::new_static("cpi"),
-            SmolStr::new_static("btc"),
-            SmolStr::new_static("etf"),
-        ];
-        suite.measure_batched_us("x_feed_engine_span_merge_50_posts_us", 5, 25, 120.0, || {
-            let mut total_spans = 0usize;
-            for (txt, links) in &sample_texts {
-                let hl = find_highlight_ranges(black_box(txt), &needles);
-                let merged = merge_links_and_highlights(txt, links, &hl);
-                total_spans += merged.len();
+
+        suite.measure_batched_us("x_feed_entity_spot_extract_1k_us", 2, 15, 1_200.0, || {
+            let mut count = 0usize;
+            for &t in &texts {
+                let res = extract_post_entities(black_box(t), &index);
+                count += res.chips.len();
             }
-            black_box(total_spans);
+            black_box(count);
         });
 
-        let mut shaper = TextShaper::new();
+        let mut proj_engine = XFeedEngine::new();
+        proj_engine.ingest_posts(posts_1k.clone(), profiles.clone(), UtcOffset::UTC, &index);
+        let cfg = XFeedConfig::default();
+        let translations = XFeedTranslationController::new();
         let theme = Theme::dark();
-        let translations = TranslationCache::default();
-        filter_engine.height_table.rebuild_heights(
-            &filter_engine.visible_rows,
-            &filter_engine.posts_by_id,
-            420.0,
-            FeedLayoutMode::Card,
-            MediaDisplayMode::Show,
-            &translations,
-            &mut shaper,
-            &theme,
-        );
-        suite.measure_batched_us(
-            "x_feed_engine_height_table_500_warm_us",
-            5,
-            25,
-            50.0,
-            || {
-                filter_engine.height_table.rebuild_heights(
-                    black_box(&filter_engine.visible_rows),
-                    &filter_engine.posts_by_id,
-                    420.0,
-                    FeedLayoutMode::Card,
-                    MediaDisplayMode::Show,
-                    &translations,
-                    &mut shaper,
-                    &theme,
-                );
-                black_box(filter_engine.height_table.total_height);
-            },
-        );
+        let queries = ["", "btc", "nvda", ""];
+        let mut q_idx = 0usize;
+        suite.measure_batched_us("x_feed_projection_rebuild_1k_us", 2, 15, 900.0, || {
+            let q = queries[q_idx % queries.len()];
+            q_idx += 1;
+            proj_engine.rebuild_projection(
+                black_box(&cfg),
+                black_box(q),
+                None,
+                920.0,
+                &translations,
+                &theme,
+                Locale::En,
+            );
+            black_box(proj_engine.rows.len());
+        });
+
+        let start_ms = now_ms.as_i64() - MILLIS_PER_DAY;
+        let end_ms = now_ms.as_i64();
+        let mut series_map: ahash::AHashMap<ListingKey, SparklineSeries> = ahash::AHashMap::new();
+        let mut quote_map: ahash::AHashMap<ListingKey, SpotQuote> = ahash::AHashMap::new();
+        let mut slots = Vec::with_capacity(16);
+        let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+        for i in 0..16usize {
+            let key = ListingKey::new(route.clone(), format_smolstr!("SYM{i}/USDT"));
+            let pts: Vec<SparklinePoint> = (0..48)
+                .map(|k| SparklinePoint {
+                    timestamp_ms: start_ms + (k as i64) * CANDLE_BAR_DURATION_MS,
+                    price: 100.0 + ((k + i) as f64) * 0.25,
+                })
+                .collect();
+            series_map.insert(
+                key.clone(),
+                SparklineSeries {
+                    points: pts,
+                    open_ref: 100.0,
+                    window_start_ms: start_ms,
+                    window_end_ms: end_ms,
+                    fetched_at_ms: end_ms,
+                    version: 1,
+                },
+            );
+            quote_map.insert(
+                key.clone(),
+                SpotQuote {
+                    last: 105.0,
+                    open_or_prev_close: 100.0,
+                    change_pct: if i % 2 == 0 { 5.0 } else { -3.0 },
+                    timestamp_ms: end_ms,
+                    version: 1,
+                },
+            );
+            slots.push(SparklineSlot {
+                listing_key: key,
+                post_timestamp_ms: start_ms + 43_200_000,
+                chart_origin: LogicalPoint::new(px(800.0), px(20.0 + (i as f32) * 80.0)),
+                chart_size: LogicalSize::new(px(96.0), px(28.0)),
+            });
+        }
+        let mut spk_cache = SparklineCache::new();
+        let mut chart = ChartContent::new();
+        suite.measure_batched_us("x_feed_sparkline_batch_16_us", 3, 21, 150.0, || {
+            spk_cache.build_viewport_batch_into(
+                black_box(&slots),
+                |k| series_map.get(k),
+                |k| quote_map.get(k),
+                &theme.palette,
+                MarketColorScheme::International,
+                &mut chart,
+            );
+            black_box(chart.layers.len());
+        });
+
+        let raw_avatar_png = make_png_bytes(256, 256, 7);
+        let decoded_256 = decode_image_bytes(&raw_avatar_png).expect("decode 256x256");
+        suite.measure_batched_us("x_feed_media_avatar_downscale_us", 3, 21, 250.0, || {
+            let out =
+                downscale_center_crop_square(black_box(decoded_256.clone()), AVATAR_MAX_DIM_PX)
+                    .expect("downscaled");
+            black_box(out.width);
+        });
     }
 
-    let stage_center = |h: &WidgetHarness| -> LogicalPoint {
-        let r = h.rect_of(widget_ref(h, &pane_id).view().list_stage());
-        LogicalPoint::new(
-            px(r.origin.x.value() + r.size.width.value() * 0.5),
-            px(r.origin.y.value() + r.size.height.value() * 0.5),
-        )
-    };
+    let vp_pos = viewport_center(&harness, &pane_id);
+    harness.wheel_px(
+        vp_pos.x.value(),
+        vp_pos.y.value(),
+        0.0,
+        24.0,
+        Modifiers::empty(),
+    );
+    harness.pump_until_idle(60);
 
-    let mut scroll_down = true;
-    suite.measure_us("x_feed_scroll_500_frame_us", 3, 21, 750.0, || {
-        let pos = stage_center(&harness);
-        let before_y = widget_ref(&harness, &pane_id).view().scroll_y();
-        if before_y <= 300.0 {
-            scroll_down = true;
-        } else if before_y >= 2_400.0 {
-            scroll_down = false;
-        }
-        let dy = if scroll_down { 240.0 } else { -240.0 };
+    let mut sub_dir = false;
+    suite.measure_us(
+        "x_feed_scroll_sub_row_motion_frame_us",
+        3,
+        21,
+        300.0,
+        || {
+            sub_dir = !sub_dir;
+            let dy = if sub_dir { 4.0 } else { -4.0 };
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::Scroll {
+                    position: vp_pos,
+                    delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                    phase: ScrollPhase::Update,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(!out.did_layout && !out.did_paint);
+            black_box(out.did_paint);
+        },
+    );
+
+    let mut cross_step = 0usize;
+    suite.measure_us("x_feed_scroll_cross_row_frame_us", 3, 21, 1_800.0, || {
+        let before_y = widget_ref(&harness, &pane_id).scroll_y();
+        let dy = if (cross_step / 6).is_multiple_of(2) {
+            240.0
+        } else {
+            -240.0
+        };
+        cross_step += 1;
         harness.headless.inject_input(
             harness.win,
             InputKind::Scroll {
-                position: pos,
+                position: vp_pos,
                 delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
                 phase: ScrollPhase::Update,
                 modifiers: Modifiers::empty(),
             },
         );
         let out = harness.pump_frame(16.6);
-        let after_y = widget_ref(&harness, &pane_id).view().scroll_y();
-        assert!(out.did_paint, "x_feed_scroll_500_frame_us did not paint");
-        assert!(
-            (after_y - before_y).abs() > 1.0,
-            "x_feed_scroll_500_frame_us did not scroll: before={before_y} after={after_y} dy={dy}"
-        );
+        let after_y = widget_ref(&harness, &pane_id).scroll_y();
+        assert!((after_y - before_y).abs() > 1.0);
         black_box(out.did_layout);
     });
+    harness.pump_until_idle(60);
 
-    if widget_ref(&harness, &pane_id).view().scroll_y() > 0.0 {
-        let pill = widget_ref(&harness, &pane_id).view().jump_pill_node();
-        if widget_ref(&harness, &pane_id).view().jump_pill_visible() {
-            harness.click_node(pill);
-        } else {
-            let pos = stage_center(&harness);
-            harness.wheel_px(
-                pos.x.value(),
-                pos.y.value(),
-                0.0,
-                -5_000.0,
-                Modifiers::empty(),
-            );
+    harness.wheel_px(
+        vp_pos.x.value(),
+        vp_pos.y.value(),
+        0.0,
+        400.0,
+        Modifiers::empty(),
+    );
+    harness.pump_until_idle(60);
+    let mut live_seq = 0u64;
+    suite.measure_probe_us("x_feed_live_prepend_anchor_frame_us", 1_500.0, || {
+        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+        let mut samples = Vec::with_capacity(iters);
+        for round in 0..(2 + iters) {
+            live_seq += 1;
+            let live_post = XPost {
+                content: XPostContent {
+                    post_id: 900_000 + live_seq,
+                    timestamp_ms: ts(clock.now_ms().as_i64() + (live_seq as i64) * 1_000),
+                    x_user_id: profiles[0].x_user_id,
+                    text_segments: vec![XTextSegment {
+                        text: format_smolstr!("Live anchor bench $BTC dispatch #{live_seq}"),
+                        url: None,
+                    }],
+                    media: Vec::new(),
+                },
+                edit_root_id: 0,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 0,
+                reference: None,
+            };
+            {
+                let st = hub.state.read();
+                for prod in &st.x_producers {
+                    let _ = prod.try_push(XFeedEvent::Post {
+                        post: live_post.clone(),
+                        profiles: vec![profiles[0].clone()],
+                    });
+                }
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            let t0 = Instant::now();
+            let out = harness.pump_frame(16.6);
+            let elapsed = t0.elapsed();
+            black_box(out.did_paint);
+            if round >= 2 {
+                samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+            }
+            clock.advance_ms(2_000);
+            harness.pump_until_idle(140);
         }
-        harness.pump_until_idle(180);
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
+
+    let jump_btn = widget_ref(&harness, &pane_id)
+        .view()
+        .expect("view")
+        .jump_pill_node();
+    if harness.rect_of(jump_btn).size.width.value() > 0.0 {
+        harness.click_node(jump_btn);
+        harness.pump_until_idle(60);
     }
 
-    let mut live_id = 50_000_u64;
-    let live_iters = if cfg!(debug_assertions) { 3 } else { 15 };
-    suite.measure_probe_us("x_feed_live_post_vip_keyword_frame_us", 1_500.0, || {
-        let mut samples = Vec::with_capacity(live_iters);
-        for round in 0..(2 + live_iters) {
-            live_id += 1;
-            let t = clock.advance_ms(1_000);
-            let post = XPost {
-                content: XPostContent {
-                    post_id: live_id,
-                    timestamp_ms: t,
-                    x_user_id: 1,
-                    text_segments: vec![XTextSegment {
-                        text: format_smolstr!("VIP CPI live #{live_id}"),
-                        url: None,
-                    }],
-                    media: Vec::new(),
-                },
-                edit_root_id: live_id,
-                is_self_thread: false,
-                is_backfill: false,
-                stage: 1,
-                reference: None,
-            };
-            {
-                let st = hub.state.read();
-                for prod in &st.x_producers {
-                    let _ = prod.try_push(XFeedEvent::Post {
-                        post: post.clone(),
-                        profiles: Vec::new(),
-                    });
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-            let t0 = Instant::now();
-            let out = harness.pump_frame(16.6);
-            let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-            black_box(out.did_paint);
-            if round >= 2 {
-                samples.push(us);
-            }
-            harness.pump_until_idle(180);
-        }
-        samples.sort_by(f64::total_cmp);
-        samples[samples.len() / 2]
-    });
-
-    let pause_btn = widget_ref(&harness, &pane_id)
-        .view()
-        .toolbar()
-        .pause_button_node();
-    harness.click_node(pause_btn);
-    harness.pump_until_idle(180);
-    suite.measure_probe_us("x_feed_frozen_live_post_hud_only_us", 1_200.0, || {
-        let mut samples = Vec::with_capacity(live_iters);
-        for round in 0..(2 + live_iters) {
-            live_id += 1;
-            let t = clock.advance_ms(1_000);
-            let post = XPost {
-                content: XPostContent {
-                    post_id: live_id,
-                    timestamp_ms: t,
-                    x_user_id: 2,
-                    text_segments: vec![XTextSegment {
-                        text: format_smolstr!("Frozen live #{live_id}"),
-                        url: None,
-                    }],
-                    media: Vec::new(),
-                },
-                edit_root_id: live_id,
-                is_self_thread: false,
-                is_backfill: false,
-                stage: 1,
-                reference: None,
-            };
-            {
-                let st = hub.state.read();
-                for prod in &st.x_producers {
-                    let _ = prod.try_push(XFeedEvent::Post {
-                        post: post.clone(),
-                        profiles: Vec::new(),
-                    });
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-            let t0 = Instant::now();
-            let out = harness.pump_frame(16.6);
-            let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-            black_box(out.did_paint);
-            if round >= 2 {
-                samples.push(us);
-            }
-        }
-        samples.sort_by(f64::total_cmp);
-        samples[samples.len() / 2]
-    });
-    harness.click_node(pause_btn);
-    harness.pump_until_idle(180);
-
-    let mut rel_tick_seq = 70_000_u64;
-    suite.measure_probe_us("x_feed_1hz_relative_time_tick_us", 600.0, || {
-        assert!(!widget_ref(&harness, &pane_id).is_frozen());
-        rel_tick_seq += 1;
-        let anchor_ts = clock.now_ms().as_i64() + 1_000;
-        let post = XPost {
-            content: XPostContent {
-                post_id: rel_tick_seq,
-                timestamp_ms: ts(anchor_ts),
-                x_user_id: 1,
-                text_segments: vec![XTextSegment {
-                    text: format_smolstr!("RelTick #{rel_tick_seq}: fresh macro pulse"),
-                    url: None,
-                }],
-                media: Vec::new(),
+    let hover_targets = visible_row_points(&harness, &pane_id);
+    assert!(hover_targets.len() >= 2);
+    let mut hover_idx = 0usize;
+    suite.measure_us("x_feed_row_hover_frame_us", 3, 21, 300.0, || {
+        let pos = hover_targets[hover_idx % hover_targets.len()];
+        hover_idx += 1;
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: pos,
+                modifiers: Modifiers::empty(),
             },
-            edit_root_id: rel_tick_seq,
-            is_self_thread: false,
-            is_backfill: false,
-            stage: 1,
-            reference: None,
-        };
-        {
-            let st = hub.state.read();
-            for prod in &st.x_producers {
-                let _ = prod.try_push(XFeedEvent::Post {
-                    post: post.clone(),
-                    profiles: Vec::new(),
-                });
-            }
-        }
-        harness.pump_until(Duration::from_secs(2), |h| {
-            widget_ref(h, &pane_id)
-                .engine()
-                .post(rel_tick_seq)
-                .is_some()
-        });
-        clock.set_i64(anchor_ts + 12_000);
-        harness.pump_until_idle(180);
-
-        let (warmup, iters) = if cfg!(debug_assertions) {
-            (1usize, 3usize)
-        } else {
-            (3usize, 21usize)
-        };
-        let mut samples = Vec::with_capacity(iters);
-        for step in 1..=(warmup + iters) {
-            let offset_sec = 12 + step as i64;
-            clock.set_i64(anchor_ts + offset_sec * 1_000);
-            let updates_before = x_feed_render_counters().relative_time_paint_updates;
-            let t0 = Instant::now();
-            let out = harness.pump_frame(16.6);
-            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-            let updates_after = x_feed_render_counters().relative_time_paint_updates;
-            assert!(
-                !out.did_layout,
-                "x_feed_1hz_relative_time_tick_us triggered layout"
-            );
-            assert!(
-                out.did_paint,
-                "x_feed_1hz_relative_time_tick_us did not paint"
-            );
-            assert!(
-                updates_after > updates_before,
-                "x_feed_1hz_relative_time_tick_us did not update relative timestamps"
-            );
-            black_box(out.did_paint);
-            if step > warmup {
-                samples.push(elapsed_us);
-            }
-        }
-        samples.sort_by(f64::total_cmp);
-        samples[samples.len() / 2]
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(!out.did_layout && !out.did_paint);
+        black_box(out.did_paint);
     });
-    harness.pump_until_idle(180);
 
-    let mut media_seq = 80_000_u64;
-    suite.measure_probe_us("x_feed_media_ready_swap_frame_us", 1_200.0, || {
-        let mut samples = Vec::with_capacity(live_iters);
-        for round in 0..(2 + live_iters) {
-            media_seq += 1;
-            let url = format_smolstr!("https://pbs.twimg.com/media/bench_{media_seq}.png");
-            media_store.arm();
-            hub.state
-                .write()
-                .media
-                .insert(url.clone(), png_bytes.clone());
-            let t = clock.advance_ms(1_000);
-            let post = XPost {
-                content: XPostContent {
-                    post_id: media_seq,
-                    timestamp_ms: t,
-                    x_user_id: 1,
-                    text_segments: vec![XTextSegment {
-                        text: format_smolstr!("Media swap #{media_seq}"),
-                        url: None,
-                    }],
-                    media: vec![XMedia::Image {
-                        image_url: url,
-                        width: 800,
-                        height: 600,
-                    }],
-                },
-                edit_root_id: media_seq,
-                is_self_thread: false,
-                is_backfill: false,
-                stage: 1,
-                reference: None,
-            };
-            {
-                let st = hub.state.read();
-                for prod in &st.x_producers {
-                    let _ = prod.try_push(XFeedEvent::Post {
-                        post: post.clone(),
-                        profiles: Vec::new(),
-                    });
-                }
-            }
-            let wait_start = Instant::now();
-            while !media_store.fetch_started.load(Ordering::Acquire) {
-                harness.pump_frame(16.6);
-                if wait_start.elapsed() > Duration::from_secs(3) {
-                    panic!("timed out waiting for active media fetch to start");
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let swaps_before = x_feed_render_counters().media_swaps;
-            media_store.release();
-            let finish_wait = Instant::now();
-            while !media_store.fetch_finished.load(Ordering::Acquire) {
-                if finish_wait.elapsed() > Duration::from_secs(2) {
-                    panic!("timed out waiting for gated media fetch release");
-                }
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            std::thread::sleep(Duration::from_millis(5));
+    let filter_btn = widget_ref(&harness, &pane_id)
+        .toolbar()
+        .expect("tb")
+        .filter_trigger_node();
+    let f_pos = node_center(&harness, filter_btn);
+    suite.measure_probe_us("x_feed_toolbar_filter_popover_frame_us", 1_200.0, || {
+        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+        let mut samples = Vec::with_capacity(iters);
+        for round in 0..(2 + iters) {
+            inject_primary_click(&mut harness, f_pos);
             let t0 = Instant::now();
             let out = harness.pump_frame(16.6);
-            let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-            black_box(out.did_paint);
-            let swaps_after = x_feed_render_counters().media_swaps;
-            assert!(
-                swaps_after > swaps_before,
-                "timed frame did not drain MediaUpdate::Ready (before={swaps_before}, after={swaps_after})"
+            let elapsed = t0.elapsed();
+            assert!(out.did_paint);
+            assert_eq!(
+                widget_ref(&harness, &pane_id)
+                    .toolbar()
+                    .expect("tb")
+                    .active_popover_kind(),
+                Some(ToolbarPopoverKind::Filter)
             );
             if round >= 2 {
-                samples.push(us);
+                samples.push(elapsed.as_secs_f64() * 1_000_000.0);
             }
-            harness.pump_until_idle(180);
+            harness.key_tap(KeyCode::Escape, Modifiers::empty());
+            harness.pump_until_idle(30);
         }
         samples.sort_by(f64::total_cmp);
         samples[samples.len() / 2]
     });
 
-    let view_btn = widget_ref(&harness, &pane_id)
-        .view()
+    let market_btn = widget_ref(&harness, &pane_id)
         .toolbar()
-        .view_button_node();
-    harness.click_node(view_btn);
-    harness.pump_until_idle(180);
-    let vpop = widget_ref(&harness, &pane_id)
-        .view()
-        .active_popup_root()
-        .expect("vpop");
-    let wire_node = harness
-        .dom_nodes()
-        .into_iter()
-        .find(|n| {
-            n.visible && n.text.as_deref().is_some_and(|t| t == "Wire") && {
-                let mut cur = Some(n.id);
-                let mut inside = false;
-                while let Some(c) = cur {
-                    if c == vpop {
-                        inside = true;
-                        break;
-                    }
-                    cur = harness.window().parent(c);
-                }
-                inside
-            }
-        })
-        .expect("wire option");
-    let cards_node = harness
-        .dom_nodes()
-        .into_iter()
-        .find(|n| {
-            n.visible && n.text.as_deref().is_some_and(|t| t == "Cards") && {
-                let mut cur = Some(n.id);
-                let mut inside = false;
-                while let Some(c) = cur {
-                    if c == vpop {
-                        inside = true;
-                        break;
-                    }
-                    cur = harness.window().parent(c);
-                }
-                inside
-            }
-        })
-        .expect("cards option");
-    let wire_rect = harness.rect_of(wire_node.id);
-    let cards_rect = harness.rect_of(cards_node.id);
-    let mut mode_step = 0usize;
-    suite.measure_us(
-        "x_feed_layout_mode_toggle_card_wire_us",
-        2,
-        13,
-        2_200.0,
+        .expect("tb")
+        .market_trigger_node();
+    harness.click_node(market_btn);
+    harness.pump_until_idle(40);
+    let market_pop = widget_ref(&harness, &pane_id)
+        .toolbar()
+        .expect("tb")
+        .active_popover_panel()
+        .expect("market popover");
+    let move_up_pos = {
+        let node = harness
+            .dom_nodes()
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label
+                        .as_deref()
+                        .is_some_and(|l| l.starts_with("Move up OKX"))
+            })
+            .expect("Move up OKX button")
+            .id;
+        let _ = market_pop;
+        node_center(&harness, node)
+    };
+    suite.measure_probe_us(
+        "x_feed_toolbar_market_popover_reorder_frame_us",
+        1_500.0,
         || {
-            mode_step += 1;
-            let r = if mode_step.is_multiple_of(2) {
-                cards_rect
-            } else {
-                wire_rect
-            };
-            harness.click(
-                r.origin.x.value() + r.size.width.value() * 0.5,
-                r.origin.y.value() + r.size.height.value() * 0.5,
-            );
-            let out = harness.pump_frame(16.6);
-            black_box(out.did_layout);
+            let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+            let mut samples = Vec::with_capacity(iters);
+            for round in 0..(2 + iters) {
+                inject_primary_click(&mut harness, move_up_pos);
+                let t0 = Instant::now();
+                let out = harness.pump_frame(16.6);
+                let elapsed = t0.elapsed();
+                black_box(out.did_paint);
+                if round >= 2 {
+                    samples.push(elapsed.as_secs_f64() * 1_000_000.0);
+                }
+                harness.pump_until_idle(30);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[samples.len() / 2]
         },
     );
-    harness.click(
-        cards_rect.origin.x.value() + cards_rect.size.width.value() * 0.5,
-        cards_rect.origin.y.value() + cards_rect.size.height.value() * 0.5,
-    );
-    harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
-    harness.pump_until_idle(180);
+    harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    harness.pump_until_idle(40);
 
-    let mut tr_seq = 90_000_u64;
-    suite.measure_probe_us("x_feed_translation_ready_frame_us", 1_500.0, || {
-        let mut samples = Vec::with_capacity(live_iters);
-        for round in 0..(2 + live_iters) {
-            tr_seq += 1;
-            let t = clock.advance_ms(1_000);
-            let post = XPost {
-                content: XPostContent {
-                    post_id: tr_seq,
-                    timestamp_ms: t,
-                    x_user_id: 1,
-                    text_segments: vec![XTextSegment {
-                        text: format_smolstr!("比特币行情快讯 #{tr_seq}"),
-                        url: None,
-                    }],
-                    media: Vec::new(),
-                },
-                edit_root_id: tr_seq,
-                is_self_thread: false,
-                is_backfill: false,
-                stage: 1,
-                reference: None,
-            };
-            {
-                let st = hub.state.read();
-                for prod in &st.x_producers {
-                    let _ = prod.try_push(XFeedEvent::Post {
-                        post: post.clone(),
-                        profiles: Vec::new(),
-                    });
-                }
-            }
-            harness.pump_until(Duration::from_secs(2), |h| {
-                widget_ref(h, &pane_id).engine().post(tr_seq).is_some()
-            });
-            let slot0_root = widget_ref(&harness, &pane_id).view().slot_pool().slots()[0].root();
-            if let Some(tr_btn) = harness.dom_nodes().into_iter().find(|n| {
-                n.visible && n.a11y_label.as_deref() == Some("Translate") && {
-                    let mut cur = Some(n.id);
-                    let mut inside = false;
-                    while let Some(c) = cur {
-                        if c == slot0_root {
-                            inside = true;
-                            break;
-                        }
-                        cur = harness.window().parent(c);
-                    }
-                    inside
-                }
-            }) {
-                harness.click(
-                    tr_btn.x + tr_btn.width * 0.5,
-                    tr_btn.y + tr_btn.height * 0.5,
-                );
-            }
-            std::thread::sleep(Duration::from_millis(4));
+    let first_row_pos = visible_row_points(&harness, &pane_id)[0];
+    suite.measure_probe_us("x_feed_detail_inspector_open_frame_us", 1_500.0, || {
+        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+        let mut samples = Vec::with_capacity(iters);
+        for round in 0..(2 + iters) {
+            inject_primary_click(&mut harness, first_row_pos);
             let t0 = Instant::now();
             let out = harness.pump_frame(16.6);
-            let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-            black_box(out.did_paint);
+            let elapsed = t0.elapsed();
+            assert!(out.did_paint);
+            assert_eq!(
+                widget_ref(&harness, &pane_id).presentation(),
+                InspectorPresentation::Docked
+            );
             if round >= 2 {
-                samples.push(us);
+                samples.push(elapsed.as_secs_f64() * 1_000_000.0);
             }
-            harness.pump_until_idle(180);
+            harness.key_tap(KeyCode::Escape, Modifiers::empty());
+            harness.pump_until_idle(40);
         }
         samples.sort_by(f64::total_cmp);
         samples[samples.len() / 2]
     });
 
-    {
-        let tr_i18n = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
-        let cfg = AlertConfig {
-            sound_enabled: true,
-            toast_enabled: true,
-            scope: AlertScope::AllMatched,
-        };
-        let mut alert_engine = AlertEngine::new();
-        alert_engine.seed_baseline(std::iter::empty());
-        let mut burst_id = 1_000_000_u64;
-        suite.measure_batched_us("x_feed_alert_evaluate_burst_us", 5, 31, 25.0, || {
-            let mut batch = Vec::with_capacity(8);
-            for i in 0..8_u64 {
-                burst_id += 1;
-                batch.push(AlertCandidate {
-                    post_id: burst_id,
-                    edit_root_id: burst_id,
-                    author_handle: SmolStr::new_static("trader_1"),
-                    is_vip: i == 3,
-                    has_keyword_hit: i == 5,
-                });
-            }
-            let out = alert_engine.evaluate_live(
-                black_box(&batch),
-                &cfg,
-                black_box((burst_id as i64) * 3_000),
-                &tr_i18n,
+    let acc_btn = widget_ref(&harness, &pane_id)
+        .toolbar()
+        .expect("tb")
+        .accounts_btn_node();
+    let acc_pos = node_center(&harness, acc_btn);
+    suite.measure_probe_us("x_feed_accounts_modal_open_frame_us", 1_500.0, || {
+        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+        let mut samples = Vec::with_capacity(iters);
+        for round in 0..(2 + iters) {
+            inject_primary_click(&mut harness, acc_pos);
+            let t0 = Instant::now();
+            let out = harness.pump_frame(16.6);
+            let elapsed = t0.elapsed();
+            assert!(out.did_paint);
+            assert!(
+                widget_ref(&harness, &pane_id)
+                    .accounts_modal_panel()
+                    .is_some()
             );
-            black_box(out.triggered_count);
-        });
-    }
-
-    {
-        let (target_root, target_ts, target_uid) = {
-            let w = widget_ref(&harness, &pane_id);
-            let row0_id = w.engine().visible_rows[0].tweet_id;
-            let row0 = &w.engine().posts_by_id[&row0_id];
-            (
-                row0.edit_root_id,
-                ts(row0.raw.timestamp),
-                row0.outer_user_id,
-            )
-        };
-        let mut edit_seq = 200_000_u64;
-        suite.measure_probe_us("x_feed_edit_in_place_frame_us", 1_500.0, || {
-            let mut samples = Vec::with_capacity(live_iters);
-            for round in 0..(2 + live_iters) {
-                edit_seq += 1;
-                let post = XPost {
-                    content: XPostContent {
-                        post_id: edit_seq,
-                        timestamp_ms: target_ts,
-                        x_user_id: target_uid,
-                        text_segments: vec![XTextSegment {
-                            text: format_smolstr!("Edited live pulse #{edit_seq}"),
-                            url: None,
-                        }],
-                        media: Vec::new(),
-                    },
-                    edit_root_id: target_root,
-                    is_self_thread: false,
-                    is_backfill: false,
-                    stage: 1,
-                    reference: None,
-                };
-                {
-                    let st = hub.state.read();
-                    for prod in &st.x_producers {
-                        let _ = prod.try_push(XFeedEvent::Post {
-                            post: post.clone(),
-                            profiles: Vec::new(),
-                        });
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(2));
-                reset_x_feed_render_counters();
-                let t0 = Instant::now();
-                let out = harness.pump_frame(16.6);
-                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-                assert!(out.did_paint);
-                assert_eq!(x_feed_render_counters().slot_pool_rebuilds, 0);
-                if round >= 2 {
-                    samples.push(us);
-                }
-                harness.pump_until_idle(180);
+            if round >= 2 {
+                samples.push(elapsed.as_secs_f64() * 1_000_000.0);
             }
-            samples.sort_by(f64::total_cmp);
-            samples[samples.len() / 2]
-        });
-    }
-
-    {
-        let mut bf_seq = 300_000_u64;
-        suite.measure_probe_us("x_feed_backfill_20_silent_frame_us", 2_000.0, || {
-            let mut samples = Vec::with_capacity(live_iters);
-            for round in 0..(2 + live_iters) {
-                let flash_before = widget_ref(&harness, &pane_id).flash().triggers_total();
-                let base_ts = clock.advance_ms(1_000).as_i64() - 500;
-                for i in 0..20_u64 {
-                    bf_seq += 1;
-                    let post = XPost {
-                        content: XPostContent {
-                            post_id: bf_seq,
-                            timestamp_ms: ts(base_ts + i as i64),
-                            x_user_id: 1,
-                            text_segments: vec![XTextSegment {
-                                text: format_smolstr!("VIP CPI backfill #{bf_seq}"),
-                                url: None,
-                            }],
-                            media: Vec::new(),
-                        },
-                        edit_root_id: bf_seq,
-                        is_self_thread: false,
-                        is_backfill: true,
-                        stage: 1,
-                        reference: None,
-                    };
-                    let st = hub.state.read();
-                    for prod in &st.x_producers {
-                        let _ = prod.try_push(XFeedEvent::Post {
-                            post: post.clone(),
-                            profiles: Vec::new(),
-                        });
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(2));
-                let t0 = Instant::now();
-                let out = harness.pump_frame(16.6);
-                let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-                assert!(out.did_paint);
-                assert!(
-                    widget_ref(&harness, &pane_id)
-                        .engine()
-                        .pending_unread
-                        .is_empty()
-                );
-                assert_eq!(
-                    widget_ref(&harness, &pane_id).flash().triggers_total(),
-                    flash_before
-                );
-                if round >= 2 {
-                    samples.push(us);
-                }
-                harness.pump_until_idle(180);
-            }
-            samples.sort_by(f64::total_cmp);
-            samples[samples.len() / 2]
-        });
-    }
+            harness.key_tap(KeyCode::Escape, Modifiers::empty());
+            harness.pump_until_idle(40);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
 
     suite.finish();
 }

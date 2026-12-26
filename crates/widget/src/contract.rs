@@ -14,7 +14,7 @@ use crate::{
     descriptor::WidgetDescriptor,
     follow::{FollowMissingTabPolicy, FollowOutcome},
     identity::{WidgetId, WidgetInstanceId},
-    persistence::{PaneContentSpec, PaneId, VersionedWidgetConfig, WidgetConfig},
+    persistence::{FollowGroup, PaneContentSpec, PaneId, VersionedWidgetConfig, WidgetConfig},
     services::{VenueHostRequest, WidgetHost},
     status::{WidgetStatusState, WidgetSurface},
     warm_cache::WarmPayload,
@@ -89,11 +89,16 @@ pub struct WidgetContext<'a> {
     pub missing_tab_policy: FollowMissingTabPolicy,
     pub detach_sink: DetachDragSink,
     pub visible: bool,
+    pub follow_group: Option<FollowGroup>,
 }
 
 impl<'a> WidgetContext<'a> {
     pub const fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub const fn follow_group(&self) -> Option<FollowGroup> {
+        self.follow_group
     }
 
     pub fn set_status(&mut self, state: WidgetStatusState, has_content: bool) {

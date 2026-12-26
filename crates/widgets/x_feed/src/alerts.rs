@@ -1,211 +1,245 @@
 use std::collections::VecDeque;
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use i18n::{t, translate::Translate};
-use smol_str::SmolStr;
+use kytrix_model::domains::XUserProfile;
+use smol_str::{SmolStr, format_smolstr};
 use ui::controls::feedback::{ToastItem, ToastTone};
 
-use crate::{
-    config::{AlertConfig, AlertScope},
-    sound::{XFeedSoundThrottle, XFeedTone},
-};
+use crate::{config::XFeedConfig, engine::IndexedPost};
 
-pub const MAX_DEDUP: usize = 2_048;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AlertCandidate {
-    pub post_id: u64,
-    pub edit_root_id: u64,
-    pub author_handle: SmolStr,
-    pub is_vip: bool,
-    pub has_keyword_hit: bool,
-}
+pub const MAX_ALERT_SEEN_IDS: usize = 4_096;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct AlertEvaluationOutput {
+pub struct XFeedAlertBatch {
+    pub play_normal_sound: bool,
+    pub play_priority_sound: bool,
     pub toast: Option<ToastItem>,
-    pub chime: Option<XFeedTone>,
-    pub triggered_count: usize,
-    pub priority_count: usize,
+    pub flash_post_ids: Vec<u64>,
 }
 
-#[derive(Clone, Debug)]
-struct TriggeredPost {
-    author_handle: SmolStr,
-    is_priority: bool,
-}
-
-pub struct AlertEngine {
-    initialized: bool,
+#[derive(Default)]
+pub struct XFeedAlertEngine {
     seen_ids: AHashSet<u64>,
     seen_order: VecDeque<u64>,
-    sound_throttle: XFeedSoundThrottle,
 }
 
-impl Default for AlertEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AlertEngine {
+impl XFeedAlertEngine {
     pub fn new() -> Self {
-        Self {
-            initialized: false,
-            seen_ids: AHashSet::with_capacity(MAX_DEDUP),
-            seen_order: VecDeque::with_capacity(MAX_DEDUP),
-            sound_throttle: XFeedSoundThrottle::new(),
-        }
+        Self::default()
     }
 
-    pub const fn is_initialized(&self) -> bool {
-        self.initialized
+    pub fn reset(&mut self) {
+        self.seen_ids.clear();
+        self.seen_order.clear();
     }
 
-    pub fn dedup_len(&self) -> usize {
+    pub fn seen_len(&self) -> usize {
         self.seen_ids.len()
     }
 
-    pub fn mark_reconnecting(&mut self) {
-        self.initialized = false;
+    pub fn is_seen(&self, post_id: u64) -> bool {
+        self.seen_ids.contains(&post_id)
     }
 
-    pub fn reset_all(&mut self) {
-        self.initialized = false;
-        self.seen_ids.clear();
-        self.seen_order.clear();
-        self.sound_throttle.reset();
-    }
-
-    pub fn seed_baseline<I: IntoIterator<Item = u64>>(&mut self, edit_root_ids: I) {
-        for edit_root_id in edit_root_ids {
-            self.insert_dedup(edit_root_id);
+    pub fn seed_baseline(&mut self, post_ids: impl IntoIterator<Item = u64>) {
+        for id in post_ids {
+            self.record_seen(id);
         }
-        self.initialized = true;
     }
 
-    pub fn record_silent(&mut self, edit_root_id: u64) {
-        self.insert_dedup(edit_root_id);
-    }
-
-    pub fn evaluate_live(
+    pub fn evaluate_live_batch(
         &mut self,
-        candidates: &[AlertCandidate],
-        config: &AlertConfig,
-        now_ms: i64,
-        translate: &Translate,
-    ) -> AlertEvaluationOutput {
-        if !self.initialized {
-            for candidate in candidates {
-                let key = if candidate.edit_root_id != 0 {
-                    candidate.edit_root_id
-                } else {
-                    candidate.post_id
-                };
-                self.insert_dedup(key);
-            }
-            self.initialized = true;
-            return AlertEvaluationOutput::default();
+        posts: &[&IndexedPost],
+        profiles: &AHashMap<u64, XUserProfile>,
+        config: &XFeedConfig,
+        tr: &Translate,
+    ) -> XFeedAlertBatch {
+        if posts.is_empty() {
+            return XFeedAlertBatch::default();
         }
 
-        if candidates.is_empty() {
-            return AlertEvaluationOutput::default();
-        }
+        let mut flash_post_ids = Vec::new();
+        let mut normal_count = 0usize;
+        let mut priority_count = 0usize;
+        let mut lead_author: Option<SmolStr> = None;
+        let mut lead_preview: Option<SmolStr> = None;
+        let mut lead_is_priority = false;
 
-        let mut triggered: Vec<TriggeredPost> = Vec::new();
-        for candidate in candidates {
-            let key = if candidate.edit_root_id != 0 {
-                candidate.edit_root_id
-            } else {
-                candidate.post_id
-            };
-            if !self.insert_dedup(key) {
+        for &post in posts {
+            if post.canonical_id == 0 {
                 continue;
             }
-            let is_priority = candidate.is_vip || candidate.has_keyword_hit;
-            let in_scope = match config.scope {
-                AlertScope::Off => false,
-                AlertScope::VipAndKeywordOnly => is_priority,
-                AlertScope::AllMatched => true,
-            };
-            if in_scope {
-                triggered.push(TriggeredPost {
-                    author_handle: candidate.author_handle.clone(),
-                    is_priority,
-                });
+            if post.raw.is_backfill {
+                self.record_seen(post.canonical_id);
+                continue;
+            }
+            if !self.record_seen(post.canonical_id) {
+                continue;
+            }
+            if is_muted(post, config) {
+                continue;
+            }
+            if !config.filter.show_reposts && post.is_repost {
+                continue;
+            }
+            if !config.filter.show_quotes && post.has_quote {
+                continue;
+            }
+            if config.filter.media_only && !post.has_media {
+                continue;
+            }
+
+            let priority = is_priority(post, config);
+            if config.filter.priority_only && !priority {
+                continue;
+            }
+
+            if priority {
+                priority_count += 1;
+            } else {
+                normal_count += 1;
+            }
+            flash_post_ids.push(post.canonical_id);
+
+            if lead_author.is_none() || (priority && !lead_is_priority) {
+                lead_author = Some(author_label(post.author_user_id, profiles));
+                lead_preview = Some(body_preview(post));
+                lead_is_priority = priority;
             }
         }
 
-        if triggered.is_empty() {
-            return AlertEvaluationOutput::default();
+        let total_matched = normal_count + priority_count;
+        if total_matched == 0 {
+            return XFeedAlertBatch::default();
         }
 
-        let priority_count = triggered.iter().filter(|item| item.is_priority).count();
-        let top_idx = triggered
-            .iter()
-            .position(|item| item.is_priority)
-            .unwrap_or(0);
-        if top_idx > 0 {
-            triggered.swap(0, top_idx);
-        }
+        let play_priority_sound = config.alerts.sound_enabled && priority_count > 0;
+        let play_normal_sound =
+            config.alerts.sound_enabled && !config.alerts.priority_sound_only && normal_count > 0;
 
-        let desired_tone = if priority_count > 0 {
-            XFeedTone::Priority
+        let toast = if config.alerts.toast_enabled {
+            Some(build_coalesced_toast(
+                total_matched,
+                priority_count > 0,
+                lead_author.unwrap_or_else(|| SmolStr::new_static("X")),
+                lead_preview,
+                tr,
+            ))
         } else {
-            XFeedTone::Normal
+            None
         };
-        let chime = (config.sound_enabled && self.sound_throttle.allows_ms(desired_tone, now_ms))
-            .then_some(desired_tone);
 
-        let toast = config
-            .toast_enabled
-            .then(|| build_toast(&triggered, translate));
-
-        AlertEvaluationOutput {
+        XFeedAlertBatch {
+            play_normal_sound,
+            play_priority_sound,
             toast,
-            chime,
-            triggered_count: triggered.len(),
-            priority_count,
+            flash_post_ids,
         }
     }
 
-    fn insert_dedup(&mut self, edit_root_id: u64) -> bool {
-        if !self.seen_ids.insert(edit_root_id) {
+    fn record_seen(&mut self, post_id: u64) -> bool {
+        if post_id == 0 || self.seen_ids.contains(&post_id) {
             return false;
         }
-        self.seen_order.push_back(edit_root_id);
-        while self.seen_ids.len() > MAX_DEDUP {
+        while self.seen_ids.len() >= MAX_ALERT_SEEN_IDS {
             if let Some(evicted) = self.seen_order.pop_front() {
                 self.seen_ids.remove(&evicted);
             } else {
                 break;
             }
         }
+        self.seen_ids.insert(post_id);
+        self.seen_order.push_back(post_id);
         true
     }
 }
 
-fn build_toast(triggered: &[TriggeredPost], translate: &Translate) -> ToastItem {
-    let top = &triggered[0];
-    let tone = if top.is_priority {
+fn is_priority(post: &IndexedPost, config: &XFeedConfig) -> bool {
+    config.is_priority_user(post.author_user_id)
+        || post
+            .reposter_user_id
+            .is_some_and(|id| config.is_priority_user(id))
+        || config
+            .filter
+            .highlight_keywords
+            .iter()
+            .any(|kw| !kw.is_empty() && post.search_haystack_lower.contains(kw.as_str()))
+}
+
+fn is_muted(post: &IndexedPost, config: &XFeedConfig) -> bool {
+    config.is_muted_user(post.author_user_id)
+        || post
+            .reposter_user_id
+            .is_some_and(|id| config.is_muted_user(id))
+        || config
+            .filter
+            .mute_keywords
+            .iter()
+            .any(|kw| !kw.is_empty() && post.search_haystack_lower.contains(kw.as_str()))
+}
+
+fn author_label(x_user_id: u64, profiles: &AHashMap<u64, XUserProfile>) -> SmolStr {
+    if let Some(prof) = profiles.get(&x_user_id) {
+        if !prof.display_name.trim().is_empty() {
+            return prof.display_name.clone();
+        }
+        if !prof.username.trim().is_empty() {
+            return format_smolstr!("@{}", prof.username.trim_start_matches('@'));
+        }
+    }
+    format_smolstr!("#{x_user_id}")
+}
+
+fn body_preview(post: &IndexedPost) -> SmolStr {
+    let raw = if !post.body_text.trim().is_empty() {
+        post.body_text.trim()
+    } else {
+        post.quote_text.as_deref().unwrap_or("").trim()
+    };
+    let end = raw.char_indices().nth(96).map_or(raw.len(), |(idx, _)| idx);
+    if end < raw.len() {
+        format_smolstr!("{}...", raw[..end].trim_end())
+    } else {
+        SmolStr::new(raw)
+    }
+}
+
+fn build_coalesced_toast(
+    total_matched: usize,
+    has_priority: bool,
+    lead_author: SmolStr,
+    lead_preview: Option<SmolStr>,
+    tr: &Translate,
+) -> ToastItem {
+    let tone = if has_priority {
         ToastTone::Warning
     } else {
         ToastTone::Info
     };
-    if triggered.len() == 1 {
-        let title = t!(
-            translate,
-            "widget.x_feed.toast_new_post",
-            author = top.author_handle
-        );
-        return ToastItem::new(tone, title);
+    let title = if total_matched == 1 {
+        if has_priority {
+            t!(
+                tr,
+                "widget.x_feed.toast_priority_post",
+                author = lead_author
+            )
+        } else {
+            t!(tr, "widget.x_feed.toast_new_post", author = lead_author)
+        }
+    } else {
+        t!(
+            tr,
+            "widget.x_feed.toast_new_posts_batch",
+            author = lead_author,
+            count = total_matched - 1
+        )
+    };
+    let mut toast = ToastItem::new(tone, title);
+    if let Some(detail) = lead_preview
+        && !detail.is_empty()
+    {
+        toast = toast.detail(detail);
     }
-    let extra = triggered.len() - 1;
-    let title = t!(
-        translate,
-        "widget.x_feed.toast_batch_posts",
-        author = top.author_handle,
-        count = extra
-    );
-    ToastItem::new(tone, title)
+    toast
 }

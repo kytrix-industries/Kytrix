@@ -102,6 +102,7 @@ define_icons! {
         List => "list", Article => "article", Sparkle => "sparkle",
         ListDashes => "list-dashes", ArrowsOutLineVertical => "arrows-out-line-vertical",
         ArrowsInLineVertical => "arrows-in-line-vertical", LineChart => "chart-line",
+        UserCircleGear => "user-circle-gear",
     }
     phosphor_fill {
         PinFill => "push-pin-simple-fill",

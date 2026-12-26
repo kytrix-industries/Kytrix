@@ -14,7 +14,10 @@ i18n.workspace = true
 jiff.workspace = true
 kytrix_model.workspace = true
 log.workspace = true
+market_model.workspace = true
+rust_decimal.workspace = true
 serde.workspace = true
+smallvec.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 time.workspace = true

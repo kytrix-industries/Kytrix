@@ -751,6 +751,7 @@ impl WorkspaceStage {
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
                 visible,
+                follow_group: pane.follow_group,
             };
             f(widget.as_any_mut(), &mut ctx)
         };
@@ -1090,6 +1091,7 @@ impl WorkspaceStage {
                         missing_tab_policy: self.missing_tab_policy,
                         detach_sink: Rc::clone(&self.detach_requests),
                         visible,
+                        follow_group: pane.follow_group,
                     };
                     let _ = widget.on_follow_instrument(&existing_sel, &mut ctx);
                 }
@@ -1323,6 +1325,7 @@ impl WorkspaceStage {
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
                 visible,
+                follow_group: pane.follow_group,
             };
             widget.detach_item(token, DetachMode::Split, &mut ctx)?
         };
@@ -1413,6 +1416,7 @@ impl WorkspaceStage {
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
                 visible: target_visible,
+                follow_group: target.follow_group,
             };
             widget.can_accept_merge(&probe, &ctx)
         };
@@ -1442,6 +1446,7 @@ impl WorkspaceStage {
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
                 visible: source_visible,
+                follow_group: pane.follow_group,
             };
             widget.detach_item(token, DetachMode::Merge, &mut ctx)
         }) else {
@@ -1479,6 +1484,7 @@ impl WorkspaceStage {
                 missing_tab_policy: self.missing_tab_policy,
                 detach_sink: Rc::clone(&self.detach_requests),
                 visible: target_visible,
+                follow_group: target.follow_group,
             };
             widget.accept_merge(payload, drop_pos, &mut ctx)
         };
@@ -2012,6 +2018,7 @@ impl WorkspaceStage {
                     missing_tab_policy: self.missing_tab_policy,
                     detach_sink: Rc::clone(&self.detach_requests),
                     visible: pane_visible,
+                    follow_group: pane.follow_group,
                 };
                 widget.can_accept_merge(&probe, &ctx)
             } else {
@@ -2946,6 +2953,7 @@ impl WorkspaceStage {
                     missing_tab_policy: self.missing_tab_policy,
                     detach_sink: Rc::clone(&self.detach_requests),
                     visible,
+                    follow_group: pane.follow_group,
                 };
                 if retry {
                     widget.retry(&mut ctx);
@@ -3055,6 +3063,7 @@ impl WorkspaceStage {
                             missing_tab_policy: self.missing_tab_policy,
                             detach_sink: Rc::clone(&self.detach_requests),
                             visible: true,
+                            follow_group: pane.follow_group,
                         };
                         widget.poll_async(&mut ctx);
                     }
@@ -3111,6 +3120,7 @@ impl WorkspaceStage {
                         missing_tab_policy: self.missing_tab_policy,
                         detach_sink: Rc::clone(&self.detach_requests),
                         visible,
+                        follow_group: pane.follow_group,
                     };
                     widget.on_theme_or_locale(&mut ctx);
                 } else {
@@ -3143,6 +3153,7 @@ impl WorkspaceStage {
                         missing_tab_policy: self.missing_tab_policy,
                         detach_sink: Rc::clone(&self.detach_requests),
                         visible: false,
+                        follow_group: pane.follow_group,
                     };
                     widget.on_theme_or_locale(&mut ctx);
                 } else {
@@ -3225,6 +3236,7 @@ impl WorkspaceStage {
                     missing_tab_policy: self.missing_tab_policy,
                     detach_sink: Rc::clone(&self.detach_requests),
                     visible: false,
+                    follow_group: pane.follow_group,
                 };
                 if let Some(payload) = widget.dehydrate(&mut ctx) {
                     warm_cache.store(WarmKey::pane(ws_id.clone(), pane_id), payload);
@@ -3281,42 +3293,41 @@ impl WorkspaceStage {
             PaneContentSpec::Widget { widget_id, .. } => Some(widget_id.as_str()),
         };
 
-        let mut outbox = WidgetOutbox::default();
-        let widget = widget_id_str
-            .and_then(|id_str| env.registry.get_by_str(id_str))
-            .map(|reg| {
-                let pane_warm =
-                    warm_cache.take(&WarmKey::pane(self.workspace_id.clone(), spec.id.clone()));
-                let payload = MountPayload {
-                    header_slot: chrome.header_slot,
-                    body_slot: surface.content_slot(),
-                    content: spec.content.clone(),
-                    pane_warm,
-                };
-                let mut ctx = WidgetContext {
-                    ui: UiContext::new(env.window, Arc::clone(&theme)),
-                    reactive: env.reactive,
-                    host: env.host,
-                    scope,
-                    pane_id: spec.id.clone(),
-                    instance_id,
-                    surface: &mut surface,
-                    outbox: &mut outbox,
-                    missing_tab_policy: self.missing_tab_policy,
-                    detach_sink: Rc::clone(&self.detach_requests),
-                    visible: true,
-                };
-                reg.mount(payload, &mut ctx)
-            });
-
-        let supports_follow = widget
-            .as_ref()
-            .is_some_and(|w| w.descriptor().instrument_role.supports_follow());
+        let registration = widget_id_str.and_then(|id_str| env.registry.get_by_str(id_str));
+        let supports_follow =
+            registration.is_some_and(|reg| reg.descriptor().instrument_role.supports_follow());
         let effective_group = if supports_follow {
             spec.follow_group
         } else {
             None
         };
+
+        let mut outbox = WidgetOutbox::default();
+        let widget = registration.map(|reg| {
+            let pane_warm =
+                warm_cache.take(&WarmKey::pane(self.workspace_id.clone(), spec.id.clone()));
+            let payload = MountPayload {
+                header_slot: chrome.header_slot,
+                body_slot: surface.content_slot(),
+                content: spec.content.clone(),
+                pane_warm,
+            };
+            let mut ctx = WidgetContext {
+                ui: UiContext::new(env.window, Arc::clone(&theme)),
+                reactive: env.reactive,
+                host: env.host,
+                scope,
+                pane_id: spec.id.clone(),
+                instance_id,
+                surface: &mut surface,
+                outbox: &mut outbox,
+                missing_tab_policy: self.missing_tab_policy,
+                detach_sink: Rc::clone(&self.detach_requests),
+                visible: true,
+                follow_group: effective_group,
+            };
+            reg.mount(payload, &mut ctx)
+        });
 
         {
             let mut ui = UiContext::new(env.window, theme);
@@ -3412,6 +3423,7 @@ impl WorkspaceStage {
                         missing_tab_policy: self.missing_tab_policy,
                         detach_sink: Rc::clone(&self.detach_requests),
                         visible,
+                        follow_group: pane.follow_group,
                     };
                     widget.on_follow_instrument(&broadcast.selection, &mut ctx)
                 };
@@ -4388,6 +4400,7 @@ fn unmount_pane_runtime(
             missing_tab_policy: FollowMissingTabPolicy::PreviewSlot,
             detach_sink: Rc::new(RefCell::new(Vec::new())),
             visible: false,
+            follow_group: pane.follow_group,
         };
         widget.unmount(&mut ctx);
     }

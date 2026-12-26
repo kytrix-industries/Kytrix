@@ -1,262 +1,153 @@
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
-    sync::{Arc, OnceLock},
+    rc::{Rc, Weak},
+    sync::Arc,
 };
 
-use bytes::Bytes;
-use smol_str::{SmolStr, format_smolstr};
+use i18n::{t, translate::Translate};
+use smol_str::SmolStr;
 use ui::{
     app::Window,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
+        feedback::Spinner,
         overlay::{ModalHandle, ModalPreset, ModalShell},
-        tooltip::Tooltip,
     },
-    event::{KeyCode, PointerButton},
+    event::KeyCode,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
-    math::{LogicalEdges, px},
-    resources::{DecodedImage, ImageContent, ImageFit, ResourceId},
-    style::VisualStyle,
-    theme::{ControlSize, TextRole, Theme},
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+    },
+    math::{LogicalEdges, clamp_f32, px},
+    resources::{ImageContent, ImageFit, ResourceId},
+    style::{LayoutStyle, VisualStyle},
+    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
-use widget::services::LanguageState;
 
 use crate::{
-    engine::{TweetMediaItem, TweetMediaKind},
-    media::{MediaCache, MediaEntry},
-    view::counters::{self, box_bg, col_g, ls, mount_box_plain, mount_text_plain, row_c},
+    media::{MediaController, MediaTier},
+    ui_types::{LightboxAction, LightboxMediaKind, LightboxState},
 };
 
-const LIGHTBOX_PLACEHOLDER_ID: ResourceId = ResourceId { 0: 0xFEFF_FFFC };
+const LIGHTBOX_MODAL_WIDTH_PX: f32 = 840.0;
+const LIGHTBOX_MIN_WIDTH_PX: f32 = 240.0;
+const LIGHTBOX_MIN_STAGE_H_PX: f32 = 160.0;
+const LIGHTBOX_MAX_STAGE_H_PX: f32 = 640.0;
+const LIGHTBOX_CHROME_RESERVE_H_PX: f32 = 148.0;
 
-fn is_activate(ev: &RoutedEvent) -> bool {
-    matches!(
-        ev,
-        RoutedEvent::Click {
-            button: PointerButton::Primary,
-            ..
-        } | RoutedEvent::KeyDown {
-            key: KeyCode::Enter | KeyCode::Space,
-            repeat: false,
-            ..
-        }
-    )
+fn ls() -> LayoutStyle {
+    LayoutStyle::default()
 }
 
-fn placeholder_content() -> ImageContent {
-    static IMG: OnceLock<Arc<DecodedImage>> = OnceLock::new();
-    let img = Arc::clone(IMG.get_or_init(|| {
-        Arc::new(DecodedImage {
-            width: 1,
-            height: 1,
-            pixels: Bytes::from_static(&[0, 0, 0, 0]),
-        })
-    }));
-    ImageContent::new(LIGHTBOX_PLACEHOLDER_ID, img).with_fit(ImageFit::Contain)
+fn col_w(gap: f32) -> LayoutStyle {
+    ls().column().gap(px(0.0), px(gap)).width_percent(1.0)
+}
+
+fn row_c(gap: f32) -> LayoutStyle {
+    ls().row().align_center().gap(px(gap), px(0.0))
+}
+
+fn mount_box_plain(ui: &mut UiContext<'_>, parent: NodeId, layout: LayoutStyle) -> NodeId {
+    ui.mount_box(parent, layout, VisualStyle::default())
+}
+
+#[derive(Clone, Debug, Default)]
+struct ActiveLightboxUrls {
+    media_url: SmolStr,
+    post_url: SmolStr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LightboxAction {
-    Prev,
-    Next,
-    Retry(SmolStr),
-    CopyUrl(SmolStr),
-    OpenUrl(SmolStr),
-    Dismissed,
+struct LightboxSyncSig {
+    post_id: u64,
+    active_index: usize,
+    total_items: usize,
+    kind: LightboxMediaKind,
+    full_url: SmolStr,
+    preview_url: SmolStr,
+    res_id: Option<ResourceId>,
+    failed: bool,
+    open_media_label: SmolStr,
 }
 
-pub struct MediaLightbox {
+pub struct XFeedLightboxDom {
     modal: ModalHandle,
-    prev_focus: Option<NodeId>,
-    tweet_url: SmolStr,
-    items: Vec<TweetMediaItem>,
-    index: usize,
-    cur_idx: Rc<Cell<usize>>,
-    image_node: NodeId,
-    status_slot: NodeId,
-    status_label: NodeId,
-    retry_btn: ButtonHandle,
+    stage_box: NodeId,
+    img_slot: NodeId,
+    img_node: Option<NodeId>,
+    loading_box: NodeId,
+    loading_text: NodeId,
+    error_box: NodeId,
+    error_text: NodeId,
+    kind_badge: NodeId,
+    kind_badge_text: NodeId,
+    open_media_cta_wrap: NodeId,
+    open_media_cta_btn: ButtonHandle,
+    nav_row: NodeId,
     prev_btn: ButtonHandle,
+    counter_text: NodeId,
     next_btn: ButtonHandle,
-    counter_label: NodeId,
-    dims_label: NodeId,
-    copy_url_btn: ButtonHandle,
-    open_orig_btn: ButtonHandle,
-    open_gif_slot: NodeId,
-    open_gif_btn: ButtonHandle,
-    open_tweet_btn: ButtonHandle,
-    actions: Rc<RefCell<Vec<LightboxAction>>>,
+    copy_media_url_btn: ButtonHandle,
+    open_media_btn: ButtonHandle,
+    open_on_x_btn: ButtonHandle,
+    active_urls: Rc<RefCell<ActiveLightboxUrls>>,
+    dismissed: Rc<Cell<bool>>,
+    suppress_close: Rc<Cell<bool>>,
+    last_sig: Option<LightboxSyncSig>,
 }
 
-impl MediaLightbox {
-    pub fn open(
-        window: &mut Window,
-        items: Vec<TweetMediaItem>,
-        start_index: usize,
-        tweet_url: SmolStr,
-        media_cache: &MediaCache,
-        lang: &LanguageState,
-        theme: &Arc<Theme>,
+impl XFeedLightboxDom {
+    pub fn mount(
+        ui: &mut UiContext<'_>,
+        tr: &Translate,
+        state: &LightboxState,
+        media: &MediaController,
+        emit: &Rc<dyn Fn(LightboxAction)>,
+        on_modal_dismiss: impl Fn() + 'static,
     ) -> Self {
-        counters::bump_lightbox_rebuild();
-        let prev_focus = window.focused_node();
-        let p = theme.palette;
-        let sp = theme.spacing;
-        let rad = theme.radius;
-        let actions: Rc<RefCell<Vec<LightboxAction>>> = Rc::new(RefCell::new(Vec::new()));
-        let act_dismiss = Rc::clone(&actions);
+        let p = ui.theme.palette;
+        let sp = ui.theme.spacing;
+        let r = ui.theme.radius;
+        let dismissed = Rc::new(Cell::new(false));
+        let suppress_close = Rc::new(Cell::new(false));
+        let dismissed_cb = Rc::clone(&dismissed);
+        let suppress_cb = Rc::clone(&suppress_close);
+        let dismiss_weak: Weak<dyn Fn(LightboxAction)> = Rc::downgrade(emit);
 
-        let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let modal = ModalShell::new(lang.text("widget.x_feed.lightbox_title"))
+        let modal = ModalShell::new(tr.text("widget.x_feed.lightbox_title"))
             .preset(ModalPreset::SplitPicker)
-            .width(px(840.0))
-            .max_height(px(640.0))
-            .show_footer(true)
+            .width(px(LIGHTBOX_MODAL_WIDTH_PX))
             .dismissible(true)
+            .show_footer(true)
             .mount(
-                &mut ctx,
-                Some(Box::new(move |_, _| {
-                    act_dismiss.borrow_mut().push(LightboxAction::Dismissed);
+                ui,
+                Some(Box::new(move |_pid, _win| {
+                    dismissed_cb.set(true);
+                    if !suppress_cb.get() {
+                        on_modal_dismiss();
+                        if let Some(cb) = dismiss_weak.upgrade() {
+                            cb(LightboxAction::Close);
+                        }
+                    }
                 })),
             );
 
-        let body = modal.body();
-        let stage = box_bg(
-            &mut ctx,
-            body,
-            ls().width_percent(1.0)
-                .height(px(420.0))
-                .relative()
-                .align_center()
-                .justify_center()
-                .overflow_hidden(),
-            p.input_well,
-            rad.base,
-        );
-
-        let image_node = ctx.mount_image(
-            stage,
-            placeholder_content(),
-            ls().width_percent(1.0).height_percent(1.0),
-            rad.base,
-        );
-
-        let status_slot = mount_box_plain(
-            &mut ctx,
-            stage,
-            col_g(sp.sm.0)
-                .absolute()
-                .align_center()
-                .justify_center()
-                .display_none(),
-        );
-        let status_label = mount_text_plain(
-            &mut ctx,
-            status_slot,
-            lang.text("common.loading"),
-            TextRole::Body,
-            p.text_secondary,
-        );
-        let retry_btn = Button::new(lang.text("common.retry"))
-            .size(ControlSize::Sm)
-            .tone(ButtonTone::Default)
-            .mount(&mut ctx, status_slot);
-
-        let nav_overlay = mount_box_plain(
-            &mut ctx,
-            stage,
-            ls().absolute()
-                .inset_all(px(0.0))
-                .row()
-                .align_center()
-                .justify_between()
-                .padding(LogicalEdges::xy(sp.sm, px(0.0))),
-        );
-        crate::view::counters::set_pointer_transparent(&mut ctx, nav_overlay);
-        let act_prev = Rc::clone(&actions);
-        let prev_tip = lang.text("widget.x_feed.lightbox_prev");
-        let prev_btn = Button::icon(IconName::ChevronLeft, prev_tip.clone())
-            .size(ControlSize::Md)
-            .tone(ButtonTone::Default)
-            .mount_with(&mut ctx, nav_overlay, move || {
-                act_prev.borrow_mut().push(LightboxAction::Prev);
-            });
-        Tooltip::plain(prev_tip).attach(&mut ctx, prev_btn.root());
-
-        let act_next = Rc::clone(&actions);
-        let next_tip = lang.text("widget.x_feed.lightbox_next");
-        let next_btn = Button::icon(IconName::ChevronRight, next_tip.clone())
-            .size(ControlSize::Md)
-            .tone(ButtonTone::Default)
-            .mount_with(&mut ctx, nav_overlay, move || {
-                act_next.borrow_mut().push(LightboxAction::Next);
-            });
-        Tooltip::plain(next_tip).attach(&mut ctx, next_btn.root());
-
-        let info_row = mount_box_plain(
-            &mut ctx,
-            body,
-            row_c(sp.md.0)
-                .width_percent(1.0)
-                .padding(LogicalEdges::xy(px(0.0), sp.xs))
-                .justify_between(),
-        );
-        let counter_style = ctx
-            .theme
-            .text_style(TextRole::Meta, p.text_primary)
-            .tabular();
-        let counter_label = ctx.mount_text_styled(info_row, "", counter_style, ls());
-        let dims_style = ctx.theme.text_style(TextRole::Meta, p.text_muted).tabular();
-        let dims_label = ctx.mount_text_styled(info_row, "", dims_style, ls());
-
-        let footer = modal.footer().expect("lightbox footer");
-        let left_actions = mount_box_plain(&mut ctx, footer, row_c(sp.xs.0));
-        let copy_url_btn = Button::new(lang.text("widget.x_feed.lightbox_copy_url"))
-            .size(ControlSize::Sm)
-            .tone(ButtonTone::Default)
-            .leading_icon(IconName::Copy)
-            .mount(&mut ctx, left_actions);
-        let open_orig_btn = Button::new(lang.text("widget.x_feed.lightbox_open_original"))
-            .size(ControlSize::Sm)
-            .tone(ButtonTone::Default)
-            .leading_icon(IconName::ExternalLink)
-            .mount(&mut ctx, left_actions);
-        let open_gif_slot = mount_box_plain(&mut ctx, left_actions, ls().display_none());
-        let open_gif_btn = Button::new(lang.text("widget.x_feed.lightbox_open_gif"))
-            .size(ControlSize::Sm)
-            .tone(ButtonTone::Default)
-            .leading_icon(IconName::Play)
-            .mount(&mut ctx, open_gif_slot);
-
-        let act_tweet = Rc::clone(&actions);
-        let t_url_open = tweet_url.clone();
-        let open_tweet_btn = Button::new(lang.text("widget.x_feed.lightbox_open_tweet"))
-            .size(ControlSize::Sm)
-            .tone(ButtonTone::Primary)
-            .leading_icon(IconName::ExternalLink)
-            .mount_with(&mut ctx, footer, move || {
-                act_tweet
-                    .borrow_mut()
-                    .push(LightboxAction::OpenUrl(t_url_open.clone()));
-            });
-
-        let act_kbd = Rc::clone(&actions);
-        ctx.window
-            .on_event(modal.panel(), EventPhase::Capture, move |ev, _| {
+        for phase in [EventPhase::Target, EventPhase::Bubble] {
+            let emit_kb = Rc::clone(emit);
+            ui.window.on_event(modal.panel(), phase, move |ev, _| {
                 if let RoutedEvent::KeyDown {
                     key, repeat: false, ..
                 } = ev.event
                 {
                     match key {
                         KeyCode::ArrowLeft => {
-                            act_kbd.borrow_mut().push(LightboxAction::Prev);
+                            emit_kb(LightboxAction::Prev);
                             return Propagation::Stop;
                         }
                         KeyCode::ArrowRight => {
-                            act_kbd.borrow_mut().push(LightboxAction::Next);
+                            emit_kb(LightboxAction::Next);
                             return Propagation::Stop;
                         }
                         _ => {}
@@ -264,341 +155,434 @@ impl MediaLightbox {
                 }
                 Propagation::Continue
             });
+        }
 
-        let index = if items.is_empty() {
-            0
-        } else {
-            start_index.min(items.len() - 1)
-        };
+        let _ = ui.window.set_layout_style(
+            modal.body(),
+            col_w(sp.sm.0)
+                .padding(LogicalEdges::all(sp.md))
+                .flex_grow(1.0)
+                .min_height(px(0.0)),
+        );
 
-        let mut lb = Self {
+        let stage_box = ui.mount_surface(
+            modal.body(),
+            SurfaceRole::SectionCard,
+            ls().column()
+                .relative()
+                .width_percent(1.0)
+                .height(px(360.0))
+                .align_center()
+                .justify_center()
+                .overflow_hidden(),
+        );
+        let img_slot = mount_box_plain(ui, stage_box, ls().display_none());
+
+        let loading_box = mount_box_plain(
+            ui,
+            stage_box,
+            ls().column()
+                .align_center()
+                .justify_center()
+                .gap(px(0.0), sp.xs),
+        );
+        let _ = Spinner::new(px(20.0)).mount(ui, loading_box);
+        let loading_text = ui.mount_text(
+            loading_box,
+            tr.text("widget.x_feed.loading"),
+            TextRole::Meta,
+            p.text_muted,
+            ls(),
+        );
+
+        let error_box = mount_box_plain(ui, stage_box, ls().display_none());
+        let _ = Icon::new(IconName::AlertTriangle)
+            .icon_size(IconSize::Md)
+            .color(p.warning)
+            .mount(ui, error_box);
+        let error_text = ui.mount_text(
+            error_box,
+            tr.text("widget.x_feed.media_load_failed"),
+            TextRole::Body,
+            p.text_secondary,
+            ls(),
+        );
+
+        let kind_badge = ui.mount_box(
+            stage_box,
+            ls().display_none(),
+            VisualStyle::default()
+                .with_background(p.media_badge_bg)
+                .with_border(px(1.0), p.media_badge_border)
+                .with_radius(r.base),
+        );
+        let play_ic = Icon::new(IconName::Play)
+            .icon_size(IconSize::Xs)
+            .color(p.text_primary)
+            .mount(ui, kind_badge);
+        ui.window.set_pointer_transparent(play_ic, true);
+        let kind_badge_text =
+            ui.mount_text(kind_badge, "", TextRole::CompactLabel, p.text_primary, ls());
+
+        let active_urls = Rc::new(RefCell::new(ActiveLightboxUrls {
+            media_url: state
+                .active_item()
+                .map(|i| SmolStr::new(i.copy_target_url()))
+                .unwrap_or_default(),
+            post_url: state.post_url.clone(),
+        }));
+
+        let open_media_cta_wrap = mount_box_plain(ui, stage_box, ls().display_none());
+        let urls_cta = Rc::clone(&active_urls);
+        let emit_cta = Rc::clone(emit);
+        let open_media_cta_btn = Button::new(tr.text("widget.x_feed.open_media"))
+            .leading_icon(IconName::ExternalLink)
+            .size(ControlSize::Sm)
+            .tone(ButtonTone::Primary)
+            .mount_with(ui, open_media_cta_wrap, move || {
+                let u = urls_cta.borrow().media_url.clone();
+                if !u.is_empty() {
+                    emit_cta(LightboxAction::OpenMediaUrl(u));
+                }
+            });
+
+        let nav_row = mount_box_plain(
+            ui,
+            modal.body(),
+            row_c(sp.sm.0)
+                .width_percent(1.0)
+                .justify_center()
+                .flex_shrink(0.0),
+        );
+        let emit_prev = Rc::clone(emit);
+        let prev_lbl = tr.text("widget.x_feed.prev_media");
+        let prev_btn = Button::icon(IconName::ChevronLeft, prev_lbl.clone())
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::Surface)
+            .tone(ButtonTone::Default)
+            .tooltip(prev_lbl)
+            .mount_with(ui, nav_row, move || {
+                emit_prev(LightboxAction::Prev);
+            });
+        let counter_ts = ui
+            .theme
+            .text_style(TextRole::NumericCompact, p.text_secondary)
+            .tabular();
+        let counter_text = ui.mount_text_styled(nav_row, "", counter_ts, ls().flex_shrink(0.0));
+        let emit_next = Rc::clone(emit);
+        let next_lbl = tr.text("widget.x_feed.next_media");
+        let next_btn = Button::icon(IconName::ChevronRight, next_lbl.clone())
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::Surface)
+            .tone(ButtonTone::Default)
+            .tooltip(next_lbl)
+            .mount_with(ui, nav_row, move || {
+                emit_next(LightboxAction::Next);
+            });
+
+        let footer = modal.footer().expect("lightbox modal footer");
+        let urls_cp = Rc::clone(&active_urls);
+        let emit_cp = Rc::clone(emit);
+        let copy_media_url_btn = Button::new(tr.text("widget.x_feed.copy_media_url"))
+            .leading_icon(IconName::Copy)
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Default)
+            .mount_with(ui, footer, move || {
+                let u = urls_cp.borrow().media_url.clone();
+                if !u.is_empty() {
+                    emit_cp(LightboxAction::CopyMediaUrl(u));
+                }
+            });
+
+        let urls_om = Rc::clone(&active_urls);
+        let emit_om = Rc::clone(emit);
+        let open_media_btn = Button::new(tr.text("widget.x_feed.open_media"))
+            .leading_icon(IconName::ExternalLink)
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Default)
+            .mount_with(ui, footer, move || {
+                let u = urls_om.borrow().media_url.clone();
+                if !u.is_empty() {
+                    emit_om(LightboxAction::OpenMediaUrl(u));
+                }
+            });
+
+        let urls_ox = Rc::clone(&active_urls);
+        let emit_ox = Rc::clone(emit);
+        let open_on_x_btn = Button::new(tr.text("widget.x_feed.open_on_x"))
+            .leading_icon(IconName::BrandX)
+            .size(ControlSize::Xs)
+            .tone(ButtonTone::Default)
+            .mount_with(ui, footer, move || {
+                let u = urls_ox.borrow().post_url.clone();
+                if !u.is_empty() {
+                    emit_ox(LightboxAction::OpenOnX(u));
+                }
+            });
+
+        let theme_arc = Arc::clone(&ui.theme);
+        let mut dom = Self {
             modal,
-            prev_focus,
-            tweet_url,
-            items,
-            index,
-            cur_idx: Rc::new(Cell::new(index)),
-            image_node,
-            status_slot,
-            status_label,
-            retry_btn,
+            stage_box,
+            img_slot,
+            img_node: None,
+            loading_box,
+            loading_text,
+            error_box,
+            error_text,
+            kind_badge,
+            kind_badge_text,
+            open_media_cta_wrap,
+            open_media_cta_btn,
+            nav_row,
             prev_btn,
+            counter_text,
             next_btn,
-            counter_label,
-            dims_label,
-            copy_url_btn,
-            open_orig_btn,
-            open_gif_slot,
-            open_gif_btn,
-            open_tweet_btn,
-            actions,
+            copy_media_url_btn,
+            open_media_btn,
+            open_on_x_btn,
+            active_urls,
+            dismissed,
+            suppress_close,
+            last_sig: None,
         };
-        lb.wire_dynamic_buttons(window);
-        lb.sync_current(window, media_cache, lang, theme);
-        lb
+        dom.sync(ui.window, &theme_arc, tr, state, media);
+        dom
+    }
+
+    pub fn sync_viewport_bounds(&self, window: &mut Window) {
+        if !window.is_alive(self.modal.panel()) {
+            return;
+        }
+        let vp = window.viewport();
+        let vp_w = if vp.width.0.is_finite() && vp.width.0 > 0.0 {
+            vp.width.0
+        } else {
+            LIGHTBOX_MODAL_WIDTH_PX + 32.0
+        };
+        let vp_h = if vp.height.0.is_finite() && vp.height.0 > 0.0 {
+            vp.height.0
+        } else {
+            680.0
+        };
+        let max_w = (vp_w - 32.0).max(LIGHTBOX_MIN_WIDTH_PX);
+        let max_h = (vp_h - 48.0).max(240.0);
+        let w = clamp_f32(LIGHTBOX_MODAL_WIDTH_PX, LIGHTBOX_MIN_WIDTH_PX, max_w);
+        let stage_h = clamp_f32(
+            max_h - LIGHTBOX_CHROME_RESERVE_H_PX,
+            LIGHTBOX_MIN_STAGE_H_PX,
+            LIGHTBOX_MAX_STAGE_H_PX,
+        );
+        let _ = window.set_layout_style(
+            self.modal.panel(),
+            ls().column()
+                .width(px(w))
+                .max_size(px(w), px(max_h))
+                .overflow_hidden(),
+        );
+        let _ = window.set_layout_style(
+            self.stage_box,
+            ls().column()
+                .relative()
+                .width_percent(1.0)
+                .height(px(stage_h))
+                .align_center()
+                .justify_center()
+                .overflow_hidden(),
+        );
+    }
+
+    pub fn sync(
+        &mut self,
+        window: &mut Window,
+        theme: &Arc<Theme>,
+        tr: &Translate,
+        state: &LightboxState,
+        media: &MediaController,
+    ) {
+        self.sync_viewport_bounds(window);
+        let Some(item) = state.active_item() else {
+            return;
+        };
+
+        let media_url = SmolStr::new(item.copy_target_url());
+        *self.active_urls.borrow_mut() = ActiveLightboxUrls {
+            media_url,
+            post_url: state.post_url.clone(),
+        };
+
+        let cached = media
+            .peek(MediaTier::Lightbox, item.full_url.as_str())
+            .or_else(|| media.peek(MediaTier::Thumbnail, item.preview_url.as_str()));
+        let res_id = cached.as_ref().map(|c| c.resource_id);
+        let failed = cached.is_none()
+            && media.is_failed(item.full_url.as_str())
+            && media.is_failed(item.preview_url.as_str());
+
+        let sig = LightboxSyncSig {
+            post_id: state.post_id,
+            active_index: state.active_index,
+            total_items: state.len(),
+            kind: item.kind,
+            full_url: item.full_url.clone(),
+            preview_url: item.preview_url.clone(),
+            res_id,
+            failed,
+            open_media_label: tr.text("widget.x_feed.open_media"),
+        };
+        if self.last_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        self.last_sig = Some(sig);
+
+        let sp = theme.spacing;
+        let r = theme.radius;
+
+        if let Some(img) = cached {
+            let _ = window.set_layout_style(self.loading_box, ls().display_none());
+            let _ = window.set_layout_style(self.error_box, ls().display_none());
+            let _ = window.set_layout_style(self.img_slot, ls().fill().overflow_hidden());
+            let content = ImageContent::new(img.resource_id, img.image).with_fit(ImageFit::Contain);
+            if let Some(img_n) = self.img_node
+                && window.is_alive(img_n)
+            {
+                window.set_image(img_n, content);
+            } else {
+                let mut ui = UiContext::new(window, Arc::clone(theme));
+                let img_n = ui.mount_image(self.img_slot, content, ls().fill(), r.base);
+                self.img_node = Some(img_n);
+            }
+        } else if failed {
+            let _ = window.set_layout_style(self.img_slot, ls().display_none());
+            let _ = window.set_layout_style(self.loading_box, ls().display_none());
+            let _ = window.set_layout_style(
+                self.error_box,
+                ls().column()
+                    .align_center()
+                    .justify_center()
+                    .gap(px(0.0), sp.xs),
+            );
+            let _ = window.set_text(self.error_text, tr.text("widget.x_feed.media_load_failed"));
+        } else {
+            let _ = window.set_layout_style(self.img_slot, ls().display_none());
+            let _ = window.set_layout_style(self.error_box, ls().display_none());
+            let _ = window.set_layout_style(
+                self.loading_box,
+                ls().column()
+                    .align_center()
+                    .justify_center()
+                    .gap(px(0.0), sp.xs),
+            );
+            let _ = window.set_text(self.loading_text, tr.text("widget.x_feed.loading"));
+        }
+
+        let is_video_or_gif =
+            matches!(item.kind, LightboxMediaKind::Video | LightboxMediaKind::Gif);
+        if is_video_or_gif {
+            let badge_lbl = match item.kind {
+                LightboxMediaKind::Video => tr.text("widget.x_feed.media_video"),
+                LightboxMediaKind::Gif => tr.text("widget.x_feed.media_gif"),
+                LightboxMediaKind::Image => SmolStr::default(),
+            };
+            let _ = window.set_layout_style(
+                self.kind_badge,
+                row_c(sp.xs.0)
+                    .absolute()
+                    .inset_xy(sp.sm, sp.sm)
+                    .height(px(22.0))
+                    .padding(LogicalEdges::xy(sp.sm, px(0.0))),
+            );
+            let _ = window.set_text(self.kind_badge_text, badge_lbl);
+            let _ = window.set_layout_style(
+                self.open_media_cta_wrap,
+                ls().row().absolute().inset_right_top(sp.sm, sp.sm),
+            );
+            self.open_media_cta_btn
+                .set_label(window, tr.text("widget.x_feed.open_media"));
+        } else {
+            let _ = window.set_layout_style(self.kind_badge, ls().display_none());
+            let _ = window.set_layout_style(self.open_media_cta_wrap, ls().display_none());
+        }
+
+        if state.len() > 1 {
+            let _ = window.set_layout_style(
+                self.nav_row,
+                row_c(sp.sm.0)
+                    .width_percent(1.0)
+                    .justify_center()
+                    .flex_shrink(0.0),
+            );
+            let counter = t!(
+                tr,
+                "widget.x_feed.media_counter",
+                current = state.active_index + 1,
+                total = state.len()
+            );
+            let _ = window.set_text(self.counter_text, counter);
+            let prev_lbl = tr.text("widget.x_feed.prev_media");
+            window.set_a11y_label(self.prev_btn.root(), prev_lbl.clone());
+            window.set_tooltip(self.prev_btn.root(), Some(prev_lbl));
+            let next_lbl = tr.text("widget.x_feed.next_media");
+            window.set_a11y_label(self.next_btn.root(), next_lbl.clone());
+            window.set_tooltip(self.next_btn.root(), Some(next_lbl));
+        } else {
+            let _ = window.set_layout_style(self.nav_row, ls().display_none());
+        }
+
+        self.copy_media_url_btn
+            .set_label(window, tr.text("widget.x_feed.copy_media_url"));
+        self.open_media_btn
+            .set_label(window, tr.text("widget.x_feed.open_media"));
+        self.open_on_x_btn
+            .set_label(window, tr.text("widget.x_feed.open_on_x"));
+    }
+
+    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        self.open_media_cta_btn.sync_theme(window, theme);
+        self.prev_btn.sync_theme(window, theme);
+        self.next_btn.sync_theme(window, theme);
+        self.copy_media_url_btn.sync_theme(window, theme);
+        self.open_media_btn.sync_theme(window, theme);
+        self.open_on_x_btn.sync_theme(window, theme);
     }
 
     pub const fn panel(&self) -> NodeId {
         self.modal.panel()
     }
 
-    pub const fn index(&self) -> usize {
-        self.index
-    }
-
-    pub fn count(&self) -> usize {
-        self.items.len()
-    }
-
-    pub fn current_item(&self) -> Option<&TweetMediaItem> {
-        self.items.get(self.index)
-    }
-
-    pub const fn prev_focus(&self) -> Option<NodeId> {
-        self.prev_focus
-    }
-
-    pub const fn prev_button_node(&self) -> NodeId {
+    pub const fn prev_btn_node(&self) -> NodeId {
         self.prev_btn.root()
     }
 
-    pub const fn next_button_node(&self) -> NodeId {
+    pub const fn next_btn_node(&self) -> NodeId {
         self.next_btn.root()
     }
 
-    pub const fn copy_url_button_node(&self) -> NodeId {
-        self.copy_url_btn.root()
+    pub const fn open_media_cta_btn_node(&self) -> NodeId {
+        self.open_media_cta_btn.root()
     }
 
-    pub const fn open_original_button_node(&self) -> NodeId {
-        self.open_orig_btn.root()
+    pub const fn copy_media_url_btn_node(&self) -> NodeId {
+        self.copy_media_url_btn.root()
     }
 
-    pub const fn open_gif_button_node(&self) -> NodeId {
-        self.open_gif_btn.root()
+    pub const fn open_media_btn_node(&self) -> NodeId {
+        self.open_media_btn.root()
     }
 
-    pub const fn open_tweet_button_node(&self) -> NodeId {
-        self.open_tweet_btn.root()
+    pub const fn open_on_x_btn_node(&self) -> NodeId {
+        self.open_on_x_btn.root()
     }
 
-    pub const fn retry_button_node(&self) -> NodeId {
-        self.retry_btn.root()
-    }
-
-    pub fn step(
-        &mut self,
-        window: &mut Window,
-        delta: isize,
-        media_cache: &MediaCache,
-        lang: &LanguageState,
-        theme: &Theme,
-    ) {
-        if self.items.len() <= 1 {
-            return;
-        }
-        let n = self.items.len() as isize;
-        let next = (self.index as isize + delta).rem_euclid(n) as usize;
-        if next != self.index {
-            self.index = next;
-            self.cur_idx.set(next);
-            self.sync_current(window, media_cache, lang, theme);
-        }
-    }
-
-    pub fn swap_media_url(
-        &mut self,
-        window: &mut Window,
-        url: &str,
-        _entry: &MediaEntry,
-        media_cache: &MediaCache,
-        lang: &LanguageState,
-        theme: &Theme,
-    ) -> bool {
-        let Some(item) = self.items.get(self.index) else {
-            return false;
-        };
-        if item.preview_url.as_str() == url || item.action_url.as_deref() == Some(url) {
-            self.sync_current(window, media_cache, lang, theme);
-            return true;
-        }
-        false
+    pub fn is_externally_dismissed(&self, window: &Window) -> bool {
+        self.dismissed.get() || !window.is_alive(self.modal.panel())
     }
 
     pub fn close(self, window: &mut Window) {
-        let _ = self.modal.dismiss(window);
-        if let Some(prev) = self.prev_focus
-            && window.is_alive(prev)
-        {
-            window.focus_node(prev, true);
+        self.suppress_close.set(true);
+        if !self.dismissed.get() {
+            self.dismissed.set(true);
+            window.close_overlay_immediately(self.modal.id());
         }
-    }
-
-    pub fn restore_focus(&self, window: &mut Window) {
-        if let Some(prev) = self.prev_focus
-            && window.is_alive(prev)
-        {
-            window.focus_node(prev, true);
-        }
-    }
-
-    pub fn drain_actions(&self) -> Vec<LightboxAction> {
-        std::mem::take(&mut *self.actions.borrow_mut())
-    }
-
-    pub fn tweet_url(&self) -> &str {
-        self.tweet_url.as_str()
-    }
-
-    pub fn sync_current(
-        &mut self,
-        window: &mut Window,
-        media_cache: &MediaCache,
-        lang: &LanguageState,
-        theme: &Theme,
-    ) {
-        let total = self.items.len();
-        let has_nav = total > 1;
-        let _ = self.prev_btn.set_disabled(window, !has_nav, theme);
-        let _ = self.next_btn.set_disabled(window, !has_nav, theme);
-
-        let counter_txt = format_smolstr!(
-            "{} / {}",
-            if total == 0 { 0 } else { self.index + 1 },
-            total
-        );
-        let _ = window.set_text(self.counter_label, counter_txt);
-
-        let Some(item) = self.items.get(self.index) else {
-            let _ = window.set_text(self.dims_label, "");
-            window.set_image(self.image_node, placeholder_content());
-            return;
-        };
-
-        let target_url = (!item.preview_url.is_empty()).then_some(item.preview_url.as_str());
-        let entry = target_url.and_then(|u| media_cache.get(u));
-
-        let mut dims_txt = if item.width > 0 && item.height > 0 {
-            format_smolstr!("{} × {}", item.width, item.height)
-        } else {
-            SmolStr::new_static("")
-        };
-
-        match entry {
-            Some(MediaEntry::Ready { resource_id, image }) => {
-                window.set_image(
-                    self.image_node,
-                    ImageContent::new(*resource_id, Arc::clone(image)).with_fit(ImageFit::Contain),
-                );
-                let _ = window.set_visual_style(
-                    self.image_node,
-                    VisualStyle::default()
-                        .with_radius(theme.radius.base)
-                        .with_opacity(1.0),
-                );
-                let _ = window.set_layout_style(self.status_slot, ls().display_none());
-                if dims_txt.is_empty() && image.width > 1 {
-                    dims_txt = format_smolstr!("{} × {}", image.width, image.height);
-                }
-            }
-            Some(MediaEntry::Failed) => {
-                window.set_image(self.image_node, placeholder_content());
-                let _ = window.set_visual_style(
-                    self.image_node,
-                    VisualStyle::default()
-                        .with_radius(theme.radius.base)
-                        .with_opacity(0.0),
-                );
-                let _ = window.set_layout_style(
-                    self.status_slot,
-                    col_g(theme.spacing.sm.0)
-                        .absolute()
-                        .align_center()
-                        .justify_center(),
-                );
-                let _ = window.set_text(
-                    self.status_label,
-                    lang.text("widget.x_feed.media_load_failed"),
-                );
-                let _ = window.set_layout_style(self.retry_btn.root(), ls());
-            }
-            Some(MediaEntry::Loading) | None => {
-                window.set_image(self.image_node, placeholder_content());
-                let _ = window.set_visual_style(
-                    self.image_node,
-                    VisualStyle::default()
-                        .with_radius(theme.radius.base)
-                        .with_opacity(0.0),
-                );
-                let _ = window.set_layout_style(
-                    self.status_slot,
-                    col_g(theme.spacing.sm.0)
-                        .absolute()
-                        .align_center()
-                        .justify_center(),
-                );
-                let _ = window.set_text(self.status_label, lang.text("common.loading"));
-                let _ = window.set_layout_style(self.retry_btn.root(), ls().display_none());
-            }
-        }
-
-        let _ = window.set_text(self.dims_label, dims_txt);
-
-        let has_url = target_url.is_some();
-        let _ = self.copy_url_btn.set_disabled(window, !has_url, theme);
-        let _ = self.open_orig_btn.set_disabled(window, !has_url, theme);
-
-        let has_gif = item.kind == TweetMediaKind::Gif
-            && item.action_url.as_ref().is_some_and(|u| !u.is_empty());
-        let gif_lay = if has_gif { ls() } else { ls().display_none() };
-        let _ = window.set_layout_style(self.open_gif_slot, gif_lay);
-    }
-
-    fn wire_dynamic_buttons(&self, window: &mut Window) {
-        let items_ref = Rc::new(self.items.clone());
-
-        let act_copy = Rc::clone(&self.actions);
-        let items_copy = Rc::clone(&items_ref);
-        let idx_copy = Rc::clone(&self.cur_idx);
-        window.on_event(
-            self.copy_url_btn.root(),
-            EventPhase::Target,
-            move |ev, _| {
-                if is_activate(&ev.event) {
-                    if let Some(item) = items_copy.get(idx_copy.get())
-                        && !item.preview_url.is_empty()
-                    {
-                        act_copy
-                            .borrow_mut()
-                            .push(LightboxAction::CopyUrl(item.preview_url.clone()));
-                    }
-                    Propagation::Stop
-                } else {
-                    Propagation::Continue
-                }
-            },
-        );
-
-        let act_orig = Rc::clone(&self.actions);
-        let items_orig = Rc::clone(&items_ref);
-        let idx_orig = Rc::clone(&self.cur_idx);
-        window.on_event(
-            self.open_orig_btn.root(),
-            EventPhase::Target,
-            move |ev, _| {
-                if is_activate(&ev.event) {
-                    if let Some(item) = items_orig.get(idx_orig.get())
-                        && !item.preview_url.is_empty()
-                    {
-                        act_orig
-                            .borrow_mut()
-                            .push(LightboxAction::OpenUrl(item.preview_url.clone()));
-                    }
-                    Propagation::Stop
-                } else {
-                    Propagation::Continue
-                }
-            },
-        );
-
-        let act_gif = Rc::clone(&self.actions);
-        let items_gif = Rc::clone(&items_ref);
-        let idx_gif = Rc::clone(&self.cur_idx);
-        window.on_event(
-            self.open_gif_btn.root(),
-            EventPhase::Target,
-            move |ev, _| {
-                if is_activate(&ev.event) {
-                    if let Some(item) = items_gif.get(idx_gif.get())
-                        && let Some(u) = item.action_url.as_ref()
-                    {
-                        act_gif
-                            .borrow_mut()
-                            .push(LightboxAction::OpenUrl(u.clone()));
-                    }
-                    Propagation::Stop
-                } else {
-                    Propagation::Continue
-                }
-            },
-        );
-
-        let act_ret = Rc::clone(&self.actions);
-        let items_ret = Rc::clone(&items_ref);
-        let idx_ret = Rc::clone(&self.cur_idx);
-        window.on_event(self.retry_btn.root(), EventPhase::Target, move |ev, _| {
-            if is_activate(&ev.event) {
-                if let Some(item) = items_ret.get(idx_ret.get())
-                    && !item.preview_url.is_empty()
-                {
-                    act_ret
-                        .borrow_mut()
-                        .push(LightboxAction::Retry(item.preview_url.clone()));
-                }
-                Propagation::Stop
-            } else {
-                Propagation::Continue
-            }
-        });
     }
 }
