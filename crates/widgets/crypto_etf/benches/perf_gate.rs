@@ -1,4 +1,8 @@
-use std::{hint::black_box, sync::Arc, time::Duration};
+use std::{
+    hint::black_box,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use data_core::time::UnixMillis;
 use i18n::{locale::Locale, translate::Translate};
@@ -31,14 +35,14 @@ use widget::{
     services::LanguageState,
 };
 use widget_crypto_etf::{
-    analytics::EtfProjection,
+    analytics::{EtfProjection, resolve_issuers_compare_set},
     config::{CryptoEtfConfig, EtfBarMode, EtfGranularity, EtfMaPeriod, EtfWindow},
     model::{EtfAsset, EtfSnapshot},
     scene::{
         EtfSceneScratch, FlowBaseSceneInput, HUD_TOP_CLEARANCE_PX, IssuersBaseSceneInput,
         build_flow_base_scene, build_issuers_base_scene, make_plot_rect,
     },
-    viewport::{EtfViewport, window_preset_bar_range},
+    viewport::EtfViewport,
     widget::CryptoEtfWidget,
 };
 
@@ -116,6 +120,40 @@ fn click_rect_center(harness: &mut WidgetHarness, rect: ui::math::LogicalRect) {
     let _ = harness.pump_frame(16.6);
 }
 
+fn select_window_timed_us(harness: &mut WidgetHarness, option_label: &str) -> f64 {
+    harness.click_a11y(accesskit::Role::ComboBox, "ETF time window");
+    harness.pump_until_idle(120);
+    let opt = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::ListBoxOption,
+        option_label,
+    )
+    .expect("window select option");
+    let pt = LogicalPoint::new(px(opt.x + opt.width * 0.5), px(opt.y + opt.height * 0.5));
+    let t0 = Instant::now();
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerDown {
+            position: pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerUp {
+            position: pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let out = harness.pump_frame(16.6);
+    let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+    black_box(out.did_layout);
+    harness.pump_until_idle(120);
+    elapsed_us
+}
+
 fn main() {
     std::thread::Builder::new()
         .name("perf-gate".to_owned())
@@ -169,7 +207,9 @@ fn run_perf_gate() {
 
     let cfg = CryptoEtfConfig {
         asset: EtfAsset::Btc,
-        window: EtfWindow::Days90,
+        flow_window: EtfWindow::Days90,
+        issuers_window: EtfWindow::Days90,
+        ledger_window: EtfWindow::All,
         bar_mode: EtfBarMode::Stacked,
         show_cumulative: true,
         ma_period: EtfMaPeriod::Days7,
@@ -268,6 +308,7 @@ fn run_perf_gate() {
         },
     );
 
+    let issuers_compare_500 = resolve_issuers_compare_set(&matrix, &[], 500, 1_000);
     suite.measure_batched_us(
         "crypto_etf_scene_issuers_multiline_500_us",
         10,
@@ -277,13 +318,12 @@ fn run_perf_gate() {
             let scene = build_issuers_base_scene(
                 IssuersBaseSceneInput {
                     matrix: &matrix,
-                    proj: &daily_proj,
+                    compare_set: &issuers_compare_500,
                     day_start: 500,
                     day_end: 1_000,
                     canvas_w: 1100.0,
                     canvas_h: 320.0,
                     theme: &theme,
-                    lang: &lang,
                 },
                 &mut scratch,
             );
@@ -480,12 +520,20 @@ fn run_perf_gate() {
         "Cumulative",
     )
     .expect("Cumulative header");
-    let col_win = find_node_by_a11y(harness.window(), accesskit::Role::ColumnHeader, "Window")
-        .expect("Window header");
+    let col_win = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::ColumnHeader,
+        "Period (90D)",
+    )
+    .expect("Period (90D) header");
     let col_latest = find_node_by_a11y(harness.window(), accesskit::Role::ColumnHeader, "Latest")
         .expect("Latest header");
-    let col_win_rate = find_node_by_a11y(harness.window(), accesskit::Role::ColumnHeader, "Win %")
-        .expect("Win % header");
+    let col_win_rate = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::ColumnHeader,
+        "Win % (90D)",
+    )
+    .expect("Win % (90D) header");
     let col_fund = find_node_by_a11y(harness.window(), accesskit::Role::ColumnHeader, "Fund")
         .expect("Fund header");
     let sort_rects = [
@@ -501,6 +549,151 @@ fn run_perf_gate() {
         sort_step += 1;
         click_rect_center(&mut harness, r);
     });
+
+    harness.pump_until_idle(120);
+
+    let mut issuers_win_step = 0usize;
+    suite.measure_probe_us("crypto_etf_issuers_window_switch_frame_us", 2_000.0, || {
+        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+        let mut samples = Vec::with_capacity(iters);
+        for round in 0..(2 + iters) {
+            let (label, expected) = if issuers_win_step.is_multiple_of(2) {
+                ("30D", EtfWindow::Days30)
+            } else {
+                ("1Y", EtfWindow::Year1)
+            };
+            issuers_win_step += 1;
+            let proj_before = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+                .expect("crypto_etf")
+                .projection_builds();
+            let us = select_window_timed_us(&mut harness, label);
+            let w = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+                .expect("crypto_etf");
+            assert_eq!(w.config().issuers_window, expected);
+            assert_eq!(w.projection_builds(), proj_before);
+            if round >= 2 {
+                samples.push(us);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
+    let _ = select_window_timed_us(&mut harness, "90D");
+
+    let issuers_row0_rect = {
+        let vp_node = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+            .expect("crypto_etf")
+            .issuers_rows_viewport();
+        let vp_rect = harness.rect_of(vp_node);
+        ui::math::LogicalRect::new(
+            vp_rect.origin.x,
+            vp_rect.origin.y,
+            vp_rect.size.width,
+            px(28.0),
+        )
+    };
+    suite.measure_us(
+        "crypto_etf_issuers_compare_toggle_frame_us",
+        3,
+        20,
+        2_000.0,
+        || {
+            click_rect_center(&mut harness, issuers_row0_rect);
+        },
+    );
+    {
+        let (needs_reset, reset_node) = {
+            let w = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+                .expect("crypto_etf");
+            (
+                !w.config().issuers_compare_funds.is_empty(),
+                w.issuers_reset_btn_node(),
+            )
+        };
+        if needs_reset {
+            let r = harness.rect_of(reset_node);
+            click_rect_center(&mut harness, r);
+            harness.pump_until_idle(30);
+        }
+    }
+
+    let (chip0_pt, chip1_pt) = {
+        let chips_row = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+            .expect("crypto_etf")
+            .issuers_chips_row();
+        let children = harness.window().children(chips_row);
+        let r0 = harness.rect_of(children[0]);
+        let r1 = harness.rect_of(children[1]);
+        (
+            LogicalPoint::new(
+                px(r0.origin.x.value() + 12.0),
+                px(r0.origin.y.value() + r0.size.height.value() * 0.5),
+            ),
+            LogicalPoint::new(
+                px(r1.origin.x.value() + 12.0),
+                px(r1.origin.y.value() + r1.size.height.value() * 0.5),
+            ),
+        )
+    };
+    harness.hover(chip0_pt.x.value(), chip0_pt.y.value());
+    harness.pump_until_idle(20);
+    let base_before_hi = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+        .expect("crypto_etf")
+        .issuers_base_builds();
+    let mut hi_step = 0usize;
+    suite.measure_us(
+        "crypto_etf_issuers_hover_highlight_frame_us",
+        5,
+        25,
+        1_000.0,
+        || {
+            hi_step += 1;
+            let pt = if hi_step.is_multiple_of(2) {
+                chip0_pt
+            } else {
+                chip1_pt
+            };
+            harness.headless.inject_input(
+                harness.win,
+                InputKind::PointerMove {
+                    position: pt,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = harness.pump_frame(16.6);
+            assert!(!out.did_layout);
+            black_box(out.render_stats.draw_calls);
+        },
+    );
+    assert_eq!(
+        harness
+            .manager
+            .stage()
+            .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+            .expect("crypto_etf")
+            .issuers_base_builds(),
+        base_before_hi
+    );
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(30);
 
     let issuers_canvas = find_node_by_a11y(
         harness.window(),
@@ -538,13 +731,8 @@ fn run_perf_gate() {
             .stage()
             .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
             .expect("crypto_etf");
-        let proj = w.projection().expect("proj");
-        let range = if w.viewport().custom_zoom {
-            w.visible_range()
-        } else {
-            window_preset_bar_range(w.config().window, &proj.bars)
-        };
-        let day_count = proj.bars[range.end - 1].end_day - proj.bars[range.start].start_day;
+        let (day_start, day_end) = w.issuers_day_range();
+        let day_count = day_end.saturating_sub(day_start);
         let plot = make_plot_rect(issuers_canvas.width, issuers_canvas.height);
         let x_proj = EtfViewport {
             visible_bars: day_count.max(1) as f64,
@@ -630,6 +818,42 @@ fn run_perf_gate() {
         let out = harness.pump_frame(16.6);
         black_box(out.did_layout);
     });
+
+    harness.pump_until_idle(120);
+
+    let mut ledger_win_step = 0usize;
+    suite.measure_probe_us("crypto_etf_ledger_window_switch_frame_us", 2_000.0, || {
+        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
+        let mut samples = Vec::with_capacity(iters);
+        for round in 0..(2 + iters) {
+            let (label, expected) = if ledger_win_step.is_multiple_of(2) {
+                ("30D", EtfWindow::Days30)
+            } else {
+                ("1Y", EtfWindow::Year1)
+            };
+            ledger_win_step += 1;
+            let proj_before = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+                .expect("crypto_etf")
+                .projection_builds();
+            let us = select_window_timed_us(&mut harness, label);
+            let w = harness
+                .manager
+                .stage()
+                .pane_widget_ref::<CryptoEtfWidget>(&pane_id)
+                .expect("crypto_etf");
+            assert_eq!(w.config().ledger_window, expected);
+            assert_eq!(w.projection_builds(), proj_before);
+            if round >= 2 {
+                samples.push(us);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    });
+    let _ = select_window_timed_us(&mut harness, "ALL");
 
     let wide_tickers: Vec<SmolStr> = (0..26)
         .map(|i| SmolStr::new(format!("FND{i:02}")))

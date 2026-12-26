@@ -715,9 +715,16 @@ widget:
     col_daily: Daily
     col_fund: Fund
     col_latest: Latest
+    col_period_cum: Period
+    col_period_window: 'Period (%{window})'
     col_total: Total
     col_win_rate: Win %
+    col_win_rate_compact: 'Win %{window}'
+    col_win_rate_window: 'Win % (%{window})'
     col_window: Window
+    compare_limit_reached: 'Up to %{max} funds can be compared'
+    compare_remove: Remove from comparison
+    compare_reset: Reset
     cumulative_axis: Cumulative (M)
     cumulative_net_flow: Cumulative net flow
     date: Date
@@ -732,6 +739,8 @@ widget:
     issuers_chart: Cumulative comparison
     issuers_leaderboard: Leaderboard
     jump_to_latest: Latest
+    kpi_window_custom: Custom range
+    kpi_window_title: '%{window} flow'
     latest_flow: Latest flow
     layers: Chart layers
     logged_out: '<p align="center">You need to register or log in to use this feature.</p>'
@@ -747,7 +756,7 @@ widget:
     net_outflow: '%{name} net outflow'
     others: Others
     partial_badge: 'Partial %{reported}/%{expected}'
-    period_avg: 'Avg %{value}'
+    period_avg: 'Avg %{value}/%{unit}'
     streak: Streak
     streak_flat: Neutral
     streak_inflow: '%{count}D inflow'
@@ -756,7 +765,11 @@ widget:
     summary_max: Max
     summary_min: Min
     summary_total: Total
+    summary_total_scoped: 'Total (%{window})'
     time_window: ETF time window
+    unit_day: D
+    unit_month: M
+    unit_week: W
     unreported_count: '%{count} unreported'
     updated_at: 'Updated %{time}'
     value: '%{label}: %{value}'
@@ -766,8 +779,10 @@ widget:
     window_180d: 180D
     window_1y: 1Y
     window_30d: 30D
+    window_7d: 7D
     window_90d: 90D
     window_all: ALL
+    window_custom: Custom
     window_ytd: YTD
   empty:
     choose: Choose from Gallery

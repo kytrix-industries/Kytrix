@@ -3,6 +3,7 @@ use std::{
     rc::Rc,
 };
 
+use i18n::t;
 use smol_str::SmolStr;
 use ui::{
     animation::PropertyKind,
@@ -23,9 +24,11 @@ use widget::services::LanguageState;
 
 use crate::{
     analytics::{EtfProjection, LedgerSummaryStats},
+    config::EtfWindow,
     model::{EtfAssetMatrix, MAX_ETF_TICKERS, format_signed_money},
     scene::{flow_value_color, format_bar_period_label},
     view::shell::ViewAction,
+    viewport::VisibleRange,
 };
 
 pub const INITIAL_LEDGER_ROW_POOL: usize = 44;
@@ -48,6 +51,8 @@ struct LedgerCellDom {
 struct LedgerCellState {
     dom: LedgerCellDom,
     active: bool,
+    rendered_ticker: Option<usize>,
+    last_translate_x: f32,
     last_text: SmolStr,
     last_fg: Option<Color>,
     last_bg: Option<Color>,
@@ -63,6 +68,11 @@ struct LedgerRowDom {
     cells: Vec<LedgerCellState>,
     bound_bar: Rc<Cell<Option<usize>>>,
     active: bool,
+    rendered_bar: Option<usize>,
+    rendered_col_start: usize,
+    rendered_vis_cols: usize,
+    rendered_epoch: u64,
+    last_translate_y: f32,
     last_date: SmolStr,
     last_total_text: SmolStr,
     last_total_fg: Option<Color>,
@@ -73,6 +83,7 @@ pub struct LedgerHeaderSyncArgs<'a> {
     pub matrix: &'a EtfAssetMatrix,
     pub proj: &'a EtfProjection,
     pub summary: &'a LedgerSummaryStats,
+    pub window: EtfWindow,
     pub pane_w: f32,
     pub pane_h: f32,
     pub data_epoch: u64,
@@ -82,6 +93,7 @@ pub struct LedgerRowsSyncArgs<'a> {
     pub matrix: &'a EtfAssetMatrix,
     pub proj: &'a EtfProjection,
     pub summary: &'a LedgerSummaryStats,
+    pub bar_range: VisibleRange,
     pub pane_w: f32,
     pub pane_h: f32,
     pub data_epoch: u64,
@@ -113,6 +125,7 @@ pub struct LedgerView {
     last_visible_mask: Option<u64>,
     last_visible_ticker_count: usize,
     last_summary_collapsed: Option<bool>,
+    last_summary_window: Option<EtfWindow>,
     last_header_col_start: Option<usize>,
     last_header_vis_cols: usize,
     last_header_epoch: u64,
@@ -121,6 +134,7 @@ pub struct LedgerView {
     last_rows_vis_count: usize,
     last_rows_vis_cols: usize,
     last_rows_total_bars: usize,
+    last_rows_range: Option<VisibleRange>,
     last_rows_epoch: u64,
     last_rows_sub_x: f32,
     actions: Rc<RefCell<Vec<ViewAction>>>,
@@ -222,6 +236,8 @@ impl LedgerView {
                         text_node,
                     },
                     active: false,
+                    rendered_ticker: None,
+                    last_translate_x: f32::NAN,
                     last_text: SmolStr::new_static(""),
                     last_fg: None,
                     last_bg: None,
@@ -303,7 +319,8 @@ impl LedgerView {
                 .column()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0),
+                .width_percent(1.0)
+                .height_percent(1.0),
             VisualStyle::default(),
         );
         let rows: Vec<LedgerRowDom> = (0..INITIAL_LEDGER_ROW_POOL)
@@ -352,6 +369,7 @@ impl LedgerView {
             last_visible_mask: None,
             last_visible_ticker_count: 0,
             last_summary_collapsed: None,
+            last_summary_window: None,
             last_header_col_start: None,
             last_header_vis_cols: 0,
             last_header_epoch: 0,
@@ -360,6 +378,7 @@ impl LedgerView {
             last_rows_vis_count: 0,
             last_rows_vis_cols: 0,
             last_rows_total_bars: 0,
+            last_rows_range: None,
             last_rows_epoch: 0,
             last_rows_sub_x: f32::NAN,
             actions: Rc::clone(actions),
@@ -406,6 +425,14 @@ impl LedgerView {
     pub fn reset_scroll(&mut self) {
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.last_rows_row_start = None;
+        self.last_rows_col_start = None;
+        self.last_header_col_start = None;
+    }
+
+    pub fn reset_scroll_y(&mut self) {
+        self.scroll_y = 0.0;
+        self.last_rows_row_start = None;
     }
 
     pub fn scroll_by(
@@ -509,14 +536,19 @@ impl LedgerView {
 
         for row in self.summary_rows.iter_mut().chain(self.rows.iter_mut()) {
             let _ = window.set_visual_style(row.col_divider, div_vis.clone());
+            row.rendered_bar = None;
+            row.rendered_epoch = 0;
             row.last_total_fg = None;
             row.last_total_bg = None;
             window.set_text_color(row.date_text, p.text_secondary);
             for cell in &mut row.cells {
+                cell.rendered_ticker = None;
                 cell.last_fg = None;
                 cell.last_bg = None;
             }
         }
+        self.last_summary_window = None;
+        self.last_rows_range = None;
         self.last_header_epoch = 0;
         self.last_rows_epoch = 0;
 
@@ -572,6 +604,7 @@ impl LedgerView {
             && self.last_header_vis_cols == vis_col_count
             && self.last_header_epoch == data_epoch
             && self.last_summary_collapsed == Some(collapsed)
+            && self.last_summary_window == Some(args.window)
         {
             for row_dom in self.summary_rows.iter() {
                 if row_dom.active {
@@ -588,6 +621,7 @@ impl LedgerView {
         self.last_header_vis_cols = vis_col_count;
         self.last_header_epoch = data_epoch;
         self.last_summary_collapsed = Some(collapsed);
+        self.last_summary_window = Some(args.window);
 
         let active_cols = vis_col_count.min(self.visible_tickers.len().saturating_sub(col_start));
         for slot in 0..self.col_capacity {
@@ -615,8 +649,14 @@ impl LedgerView {
             }
         }
 
+        let tr = lang.translate();
+        let win_lbl = args.window.localized_label(lang);
         let labels = [
-            lang.text("widget.crypto_etf.summary_total"),
+            t!(
+                tr,
+                "widget.crypto_etf.summary_total_scoped",
+                window = win_lbl
+            ),
             lang.text("widget.crypto_etf.summary_avg"),
             lang.text("widget.crypto_etf.summary_max"),
             lang.text("widget.crypto_etf.summary_min"),
@@ -679,7 +719,14 @@ impl LedgerView {
 
         self.rebuild_visible_tickers(matrix, proj.selected_mask);
         let f = matrix.ticker_count();
-        let len = proj.bars.len();
+        let total_proj_bars = proj.bars.len();
+        let range_start = args.bar_range.start.min(total_proj_bars);
+        let range_end = args.bar_range.end.clamp(range_start, total_proj_bars);
+        let clamped_range = VisibleRange {
+            start: range_start,
+            end: range_end,
+        };
+        let len = range_end - range_start;
         self.total_bars = len;
 
         let (vp_w, vp_h) = self.right_viewport_size(ctx.window, (args.pane_w, args.pane_h));
@@ -719,11 +766,12 @@ impl LedgerView {
             && self.last_rows_vis_count == vis_row_count
             && self.last_rows_vis_cols == vis_col_count
             && self.last_rows_total_bars == len
+            && self.last_rows_range == Some(clamped_range)
             && self.last_rows_epoch == data_epoch
         {
             if self.last_rows_sub_x != sub_x {
                 self.last_rows_sub_x = sub_x;
-                for row_dom in self.rows.iter().take(vis_row_count) {
+                for row_dom in &self.rows {
                     if row_dom.active {
                         ctx.window.set_motion_scalar(
                             row_dom.cols_inner,
@@ -742,6 +790,7 @@ impl LedgerView {
         self.last_rows_vis_count = vis_row_count;
         self.last_rows_vis_cols = vis_col_count;
         self.last_rows_total_bars = len;
+        self.last_rows_range = Some(clamped_range);
         self.last_rows_epoch = data_epoch;
         self.last_rows_sub_x = sub_x;
 
@@ -752,56 +801,159 @@ impl LedgerView {
             .len()
             .saturating_sub(col_start)
             .min(vis_col_count);
+        let row_pool_len = self.rows.len();
+        let col_pool_len = self.col_capacity;
+        let active_rows = len.saturating_sub(row_start).min(vis_row_count);
+        let mut row_used = [false; MAX_LEDGER_ROW_POOL];
+        let mut assigned_rows = [0u16; MAX_LEDGER_ROW_POOL];
+        let mut row_needs_slot = [false; MAX_LEDGER_ROW_POOL];
 
-        for (slot_idx, row_dom) in self.rows.iter_mut().enumerate() {
-            let rev_idx = row_start + slot_idx;
-            if slot_idx >= vis_row_count || rev_idx >= len {
-                if row_dom.active {
-                    row_dom.active = false;
-                    row_dom.bound_bar.set(None);
-                    let _ = ctx
-                        .window
-                        .set_layout_style(row_dom.root, LayoutStyle::default().display_none());
+        if active_rows > 0 {
+            let max_bar = range_end - 1 - row_start;
+            let min_bar = range_end - (row_start + active_rows);
+            let mut bar_to_slot = [u16::MAX; MAX_LEDGER_ROW_POOL];
+            for (slot_idx, row_dom) in self.rows.iter().enumerate().take(row_pool_len) {
+                if row_dom.active
+                    && let Some(prev_bar) = row_dom.rendered_bar
+                    && prev_bar >= min_bar
+                    && prev_bar <= max_bar
+                {
+                    bar_to_slot[prev_bar - min_bar] = slot_idx as u16;
                 }
-                continue;
             }
-            let bar_idx = len - 1 - rev_idx;
-            let bar = &proj.bars[bar_idx];
+            for vis_offset in 0..active_rows {
+                let bar_idx = max_bar - vis_offset;
+                let existing = bar_to_slot[bar_idx - min_bar];
+                if existing != u16::MAX && !row_used[usize::from(existing)] {
+                    row_used[usize::from(existing)] = true;
+                    assigned_rows[vis_offset] = existing;
+                } else {
+                    row_needs_slot[vis_offset] = true;
+                }
+            }
+            let mut next_free_row = 0usize;
+            for vis_offset in 0..active_rows {
+                if row_needs_slot[vis_offset] {
+                    while next_free_row < row_pool_len && row_used[next_free_row] {
+                        next_free_row += 1;
+                    }
+                    row_used[next_free_row] = true;
+                    assigned_rows[vis_offset] = next_free_row as u16;
+                    next_free_row += 1;
+                }
+            }
+        }
+
+        for (vis_offset, &assigned_slot) in assigned_rows.iter().enumerate().take(active_rows) {
+            let rev_idx = row_start + vis_offset;
+            let row_slot = usize::from(assigned_slot);
+            let bar_idx = range_end - 1 - rev_idx;
+            let row_dom = &mut self.rows[row_slot];
             let was_inactive = !row_dom.active;
+            let base_top = (row_slot as f32) * LEDGER_ROW_HEIGHT_PX;
             if was_inactive {
                 row_dom.active = true;
                 let _ = ctx
                     .window
-                    .set_layout_style(row_dom.root, ledger_row_layout());
+                    .set_layout_style(row_dom.root, ledger_data_row_layout_at(base_top));
             }
-            row_dom.bound_bar.set(Some(bar_idx));
+            let delta_y = (vis_offset as f32) * LEDGER_ROW_HEIGHT_PX - base_top;
+            if was_inactive || row_dom.last_translate_y != delta_y {
+                row_dom.last_translate_y = delta_y;
+                ctx.window
+                    .set_motion_scalar(row_dom.root, PropertyKind::TranslateY, delta_y);
+            }
             if sub_x_changed || was_inactive {
                 ctx.window
                     .set_motion_scalar(row_dom.cols_inner, PropertyKind::TranslateX, sub_x);
             }
 
-            let date_str = format_bar_period_label(proj.granularity, bar.start_date, bar.end_date);
-            if row_dom.last_date != date_str {
-                row_dom.last_date = date_str.clone();
-                ctx.window.set_text_paint_only(row_dom.date_text, date_str);
+            let row_same_bar = !was_inactive
+                && row_dom.rendered_bar == Some(bar_idx)
+                && row_dom.rendered_epoch == data_epoch;
+            if row_same_bar
+                && row_dom.rendered_col_start == col_start
+                && row_dom.rendered_vis_cols == vis_cols_len
+            {
+                continue;
             }
 
-            let total_opt = bar.has_any_present.then_some(bar.net_flow);
-            sync_data_total_cell(ctx.window, &theme, row_dom, total_opt, total_max_abs);
+            row_dom.bound_bar.set(Some(bar_idx));
+            row_dom.rendered_bar = Some(bar_idx);
+            row_dom.rendered_col_start = col_start;
+            row_dom.rendered_vis_cols = vis_cols_len;
+            row_dom.rendered_epoch = data_epoch;
 
-            for col_slot in 0..self.col_capacity {
+            if !row_same_bar {
+                let bar = &proj.bars[bar_idx];
+                let date_str =
+                    format_bar_period_label(proj.granularity, bar.start_date, bar.end_date);
+                if row_dom.last_date != date_str {
+                    row_dom.last_date = date_str.clone();
+                    ctx.window.set_text_paint_only(row_dom.date_text, date_str);
+                }
+                let total_opt = bar.has_any_present.then_some(bar.net_flow);
+                sync_data_total_cell(ctx.window, &theme, row_dom, total_opt, total_max_abs);
+            }
+
+            let mut col_used = [false; MAX_LEDGER_COL_POOL];
+            for vis_col in 0..vis_cols_len {
+                let abs_col = col_start + vis_col;
+                let col_slot = abs_col % col_pool_len;
+                col_used[col_slot] = true;
+                let ti = self.visible_tickers[abs_col];
                 let cell = &mut row_dom.cells[col_slot];
-                if col_slot < vis_cols_len {
-                    let ti = self.visible_tickers[col_start + col_slot];
-                    let val_opt = proj.bar_flow_for_ticker(bar_idx, ti, f);
-                    let col_max_abs = summary.ticker_cols.get(ti).map_or(0.0, |c| c.max_abs);
-                    sync_cell_value(ctx.window, &theme, cell, val_opt, col_max_abs);
-                } else if cell.active {
-                    cell.active = false;
-                    cell.last_text = SmolStr::new_static("");
+                let cell_was_inactive = !cell.active;
+                let base_left = (col_slot as f32) * LEDGER_COL_WIDTH_PX;
+                if cell_was_inactive {
+                    cell.active = true;
                     let _ = ctx
                         .window
-                        .set_layout_style(cell.dom.box_node, LayoutStyle::default().display_none());
+                        .set_layout_style(cell.dom.box_node, ledger_data_cell_layout_at(base_left));
+                }
+                let delta_x = (vis_col as f32) * LEDGER_COL_WIDTH_PX - base_left;
+                if cell_was_inactive || cell.last_translate_x != delta_x {
+                    cell.last_translate_x = delta_x;
+                    ctx.window.set_motion_scalar(
+                        cell.dom.box_node,
+                        PropertyKind::TranslateX,
+                        delta_x,
+                    );
+                }
+                if row_same_bar && !cell_was_inactive && cell.rendered_ticker == Some(ti) {
+                    continue;
+                }
+                cell.rendered_ticker = Some(ti);
+                let val_opt = proj.bar_flow_for_ticker(bar_idx, ti, f);
+                let col_max_abs = summary.ticker_cols.get(ti).map_or(0.0, |c| c.max_abs);
+                sync_data_cell_value(ctx.window, &theme, cell, val_opt, col_max_abs);
+            }
+            if vis_cols_len < col_pool_len {
+                for (col_slot, cell) in row_dom.cells.iter_mut().enumerate().take(col_pool_len) {
+                    if !col_used[col_slot] && cell.active {
+                        cell.active = false;
+                        cell.rendered_ticker = None;
+                        cell.last_translate_x = f32::NAN;
+                        cell.last_text = SmolStr::new_static("");
+                        let _ = ctx.window.set_layout_style(
+                            cell.dom.box_node,
+                            LayoutStyle::default().display_none(),
+                        );
+                    }
+                }
+            }
+        }
+
+        if active_rows < row_pool_len {
+            for (slot_idx, row_dom) in self.rows.iter_mut().enumerate().take(row_pool_len) {
+                if !row_used[slot_idx] && row_dom.active {
+                    row_dom.active = false;
+                    row_dom.bound_bar.set(None);
+                    row_dom.rendered_bar = None;
+                    row_dom.last_translate_y = f32::NAN;
+                    let _ = ctx
+                        .window
+                        .set_layout_style(row_dom.root, LayoutStyle::default().display_none());
                 }
             }
         }
@@ -838,6 +990,8 @@ impl LedgerView {
                         text_node,
                     },
                     active: false,
+                    rendered_ticker: None,
+                    last_translate_x: f32::NAN,
                     last_text: SmolStr::new_static(""),
                     last_fg: None,
                     last_bg: None,
@@ -899,19 +1053,12 @@ impl LedgerView {
         } else {
             window.viewport().height.value()
         };
-        let kpi_est = if est_pane_h < 260.0 {
-            48.0
-        } else if total_w < 520.0 {
-            118.0
-        } else {
-            64.0
-        };
         let summary_est = if est_pane_h < LEDGER_SUMMARY_COLLAPSE_H_PX {
             LEDGER_ROW_HEIGHT_PX + 1.0
         } else {
             4.0 * LEDGER_ROW_HEIGHT_PX + 1.0
         };
-        let est_vp_h = (est_pane_h - 33.0 - kpi_est - (LEDGER_ROW_HEIGHT_PX + 1.0) - summary_est)
+        let est_vp_h = (est_pane_h - 33.0 - (LEDGER_ROW_HEIGHT_PX + 1.0) - summary_est)
             .max(LEDGER_ROW_HEIGHT_PX);
         let right_w = (total_w - 16.0 - LEDGER_FROZEN_WIDTH_PX).max(1.0);
         (right_w, est_vp_h)
@@ -942,6 +1089,8 @@ fn mount_ledger_cell(
             text_node,
         },
         active: false,
+        rendered_ticker: None,
+        last_translate_x: f32::NAN,
         last_text: SmolStr::new_static(""),
         last_fg: None,
         last_bg: None,
@@ -1057,6 +1206,7 @@ fn mount_ledger_row(
             .row()
             .absolute()
             .inset_xy(px(0.0), px(0.0))
+            .width_percent(1.0)
             .height_percent(1.0),
         VisualStyle::default(),
     );
@@ -1076,6 +1226,11 @@ fn mount_ledger_row(
         cells,
         bound_bar,
         active: false,
+        rendered_bar: None,
+        rendered_col_start: 0,
+        rendered_vis_cols: 0,
+        rendered_epoch: 0,
+        last_translate_y: f32::NAN,
         last_date: SmolStr::new_static(""),
         last_total_text: SmolStr::new_static(""),
         last_total_fg: None,
@@ -1179,6 +1334,16 @@ fn sync_cell_value(
         cell.active = true;
         let _ = window.set_layout_style(cell.dom.box_node, ledger_cell_layout());
     }
+    sync_data_cell_value(window, theme, cell, val_opt, col_max_abs);
+}
+
+fn sync_data_cell_value(
+    window: &mut Window,
+    theme: &Theme,
+    cell: &mut LedgerCellState,
+    val_opt: Option<f64>,
+    col_max_abs: f64,
+) {
     let (txt, fg) = format_cell_text_color(val_opt, theme);
     let bg = heatmap_bg(val_opt, col_max_abs, theme);
     if cell.last_text != txt {
@@ -1243,6 +1408,18 @@ fn ledger_row_layout() -> LayoutStyle {
         .overflow_hidden()
 }
 
+fn ledger_data_row_layout_at(top_y: f32) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .absolute()
+        .inset_xy(px(0.0), px(top_y))
+        .width_percent(1.0)
+        .height(px(LEDGER_ROW_HEIGHT_PX))
+        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+        .align_center()
+        .overflow_hidden()
+}
+
 fn ledger_cell_layout() -> LayoutStyle {
     LayoutStyle::default()
         .row()
@@ -1251,6 +1428,17 @@ fn ledger_cell_layout() -> LayoutStyle {
         .padding(LogicalEdges::xy(px(6.0), px(0.0)))
         .align_center()
         .flex_shrink(0.0)
+}
+
+fn ledger_data_cell_layout_at(left_x: f32) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .absolute()
+        .inset_xy(px(left_x), px(0.0))
+        .width(px(LEDGER_COL_WIDTH_PX))
+        .height_percent(1.0)
+        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+        .align_center()
 }
 
 fn header_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {

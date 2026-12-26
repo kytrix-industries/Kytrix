@@ -1,4 +1,4 @@
-use time::{Date, Duration, Month};
+use time::Date;
 
 use crate::{analytics::ResampledBar, config::EtfWindow};
 
@@ -89,6 +89,11 @@ impl Default for EtfViewport {
 impl EtfViewport {
     pub fn is_following_latest(&self) -> bool {
         self.right_offset <= FOLLOW_LATEST_SNAP_EPS
+    }
+
+    #[inline]
+    pub fn is_custom(&self) -> bool {
+        self.custom_zoom || !self.is_following_latest()
     }
 
     pub fn clamp(&mut self, len: usize) {
@@ -339,37 +344,9 @@ pub fn window_preset_bar_range(window: EtfWindow, bars: &[ResampledBar]) -> Visi
         return VisibleRange { start: 0, end: 0 };
     }
     let latest_date = bars[len - 1].end_date;
-    let start = match window {
-        EtfWindow::All => 0,
-        EtfWindow::Days30 => {
-            let cutoff = latest_date
-                .checked_sub(Duration::days(30))
-                .unwrap_or(Date::MIN);
-            bars.partition_point(|b| b.end_date < cutoff)
-        }
-        EtfWindow::Days90 => {
-            let cutoff = latest_date
-                .checked_sub(Duration::days(90))
-                .unwrap_or(Date::MIN);
-            bars.partition_point(|b| b.end_date < cutoff)
-        }
-        EtfWindow::Days180 => {
-            let cutoff = latest_date
-                .checked_sub(Duration::days(180))
-                .unwrap_or(Date::MIN);
-            bars.partition_point(|b| b.end_date < cutoff)
-        }
-        EtfWindow::Year1 => {
-            let cutoff = latest_date
-                .checked_sub(Duration::days(365))
-                .unwrap_or(Date::MIN);
-            bars.partition_point(|b| b.end_date < cutoff)
-        }
-        EtfWindow::Ytd => {
-            let jan1 = Date::from_calendar_date(latest_date.year(), Month::January, 1)
-                .unwrap_or(Date::MIN);
-            bars.partition_point(|b| b.end_date < jan1)
-        }
+    let start = match window.cutoff_date(latest_date) {
+        None => 0,
+        Some(cutoff) => bars.partition_point(|b| b.end_date < cutoff),
     };
     VisibleRange {
         start: start.min(len.saturating_sub(1)),

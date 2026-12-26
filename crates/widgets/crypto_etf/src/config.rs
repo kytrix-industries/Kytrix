@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use time::{Date, Duration, Month};
 use widget::{
     persistence::{WidgetConfig, WidgetConfigSchemaVersion},
     services::LanguageState,
 };
 
 use crate::model::{EtfAsset, EtfAssetMatrix};
+
+pub const MAX_COMPARE_FUNDS: usize = 6;
+pub const DEFAULT_ISSUERS_COMPARE_COUNT: usize = 5;
 
 const fn default_true() -> bool {
     true
@@ -106,17 +110,39 @@ impl EtfGranularity {
         }
     }
 
+    pub const fn unit_label_key(self) -> &'static str {
+        match self {
+            Self::Daily => "widget.crypto_etf.unit_day",
+            Self::Weekly => "widget.crypto_etf.unit_week",
+            Self::Monthly => "widget.crypto_etf.unit_month",
+        }
+    }
+
+    #[must_use]
+    pub const fn step_window(self, window: EtfWindow) -> EtfWindow {
+        match (self, window) {
+            (Self::Weekly, EtfWindow::Days7) => EtfWindow::Days30,
+            (Self::Monthly, EtfWindow::Days7 | EtfWindow::Days30) => EtfWindow::Days90,
+            _ => window,
+        }
+    }
+
     pub fn localized_label(self, lang: &LanguageState) -> SmolStr {
         lang.text(self.label_key())
+    }
+
+    pub fn localized_unit(self, lang: &LanguageState) -> SmolStr {
+        lang.text(self.unit_label_key())
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EtfWindow {
+    Days7,
+    Days30,
     #[default]
     Days90,
-    Days30,
     Days180,
     Year1,
     Ytd,
@@ -124,7 +150,8 @@ pub enum EtfWindow {
 }
 
 impl EtfWindow {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::Days7,
         Self::Days30,
         Self::Days90,
         Self::Days180,
@@ -135,29 +162,32 @@ impl EtfWindow {
 
     pub const fn index(self) -> usize {
         match self {
-            Self::Days30 => 0,
-            Self::Days90 => 1,
-            Self::Days180 => 2,
-            Self::Year1 => 3,
-            Self::Ytd => 4,
-            Self::All => 5,
+            Self::Days7 => 0,
+            Self::Days30 => 1,
+            Self::Days90 => 2,
+            Self::Days180 => 3,
+            Self::Year1 => 4,
+            Self::Ytd => 5,
+            Self::All => 6,
         }
     }
 
     pub const fn from_index(idx: usize) -> Option<Self> {
         match idx {
-            0 => Some(Self::Days30),
-            1 => Some(Self::Days90),
-            2 => Some(Self::Days180),
-            3 => Some(Self::Year1),
-            4 => Some(Self::Ytd),
-            5 => Some(Self::All),
+            0 => Some(Self::Days7),
+            1 => Some(Self::Days30),
+            2 => Some(Self::Days90),
+            3 => Some(Self::Days180),
+            4 => Some(Self::Year1),
+            5 => Some(Self::Ytd),
+            6 => Some(Self::All),
             _ => None,
         }
     }
 
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Days7 => "days_7",
             Self::Days30 => "days_30",
             Self::Days90 => "days_90",
             Self::Days180 => "days_180",
@@ -169,12 +199,57 @@ impl EtfWindow {
 
     pub const fn label_key(self) -> &'static str {
         match self {
+            Self::Days7 => "widget.crypto_etf.window_7d",
             Self::Days30 => "widget.crypto_etf.window_30d",
             Self::Days90 => "widget.crypto_etf.window_90d",
             Self::Days180 => "widget.crypto_etf.window_180d",
             Self::Year1 => "widget.crypto_etf.window_1y",
             Self::Ytd => "widget.crypto_etf.window_ytd",
             Self::All => "widget.crypto_etf.window_all",
+        }
+    }
+
+    #[must_use]
+    pub const fn clamp_granularity(self, granularity: EtfGranularity) -> EtfGranularity {
+        match (self, granularity) {
+            (Self::Days7, _) => EtfGranularity::Daily,
+            (Self::Days30, EtfGranularity::Monthly) => EtfGranularity::Weekly,
+            _ => granularity,
+        }
+    }
+
+    pub fn cutoff_date(self, latest_date: Date) -> Option<Date> {
+        match self {
+            Self::All => None,
+            Self::Days7 => Some(
+                latest_date
+                    .checked_sub(Duration::days(7))
+                    .unwrap_or(Date::MIN),
+            ),
+            Self::Days30 => Some(
+                latest_date
+                    .checked_sub(Duration::days(30))
+                    .unwrap_or(Date::MIN),
+            ),
+            Self::Days90 => Some(
+                latest_date
+                    .checked_sub(Duration::days(90))
+                    .unwrap_or(Date::MIN),
+            ),
+            Self::Days180 => Some(
+                latest_date
+                    .checked_sub(Duration::days(180))
+                    .unwrap_or(Date::MIN),
+            ),
+            Self::Year1 => Some(
+                latest_date
+                    .checked_sub(Duration::days(365))
+                    .unwrap_or(Date::MIN),
+            ),
+            Self::Ytd => Some(
+                Date::from_calendar_date(latest_date.year(), Month::January, 1)
+                    .unwrap_or(Date::MIN),
+            ),
         }
     }
 
@@ -341,11 +416,11 @@ pub struct CryptoEtfConfig {
     #[serde(default)]
     pub view: EtfView,
     #[serde(default)]
-    pub selected_funds: Vec<SmolStr>,
+    pub flow_funds: Vec<SmolStr>,
     #[serde(default)]
-    pub granularity: EtfGranularity,
+    pub flow_granularity: EtfGranularity,
     #[serde(default)]
-    pub window: EtfWindow,
+    pub flow_window: EtfWindow,
     #[serde(default)]
     pub bar_mode: EtfBarMode,
     #[serde(default = "default_true")]
@@ -353,7 +428,17 @@ pub struct CryptoEtfConfig {
     #[serde(default)]
     pub ma_period: EtfMaPeriod,
     #[serde(default)]
+    pub issuers_window: EtfWindow,
+    #[serde(default)]
+    pub issuers_compare_funds: Vec<SmolStr>,
+    #[serde(default)]
     pub issuer_sort: IssuerSortSpec,
+    #[serde(default)]
+    pub ledger_funds: Vec<SmolStr>,
+    #[serde(default)]
+    pub ledger_granularity: EtfGranularity,
+    #[serde(default)]
+    pub ledger_window: EtfWindow,
 }
 
 impl Default for CryptoEtfConfig {
@@ -361,61 +446,135 @@ impl Default for CryptoEtfConfig {
         Self {
             asset: EtfAsset::default(),
             view: EtfView::default(),
-            selected_funds: Vec::new(),
-            granularity: EtfGranularity::default(),
-            window: EtfWindow::Days90,
+            flow_funds: Vec::new(),
+            flow_granularity: EtfGranularity::default(),
+            flow_window: EtfWindow::Days90,
             bar_mode: EtfBarMode::default(),
             show_cumulative: true,
             ma_period: EtfMaPeriod::default(),
+            issuers_window: EtfWindow::Days90,
+            issuers_compare_funds: Vec::new(),
             issuer_sort: IssuerSortSpec::default(),
+            ledger_funds: Vec::new(),
+            ledger_granularity: EtfGranularity::default(),
+            ledger_window: EtfWindow::Days90,
         }
     }
 }
 
-impl CryptoEtfConfig {
-    pub fn sanitize_for_asset(&mut self, matrix: &EtfAssetMatrix) -> bool {
-        if self.selected_funds.is_empty() {
-            return false;
-        }
-        let original_len = self.selected_funds.len();
-        let mut seen_mask = 0u64;
-        let mut write = 0usize;
-        for read in 0..original_len {
-            if let Some(ti) = matrix.ticker_index(self.selected_funds[read].as_str()) {
-                let bit = 1u64 << ti;
-                if (seen_mask & bit) == 0 {
-                    seen_mask |= bit;
-                    if write != read {
-                        self.selected_funds.swap(write, read);
-                    }
-                    write += 1;
+fn sanitize_fund_subset(funds: &mut Vec<SmolStr>, matrix: &EtfAssetMatrix) -> bool {
+    if funds.is_empty() {
+        return false;
+    }
+    let original_len = funds.len();
+    let mut seen_mask = 0u64;
+    let mut write = 0usize;
+    for read in 0..original_len {
+        if let Some(ti) = matrix.ticker_index(funds[read].as_str()) {
+            let bit = 1u64 << ti;
+            if (seen_mask & bit) == 0 {
+                seen_mask |= bit;
+                if write != read {
+                    funds.swap(write, read);
                 }
+                write += 1;
             }
         }
-        let mut changed = write != original_len;
-        self.selected_funds.truncate(write);
-        let ticker_count = matrix.ticker_count();
-        if ticker_count > 0 && self.selected_funds.len() >= ticker_count {
-            self.selected_funds.clear();
+    }
+    let mut changed = write != original_len;
+    funds.truncate(write);
+    let ticker_count = matrix.ticker_count();
+    if ticker_count > 0 && funds.len() >= ticker_count {
+        funds.clear();
+        changed = true;
+    }
+    changed
+}
+
+fn sanitize_compare_funds(funds: &mut Vec<SmolStr>, matrix: &EtfAssetMatrix) -> bool {
+    if funds.is_empty() {
+        return false;
+    }
+    let original_len = funds.len();
+    let mut seen_mask = 0u64;
+    let mut write = 0usize;
+    for read in 0..original_len {
+        if write >= MAX_COMPARE_FUNDS {
+            break;
+        }
+        if let Some(ti) = matrix.ticker_index(funds[read].as_str()) {
+            let bit = 1u64 << ti;
+            if (seen_mask & bit) == 0 {
+                seen_mask |= bit;
+                if write != read {
+                    funds.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+    }
+    let changed = write != original_len;
+    funds.truncate(write);
+    changed
+}
+
+impl CryptoEtfConfig {
+    pub fn sanitize_for_asset(&mut self, matrix: &EtfAssetMatrix) -> bool {
+        let mut changed = false;
+        let clamped_flow = self.flow_window.clamp_granularity(self.flow_granularity);
+        if clamped_flow != self.flow_granularity {
+            self.flow_granularity = clamped_flow;
+            changed = true;
+        }
+        let clamped_ledger = self
+            .ledger_window
+            .clamp_granularity(self.ledger_granularity);
+        if clamped_ledger != self.ledger_granularity {
+            self.ledger_granularity = clamped_ledger;
+            changed = true;
+        }
+        if sanitize_fund_subset(&mut self.flow_funds, matrix) {
+            changed = true;
+        }
+        if sanitize_fund_subset(&mut self.ledger_funds, matrix) {
+            changed = true;
+        }
+        if sanitize_compare_funds(&mut self.issuers_compare_funds, matrix) {
             changed = true;
         }
         changed
     }
 
-    pub fn selected_mask(&self, matrix: &EtfAssetMatrix) -> u64 {
-        if self.selected_funds.is_empty() {
+    pub fn effective_mask_for(matrix: &EtfAssetMatrix, funds: &[SmolStr]) -> u64 {
+        if funds.is_empty() {
             return matrix.all_tickers_mask();
         }
         let mut mask = 0u64;
-        for name in &self.selected_funds {
+        for name in funds {
             if let Some(idx) = matrix.ticker_index(name.as_str()) {
                 mask |= 1u64 << idx;
             }
         }
         mask
     }
+
+    pub fn flow_mask(&self, matrix: &EtfAssetMatrix) -> u64 {
+        Self::effective_mask_for(matrix, &self.flow_funds)
+    }
+
+    pub fn ledger_mask(&self, matrix: &EtfAssetMatrix) -> u64 {
+        Self::effective_mask_for(matrix, &self.ledger_funds)
+    }
+
+    pub const fn active_window(&self) -> EtfWindow {
+        match self.view {
+            EtfView::Flow => self.flow_window,
+            EtfView::Issuers => self.issuers_window,
+            EtfView::Ledger => self.ledger_window,
+        }
+    }
 }
 
 impl WidgetConfig for CryptoEtfConfig {
-    const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
+    const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::new(2);
 }

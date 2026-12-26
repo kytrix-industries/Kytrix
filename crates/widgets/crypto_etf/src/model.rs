@@ -1,4 +1,7 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use data_core::{error::LocalizedError as _, stream::StreamCloseReason};
 use i18n::t;
@@ -16,10 +19,22 @@ use widget::{
     status::{FailureSpec, LocalizedText, NoticeSpec},
 };
 
-use crate::{config::CryptoEtfConfig, viewport::EtfViewport};
+use crate::{
+    config::{CryptoEtfConfig, EtfWindow},
+    viewport::EtfViewport,
+};
 
 pub const MAX_ETF_DAYS_PER_ASSET: usize = 16_384;
 pub const MAX_ETF_TICKERS: usize = 64;
+
+const _: () = assert!(MAX_ETF_DAYS_PER_ASSET <= u16::MAX as usize);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TickerDayCounts {
+    pub positive: u16,
+    pub present: u16,
+}
 
 const NOT_A_READING: SmolStr = SmolStr::new_static("--");
 
@@ -86,7 +101,7 @@ impl EtfAsset {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct EtfAssetMatrix {
     pub asset: EtfAsset,
     pub tickers: Arc<[SmolStr]>,
@@ -99,9 +114,25 @@ pub struct EtfAssetMatrix {
     pub flows_row_major: Box<[f64]>,
     pub ticker_cum_col_major: Box<[f64]>,
     pub ticker_abs_flow_sum: Box<[f64]>,
-    pub ticker_positive_days: Box<[u32]>,
-    pub ticker_present_days: Box<[u32]>,
     pub recent_active_mask: u64,
+    ticker_counts_col_major: OnceLock<Box<[TickerDayCounts]>>,
+}
+
+impl PartialEq for EtfAssetMatrix {
+    fn eq(&self, other: &Self) -> bool {
+        self.asset == other.asset
+            && self.tickers == other.tickers
+            && self.dates == other.dates
+            && self.iso_week_keys == other.iso_week_keys
+            && self.month_keys == other.month_keys
+            && self.day_totals == other.day_totals
+            && self.day_total_present == other.day_total_present
+            && self.day_present_masks == other.day_present_masks
+            && self.flows_row_major == other.flows_row_major
+            && self.ticker_cum_col_major == other.ticker_cum_col_major
+            && self.ticker_abs_flow_sum == other.ticker_abs_flow_sum
+            && self.recent_active_mask == other.recent_active_mask
+    }
 }
 
 impl EtfAssetMatrix {
@@ -118,9 +149,8 @@ impl EtfAssetMatrix {
             flows_row_major: Box::from([]),
             ticker_cum_col_major: Box::from([]),
             ticker_abs_flow_sum: Box::from([]),
-            ticker_positive_days: Box::from([]),
-            ticker_present_days: Box::from([]),
             recent_active_mask: 0,
+            ticker_counts_col_major: OnceLock::new(),
         }
     }
 
@@ -187,6 +217,85 @@ impl EtfAssetMatrix {
             return 0.0;
         }
         self.ticker_cum_col_major[ticker * d + (d - 1)]
+    }
+
+    #[inline]
+    pub fn ticker_base_cum(&self, ticker: usize, day_start: usize) -> f64 {
+        let d = self.dates.len();
+        if day_start == 0 || d == 0 || ticker >= self.tickers.len() {
+            return 0.0;
+        }
+        let idx = (day_start - 1).min(d - 1);
+        self.ticker_cum_col_major[ticker * d + idx]
+    }
+
+    pub fn ensure_counts_prefix(&self) -> &[TickerDayCounts] {
+        self.ticker_counts_col_major.get_or_init(|| {
+            let d = self.dates.len();
+            let f = self.tickers.len();
+            if d == 0 || f == 0 {
+                return Box::from([]);
+            }
+            let mut out = vec![TickerDayCounts::default(); f * d];
+            let mut running = [TickerDayCounts::default(); MAX_ETF_TICKERS];
+            for day in 0..d {
+                let mut bits = self.day_present_masks[day];
+                let row = &self.flows_row_major[day * f..(day + 1) * f];
+                while bits != 0 {
+                    let ti = bits.trailing_zeros() as usize;
+                    running[ti].present += 1;
+                    if row[ti] > 0.0 {
+                        running[ti].positive += 1;
+                    }
+                    bits &= bits - 1;
+                }
+                for (ti, &counts) in running.iter().enumerate().take(f) {
+                    out[ti * d + day] = counts;
+                }
+            }
+            out.into_boxed_slice()
+        })
+    }
+
+    #[inline]
+    pub fn ticker_window_counts(
+        &self,
+        ticker: usize,
+        day_start: usize,
+        day_end: usize,
+    ) -> (u32, u32) {
+        let d = self.dates.len();
+        if ticker >= self.tickers.len() || d == 0 {
+            return (0, 0);
+        }
+        let s = day_start.min(d);
+        let e = day_end.clamp(s, d);
+        if s >= e {
+            return (0, 0);
+        }
+        let col = &self.ensure_counts_prefix()[ticker * d..(ticker + 1) * d];
+        let end_c = col[e - 1];
+        let start_c = if s == 0 {
+            TickerDayCounts::default()
+        } else {
+            col[s - 1]
+        };
+        (
+            u32::from(end_c.positive.saturating_sub(start_c.positive)),
+            u32::from(end_c.present.saturating_sub(start_c.present)),
+        )
+    }
+
+    pub fn window_day_range(&self, window: EtfWindow) -> (usize, usize) {
+        let d = self.dates.len();
+        if d == 0 {
+            return (0, 0);
+        }
+        let Some(cutoff) = window.cutoff_date(self.dates[d - 1]) else {
+            return (0, d);
+        };
+        let start = self.dates.partition_point(|&date| date < cutoff);
+        (start.min(d - 1), d)
     }
 }
 
@@ -347,9 +456,7 @@ impl EtfSnapshot {
             let mut flows_row_major = vec![0.0f64; d * f];
             let mut ticker_cum_col_major = vec![0.0f64; f * d];
             let mut ticker_abs_flow_sum = vec![0.0f64; f];
-            let mut ticker_positive_days = vec![0u32; f];
-            let mut ticker_present_days = vec![0u32; f];
-            let mut running_ticker_cum = vec![0.0f64; f];
+            let mut running_ticker_cum = [0.0f64; MAX_ETF_TICKERS];
             let mut running_total_cum = 0.0f64;
 
             for out_d in 0..d {
@@ -375,10 +482,6 @@ impl EtfSnapshot {
                             flows_row_major[row_offset + active_f] = v;
                             day_mask |= 1u64 << active_f;
                             ticker_abs_flow_sum[active_f] += v.abs();
-                            if v > 0.0 {
-                                ticker_positive_days[active_f] += 1;
-                            }
-                            ticker_present_days[active_f] += 1;
                             running_ticker_cum[active_f] += v;
                             if !running_ticker_cum[active_f].is_finite() {
                                 return Err(EtfParseError::NonFiniteAssets { asset, date });
@@ -392,10 +495,6 @@ impl EtfSnapshot {
                             flows_row_major[row_offset + active_f] = v;
                             day_mask |= 1u64 << active_f;
                             ticker_abs_flow_sum[active_f] += v.abs();
-                            if v > 0.0 {
-                                ticker_positive_days[active_f] += 1;
-                            }
-                            ticker_present_days[active_f] += 1;
                             running_ticker_cum[active_f] += v;
                             if !running_ticker_cum[active_f].is_finite() {
                                 return Err(EtfParseError::NonFiniteAssets { asset, date });
@@ -425,9 +524,8 @@ impl EtfSnapshot {
                 flows_row_major: flows_row_major.into_boxed_slice(),
                 ticker_cum_col_major: ticker_cum_col_major.into_boxed_slice(),
                 ticker_abs_flow_sum: ticker_abs_flow_sum.into_boxed_slice(),
-                ticker_positive_days: ticker_positive_days.into_boxed_slice(),
-                ticker_present_days: ticker_present_days.into_boxed_slice(),
                 recent_active_mask,
+                ticker_counts_col_major: OnceLock::new(),
             });
         }
 
@@ -732,30 +830,85 @@ fn format_compact_suffix(value: f64, suffix: &str) -> SmolStr {
 }
 
 pub fn format_header_date(date: Date) -> SmolStr {
-    format_smolstr!(
-        "{:04}-{:02}-{:02}",
-        date.year(),
-        u8::from(date.month()),
-        date.day()
-    )
+    let year = date.year();
+    if !(0..=9999).contains(&year) {
+        return format_smolstr!(
+            "{:04}-{:02}-{:02}",
+            year,
+            u8::from(date.month()),
+            date.day()
+        );
+    }
+    let y = year as u16;
+    let m = u8::from(date.month());
+    let d = date.day();
+    let buf = [
+        b'0' + (y / 1000) as u8,
+        b'0' + ((y / 100) % 10) as u8,
+        b'0' + ((y / 10) % 10) as u8,
+        b'0' + (y % 10) as u8,
+        b'-',
+        b'0' + m / 10,
+        b'0' + m % 10,
+        b'-',
+        b'0' + d / 10,
+        b'0' + d % 10,
+    ];
+    SmolStr::new(std::str::from_utf8(&buf).unwrap_or("--"))
 }
 
 pub fn format_short_date(date: Date) -> SmolStr {
-    format_smolstr!("{:02}-{:02}", u8::from(date.month()), date.day())
+    let m = u8::from(date.month());
+    let d = date.day();
+    let buf = [
+        b'0' + m / 10,
+        b'0' + m % 10,
+        b'-',
+        b'0' + d / 10,
+        b'0' + d % 10,
+    ];
+    SmolStr::new(std::str::from_utf8(&buf).unwrap_or("--"))
 }
 
 pub fn format_month_date(date: Date) -> SmolStr {
-    format_smolstr!("{:04}-{:02}", date.year(), u8::from(date.month()))
+    let year = date.year();
+    if !(0..=9999).contains(&year) {
+        return format_smolstr!("{:04}-{:02}", year, u8::from(date.month()));
+    }
+    let y = year as u16;
+    let m = u8::from(date.month());
+    let buf = [
+        b'0' + (y / 1000) as u8,
+        b'0' + ((y / 100) % 10) as u8,
+        b'0' + ((y / 10) % 10) as u8,
+        b'0' + (y % 10) as u8,
+        b'-',
+        b'0' + m / 10,
+        b'0' + m % 10,
+    ];
+    SmolStr::new(std::str::from_utf8(&buf).unwrap_or("--"))
 }
 
 pub fn format_week_range(start: Date, end: Date) -> SmolStr {
-    format_smolstr!(
-        "{:02}-{:02}..{:02}-{:02}",
-        u8::from(start.month()),
-        start.day(),
-        u8::from(end.month()),
-        end.day()
-    )
+    let sm = u8::from(start.month());
+    let sd = start.day();
+    let em = u8::from(end.month());
+    let ed = end.day();
+    let buf = [
+        b'0' + sm / 10,
+        b'0' + sm % 10,
+        b'-',
+        b'0' + sd / 10,
+        b'0' + sd % 10,
+        b'.',
+        b'.',
+        b'0' + em / 10,
+        b'0' + em % 10,
+        b'-',
+        b'0' + ed / 10,
+        b'0' + ed % 10,
+    ];
+    SmolStr::new(std::str::from_utf8(&buf).unwrap_or("--"))
 }
 
 pub fn format_win_rate(pos: u32, present: u32) -> SmolStr {
@@ -763,6 +916,37 @@ pub fn format_win_rate(pos: u32, present: u32) -> SmolStr {
         return NOT_A_READING;
     }
     let pct = (f64::from(pos) * 100.0) / f64::from(present);
+    let tenths_f = (pct * 10.0).round_ties_even();
+    if tenths_f.is_finite() && (0.0..=10_000.0).contains(&tenths_f) {
+        let tenths = tenths_f as u32;
+        let whole = tenths / 10;
+        let frac = (tenths % 10) as u8;
+        let mut buf = [0u8; 8];
+        let mut pos_idx = 0usize;
+        if whole >= 100 {
+            buf[pos_idx] = b'0' + (whole / 100) as u8;
+            pos_idx += 1;
+            buf[pos_idx] = b'0' + ((whole / 10) % 10) as u8;
+            pos_idx += 1;
+            buf[pos_idx] = b'0' + (whole % 10) as u8;
+            pos_idx += 1;
+        } else if whole >= 10 {
+            buf[pos_idx] = b'0' + (whole / 10) as u8;
+            pos_idx += 1;
+            buf[pos_idx] = b'0' + (whole % 10) as u8;
+            pos_idx += 1;
+        } else {
+            buf[pos_idx] = b'0' + whole as u8;
+            pos_idx += 1;
+        }
+        buf[pos_idx] = b'.';
+        buf[pos_idx + 1] = b'0' + frac;
+        buf[pos_idx + 2] = b'%';
+        pos_idx += 3;
+        if let Ok(s) = std::str::from_utf8(&buf[..pos_idx]) {
+            return SmolStr::new(s);
+        }
+    }
     format_smolstr!("{pct:.1}%")
 }
 

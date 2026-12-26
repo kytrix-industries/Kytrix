@@ -13,8 +13,8 @@ use ui::{
 use widget::services::LanguageState;
 
 use crate::{
-    analytics::{BarIssuerBreakdown, EtfProjection},
-    config::{EtfBarMode, EtfGranularity, EtfMaPeriod},
+    analytics::{BarIssuerBreakdown, EtfProjection, IssuersCompareSet},
+    config::{EtfBarMode, EtfGranularity, EtfMaPeriod, MAX_COMPARE_FUNDS},
     model::{
         EtfAssetMatrix, format_axis_tick, format_header_date, format_money, format_month_date,
         format_short_date, format_signed_money, format_week_range,
@@ -23,7 +23,6 @@ use crate::{
 };
 
 pub const MAX_FLOW_LEGEND_ITEMS: usize = 3;
-pub const MAX_ISSUERS_LEGEND_ITEMS: usize = 5;
 pub const HUD_TOP_CLEARANCE_PX: f32 = 24.0;
 pub const PLOT_PAD_X: f32 = 8.0;
 pub const PLOT_PAD_BOTTOM: f32 = 8.0;
@@ -80,12 +79,6 @@ pub struct FlowLegend {
     pub len: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct IssuersLegend {
-    pub items: [LegendItem; MAX_ISSUERS_LEGEND_ITEMS],
-    pub len: usize,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlowHoverCardData {
     pub net_flow: Option<f64>,
@@ -104,7 +97,7 @@ pub struct IssuersHoverEntry {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct IssuersHoverCardData {
-    pub entries: [IssuersHoverEntry; MAX_ISSUERS_LEGEND_ITEMS],
+    pub entries: [IssuersHoverEntry; MAX_COMPARE_FUNDS],
     pub len: u8,
 }
 
@@ -147,16 +140,75 @@ pub struct FlowHoverFrame {
 }
 
 #[derive(Clone, Debug)]
+pub struct CachedIssuersCurve {
+    pub ticker_idx: u8,
+    pub color_slot: u8,
+    pub base_color: Color,
+    pub base_cum: f64,
+    pub points: Vec<LogicalPoint>,
+}
+
+#[derive(Clone, Debug)]
 pub struct IssuersBaseScene {
-    pub content: ChartContent,
+    pub static_layers: ChartContent,
+    pub curves: Vec<CachedIssuersCurve>,
+    pub beacon_width: f32,
+    pub beacon_alpha: f32,
     pub right_axis: YAxisGeometry,
     pub x_ticks: Vec<XTick>,
     pub latest_right_badge: Option<(f32, SmolStr, Color)>,
-    pub legend: IssuersLegend,
     pub proj: EtfXProjection,
     pub day_start: usize,
     pub day_end: usize,
     pub plot: PlotRect,
+    pub is_rebased: bool,
+}
+
+impl IssuersBaseScene {
+    pub fn compose_content(&self, hovered_ticker: Option<usize>) -> ChartContent {
+        let mut content = self.static_layers.clone();
+        let active_hover =
+            hovered_ticker.filter(|&h| self.curves.iter().any(|c| usize::from(c.ticker_idx) == h));
+        let mut discs: Vec<DiscInstance> = Vec::new();
+        let mut hovered_idx: Option<usize> = None;
+        for (idx, curve) in self.curves.iter().enumerate() {
+            if active_hover == Some(usize::from(curve.ticker_idx)) {
+                hovered_idx = Some(idx);
+                continue;
+            }
+            let (color, width) = if active_hover.is_some() {
+                (curve.base_color.with_opacity(0.26), px(1.5))
+            } else {
+                (curve.base_color, px(1.8))
+            };
+            if curve.points.len() >= 2 {
+                content.push_polyline(PolylineLayer::new(curve.points.clone(), width, color));
+            } else if curve.points.len() == 1 {
+                discs.push(
+                    DiscInstance::new(curve.points[0], 3.0, color)
+                        .with_glow(self.beacon_width, self.beacon_alpha),
+                );
+            }
+        }
+        if let Some(idx) = hovered_idx {
+            let curve = &self.curves[idx];
+            if curve.points.len() >= 2 {
+                content.push_polyline(
+                    PolylineLayer::new(curve.points.clone(), px(2.4), curve.base_color)
+                        .with_glow(self.beacon_width * 0.5, self.beacon_alpha * 0.45),
+                );
+            } else if curve.points.len() == 1 {
+                discs.push(
+                    DiscInstance::new(curve.points[0], 3.5, curve.base_color)
+                        .with_glow(self.beacon_width, self.beacon_alpha),
+                );
+            }
+        }
+        if !discs.is_empty() {
+            content.push_discs(discs);
+        }
+        content
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1092,13 +1144,12 @@ pub fn evaluate_issuers_hover_pill(
 
 pub struct IssuersBaseSceneInput<'a> {
     pub matrix: &'a EtfAssetMatrix,
-    pub proj: &'a EtfProjection,
+    pub compare_set: &'a IssuersCompareSet,
     pub day_start: usize,
     pub day_end: usize,
     pub canvas_w: f32,
     pub canvas_h: f32,
     pub theme: &'a Theme,
-    pub lang: &'a LanguageState,
 }
 
 pub fn build_issuers_base_scene(
@@ -1111,6 +1162,10 @@ pub fn build_issuers_base_scene(
     let day_start = input.day_start.min(d);
     let day_end = input.day_end.clamp(day_start, d);
     let day_count = day_end.saturating_sub(day_start);
+    let is_rebased = day_start > 0;
+    let theme = input.theme;
+    let palette = theme.palette;
+    let glow = palette.glow;
 
     let vp = EtfViewport {
         visible_bars: day_count.max(1) as f64,
@@ -1119,35 +1174,67 @@ pub fn build_issuers_base_scene(
     };
     let x_proj = vp.x_projection(day_count, plot.x, plot.width);
 
-    if day_count == 0 || input.proj.top5[0].is_none() {
+    if day_count == 0 || input.compare_set.is_empty() {
         return IssuersBaseScene {
-            content: ChartContent::new(),
+            static_layers: ChartContent::new(),
+            curves: Vec::new(),
+            beacon_width: glow.beacon_width,
+            beacon_alpha: glow.beacon_alpha,
             right_axis: YAxisGeometry {
                 scale: compute_nice_scale(0.0, 1.0, 5),
                 ticks: Vec::new(),
-                accent_color: input.theme.palette.text_secondary,
+                accent_color: palette.text_secondary,
             },
             x_ticks: Vec::new(),
             latest_right_badge: None,
-            legend: IssuersLegend::default(),
             proj: x_proj,
             day_start,
             day_end,
             plot,
+            is_rebased,
         };
     }
 
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-    for entry in input.proj.top5 {
-        let Some(ti) = entry else {
+    let mut min_v = if is_rebased { 0.0f64 } else { f64::INFINITY };
+    let mut max_v = if is_rebased {
+        0.0f64
+    } else {
+        f64::NEG_INFINITY
+    };
+    let mut all_finite = [true; MAX_COMPARE_FUNDS];
+    for (slot, ti) in input.compare_set.active_tickers() {
+        let base_cum = input.matrix.ticker_base_cum(ti, day_start);
+        if !base_cum.is_finite() {
+            all_finite[slot] = false;
             continue;
-        };
-        let slice = &input.matrix.ticker_cum_slice(usize::from(ti))[day_start..day_end];
-        for &v in slice {
-            if v.is_finite() {
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
+        }
+        let slice = &input.matrix.ticker_cum_slice(ti)[day_start..day_end];
+        let mut s_min = f64::INFINITY;
+        let mut s_max = f64::NEG_INFINITY;
+        let mut curve_finite = true;
+        for &raw in slice {
+            if raw.is_finite() {
+                if raw < s_min {
+                    s_min = raw;
+                }
+                if raw > s_max {
+                    s_max = raw;
+                }
+            } else {
+                curve_finite = false;
+            }
+        }
+        all_finite[slot] = curve_finite;
+        if s_min.is_finite() {
+            let lo = s_min - base_cum;
+            if lo.is_finite() {
+                min_v = min_v.min(lo);
+            }
+        }
+        if s_max.is_finite() {
+            let hi = s_max - base_cum;
+            if hi.is_finite() {
+                max_v = max_v.max(hi);
             }
         }
     }
@@ -1160,31 +1247,32 @@ pub fn build_issuers_base_scene(
 
     let draw_top = plot.y;
     let draw_bottom = plot.y + plot.height;
-    let theme = input.theme;
-    let palette = theme.palette;
-    let glow = palette.glow;
+    let right_min = right_scale.min;
+    let right_max = right_scale.max;
+    let right_step = right_scale.step;
 
-    let mut content = ChartContent::new();
+    let mut static_layers = ChartContent::new();
     for &tick_v in &right_scale.ticks {
         scratch.grid_ys.push(value_to_y_band(
             tick_v,
-            right_scale.min,
-            right_scale.max,
+            right_min,
+            right_max,
             draw_top,
             draw_bottom,
         ));
     }
+    static_layers.layers.reserve(scratch.grid_ys.len() + 1);
     push_horizontal_grid(
-        &mut content,
+        &mut static_layers,
         plot,
         &scratch.grid_ys,
         palette.grid_line,
         true,
     );
 
-    if right_scale.min <= 0.0 && right_scale.max >= 0.0 {
-        let zero_y = value_to_y_band(0.0, right_scale.min, right_scale.max, draw_top, draw_bottom);
-        content.push_polyline(PolylineLayer::new(
+    if right_min <= 0.0 && right_max >= 0.0 {
+        let zero_y = value_to_y_band(0.0, right_min, right_max, draw_top, draw_bottom);
+        static_layers.push_polyline(PolylineLayer::new(
             vec![
                 LogicalPoint::new(px(plot.x), px(zero_y)),
                 LogicalPoint::new(px(plot.x + plot.width), px(zero_y)),
@@ -1194,70 +1282,97 @@ pub fn build_issuers_base_scene(
         ));
     }
 
-    for (slot, entry) in input.proj.top5.iter().enumerate() {
-        let Some(ti) = entry else {
-            continue;
-        };
-        let col = theme.series_color(slot);
-        let slice = &input.matrix.ticker_cum_slice(usize::from(*ti))[day_start..day_end];
-        scratch.points_a.clear();
-        for (rel_idx, &val) in slice.iter().enumerate() {
-            if val.is_finite() {
-                let x = x_proj.index_to_x(rel_idx);
-                let y =
-                    value_to_y_band(val, right_scale.min, right_scale.max, draw_top, draw_bottom);
-                scratch.points_a.push(LogicalPoint::new(px(x), px(y)));
+    let band_height = (draw_bottom - draw_top).max(1.0);
+    let scale_finite = right_min.is_finite() && right_max.is_finite();
+    let (scale_lo, inv_span) = if scale_finite {
+        let lo = right_min.min(right_max);
+        let hi = right_min.max(right_max);
+        (lo, 1.0 / (hi - lo).max(1e-12))
+    } else {
+        (0.0, 1.0)
+    };
+
+    let mut curves = Vec::with_capacity(input.compare_set.len());
+    for (slot, ti) in input.compare_set.active_tickers() {
+        let base_color = theme.series_color(slot);
+        let base_cum = input.matrix.ticker_base_cum(ti, day_start);
+        let slice = &input.matrix.ticker_cum_slice(ti)[day_start..day_end];
+        let points = if scale_finite && all_finite[slot] {
+            let offset = base_cum + scale_lo;
+            slice
+                .iter()
+                .enumerate()
+                .map(|(rel_idx, &raw)| {
+                    let x = x_proj.index_to_x(rel_idx);
+                    let norm = ((raw - offset) * inv_span).clamp(0.0, 1.0) as f32;
+                    let y = draw_top + (1.0 - norm) * band_height;
+                    LogicalPoint::new(px(x), px(y))
+                })
+                .collect()
+        } else if scale_finite && base_cum.is_finite() {
+            let offset = base_cum + scale_lo;
+            let mut pts = Vec::with_capacity(day_count);
+            for (rel_idx, &raw) in slice.iter().enumerate() {
+                if raw.is_finite() {
+                    let x = x_proj.index_to_x(rel_idx);
+                    let norm = ((raw - offset) * inv_span).clamp(0.0, 1.0) as f32;
+                    let y = draw_top + (1.0 - norm) * band_height;
+                    pts.push(LogicalPoint::new(px(x), px(y)));
+                }
             }
-        }
-        if scratch.points_a.len() >= 2 {
-            content.push_polyline(PolylineLayer::new(scratch.points_a.clone(), px(1.8), col));
-        } else if scratch.points_a.len() == 1 {
-            scratch.discs.push(
-                DiscInstance::new(scratch.points_a[0], 3.0, col)
-                    .with_glow(glow.beacon_width, glow.beacon_alpha),
-            );
-        }
-    }
-    if !scratch.discs.is_empty() {
-        content.push_discs(scratch.discs.clone());
+            pts
+        } else {
+            Vec::new()
+        };
+        curves.push(CachedIssuersCurve {
+            ticker_idx: ti as u8,
+            color_slot: slot as u8,
+            base_color,
+            base_cum,
+            points,
+        });
     }
 
     let right_ticks = scale_ticks(&right_scale, draw_top, draw_bottom, format_axis_tick);
-    let accent_color = theme.series_color(0);
+    let accent_color = curves
+        .first()
+        .map_or(palette.text_secondary, |c| c.base_color);
     let right_axis = YAxisGeometry {
-        scale: right_scale.clone(),
+        scale: right_scale,
         ticks: right_ticks,
         accent_color,
     };
 
     let latest_day = day_end - 1;
-    let latest_right_badge = input.proj.top5[0].and_then(|ti| {
-        let val = input.matrix.ticker_cum_slice(usize::from(ti))[latest_day];
+    let latest_right_badge = curves.first().and_then(|lead| {
+        let ti = usize::from(lead.ticker_idx);
+        let val = input.matrix.ticker_cum_slice(ti)[latest_day] - lead.base_cum;
         val.is_finite().then(|| {
-            let y = value_to_y_band(val, right_scale.min, right_scale.max, draw_top, draw_bottom);
-            (y, format_axis_tick(val, right_scale.step), accent_color)
+            let y = value_to_y_band(val, right_min, right_max, draw_top, draw_bottom);
+            (y, format_axis_tick(val, right_step), lead.base_color)
         })
     });
 
     let x_ticks = compute_day_x_ticks(&input.matrix.dates[day_start..day_end], &x_proj);
-    let legend = build_issuers_legend(input.matrix, input.proj, theme);
 
     IssuersBaseScene {
-        content,
+        static_layers,
+        curves,
+        beacon_width: glow.beacon_width,
+        beacon_alpha: glow.beacon_alpha,
         right_axis,
         x_ticks,
         latest_right_badge,
-        legend,
         proj: x_proj,
         day_start,
         day_end,
         plot,
+        is_rebased,
     }
 }
 
 pub struct IssuersHoverInput<'a> {
     pub matrix: &'a EtfAssetMatrix,
-    pub proj: &'a EtfProjection,
     pub base: &'a IssuersBaseScene,
     pub local_x: f32,
     pub local_y: f32,
@@ -1281,20 +1396,16 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
         draw_top
     };
     let crosshair_y = clamp_f32(input.local_y, draw_top, draw_bottom);
-    let theme = input.theme;
-    let glow = theme.palette.glow;
+    let glow = input.theme.palette.glow;
     let scale = &base.right_axis.scale;
 
     let (cursor_x, cursor_y) = clamp_plot_cursor(plot, input.local_x, input.local_y);
     let mut hover_content = ChartContent::new();
-    let mut beacons = Vec::with_capacity(5);
+    let mut beacons = Vec::with_capacity(base.curves.len());
     let mut card = IssuersHoverCardData::default();
-    for (slot, entry) in input.proj.top5.iter().enumerate() {
-        let Some(ti) = entry else {
-            continue;
-        };
-        let t_idx = usize::from(*ti);
-        let cum_flow = input.matrix.ticker_cum_slice(t_idx)[day_index];
+    for curve in &base.curves {
+        let t_idx = usize::from(curve.ticker_idx);
+        let cum_flow = input.matrix.ticker_cum_slice(t_idx)[day_index] - curve.base_cum;
         let daily_flow = input.matrix.flow(day_index, t_idx);
         if cum_flow.is_finite() {
             let y = value_to_y_band(cum_flow, scale.min, scale.max, draw_top, draw_bottom);
@@ -1302,16 +1413,16 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
                 DiscInstance::new(
                     LogicalPoint::new(px(snapped_x), px(y)),
                     3.2,
-                    theme.series_color(slot),
+                    curve.base_color,
                 )
                 .with_glow(glow.beacon_width * 0.75, glow.beacon_alpha * 0.8),
             );
         }
         let len_idx = usize::from(card.len);
-        if len_idx < MAX_ISSUERS_LEGEND_ITEMS {
+        if len_idx < MAX_COMPARE_FUNDS {
             card.entries[len_idx] = IssuersHoverEntry {
-                ticker_idx: *ti,
-                color_slot: slot as u8,
+                ticker_idx: curve.ticker_idx,
+                color_slot: curve.color_slot,
                 daily_flow,
                 cum_flow,
             };
@@ -1387,31 +1498,6 @@ pub fn build_flow_legend(
         legend.len += 1;
     }
 
-    legend
-}
-
-pub fn build_issuers_legend(
-    matrix: &EtfAssetMatrix,
-    proj: &EtfProjection,
-    theme: &Theme,
-) -> IssuersLegend {
-    let mut legend = IssuersLegend::default();
-    for (slot, entry) in proj.top5.iter().enumerate() {
-        let Some(ti) = entry else {
-            continue;
-        };
-        let t_idx = usize::from(*ti);
-        let Some(ticker) = matrix.tickers.get(t_idx) else {
-            continue;
-        };
-        if legend.len < MAX_ISSUERS_LEGEND_ITEMS {
-            legend.items[legend.len] = LegendItem {
-                swatch: theme.series_color(slot),
-                label: ticker.clone(),
-            };
-            legend.len += 1;
-        }
-    }
     legend
 }
 

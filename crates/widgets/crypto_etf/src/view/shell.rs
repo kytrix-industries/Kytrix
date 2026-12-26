@@ -49,9 +49,16 @@ pub const KPI_WRAP_BREAKPOINT_W_PX: f32 = 520.0;
 pub const SHORT_KPI_BREAKPOINT_H_PX: f32 = 260.0;
 
 const ASSET_SELECT_WIDTH_PX: f32 = 64.0;
-const FUND_MULTI_WIDTH_PX: f32 = 80.0;
+const FUND_MULTI_WIDTH_PX: f32 = 76.0;
 const GRANULARITY_SELECT_WIDTH_PX: f32 = 50.0;
-const WINDOW_SELECT_WIDTH_PX: f32 = 62.0;
+const WINDOW_SELECT_WIDTH_PX: f32 = 70.0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GranControlMode {
+    Hidden,
+    Segmented,
+    Select,
+}
 
 thread_local! {
     pub(crate) static TOOLBAR_REBUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
@@ -87,7 +94,10 @@ pub enum ViewAction {
     FlowXAxisPointerUp,
     IssuersSubtab(usize),
     IssuersSort(IssuerSortColumn),
-    FocusIssuerInFlow(usize),
+    IssuersToggleCompare(usize),
+    IssuersRemoveChip(usize),
+    IssuersResetCompare,
+    IssuersHoverTicker(Option<usize>),
     IssuersScrollDelta(f32),
     IssuersScrollTo(f32),
     IssuersTableViewportResized {
@@ -129,6 +139,7 @@ pub struct ToolbarSyncState<'a> {
     pub selected_funds: &'a [SmolStr],
     pub granularity: EtfGranularity,
     pub window: EtfWindow,
+    pub window_is_custom: bool,
     pub bar_mode: EtfBarMode,
     pub show_cumulative: bool,
     pub ma_period: EtfMaPeriod,
@@ -136,9 +147,17 @@ pub struct ToolbarSyncState<'a> {
     pub pane_w: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct KpiWindowState {
+    pub summary: WindowFlowSummary,
+    pub window: EtfWindow,
+    pub is_custom: bool,
+    pub granularity: EtfGranularity,
+}
+
 pub struct KpiSyncState<'a> {
     pub proj: &'a EtfProjection,
-    pub window_summary: WindowFlowSummary,
+    pub window: KpiWindowState,
     pub updated_at_ms: i64,
     pub time_zone: UtcOffset,
     pub pane_w: f32,
@@ -161,6 +180,7 @@ pub struct EtfShellView {
     gran_seg: SegmentedControlHandle,
     gran_select_slot: NodeId,
     gran_select: SelectHandle,
+    window_select_slot: NodeId,
     window_select: SelectHandle,
     layers_btn: ButtonHandle,
     layers_popover: Option<LayersPopoverDom>,
@@ -193,13 +213,15 @@ pub struct EtfShellView {
     toolbar_rebuilds: u64,
     last_tickers: Arc<[SmolStr]>,
     last_asset_narrow: Option<bool>,
-    last_gran_narrow: Option<bool>,
+    last_fund_multi_shown: Option<bool>,
+    last_gran_mode: Option<GranControlMode>,
     last_layers_shown: Option<bool>,
     last_kpi_wrap: Option<bool>,
     last_kpi_short: Option<bool>,
     last_kpi_visible: bool,
     last_empty_visible: bool,
     last_kpi1_date: SmolStr,
+    last_kpi3_title: SmolStr,
     last_kpi3_value: SmolStr,
     last_kpi3_sub: SmolStr,
     actions: Rc<RefCell<Vec<ViewAction>>>,
@@ -319,8 +341,19 @@ impl EtfShellView {
             &actions,
         );
 
-        let window_select =
-            mount_window_select(ctx, toolbar_right, lang, EtfWindow::Days90, true, &actions);
+        let window_select_slot = ctx.mount_box(
+            toolbar_right,
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let window_select = mount_window_select(
+            ctx,
+            window_select_slot,
+            lang,
+            Some(EtfWindow::Days90),
+            true,
+            &actions,
+        );
 
         let layers_label = lang.text("widget.crypto_etf.layers");
         let q_layers = Rc::clone(&actions);
@@ -519,6 +552,7 @@ impl EtfShellView {
             gran_seg,
             gran_select_slot,
             gran_select,
+            window_select_slot,
             window_select,
             layers_btn,
             layers_popover: None,
@@ -548,13 +582,15 @@ impl EtfShellView {
             toolbar_rebuilds: 0,
             last_tickers: Arc::from([]),
             last_asset_narrow: None,
-            last_gran_narrow: None,
+            last_fund_multi_shown: None,
+            last_gran_mode: None,
             last_layers_shown: None,
             last_kpi_wrap: None,
             last_kpi_short: None,
             last_kpi_visible: false,
             last_empty_visible: false,
             last_kpi1_date: SmolStr::new_static(""),
+            last_kpi3_title: SmolStr::new_static(""),
             last_kpi3_value: SmolStr::new_static(""),
             last_kpi3_sub: SmolStr::new_static(""),
             actions,
@@ -664,7 +700,7 @@ impl EtfShellView {
             return;
         }
         self.set_empty_visible(window, false);
-        self.set_kpi_visible(window, true);
+        self.set_kpi_visible(window, view == EtfView::Flow);
         self.flow_view.set_visible(window, view == EtfView::Flow);
         if view != EtfView::Flow {
             self.flow_view.hide_hover_card(window, theme);
@@ -749,23 +785,41 @@ impl EtfShellView {
                 self.fund_multi.set_selected(window, sel, theme);
             }
         }
+        let show_funds = state.view != EtfView::Issuers;
+        if self.last_fund_multi_shown != Some(show_funds) {
+            self.last_fund_multi_shown = Some(show_funds);
+            let _ = window.set_layout_style(
+                self.fund_multi_slot,
+                if show_funds {
+                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
         let fund_dis = state.disabled || state.tickers.is_empty();
         self.fund_multi.set_disabled(window, fund_dis, theme);
 
-        let gran_narrow = state.pane_w < GRANULARITY_SELECT_BREAKPOINT_W_PX;
-        if self.last_gran_narrow != Some(gran_narrow) {
-            self.last_gran_narrow = Some(gran_narrow);
+        let gran_mode = if state.view == EtfView::Issuers {
+            GranControlMode::Hidden
+        } else if state.pane_w < GRANULARITY_SELECT_BREAKPOINT_W_PX {
+            GranControlMode::Select
+        } else {
+            GranControlMode::Segmented
+        };
+        if self.last_gran_mode != Some(gran_mode) {
+            self.last_gran_mode = Some(gran_mode);
             let _ = window.set_layout_style(
                 self.gran_seg_slot,
-                if gran_narrow {
-                    LayoutStyle::default().display_none()
-                } else {
+                if gran_mode == GranControlMode::Segmented {
                     LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
                 },
             );
             let _ = window.set_layout_style(
                 self.gran_select_slot,
-                if gran_narrow {
+                if gran_mode == GranControlMode::Select {
                     LayoutStyle::default().row().align_center().flex_shrink(0.0)
                 } else {
                     LayoutStyle::default().display_none()
@@ -779,11 +833,15 @@ impl EtfShellView {
         self.gran_select
             .set_selected(window, Some(state.granularity.index()), theme);
 
+        let win_sel = (!state.window_is_custom).then_some(state.window.index());
         self.window_select
             .set_disabled(window, state.disabled, theme);
-        self.window_select
-            .set_selected(window, Some(state.window.index()), theme);
-        let win_lbl = state.window.localized_label(lang);
+        self.window_select.set_selected(window, win_sel, theme);
+        let win_lbl = if state.window_is_custom {
+            lang.text("widget.crypto_etf.window_custom")
+        } else {
+            state.window.localized_label(lang)
+        };
         window.set_a11y_label(
             self.window_select.root(),
             format_smolstr!("{}: {win_lbl}", lang.text("widget.crypto_etf.time_window")),
@@ -932,7 +990,7 @@ impl EtfShellView {
         window.set_text_paint_only(self.kpi2_value, format_signed_money(proj.inception_cum));
         window.set_text_color(self.kpi2_value, flow_value_color(proj.inception_cum, theme));
 
-        self.sync_kpi_window_card(window, theme, lang, state.window_summary);
+        self.sync_kpi_window_card(window, theme, lang, state.window);
 
         let streak = proj.streak;
         let (streak_txt, streak_col, streak_sub) = if streak.direction > 0 {
@@ -964,18 +1022,34 @@ impl EtfShellView {
         window: &mut Window,
         theme: &Theme,
         lang: &LanguageState,
-        window_summary: WindowFlowSummary,
+        state: KpiWindowState,
     ) {
         let tr = lang.translate();
-        let win_total = window_summary.total_flow;
+        let title_text = if state.is_custom {
+            lang.text("widget.crypto_etf.kpi_window_custom")
+        } else {
+            let win_lbl = state.window.localized_label(lang);
+            t!(tr, "widget.crypto_etf.kpi_window_title", window = win_lbl)
+        };
+        if self.last_kpi3_title != title_text {
+            self.last_kpi3_title = title_text.clone();
+            window.set_text_paint_only(self.kpi3_title, title_text);
+        }
+        let win_total = state.summary.total_flow;
         let win_text = format_signed_money(win_total);
         if self.last_kpi3_value != win_text {
             self.last_kpi3_value = win_text.clone();
             window.set_text_paint_only(self.kpi3_value, win_text);
         }
         window.set_text_color(self.kpi3_value, flow_value_color(win_total, theme));
-        let avg_val = format_signed_money(window_summary.avg_flow);
-        let avg_str = t!(tr, "widget.crypto_etf.period_avg", value = avg_val);
+        let avg_val = format_signed_money(state.summary.avg_flow);
+        let unit = state.granularity.localized_unit(lang);
+        let avg_str = t!(
+            tr,
+            "widget.crypto_etf.period_avg",
+            value = avg_val,
+            unit = unit
+        );
         if self.last_kpi3_sub != avg_str {
             self.last_kpi3_sub = avg_str.clone();
             window.set_text_paint_only(self.kpi3_sub, avg_str);
@@ -1161,12 +1235,16 @@ impl EtfShellView {
             );
             self.last_tickers = Arc::clone(sync.tickers);
 
-            let win_opts: Vec<SelectOption> = EtfWindow::ALL
-                .iter()
-                .map(|w| SelectOption::new(w.id(), w.localized_label(lang)))
-                .collect();
-            self.window_select
-                .set_options(ctx.window, win_opts, Some(sync.window.index()), &theme);
+            ctx.clear_children(self.window_select_slot);
+            let active_win = (!sync.window_is_custom).then_some(sync.window);
+            self.window_select = mount_window_select(
+                ctx,
+                self.window_select_slot,
+                lang,
+                active_win,
+                sync.disabled,
+                &self.actions,
+            );
 
             let gran_opts: Vec<SelectOption> = EtfGranularity::ALL
                 .iter()
@@ -1192,8 +1270,6 @@ impl EtfShellView {
                 lang.text("widget.crypto_etf.cumulative_net_flow"),
             );
             ctx.window
-                .set_text(self.kpi3_title, lang.text("widget.crypto_etf.col_window"));
-            ctx.window
                 .set_text(self.kpi4_title, lang.text("widget.crypto_etf.streak"));
 
             ctx.clear_children(self.empty_asset_slot);
@@ -1214,6 +1290,7 @@ impl EtfShellView {
         if let Some(ledger) = &mut self.ledger_view {
             ledger.apply_theme_or_locale(ctx.window, &theme, lang, locale_changed);
         }
+        self.last_kpi3_title = SmolStr::new_static("");
         self.last_kpi3_value = SmolStr::new_static("");
         self.last_kpi3_sub = SmolStr::new_static("");
 
@@ -1459,7 +1536,7 @@ fn mount_window_select(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     lang: &LanguageState,
-    active: EtfWindow,
+    active: Option<EtfWindow>,
     disabled: bool,
     actions: &Rc<RefCell<Vec<ViewAction>>>,
 ) -> SelectHandle {
@@ -1467,8 +1544,10 @@ fn mount_window_select(
         .iter()
         .map(|w| SelectOption::new(w.id(), w.localized_label(lang)))
         .collect();
+    let custom_lbl = lang.text("widget.crypto_etf.window_custom");
     let q = Rc::clone(actions);
-    let handle = Select::new(options, Some(active.index()))
+    let handle = Select::new(options, active.map(EtfWindow::index))
+        .placeholder(custom_lbl.clone())
         .size(ControlSize::Xs)
         .width(px(WINDOW_SELECT_WIDTH_PX))
         .popup_min_width(px(92.0))
@@ -1480,15 +1559,15 @@ fn mount_window_select(
                 q.borrow_mut().push(ViewAction::SelectWindow(w));
             }
         });
+    let active_lbl = active.map_or(custom_lbl, |w| w.localized_label(lang));
     ctx.set_a11y(
         handle.root(),
         accesskit::Role::ComboBox,
         format_smolstr!(
-            "{}: {}",
-            lang.text("widget.crypto_etf.time_window"),
-            active.localized_label(lang)
+            "{}: {active_lbl}",
+            lang.text("widget.crypto_etf.time_window")
         ),
-        Some(active.localized_label(lang)),
+        Some(active_lbl),
     );
     handle
 }

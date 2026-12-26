@@ -28,9 +28,9 @@ use widget::{
     registry::WidgetRegistry,
 };
 use widget_crypto_etf::{
-    config::CryptoEtfConfig,
+    config::{CryptoEtfConfig, EtfGranularity, EtfWindow},
     scene::{HUD_TOP_CLEARANCE_PX, make_plot_rect},
-    viewport::{EtfViewport, window_preset_bar_range},
+    viewport::EtfViewport,
     widget::CryptoEtfWidget,
 };
 
@@ -375,7 +375,13 @@ fn crypto_etf_issuers_hover_sort_zero_node_churn() {
         .inject_input(harness.win, InputKind::PointerLeave);
     harness.pump_until_idle(20);
 
-    for col in ["Fund", "Latest", "Window", "Win %", "Cumulative"] {
+    for col in [
+        "Fund",
+        "Latest",
+        "Period (90D)",
+        "Win % (90D)",
+        "Cumulative",
+    ] {
         harness.click_a11y(accesskit::Role::ColumnHeader, col);
         harness.pump_until_idle(20);
         churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
@@ -858,9 +864,8 @@ fn crypto_etf_issuers_same_day_x_follow_motion_only_zero_paint_zero_layout() {
     .expect("issuers chart");
     let (day_cx, day_step) = {
         let w = etf_widget(&harness, &pane_id);
-        let proj = w.projection().expect("proj");
-        let range = window_preset_bar_range(w.config().window, &proj.bars);
-        let day_count = proj.bars[range.end - 1].end_day - proj.bars[range.start].start_day;
+        let (day_start, day_end) = w.issuers_day_range();
+        let day_count = day_end.saturating_sub(day_start);
         let plot = make_plot_rect(chart.width, chart.height);
         let x_proj = EtfViewport {
             visible_bars: day_count.max(1) as f64,
@@ -906,4 +911,265 @@ fn crypto_etf_issuers_same_day_x_follow_motion_only_zero_paint_zero_layout() {
         etf_widget(&harness, &pane_id).issuers_base_builds(),
         base_before
     );
+}
+
+#[test]
+fn crypto_etf_issuers_compare_toggle_and_reset_zero_node_churn() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.pump_until_idle(30);
+
+    let baseline = harness.dom_nodes().len();
+    let mut churn = 0u64;
+    let issuers_vp = etf_widget(&harness, &pane_id).issuers_rows_viewport();
+
+    let rows: Vec<_> = harness
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Row)
+                && is_descendant_of(harness.window(), n.id, issuers_vp)
+        })
+        .collect();
+    assert!(rows.len() >= 8);
+
+    harness.click(
+        rows[0].x + rows[0].width * 0.5,
+        rows[0].y + rows[0].height * 0.5,
+    );
+    harness.pump_until_idle(20);
+    churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    assert!(
+        !etf_widget(&harness, &pane_id)
+            .issuers_compare_set()
+            .is_default
+    );
+    assert_eq!(
+        etf_widget(&harness, &pane_id).issuers_compare_set().len(),
+        4
+    );
+
+    harness.click(
+        rows[0].x + rows[0].width * 0.5,
+        rows[0].y + rows[0].height * 0.5,
+    );
+    harness.pump_until_idle(20);
+    churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    assert_eq!(
+        etf_widget(&harness, &pane_id).issuers_compare_set().len(),
+        5
+    );
+
+    let mut added_sixth = false;
+    for r in &rows {
+        let before_len = etf_widget(&harness, &pane_id).issuers_compare_set().len();
+        if before_len >= 6 {
+            added_sixth = true;
+            break;
+        }
+        harness.click(r.x + r.width * 0.5, r.y + r.height * 0.5);
+        harness.pump_until_idle(20);
+        churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+        let after_len = etf_widget(&harness, &pane_id).issuers_compare_set().len();
+        if after_len < before_len {
+            harness.click(r.x + r.width * 0.5, r.y + r.height * 0.5);
+            harness.pump_until_idle(20);
+            churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+        } else if after_len == 6 {
+            added_sixth = true;
+            break;
+        }
+    }
+    assert!(added_sixth);
+
+    harness.click_a11y(accesskit::Role::Button, "Remove from comparison");
+    harness.pump_until_idle(20);
+    churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    assert_eq!(
+        etf_widget(&harness, &pane_id).issuers_compare_set().len(),
+        5
+    );
+
+    harness.click_a11y(accesskit::Role::Button, "Reset");
+    harness.pump_until_idle(30);
+    churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    assert!(
+        etf_widget(&harness, &pane_id)
+            .issuers_compare_set()
+            .is_default
+    );
+    assert_eq!(
+        etf_widget(&harness, &pane_id).issuers_compare_set().len(),
+        5
+    );
+    assert_eq!(churn, 0);
+}
+
+#[test]
+fn crypto_etf_issuers_row_and_chip_hover_highlight_zero_base_rebuilds_zero_layout() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.pump_until_idle(30);
+
+    let baseline = harness.dom_nodes().len();
+    let base_before = etf_widget(&harness, &pane_id).issuers_base_builds();
+    let hi_before = etf_widget(&harness, &pane_id).issuers_highlight_updates();
+    let issuers_vp = etf_widget(&harness, &pane_id).issuers_rows_viewport();
+    let chips_row = etf_widget(&harness, &pane_id).issuers_chips_row();
+
+    let rows: Vec<_> = harness
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Row)
+                && is_descendant_of(harness.window(), n.id, issuers_vp)
+        })
+        .take(6)
+        .collect();
+    assert!(rows.len() >= 5);
+
+    for r in &rows {
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(r.x + r.width * 0.5), px(r.y + r.height * 0.5)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(harness.dom_nodes().len(), baseline);
+        assert_eq!(
+            etf_widget(&harness, &pane_id).issuers_base_builds(),
+            base_before
+        );
+    }
+
+    let chips: Vec<_> = harness
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| n.visible && n.parent == Some(chips_row) && n.width > 1.0 && n.height > 1.0)
+        .collect();
+    assert_eq!(chips.len(), 5);
+
+    for c in &chips {
+        harness.headless.inject_input(
+            harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(c.x + 12.0), px(c.y + c.height * 0.5)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = harness.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(harness.dom_nodes().len(), baseline);
+        assert_eq!(
+            etf_widget(&harness, &pane_id).issuers_base_builds(),
+            base_before
+        );
+    }
+
+    harness
+        .headless
+        .inject_input(harness.win, InputKind::PointerLeave);
+    let out = harness.pump_frame(16.6);
+    assert!(!out.did_layout);
+    assert_eq!(harness.dom_nodes().len(), baseline);
+    assert_eq!(
+        etf_widget(&harness, &pane_id).issuers_base_builds(),
+        base_before
+    );
+    assert!(etf_widget(&harness, &pane_id).issuers_highlight_updates() > hi_before);
+}
+
+#[test]
+fn crypto_etf_issuers_window_switch_zero_projection_rebuilds_zero_node_churn() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    harness.click_a11y(accesskit::Role::Tab, "Issuers");
+    harness.pump_until_idle(30);
+
+    let baseline = harness.dom_nodes().len();
+    let proj_before = etf_widget(&harness, &pane_id).projection_builds();
+    let mut churn = 0u64;
+
+    for (label, expected) in [
+        ("7D", EtfWindow::Days7),
+        ("30D", EtfWindow::Days30),
+        ("180D", EtfWindow::Days180),
+        ("1Y", EtfWindow::Year1),
+        ("YTD", EtfWindow::Ytd),
+        ("ALL", EtfWindow::All),
+        ("90D", EtfWindow::Days90),
+    ] {
+        harness.click_a11y(accesskit::Role::ComboBox, "ETF time window");
+        harness.pump_frame(16.6);
+        harness.click_a11y(accesskit::Role::ListBoxOption, label);
+        harness.pump_until_idle(180);
+        assert_eq!(
+            etf_widget(&harness, &pane_id).config().issuers_window,
+            expected
+        );
+        assert_eq!(
+            etf_widget(&harness, &pane_id).projection_builds(),
+            proj_before
+        );
+        churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    }
+    assert_eq!(churn, 0);
+}
+
+#[test]
+fn crypto_etf_ledger_window_granularity_switch_and_cross_tab_zero_churn_zero_rebuilds() {
+    let (mut harness, _hub, pane_id, _ws_a, _ws_b) = spawn_stress_harness();
+    harness.click_a11y(accesskit::Role::Tab, "Ledger");
+    harness.pump_until_idle(30);
+
+    let baseline = harness.dom_nodes().len();
+    let tb_before = etf_widget(&harness, &pane_id).toolbar_rebuilds();
+    let mut churn = 0u64;
+
+    for (label, expected_win, expected_gran) in [
+        ("7D", EtfWindow::Days7, EtfGranularity::Daily),
+        ("30D", EtfWindow::Days30, EtfGranularity::Daily),
+        ("90D", EtfWindow::Days90, EtfGranularity::Daily),
+        ("ALL", EtfWindow::All, EtfGranularity::Daily),
+    ] {
+        harness.click_a11y(accesskit::Role::ComboBox, "ETF time window");
+        harness.pump_frame(16.6);
+        harness.click_a11y(accesskit::Role::ListBoxOption, label);
+        harness.pump_until_idle(180);
+        let cfg = etf_widget(&harness, &pane_id).config();
+        assert_eq!(cfg.ledger_window, expected_win);
+        assert_eq!(cfg.ledger_granularity, expected_gran);
+        churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    }
+
+    for (gran_lbl, expected_gran) in [
+        ("1W", EtfGranularity::Weekly),
+        ("1M", EtfGranularity::Monthly),
+        ("1D", EtfGranularity::Daily),
+    ] {
+        harness.click_a11y(accesskit::Role::RadioButton, gran_lbl);
+        harness.pump_until_idle(30);
+        assert_eq!(
+            etf_widget(&harness, &pane_id).config().ledger_granularity,
+            expected_gran
+        );
+        churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    }
+
+    let proj_after_setup = etf_widget(&harness, &pane_id).projection_builds();
+    for tab in ["Flow", "Issuers", "Ledger", "Flow", "Ledger"] {
+        harness.click_a11y(accesskit::Role::Tab, tab);
+        harness.pump_until_idle(30);
+        churn = churn.max(harness.dom_nodes().len().abs_diff(baseline) as u64);
+    }
+    assert_eq!(
+        etf_widget(&harness, &pane_id).projection_builds(),
+        proj_after_setup
+    );
+    assert_eq!(etf_widget(&harness, &pane_id).toolbar_rebuilds(), tb_before);
+    assert_eq!(churn, 0);
 }

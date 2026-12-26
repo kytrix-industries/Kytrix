@@ -1,10 +1,14 @@
 use std::cmp::Ordering;
 
+use smol_str::SmolStr;
 use time::Date;
 
 use crate::{
-    config::{EtfGranularity, IssuerSortColumn, IssuerSortSpec},
-    model::EtfAssetMatrix,
+    config::{
+        DEFAULT_ISSUERS_COMPARE_COUNT, EtfGranularity, IssuerSortColumn, IssuerSortSpec,
+        MAX_COMPARE_FUNDS,
+    },
+    model::{EtfAssetMatrix, MAX_ETF_TICKERS},
     viewport::VisibleRange,
 };
 
@@ -57,12 +61,117 @@ impl BarIssuerBreakdown {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IssuersCompareSet {
+    pub tickers: [Option<u8>; MAX_COMPARE_FUNDS],
+    pub len: u8,
+    pub mask: u64,
+    pub is_default: bool,
+}
+
+impl IssuersCompareSet {
+    #[inline]
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn active_tickers(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.tickers[..usize::from(self.len)]
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, opt)| opt.map(|ti| (slot, usize::from(ti))))
+    }
+
+    #[inline]
+    pub fn slot_of(&self, ticker_idx: usize) -> Option<u8> {
+        if ticker_idx >= MAX_ETF_TICKERS || (self.mask & (1u64 << ticker_idx)) == 0 {
+            return None;
+        }
+        let target = ticker_idx as u8;
+        for (slot, &entry) in self.tickers[..usize::from(self.len)].iter().enumerate() {
+            if entry == Some(target) {
+                return Some(slot as u8);
+            }
+        }
+        None
+    }
+}
+
+pub fn resolve_issuers_compare_set(
+    matrix: &EtfAssetMatrix,
+    compare_funds: &[SmolStr],
+    day_start: usize,
+    day_end: usize,
+) -> IssuersCompareSet {
+    let f = matrix.ticker_count();
+    if f == 0 {
+        return IssuersCompareSet::default();
+    }
+
+    if !compare_funds.is_empty() {
+        let mut set = IssuersCompareSet {
+            tickers: [None; MAX_COMPARE_FUNDS],
+            len: 0,
+            mask: 0,
+            is_default: false,
+        };
+        for name in compare_funds {
+            if usize::from(set.len) >= MAX_COMPARE_FUNDS {
+                break;
+            }
+            if let Some(ti) = matrix.ticker_index(name.as_str()) {
+                let bit = 1u64 << ti;
+                if (set.mask & bit) == 0 {
+                    set.mask |= bit;
+                    set.tickers[usize::from(set.len)] = Some(ti as u8);
+                    set.len += 1;
+                }
+            }
+        }
+        if set.len > 0 {
+            return set;
+        }
+    }
+
+    let mut ranked = [(0u8, 0.0f64, 0.0f64, 0.0f64); MAX_ETF_TICKERS];
+    for (ti, item) in ranked.iter_mut().enumerate().take(f) {
+        let period_abs = matrix.ticker_window_flow(ti, day_start, day_end).abs();
+        let inception_abs = matrix.ticker_inception_cum(ti).abs();
+        let abs_sum = matrix.ticker_abs_flow_sum[ti];
+        *item = (ti as u8, period_abs, inception_abs, abs_sum);
+    }
+    ranked[..f].sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| b.3.total_cmp(&a.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut set = IssuersCompareSet {
+        tickers: [None; MAX_COMPARE_FUNDS],
+        len: 0,
+        mask: 0,
+        is_default: true,
+    };
+    for &(ti, _, _, _) in ranked[..f].iter().take(DEFAULT_ISSUERS_COMPARE_COUNT) {
+        set.tickers[usize::from(set.len)] = Some(ti);
+        set.mask |= 1u64 << ti;
+        set.len += 1;
+    }
+    set
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct IssuerLeaderboardRow {
     pub ticker_idx: usize,
-    pub top5_slot: Option<u8>,
+    pub color_slot: Option<u8>,
     pub latest_flow: Option<f64>,
-    pub window_flow: f64,
+    pub period_flow: f64,
     pub inception_cum: f64,
     pub positive_days: u32,
     pub present_days: u32,
@@ -172,8 +281,8 @@ impl EtfProjection {
         let (partial_disclosure, active_counts) = if d == 0 {
             (None, (0, 0))
         } else {
-            let latest_mask = matrix.day_present_masks[d - 1];
-            let recent_mask = matrix.recent_active_mask;
+            let latest_mask = matrix.day_present_masks[d - 1] & effective_mask;
+            let recent_mask = matrix.recent_active_mask & effective_mask;
             let reported = (latest_mask & recent_mask).count_ones();
             let expected = recent_mask.count_ones();
             let partial = if expected > 0 && (latest_mask & recent_mask) != recent_mask {
@@ -516,7 +625,7 @@ fn resample_bars(
 
 pub fn build_issuer_rows(
     matrix: &EtfAssetMatrix,
-    proj: &EtfProjection,
+    compare_set: &IssuersCompareSet,
     day_start: usize,
     day_end: usize,
     sort_spec: IssuerSortSpec,
@@ -533,20 +642,19 @@ pub fn build_issuer_rows(
 
     out.reserve(f);
     for ti in 0..f {
-        let top5_slot = proj.top5_slot(ti);
+        let color_slot = compare_set.slot_of(ti);
         let latest_flow = last_day.and_then(|ld| matrix.flow(ld, ti));
-        let window_flow = matrix.ticker_window_flow(ti, day_start, day_end);
+        let period_flow = matrix.ticker_window_flow(ti, day_start, day_end);
         let inception_cum = matrix.ticker_inception_cum(ti);
         max_abs = max_abs.max(inception_cum.abs());
-        let positive_days = matrix.ticker_positive_days[ti];
-        let present_days = matrix.ticker_present_days[ti];
+        let (positive_days, present_days) = matrix.ticker_window_counts(ti, day_start, day_end);
         let win_rate =
             (present_days > 0).then(|| f64::from(positive_days) / f64::from(present_days));
         out.push(IssuerLeaderboardRow {
             ticker_idx: ti,
-            top5_slot,
+            color_slot,
             latest_flow,
-            window_flow,
+            period_flow,
             inception_cum,
             positive_days,
             present_days,
@@ -570,6 +678,23 @@ pub fn build_issuer_rows(
     out.sort_unstable_by(|a, b| compare_issuer_rows(matrix, a, b, sort_spec));
 }
 
+pub fn update_issuer_row_color_slots(
+    compare_set: &IssuersCompareSet,
+    rows: &mut [IssuerLeaderboardRow],
+) {
+    for row in rows {
+        row.color_slot = compare_set.slot_of(row.ticker_idx);
+    }
+}
+
+pub fn sort_issuer_rows(
+    matrix: &EtfAssetMatrix,
+    sort_spec: IssuerSortSpec,
+    rows: &mut [IssuerLeaderboardRow],
+) {
+    rows.sort_unstable_by(|a, b| compare_issuer_rows(matrix, a, b, sort_spec));
+}
+
 fn compare_issuer_rows(
     matrix: &EtfAssetMatrix,
     a: &IssuerLeaderboardRow,
@@ -589,7 +714,7 @@ fn compare_issuer_rows(
             compare_opt_f64(a.latest_flow, b.latest_flow, sort_spec.descending)
         }
         IssuerSortColumn::Window => {
-            let cmp = a.window_flow.total_cmp(&b.window_flow);
+            let cmp = a.period_flow.total_cmp(&b.period_flow);
             if sort_spec.descending {
                 cmp.reverse()
             } else {

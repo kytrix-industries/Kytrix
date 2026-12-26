@@ -77,7 +77,8 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
             WidgetConfigSchemaVersion::new(3)
         } else if matches!(
             desc.id.as_str(),
-            "kytrix.economic_calendar"
+            "kytrix.crypto_etf"
+                | "kytrix.economic_calendar"
                 | "kytrix.fear_and_greed"
                 | "kytrix.hyperliquid_wallet"
                 | "kytrix.x_feed"

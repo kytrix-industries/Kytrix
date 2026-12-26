@@ -3,6 +3,7 @@ use std::{
     rc::Rc,
 };
 
+use i18n::t;
 use smol_str::SmolStr;
 use ui::{
     animation::PropertyKind,
@@ -10,7 +11,10 @@ use ui::{
     chart::ChartContent,
     color::Color,
     controls::{
-        button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
+        button::{
+            Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
+            SegmentedControlHandle, SegmentedOption,
+        },
         overlay::{HoverCard, PersistentHoverCardHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
     },
@@ -31,13 +35,10 @@ use ui::{
 use widget::services::LanguageState;
 
 use crate::{
-    analytics::IssuerLeaderboardRow,
-    config::{IssuerSortColumn, IssuerSortSpec},
+    analytics::{IssuerLeaderboardRow, IssuersCompareSet},
+    config::{EtfWindow, IssuerSortColumn, IssuerSortSpec, MAX_COMPARE_FUNDS},
     model::{EtfAssetMatrix, MAX_ETF_TICKERS, format_signed_money, format_win_rate},
-    scene::{
-        IssuersBaseScene, IssuersHoverFrame, IssuersLegend, MAX_ISSUERS_LEGEND_ITEMS, XTick,
-        YAxisGeometry, flow_value_color,
-    },
+    scene::{IssuersBaseScene, IssuersHoverFrame, XTick, YAxisGeometry, flow_value_color},
     view::shell::ViewAction,
 };
 
@@ -45,8 +46,15 @@ pub const INITIAL_ISSUER_ROW_POOL: usize = 20;
 pub const MAX_ISSUER_ROW_POOL: usize = MAX_ETF_TICKERS;
 pub const ISSUER_ROW_HEIGHT_PX: f32 = 28.0;
 pub const ISSUERS_SUBTAB_BREAKPOINT_H_PX: f32 = 380.0;
-const WINDOW_COL_BREAKPOINT_W_PX: f32 = 480.0;
-const BAR_COL_BREAKPOINT_W_PX: f32 = 540.0;
+const COMPACT_HDR_BREAKPOINT_W_PX: f32 = 400.0;
+const CUM_COL_BREAKPOINT_W_PX: f32 = 440.0;
+const BAR_COL_BREAKPOINT_W_PX: f32 = 560.0;
+const FUND_COL_WIDTH_PX: f32 = 54.0;
+const LATEST_COL_WIDE_W_PX: f32 = 66.0;
+const LATEST_COL_NARROW_W_PX: f32 = 64.0;
+const PERIOD_COL_WIDE_W_PX: f32 = 88.0;
+const WIN_RATE_COL_WIDE_W_PX: f32 = 88.0;
+const WIN_RATE_COL_COMPACT_W_PX: f32 = 78.0;
 const RIGHT_AXIS_WIDTH_PX: f32 = 56.0;
 const X_AXIS_HEIGHT_PX: f32 = 24.0;
 const RIGHT_Y_TICK_POOL: usize = 8;
@@ -61,13 +69,25 @@ const ISSUERS_HOVER_CARD_WIDTH_PX: f32 = 256.0;
 const ISSUERS_CARD_DAILY_COL_W_PX: f32 = 72.0;
 const ISSUERS_CARD_CUM_COL_W_PX: f32 = 76.0;
 
-struct LegendSlotDom {
-    container: NodeId,
-    swatch: NodeId,
-    label: NodeId,
+pub struct IssuersTableSyncArgs<'a> {
+    pub matrix: &'a EtfAssetMatrix,
+    pub rows_data: &'a [IssuerLeaderboardRow],
+    pub sort_spec: IssuerSortSpec,
+    pub window: EtfWindow,
+    pub pane_w: f32,
+    pub pane_h: f32,
+    pub rows_epoch: u64,
+}
+
+struct CompareChipSlot {
+    root: NodeId,
+    dot: NodeId,
+    ticker_lbl: NodeId,
+    remove_btn: ButtonHandle,
+    bound_ticker: Rc<Cell<Option<usize>>>,
     active: bool,
-    swatch_color: Option<Color>,
-    last_label: SmolStr,
+    last_ticker: SmolStr,
+    last_color: Option<Color>,
 }
 
 struct IssuersHoverCardRowDom {
@@ -100,6 +120,7 @@ struct IssuerRowDom {
     ticker: NodeId,
     latest: NodeId,
     window: NodeId,
+    cum_cell: NodeId,
     bar_wrap: NodeId,
     neg_bar: NodeId,
     zero_line: NodeId,
@@ -108,6 +129,9 @@ struct IssuerRowDom {
     win_rate: NodeId,
     bound_ticker: Rc<Cell<Option<usize>>>,
     active: bool,
+    rendered_ticker: Option<usize>,
+    last_row_data: Option<IssuerLeaderboardRow>,
+    last_translate_y: f32,
     last_ticker: SmolStr,
     last_latest: SmolStr,
     last_window: SmolStr,
@@ -119,8 +143,9 @@ struct IssuerRowDom {
     last_cum_col: Option<Color>,
     last_neg_ratio: f32,
     last_pos_ratio: f32,
-    last_show_window: bool,
+    last_show_cum: bool,
     last_show_bar: bool,
+    last_compact_hdr: bool,
 }
 
 pub struct IssuersView {
@@ -138,10 +163,6 @@ pub struct IssuersView {
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     crosshair_shown: bool,
-
-    legend_bar: NodeId,
-    legend_bar_visible: bool,
-    legend_slots: [LegendSlotDom; MAX_ISSUERS_LEGEND_ITEMS],
 
     right_axis_divider: NodeId,
     right_y_ticks: [NodeId; RIGHT_Y_TICK_POOL],
@@ -172,11 +193,20 @@ pub struct IssuersView {
     hover_card_col_daily: NodeId,
     hover_card_col_cum: NodeId,
     hover_card_divider: NodeId,
-    hover_card_rows: [IssuersHoverCardRowDom; MAX_ISSUERS_LEGEND_ITEMS],
+    hover_card_rows: [IssuersHoverCardRowDom; MAX_COMPARE_FUNDS],
     last_card_date: SmolStr,
     last_hover_card_est_h: f32,
+    last_hover_card_rebased: Option<bool>,
 
     section_divider: NodeId,
+    chips_row: NodeId,
+    chips_visible: bool,
+    chip_slots: [CompareChipSlot; MAX_COMPARE_FUNDS],
+    reset_btn: ButtonHandle,
+    reset_btn_layout: LayoutStyle,
+    reset_visible: bool,
+    hovered_ticker_guard: Rc<Cell<Option<usize>>>,
+
     table_section: NodeId,
     header_divider: NodeId,
     headers: [SortHeaderDom; 5],
@@ -190,8 +220,11 @@ pub struct IssuersView {
     last_row_start: Option<usize>,
     last_vis_row_count: usize,
     last_rows_epoch: u64,
-    last_show_window: bool,
+    last_show_cum: bool,
     last_show_bar: bool,
+    last_rows_compact_hdr: bool,
+    last_compact_hdr: Option<bool>,
+    last_hdr_window: Option<EtfWindow>,
     last_compact_state: Option<(bool, usize)>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
 }
@@ -306,57 +339,6 @@ impl IssuersView {
         ctx.window.set_pointer_transparent(crosshair_h, true);
         ctx.window
             .set_motion_scalar(crosshair_h, PropertyKind::Opacity, 0.0);
-
-        let legend_bar = ctx.mount_box(
-            plot_canvas_box,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        ctx.set_local_layer(legend_bar, LocalLayer::Hud);
-        ctx.window.set_pointer_transparent(legend_bar, true);
-
-        let legend_row = ctx.mount_box(
-            legend_bar,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .wrap()
-                .align_center()
-                .gap(px(8.0), px(2.0)),
-            VisualStyle::default(),
-        );
-        ctx.window.set_pointer_transparent(legend_row, true);
-
-        let legend_label_ts = legend_label_style(&theme, p.text_secondary);
-        let legend_slots = std::array::from_fn(|_| {
-            let container = ctx.mount_box(
-                legend_row,
-                LayoutStyle::default().display_none(),
-                VisualStyle::default(),
-            );
-            ctx.window.set_pointer_transparent(container, true);
-            let swatch = ctx.mount_box(
-                container,
-                LayoutStyle::default().display_none(),
-                VisualStyle::default().with_radius(theme.radius.base),
-            );
-            ctx.window.set_pointer_transparent(swatch, true);
-            let label = ctx.mount_text_styled(
-                container,
-                "",
-                legend_label_ts.clone(),
-                LayoutStyle::default().flex_shrink(0.0),
-            );
-            ctx.window.set_pointer_transparent(label, true);
-            LegendSlotDom {
-                container,
-                swatch,
-                label,
-                active: false,
-                swatch_color: None,
-                last_label: SmolStr::new_static(""),
-            }
-        });
 
         let right_axis_divider = ctx.mount_box(
             plot_row,
@@ -499,6 +481,31 @@ impl IssuersView {
             VisualStyle::default().with_background(p.divider),
         );
 
+        let hovered_ticker_guard: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+
+        let chips_row = ctx.mount_box(
+            root,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        let chip_slots = std::array::from_fn(|_| {
+            mount_compare_chip_slot(ctx, chips_row, lang, actions, &hovered_ticker_guard)
+        });
+        let q_reset = Rc::clone(actions);
+        let reset_btn = Button::new(lang.text("widget.crypto_etf.compare_reset"))
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, chips_row, move || {
+                q_reset.borrow_mut().push(ViewAction::IssuersResetCompare);
+            });
+        let reset_btn_layout = ctx
+            .window
+            .layout_style(reset_btn.root())
+            .unwrap_or_default();
+        let _ = ctx
+            .window
+            .set_layout_style(reset_btn.root(), LayoutStyle::default().display_none());
+
         let table_section = ctx.mount_box(
             root,
             LayoutStyle::default()
@@ -572,12 +579,13 @@ impl IssuersView {
                 .column()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0),
+                .width_percent(1.0)
+                .height_percent(1.0),
             VisualStyle::default(),
         );
 
         let rows: Vec<IssuerRowDom> = (0..INITIAL_ISSUER_ROW_POOL)
-            .map(|_| mount_issuer_row(ctx, rows_inner, actions))
+            .map(|_| mount_issuer_row(ctx, rows_inner, actions, &hovered_ticker_guard))
             .collect();
 
         let q_sb = Rc::clone(actions);
@@ -589,8 +597,8 @@ impl IssuersView {
         let mut hover_card_col_daily: Option<NodeId> = None;
         let mut hover_card_col_cum: Option<NodeId> = None;
         let mut hover_card_divider: Option<NodeId> = None;
-        let mut card_rows_opt: [Option<IssuersHoverCardRowDom>; MAX_ISSUERS_LEGEND_ITEMS] =
-            [const { None }; MAX_ISSUERS_LEGEND_ITEMS];
+        let mut card_rows_opt: [Option<IssuersHoverCardRowDom>; MAX_COMPARE_FUNDS] =
+            [const { None }; MAX_COMPARE_FUNDS];
 
         let hover_card = HoverCard::new()
             .side(PopupSide::Right)
@@ -764,9 +772,6 @@ impl IssuersView {
             crosshair_v,
             crosshair_h,
             crosshair_shown: false,
-            legend_bar,
-            legend_bar_visible: false,
-            legend_slots,
             right_axis_divider,
             right_y_ticks,
             right_y_tick_y: [f32::NAN; RIGHT_Y_TICK_POOL],
@@ -797,7 +802,15 @@ impl IssuersView {
             hover_card_rows,
             last_card_date: SmolStr::new_static(""),
             last_hover_card_est_h: 120.0,
+            last_hover_card_rebased: None,
             section_divider,
+            chips_row,
+            chips_visible: false,
+            chip_slots,
+            reset_btn,
+            reset_btn_layout,
+            reset_visible: false,
+            hovered_ticker_guard,
             table_section,
             header_divider,
             headers,
@@ -810,8 +823,11 @@ impl IssuersView {
             last_row_start: None,
             last_vis_row_count: 0,
             last_rows_epoch: 0,
-            last_show_window: true,
+            last_show_cum: true,
             last_show_bar: true,
+            last_rows_compact_hdr: false,
+            last_compact_hdr: None,
+            last_hdr_window: None,
             last_compact_state: None,
             actions: Rc::clone(actions),
         }
@@ -823,6 +839,14 @@ impl IssuersView {
 
     pub const fn subtab_slot(&self) -> NodeId {
         self.subtab_slot
+    }
+
+    pub const fn chips_row(&self) -> NodeId {
+        self.chips_row
+    }
+
+    pub fn reset_btn_node(&self) -> NodeId {
+        self.reset_btn.root()
     }
 
     pub const fn base_chart_node(&self) -> NodeId {
@@ -1061,9 +1085,14 @@ impl IssuersView {
         for &n in &self.x_ticks {
             ctx.window.set_text_color(n, p.text_muted);
         }
-        for slot in &mut self.legend_slots {
-            slot.swatch_color = None;
-            ctx.window.set_text_color(slot.label, p.text_secondary);
+
+        let chip_vis = VisualStyle::default()
+            .with_background(p.control)
+            .with_radius(r);
+        for slot in &mut self.chip_slots {
+            slot.last_color = None;
+            ctx.set_visual_style(slot.root, chip_vis.clone());
+            ctx.window.set_text_color(slot.ticker_lbl, p.text_primary);
         }
 
         self.hover_card.apply_theme(ctx.window, &theme);
@@ -1087,9 +1116,13 @@ impl IssuersView {
             hdr.last_active = None;
             hdr.last_descending = None;
         }
+        self.last_hdr_window = None;
+        self.last_compact_hdr = None;
+        self.last_hover_card_rebased = None;
         self.last_rows_epoch = 0;
 
         for row in &mut self.rows {
+            row.last_row_data = None;
             row.last_swatch = None;
             row.last_latest_col = None;
             row.last_window_col = None;
@@ -1132,20 +1165,41 @@ impl IssuersView {
                 self.hover_card_col_daily,
                 lang.text("widget.crypto_etf.col_daily"),
             );
-            ctx.window.set_text(
-                self.hover_card_col_cum,
-                lang.text("widget.crypto_etf.col_cumulative"),
-            );
-            for hdr in &self.headers {
-                let lbl = lang.text(hdr.column.label_key());
-                ctx.window.set_text(hdr.label, lbl.clone());
-                ctx.window.set_a11y_label(hdr.button, lbl);
+            let remove_lbl = lang.text("widget.crypto_etf.compare_remove");
+            for slot in &self.chip_slots {
+                ctx.window
+                    .set_tooltip(slot.remove_btn.root(), Some(remove_lbl.clone()));
+                ctx.window
+                    .set_a11y_label(slot.remove_btn.root(), remove_lbl.clone());
             }
+            let reset_lbl = lang.text("widget.crypto_etf.compare_reset");
+            self.reset_btn.set_label(ctx.window, reset_lbl);
+            for hdr in &self.headers {
+                if matches!(
+                    hdr.column,
+                    IssuerSortColumn::Ticker
+                        | IssuerSortColumn::Latest
+                        | IssuerSortColumn::Cumulative
+                ) {
+                    let lbl = lang.text(hdr.column.label_key());
+                    ctx.window.set_text(hdr.label, lbl.clone());
+                    ctx.window.set_a11y_label(hdr.button, lbl);
+                }
+            }
+        } else {
+            self.reset_btn
+                .set_tone(ctx.window, ButtonTone::Default, &theme);
+            self.reset_btn
+                .set_tone(ctx.window, ButtonTone::Ghost, &theme);
         }
     }
 
     pub fn hide_hover_card(&mut self, window: &mut Window, theme: &Theme) {
         self.hover_card.hide(window, theme);
+    }
+
+    pub fn clear_hovered_ticker_guard(&self) {
+        self.hovered_ticker_guard.set(None);
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
@@ -1159,22 +1213,105 @@ impl IssuersView {
             window.set_chart(self.hover_chart_node, ChartContent::default());
         }
         self.hide_crosshair_and_pills(window);
-        self.hide_legend(window);
+        self.hide_chips(window);
         self.hide_latest_right_badge(window);
         self.hide_all_ticks(window);
         self.hover_card.hide(window, theme);
+    }
+
+    pub fn sync_chips(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        matrix: &EtfAssetMatrix,
+        compare_set: &IssuersCompareSet,
+    ) {
+        let count = compare_set.len().min(MAX_COMPARE_FUNDS);
+        if count == 0 {
+            self.hide_chips(window);
+            return;
+        }
+        let sp = theme.spacing;
+        if !self.chips_visible {
+            self.chips_visible = true;
+            let _ = window.set_layout_style(
+                self.chips_row,
+                LayoutStyle::default()
+                    .row()
+                    .wrap()
+                    .width_percent(1.0)
+                    .padding(LogicalEdges::xy(sp.sm, sp.xs))
+                    .align_center()
+                    .gap(sp.xs, sp.xs)
+                    .flex_shrink(0.0),
+            );
+        }
+        for (slot_idx, slot) in self.chip_slots.iter_mut().enumerate() {
+            if slot_idx < count
+                && let Some(ti_u8) = compare_set.tickers[slot_idx]
+            {
+                let ti = usize::from(ti_u8);
+                let Some(ticker) = matrix.tickers.get(ti) else {
+                    if slot.active {
+                        hide_chip_slot(window, slot);
+                    }
+                    continue;
+                };
+                if !slot.active {
+                    slot.active = true;
+                    let _ = window.set_layout_style(slot.root, chip_slot_layout(theme));
+                }
+                slot.bound_ticker.set(Some(ti));
+                let col = theme.series_color(slot_idx);
+                if slot.last_color != Some(col) {
+                    slot.last_color = Some(col);
+                    let _ = window.set_visual_style(
+                        slot.dot,
+                        VisualStyle::default()
+                            .with_background(col)
+                            .with_radius(theme.radius.pill),
+                    );
+                }
+                if slot.last_ticker != *ticker {
+                    slot.last_ticker = ticker.clone();
+                    window.set_text(slot.ticker_lbl, ticker.clone());
+                }
+            } else if slot.active {
+                hide_chip_slot(window, slot);
+            }
+        }
+        let show_reset = !compare_set.is_default;
+        if self.reset_visible != show_reset {
+            self.reset_visible = show_reset;
+            let lay = if show_reset {
+                self.reset_btn_layout.clone()
+            } else {
+                LayoutStyle::default().display_none()
+            };
+            let _ = window.set_layout_style(self.reset_btn.root(), lay);
+        }
     }
 
     pub fn sync_base_scene(
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        scene: &mut IssuersBaseScene,
+        lang: &LanguageState,
+        scene: &IssuersBaseScene,
+        hovered_ticker: Option<usize>,
         canvas_w: f32,
         canvas_h: f32,
     ) {
-        let content = std::mem::take(&mut scene.content);
-        window.set_chart(self.base_chart_node, content);
+        window.set_chart(self.base_chart_node, scene.compose_content(hovered_ticker));
+        if self.last_hover_card_rebased != Some(scene.is_rebased) {
+            self.last_hover_card_rebased = Some(scene.is_rebased);
+            let col_lbl = if scene.is_rebased {
+                lang.text("widget.crypto_etf.col_period_cum")
+            } else {
+                lang.text("widget.crypto_etf.col_cumulative")
+            };
+            window.set_text_paint_only(self.hover_card_col_cum, col_lbl);
+        }
         let badge_span = self.sync_latest_right_badge(
             window,
             theme,
@@ -1183,7 +1320,15 @@ impl IssuersView {
         );
         self.sync_right_axis_ticks(window, &scene.right_axis, canvas_h, badge_span);
         self.sync_x_ticks(window, &scene.x_ticks, canvas_w);
-        self.sync_legend(window, theme, &scene.legend);
+    }
+
+    pub fn sync_highlight(
+        &mut self,
+        window: &mut Window,
+        scene: &IssuersBaseScene,
+        hovered_ticker: Option<usize>,
+    ) {
+        window.set_chart(self.base_chart_node, scene.compose_content(hovered_ticker));
     }
 
     pub fn sync_hover_frame(
@@ -1311,47 +1456,111 @@ impl IssuersView {
     pub fn sync_table(
         &mut self,
         ctx: &mut UiContext<'_>,
-        matrix: &EtfAssetMatrix,
-        rows_data: &[IssuerLeaderboardRow],
-        sort_spec: IssuerSortSpec,
-        pane_w: f32,
-        pane_h: f32,
-        rows_epoch: u64,
+        lang: &LanguageState,
+        args: IssuersTableSyncArgs<'_>,
     ) {
-        let show_window = pane_w >= WINDOW_COL_BREAKPOINT_W_PX;
+        let show_cum = args.pane_w >= CUM_COL_BREAKPOINT_W_PX;
+        let compact_hdr = args.pane_w < COMPACT_HDR_BREAKPOINT_W_PX;
         let p = ctx.theme.palette;
 
+        let hdr_text_dirty =
+            self.last_hdr_window != Some(args.window) || self.last_compact_hdr != Some(compact_hdr);
+        let hdr_layout_dirty =
+            show_cum != self.last_show_cum || self.last_compact_hdr != Some(compact_hdr);
+        let win_lbl = hdr_text_dirty.then(|| args.window.localized_label(lang));
+        let tr = lang.translate();
+
         for hdr in &mut self.headers {
-            if hdr.column == IssuerSortColumn::Window && show_window != self.last_show_window {
-                let lay = if show_window {
-                    header_col_layout(64.0, true)
-                } else {
-                    LayoutStyle::default().display_none()
+            if hdr_layout_dirty {
+                let lay = match hdr.column {
+                    IssuerSortColumn::Ticker => header_col_layout(FUND_COL_WIDTH_PX, false),
+                    IssuerSortColumn::Latest => header_col_layout(
+                        if show_cum {
+                            LATEST_COL_WIDE_W_PX
+                        } else {
+                            LATEST_COL_NARROW_W_PX
+                        },
+                        true,
+                    ),
+                    IssuerSortColumn::Window => {
+                        if show_cum {
+                            header_col_layout(PERIOD_COL_WIDE_W_PX, true)
+                        } else {
+                            header_flex_layout(64.0)
+                        }
+                    }
+                    IssuerSortColumn::Cumulative => {
+                        if show_cum {
+                            header_flex_layout(72.0)
+                        } else {
+                            LayoutStyle::default().display_none()
+                        }
+                    }
+                    IssuerSortColumn::WinRate => header_col_layout(
+                        if compact_hdr {
+                            WIN_RATE_COL_COMPACT_W_PX
+                        } else {
+                            WIN_RATE_COL_WIDE_W_PX
+                        },
+                        true,
+                    ),
                 };
                 let _ = ctx.window.set_layout_style(hdr.button, lay);
             }
-            let active = hdr.column == sort_spec.column;
+            if let Some(ref wl) = win_lbl {
+                match hdr.column {
+                    IssuerSortColumn::Window => {
+                        let full = t!(
+                            tr,
+                            "widget.crypto_etf.col_period_window",
+                            window = wl.as_str()
+                        );
+                        let lbl = if compact_hdr {
+                            wl.clone()
+                        } else {
+                            full.clone()
+                        };
+                        ctx.window.set_text(hdr.label, lbl);
+                        ctx.window.set_a11y_label(hdr.button, full);
+                    }
+                    IssuerSortColumn::WinRate => {
+                        let full = t!(
+                            tr,
+                            "widget.crypto_etf.col_win_rate_window",
+                            window = wl.as_str()
+                        );
+                        let lbl = if compact_hdr {
+                            t!(
+                                tr,
+                                "widget.crypto_etf.col_win_rate_compact",
+                                window = wl.as_str()
+                            )
+                        } else {
+                            full.clone()
+                        };
+                        ctx.window.set_text(hdr.label, lbl);
+                        ctx.window.set_a11y_label(hdr.button, full);
+                    }
+                    _ => {}
+                }
+            }
+            let active = hdr.column == args.sort_spec.column;
             if hdr.last_active != Some(active) {
                 hdr.last_active = Some(active);
                 let label_col = if active { p.accent } else { p.text_muted };
                 ctx.window.set_text_color(hdr.label, label_col);
-                if active {
-                    let _ = ctx.window.set_layout_style(
-                        hdr.icon,
-                        LayoutStyle::default()
-                            .size(IconSize::Xs.px(), IconSize::Xs.px())
-                            .flex_shrink(0.0),
-                    );
-                } else {
+                ctx.window.set_motion_scalar(
+                    hdr.icon,
+                    PropertyKind::Opacity,
+                    if active { 1.0 } else { 0.0 },
+                );
+                if !active {
                     hdr.last_descending = None;
-                    let _ = ctx
-                        .window
-                        .set_layout_style(hdr.icon, LayoutStyle::default().display_none());
                 }
             }
-            if active && hdr.last_descending != Some(sort_spec.descending) {
-                hdr.last_descending = Some(sort_spec.descending);
-                let icon_name = if sort_spec.descending {
+            if active && hdr.last_descending != Some(args.sort_spec.descending) {
+                hdr.last_descending = Some(args.sort_spec.descending);
+                let icon_name = if args.sort_spec.descending {
                     IconName::SortDesc
                 } else {
                     IconName::SortAsc
@@ -1362,7 +1571,16 @@ impl IssuersView {
                     .update_node(ctx.window, hdr.icon, p.accent);
             }
         }
-        self.sync_table_rows(ctx, matrix, rows_data, pane_w, pane_h, rows_epoch);
+        self.last_hdr_window = Some(args.window);
+        self.last_compact_hdr = Some(compact_hdr);
+        self.sync_table_rows(
+            ctx,
+            args.matrix,
+            args.rows_data,
+            args.pane_w,
+            args.pane_h,
+            args.rows_epoch,
+        );
     }
 
     pub fn sync_table_rows(
@@ -1375,8 +1593,9 @@ impl IssuersView {
         rows_epoch: u64,
     ) {
         self.total_rows = rows_data.len();
-        let show_window = pane_w >= WINDOW_COL_BREAKPOINT_W_PX;
+        let show_cum = pane_w >= CUM_COL_BREAKPOINT_W_PX;
         let show_bar = pane_w >= BAR_COL_BREAKPOINT_W_PX;
+        let compact_hdr = pane_w < COMPACT_HDR_BREAKPOINT_W_PX;
         let theme = ctx.theme.clone();
         let p = theme.palette;
 
@@ -1399,10 +1618,12 @@ impl IssuersView {
         ctx.window
             .set_motion_scalar(self.rows_inner, PropertyKind::TranslateY, sub_y);
 
-        let columns_changed =
-            show_window != self.last_show_window || show_bar != self.last_show_bar;
-        self.last_show_window = show_window;
+        let columns_changed = show_cum != self.last_show_cum
+            || show_bar != self.last_show_bar
+            || compact_hdr != self.last_rows_compact_hdr;
+        self.last_show_cum = show_cum;
         self.last_show_bar = show_bar;
+        self.last_rows_compact_hdr = compact_hdr;
 
         if !columns_changed
             && self.last_row_start == Some(row_start)
@@ -1415,31 +1636,77 @@ impl IssuersView {
         self.last_vis_row_count = vis_row_count;
         self.last_rows_epoch = rows_epoch;
 
-        for (slot_idx, row_dom) in self.rows.iter_mut().enumerate() {
-            let data_idx = row_start + slot_idx;
-            let Some(data) = (slot_idx < vis_row_count)
-                .then(|| rows_data.get(data_idx))
-                .flatten()
-            else {
-                if row_dom.active {
-                    row_dom.active = false;
-                    row_dom.bound_ticker.set(None);
-                    let _ = ctx
-                        .window
-                        .set_layout_style(row_dom.root, LayoutStyle::default().display_none());
-                }
-                continue;
-            };
+        let vis_end = (row_start + vis_row_count).min(rows_data.len());
+        let active_count = vis_end.saturating_sub(row_start);
+        let pool_len = self.rows.len();
 
-            if !row_dom.active {
+        let mut ticker_to_slot = [u8::MAX; MAX_ETF_TICKERS];
+        for (slot_idx, row_dom) in self.rows.iter().enumerate() {
+            if row_dom.active
+                && let Some(ti) = row_dom.rendered_ticker
+                && ti < MAX_ETF_TICKERS
+            {
+                ticker_to_slot[ti] = slot_idx as u8;
+            }
+        }
+        let mut slot_used = [false; MAX_ISSUER_ROW_POOL];
+        let mut assigned_slots = [0u8; MAX_ISSUER_ROW_POOL];
+        let mut need_assign = [false; MAX_ISSUER_ROW_POOL];
+        for vis_offset in 0..active_count {
+            let ti = rows_data[row_start + vis_offset].ticker_idx;
+            let existing = if ti < MAX_ETF_TICKERS {
+                ticker_to_slot[ti]
+            } else {
+                u8::MAX
+            };
+            if existing != u8::MAX && !slot_used[usize::from(existing)] {
+                slot_used[usize::from(existing)] = true;
+                assigned_slots[vis_offset] = existing;
+            } else {
+                need_assign[vis_offset] = true;
+            }
+        }
+        let mut next_free = 0usize;
+        for vis_offset in 0..active_count {
+            if need_assign[vis_offset] {
+                while next_free < pool_len && slot_used[next_free] {
+                    next_free += 1;
+                }
+                slot_used[next_free] = true;
+                assigned_slots[vis_offset] = next_free as u8;
+                next_free += 1;
+            }
+        }
+
+        for vis_offset in 0..active_count {
+            let data = &rows_data[row_start + vis_offset];
+            let slot_idx = usize::from(assigned_slots[vis_offset]);
+            let row_dom = &mut self.rows[slot_idx];
+            let was_inactive = !row_dom.active;
+            let target_y = (vis_offset as f32) * ISSUER_ROW_HEIGHT_PX;
+            if was_inactive || row_dom.last_translate_y != target_y {
                 row_dom.active = true;
+                row_dom.last_translate_y = target_y;
                 let _ = ctx
                     .window
-                    .set_layout_style(row_dom.root, issuer_row_layout());
+                    .set_layout_style(row_dom.root, issuer_row_layout_at(target_y));
             }
             row_dom.bound_ticker.set(Some(data.ticker_idx));
+            row_dom.rendered_ticker = Some(data.ticker_idx);
 
             let ticker_name = &matrix.tickers[data.ticker_idx];
+            if !was_inactive
+                && !columns_changed
+                && row_dom.last_row_data == Some(*data)
+                && row_dom.last_ticker == *ticker_name
+                && row_dom.last_show_cum == show_cum
+                && row_dom.last_show_bar == show_bar
+                && row_dom.last_compact_hdr == compact_hdr
+            {
+                continue;
+            }
+            row_dom.last_row_data = Some(*data);
+
             if row_dom.last_ticker != *ticker_name {
                 row_dom.last_ticker = ticker_name.clone();
                 ctx.window
@@ -1447,7 +1714,7 @@ impl IssuersView {
             }
 
             let swatch_col = data
-                .top5_slot
+                .color_slot
                 .map_or(Color::TRANSPARENT, |s| theme.series_color(usize::from(s)));
             if row_dom.last_swatch != Some(swatch_col) {
                 row_dom.last_swatch = Some(swatch_col);
@@ -1455,7 +1722,58 @@ impl IssuersView {
                     row_dom.swatch,
                     VisualStyle::default()
                         .with_background(swatch_col)
-                        .with_radius(theme.radius.base),
+                        .with_radius(theme.radius.pill),
+                );
+            }
+
+            if row_dom.last_show_cum != show_cum {
+                row_dom.last_show_cum = show_cum;
+                let _ = ctx.window.set_layout_style(
+                    row_dom.latest,
+                    LayoutStyle::default()
+                        .width(px(if show_cum {
+                            LATEST_COL_WIDE_W_PX
+                        } else {
+                            LATEST_COL_NARROW_W_PX
+                        }))
+                        .flex_shrink(0.0),
+                );
+                let _ = ctx.window.set_layout_style(
+                    row_dom.window,
+                    if show_cum {
+                        LayoutStyle::default()
+                            .width(px(PERIOD_COL_WIDE_W_PX))
+                            .flex_shrink(0.0)
+                    } else {
+                        LayoutStyle::default().flex_grow(1.0).min_width(px(64.0))
+                    },
+                );
+                let _ = ctx.window.set_layout_style(
+                    row_dom.cum_cell,
+                    if show_cum {
+                        LayoutStyle::default()
+                            .row()
+                            .flex_grow(1.0)
+                            .min_width(px(72.0))
+                            .align_center()
+                            .justify_end()
+                            .gap(px(6.0), px(0.0))
+                    } else {
+                        LayoutStyle::default().display_none()
+                    },
+                );
+            }
+            if row_dom.last_compact_hdr != compact_hdr {
+                row_dom.last_compact_hdr = compact_hdr;
+                let _ = ctx.window.set_layout_style(
+                    row_dom.win_rate,
+                    LayoutStyle::default()
+                        .width(px(if compact_hdr {
+                            WIN_RATE_COL_COMPACT_W_PX
+                        } else {
+                            WIN_RATE_COL_WIDE_W_PX
+                        }))
+                        .flex_shrink(0.0),
                 );
             }
 
@@ -1472,80 +1790,71 @@ impl IssuersView {
                 ctx.window.set_text_color(row_dom.latest, latest_col);
             }
 
-            if row_dom.last_show_window != show_window {
-                row_dom.last_show_window = show_window;
-                let lay = if show_window {
-                    LayoutStyle::default().width(px(64.0)).flex_shrink(0.0)
-                } else {
-                    LayoutStyle::default().display_none()
-                };
-                let _ = ctx.window.set_layout_style(row_dom.window, lay);
+            let win_str = format_signed_money(data.period_flow);
+            let win_col = flow_value_color(data.period_flow, &theme);
+            if row_dom.last_window != win_str {
+                row_dom.last_window = win_str.clone();
+                ctx.window.set_text_paint_only(row_dom.window, win_str);
             }
-            if show_window {
-                let win_str = format_signed_money(data.window_flow);
-                let win_col = flow_value_color(data.window_flow, &theme);
-                if row_dom.last_window != win_str {
-                    row_dom.last_window = win_str.clone();
-                    ctx.window.set_text_paint_only(row_dom.window, win_str);
-                }
-                if row_dom.last_window_col != Some(win_col) {
-                    row_dom.last_window_col = Some(win_col);
-                    ctx.window.set_text_color(row_dom.window, win_col);
-                }
+            if row_dom.last_window_col != Some(win_col) {
+                row_dom.last_window_col = Some(win_col);
+                ctx.window.set_text_color(row_dom.window, win_col);
             }
 
-            if row_dom.last_show_bar != show_bar {
-                row_dom.last_show_bar = show_bar;
-                let lay = if show_bar {
-                    LayoutStyle::default()
-                        .row()
-                        .flex_grow(1.0)
-                        .min_width(px(36.0))
-                        .height(px(8.0))
-                        .align_center()
-                } else {
-                    LayoutStyle::default().display_none()
-                };
-                let _ = ctx.window.set_layout_style(row_dom.bar_wrap, lay);
-            }
-            if show_bar {
-                if (row_dom.last_neg_ratio - data.neg_ratio).abs() > 1e-4 {
-                    row_dom.last_neg_ratio = data.neg_ratio;
-                    let _ = ctx.window.set_layout_style(
-                        row_dom.neg_bar,
-                        if data.neg_ratio > 0.0 {
-                            LayoutStyle::default()
-                                .width_percent(data.neg_ratio)
-                                .height_percent(1.0)
-                        } else {
-                            LayoutStyle::default().display_none()
-                        },
-                    );
+            if show_cum {
+                if row_dom.last_show_bar != show_bar {
+                    row_dom.last_show_bar = show_bar;
+                    let lay = if show_bar {
+                        LayoutStyle::default()
+                            .row()
+                            .flex_grow(1.0)
+                            .min_width(px(36.0))
+                            .height(px(8.0))
+                            .align_center()
+                    } else {
+                        LayoutStyle::default().display_none()
+                    };
+                    let _ = ctx.window.set_layout_style(row_dom.bar_wrap, lay);
                 }
-                if (row_dom.last_pos_ratio - data.pos_ratio).abs() > 1e-4 {
-                    row_dom.last_pos_ratio = data.pos_ratio;
-                    let _ = ctx.window.set_layout_style(
-                        row_dom.pos_bar,
-                        if data.pos_ratio > 0.0 {
-                            LayoutStyle::default()
-                                .width_percent(data.pos_ratio)
-                                .height_percent(1.0)
-                        } else {
-                            LayoutStyle::default().display_none()
-                        },
-                    );
+                if show_bar {
+                    if (row_dom.last_neg_ratio - data.neg_ratio).abs() > 1e-4 {
+                        row_dom.last_neg_ratio = data.neg_ratio;
+                        let _ = ctx.window.set_layout_style(
+                            row_dom.neg_bar,
+                            if data.neg_ratio > 0.0 {
+                                LayoutStyle::default()
+                                    .width_percent(data.neg_ratio)
+                                    .height_percent(1.0)
+                            } else {
+                                LayoutStyle::default().display_none()
+                            },
+                        );
+                    }
+                    if (row_dom.last_pos_ratio - data.pos_ratio).abs() > 1e-4 {
+                        row_dom.last_pos_ratio = data.pos_ratio;
+                        let _ = ctx.window.set_layout_style(
+                            row_dom.pos_bar,
+                            if data.pos_ratio > 0.0 {
+                                LayoutStyle::default()
+                                    .width_percent(data.pos_ratio)
+                                    .height_percent(1.0)
+                            } else {
+                                LayoutStyle::default().display_none()
+                            },
+                        );
+                    }
                 }
-            }
 
-            let cum_str = format_signed_money(data.inception_cum);
-            let cum_col = flow_value_color(data.inception_cum, &theme);
-            if row_dom.last_cum != cum_str {
-                row_dom.last_cum = cum_str.clone();
-                ctx.window.set_text_paint_only(row_dom.cumulative, cum_str);
-            }
-            if row_dom.last_cum_col != Some(cum_col) {
-                row_dom.last_cum_col = Some(cum_col);
-                ctx.window.set_text_color(row_dom.cumulative, cum_col);
+                let cum_str = format_signed_money(data.inception_cum);
+                let cum_col = flow_value_color(data.inception_cum, &theme);
+                if row_dom.last_cum != cum_str {
+                    row_dom.last_cum = cum_str.clone();
+                    ctx.window.set_text_paint_only(row_dom.cumulative, cum_str);
+                }
+                if row_dom.last_cum_col != Some(cum_col) {
+                    row_dom.last_cum_col = Some(cum_col);
+                    ctx.window.set_text_color(row_dom.cumulative, cum_col);
+                }
             }
 
             let win_rate_str = format_win_rate(data.positive_days, data.present_days);
@@ -1553,6 +1862,21 @@ impl IssuersView {
                 row_dom.last_win_rate = win_rate_str.clone();
                 ctx.window
                     .set_text_paint_only(row_dom.win_rate, win_rate_str);
+            }
+        }
+
+        if active_count < pool_len {
+            for (slot_idx, row_dom) in self.rows.iter_mut().enumerate().take(pool_len) {
+                if !slot_used[slot_idx] && row_dom.active {
+                    row_dom.active = false;
+                    row_dom.bound_ticker.set(None);
+                    row_dom.rendered_ticker = None;
+                    row_dom.last_row_data = None;
+                    row_dom.last_translate_y = f32::NAN;
+                    let _ = ctx
+                        .window
+                        .set_layout_style(row_dom.root, LayoutStyle::default().display_none());
+                }
             }
         }
     }
@@ -1564,8 +1888,12 @@ impl IssuersView {
         }
         self.rows.reserve(target - self.rows.len());
         while self.rows.len() < target {
-            self.rows
-                .push(mount_issuer_row(ctx, self.rows_inner, &self.actions));
+            self.rows.push(mount_issuer_row(
+                ctx,
+                self.rows_inner,
+                &self.actions,
+                &self.hovered_ticker_guard,
+            ));
         }
     }
 
@@ -1579,8 +1907,8 @@ impl IssuersView {
             window.viewport().height.value()
         };
         let compact = est_pane_h < ISSUERS_SUBTAB_BREAKPOINT_H_PX;
-        let kpi_est = if est_pane_h < 260.0 { 48.0 } else { 64.0 };
-        let body_rem = (est_pane_h - 33.0 - kpi_est).max(0.0);
+        let chips_est = 32.0;
+        let body_rem = (est_pane_h - 33.0 - chips_est).max(0.0);
         let table_h = if compact {
             (body_rem - 28.0).max(0.0)
         } else {
@@ -1766,7 +2094,7 @@ impl IssuersView {
             window.set_text_paint_only(self.hover_card_date, date_str.clone());
         }
 
-        let row_count = usize::from(frame.card.len).min(MAX_ISSUERS_LEGEND_ITEMS);
+        let row_count = usize::from(frame.card.len).min(MAX_COMPARE_FUNDS);
         for (i, row_dom) in self.hover_card_rows.iter_mut().enumerate() {
             if i < row_count {
                 let entry = frame.card.entries[i];
@@ -1867,86 +2195,20 @@ impl IssuersView {
         );
     }
 
-    fn sync_legend(&mut self, window: &mut Window, theme: &Theme, legend: &IssuersLegend) {
-        if !self.legend_bar_visible {
-            self.legend_bar_visible = true;
-            let _ = window.set_layout_style(
-                self.legend_bar,
-                LayoutStyle::default()
-                    .column()
-                    .absolute()
-                    .inset_all(px(0.0))
-                    .padding(LogicalEdges::xy(px(8.0), px(4.0)))
-                    .overflow_hidden(),
-            );
+    fn hide_chips(&mut self, window: &mut Window) {
+        if self.chips_visible {
+            self.chips_visible = false;
+            let _ = window.set_layout_style(self.chips_row, LayoutStyle::default().display_none());
         }
-
-        let used = legend.len.min(MAX_ISSUERS_LEGEND_ITEMS);
-        for (i, item) in legend.items.iter().enumerate().take(used) {
-            let slot = &mut self.legend_slots[i];
-            if !slot.active {
-                slot.active = true;
-                let _ = window.set_layout_style(
-                    slot.container,
-                    LayoutStyle::default()
-                        .row()
-                        .align_center()
-                        .gap(px(4.0), px(0.0))
-                        .flex_shrink(0.0),
-                );
-            }
-            if slot.swatch_color != Some(item.swatch) {
-                let was_none = slot.swatch_color.is_none();
-                slot.swatch_color = Some(item.swatch);
-                if was_none {
-                    let _ = window.set_layout_style(
-                        slot.swatch,
-                        LayoutStyle::default()
-                            .size(px(8.0), px(8.0))
-                            .flex_shrink(0.0),
-                    );
-                }
-                let _ = window.set_visual_style(
-                    slot.swatch,
-                    VisualStyle::default()
-                        .with_background(item.swatch)
-                        .with_radius(theme.radius.base),
-                );
-            }
-            if slot.last_label != item.label {
-                slot.last_label = item.label.clone();
-                window.set_text(slot.label, item.label.clone());
-            }
-        }
-
-        for slot in self.legend_slots.iter_mut().skip(used) {
+        for slot in &mut self.chip_slots {
             if slot.active {
-                slot.active = false;
-                slot.swatch_color = None;
-                slot.last_label = SmolStr::new_static("");
-                let _ =
-                    window.set_layout_style(slot.container, LayoutStyle::default().display_none());
-                let _ = window.set_layout_style(slot.swatch, LayoutStyle::default().display_none());
-                window.set_text(slot.label, "");
+                hide_chip_slot(window, slot);
             }
         }
-    }
-
-    fn hide_legend(&mut self, window: &mut Window) {
-        if self.legend_bar_visible {
-            self.legend_bar_visible = false;
-            let _ = window.set_layout_style(self.legend_bar, LayoutStyle::default().display_none());
-        }
-        for slot in &mut self.legend_slots {
-            if slot.active {
-                slot.active = false;
-                slot.swatch_color = None;
-                slot.last_label = SmolStr::new_static("");
-                let _ =
-                    window.set_layout_style(slot.container, LayoutStyle::default().display_none());
-                let _ = window.set_layout_style(slot.swatch, LayoutStyle::default().display_none());
-                window.set_text(slot.label, "");
-            }
+        if self.reset_visible {
+            self.reset_visible = false;
+            let _ = window
+                .set_layout_style(self.reset_btn.root(), LayoutStyle::default().display_none());
         }
     }
 
@@ -2020,6 +2282,129 @@ fn mount_subtab_seg(
         })
 }
 
+fn mount_compare_chip_slot(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    lang: &LanguageState,
+    actions: &Rc<RefCell<Vec<ViewAction>>>,
+    hovered_guard: &Rc<Cell<Option<usize>>>,
+) -> CompareChipSlot {
+    let theme = ctx.theme.clone();
+    let p = theme.palette;
+    let bound_ticker: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+
+    let root = ctx.mount_box(
+        parent,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default()
+            .with_background(p.control)
+            .with_radius(theme.radius.base),
+    );
+    let dot = ctx.mount_box(
+        root,
+        LayoutStyle::default()
+            .size(px(8.0), px(8.0))
+            .flex_shrink(0.0),
+        VisualStyle::default()
+            .with_background(theme.series_color(0))
+            .with_radius(theme.radius.pill),
+    );
+    ctx.window.set_pointer_transparent(dot, true);
+
+    let mut lbl_ts = theme.text_style(TextRole::CompactLabel, p.text_primary);
+    lbl_ts.wrap = TextWrap::NoWrap;
+    lbl_ts.overflow = TextOverflow::Ellipsis;
+    lbl_ts.max_lines = Some(1);
+    let ticker_lbl =
+        ctx.mount_text_styled(root, "", lbl_ts, LayoutStyle::default().flex_shrink(0.0));
+    ctx.window.set_pointer_transparent(ticker_lbl, true);
+
+    let remove_lbl = lang.text("widget.crypto_etf.compare_remove");
+    let bt_rm = Rc::clone(&bound_ticker);
+    let q_rm = Rc::clone(actions);
+    let remove_btn = Button::icon(IconName::Close, remove_lbl.clone())
+        .style(ButtonStyle::TintOnly)
+        .size(ControlSize::Xs)
+        .icon_size(IconSize::Xs.px())
+        .tooltip(remove_lbl)
+        .mount_with(ctx, root, move || {
+            if let Some(ti) = bt_rm.get() {
+                q_rm.borrow_mut().push(ViewAction::IssuersRemoveChip(ti));
+            }
+        });
+
+    let bt_hov = Rc::clone(&bound_ticker);
+    let guard_hov = Rc::clone(hovered_guard);
+    let q_hov = Rc::clone(actions);
+    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
+        match ev.event {
+            RoutedEvent::PointerEnter { .. } => {
+                if let Some(ti) = bt_hov.get() {
+                    guard_hov.set(Some(ti));
+                    q_hov
+                        .borrow_mut()
+                        .push(ViewAction::IssuersHoverTicker(Some(ti)));
+                }
+            }
+            RoutedEvent::PointerLeave | RoutedEvent::PointerCancel => {
+                if let Some(ti) = bt_hov.get()
+                    && guard_hov.get() == Some(ti)
+                {
+                    guard_hov.set(None);
+                    q_hov
+                        .borrow_mut()
+                        .push(ViewAction::IssuersHoverTicker(None));
+                }
+            }
+            _ => {}
+        }
+        Propagation::Continue
+    });
+
+    CompareChipSlot {
+        root,
+        dot,
+        ticker_lbl,
+        remove_btn,
+        bound_ticker,
+        active: false,
+        last_ticker: SmolStr::new_static(""),
+        last_color: None,
+    }
+}
+
+fn hide_chip_slot(window: &mut Window, slot: &mut CompareChipSlot) {
+    slot.active = false;
+    slot.bound_ticker.set(None);
+    slot.last_ticker = SmolStr::new_static("");
+    slot.last_color = None;
+    let _ = window.set_layout_style(slot.root, LayoutStyle::default().display_none());
+    window.set_text(slot.ticker_lbl, "");
+}
+
+fn chip_slot_layout(theme: &Theme) -> LayoutStyle {
+    let sp = theme.spacing;
+    LayoutStyle::default()
+        .row()
+        .height(px(24.0))
+        .padding(LogicalEdges::new(sp.sm, px(0.0), sp.xxs, px(0.0)))
+        .align_center()
+        .gap(sp.xs, px(0.0))
+        .flex_shrink(0.0)
+}
+
+fn header_flex_layout(min_w: f32) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .flex_grow(1.0)
+        .min_width(px(min_w))
+        .height_percent(1.0)
+        .align_center()
+        .justify_end()
+        .gap(px(3.0), px(0.0))
+        .overflow_hidden()
+}
+
 fn mount_sort_headers(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
@@ -2028,23 +2413,20 @@ fn mount_sort_headers(
 ) -> [SortHeaderDom; 5] {
     let p = ctx.theme.palette;
     let specs: [(IssuerSortColumn, Option<f32>, bool); 5] = [
-        (IssuerSortColumn::Ticker, Some(58.0), false),
-        (IssuerSortColumn::Latest, Some(64.0), true),
-        (IssuerSortColumn::Window, Some(64.0), true),
+        (IssuerSortColumn::Ticker, Some(FUND_COL_WIDTH_PX), false),
+        (IssuerSortColumn::Latest, Some(LATEST_COL_WIDE_W_PX), true),
+        (IssuerSortColumn::Window, Some(PERIOD_COL_WIDE_W_PX), true),
         (IssuerSortColumn::Cumulative, None, true),
-        (IssuerSortColumn::WinRate, Some(46.0), true),
+        (
+            IssuerSortColumn::WinRate,
+            Some(WIN_RATE_COL_WIDE_W_PX),
+            true,
+        ),
     ];
     specs.map(|(col, width, align_end)| {
         let lay = match width {
             Some(w) => header_col_layout(w, align_end),
-            None => LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .min_width(px(68.0))
-                .height_percent(1.0)
-                .align_center()
-                .justify_end()
-                .gap(px(3.0), px(0.0)),
+            None => header_flex_layout(72.0),
         };
         let btn = ctx.mount_box(parent, lay, VisualStyle::default());
         let lbl_text = lang.text(col.label_key());
@@ -2053,22 +2435,56 @@ fn mount_sort_headers(
         ctx.set_cursor(btn, Cursor::Pointer);
         let mut ts = ctx.theme.text_style(TextRole::Meta, p.text_muted);
         ts.wrap = TextWrap::NoWrap;
+        ts.overflow = TextOverflow::Ellipsis;
+        ts.max_lines = Some(1);
         if align_end {
             ts.align = TextAlign::End;
         }
-        let icon = Icon::new(IconName::SortDesc)
-            .icon_size(IconSize::Xs)
-            .color(p.accent)
-            .mount(ctx, btn);
-        ctx.window.set_pointer_transparent(icon, true);
-        ctx.set_layout_style(icon, LayoutStyle::default().display_none());
-        let label = ctx.mount_text_styled(
-            btn,
-            lbl_text,
-            ts,
-            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-        );
-        ctx.window.set_pointer_transparent(label, true);
+        let (icon, label) = if align_end {
+            let icon = Icon::new(IconName::SortDesc)
+                .icon_size(IconSize::Xs)
+                .color(p.accent)
+                .mount(ctx, btn);
+            ctx.window.set_pointer_transparent(icon, true);
+            ctx.set_layout_style(
+                icon,
+                LayoutStyle::default()
+                    .size(IconSize::Xs.px(), IconSize::Xs.px())
+                    .flex_shrink(0.0),
+            );
+            ctx.window
+                .set_motion_scalar(icon, PropertyKind::Opacity, 0.0);
+            let label = ctx.mount_text_styled(
+                btn,
+                lbl_text,
+                ts,
+                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+            );
+            ctx.window.set_pointer_transparent(label, true);
+            (icon, label)
+        } else {
+            let label = ctx.mount_text_styled(
+                btn,
+                lbl_text,
+                ts,
+                LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+            );
+            ctx.window.set_pointer_transparent(label, true);
+            let icon = Icon::new(IconName::SortDesc)
+                .icon_size(IconSize::Xs)
+                .color(p.accent)
+                .mount(ctx, btn);
+            ctx.window.set_pointer_transparent(icon, true);
+            ctx.set_layout_style(
+                icon,
+                LayoutStyle::default()
+                    .size(IconSize::Xs.px(), IconSize::Xs.px())
+                    .flex_shrink(0.0),
+            );
+            ctx.window
+                .set_motion_scalar(icon, PropertyKind::Opacity, 0.0);
+            (icon, label)
+        };
 
         let q = Rc::clone(actions);
         for phase in [EventPhase::Target, EventPhase::Bubble] {
@@ -2098,6 +2514,7 @@ fn mount_issuer_row(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     actions: &Rc<RefCell<Vec<ViewAction>>>,
+    hovered_guard: &Rc<Cell<Option<usize>>>,
 ) -> IssuerRowDom {
     let theme = ctx.theme.clone();
     let p = theme.palette;
@@ -2115,27 +2532,46 @@ fn mount_issuer_row(
 
     let q_row = Rc::clone(actions);
     let b_row = Rc::clone(&bound_ticker);
-    for phase in [EventPhase::Target, EventPhase::Bubble] {
-        let q = Rc::clone(&q_row);
-        let b = Rc::clone(&b_row);
-        ctx.window.on_event(row, phase, move |ev, _| {
-            if is_activate(&ev.event) {
-                if let Some(ti) = b.get() {
-                    q.borrow_mut().push(ViewAction::FocusIssuerInFlow(ti));
+    let guard_row = Rc::clone(hovered_guard);
+    ctx.window
+        .on_event(row, EventPhase::Target, move |ev, _| match ev.event {
+            RoutedEvent::PointerEnter { .. } => {
+                if let Some(ti) = b_row.get() {
+                    guard_row.set(Some(ti));
+                    q_row
+                        .borrow_mut()
+                        .push(ViewAction::IssuersHoverTicker(Some(ti)));
                 }
-                Propagation::Stop
-            } else {
                 Propagation::Continue
             }
+            RoutedEvent::PointerLeave | RoutedEvent::PointerCancel => {
+                if let Some(ti) = b_row.get()
+                    && guard_row.get() == Some(ti)
+                {
+                    guard_row.set(None);
+                    q_row
+                        .borrow_mut()
+                        .push(ViewAction::IssuersHoverTicker(None));
+                }
+                Propagation::Continue
+            }
+            _ if is_activate(&ev.event) => {
+                if let Some(ti) = b_row.get() {
+                    q_row
+                        .borrow_mut()
+                        .push(ViewAction::IssuersToggleCompare(ti));
+                }
+                Propagation::Stop
+            }
+            _ => Propagation::Continue,
         });
-    }
 
     let swatch = ctx.mount_box(
         row,
         LayoutStyle::default()
             .size(px(6.0), px(6.0))
             .flex_shrink(0.0),
-        VisualStyle::default().with_radius(theme.radius.base),
+        VisualStyle::default().with_radius(theme.radius.pill),
     );
     ctx.window.set_pointer_transparent(swatch, true);
 
@@ -2147,7 +2583,7 @@ fn mount_issuer_row(
         row,
         "",
         ticker_ts,
-        LayoutStyle::default().width(px(48.0)).flex_shrink(0.0),
+        LayoutStyle::default().width(px(44.0)).flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(ticker, true);
 
@@ -2156,7 +2592,9 @@ fn mount_issuer_row(
         row,
         "",
         num_end_ts.clone(),
-        LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+        LayoutStyle::default()
+            .width(px(LATEST_COL_WIDE_W_PX))
+            .flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(latest, true);
 
@@ -2164,7 +2602,9 @@ fn mount_issuer_row(
         row,
         "",
         num_end_ts.clone(),
-        LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+        LayoutStyle::default()
+            .width(px(PERIOD_COL_WIDE_W_PX))
+            .flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(window_node, true);
 
@@ -2173,7 +2613,7 @@ fn mount_issuer_row(
         LayoutStyle::default()
             .row()
             .flex_grow(1.0)
-            .min_width(px(68.0))
+            .min_width(px(72.0))
             .align_center()
             .justify_end()
             .gap(px(6.0), px(0.0)),
@@ -2246,7 +2686,7 @@ fn mount_issuer_row(
         cum_cell,
         "",
         num_end_ts,
-        LayoutStyle::default().width(px(68.0)).flex_shrink(0.0),
+        LayoutStyle::default().width(px(72.0)).flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(cumulative, true);
 
@@ -2255,7 +2695,9 @@ fn mount_issuer_row(
         row,
         "",
         win_rate_ts,
-        LayoutStyle::default().width(px(46.0)).flex_shrink(0.0),
+        LayoutStyle::default()
+            .width(px(WIN_RATE_COL_WIDE_W_PX))
+            .flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(win_rate, true);
 
@@ -2265,6 +2707,7 @@ fn mount_issuer_row(
         ticker,
         latest,
         window: window_node,
+        cum_cell,
         bar_wrap,
         neg_bar,
         zero_line,
@@ -2273,6 +2716,9 @@ fn mount_issuer_row(
         win_rate,
         bound_ticker,
         active: false,
+        rendered_ticker: None,
+        last_row_data: None,
+        last_translate_y: f32::NAN,
         last_ticker: SmolStr::new_static(""),
         last_latest: SmolStr::new_static(""),
         last_window: SmolStr::new_static(""),
@@ -2284,8 +2730,9 @@ fn mount_issuer_row(
         last_cum_col: None,
         last_neg_ratio: -1.0,
         last_pos_ratio: -1.0,
-        last_show_window: true,
+        last_show_cum: true,
         last_show_bar: true,
+        last_compact_hdr: false,
     }
 }
 
@@ -2345,16 +2792,18 @@ fn header_col_layout(width: f32, align_end: bool) -> LayoutStyle {
         .height_percent(1.0)
         .align_center()
         .gap(px(3.0), px(0.0))
-        .flex_shrink(0.0);
+        .flex_shrink(0.0)
+        .overflow_hidden();
     if align_end { base.justify_end() } else { base }
 }
 
-fn issuer_row_layout() -> LayoutStyle {
+fn issuer_row_layout_at(top_y: f32) -> LayoutStyle {
     LayoutStyle::default()
         .row()
+        .absolute()
+        .inset_xy(px(0.0), px(top_y))
         .width_percent(1.0)
         .height(px(ISSUER_ROW_HEIGHT_PX))
-        .flex_shrink(0.0)
         .padding(LogicalEdges::xy(px(8.0), px(0.0)))
         .align_center()
         .gap(px(4.0), px(0.0))
@@ -2365,12 +2814,6 @@ fn compact_numeric_style(theme: &Theme, color: Color, align: TextAlign) -> TextS
     let mut ts = theme.text_style(TextRole::NumericCompact, color);
     ts.align = align;
     ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts
-}
-
-fn legend_label_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Meta, color);
     ts.wrap = TextWrap::NoWrap;
     ts
 }

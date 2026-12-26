@@ -715,9 +715,16 @@ widget:
     col_daily: 当日
     col_fund: 基金
     col_latest: 最新
+    col_period_cum: 区间累计
+    col_period_window: '区间 (%{window})'
     col_total: 合计
     col_win_rate: 流入占比
+    col_win_rate_compact: '胜率·%{window}'
+    col_win_rate_window: '胜率 (%{window})'
     col_window: 窗口
+    compare_limit_reached: '最多同时对比 %{max} 只基金'
+    compare_remove: 移出对比
+    compare_reset: 重置
     cumulative_axis: 累计净流入 (M)
     cumulative_net_flow: 累计净流入
     date: 日期
@@ -732,6 +739,8 @@ widget:
     issuers_chart: 累计对比
     issuers_leaderboard: 排行
     jump_to_latest: 回到最新
+    kpi_window_custom: 自定义区间
+    kpi_window_title: '%{window}净流'
     latest_flow: 最新净流
     layers: 图表图层
     logged_out: '<p align="center">需要注册/登陆后才可以使用</p>'
@@ -747,7 +756,7 @@ widget:
     net_outflow: '%{name} 净流出'
     others: 其他
     partial_badge: '部分披露 %{reported}/%{expected}'
-    period_avg: '均值 %{value}'
+    period_avg: '均值 %{value}/%{unit}'
     streak: 连续动量
     streak_flat: 持平
     streak_inflow: '连续净流入 %{count} 日'
@@ -756,7 +765,11 @@ widget:
     summary_max: 最大
     summary_min: 最小
     summary_total: 合计
+    summary_total_scoped: '合计 (%{window})'
     time_window: ETF 时间范围
+    unit_day: 日
+    unit_month: 月
+    unit_week: 周
     unreported_count: '%{count} 未披露'
     updated_at: '更新于 %{time}'
     value: '%{label}：%{value}'
@@ -766,8 +779,10 @@ widget:
     window_180d: 180天
     window_1y: 1年
     window_30d: 30天
+    window_7d: 7天
     window_90d: 90天
     window_all: 全部
+    window_custom: 自定义
     window_ytd: 年初至今
   empty:
     choose: 从部件库中选择

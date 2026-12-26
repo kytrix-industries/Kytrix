@@ -6,10 +6,15 @@ use std::{
 
 use i18n::locale::Locale;
 use kytrix_model::ports::KytrixDataSource;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use time::{Date, UtcOffset};
 use ui::{
-    kit::icon::IconName, math::LogicalSize, style::Cursor, theme::MarketColorScheme, tree::NodeId,
+    controls::feedback::{ToastItem, ToastTone},
+    kit::icon::IconName,
+    math::LogicalSize,
+    style::Cursor,
+    theme::MarketColorScheme,
+    tree::NodeId,
 };
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
@@ -22,11 +27,15 @@ use widget::{
 
 use crate::{
     analytics::{
-        BarIssuerBreakdown, EtfProjection, IssuerLeaderboardRow, LedgerSummaryStats,
-        build_issuer_rows, compute_ledger_summary,
+        BarIssuerBreakdown, EtfProjection, IssuerLeaderboardRow, IssuersCompareSet,
+        LedgerSummaryStats, build_issuer_rows, compute_ledger_summary, resolve_issuers_compare_set,
+        sort_issuer_rows, update_issuer_row_color_slots,
     },
-    config::{CryptoEtfConfig, EtfGranularity, EtfMaPeriod, EtfView, EtfWindow},
-    model::{EtfAssetMatrix, EtfError, EtfSnapshot, EtfWarm, empty_data_notice, logged_out_notice},
+    config::{CryptoEtfConfig, EtfGranularity, EtfMaPeriod, EtfView, EtfWindow, MAX_COMPARE_FUNDS},
+    model::{
+        EtfAsset, EtfAssetMatrix, EtfError, EtfSnapshot, EtfWarm, empty_data_notice,
+        logged_out_notice,
+    },
     scene::{
         EtfSceneScratch, FlowBaseScene, FlowBaseSceneInput, FlowHoverInput, IssuersBaseScene,
         IssuersBaseSceneInput, IssuersHoverInput,
@@ -34,12 +43,12 @@ use crate::{
     service::{EtfStreamEvent, EtfStreamService},
     view::{
         flow_view::FlowHoverSyncArgs,
-        issuers_view::ISSUERS_SUBTAB_BREAKPOINT_H_PX,
+        issuers_view::{ISSUERS_SUBTAB_BREAKPOINT_H_PX, IssuersTableSyncArgs},
         ledger_view::{LEDGER_SUMMARY_COLLAPSE_H_PX, LedgerHeaderSyncArgs, LedgerRowsSyncArgs},
         shell::{
             ASSET_SELECT_BREAKPOINT_W_PX, EtfShellView, GRANULARITY_SELECT_BREAKPOINT_W_PX,
-            KPI_WRAP_BREAKPOINT_W_PX, KpiSyncState, SHORT_KPI_BREAKPOINT_H_PX, ToolbarSyncState,
-            ViewAction,
+            KPI_WRAP_BREAKPOINT_W_PX, KpiSyncState, KpiWindowState, SHORT_KPI_BREAKPOINT_H_PX,
+            ToolbarSyncState, ViewAction,
         },
     },
     viewport::{EtfViewport, VisibleRange, window_preset_bar_range},
@@ -49,7 +58,9 @@ thread_local! {
     static FLOW_BASE_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
     static FLOW_HOVER_UPDATE_COUNTER: Cell<u64> = const { Cell::new(0) };
     static ISSUERS_BASE_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static ISSUERS_HIGHLIGHT_UPDATE_COUNTER: Cell<u64> = const { Cell::new(0) };
     static LEDGER_FULL_REBUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
+    static PROJECTION_BUILD_COUNTER: Cell<u64> = const { Cell::new(0) };
 }
 
 pub fn flow_base_scene_builds_total() -> u64 {
@@ -64,8 +75,16 @@ pub fn issuers_base_builds_total() -> u64 {
     ISSUERS_BASE_BUILD_COUNTER.with(Cell::get)
 }
 
+pub fn issuers_highlight_updates_total() -> u64 {
+    ISSUERS_HIGHLIGHT_UPDATE_COUNTER.with(Cell::get)
+}
+
 pub fn ledger_full_rebuilds_total() -> u64 {
     LEDGER_FULL_REBUILD_COUNTER.with(Cell::get)
+}
+
+pub fn projection_builds_total() -> u64 {
+    PROJECTION_BUILD_COUNTER.with(Cell::get)
 }
 
 pub fn toolbar_rebuilds_total() -> u64 {
@@ -73,27 +92,31 @@ pub fn toolbar_rebuilds_total() -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct DirtyFlags(u16);
+struct DirtyFlags(u32);
 
 impl DirtyFlags {
-    const PROJECTION: Self = Self(1 << 0);
-    const CONTROLS: Self = Self(1 << 1);
-    const KPI: Self = Self(1 << 2);
-    const KPI_WINDOW: Self = Self(1 << 3);
-    const FLOW_BASE: Self = Self(1 << 4);
-    const FLOW_HOVER: Self = Self(1 << 5);
-    const ISSUERS_BASE: Self = Self(1 << 6);
-    const ISSUERS_HOVER: Self = Self(1 << 7);
-    const ISSUERS_TABLE: Self = Self(1 << 8);
-    const ISSUERS_SCROLL: Self = Self(1 << 9);
-    const LEDGER_HEADER_SUMMARY: Self = Self(1 << 10);
-    const LEDGER_ROWS: Self = Self(1 << 11);
-    const STATUS: Self = Self(1 << 12);
-    const FLOW_HOVER_CURSOR: Self = Self(1 << 13);
-    const ISSUERS_HOVER_CURSOR: Self = Self(1 << 14);
+    const FLOW_PROJECTION: Self = Self(1 << 0);
+    const LEDGER_PROJECTION: Self = Self(1 << 1);
+    const CONTROLS: Self = Self(1 << 2);
+    const KPI: Self = Self(1 << 3);
+    const KPI_WINDOW: Self = Self(1 << 4);
+    const FLOW_BASE: Self = Self(1 << 5);
+    const FLOW_HOVER: Self = Self(1 << 6);
+    const FLOW_HOVER_CURSOR: Self = Self(1 << 7);
+    const ISSUERS_DATA: Self = Self(1 << 8);
+    const ISSUERS_CHIPS: Self = Self(1 << 9);
+    const ISSUERS_BASE: Self = Self(1 << 10);
+    const ISSUERS_HIGHLIGHT: Self = Self(1 << 11);
+    const ISSUERS_HOVER: Self = Self(1 << 12);
+    const ISSUERS_HOVER_CURSOR: Self = Self(1 << 13);
+    const ISSUERS_TABLE: Self = Self(1 << 14);
+    const ISSUERS_SCROLL: Self = Self(1 << 15);
+    const LEDGER_HEADER_SUMMARY: Self = Self(1 << 16);
+    const LEDGER_ROWS: Self = Self(1 << 17);
+    const STATUS: Self = Self(1 << 18);
 
     const fn all() -> Self {
-        Self((1 << 15) - 1)
+        Self((1 << 19) - 1)
     }
 
     const fn contains(self, other: Self) -> bool {
@@ -123,6 +146,14 @@ impl std::ops::BitOr for DirtyFlags {
     fn bitor(self, rhs: Self) -> Self::Output {
         Self(self.0 | rhs.0)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ProjectionKey {
+    snapshot_rev: u64,
+    asset: EtfAsset,
+    selected_mask: u64,
+    granularity: EtfGranularity,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,19 +187,25 @@ pub struct CryptoEtfWidget {
 
     config: CryptoEtfConfig,
     snapshot: Option<Arc<EtfSnapshot>>,
-    projection: Option<EtfProjection>,
+    snapshot_rev: u64,
+    flow_proj: Option<(ProjectionKey, Arc<EtfProjection>)>,
+    ledger_proj: Option<(ProjectionKey, Arc<EtfProjection>)>,
+    pending_flow_reconcile_dates: Option<Vec<Date>>,
     viewport: EtfViewport,
     viewport_initialized: bool,
 
     scratch: EtfSceneScratch,
     last_flow_base: Option<Box<FlowBaseScene>>,
     last_issuers_base: Option<Box<IssuersBaseScene>>,
+    issuers_compare_set: IssuersCompareSet,
+    issuers_day_range: (usize, usize),
+    hovered_issuer_ticker: Option<usize>,
     issuer_rows_scratch: Vec<IssuerLeaderboardRow>,
     ledger_summary_scratch: LedgerSummaryStats,
-    projection_rev: u64,
+    flow_proj_rev: u64,
     issuers_rows_epoch: u64,
     ledger_data_epoch: u64,
-    ledger_summary_key: Option<(u64, EtfWindow)>,
+    ledger_summary_key: Option<(ProjectionKey, EtfWindow)>,
 
     flow_hover_local: Option<(f32, f32)>,
     pinned_highlight_bar: Option<usize>,
@@ -190,7 +227,9 @@ pub struct CryptoEtfWidget {
     flow_base_builds: u64,
     flow_hover_updates: u64,
     issuers_base_builds: u64,
+    issuers_highlight_updates: u64,
     ledger_full_rebuilds: u64,
+    projection_builds: u64,
 }
 
 impl CryptoEtfWidget {
@@ -262,6 +301,14 @@ impl CryptoEtfWidget {
         self.view.issuers().rows_viewport()
     }
 
+    pub fn issuers_chips_row(&self) -> NodeId {
+        self.view.issuers().chips_row()
+    }
+
+    pub fn issuers_reset_btn_node(&self) -> NodeId {
+        self.view.issuers().reset_btn_node()
+    }
+
     pub fn ledger_rows_viewport(&self) -> NodeId {
         self.view
             .ledger()
@@ -285,8 +332,16 @@ impl CryptoEtfWidget {
         self.issuers_base_builds
     }
 
+    pub const fn issuers_highlight_updates(&self) -> u64 {
+        self.issuers_highlight_updates
+    }
+
     pub const fn ledger_full_rebuilds(&self) -> u64 {
         self.ledger_full_rebuilds
+    }
+
+    pub const fn projection_builds(&self) -> u64 {
+        self.projection_builds
     }
 
     pub const fn toolbar_rebuilds(&self) -> u64 {
@@ -297,13 +352,25 @@ impl CryptoEtfWidget {
         self.viewport
     }
 
+    pub const fn issuers_compare_set(&self) -> IssuersCompareSet {
+        self.issuers_compare_set
+    }
+
+    pub const fn issuers_day_range(&self) -> (usize, usize) {
+        self.issuers_day_range
+    }
+
+    pub const fn active_window(&self) -> EtfWindow {
+        self.config.active_window()
+    }
+
     pub fn visible_range(&self) -> VisibleRange {
         if !self.pending_dirty.contains(DirtyFlags::FLOW_BASE)
             && let Some(base) = &self.last_flow_base
         {
             return base.visible;
         }
-        let Some(proj) = &self.projection else {
+        let Some((_, proj)) = &self.flow_proj else {
             return VisibleRange { start: 0, end: 0 };
         };
         let plot = crate::scene::make_plot_rect(
@@ -315,8 +382,34 @@ impl CryptoEtfWidget {
             .visible_range(proj.bars.len())
     }
 
+    pub fn ledger_visible_range(&self) -> VisibleRange {
+        let Some((_, proj)) = &self.ledger_proj else {
+            return VisibleRange { start: 0, end: 0 };
+        };
+        window_preset_bar_range(self.config.ledger_window, &proj.bars)
+    }
+
+    pub fn flow_projection(&self) -> Option<&EtfProjection> {
+        self.flow_proj.as_ref().map(|(_, p)| p.as_ref())
+    }
+
+    pub fn ledger_projection(&self) -> Option<&EtfProjection> {
+        self.ledger_proj.as_ref().map(|(_, p)| p.as_ref())
+    }
+
     pub fn projection(&self) -> Option<&EtfProjection> {
-        self.projection.as_ref()
+        match self.config.view {
+            EtfView::Ledger => self
+                .ledger_proj
+                .as_ref()
+                .or(self.flow_proj.as_ref())
+                .map(|(_, p)| p.as_ref()),
+            EtfView::Flow | EtfView::Issuers => self
+                .flow_proj
+                .as_ref()
+                .or(self.ledger_proj.as_ref())
+                .map(|(_, p)| p.as_ref()),
+        }
     }
 
     pub fn current_matrix(&self) -> Option<Arc<EtfAssetMatrix>> {
@@ -388,6 +481,8 @@ impl CryptoEtfWidget {
         self.last_issuers_hover_cursor = None;
         self.last_issuers_hover_y_q = None;
         self.last_issuers_hover_day = None;
+        self.hovered_issuer_ticker = None;
+        self.view.issuers().clear_hovered_ticker_guard();
         self.ledger_summary_key = None;
 
         if let Some(service) = self.service.as_mut() {
@@ -398,20 +493,30 @@ impl CryptoEtfWidget {
 
         if self.account_id.is_none() {
             self.snapshot = None;
-            self.projection = None;
+            self.flow_proj = None;
+            self.ledger_proj = None;
+            self.pending_flow_reconcile_dates = None;
             self.last_flow_base = None;
             self.last_issuers_base = None;
+            self.issuers_compare_set = IssuersCompareSet::default();
+            self.issuers_day_range = (0, 0);
             self.pending_dirty = DirtyFlags::all();
-            self.pending_dirty
-                .remove(DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR);
+            self.pending_dirty.remove(
+                DirtyFlags::FLOW_HOVER_CURSOR
+                    | DirtyFlags::ISSUERS_HOVER_CURSOR
+                    | DirtyFlags::ISSUERS_HIGHLIGHT,
+            );
             return;
         }
 
         if !self.ensure_service(ctx) {
             self.error = Some(EtfError::Unavailable);
             self.pending_dirty = DirtyFlags::all();
-            self.pending_dirty
-                .remove(DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR);
+            self.pending_dirty.remove(
+                DirtyFlags::FLOW_HOVER_CURSOR
+                    | DirtyFlags::ISSUERS_HOVER_CURSOR
+                    | DirtyFlags::ISSUERS_HIGHLIGHT,
+            );
             return;
         }
 
@@ -420,8 +525,11 @@ impl CryptoEtfWidget {
         }
 
         self.pending_dirty = DirtyFlags::all();
-        self.pending_dirty
-            .remove(DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR);
+        self.pending_dirty.remove(
+            DirtyFlags::FLOW_HOVER_CURSOR
+                | DirtyFlags::ISSUERS_HOVER_CURSOR
+                | DirtyFlags::ISSUERS_HIGHLIGHT,
+        );
     }
 
     fn release_active_drag(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -438,29 +546,103 @@ impl CryptoEtfWidget {
         }
     }
 
-    fn rebuild_projection(&mut self) {
+    fn build_or_reuse_projection(
+        &mut self,
+        matrix: &EtfAssetMatrix,
+        key: ProjectionKey,
+        prefer_flow: bool,
+    ) -> Arc<EtfProjection> {
+        let primary = if prefer_flow {
+            &self.flow_proj
+        } else {
+            &self.ledger_proj
+        };
+        if let Some((cached_key, cached_proj)) = primary
+            && *cached_key == key
+        {
+            return Arc::clone(cached_proj);
+        }
+        let sibling = if prefer_flow {
+            &self.ledger_proj
+        } else {
+            &self.flow_proj
+        };
+        if let Some((cached_key, cached_proj)) = sibling
+            && *cached_key == key
+        {
+            return Arc::clone(cached_proj);
+        }
+        self.projection_builds = self.projection_builds.wrapping_add(1);
+        PROJECTION_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+        Arc::new(EtfProjection::build(
+            matrix,
+            key.selected_mask,
+            key.granularity,
+        ))
+    }
+
+    fn ensure_flow_projection(&mut self, matrix: &EtfAssetMatrix) -> Option<Arc<EtfProjection>> {
+        if matrix.is_empty() {
+            self.flow_proj = None;
+            return None;
+        }
+        let key = ProjectionKey {
+            snapshot_rev: self.snapshot_rev,
+            asset: self.config.asset,
+            selected_mask: self.config.flow_mask(matrix),
+            granularity: self.config.flow_granularity,
+        };
+        if let Some((cached_key, cached_proj)) = &self.flow_proj
+            && *cached_key == key
+        {
+            return Some(Arc::clone(cached_proj));
+        }
+        let proj = self.build_or_reuse_projection(matrix, key, true);
+        self.flow_proj = Some((key, Arc::clone(&proj)));
+        self.flow_proj_rev = self.flow_proj_rev.wrapping_add(1).max(1);
         self.last_flow_base = None;
-        self.last_issuers_base = None;
         self.last_flow_hover_cursor = None;
         self.last_flow_hover_y_q = None;
         self.last_flow_hover_bar = None;
-        self.last_issuers_hover_cursor = None;
-        self.last_issuers_hover_y_q = None;
-        self.last_issuers_hover_day = None;
         self.cached_bar_breakdown = None;
-        self.ledger_summary_key = None;
-        self.projection_rev = self.projection_rev.wrapping_add(1).max(1);
-        self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
-        let Some(matrix) = self.current_matrix() else {
-            self.projection = None;
-            return;
-        };
-        if matrix.is_empty() {
-            self.projection = None;
-            return;
+        if let Some(old_dates) = self.pending_flow_reconcile_dates.take() {
+            let new_dates: Vec<Date> = proj.bars.iter().map(|b| b.end_date).collect();
+            self.viewport
+                .reconcile_after_snapshot(&old_dates, &new_dates);
+            self.viewport_initialized = true;
+        } else if !self.viewport_initialized {
+            self.viewport
+                .apply_window_preset(self.config.flow_window, &proj.bars);
+            self.viewport_initialized = true;
+        } else {
+            self.viewport.clamp(proj.bars.len());
         }
-        let mask = self.config.selected_mask(&matrix);
-        self.projection = Some(EtfProjection::build(&matrix, mask, self.config.granularity));
+        Some(proj)
+    }
+
+    fn ensure_ledger_projection(
+        &mut self,
+        matrix: &EtfAssetMatrix,
+    ) -> Option<(ProjectionKey, Arc<EtfProjection>)> {
+        if matrix.is_empty() {
+            self.ledger_proj = None;
+            return None;
+        }
+        let key = ProjectionKey {
+            snapshot_rev: self.snapshot_rev,
+            asset: self.config.asset,
+            selected_mask: self.config.ledger_mask(matrix),
+            granularity: self.config.ledger_granularity,
+        };
+        if let Some((cached_key, cached_proj)) = &self.ledger_proj
+            && *cached_key == key
+        {
+            return Some((key, Arc::clone(cached_proj)));
+        }
+        let proj = self.build_or_reuse_projection(matrix, key, false);
+        self.ledger_proj = Some((key, Arc::clone(&proj)));
+        self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
+        Some((key, proj))
     }
 
     fn drain_service_events(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -491,9 +673,9 @@ impl CryptoEtfWidget {
                         .as_ref()
                         .is_none_or(|prev| prev.as_ref() != snapshot.as_ref());
                     let old_end_dates: Vec<Date> = self
-                        .projection
+                        .flow_proj
                         .as_ref()
-                        .map(|p| p.bars.iter().map(|b| b.end_date).collect())
+                        .map(|(_, p)| p.bars.iter().map(|b| b.end_date).collect())
                         .unwrap_or_default();
 
                     let matrix = snapshot.matrix(self.config.asset);
@@ -503,36 +685,26 @@ impl CryptoEtfWidget {
                     self.snapshot = Some(snapshot);
                     self.error = None;
                     if changed {
+                        self.snapshot_rev = self.snapshot_rev.wrapping_add(1).max(1);
+                        self.flow_proj = None;
+                        self.ledger_proj = None;
+                        self.ledger_summary_key = None;
+                        self.cached_bar_breakdown = None;
+                        self.last_flow_base = None;
+                        self.last_issuers_base = None;
                         self.flow_hover_local = None;
                         self.pinned_highlight_bar = None;
                         self.issuers_hover_local = None;
-                        self.rebuild_projection();
-                        if let Some(proj) = &self.projection {
-                            if !old_end_dates.is_empty() {
-                                let new_end_dates: Vec<Date> =
-                                    proj.bars.iter().map(|b| b.end_date).collect();
-                                self.viewport
-                                    .reconcile_after_snapshot(&old_end_dates, &new_end_dates);
-                            } else if !self.viewport_initialized {
-                                self.viewport
-                                    .apply_window_preset(self.config.window, &proj.bars);
-                                self.viewport_initialized = true;
-                            } else {
-                                self.viewport.clamp(proj.bars.len());
-                            }
+                        self.hovered_issuer_ticker = None;
+                        self.view.issuers().clear_hovered_ticker_guard();
+                        if !old_end_dates.is_empty() {
+                            self.pending_flow_reconcile_dates = Some(old_end_dates);
                         }
-                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                        self.pending_dirty.insert(DirtyFlags::KPI);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
-                        self.pending_dirty.remove(DirtyFlags::PROJECTION);
+                        self.pending_dirty.insert(DirtyFlags::all());
                         self.pending_dirty.remove(
-                            DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR,
+                            DirtyFlags::FLOW_HOVER_CURSOR
+                                | DirtyFlags::ISSUERS_HOVER_CURSOR
+                                | DirtyFlags::ISSUERS_HIGHLIGHT,
                         );
                     }
                     self.pending_dirty.insert(DirtyFlags::STATUS);
@@ -549,12 +721,20 @@ impl CryptoEtfWidget {
                         self.last_issuers_hover_cursor = None;
                         self.last_issuers_hover_y_q = None;
                         self.last_issuers_hover_day = None;
-                        self.projection = None;
+                        self.hovered_issuer_ticker = None;
+                        self.view.issuers().clear_hovered_ticker_guard();
+                        self.flow_proj = None;
+                        self.ledger_proj = None;
+                        self.pending_flow_reconcile_dates = None;
                         self.last_flow_base = None;
                         self.last_issuers_base = None;
+                        self.issuers_compare_set = IssuersCompareSet::default();
+                        self.issuers_day_range = (0, 0);
                         self.pending_dirty.insert(DirtyFlags::all());
                         self.pending_dirty.remove(
-                            DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR,
+                            DirtyFlags::FLOW_HOVER_CURSOR
+                                | DirtyFlags::ISSUERS_HOVER_CURSOR
+                                | DirtyFlags::ISSUERS_HIGHLIGHT,
                         );
                     }
                     self.error = Some(error);
@@ -586,6 +766,10 @@ impl CryptoEtfWidget {
                             self.last_issuers_hover_cursor = None;
                             self.last_issuers_hover_y_q = None;
                             self.last_issuers_hover_day = None;
+                            self.view.issuers().clear_hovered_ticker_guard();
+                            if self.hovered_issuer_ticker.take().is_some() {
+                                self.pending_dirty.insert(DirtyFlags::ISSUERS_HIGHLIGHT);
+                            }
                         }
                         self.pending_dirty.remove(
                             DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR,
@@ -593,20 +777,37 @@ impl CryptoEtfWidget {
                         self.config.view = next_view;
                         ctx.mark_config_dirty();
                         self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                        self.pending_dirty.insert(DirtyFlags::KPI);
                         match next_view {
                             EtfView::Flow => {
-                                self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                                if self.flow_proj.is_none() {
+                                    self.pending_dirty.insert(DirtyFlags::FLOW_PROJECTION);
+                                }
+                                if self.last_flow_base.is_none() {
+                                    self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                                }
+                                self.pending_dirty.insert(DirtyFlags::KPI);
                                 self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
                             }
                             EtfView::Issuers => {
-                                self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
+                                if self.last_issuers_base.is_none() {
+                                    self.pending_dirty.insert(
+                                        DirtyFlags::ISSUERS_DATA
+                                            | DirtyFlags::ISSUERS_CHIPS
+                                            | DirtyFlags::ISSUERS_BASE
+                                            | DirtyFlags::ISSUERS_TABLE,
+                                    );
+                                }
                                 self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
-                                self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
                             }
                             EtfView::Ledger => {
-                                self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-                                self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                                if self.ledger_proj.is_none() {
+                                    self.pending_dirty.insert(DirtyFlags::LEDGER_PROJECTION);
+                                }
+                                if self.view.ledger().is_none() {
+                                    self.pending_dirty.insert(
+                                        DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS,
+                                    );
+                                }
                             }
                         }
                     }
@@ -615,123 +816,224 @@ impl CryptoEtfWidget {
                     if self.config.asset != next_asset {
                         self.release_active_drag(ctx);
                         self.config.asset = next_asset;
-                        self.config.selected_funds.clear();
+                        self.config.flow_funds.clear();
+                        self.config.ledger_funds.clear();
+                        self.config.issuers_compare_funds.clear();
                         self.flow_hover_local = None;
                         self.pinned_highlight_bar = None;
                         self.issuers_hover_local = None;
+                        self.hovered_issuer_ticker = None;
+                        self.view.issuers().clear_hovered_ticker_guard();
                         self.view.issuers_mut().reset_scroll();
                         if let Some(ledger) = self.view.ledger_mut() {
                             ledger.reset_scroll();
                         }
+                        self.flow_proj = None;
+                        self.ledger_proj = None;
+                        self.pending_flow_reconcile_dates = None;
+                        self.last_flow_base = None;
+                        self.last_issuers_base = None;
+                        self.ledger_summary_key = None;
+                        self.viewport_initialized = false;
                         ctx.mark_config_dirty();
-                        self.rebuild_projection();
-                        if let Some(proj) = &self.projection {
-                            self.viewport
-                                .apply_window_preset(self.config.window, &proj.bars);
-                            self.viewport_initialized = true;
-                        }
                         self.pending_dirty.insert(DirtyFlags::all());
-                        self.pending_dirty.remove(DirtyFlags::PROJECTION);
-                        self.pending_dirty.remove(DirtyFlags::STATUS);
                         self.pending_dirty.remove(
-                            DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR,
+                            DirtyFlags::STATUS
+                                | DirtyFlags::FLOW_HOVER_CURSOR
+                                | DirtyFlags::ISSUERS_HOVER_CURSOR
+                                | DirtyFlags::ISSUERS_HIGHLIGHT,
                         );
+                    } else {
+                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
                     }
                 }
                 ViewAction::SelectSelectedFunds(mut funds) => {
                     if let Some(matrix) = self.current_matrix() {
-                        self.config.selected_funds = std::mem::take(&mut funds);
-                        self.config.sanitize_for_asset(&matrix);
-                        self.pinned_highlight_bar = None;
-                        ctx.mark_config_dirty();
-                        self.pending_dirty.remove(
-                            DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR,
-                        );
-                        self.pending_dirty.insert(DirtyFlags::PROJECTION);
-                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        match self.config.view {
+                            EtfView::Flow => {
+                                self.config.flow_funds = std::mem::take(&mut funds);
+                                self.config.sanitize_for_asset(&matrix);
+                                self.pinned_highlight_bar = None;
+                                ctx.mark_config_dirty();
+                                self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
+                                self.pending_dirty.insert(
+                                    DirtyFlags::FLOW_PROJECTION
+                                        | DirtyFlags::CONTROLS
+                                        | DirtyFlags::KPI
+                                        | DirtyFlags::FLOW_BASE
+                                        | DirtyFlags::FLOW_HOVER,
+                                );
+                            }
+                            EtfView::Ledger => {
+                                self.config.ledger_funds = std::mem::take(&mut funds);
+                                self.config.sanitize_for_asset(&matrix);
+                                ctx.mark_config_dirty();
+                                self.pending_dirty.insert(
+                                    DirtyFlags::LEDGER_PROJECTION
+                                        | DirtyFlags::CONTROLS
+                                        | DirtyFlags::LEDGER_HEADER_SUMMARY
+                                        | DirtyFlags::LEDGER_ROWS,
+                                );
+                            }
+                            EtfView::Issuers => {}
+                        }
                     }
                 }
-                ViewAction::SelectGranularity(next_gran) => {
-                    if self.config.granularity != next_gran {
-                        self.release_active_drag(ctx);
-                        self.config.granularity = next_gran;
-                        self.flow_hover_local = None;
-                        self.pinned_highlight_bar = None;
-                        if let Some(ledger) = self.view.ledger_mut() {
-                            ledger.reset_scroll();
+                ViewAction::SelectGranularity(next_gran) => match self.config.view {
+                    EtfView::Flow => {
+                        let next_win = next_gran.step_window(self.config.flow_window);
+                        if self.config.flow_granularity != next_gran
+                            || self.config.flow_window != next_win
+                        {
+                            self.release_active_drag(ctx);
+                            self.config.flow_granularity = next_gran;
+                            self.config.flow_window = next_win;
+                            self.flow_hover_local = None;
+                            self.pinned_highlight_bar = None;
+                            self.viewport_initialized = false;
+                            ctx.mark_config_dirty();
+                            self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
+                            self.pending_dirty.insert(
+                                DirtyFlags::FLOW_PROJECTION
+                                    | DirtyFlags::CONTROLS
+                                    | DirtyFlags::KPI
+                                    | DirtyFlags::FLOW_BASE
+                                    | DirtyFlags::FLOW_HOVER,
+                            );
+                        } else {
+                            self.pending_dirty.insert(DirtyFlags::CONTROLS);
                         }
-                        ctx.mark_config_dirty();
-                        self.rebuild_projection();
-                        if let Some(proj) = &self.projection {
+                    }
+                    EtfView::Ledger => {
+                        let next_win = next_gran.step_window(self.config.ledger_window);
+                        if self.config.ledger_granularity != next_gran
+                            || self.config.ledger_window != next_win
+                        {
+                            self.config.ledger_granularity = next_gran;
+                            self.config.ledger_window = next_win;
+                            if let Some(ledger) = self.view.ledger_mut() {
+                                ledger.reset_scroll_y();
+                            }
+                            self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
+                            ctx.mark_config_dirty();
+                            self.pending_dirty.insert(
+                                DirtyFlags::LEDGER_PROJECTION
+                                    | DirtyFlags::CONTROLS
+                                    | DirtyFlags::LEDGER_HEADER_SUMMARY
+                                    | DirtyFlags::LEDGER_ROWS,
+                            );
+                        } else {
+                            self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        }
+                    }
+                    EtfView::Issuers => {}
+                },
+                ViewAction::SelectWindow(next_window) => match self.config.view {
+                    EtfView::Flow => {
+                        let next_gran = next_window.clamp_granularity(self.config.flow_granularity);
+                        let gran_changed = next_gran != self.config.flow_granularity;
+                        if self.config.flow_window != next_window || gran_changed {
+                            self.config.flow_window = next_window;
+                            self.config.flow_granularity = next_gran;
+                            ctx.mark_config_dirty();
+                        }
+                        self.pinned_highlight_bar = None;
+                        if gran_changed {
+                            self.release_active_drag(ctx);
+                            self.flow_hover_local = None;
+                            self.viewport_initialized = false;
+                            self.pending_dirty.insert(DirtyFlags::FLOW_PROJECTION);
+                        } else if let Some((_, proj)) = &self.flow_proj {
                             self.viewport
-                                .apply_window_preset(self.config.window, &proj.bars);
+                                .apply_window_preset(self.config.flow_window, &proj.bars);
+                            self.viewport_initialized = true;
+                        } else {
+                            self.viewport_initialized = false;
+                            self.pending_dirty.insert(DirtyFlags::FLOW_PROJECTION);
                         }
-                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                        self.pending_dirty.insert(DirtyFlags::KPI);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
-                        self.pending_dirty.remove(DirtyFlags::PROJECTION);
-                        self.pending_dirty.remove(
-                            DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR,
+                        self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
+                        self.pending_dirty.insert(
+                            DirtyFlags::CONTROLS
+                                | DirtyFlags::KPI
+                                | DirtyFlags::FLOW_BASE
+                                | DirtyFlags::FLOW_HOVER,
                         );
                     }
-                }
-                ViewAction::SelectWindow(next_window) => {
-                    if self.config.window != next_window {
-                        self.config.window = next_window;
-                        self.pinned_highlight_bar = None;
-                        ctx.mark_config_dirty();
+                    EtfView::Issuers => {
+                        if self.config.issuers_window != next_window {
+                            self.config.issuers_window = next_window;
+                            self.issuers_hover_local = None;
+                            self.last_issuers_hover_cursor = None;
+                            self.last_issuers_hover_y_q = None;
+                            self.last_issuers_hover_day = None;
+                            ctx.mark_config_dirty();
+                            self.pending_dirty.remove(
+                                DirtyFlags::ISSUERS_HOVER_CURSOR | DirtyFlags::ISSUERS_HIGHLIGHT,
+                            );
+                            self.pending_dirty.insert(
+                                DirtyFlags::CONTROLS
+                                    | DirtyFlags::ISSUERS_DATA
+                                    | DirtyFlags::ISSUERS_CHIPS
+                                    | DirtyFlags::ISSUERS_BASE
+                                    | DirtyFlags::ISSUERS_HOVER
+                                    | DirtyFlags::ISSUERS_TABLE,
+                            );
+                        } else {
+                            self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        }
                     }
-                    if let Some(proj) = &self.projection {
-                        self.viewport
-                            .apply_window_preset(self.config.window, &proj.bars);
-                        self.viewport_initialized = true;
+                    EtfView::Ledger => {
+                        let next_gran =
+                            next_window.clamp_granularity(self.config.ledger_granularity);
+                        let gran_changed = next_gran != self.config.ledger_granularity;
+                        if self.config.ledger_window != next_window || gran_changed {
+                            self.config.ledger_window = next_window;
+                            self.config.ledger_granularity = next_gran;
+                            if let Some(ledger) = self.view.ledger_mut() {
+                                ledger.reset_scroll_y();
+                            }
+                            self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
+                            ctx.mark_config_dirty();
+                            if gran_changed {
+                                self.pending_dirty.insert(DirtyFlags::LEDGER_PROJECTION);
+                            }
+                            self.pending_dirty.insert(
+                                DirtyFlags::CONTROLS
+                                    | DirtyFlags::LEDGER_HEADER_SUMMARY
+                                    | DirtyFlags::LEDGER_ROWS,
+                            );
+                        } else {
+                            self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        }
                     }
-                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                    self.pending_dirty.insert(DirtyFlags::KPI);
-                    self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                    self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
-                    self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
-                    self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
-                    self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
-                    self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
-                    self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-                    self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
-                    self.pending_dirty
-                        .remove(DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR);
-                }
+                },
                 ViewAction::SetBarMode(mode) => {
                     if self.config.bar_mode != mode {
                         self.config.bar_mode = mode;
                         ctx.mark_config_dirty();
                         self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
-                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        self.pending_dirty.insert(
+                            DirtyFlags::CONTROLS | DirtyFlags::FLOW_BASE | DirtyFlags::FLOW_HOVER,
+                        );
                     }
                 }
                 ViewAction::ToggleShowCumulative => {
                     self.config.show_cumulative = !self.config.show_cumulative;
                     ctx.mark_config_dirty();
                     self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
-                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                    self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                    self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                    self.pending_dirty.insert(
+                        DirtyFlags::CONTROLS | DirtyFlags::FLOW_BASE | DirtyFlags::FLOW_HOVER,
+                    );
                 }
                 ViewAction::SetMaPeriod(ma) => {
                     if self.config.ma_period != ma {
                         self.config.ma_period = ma;
                         ctx.mark_config_dirty();
                         self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                        if self.config.granularity == EtfGranularity::Daily {
+                        if self.config.flow_granularity == EtfGranularity::Daily {
                             self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
-                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                            self.pending_dirty
+                                .insert(DirtyFlags::FLOW_BASE | DirtyFlags::FLOW_HOVER);
                         }
                     }
                 }
@@ -742,7 +1044,7 @@ impl CryptoEtfWidget {
                         self.config.bar_mode,
                         self.config.show_cumulative,
                         self.config.ma_period,
-                        self.config.granularity,
+                        self.config.flow_granularity,
                     );
                 }
                 ViewAction::LayersPopoverDismissed => {
@@ -752,11 +1054,15 @@ impl CryptoEtfWidget {
                 ViewAction::JumpToLatest => {
                     self.pinned_highlight_bar = None;
                     if !self.viewport.is_following_latest() {
+                        let prev_custom = self.viewport.is_custom();
                         self.viewport.jump_to_latest();
+                        if prev_custom != self.viewport.is_custom() {
+                            self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        }
                         self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
-                        self.pending_dirty.insert(DirtyFlags::KPI_WINDOW);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        self.pending_dirty.insert(
+                            DirtyFlags::KPI_WINDOW | DirtyFlags::FLOW_BASE | DirtyFlags::FLOW_HOVER,
+                        );
                     }
                 }
                 ViewAction::FlowPointerMove(screen_pos) => {
@@ -770,13 +1076,17 @@ impl CryptoEtfWidget {
                             self.last_flow_plot_size.width.value(),
                             self.last_flow_plot_size.height.value(),
                         );
-                        let len = self.projection.as_ref().map_or(0, |p| p.bars.len());
+                        let len = self.flow_proj.as_ref().map_or(0, |(_, p)| p.bars.len());
+                        let prev_custom = self.viewport.is_custom();
                         if self
                             .viewport
                             .pan_by_px(start_right_offset, dx, plot.width, len)
                         {
-                            self.pending_dirty.insert(DirtyFlags::KPI_WINDOW);
-                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                            if prev_custom != self.viewport.is_custom() {
+                                self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                            }
+                            self.pending_dirty
+                                .insert(DirtyFlags::KPI_WINDOW | DirtyFlags::FLOW_BASE);
                         }
                     } else if self.current_asset_has_data()
                         && let Some(local) =
@@ -785,14 +1095,16 @@ impl CryptoEtfWidget {
                         self.pinned_highlight_bar = None;
                         let (lx, ly) = local;
                         let same_bar_follow = !self.pending_dirty.intersects(
-                            DirtyFlags::PROJECTION | DirtyFlags::FLOW_BASE | DirtyFlags::FLOW_HOVER,
+                            DirtyFlags::FLOW_PROJECTION
+                                | DirtyFlags::FLOW_BASE
+                                | DirtyFlags::FLOW_HOVER,
                         ) && self.view.flow().is_hover_card_visible()
                             && ly.is_finite()
                             && self
                                 .last_flow_base
                                 .as_ref()
-                                .zip(self.projection.as_ref())
-                                .is_some_and(|(base, proj)| {
+                                .zip(self.flow_proj.as_ref())
+                                .is_some_and(|(base, (_, proj))| {
                                     let len = proj.bars.len();
                                     len > 0
                                         && base.visible.end > base.visible.start
@@ -860,7 +1172,7 @@ impl CryptoEtfWidget {
                     delta_x,
                     delta_y,
                 } => {
-                    if let Some(proj) = &self.projection {
+                    if let Some((_, proj)) = &self.flow_proj {
                         self.pinned_highlight_bar = None;
                         let delta = if delta_y.abs() >= delta_x.abs() {
                             delta_y
@@ -878,6 +1190,7 @@ impl CryptoEtfWidget {
                                 .flow()
                                 .to_canvas_local(ctx.ui.window, position)
                                 .map_or(plot.x + plot.width * 0.5, |(x, _)| x);
+                            let prev_custom = self.viewport.is_custom();
                             if self.viewport.zoom_at(
                                 local_x,
                                 plot.x,
@@ -885,8 +1198,11 @@ impl CryptoEtfWidget {
                                 proj.bars.len(),
                                 factor,
                             ) {
-                                self.pending_dirty.insert(DirtyFlags::KPI_WINDOW);
-                                self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                                if prev_custom != self.viewport.is_custom() {
+                                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                                }
+                                self.pending_dirty
+                                    .insert(DirtyFlags::KPI_WINDOW | DirtyFlags::FLOW_BASE);
                                 if self.flow_hover_local.is_some() {
                                     self.flow_hover_local =
                                         self.view.flow().to_canvas_local(ctx.ui.window, position);
@@ -904,14 +1220,18 @@ impl CryptoEtfWidget {
                     position,
                     click_count,
                 } => {
-                    if let Some(proj) = &self.projection {
+                    if let Some((_, proj)) = &self.flow_proj {
                         self.pinned_highlight_bar = None;
                         self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
                         if click_count >= 2 {
+                            let prev_custom = self.viewport.is_custom();
                             self.viewport
-                                .reset_to_preset(self.config.window, &proj.bars);
-                            self.pending_dirty.insert(DirtyFlags::KPI_WINDOW);
-                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                                .reset_to_preset(self.config.flow_window, &proj.bars);
+                            if prev_custom != self.viewport.is_custom() {
+                                self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                            }
+                            self.pending_dirty
+                                .insert(DirtyFlags::KPI_WINDOW | DirtyFlags::FLOW_BASE);
                             if self.flow_hover_local.is_some() || self.last_flow_hover_bar.is_some()
                             {
                                 self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
@@ -937,11 +1257,12 @@ impl CryptoEtfWidget {
                         start_visible_bars,
                     }) = self.drag_state
                     {
-                        let len = self.projection.as_ref().map_or(0, |p| p.bars.len());
+                        let len = self.flow_proj.as_ref().map_or(0, |(_, p)| p.bars.len());
                         let plot = crate::scene::make_plot_rect(
                             self.last_flow_plot_size.width.value(),
                             self.last_flow_plot_size.height.value(),
                         );
+                        let prev_custom = self.viewport.is_custom();
                         if self.viewport.zoom_from_xaxis_drag(
                             start_visible_bars,
                             start_screen_x,
@@ -949,8 +1270,11 @@ impl CryptoEtfWidget {
                             plot.width,
                             len,
                         ) {
-                            self.pending_dirty.insert(DirtyFlags::KPI_WINDOW);
-                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
+                            if prev_custom != self.viewport.is_custom() {
+                                self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                            }
+                            self.pending_dirty
+                                .insert(DirtyFlags::KPI_WINDOW | DirtyFlags::FLOW_BASE);
                         }
                     }
                 }
@@ -967,8 +1291,8 @@ impl CryptoEtfWidget {
                         .set_subtab(ctx.ui.window, idx, &ctx.ui.theme, pane_h);
                     self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER_CURSOR);
                     if idx == 1 {
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                        self.pending_dirty
+                            .insert(DirtyFlags::ISSUERS_BASE | DirtyFlags::ISSUERS_HOVER);
                     } else {
                         self.issuers_hover_local = None;
                         self.last_issuers_hover_cursor = None;
@@ -986,34 +1310,158 @@ impl CryptoEtfWidget {
                             col != crate::config::IssuerSortColumn::Ticker;
                     }
                     ctx.mark_config_dirty();
+                    if let Some(matrix) = self.current_matrix()
+                        && !self.issuer_rows_scratch.is_empty()
+                    {
+                        sort_issuer_rows(
+                            &matrix,
+                            self.config.issuer_sort,
+                            &mut self.issuer_rows_scratch,
+                        );
+                        self.issuers_rows_epoch = self.issuers_rows_epoch.wrapping_add(1).max(1);
+                    }
                     self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
                 }
-                ViewAction::FocusIssuerInFlow(ticker_idx) => {
+                ViewAction::IssuersToggleCompare(ticker_idx) => {
                     if let Some(matrix) = self.current_matrix()
                         && let Some(ticker) = matrix.tickers.get(ticker_idx)
                     {
-                        self.release_active_drag(ctx);
-                        if matrix.ticker_count() > 1 {
-                            self.config.selected_funds = vec![ticker.clone()];
-                        } else {
-                            self.config.selected_funds.clear();
+                        if self.config.issuers_compare_funds.is_empty() {
+                            for (_, ti) in self.issuers_compare_set.active_tickers() {
+                                if let Some(name) = matrix.tickers.get(ti) {
+                                    self.config.issuers_compare_funds.push(name.clone());
+                                }
+                            }
                         }
-                        self.config.view = EtfView::Flow;
-                        self.pinned_highlight_bar = None;
-                        self.flow_hover_local = None;
-                        self.last_flow_hover_cursor = None;
-                        self.last_flow_hover_y_q = None;
-                        self.last_flow_hover_bar = None;
-                        self.issuers_hover_local = None;
-                        self.last_issuers_hover_cursor = None;
-                        self.last_issuers_hover_y_q = None;
-                        self.last_issuers_hover_day = None;
+                        if let Some(pos) = self
+                            .config
+                            .issuers_compare_funds
+                            .iter()
+                            .position(|t| t == ticker)
+                        {
+                            self.config.issuers_compare_funds.remove(pos);
+                            if self.hovered_issuer_ticker == Some(ticker_idx) {
+                                self.hovered_issuer_ticker = None;
+                                self.view.issuers().clear_hovered_ticker_guard();
+                            }
+                        } else if self.config.issuers_compare_funds.len() >= MAX_COMPARE_FUNDS {
+                            let max_s = format_smolstr!("{MAX_COMPARE_FUNDS}");
+                            let msg = ctx.host.language.translate().format(
+                                "widget.crypto_etf.compare_limit_reached",
+                                &[("max", &max_s)],
+                            );
+                            ctx.push_toast(ToastItem::new(ToastTone::Warning, msg));
+                            continue;
+                        } else {
+                            self.config.issuers_compare_funds.push(ticker.clone());
+                        }
                         ctx.mark_config_dirty();
-                        self.pending_dirty.remove(
-                            DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR,
+                        self.issuers_compare_set = resolve_issuers_compare_set(
+                            &matrix,
+                            &self.config.issuers_compare_funds,
+                            self.issuers_day_range.0,
+                            self.issuers_day_range.1,
                         );
-                        self.pending_dirty.insert(DirtyFlags::PROJECTION);
-                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                        update_issuer_row_color_slots(
+                            &self.issuers_compare_set,
+                            &mut self.issuer_rows_scratch,
+                        );
+                        self.issuers_rows_epoch = self.issuers_rows_epoch.wrapping_add(1).max(1);
+                        self.pending_dirty.remove(
+                            DirtyFlags::ISSUERS_HOVER_CURSOR | DirtyFlags::ISSUERS_HIGHLIGHT,
+                        );
+                        self.pending_dirty.insert(
+                            DirtyFlags::ISSUERS_CHIPS
+                                | DirtyFlags::ISSUERS_BASE
+                                | DirtyFlags::ISSUERS_HOVER
+                                | DirtyFlags::ISSUERS_TABLE,
+                        );
+                    }
+                }
+                ViewAction::IssuersRemoveChip(ticker_idx) => {
+                    if let Some(matrix) = self.current_matrix()
+                        && let Some(ticker) = matrix.tickers.get(ticker_idx)
+                    {
+                        if self.config.issuers_compare_funds.is_empty() {
+                            for (_, ti) in self.issuers_compare_set.active_tickers() {
+                                if let Some(name) = matrix.tickers.get(ti) {
+                                    self.config.issuers_compare_funds.push(name.clone());
+                                }
+                            }
+                        }
+                        if let Some(pos) = self
+                            .config
+                            .issuers_compare_funds
+                            .iter()
+                            .position(|t| t == ticker)
+                        {
+                            self.config.issuers_compare_funds.remove(pos);
+                            if self.hovered_issuer_ticker == Some(ticker_idx) {
+                                self.hovered_issuer_ticker = None;
+                                self.view.issuers().clear_hovered_ticker_guard();
+                            }
+                            ctx.mark_config_dirty();
+                            self.issuers_compare_set = resolve_issuers_compare_set(
+                                &matrix,
+                                &self.config.issuers_compare_funds,
+                                self.issuers_day_range.0,
+                                self.issuers_day_range.1,
+                            );
+                            update_issuer_row_color_slots(
+                                &self.issuers_compare_set,
+                                &mut self.issuer_rows_scratch,
+                            );
+                            self.issuers_rows_epoch =
+                                self.issuers_rows_epoch.wrapping_add(1).max(1);
+                            self.pending_dirty.remove(
+                                DirtyFlags::ISSUERS_HOVER_CURSOR | DirtyFlags::ISSUERS_HIGHLIGHT,
+                            );
+                            self.pending_dirty.insert(
+                                DirtyFlags::ISSUERS_CHIPS
+                                    | DirtyFlags::ISSUERS_BASE
+                                    | DirtyFlags::ISSUERS_HOVER
+                                    | DirtyFlags::ISSUERS_TABLE,
+                            );
+                        }
+                    }
+                }
+                ViewAction::IssuersResetCompare => {
+                    if !self.config.issuers_compare_funds.is_empty() {
+                        self.config.issuers_compare_funds.clear();
+                        self.hovered_issuer_ticker = None;
+                        self.view.issuers().clear_hovered_ticker_guard();
+                        ctx.mark_config_dirty();
+                        if let Some(matrix) = self.current_matrix() {
+                            self.issuers_compare_set = resolve_issuers_compare_set(
+                                &matrix,
+                                &self.config.issuers_compare_funds,
+                                self.issuers_day_range.0,
+                                self.issuers_day_range.1,
+                            );
+                            update_issuer_row_color_slots(
+                                &self.issuers_compare_set,
+                                &mut self.issuer_rows_scratch,
+                            );
+                            self.issuers_rows_epoch =
+                                self.issuers_rows_epoch.wrapping_add(1).max(1);
+                        }
+                        self.pending_dirty.remove(
+                            DirtyFlags::ISSUERS_HOVER_CURSOR | DirtyFlags::ISSUERS_HIGHLIGHT,
+                        );
+                        self.pending_dirty.insert(
+                            DirtyFlags::ISSUERS_CHIPS
+                                | DirtyFlags::ISSUERS_BASE
+                                | DirtyFlags::ISSUERS_HOVER
+                                | DirtyFlags::ISSUERS_TABLE,
+                        );
+                    }
+                }
+                ViewAction::IssuersHoverTicker(next_ticker) => {
+                    if self.hovered_issuer_ticker != next_ticker {
+                        self.hovered_issuer_ticker = next_ticker;
+                        if self.config.view == EtfView::Issuers {
+                            self.pending_dirty.insert(DirtyFlags::ISSUERS_HIGHLIGHT);
+                        }
                     }
                 }
                 ViewAction::IssuersScrollDelta(delta_y) => {
@@ -1046,6 +1494,10 @@ impl CryptoEtfWidget {
                     }
                 }
                 ViewAction::IssuersPlotPointerMove(screen_pos) => {
+                    if self.hovered_issuer_ticker.take().is_some() {
+                        self.view.issuers().clear_hovered_ticker_guard();
+                        self.pending_dirty.insert(DirtyFlags::ISSUERS_HIGHLIGHT);
+                    }
                     if self.current_asset_has_data()
                         && let Some(local) = self
                             .view
@@ -1054,7 +1506,7 @@ impl CryptoEtfWidget {
                     {
                         let (lx, ly) = local;
                         let same_day_follow = !self.pending_dirty.intersects(
-                            DirtyFlags::PROJECTION
+                            DirtyFlags::ISSUERS_DATA
                                 | DirtyFlags::ISSUERS_BASE
                                 | DirtyFlags::ISSUERS_HOVER,
                         ) && self.view.issuers().is_hover_card_visible()
@@ -1103,8 +1555,9 @@ impl CryptoEtfWidget {
                         let (xc, yc) =
                             ledger.scroll_by(ctx.ui.window, delta_x, delta_y, shift, pane_size);
                         if xc {
-                            self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-                            self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                            self.pending_dirty.insert(
+                                DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS,
+                            );
                         } else if yc {
                             self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
                         }
@@ -1123,8 +1576,8 @@ impl CryptoEtfWidget {
                     if let Some(ledger) = self.view.ledger_mut()
                         && ledger.set_scroll_x(ctx.ui.window, next_x, pane_size)
                     {
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                        self.pending_dirty
+                            .insert(DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS);
                     }
                 }
                 ViewAction::LedgerViewportResized { width, height } => {
@@ -1137,30 +1590,48 @@ impl CryptoEtfWidget {
                     {
                         self.last_ledger_viewport_size = (width, height);
                         if self.config.view == EtfView::Ledger {
-                            self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-                            self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                            self.pending_dirty.insert(
+                                DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS,
+                            );
                         }
                     }
                 }
                 ViewAction::JumpToLedgerBar(bar_idx) => {
-                    let len = self.projection.as_ref().map_or(0, |p| p.bars.len());
-                    if len > 0 {
+                    if let Some(matrix) = self.current_matrix()
+                        && !matrix.is_empty()
+                    {
                         self.release_active_drag(ctx);
+                        self.config.flow_granularity = self.config.ledger_granularity;
+                        self.config.flow_funds = self.config.ledger_funds.clone();
+                        self.config.flow_window = self.config.ledger_window;
                         self.config.view = EtfView::Flow;
-                        self.viewport.center_on_bar(bar_idx, len);
-                        self.pinned_highlight_bar = Some(bar_idx.min(len - 1));
+                        self.viewport_initialized = false;
+                        if let Some(proj) = self.ensure_flow_projection(&matrix) {
+                            let len = proj.bars.len();
+                            if len > 0 {
+                                self.viewport
+                                    .apply_window_preset(self.config.flow_window, &proj.bars);
+                                self.viewport.center_on_bar(bar_idx, len);
+                                self.viewport_initialized = true;
+                                self.pinned_highlight_bar = Some(bar_idx.min(len - 1));
+                            }
+                        }
                         self.flow_hover_local = None;
                         self.last_flow_hover_cursor = None;
                         self.last_flow_hover_y_q = None;
                         self.last_flow_hover_bar = None;
                         ctx.mark_config_dirty();
                         self.pending_dirty.remove(
-                            DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR,
+                            DirtyFlags::FLOW_PROJECTION
+                                | DirtyFlags::FLOW_HOVER_CURSOR
+                                | DirtyFlags::ISSUERS_HOVER_CURSOR,
                         );
-                        self.pending_dirty.insert(DirtyFlags::CONTROLS);
-                        self.pending_dirty.insert(DirtyFlags::KPI);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                        self.pending_dirty.insert(
+                            DirtyFlags::CONTROLS
+                                | DirtyFlags::KPI
+                                | DirtyFlags::FLOW_BASE
+                                | DirtyFlags::FLOW_HOVER,
+                        );
                     }
                 }
             }
@@ -1184,23 +1655,6 @@ impl CryptoEtfWidget {
             .visible_range(proj.bars.len())
     }
 
-    fn active_day_range(&self, proj: &EtfProjection) -> (usize, usize) {
-        if proj.bars.is_empty() {
-            return (0, 0);
-        }
-        let range = if self.config.view == EtfView::Flow || self.viewport.custom_zoom {
-            self.flow_visible_range(proj)
-        } else {
-            window_preset_bar_range(self.config.window, &proj.bars)
-        };
-        if range.end <= range.start {
-            return (0, 0);
-        }
-        let start_day = proj.bars[range.start].start_day;
-        let end_day = proj.bars[range.end - 1].end_day;
-        (start_day, end_day)
-    }
-
     fn flush_dirty(&mut self, ctx: &mut WidgetContext<'_>) {
         if self.pending_dirty.is_empty() {
             return;
@@ -1212,51 +1666,52 @@ impl CryptoEtfWidget {
             self.pending_dirty.remove(DirtyFlags::STATUS);
         }
 
-        if self.pending_dirty.contains(DirtyFlags::PROJECTION) {
-            self.rebuild_projection();
-            if let Some(proj) = &self.projection {
-                self.viewport.clamp(proj.bars.len());
-            }
-            self.pending_dirty.insert(DirtyFlags::KPI);
-            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
-            self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
-            self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
-            self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
-            self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-            self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
-            self.pending_dirty.remove(DirtyFlags::PROJECTION);
-            self.pending_dirty
-                .remove(DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR);
-        }
-
         let (pane_w, pane_h) = self.last_pane_size;
         let has_any = self.has_any_data();
         let has_asset = self.current_asset_has_data();
         let active_view = self.config.view;
 
+        if has_any && has_asset {
+            if active_view == EtfView::Flow
+                && (self.pending_dirty.contains(DirtyFlags::FLOW_PROJECTION)
+                    || self.flow_proj.is_none())
+                && let Some(matrix) = self.current_matrix()
+            {
+                let prev_custom = self.viewport.is_custom();
+                let _ = self.ensure_flow_projection(&matrix);
+                if prev_custom != self.viewport.is_custom() {
+                    self.pending_dirty.insert(DirtyFlags::CONTROLS);
+                }
+                self.pending_dirty
+                    .insert(DirtyFlags::KPI | DirtyFlags::FLOW_BASE | DirtyFlags::FLOW_HOVER);
+                self.pending_dirty
+                    .remove(DirtyFlags::FLOW_PROJECTION | DirtyFlags::FLOW_HOVER_CURSOR);
+            }
+            if active_view == EtfView::Ledger
+                && (self.pending_dirty.contains(DirtyFlags::LEDGER_PROJECTION)
+                    || self.ledger_proj.is_none())
+                && let Some(matrix) = self.current_matrix()
+            {
+                let _ = self.ensure_ledger_projection(&matrix);
+                self.pending_dirty
+                    .insert(DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS);
+                self.pending_dirty.remove(DirtyFlags::LEDGER_PROJECTION);
+            }
+        }
+
         if self.pending_dirty.contains(DirtyFlags::CONTROLS) {
             let tickers: Arc<[SmolStr]> = self
                 .current_matrix()
                 .map_or_else(|| Arc::from([]), |m| Arc::clone(&m.tickers));
-            self.view.sync_toolbar(
-                ctx.ui.window,
-                &ctx.ui.theme,
-                &ctx.host.language,
-                ToolbarSyncState {
-                    asset: self.config.asset,
-                    view: active_view,
-                    tickers: &tickers,
-                    selected_funds: &self.config.selected_funds,
-                    granularity: self.config.granularity,
-                    window: self.config.window,
-                    bar_mode: self.config.bar_mode,
-                    show_cumulative: self.config.show_cumulative,
-                    ma_period: self.config.ma_period,
-                    disabled: !has_any,
-                    pane_w,
-                },
+            let sync = build_toolbar_sync_state(
+                &self.config,
+                self.viewport.is_custom(),
+                &tickers,
+                !has_any,
+                pane_w,
             );
+            self.view
+                .sync_toolbar(ctx.ui.window, &ctx.ui.theme, &ctx.host.language, sync);
             if has_any {
                 if has_asset && active_view == EtfView::Ledger {
                     self.view.ensure_ledger(&mut ctx.ui, &ctx.host.language);
@@ -1295,125 +1750,132 @@ impl CryptoEtfWidget {
                     .issuers_mut()
                     .clear_chart_surface(ctx.ui.window, &ctx.ui.theme);
             }
-            self.pending_dirty.remove(DirtyFlags::KPI);
-            self.pending_dirty.remove(DirtyFlags::KPI_WINDOW);
-            self.pending_dirty.remove(DirtyFlags::FLOW_BASE);
-            self.pending_dirty.remove(DirtyFlags::FLOW_HOVER);
-            self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
-            self.pending_dirty.remove(DirtyFlags::ISSUERS_BASE);
-            self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER);
-            self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER_CURSOR);
-            self.pending_dirty.remove(DirtyFlags::ISSUERS_TABLE);
-            self.pending_dirty.remove(DirtyFlags::ISSUERS_SCROLL);
-            self.pending_dirty.remove(DirtyFlags::LEDGER_HEADER_SUMMARY);
-            self.pending_dirty.remove(DirtyFlags::LEDGER_ROWS);
+            self.pending_dirty.remove(
+                DirtyFlags::FLOW_PROJECTION
+                    | DirtyFlags::LEDGER_PROJECTION
+                    | DirtyFlags::KPI
+                    | DirtyFlags::KPI_WINDOW
+                    | DirtyFlags::FLOW_BASE
+                    | DirtyFlags::FLOW_HOVER
+                    | DirtyFlags::FLOW_HOVER_CURSOR
+                    | DirtyFlags::ISSUERS_DATA
+                    | DirtyFlags::ISSUERS_CHIPS
+                    | DirtyFlags::ISSUERS_BASE
+                    | DirtyFlags::ISSUERS_HIGHLIGHT
+                    | DirtyFlags::ISSUERS_HOVER
+                    | DirtyFlags::ISSUERS_HOVER_CURSOR
+                    | DirtyFlags::ISSUERS_TABLE
+                    | DirtyFlags::ISSUERS_SCROLL
+                    | DirtyFlags::LEDGER_HEADER_SUMMARY
+                    | DirtyFlags::LEDGER_ROWS,
+            );
             return;
         }
 
         let Some(matrix) = self.current_matrix() else {
             return;
         };
-        if self.projection.is_none() {
-            self.rebuild_projection();
-        }
-        let Some(proj) = self.projection.as_ref() else {
-            return;
-        };
-
-        if active_view == EtfView::Flow && self.pending_dirty.contains(DirtyFlags::FLOW_BASE) {
-            let plot_size = self
-                .view
-                .flow()
-                .measure_plot_size(ctx.ui.window)
-                .unwrap_or_else(|| {
-                    self.view
-                        .flow()
-                        .estimate_plot_size(ctx.ui.window, self.config.show_cumulative)
-                });
-            self.last_flow_plot_size = plot_size;
-            let eff_ma = if self.config.granularity == EtfGranularity::Daily {
-                self.config.ma_period
-            } else {
-                EtfMaPeriod::Off
-            };
-            let mut base = crate::scene::build_flow_base_scene(
-                FlowBaseSceneInput {
-                    matrix: &matrix,
-                    proj,
-                    viewport: &self.viewport,
-                    bar_mode: self.config.bar_mode,
-                    show_cumulative: self.config.show_cumulative,
-                    ma_period: eff_ma,
-                    canvas_w: plot_size.width.value(),
-                    canvas_h: plot_size.height.value(),
-                    theme: &ctx.ui.theme,
-                    lang: &ctx.host.language,
-                },
-                &mut self.scratch,
-            );
-            self.flow_base_builds = self.flow_base_builds.wrapping_add(1);
-            FLOW_BASE_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
-            let show_jump = !self.viewport.is_following_latest();
-            self.view.flow_mut().sync_base_scene(
-                ctx.ui.window,
-                &ctx.ui.theme,
-                &mut base,
-                plot_size.width.value(),
-                plot_size.height.value(),
-                show_jump,
-            );
-            self.last_flow_base = Some(Box::new(base));
-            self.last_flow_hover_cursor = None;
-            self.last_flow_hover_y_q = None;
-            self.last_flow_hover_bar = None;
-            self.pending_dirty.remove(DirtyFlags::FLOW_BASE);
-            self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
-            if self.flow_hover_local.is_some() || self.pinned_highlight_bar.is_some() {
-                self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
-            }
-        }
-
-        if self.pending_dirty.contains(DirtyFlags::KPI) {
-            let win_range = if active_view == EtfView::Flow || self.viewport.custom_zoom {
-                self.flow_visible_range(proj)
-            } else {
-                window_preset_bar_range(self.config.window, &proj.bars)
-            };
-            let window_summary = proj.window_summary(win_range);
-            let updated_at_ms = self.snapshot.as_ref().map_or(0, |s| s.timestamp);
-            self.view.sync_kpi_strip(
-                ctx.ui.window,
-                &ctx.ui.theme,
-                &ctx.host.language,
-                KpiSyncState {
-                    proj,
-                    window_summary,
-                    updated_at_ms,
-                    time_zone: self.last_time_zone,
-                    pane_w,
-                    pane_h,
-                },
-            );
-            self.pending_dirty.remove(DirtyFlags::KPI);
-            self.pending_dirty.remove(DirtyFlags::KPI_WINDOW);
-        } else if self.pending_dirty.contains(DirtyFlags::KPI_WINDOW) {
-            let win_range = if active_view == EtfView::Flow || self.viewport.custom_zoom {
-                self.flow_visible_range(proj)
-            } else {
-                window_preset_bar_range(self.config.window, &proj.bars)
-            };
-            let window_summary = proj.window_summary(win_range);
-            self.view.sync_kpi_window_card(
-                ctx.ui.window,
-                &ctx.ui.theme,
-                &ctx.host.language,
-                window_summary,
-            );
-            self.pending_dirty.remove(DirtyFlags::KPI_WINDOW);
-        }
 
         match active_view {
             EtfView::Flow => {
+                let Some(proj) = self.ensure_flow_projection(&matrix) else {
+                    return;
+                };
+
+                if self.pending_dirty.contains(DirtyFlags::FLOW_BASE) {
+                    let plot_size = self
+                        .view
+                        .flow()
+                        .measure_plot_size(ctx.ui.window)
+                        .unwrap_or_else(|| {
+                            self.view
+                                .flow()
+                                .estimate_plot_size(ctx.ui.window, self.config.show_cumulative)
+                        });
+                    self.last_flow_plot_size = plot_size;
+                    let eff_ma = if self.config.flow_granularity == EtfGranularity::Daily {
+                        self.config.ma_period
+                    } else {
+                        EtfMaPeriod::Off
+                    };
+                    let mut base = crate::scene::build_flow_base_scene(
+                        FlowBaseSceneInput {
+                            matrix: &matrix,
+                            proj: &proj,
+                            viewport: &self.viewport,
+                            bar_mode: self.config.bar_mode,
+                            show_cumulative: self.config.show_cumulative,
+                            ma_period: eff_ma,
+                            canvas_w: plot_size.width.value(),
+                            canvas_h: plot_size.height.value(),
+                            theme: &ctx.ui.theme,
+                            lang: &ctx.host.language,
+                        },
+                        &mut self.scratch,
+                    );
+                    self.flow_base_builds = self.flow_base_builds.wrapping_add(1);
+                    FLOW_BASE_BUILD_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+                    let show_jump = !self.viewport.is_following_latest();
+                    self.view.flow_mut().sync_base_scene(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &mut base,
+                        plot_size.width.value(),
+                        plot_size.height.value(),
+                        show_jump,
+                    );
+                    self.last_flow_base = Some(Box::new(base));
+                    self.last_flow_hover_cursor = None;
+                    self.last_flow_hover_y_q = None;
+                    self.last_flow_hover_bar = None;
+                    self.pending_dirty.remove(DirtyFlags::FLOW_BASE);
+                    self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
+                    if self.flow_hover_local.is_some() || self.pinned_highlight_bar.is_some() {
+                        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                    }
+                }
+
+                if self.pending_dirty.contains(DirtyFlags::KPI) {
+                    let win_range = self.flow_visible_range(&proj);
+                    let window_summary = proj.window_summary(win_range);
+                    let updated_at_ms = self.snapshot.as_ref().map_or(0, |s| s.timestamp);
+                    self.view.sync_kpi_strip(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &ctx.host.language,
+                        KpiSyncState {
+                            proj: &proj,
+                            window: KpiWindowState {
+                                summary: window_summary,
+                                window: self.config.flow_window,
+                                is_custom: self.viewport.is_custom(),
+                                granularity: self.config.flow_granularity,
+                            },
+                            updated_at_ms,
+                            time_zone: self.last_time_zone,
+                            pane_w,
+                            pane_h,
+                        },
+                    );
+                    self.pending_dirty
+                        .remove(DirtyFlags::KPI | DirtyFlags::KPI_WINDOW);
+                } else if self.pending_dirty.contains(DirtyFlags::KPI_WINDOW) {
+                    let win_range = self.flow_visible_range(&proj);
+                    let window_summary = proj.window_summary(win_range);
+                    self.view.sync_kpi_window_card(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &ctx.host.language,
+                        KpiWindowState {
+                            summary: window_summary,
+                            window: self.config.flow_window,
+                            is_custom: self.viewport.is_custom(),
+                            granularity: self.config.flow_granularity,
+                        },
+                    );
+                    self.pending_dirty.remove(DirtyFlags::KPI_WINDOW);
+                }
+
                 if self.pending_dirty.contains(DirtyFlags::FLOW_HOVER) {
                     if let Some(base) = &self.last_flow_base {
                         let canvas_w = self.last_flow_plot_size.width.value();
@@ -1422,12 +1884,12 @@ impl CryptoEtfWidget {
                             self.cached_bar_breakdown
                                 .as_deref()
                                 .and_then(|&(rev, idx, bd)| {
-                                    (rev == self.projection_rev).then_some((idx, bd))
+                                    (rev == self.flow_proj_rev).then_some((idx, bd))
                                 });
                         let hover = crate::scene::evaluate_flow_hover_with_cached_breakdown(
                             FlowHoverInput {
                                 matrix: &matrix,
-                                proj,
+                                proj: &proj,
                                 base,
                                 local_pos: self.flow_hover_local,
                                 pinned_bar: self.pinned_highlight_bar,
@@ -1439,7 +1901,7 @@ impl CryptoEtfWidget {
                         if let Some(frame) = &hover {
                             if let Some(bd) = frame.card.and_then(|c| c.breakdown) {
                                 self.cached_bar_breakdown =
-                                    Some(Box::new((self.projection_rev, frame.bar_index, bd)));
+                                    Some(Box::new((self.flow_proj_rev, frame.bar_index, bd)));
                             }
                             if frame.show_crosshair {
                                 self.last_flow_hover_cursor =
@@ -1462,7 +1924,7 @@ impl CryptoEtfWidget {
                             &ctx.host.language,
                             FlowHoverSyncArgs {
                                 matrix: Some(&matrix),
-                                granularity: self.config.granularity,
+                                granularity: self.config.flow_granularity,
                                 bars: &proj.bars,
                                 hover,
                                 canvas_w,
@@ -1472,8 +1934,8 @@ impl CryptoEtfWidget {
                         self.flow_hover_updates = self.flow_hover_updates.wrapping_add(1);
                         FLOW_HOVER_UPDATE_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
                     }
-                    self.pending_dirty.remove(DirtyFlags::FLOW_HOVER);
-                    self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
+                    self.pending_dirty
+                        .remove(DirtyFlags::FLOW_HOVER | DirtyFlags::FLOW_HOVER_CURSOR);
                 } else if self.pending_dirty.contains(DirtyFlags::FLOW_HOVER_CURSOR) {
                     if let (Some(base), Some((lx, ly))) =
                         (&self.last_flow_base, self.flow_hover_local)
@@ -1514,7 +1976,41 @@ impl CryptoEtfWidget {
                 self.view
                     .issuers_mut()
                     .sync_responsive(ctx.ui.window, &ctx.ui.theme, pane_h);
-                let (day_start, day_end) = self.active_day_range(proj);
+
+                if self.pending_dirty.contains(DirtyFlags::ISSUERS_DATA) {
+                    let (day_start, day_end) = matrix.window_day_range(self.config.issuers_window);
+                    self.issuers_day_range = (day_start, day_end);
+                    self.issuers_compare_set = resolve_issuers_compare_set(
+                        &matrix,
+                        &self.config.issuers_compare_funds,
+                        day_start,
+                        day_end,
+                    );
+                    build_issuer_rows(
+                        &matrix,
+                        &self.issuers_compare_set,
+                        day_start,
+                        day_end,
+                        self.config.issuer_sort,
+                        &mut self.issuer_rows_scratch,
+                    );
+                    self.issuers_rows_epoch = self.issuers_rows_epoch.wrapping_add(1).max(1);
+                    self.pending_dirty.remove(DirtyFlags::ISSUERS_DATA);
+                    self.pending_dirty
+                        .insert(DirtyFlags::ISSUERS_CHIPS | DirtyFlags::ISSUERS_TABLE);
+                }
+
+                if self.pending_dirty.contains(DirtyFlags::ISSUERS_CHIPS) {
+                    self.view.issuers_mut().sync_chips(
+                        ctx.ui.window,
+                        &ctx.ui.theme,
+                        &matrix,
+                        &self.issuers_compare_set,
+                    );
+                    self.pending_dirty.remove(DirtyFlags::ISSUERS_CHIPS);
+                }
+
+                let (day_start, day_end) = self.issuers_day_range;
                 let chart_visible = pane_h >= ISSUERS_SUBTAB_BREAKPOINT_H_PX
                     || self.view.issuers().active_subtab() == 1;
                 let table_visible = pane_h >= ISSUERS_SUBTAB_BREAKPOINT_H_PX
@@ -1527,16 +2023,15 @@ impl CryptoEtfWidget {
                         .measure_plot_size(ctx.ui.window)
                         .unwrap_or_else(|| self.view.issuers().estimate_plot_size(ctx.ui.window));
                     self.last_issuers_plot_size = plot_size;
-                    let mut base = crate::scene::build_issuers_base_scene(
+                    let base = crate::scene::build_issuers_base_scene(
                         IssuersBaseSceneInput {
                             matrix: &matrix,
-                            proj,
+                            compare_set: &self.issuers_compare_set,
                             day_start,
                             day_end,
                             canvas_w: plot_size.width.value(),
                             canvas_h: plot_size.height.value(),
                             theme: &ctx.ui.theme,
-                            lang: &ctx.host.language,
                         },
                         &mut self.scratch,
                     );
@@ -1545,7 +2040,9 @@ impl CryptoEtfWidget {
                     self.view.issuers_mut().sync_base_scene(
                         ctx.ui.window,
                         &ctx.ui.theme,
-                        &mut base,
+                        &ctx.host.language,
+                        &base,
+                        self.hovered_issuer_ticker,
                         plot_size.width.value(),
                         plot_size.height.value(),
                     );
@@ -1553,11 +2050,30 @@ impl CryptoEtfWidget {
                     self.last_issuers_hover_cursor = None;
                     self.last_issuers_hover_y_q = None;
                     self.last_issuers_hover_day = None;
-                    self.pending_dirty.remove(DirtyFlags::ISSUERS_BASE);
-                    self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER_CURSOR);
+                    self.pending_dirty.remove(
+                        DirtyFlags::ISSUERS_BASE
+                            | DirtyFlags::ISSUERS_HIGHLIGHT
+                            | DirtyFlags::ISSUERS_HOVER_CURSOR,
+                    );
                     if self.issuers_hover_local.is_some() {
                         self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
                     }
+                } else if chart_visible
+                    && self.pending_dirty.contains(DirtyFlags::ISSUERS_HIGHLIGHT)
+                {
+                    if let Some(base) = &self.last_issuers_base {
+                        self.view.issuers_mut().sync_highlight(
+                            ctx.ui.window,
+                            base,
+                            self.hovered_issuer_ticker,
+                        );
+                        self.issuers_highlight_updates =
+                            self.issuers_highlight_updates.wrapping_add(1);
+                        ISSUERS_HIGHLIGHT_UPDATE_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
+                    }
+                    self.pending_dirty.remove(DirtyFlags::ISSUERS_HIGHLIGHT);
+                } else if !chart_visible {
+                    self.pending_dirty.remove(DirtyFlags::ISSUERS_HIGHLIGHT);
                 }
 
                 if chart_visible && self.pending_dirty.contains(DirtyFlags::ISSUERS_HOVER) {
@@ -1567,7 +2083,6 @@ impl CryptoEtfWidget {
                         let hover = self.issuers_hover_local.and_then(|(lx, ly)| {
                             crate::scene::evaluate_issuers_hover(IssuersHoverInput {
                                 matrix: &matrix,
-                                proj,
                                 base,
                                 local_x: lx,
                                 local_y: ly,
@@ -1592,8 +2107,8 @@ impl CryptoEtfWidget {
                             canvas_h,
                         );
                     }
-                    self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER);
-                    self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER_CURSOR);
+                    self.pending_dirty
+                        .remove(DirtyFlags::ISSUERS_HOVER | DirtyFlags::ISSUERS_HOVER_CURSOR);
                 } else if chart_visible
                     && self
                         .pending_dirty
@@ -1636,26 +2151,21 @@ impl CryptoEtfWidget {
                 }
 
                 if table_visible && self.pending_dirty.contains(DirtyFlags::ISSUERS_TABLE) {
-                    build_issuer_rows(
-                        &matrix,
-                        proj,
-                        day_start,
-                        day_end,
-                        self.config.issuer_sort,
-                        &mut self.issuer_rows_scratch,
-                    );
-                    self.issuers_rows_epoch = self.issuers_rows_epoch.wrapping_add(1).max(1);
                     self.view.issuers_mut().sync_table(
                         &mut ctx.ui,
-                        &matrix,
-                        &self.issuer_rows_scratch,
-                        self.config.issuer_sort,
-                        pane_w,
-                        pane_h,
-                        self.issuers_rows_epoch,
+                        &ctx.host.language,
+                        IssuersTableSyncArgs {
+                            matrix: &matrix,
+                            rows_data: &self.issuer_rows_scratch,
+                            sort_spec: self.config.issuer_sort,
+                            window: self.config.issuers_window,
+                            pane_w,
+                            pane_h,
+                            rows_epoch: self.issuers_rows_epoch,
+                        },
                     );
-                    self.pending_dirty.remove(DirtyFlags::ISSUERS_TABLE);
-                    self.pending_dirty.remove(DirtyFlags::ISSUERS_SCROLL);
+                    self.pending_dirty
+                        .remove(DirtyFlags::ISSUERS_TABLE | DirtyFlags::ISSUERS_SCROLL);
                 } else if table_visible && self.pending_dirty.contains(DirtyFlags::ISSUERS_SCROLL) {
                     self.view.issuers_mut().sync_table_rows(
                         &mut ctx.ui,
@@ -1669,6 +2179,9 @@ impl CryptoEtfWidget {
                 }
             }
             EtfView::Ledger => {
+                let Some((ledger_key, proj)) = self.ensure_ledger_projection(&matrix) else {
+                    return;
+                };
                 let need_header = self
                     .pending_dirty
                     .contains(DirtyFlags::LEDGER_HEADER_SUMMARY);
@@ -1684,14 +2197,14 @@ impl CryptoEtfWidget {
                             active_view,
                         );
                     }
-                    let summary_key = (self.projection_rev, self.config.window);
+                    let bar_range = window_preset_bar_range(self.config.ledger_window, &proj.bars);
+                    let summary_key = (ledger_key, self.config.ledger_window);
                     if self.ledger_summary_key != Some(summary_key) {
-                        let sum_range = window_preset_bar_range(self.config.window, &proj.bars);
                         compute_ledger_summary(
                             &matrix,
-                            proj,
-                            sum_range.start,
-                            sum_range.end,
+                            &proj,
+                            bar_range.start,
+                            bar_range.end,
                             &mut self.ledger_summary_scratch,
                         );
                         self.ledger_summary_key = Some(summary_key);
@@ -1706,8 +2219,9 @@ impl CryptoEtfWidget {
                                 &ctx.host.language,
                                 LedgerHeaderSyncArgs {
                                     matrix: &matrix,
-                                    proj,
+                                    proj: &proj,
                                     summary: &self.ledger_summary_scratch,
+                                    window: self.config.ledger_window,
                                     pane_w,
                                     pane_h,
                                     data_epoch,
@@ -1722,8 +2236,9 @@ impl CryptoEtfWidget {
                                 &mut ctx.ui,
                                 LedgerRowsSyncArgs {
                                     matrix: &matrix,
-                                    proj,
+                                    proj: &proj,
                                     summary: &self.ledger_summary_scratch,
+                                    bar_range,
                                     pane_w,
                                     pane_h,
                                     data_epoch,
@@ -1777,10 +2292,19 @@ impl Widget for CryptoEtfWidget {
             Some(warm) => (warm.config, Some(warm.snapshot), warm.viewport, true),
             None => (init.config, None, EtfViewport::default(), false),
         };
-        if let Some(snap) = &warm_snapshot {
+        let snapshot_rev = if let Some(snap) = &warm_snapshot {
             let mat = snap.matrix(config.asset);
             config.sanitize_for_asset(&mat);
-        }
+            1
+        } else {
+            config.flow_granularity = config
+                .flow_window
+                .clamp_granularity(config.flow_granularity);
+            config.ledger_granularity = config
+                .ledger_window
+                .clamp_granularity(config.ledger_granularity);
+            0
+        };
         let last_flow_plot_size = view
             .flow()
             .estimate_plot_size(ctx.ui.window, config.show_cumulative);
@@ -1804,15 +2328,21 @@ impl Widget for CryptoEtfWidget {
             last_issuers_table_vp_h: 0.0,
             config,
             snapshot: warm_snapshot,
-            projection: None,
+            snapshot_rev,
+            flow_proj: None,
+            ledger_proj: None,
+            pending_flow_reconcile_dates: None,
             viewport,
             viewport_initialized,
             scratch: EtfSceneScratch::default(),
             last_flow_base: None,
             last_issuers_base: None,
+            issuers_compare_set: IssuersCompareSet::default(),
+            issuers_day_range: (0, 0),
+            hovered_issuer_ticker: None,
             issuer_rows_scratch: Vec::with_capacity(32),
             ledger_summary_scratch: LedgerSummaryStats::default(),
-            projection_rev: 0,
+            flow_proj_rev: 0,
             issuers_rows_epoch: 0,
             ledger_data_epoch: 0,
             ledger_summary_key: None,
@@ -1834,7 +2364,9 @@ impl Widget for CryptoEtfWidget {
             flow_base_builds: 0,
             flow_hover_updates: 0,
             issuers_base_builds: 0,
+            issuers_highlight_updates: 0,
             ledger_full_rebuilds: 0,
+            projection_builds: 0,
         };
 
         widget.start_for_current_account(ctx);
@@ -1850,7 +2382,9 @@ impl Widget for CryptoEtfWidget {
             if next_account != self.account_id {
                 self.account_id = next_account;
                 self.snapshot = None;
-                self.projection = None;
+                self.flow_proj = None;
+                self.ledger_proj = None;
+                self.pending_flow_reconcile_dates = None;
                 self.start_for_current_account(ctx);
             }
         }
@@ -1897,9 +2431,9 @@ impl Widget for CryptoEtfWidget {
             if self.has_any_data() {
                 self.pending_dirty
                     .remove(DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR);
-                self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
-                self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
+                self.pending_dirty.insert(
+                    DirtyFlags::FLOW_BASE | DirtyFlags::ISSUERS_BASE | DirtyFlags::ISSUERS_TABLE,
+                );
                 if (prev.1 < LEDGER_SUMMARY_COLLAPSE_H_PX)
                     != (pane_size.1 < LEDGER_SUMMARY_COLLAPSE_H_PX)
                     || (pane_size.0 - prev.0).abs() > 0.5
@@ -1931,8 +2465,8 @@ impl Widget for CryptoEtfWidget {
                         if dw > 0.5 || dh > 0.5 {
                             self.last_flow_plot_size = actual;
                             self.pending_dirty.remove(DirtyFlags::FLOW_HOVER_CURSOR);
-                            self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-                            self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
+                            self.pending_dirty
+                                .insert(DirtyFlags::FLOW_BASE | DirtyFlags::FLOW_HOVER);
                         }
                     }
                 }
@@ -1946,8 +2480,8 @@ impl Widget for CryptoEtfWidget {
                         if dw > 0.5 || dh > 0.5 {
                             self.last_issuers_plot_size = actual;
                             self.pending_dirty.remove(DirtyFlags::ISSUERS_HOVER_CURSOR);
-                            self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
-                            self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
+                            self.pending_dirty
+                                .insert(DirtyFlags::ISSUERS_BASE | DirtyFlags::ISSUERS_HOVER);
                         }
                     }
                     if let Some(vp_h) = self
@@ -1967,8 +2501,8 @@ impl Widget for CryptoEtfWidget {
                             || (vp_h - self.last_ledger_viewport_size.1).abs() > 0.5)
                     {
                         self.last_ledger_viewport_size = (vp_w, vp_h);
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+                        self.pending_dirty
+                            .insert(DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS);
                     }
                 }
             }
@@ -1991,35 +2525,33 @@ impl Widget for CryptoEtfWidget {
             .map_or_else(|| Arc::from([]), |m| Arc::clone(&m.tickers));
         let pane_w = self.last_pane_size.0;
         let has_any = self.has_any_data();
-        self.view.apply_theme_or_locale(
-            &mut ctx.ui,
-            &ctx.host.language,
-            ToolbarSyncState {
-                asset: self.config.asset,
-                view: self.config.view,
-                tickers: &tickers,
-                selected_funds: &self.config.selected_funds,
-                granularity: self.config.granularity,
-                window: self.config.window,
-                bar_mode: self.config.bar_mode,
-                show_cumulative: self.config.show_cumulative,
-                ma_period: self.config.ma_period,
-                disabled: !has_any,
-                pane_w,
-            },
+        let sync = build_toolbar_sync_state(
+            &self.config,
+            self.viewport.is_custom(),
+            &tickers,
+            !has_any,
+            pane_w,
         );
+        self.view
+            .apply_theme_or_locale(&mut ctx.ui, &ctx.host.language, sync);
         self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
-        self.pending_dirty
-            .remove(DirtyFlags::FLOW_HOVER_CURSOR | DirtyFlags::ISSUERS_HOVER_CURSOR);
-        self.pending_dirty.insert(DirtyFlags::STATUS);
-        self.pending_dirty.insert(DirtyFlags::KPI);
-        self.pending_dirty.insert(DirtyFlags::FLOW_BASE);
-        self.pending_dirty.insert(DirtyFlags::FLOW_HOVER);
-        self.pending_dirty.insert(DirtyFlags::ISSUERS_BASE);
-        self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
-        self.pending_dirty.insert(DirtyFlags::ISSUERS_TABLE);
-        self.pending_dirty.insert(DirtyFlags::LEDGER_HEADER_SUMMARY);
-        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
+        self.pending_dirty.remove(
+            DirtyFlags::FLOW_HOVER_CURSOR
+                | DirtyFlags::ISSUERS_HOVER_CURSOR
+                | DirtyFlags::ISSUERS_HIGHLIGHT,
+        );
+        self.pending_dirty.insert(
+            DirtyFlags::STATUS
+                | DirtyFlags::KPI
+                | DirtyFlags::FLOW_BASE
+                | DirtyFlags::FLOW_HOVER
+                | DirtyFlags::ISSUERS_CHIPS
+                | DirtyFlags::ISSUERS_BASE
+                | DirtyFlags::ISSUERS_HOVER
+                | DirtyFlags::ISSUERS_TABLE
+                | DirtyFlags::LEDGER_HEADER_SUMMARY
+                | DirtyFlags::LEDGER_ROWS,
+        );
         self.flush_dirty(ctx);
     }
 
@@ -2049,5 +2581,43 @@ impl Widget for CryptoEtfWidget {
         let root = ctx.ui.root();
         ctx.ui.window.mark_layout_dirty(root);
         ctx.ui.window.mark_scene_dirty();
+    }
+}
+
+fn build_toolbar_sync_state<'a>(
+    config: &'a CryptoEtfConfig,
+    viewport_is_custom: bool,
+    tickers: &'a Arc<[SmolStr]>,
+    disabled: bool,
+    pane_w: f32,
+) -> ToolbarSyncState<'a> {
+    let (selected_funds, granularity, window, window_is_custom) = match config.view {
+        EtfView::Flow => (
+            config.flow_funds.as_slice(),
+            config.flow_granularity,
+            config.flow_window,
+            viewport_is_custom,
+        ),
+        EtfView::Issuers => (&[][..], EtfGranularity::Daily, config.issuers_window, false),
+        EtfView::Ledger => (
+            config.ledger_funds.as_slice(),
+            config.ledger_granularity,
+            config.ledger_window,
+            false,
+        ),
+    };
+    ToolbarSyncState {
+        asset: config.asset,
+        view: config.view,
+        tickers,
+        selected_funds,
+        granularity,
+        window,
+        window_is_custom,
+        bar_mode: config.bar_mode,
+        show_cumulative: config.show_cumulative,
+        ma_period: config.ma_period,
+        disabled,
+        pane_w,
     }
 }
