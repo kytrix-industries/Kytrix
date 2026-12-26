@@ -23,7 +23,7 @@ use ui::{
         icon::{Icon, IconName},
         surface::EmptyState,
     },
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, clamp_f32, px, snap_hairline_px},
+    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
@@ -40,12 +40,16 @@ use crate::{
     format::{format_change_pct, format_price, format_session_state, format_signed_change},
     model::{CategoryIdx, MoveDirection, QuotaStatus, TopicIdx, session_badge_tone},
     scene::{SparklineCache, SparklineSlot},
-    view::actions::{ActionSink, DragSurfaceKind, ViewAction, push_action},
+    view::{
+        actions::{ActionSink, DragSurfaceKind, ViewAction, push_action},
+        text_sync::effective_height,
+    },
 };
 
 const HEADER_H_PX: f32 = 28.0;
-const ROW_H_PX: f32 = 34.0;
-const CAT_HEADER_H_PX: f32 = 26.0;
+pub const ROW_H_PX: f32 = 36.0;
+pub const CAT_HEADER_H_PX: f32 = 26.0;
+const CELL_EDGE_INSET_PX: f32 = 2.0;
 const ROW_PAD_LEFT_PX: f32 = 16.0;
 const ROW_PAD_RIGHT_PX: f32 = 8.0;
 const COL_GAP_PX: f32 = 6.0;
@@ -257,7 +261,12 @@ struct TableRowSlot {
     last_offset_secs: i32,
     last_is_zh: bool,
     last_source_dimmed: bool,
+    last_eff_h: f32,
     last_flash_y: f32,
+    last_span_local_y: f32,
+    last_span_h: f32,
+    last_span_input_y: f32,
+    last_span_dpr: f32,
     flash_active: bool,
 }
 
@@ -267,10 +276,11 @@ struct PendingTableClick {
     in_pin_col: bool,
 }
 
-#[derive(Default)]
 struct TableSharedInteraction {
     layout_rows: Vec<TableLayoutRow>,
     can_drag_bands: Vec<bool>,
+    eff_row_h: f32,
+    eff_cat_h: f32,
     scroll_px: f32,
     max_scroll_px: f32,
     hovered_row_idx: Option<usize>,
@@ -279,6 +289,25 @@ struct TableSharedInteraction {
     pending_click: Option<PendingTableClick>,
     active_drag: bool,
     dragging_flag: Rc<Cell<bool>>,
+}
+
+impl Default for TableSharedInteraction {
+    fn default() -> Self {
+        Self {
+            layout_rows: Vec::new(),
+            can_drag_bands: Vec::new(),
+            eff_row_h: ROW_H_PX,
+            eff_cat_h: CAT_HEADER_H_PX,
+            scroll_px: 0.0,
+            max_scroll_px: 0.0,
+            hovered_row_idx: None,
+            hovered_topic: None,
+            hover_dirty: false,
+            pending_click: None,
+            active_drag: false,
+            dragging_flag: Rc::new(Cell::new(false)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -326,16 +355,19 @@ pub struct TableViewDom {
     last_sb_content_h: f32,
     last_sb_scroll_px: f32,
     last_measured_rect_x: f32,
+    last_measured_rect_y: f32,
     last_measured_rect_w: f32,
     last_measured_tier: Option<TableWidthTier>,
     width_tier: TableWidthTier,
     total_content_h: f32,
     viewport_size: LogicalSize,
     last_rows_translate_y: f32,
+    last_dpr: f32,
     spark_span: (f32, f32),
     range_span: (f32, f32),
     hover_visible: bool,
     last_hover_y: f32,
+    last_hover_edge_y: f32,
     drag_handle_visible: bool,
     last_drag_handle_y: f32,
     drag_indicator_visible: bool,
@@ -348,6 +380,9 @@ pub struct TableViewDom {
 }
 
 impl TableViewDom {
+    pub const ROW_H_PX: f32 = ROW_H_PX;
+    pub const CAT_HEADER_H_PX: f32 = CAT_HEADER_H_PX;
+
     pub fn mount(
         parent: NodeId,
         ctx: &mut UiContext<'_>,
@@ -356,7 +391,15 @@ impl TableViewDom {
         dispatcher: &Dispatcher,
     ) -> Self {
         let p = ctx.theme.palette;
-        let shared = Rc::new(RefCell::new(TableSharedInteraction::default()));
+        let dpr = current_dpr(ctx.window);
+        let eff_row_h = effective_height(ROW_H_PX, dpr);
+        let eff_cat_h = effective_height(CAT_HEADER_H_PX, dpr);
+        let eff_edge_h = effective_height(1.0, dpr);
+        let shared = Rc::new(RefCell::new(TableSharedInteraction {
+            eff_row_h,
+            eff_cat_h,
+            ..TableSharedInteraction::default()
+        }));
 
         let root = ctx.mount_box(
             parent,
@@ -425,17 +468,16 @@ impl TableViewDom {
         ctx.window.set_pointer_transparent(backdrop_layer, true);
         ctx.set_a11y_hidden(backdrop_layer, true);
 
-        let hairline = snap_hairline_px(1.0, ctx.window.scale().value().max(1.0));
         let hover_veil = mount_overlay_bar(
             ctx,
             backdrop_layer,
-            ROW_H_PX,
+            eff_row_h,
             VisualStyle::default().with_background(Color::WHITE.with_opacity(HOVER_ROW_OPACITY)),
         );
         let hover_edge = mount_overlay_bar(
             ctx,
             backdrop_layer,
-            hairline,
+            eff_edge_h,
             VisualStyle::default().with_background(p.accent.with_opacity(HOVER_EDGE_OPACITY)),
         );
 
@@ -480,14 +522,7 @@ impl TableViewDom {
 
         let hover_drag_handle = ctx.mount_box(
             table_slot,
-            LayoutStyle::default()
-                .row()
-                .absolute()
-                .inset_xy(px(2.0), px(0.0))
-                .size(px(DRAG_HANDLE_W_PX), px(ROW_H_PX))
-                .align_center()
-                .justify_center()
-                .overflow_hidden(),
+            hover_drag_handle_layout(eff_row_h),
             VisualStyle::default().with_opacity(0.0),
         );
         ctx.set_local_layer(hover_drag_handle, LocalLayer::Overlay);
@@ -531,6 +566,27 @@ impl TableViewDom {
             dispatcher,
         );
 
+        let last_geom = Rc::new(Cell::new((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)));
+        let a_sz = Rc::clone(actions);
+        let d_sz = dispatcher.clone();
+        ctx.window.on_layout_change(table_slot, move |geom, _| {
+            let w = geom.world_rect.size.width.0;
+            let h = geom.world_rect.size.height.0;
+            let pw = geom.physical_rect[2];
+            let ph = geom.physical_rect[3];
+            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                let (lw, lh, lpw, lph) = last_geom.get();
+                if (w - lw).abs() > 0.25
+                    || (h - lh).abs() > 0.25
+                    || (pw - lpw).abs() > 0.5
+                    || (ph - lph).abs() > 0.5
+                {
+                    last_geom.set((w, h, pw, ph));
+                    push_action(&a_sz, &d_sz, ViewAction::TableViewportResized);
+                }
+            }
+        });
+
         Self {
             root,
             header_row,
@@ -567,16 +623,19 @@ impl TableViewDom {
             last_sb_content_h: -1.0,
             last_sb_scroll_px: -1.0,
             last_measured_rect_x: -1.0,
+            last_measured_rect_y: -1.0,
             last_measured_rect_w: -1.0,
             last_measured_tier: None,
             width_tier: initial_tier,
             total_content_h: 0.0,
             viewport_size: LogicalSize::ZERO,
             last_rows_translate_y: 0.0,
+            last_dpr: dpr,
             spark_span: (0.0, 0.0),
             range_span: (0.0, 0.0),
             hover_visible: false,
             last_hover_y: -1.0,
+            last_hover_edge_y: -1.0,
             drag_handle_visible: false,
             last_drag_handle_y: -1.0,
             drag_indicator_visible: false,
@@ -708,13 +767,14 @@ impl TableViewDom {
         }
         let slot_rect = window.node_screen_rect(self.table_slot);
         let rel_y = point.y.0 - slot_rect.origin.y.0 + scroll_px;
+        let eff_row_h = self.shared.borrow().eff_row_h;
         let mut best_pos = band.start;
         let mut best_dist = f32::INFINITY;
         for pos in band.start..band.end {
             let Some(&row_y) = self.item_y_positions.get(pos) else {
                 continue;
             };
-            let cy = row_y + ROW_H_PX * 0.5;
+            let cy = row_y + eff_row_h * 0.5;
             let dist = (rel_y - cy).abs();
             if dist < best_dist {
                 best_dist = dist;
@@ -770,9 +830,10 @@ impl TableViewDom {
         let Some(&target_y) = self.item_y_positions.get(clamped_target) else {
             return;
         };
+        let eff_row_h = self.shared.borrow().eff_row_h;
         let insert_after = clamped_target > source_vis_pos;
         let line_y = if insert_after {
-            target_y + ROW_H_PX - scroll_px - DRAG_INDICATOR_H_PX * 0.5
+            target_y + eff_row_h - scroll_px - DRAG_INDICATOR_H_PX * 0.5
         } else {
             target_y - scroll_px - DRAG_INDICATOR_H_PX * 0.5
         };
@@ -851,8 +912,34 @@ impl TableViewDom {
             self.sync_headers(ctx.window, &ctx.theme, lang, engine.config.sort, false);
         }
 
+        let dpr = current_dpr(ctx.window);
+        let dpr_changed = (dpr - self.last_dpr).abs() > 1e-4;
+        let eff_row_h = effective_height(ROW_H_PX, dpr);
+        let eff_cat_h = effective_height(CAT_HEADER_H_PX, dpr);
+        let eff_edge_h = effective_height(1.0, dpr);
+        if dpr_changed {
+            self.last_dpr = dpr;
+            {
+                let mut st = self.shared.borrow_mut();
+                st.eff_row_h = eff_row_h;
+                st.eff_cat_h = eff_cat_h;
+                st.hover_dirty = true;
+            }
+            let _ = ctx
+                .window
+                .set_layout_style(self.hover_veil, overlay_bar_layout(eff_row_h));
+            let _ = ctx
+                .window
+                .set_layout_style(self.hover_edge, overlay_bar_layout(eff_edge_h));
+            let _ = ctx
+                .window
+                .set_layout_style(self.hover_drag_handle, hover_drag_handle_layout(eff_row_h));
+            self.last_chart_sig = 0;
+        }
+
         let proj_ver = engine.projection_version();
-        if self.last_proj_ver != proj_ver || proj_ver == 0 {
+        let rebuilt_layout = self.last_proj_ver != proj_ver || proj_ver == 0 || dpr_changed;
+        if rebuilt_layout {
             self.last_proj_ver = proj_ver;
             self.rebuild_layout_rows(engine);
         }
@@ -864,7 +951,18 @@ impl TableViewDom {
             st.max_scroll_px = max_scroll;
         }
 
-        if (slot_rect.origin.x.0 - self.last_measured_rect_x).abs() > 0.25
+        let rect_y_changed = (slot_rect.origin.y.0 - self.last_measured_rect_y).abs() > 0.1;
+        if rect_y_changed {
+            self.last_measured_rect_y = slot_rect.origin.y.0;
+        }
+        if rebuilt_layout || dpr_changed || rect_y_changed {
+            for slot in &mut self.row_slots {
+                slot.last_span_h = -1.0;
+            }
+        }
+
+        if dpr_changed
+            || (slot_rect.origin.x.0 - self.last_measured_rect_x).abs() > 0.25
             || (slot_rect.size.width.0 - self.last_measured_rect_w).abs() > 0.25
             || self.last_measured_tier != Some(self.width_tier)
         {
@@ -901,7 +999,7 @@ impl TableViewDom {
             let vis_bot = scroll_px + vp_h;
             let f = st
                 .layout_rows
-                .partition_point(|r| table_row_bottom_y(r) <= vis_top)
+                .partition_point(|r| table_row_bottom_y(r, st.eff_cat_h, st.eff_row_h) <= vis_top)
                 .saturating_sub(ROW_OVERSCAN);
             let l = (st
                 .layout_rows
@@ -912,7 +1010,7 @@ impl TableViewDom {
         };
 
         let visible_rows = last_row_idx.saturating_sub(first_row_idx);
-        let max_viewport_slots = ((vp_h / CAT_HEADER_H_PX).ceil() as usize + ROW_OVERSCAN * 2 + 2)
+        let max_viewport_slots = ((vp_h / eff_cat_h).ceil() as usize + ROW_OVERSCAN * 2 + 2)
             .min(total_rows.max(visible_rows));
         let desired_slots = visible_rows.max(max_viewport_slots);
 
@@ -924,6 +1022,7 @@ impl TableViewDom {
                 self.rows_layer,
                 slot_idx,
                 self.width_tier,
+                eff_row_h,
             );
             self.row_slots.push(slot);
         }
@@ -967,7 +1066,7 @@ impl TableViewDom {
             .copied()
             .map_or(0.0, |r| table_row_top_y(&r));
         let rows_ty = first_top_y - scroll_px;
-        if (self.last_rows_translate_y - rows_ty).abs() > 0.1 {
+        if (self.last_rows_translate_y - rows_ty).abs() > 0.01 {
             self.last_rows_translate_y = rows_ty;
             ctx.window
                 .set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, rows_ty);
@@ -990,6 +1089,7 @@ impl TableViewDom {
         let show_spark = self.width_tier.shows_column(TableColumn::Sparkline);
         let show_range = self.width_tier.shows_column(TableColumn::RangeBar);
 
+        let allow_visual_rect = !rebuilt_layout && !dpr_changed;
         let snapshot_len = self.rows_snapshot_scratch.len();
         for slot_idx in 0..snapshot_len {
             let r = self.rows_snapshot_scratch[slot_idx];
@@ -1002,7 +1102,17 @@ impl TableViewDom {
                     ..
                 } => {
                     sync_cat_slot(
-                        ctx.window, &ctx.theme, lang, engine, slot, category, count, collapsed,
+                        ctx.window,
+                        &ctx.theme,
+                        lang,
+                        engine,
+                        slot,
+                        CatSlotSync {
+                            category,
+                            count,
+                            collapsed,
+                            eff_cat_h,
+                        },
                     );
                 }
                 TableLayoutRow::Item { topic, y, .. } => {
@@ -1012,28 +1122,37 @@ impl TableViewDom {
                         .get(slot_idx)
                         .copied()
                         .unwrap_or(SlotFlashAction::EnsureOff);
-                    sync_item_slot(
+                    let item_span = sync_item_slot(
                         ctx.window,
                         &ctx.theme,
                         lang,
-                        is_zh,
-                        opts.offset,
                         engine,
                         slot,
-                        topic,
-                        local_y,
-                        self.width_tier,
-                        flash_action,
+                        ItemSlotSync {
+                            topic,
+                            local_y,
+                            slot_rect,
+                            eff_row_h,
+                            dpr,
+                            allow_visual_rect,
+                            tier: self.width_tier,
+                            flash_action,
+                            offset: opts.offset,
+                            is_zh,
+                        },
                     );
-                    if show_spark && self.spark_span.1 > 4.0 {
+                    if show_spark
+                        && self.spark_span.1 > 4.0
+                        && let Some((span_local_y, span_h)) = item_span
+                    {
                         let spark_w = SPARK_DRAW_W_PX.min(self.spark_span.1);
                         let spark_x =
                             self.spark_span.0 + ((self.spark_span.1 - spark_w) * 0.5).max(0.0);
-                        let spark_y = local_y + (ROW_H_PX - SPARK_DRAW_H_PX) * 0.5;
+                        let spark_y = span_local_y + (span_h - SPARK_DRAW_H_PX) * 0.5;
                         let (range_origin, range_size) = if show_range && self.range_span.1 > 4.0 {
                             let rw = RANGE_DRAW_W_PX.min(self.range_span.1);
                             let rx = self.range_span.0 + ((self.range_span.1 - rw) * 0.5).max(0.0);
-                            let ry = local_y + (ROW_H_PX - RANGE_DRAW_H_PX) * 0.5;
+                            let ry = span_local_y + (span_h - RANGE_DRAW_H_PX) * 0.5;
                             (
                                 Some(LogicalPoint::new(px(rx), px(ry))),
                                 Some(LogicalSize::new(px(rw), px(RANGE_DRAW_H_PX))),
@@ -1049,6 +1168,7 @@ impl TableViewDom {
                         chart_sig = fnv_mix(chart_sig, iver);
                         chart_sig = fnv_mix(chart_sig, spark_x.to_bits() as u64);
                         chart_sig = fnv_mix(chart_sig, spark_y.to_bits() as u64);
+                        chart_sig = fnv_mix(chart_sig, span_h.to_bits() as u64);
                         chart_sig = fnv_mix(chart_sig, spark_w.to_bits() as u64);
                         chart_sig = fnv_mix(chart_sig, u64::from(range_origin.is_some()));
                         self.spark_slots_scratch.push(SparklineSlot {
@@ -1094,7 +1214,9 @@ impl TableViewDom {
             let mut st = self.shared.borrow_mut();
             let dirty = st.hover_dirty
                 || (st.hovered_row_idx.is_some()
-                    && (self.last_hover_scroll_px - scroll_px).abs() > 0.1)
+                    && ((self.last_hover_scroll_px - scroll_px).abs() > 0.1
+                        || dpr_changed
+                        || rebuilt_layout))
                 || (st.hovered_row_idx.is_none()
                     && (self.hover_visible || self.drag_handle_visible));
             st.hover_dirty = false;
@@ -1102,7 +1224,7 @@ impl TableViewDom {
         };
         if hover_needs_sync {
             self.last_hover_scroll_px = scroll_px;
-            self.sync_hover_overlays_from_shared(ctx.window, &ctx.theme);
+            self.sync_hover_overlays_from_shared(ctx.window, &ctx.theme, allow_visual_rect);
         }
         if (self.last_sb_vp_h - vp_h).abs() > 0.1
             || (self.last_sb_content_h - self.total_content_h).abs() > 0.1
@@ -1150,12 +1272,16 @@ impl TableViewDom {
                 } else {
                     theme.palette.text_muted
                 };
-                let align = header_text_align(hcol.col);
                 if let Some(lbl) = hcol.label {
-                    window.set_text_content_paint_only(
-                        lbl,
-                        TextContent::styled(text.clone(), header_label_style(theme, fg, align)),
-                    );
+                    if text_changed {
+                        let align = header_text_align(hcol.col);
+                        window.set_text_content(
+                            lbl,
+                            TextContent::styled(text.clone(), header_label_style(theme, fg, align)),
+                        );
+                    } else {
+                        window.set_text_color(lbl, fg);
+                    }
                 }
                 if text_changed {
                     window.set_a11y(hcol.root, accesskit::Role::ColumnHeader, text, None);
@@ -1225,6 +1351,7 @@ impl TableViewDom {
             );
             slot.last_cat_collapsed = None;
             slot.last_cat_title = SmolStr::new_static("");
+            slot.last_cat_count = usize::MAX;
             slot.last_pinned = None;
             slot.last_compare = None;
             slot.last_overflow = None;
@@ -1248,6 +1375,7 @@ impl TableViewDom {
             slot.last_scheme = None;
             slot.last_offset_secs = i32::MIN;
             slot.last_tier_quote = None;
+            slot.last_span_h = -1.0;
         }
         self.last_chart_sig = 0;
         self.last_sb_vp_h = -1.0;
@@ -1260,6 +1388,8 @@ impl TableViewDom {
 
     fn rebuild_layout_rows(&mut self, engine: &MarketIndicesEngine) {
         let mut st = self.shared.borrow_mut();
+        let eff_cat_h = st.eff_cat_h;
+        let eff_row_h = st.eff_row_h;
         st.layout_rows.clear();
         st.can_drag_bands.clear();
         st.hover_dirty = true;
@@ -1288,7 +1418,7 @@ impl TableViewDom {
                         collapsed,
                         y,
                     });
-                    y += CAT_HEADER_H_PX;
+                    y += eff_cat_h;
                 }
                 ProjectedRow::Item {
                     topic,
@@ -1300,7 +1430,7 @@ impl TableViewDom {
                     }
                     st.layout_rows
                         .push(TableLayoutRow::Item { topic, band_idx, y });
-                    y += ROW_H_PX;
+                    y += eff_row_h;
                 }
             }
         }
@@ -1319,16 +1449,21 @@ impl TableViewDom {
         self.range_span = measure(TableColumn::RangeBar);
     }
 
-    fn sync_hover_overlays_from_shared(&mut self, window: &mut Window, theme: &Theme) {
-        let (hovered_row, scroll_px) = {
+    fn sync_hover_overlays_from_shared(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        allow_visual_rect: bool,
+    ) {
+        let (hovered_row, scroll_px, eff_row_h) = {
             let st = self.shared.borrow();
-            (st.hovered_row_idx, st.scroll_px)
+            (st.hovered_row_idx, st.scroll_px, st.eff_row_h)
         };
         let Some(row_idx) = hovered_row else {
             self.hide_hover_overlays(window);
             return;
         };
-        let (local_y, can_drag) = {
+        let (topic, fallback_local_y, can_drag) = {
             let st = self.shared.borrow();
             let Some(&row) = st.layout_rows.get(row_idx) else {
                 drop(st);
@@ -1336,9 +1471,11 @@ impl TableViewDom {
                 return;
             };
             match row {
-                TableLayoutRow::Item { band_idx, y, .. } => {
+                TableLayoutRow::Item {
+                    topic, band_idx, y, ..
+                } => {
                     let cd = st.can_drag_bands.get(band_idx).copied().unwrap_or(false);
-                    (y - scroll_px, cd)
+                    (topic, y - scroll_px, cd)
                 }
                 TableLayoutRow::CategoryHeader { .. } => {
                     drop(st);
@@ -1348,11 +1485,25 @@ impl TableViewDom {
             }
         };
 
-        let hairline = snap_hairline_px(1.0, window.scale().value().max(1.0));
-        let edge_y = local_y + ROW_H_PX - hairline;
-        if !self.hover_visible || (self.last_hover_y - local_y).abs() > 0.25 {
-            self.last_hover_y = local_y;
-            window.set_motion_scalar(self.hover_veil, PropertyKind::TranslateY, local_y);
+        let (span_local_y, span_h) = if allow_visual_rect {
+            let slot_rect = window.node_screen_rect(self.table_slot);
+            let row_node = self
+                .row_slots
+                .iter()
+                .find(|s| s.slot_kind == SlotKind::Item && s.bound_topic == Some(topic))
+                .map(|s| s.row_node);
+            row_vertical_span(window, row_node, slot_rect, fallback_local_y, eff_row_h)
+        } else {
+            (fallback_local_y, eff_row_h)
+        };
+        let eff_edge_h = effective_height(1.0, current_dpr(window));
+        let edge_y = span_local_y + span_h - eff_edge_h;
+        if !self.hover_visible || (self.last_hover_y - span_local_y).abs() > 0.05 {
+            self.last_hover_y = span_local_y;
+            window.set_motion_scalar(self.hover_veil, PropertyKind::TranslateY, span_local_y);
+        }
+        if !self.hover_visible || (self.last_hover_edge_y - edge_y).abs() > 0.05 {
+            self.last_hover_edge_y = edge_y;
             window.set_motion_scalar(self.hover_edge, PropertyKind::TranslateY, edge_y);
         }
         if !self.hover_visible {
@@ -1362,9 +1513,13 @@ impl TableViewDom {
         }
 
         if can_drag {
-            if !self.drag_handle_visible || (self.last_drag_handle_y - local_y).abs() > 0.25 {
-                self.last_drag_handle_y = local_y;
-                window.set_motion_scalar(self.hover_drag_handle, PropertyKind::TranslateY, local_y);
+            if !self.drag_handle_visible || (self.last_drag_handle_y - span_local_y).abs() > 0.05 {
+                self.last_drag_handle_y = span_local_y;
+                window.set_motion_scalar(
+                    self.hover_drag_handle,
+                    PropertyKind::TranslateY,
+                    span_local_y,
+                );
             }
             if !self.drag_handle_visible {
                 self.drag_handle_visible = true;
@@ -1405,29 +1560,57 @@ impl TableViewDom {
     }
 }
 
+fn current_dpr(window: &Window) -> f32 {
+    let s = window.scale().value();
+    if s.is_finite() { s.max(1.0) } else { 1.0 }
+}
+
+fn row_vertical_span(
+    window: &Window,
+    row_node: Option<NodeId>,
+    slot_rect: LogicalRect,
+    fallback_local_y: f32,
+    eff_row_h: f32,
+) -> (f32, f32) {
+    if let Some(node) = row_node {
+        let r = window.node_visual_rect(node);
+        let h = r.size.height.0;
+        let cand_local_y = r.origin.y.0 - slot_rect.origin.y.0;
+        if h.is_finite()
+            && h > 1.0
+            && (h - eff_row_h).abs() <= 1.5
+            && cand_local_y.is_finite()
+            && (cand_local_y - fallback_local_y).abs() <= 2.0
+        {
+            return (cand_local_y, h);
+        }
+    }
+    (fallback_local_y, eff_row_h)
+}
+
 fn table_row_top_y(row: &TableLayoutRow) -> f32 {
     match row {
         TableLayoutRow::CategoryHeader { y, .. } | TableLayoutRow::Item { y, .. } => *y,
     }
 }
 
-fn table_row_bottom_y(row: &TableLayoutRow) -> f32 {
+fn table_row_bottom_y(row: &TableLayoutRow, eff_cat_h: f32, eff_row_h: f32) -> f32 {
     match row {
-        TableLayoutRow::CategoryHeader { y, .. } => *y + CAT_HEADER_H_PX,
-        TableLayoutRow::Item { y, .. } => *y + ROW_H_PX,
+        TableLayoutRow::CategoryHeader { y, .. } => *y + eff_cat_h,
+        TableLayoutRow::Item { y, .. } => *y + eff_row_h,
     }
 }
 
 fn resolve_row_at_y(st: &TableSharedInteraction, rel_y: f32) -> Option<usize> {
-    if rel_y < 0.0 || st.layout_rows.is_empty() {
+    if !rel_y.is_finite() || rel_y < 0.0 || st.layout_rows.is_empty() {
         return None;
     }
     let abs_y = rel_y + st.scroll_px;
     let idx = st
         .layout_rows
-        .partition_point(|r| table_row_bottom_y(r) <= abs_y);
+        .partition_point(|r| table_row_bottom_y(r, st.eff_cat_h, st.eff_row_h) <= abs_y);
     let r = st.layout_rows.get(idx)?;
-    if abs_y >= table_row_top_y(r) && abs_y < table_row_bottom_y(r) {
+    if abs_y >= table_row_top_y(r) && abs_y < table_row_bottom_y(r, st.eff_cat_h, st.eff_row_h) {
         Some(idx)
     } else {
         None
@@ -1673,21 +1856,32 @@ fn wire_table_events(
     }
 }
 
+fn overlay_bar_layout(height_px: f32) -> LayoutStyle {
+    LayoutStyle::default()
+        .absolute()
+        .inset_xy(px(0.0), px(0.0))
+        .width_percent(1.0)
+        .height(px(height_px))
+}
+
+fn hover_drag_handle_layout(height_px: f32) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .absolute()
+        .inset_xy(px(2.0), px(0.0))
+        .size(px(DRAG_HANDLE_W_PX), px(height_px))
+        .align_center()
+        .justify_center()
+        .overflow_hidden()
+}
+
 fn mount_overlay_bar(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     height_px: f32,
     visual: VisualStyle,
 ) -> NodeId {
-    let node = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .width_percent(1.0)
-            .height(px(height_px)),
-        visual,
-    );
+    let node = ctx.mount_box(parent, overlay_bar_layout(height_px), visual);
     ctx.window.set_pointer_transparent(node, true);
     ctx.set_a11y_hidden(node, true);
     ctx.window
@@ -1790,6 +1984,36 @@ fn mount_header_col(
         );
         ctx.window.set_pointer_transparent(lbl, true);
         (Some(lbl), Some(icon))
+    } else if col == TableColumn::Session {
+        let spacer = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .size(px(10.0), px(10.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(spacer, true);
+        ctx.set_a11y_hidden(spacer, true);
+        let lbl = ctx.mount_text_styled(
+            root,
+            text.clone(),
+            style,
+            LayoutStyle::default()
+                .min_width(px(0.0))
+                .flex_shrink(1.0)
+                .overflow_hidden(),
+        );
+        ctx.window.set_pointer_transparent(lbl, true);
+        let icon = Icon::new(IconName::SortAsc)
+            .size(px(10.0))
+            .color(ctx.theme.palette.accent)
+            .mount(ctx, root);
+        ctx.window.set_pointer_transparent(icon, true);
+        ctx.set_a11y_hidden(icon, true);
+        let _ = ctx
+            .window
+            .set_visual_style(icon, VisualStyle::default().with_opacity(0.0));
+        (Some(lbl), Some(icon))
     } else {
         let lbl = ctx.mount_text_styled(
             root,
@@ -1829,19 +2053,20 @@ fn mount_row_slot(
     rows_layer: NodeId,
     slot_idx: usize,
     tier: TableWidthTier,
+    eff_row_h: f32,
 ) -> TableRowSlot {
     let p = ctx.theme.palette;
 
     let flash_bar = mount_overlay_bar(
         ctx,
         backdrop_layer,
-        ROW_H_PX,
+        eff_row_h,
         VisualStyle::default().with_background(Color::TRANSPARENT),
     );
 
     let row_node = ctx.mount_box(
         rows_layer,
-        slot_outer_layout(ROW_H_PX),
+        slot_outer_layout(eff_row_h),
         VisualStyle::default(),
     );
     ctx.window.set_pointer_transparent(row_node, true);
@@ -1881,7 +2106,7 @@ fn mount_row_slot(
     );
     ctx.window.set_pointer_transparent(cat_count_lbl, true);
 
-    let item_box = ctx.mount_box(row_node, row_bar_layout(ROW_H_PX), VisualStyle::default());
+    let item_box = ctx.mount_box(row_node, row_bar_layout(eff_row_h), VisualStyle::default());
     ctx.window.set_pointer_transparent(item_box, true);
 
     let cells = std::array::from_fn(|i| {
@@ -1905,6 +2130,7 @@ fn mount_row_slot(
             .flex_grow(1.0)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .justify_center()
             .overflow_hidden(),
         VisualStyle::default(),
     );
@@ -2092,9 +2318,34 @@ fn mount_row_slot(
         last_offset_secs: i32::MIN,
         last_is_zh: false,
         last_source_dimmed: false,
+        last_eff_h: eff_row_h,
         last_flash_y: -1.0,
+        last_span_local_y: 0.0,
+        last_span_h: -1.0,
+        last_span_input_y: f32::NAN,
+        last_span_dpr: 0.0,
         flash_active: false,
     }
+}
+
+struct CatSlotSync {
+    category: CategoryIdx,
+    count: usize,
+    collapsed: bool,
+    eff_cat_h: f32,
+}
+
+struct ItemSlotSync {
+    topic: TopicIdx,
+    local_y: f32,
+    slot_rect: LogicalRect,
+    eff_row_h: f32,
+    dpr: f32,
+    allow_visual_rect: bool,
+    tier: TableWidthTier,
+    flash_action: SlotFlashAction,
+    offset: UtcOffset,
+    is_zh: bool,
 }
 
 fn sync_cat_slot(
@@ -2103,35 +2354,45 @@ fn sync_cat_slot(
     lang: &LanguageState,
     engine: &MarketIndicesEngine,
     slot: &mut TableRowSlot,
-    category: CategoryIdx,
-    count: usize,
-    collapsed: bool,
+    args: CatSlotSync,
 ) {
+    let CatSlotSync {
+        category,
+        count,
+        collapsed,
+        eff_cat_h,
+    } = args;
     let p = theme.palette;
     slot.bound_topic = None;
-    if slot.slot_kind != SlotKind::CategoryHeader {
+    let kind_changed = slot.slot_kind != SlotKind::CategoryHeader;
+    let eff_h_changed = (slot.last_eff_h - eff_cat_h).abs() > 1e-4;
+    if kind_changed || eff_h_changed {
         slot.slot_kind = SlotKind::CategoryHeader;
-        let _ = window.set_layout_style(slot.row_node, slot_outer_layout(CAT_HEADER_H_PX));
-        let _ = window.set_layout_style(slot.cat_box, cat_box_layout());
-        let _ = window.set_layout_style(slot.item_box, LayoutStyle::default().display_none());
-        window.set_a11y_hidden(slot.row_node, false);
-        if slot.flash_active {
-            slot.flash_active = false;
-            window.cancel_node_animations(slot.flash_bar);
-            window.animate_color(
-                Some(slot.flash_bar),
-                PropertyKind::Fill,
-                Color::TRANSPARENT,
-                Color::TRANSPARENT,
-                0.0,
-                Easing::Linear,
-                RepeatMode::Once,
-                0.0,
-            );
-        }
-        if slot.last_source_dimmed {
-            slot.last_source_dimmed = false;
-            window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 1.0);
+        slot.last_eff_h = eff_cat_h;
+        slot.last_span_h = -1.0;
+        let _ = window.set_layout_style(slot.row_node, slot_outer_layout(eff_cat_h));
+        let _ = window.set_layout_style(slot.cat_box, cat_box_layout(eff_cat_h));
+        if kind_changed {
+            let _ = window.set_layout_style(slot.item_box, LayoutStyle::default().display_none());
+            window.set_a11y_hidden(slot.row_node, false);
+            if slot.flash_active {
+                slot.flash_active = false;
+                window.cancel_node_animations(slot.flash_bar);
+                window.animate_color(
+                    Some(slot.flash_bar),
+                    PropertyKind::Fill,
+                    Color::TRANSPARENT,
+                    Color::TRANSPARENT,
+                    0.0,
+                    Easing::Linear,
+                    RepeatMode::Once,
+                    0.0,
+                );
+            }
+            if slot.last_source_dimmed {
+                slot.last_source_dimmed = false;
+                window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 1.0);
+            }
         }
     }
 
@@ -2161,12 +2422,12 @@ fn sync_cat_slot(
     if slot.last_cat_title != title || slot.last_cat_count != count {
         slot.last_cat_title = title.clone();
         slot.last_cat_count = count;
-        window.set_text_content_paint_only(
+        window.set_text_content(
             slot.cat_title_lbl,
             TextContent::styled(title.clone(), cat_title_style(theme, p.text_secondary)),
         );
         let cnt_txt = format_smolstr!("({count})");
-        window.set_text_content_paint_only(
+        window.set_text_content(
             slot.cat_count_lbl,
             TextContent::styled(
                 cnt_txt,
@@ -2181,30 +2442,43 @@ fn sync_item_slot(
     window: &mut Window,
     theme: &Theme,
     lang: &LanguageState,
-    is_zh: bool,
-    offset: UtcOffset,
     engine: &MarketIndicesEngine,
     slot: &mut TableRowSlot,
-    topic: TopicIdx,
-    local_y: f32,
-    tier: TableWidthTier,
-    flash_action: SlotFlashAction,
-) {
+    args: ItemSlotSync,
+) -> Option<(f32, f32)> {
+    let ItemSlotSync {
+        topic,
+        local_y,
+        slot_rect,
+        eff_row_h,
+        dpr,
+        allow_visual_rect,
+        tier,
+        flash_action,
+        offset,
+        is_zh,
+    } = args;
     let Some(rec) = engine.topic(topic) else {
         hide_row_slot(window, slot);
-        return;
+        return None;
     };
 
     let p = theme.palette;
     let rebind = slot.slot_kind != SlotKind::Item || slot.bound_topic != Some(topic);
     slot.bound_topic = Some(topic);
 
-    if slot.slot_kind != SlotKind::Item {
+    let kind_changed = slot.slot_kind != SlotKind::Item;
+    let eff_h_changed = (slot.last_eff_h - eff_row_h).abs() > 1e-4;
+    if kind_changed || eff_h_changed {
         slot.slot_kind = SlotKind::Item;
-        let _ = window.set_layout_style(slot.row_node, slot_outer_layout(ROW_H_PX));
-        let _ = window.set_layout_style(slot.cat_box, LayoutStyle::default().display_none());
-        let _ = window.set_layout_style(slot.item_box, row_bar_layout(ROW_H_PX));
-        window.set_a11y_hidden(slot.row_node, false);
+        slot.last_eff_h = eff_row_h;
+        let _ = window.set_layout_style(slot.row_node, slot_outer_layout(eff_row_h));
+        let _ = window.set_layout_style(slot.item_box, row_bar_layout(eff_row_h));
+        let _ = window.set_layout_style(slot.flash_bar, overlay_bar_layout(eff_row_h));
+        if kind_changed {
+            let _ = window.set_layout_style(slot.cat_box, LayoutStyle::default().display_none());
+            window.set_a11y_hidden(slot.row_node, false);
+        }
     }
     if slot.last_tier != Some(tier) {
         slot.last_tier = Some(tier);
@@ -2212,9 +2486,30 @@ fn sync_item_slot(
             let _ = window.set_layout_style(slot.cells[col.index()], row_col_layout(col, tier));
         }
     }
-    if (slot.last_flash_y - local_y).abs() > 0.1 {
-        slot.last_flash_y = local_y;
-        window.set_motion_scalar(slot.flash_bar, PropertyKind::TranslateY, local_y);
+    if rebind {
+        slot.last_span_h = -1.0;
+    }
+    let (flash_local_y, span_h) = if slot.last_span_h.is_finite()
+        && slot.last_span_h > 0.0
+        && (slot.last_span_input_y - local_y).abs() <= 0.01
+        && (slot.last_span_dpr - dpr).abs() <= 1e-4
+    {
+        (slot.last_span_local_y, slot.last_span_h)
+    } else {
+        let (sy, sh) = if allow_visual_rect && !kind_changed && !eff_h_changed {
+            row_vertical_span(window, Some(slot.row_node), slot_rect, local_y, eff_row_h)
+        } else {
+            (local_y, eff_row_h)
+        };
+        slot.last_span_local_y = sy;
+        slot.last_span_h = sh;
+        slot.last_span_input_y = local_y;
+        slot.last_span_dpr = dpr;
+        (sy, sh)
+    };
+    if (slot.last_flash_y - flash_local_y).abs() > 0.05 {
+        slot.last_flash_y = flash_local_y;
+        window.set_motion_scalar(slot.flash_bar, PropertyKind::TranslateY, flash_local_y);
     }
 
     if slot.last_pinned != Some(rec.pinned) {
@@ -2487,10 +2782,12 @@ fn sync_item_slot(
     }
 
     apply_row_flash(window, theme, slot, flash_action);
+    Some((flash_local_y, span_h))
 }
 
 fn hide_row_slot(window: &mut Window, slot: &mut TableRowSlot) {
     slot.bound_topic = None;
+    slot.last_span_h = -1.0;
     if slot.slot_kind != SlotKind::Hidden {
         slot.slot_kind = SlotKind::Hidden;
         slot.flash_active = false;
@@ -2593,10 +2890,11 @@ fn slot_outer_layout(height_px: f32) -> LayoutStyle {
         .overflow_hidden()
 }
 
-fn cat_box_layout() -> LayoutStyle {
+fn cat_box_layout(height_px: f32) -> LayoutStyle {
     LayoutStyle::default()
         .row()
-        .fill()
+        .width_percent(1.0)
+        .height(px(height_px))
         .padding(LogicalEdges::xy(px(8.0), px(0.0)))
         .align_center()
         .gap(px(6.0), px(0.0))
@@ -2636,19 +2934,55 @@ fn col_track_base(col: TableColumn) -> LayoutStyle {
             .flex_grow(2.2)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .padding(LogicalEdges {
+                left: px(CELL_EDGE_INSET_PX),
+                right: px(0.0),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
             .gap(px(4.0), px(0.0)),
         TableColumn::Latest => base
             .flex_grow(1.1)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .padding(LogicalEdges {
+                left: px(0.0),
+                right: px(CELL_EDGE_INSET_PX),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
             .justify_end(),
         TableColumn::Change => base
             .flex_grow(1.0)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
+            .padding(LogicalEdges {
+                left: px(0.0),
+                right: px(CELL_EDGE_INSET_PX),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
             .justify_end(),
-        TableColumn::ChangePct => base.width(px(PCT_COL_W_PX)).flex_shrink(0.0).justify_end(),
-        TableColumn::HighLow => base.width(px(HL_COL_W_PX)).flex_shrink(0.0).justify_end(),
+        TableColumn::ChangePct => base
+            .width(px(PCT_COL_W_PX))
+            .flex_shrink(0.0)
+            .padding(LogicalEdges {
+                left: px(0.0),
+                right: px(CELL_EDGE_INSET_PX),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
+            .justify_end(),
+        TableColumn::HighLow => base
+            .width(px(HL_COL_W_PX))
+            .flex_shrink(0.0)
+            .padding(LogicalEdges {
+                left: px(0.0),
+                right: px(CELL_EDGE_INSET_PX),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
+            .justify_end(),
         TableColumn::Sparkline => base
             .width(px(SPARK_COL_W_PX))
             .flex_shrink(0.0)
@@ -2664,6 +2998,12 @@ fn col_track_base(col: TableColumn) -> LayoutStyle {
         TableColumn::UpdatedAt => base
             .width(px(UPDATED_COL_W_PX))
             .flex_shrink(0.0)
+            .padding(LogicalEdges {
+                left: px(0.0),
+                right: px(CELL_EDGE_INSET_PX),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
             .justify_end(),
     }
 }

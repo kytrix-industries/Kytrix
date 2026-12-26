@@ -263,7 +263,12 @@ impl IntradayBuffer {
         if let Some(last) = self.points.last_mut() {
             let last_bucket = last.timestamp_ms.as_i64().max(0) / bucket_ms;
             if bucket == last_bucket {
+                if !self.is_previous_session && last.price.to_bits() == pt.price.to_bits() {
+                    last.timestamp_ms = pt.timestamp_ms;
+                    return;
+                }
                 *last = pt;
+                self.is_previous_session = false;
                 self.recompute_extrema_if_needed();
                 self.version = self.version.wrapping_add(1).max(1);
                 return;

@@ -45,7 +45,10 @@ use crate::{
     engine::{DirectionFilter, MarketIndicesEngine, StatusFilter},
     format::format_compare_value,
     model::TopicIdx,
-    view::actions::{ActionSink, ViewAction, push_action},
+    view::{
+        actions::{ActionSink, ViewAction, push_action},
+        text_sync::set_text_content_shape_aware,
+    },
 };
 
 const WIDE_TOOLBAR_BREAKPOINT_PX: f32 = 740.0;
@@ -77,6 +80,7 @@ struct OverflowPopoverState {
     handle: PopoverHandle,
     nested_selects: Vec<SelectHandle>,
     group_switch: Option<SwitchHandle>,
+    group_checked: Rc<Cell<bool>>,
     collapse_btn: Option<ButtonHandle>,
 }
 
@@ -96,7 +100,7 @@ pub struct ChromeDom {
     reset_filter_slot: NodeId,
     reset_filter_btn: ButtonHandle,
     group_slot: NodeId,
-    group_btn: ButtonHandle,
+    group_seg: SegmentedControlHandle,
     collapse_slot: NodeId,
     collapse_btn: ButtonHandle,
     heatmap_sizing_slot: NodeId,
@@ -317,17 +321,14 @@ impl ChromeDom {
             slot_row_layout(config.view != MarketIndicesView::Compare),
             VisualStyle::default(),
         );
-        let group_lbl = lang.text("widget.market_indices.group_by_category");
-        let a_grp = Rc::clone(actions);
-        let d_grp = dispatcher.clone();
-        let group_btn = Button::icon(IconName::Layers, group_lbl.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .active(config.group_by_category)
-            .tooltip(group_lbl)
-            .mount_with(ctx, group_slot, move || {
-                push_action(&a_grp, &d_grp, ViewAction::ToggleGroupByCategory);
-            });
+        let group_seg = mount_group_seg(
+            ctx,
+            group_slot,
+            lang,
+            config.group_by_category,
+            actions,
+            dispatcher,
+        );
 
         let collapse_visible = matches!(
             config.view,
@@ -341,7 +342,7 @@ impl ChromeDom {
         let collapse_lbl = lang.text("widget.market_indices.collapse_all");
         let a_col = Rc::clone(actions);
         let d_col = dispatcher.clone();
-        let collapse_btn = Button::icon(IconName::ChevronUp, collapse_lbl.clone())
+        let collapse_btn = Button::icon(IconName::ArrowsInLineVertical, collapse_lbl.clone())
             .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .tooltip(collapse_lbl)
@@ -568,7 +569,7 @@ impl ChromeDom {
             reset_filter_slot,
             reset_filter_btn,
             group_slot,
-            group_btn,
+            group_seg,
             collapse_slot,
             collapse_btn,
             heatmap_sizing_slot,
@@ -748,8 +749,11 @@ impl ChromeDom {
         let _ = ctx
             .window
             .set_layout_style(self.group_slot, slot_row_layout(show_group_inline));
-        self.group_btn
-            .set_active(ctx.window, engine.config.group_by_category, &ctx.theme);
+        self.group_seg.set_selected(
+            ctx.window,
+            usize::from(!engine.config.group_by_category),
+            &ctx.theme,
+        );
 
         let show_collapse_inline = !is_narrow
             && matches!(view, MarketIndicesView::Grid | MarketIndicesView::Table)
@@ -759,9 +763,9 @@ impl ChromeDom {
             .set_layout_style(self.collapse_slot, slot_row_layout(show_collapse_inline));
         let all_collapsed = engine.are_all_categories_collapsed();
         let collapse_icon = if all_collapsed {
-            IconName::ChevronDown
+            IconName::ArrowsOutLineVertical
         } else {
-            IconName::ChevronUp
+            IconName::ArrowsInLineVertical
         };
         let collapse_tip = lang.text(if all_collapsed {
             "widget.market_indices.expand_all"
@@ -824,6 +828,7 @@ impl ChromeDom {
                 dir_sel.set_selected(ctx.window, Some(dir_idx), &ctx.theme);
             }
             if let Some(sw) = pop.group_switch.as_mut() {
+                pop.group_checked.set(engine.config.group_by_category);
                 sw.set_checked(ctx.window, engine.config.group_by_category, &ctx.theme);
             }
             if let Some(btn) = pop.collapse_btn.as_mut() {
@@ -852,37 +857,40 @@ impl ChromeDom {
         if self.last_up_count != breadth.up {
             self.last_up_count = breadth.up;
             let up_txt = format_smolstr!("{}", breadth.up);
-            if self.last_up_txt != up_txt {
-                self.last_up_txt = up_txt.clone();
-                window.set_text_content_paint_only(
-                    self.up_lbl,
-                    TextContent::styled(up_txt, footer_meta_style(theme, p.market_up)),
-                );
-            }
+            set_text_content_shape_aware(
+                window,
+                self.up_lbl,
+                &mut self.last_up_txt,
+                up_txt,
+                footer_meta_style(theme, p.market_up),
+                false,
+            );
         }
 
         if self.last_flat_count != breadth.flat {
             self.last_flat_count = breadth.flat;
             let flat_txt = format_smolstr!("{}", breadth.flat);
-            if self.last_flat_txt != flat_txt {
-                self.last_flat_txt = flat_txt.clone();
-                window.set_text_content_paint_only(
-                    self.flat_lbl,
-                    TextContent::styled(flat_txt, footer_meta_style(theme, p.text_muted)),
-                );
-            }
+            set_text_content_shape_aware(
+                window,
+                self.flat_lbl,
+                &mut self.last_flat_txt,
+                flat_txt,
+                footer_meta_style(theme, p.text_muted),
+                false,
+            );
         }
 
         if self.last_down_count != breadth.down {
             self.last_down_count = breadth.down;
             let down_txt = format_smolstr!("{}", breadth.down);
-            if self.last_down_txt != down_txt {
-                self.last_down_txt = down_txt.clone();
-                window.set_text_content_paint_only(
-                    self.down_lbl,
-                    TextContent::styled(down_txt, footer_meta_style(theme, p.market_down)),
-                );
-            }
+            set_text_content_shape_aware(
+                window,
+                self.down_lbl,
+                &mut self.last_down_txt,
+                down_txt,
+                footer_meta_style(theme, p.market_down),
+                false,
+            );
         }
 
         if (breadth.up_ratio - self.last_ratio).abs() > 1e-5 {
@@ -1005,6 +1013,7 @@ impl ChromeDom {
         let p = ctx.theme.palette;
         let mut nested_selects = Vec::with_capacity(3);
         let mut group_switch = None;
+        let group_checked = Rc::new(Cell::new(engine.config.group_by_category));
         let mut collapse_btn_out = None;
 
         let is_narrow = body_w > 1.0 && body_w < NARROW_TOOLBAR_BREAKPOINT_PX;
@@ -1123,15 +1132,18 @@ impl ChromeDom {
                         let grp_lbl = lang.text("widget.market_indices.group_by_category");
                         let a_grp = Rc::clone(actions);
                         let d_grp = dispatcher.clone();
+                        let grp_chk = Rc::clone(&group_checked);
                         let (_, sw) =
                             SettingRow::new(grp_lbl.clone()).mount_with(c, panel, |c2, slot| {
                                 let s = Switch::new(engine.config.group_by_category)
                                     .size(ControlSize::Sm)
                                     .mount_with(c2, slot, move || {
+                                        let next = !grp_chk.get();
+                                        grp_chk.set(next);
                                         push_action(
                                             &a_grp,
                                             &d_grp,
-                                            ViewAction::ToggleGroupByCategory,
+                                            ViewAction::SetGroupByCategory(next),
                                         );
                                     });
                                 c2.window.set_a11y_label(s.root(), grp_lbl);
@@ -1144,9 +1156,9 @@ impl ChromeDom {
                         {
                             let all_collapsed = engine.are_all_categories_collapsed();
                             let icon = if all_collapsed {
-                                IconName::ChevronDown
+                                IconName::ArrowsOutLineVertical
                             } else {
-                                IconName::ChevronUp
+                                IconName::ArrowsInLineVertical
                             };
                             let lbl = lang.text(if all_collapsed {
                                 "widget.market_indices.expand_all"
@@ -1174,6 +1186,7 @@ impl ChromeDom {
             handle,
             nested_selects,
             group_switch,
+            group_checked,
             collapse_btn: collapse_btn_out,
         });
         ctx.window
@@ -1277,10 +1290,14 @@ impl ChromeDom {
         ctx.window
             .set_tooltip(self.reset_filter_btn.root(), Some(reset_lbl));
 
-        let grp_lbl = lang.text("widget.market_indices.group_by_category");
-        self.group_btn.set_label(ctx.window, grp_lbl.clone());
-        self.group_btn.sync_theme(ctx.window, &ctx.theme);
-        ctx.window.set_tooltip(self.group_btn.root(), Some(grp_lbl));
+        self.group_seg = mount_group_seg(
+            ctx,
+            self.group_slot,
+            lang,
+            engine.config.group_by_category,
+            &self.actions,
+            &self.dispatcher,
+        );
 
         self.collapse_btn.sync_theme(ctx.window, &ctx.theme);
 
@@ -1488,6 +1505,37 @@ impl ChromeDom {
                 push_action(&a_adj, &d_adj, ViewAction::OpenSelector);
             });
     }
+}
+
+fn mount_group_seg(
+    ctx: &mut UiContext<'_>,
+    group_slot: NodeId,
+    lang: &LanguageState,
+    group_by_category: bool,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> SegmentedControlHandle {
+    ctx.clear_children(group_slot);
+    let root_id = ctx.root();
+    ctx.window.mark_layout_dirty(root_id);
+
+    let grouped_lbl = lang.text("widget.market_indices.group_by_category");
+    let flat_lbl = lang.text("widget.market_indices.ungrouped");
+    let a_grp = Rc::clone(actions);
+    let d_grp = dispatcher.clone();
+    SegmentedControl::new(
+        vec![
+            SegmentedOption::icon("grouped", IconName::ListDashes, grouped_lbl.clone())
+                .tooltip(grouped_lbl.clone()),
+            SegmentedOption::icon("flat", IconName::List, flat_lbl.clone()).tooltip(flat_lbl),
+        ],
+        usize::from(!group_by_category),
+    )
+    .size(ControlSize::Xs)
+    .a11y_label(grouped_lbl)
+    .mount_with(ctx, group_slot, move |idx| {
+        push_action(&a_grp, &d_grp, ViewAction::SetGroupByCategory(idx == 0));
+    })
 }
 
 fn mount_header_tab_bar(

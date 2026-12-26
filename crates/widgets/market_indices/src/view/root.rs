@@ -376,7 +376,7 @@ impl MarketIndicesRootView {
                 "widget.market_indices.context.add_compare"
             }),
         )
-        .icon(IconName::Layers);
+        .icon(IconName::LineChart);
 
         let entries = vec![
             MenuEntry::Item(
@@ -624,7 +624,7 @@ impl MarketIndicesRootView {
         self.grid.on_theme_or_locale(ctx, lang, engine);
         self.table.on_theme_or_locale(ctx, lang, engine);
         self.heatmap.on_theme_or_locale(ctx, lang);
-        self.compare.on_theme_or_locale(ctx, lang);
+        self.compare.on_theme_or_locale(ctx, lang, engine);
         self.inspector
             .on_theme_or_locale(ctx, lang, engine, inspected_topic, offset, now_sec);
         let theme = ctx.theme.clone();

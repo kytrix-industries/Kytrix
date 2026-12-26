@@ -33,7 +33,10 @@ use widget::services::LanguageState;
 use crate::{
     engine::{MarketIndicesEngine, SelectorDraft, SelectorRail},
     model::TopicIdx,
-    view::actions::{ActionSink, ViewAction, push_action},
+    view::{
+        actions::{ActionSink, ViewAction, push_action},
+        text_sync::set_text_shape_aware,
+    },
 };
 
 const RAIL_ROW_H_PX: f32 = 28.0;
@@ -101,6 +104,8 @@ pub struct SelectorModalDom {
     last_empty_vis: bool,
     last_search_all_vis: bool,
     last_empty_msg: SmolStr,
+    last_count_txt: SmolStr,
+    last_quota_warn_txt: SmolStr,
     actions: ActionSink,
     dispatcher: Dispatcher,
 }
@@ -504,6 +509,8 @@ impl SelectorModalDom {
             last_empty_vis: false,
             last_search_all_vis: false,
             last_empty_msg: empty_msg,
+            last_count_txt: SmolStr::new_static(""),
+            last_quota_warn_txt: SmolStr::new_static(""),
             actions: Rc::clone(actions),
             dispatcher: dispatcher.clone(),
         };
@@ -832,7 +839,7 @@ impl SelectorModalDom {
             "widget.market_indices.selector.selection_count",
             &[("current", &cur_s), ("limit", &lim_s)],
         );
-        window.set_text_paint_only(self.count_lbl, cnt_txt);
+        set_text_shape_aware(window, self.count_lbl, &mut self.last_count_txt, cnt_txt);
 
         if let Some(limit) = draft.quota_feedback() {
             let l_s = format_smolstr!("{limit}");
@@ -844,7 +851,12 @@ impl SelectorModalDom {
                 self.quota_warn_lbl,
                 LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
             );
-            window.set_text_paint_only(self.quota_warn_lbl, warn_txt);
+            set_text_shape_aware(
+                window,
+                self.quota_warn_lbl,
+                &mut self.last_quota_warn_txt,
+                warn_txt,
+            );
         } else {
             let _ =
                 window.set_layout_style(self.quota_warn_lbl, LayoutStyle::default().display_none());
@@ -915,7 +927,7 @@ fn mount_rail_slot(
             p.text_muted,
             TextAlign::End,
         ),
-        LayoutStyle::default().flex_shrink(0.0),
+        LayoutStyle::default().width(px(44.0)).flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(count_lbl, true);
 
@@ -1082,7 +1094,7 @@ fn mount_row_slot(
             p.text_muted,
             TextAlign::End,
         ),
-        LayoutStyle::default().flex_shrink(0.0),
+        LayoutStyle::default().width(px(72.0)).flex_shrink(0.0),
     );
     ctx.window.set_pointer_transparent(code_lbl, true);
 

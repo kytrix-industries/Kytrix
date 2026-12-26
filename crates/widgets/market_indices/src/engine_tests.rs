@@ -9,7 +9,9 @@ use kytrix_model::{
 use smol_str::SmolStr;
 
 use crate::{
-    config::{MarketIndicesConfig, SelectedIndexEntry, SortColumn, SortDirection},
+    config::{
+        MarketIndicesConfig, MarketIndicesView, SelectedIndexEntry, SortColumn, SortDirection,
+    },
     engine::{
         CompareToggleResult, DirectionFilter, MarketIndicesEngine, ProjectedRow, SelectorDraft,
         SelectorRail, StatusFilter,
@@ -370,4 +372,78 @@ fn can_skip_project_on_quote_and_recompute_breadth_only_fast_path() {
     assert!(engine.can_skip_project_on_quote());
     engine.cycle_sort(SortColumn::Latest);
     assert!(!engine.can_skip_project_on_quote());
+}
+
+#[test]
+fn set_group_by_category_and_ephemeral_compare_sort_hover_freeze_and_throttle() {
+    let cfg = MarketIndicesConfig {
+        selection: vec![sel("SPX"), sel("NDX"), sel("DJI")],
+        view: MarketIndicesView::Compare,
+        ..Default::default()
+    };
+    let mut engine = MarketIndicesEngine::new(cfg, 10);
+    let _ = engine.set_catalog(sample_catalog());
+
+    assert!(!engine.set_group_by_category(true));
+    assert!(engine.set_group_by_category(false));
+    assert!(!engine.config.group_by_category);
+    assert!(!engine.set_group_by_category(false));
+    assert!(engine.set_group_by_category(true));
+    assert!(engine.config.group_by_category);
+
+    let mut flash = TickFlashTracker::new();
+    engine.ingest_quote(quote("SPX", 5000.0, 1.0, 1_000), 1.0, false, &mut flash);
+    engine.ingest_quote(quote("NDX", 18000.0, -3.0, 1_000), 1.0, false, &mut flash);
+    engine.ingest_quote(quote("DJI", 40000.0, 2.0, 1_000), 1.0, false, &mut flash);
+    engine.recompute_breadth_and_movers(false, 1_000, true);
+
+    assert_eq!(engine.compare_sort(), None);
+    assert_eq!(engine.config.sort, None);
+    fn order_codes(eng: &MarketIndicesEngine) -> Vec<&str> {
+        eng.movers_order()
+            .iter()
+            .map(|&idx| eng.topic(idx).expect("topic").code.as_str())
+            .collect()
+    }
+    assert_eq!(order_codes(&engine), vec!["NDX", "DJI", "SPX"]);
+
+    engine.ingest_quote(quote("SPX", 5200.0, 5.0, 1_100), 1.1, false, &mut flash);
+    engine.recompute_breadth_and_movers(false, 1_100, false);
+    assert_eq!(order_codes(&engine), vec!["NDX", "DJI", "SPX"]);
+
+    engine.set_hover_frozen(true);
+    engine.recompute_breadth_and_movers(false, 2_000, false);
+    assert_eq!(order_codes(&engine), vec!["NDX", "DJI", "SPX"]);
+
+    engine.set_hover_frozen(false);
+    engine.recompute_breadth_and_movers(false, 2_000, false);
+    assert_eq!(order_codes(&engine), vec!["SPX", "NDX", "DJI"]);
+
+    let desc = engine
+        .cycle_compare_sort(SortColumn::ChangePct)
+        .expect("desc");
+    assert_eq!(desc.direction, SortDirection::Desc);
+    assert_eq!(engine.config.sort, None);
+    engine.recompute_breadth_and_movers(false, 2_100, false);
+    assert_eq!(order_codes(&engine), vec!["SPX", "DJI", "NDX"]);
+
+    engine.ingest_quote(quote("NDX", 19000.0, 6.0, 2_200), 2.2, false, &mut flash);
+    engine.set_hover_frozen(true);
+    engine.recompute_breadth_and_movers(false, 3_000, false);
+    assert_eq!(order_codes(&engine), vec!["SPX", "DJI", "NDX"]);
+
+    engine.set_hover_frozen(false);
+    engine.recompute_breadth_and_movers(false, 3_000, false);
+    assert_eq!(order_codes(&engine), vec!["NDX", "SPX", "DJI"]);
+
+    let asc = engine
+        .cycle_compare_sort(SortColumn::ChangePct)
+        .expect("asc");
+    assert_eq!(asc.direction, SortDirection::Asc);
+    engine.recompute_breadth_and_movers(false, 3_100, false);
+    assert_eq!(order_codes(&engine), vec!["DJI", "SPX", "NDX"]);
+
+    assert!(engine.cycle_compare_sort(SortColumn::ChangePct).is_none());
+    engine.recompute_breadth_and_movers(false, 3_200, false);
+    assert_eq!(order_codes(&engine), vec!["NDX", "SPX", "DJI"]);
 }

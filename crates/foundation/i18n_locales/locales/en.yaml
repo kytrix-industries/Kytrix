@@ -1516,6 +1516,7 @@ widget:
       updated_at: Updated
     sparkline: Intraday
     table: Table
+    ungrouped: Flat list
     updated_at: Updated
   market_trades:
     aggregate_short: Agg

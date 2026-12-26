@@ -1,3 +1,4 @@
+mod adversarial_probes;
 mod chrome_and_views;
 mod drag_and_reorder;
 mod fixtures;

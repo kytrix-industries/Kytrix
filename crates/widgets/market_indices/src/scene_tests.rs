@@ -1,3 +1,4 @@
+use ahash::AHashMap;
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
     LocalizedLabel, MarketIndexAssetClass, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
@@ -6,7 +7,7 @@ use kytrix_model::domains::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::ChartContent,
+    chart::{ChartContent, ChartLayer},
     finance::plot_frame::PlotRect,
     math::{LogicalPoint, LogicalSize, px},
     theme::{MarketColorScheme, Theme},
@@ -17,9 +18,9 @@ use crate::{
     model::{ComputedQuote, IntradayBuffer, QuotaStatus, ResolvedSession, TopicIdx, TopicRecord},
     scene::{
         ComparePlotData, CompareSeriesInput, CompareYAxisMode, InspectorPlotData, SparklineCache,
-        SparklineSlot, build_compare_base, build_compare_base_into, build_compare_hover,
-        build_inspector_base, build_inspector_base_into, build_inspector_hover,
-        solve_compare_y_axes,
+        SparklineSlot, UnitSparkSnapshot, batch_from_unit_snapshots, build_compare_base,
+        build_compare_base_into, build_compare_hover, build_inspector_base,
+        build_inspector_base_into, build_inspector_hover, solve_compare_y_axes,
     },
 };
 
@@ -116,6 +117,78 @@ fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
     );
     assert_eq!(cache.resamples_total(), 1);
     assert_eq!(cache.cache_hits_total(), 1);
+
+    let slot_wide_resize = [SparklineSlot {
+        topic: TopicIdx(0),
+        chart_origin: LogicalPoint::new(px(12.0), px(70.0)),
+        chart_size: LogicalSize::new(px(220.0), px(40.0)),
+        range_origin: None,
+        range_size: None,
+    }];
+    cache.build_viewport_batch_into(
+        &topics,
+        &slot_wide_resize,
+        &theme.palette,
+        MarketColorScheme::International,
+        &mut content,
+    );
+    assert_eq!(cache.resamples_total(), 1);
+    assert_eq!(cache.cache_hits_total(), 2);
+
+    let mut snaps: AHashMap<TopicIdx, UnitSparkSnapshot> = AHashMap::new();
+    cache.sync_unit_snapshots(&[TopicIdx(0)], &mut snaps);
+    let snap = snaps.get(&TopicIdx(0)).expect("unit snapshot");
+    assert_eq!(snap.unit_pts.len(), 4);
+    assert!(snap.positive);
+    let ptr_before = snap.unit_pts.as_ptr();
+    cache.sync_unit_snapshots(&[TopicIdx(0)], &mut snaps);
+    assert_eq!(
+        snaps
+            .get(&TopicIdx(0))
+            .expect("unchanged")
+            .unit_pts
+            .as_ptr(),
+        ptr_before
+    );
+    let snap = snaps.get(&TopicIdx(0)).expect("unit snapshot");
+
+    let mut relayout_chart = ChartContent::new();
+    let relayout_slots = [(
+        LogicalPoint::new(px(20.0), px(30.0)),
+        LogicalSize::new(px(180.0), px(28.0)),
+        snap,
+    )];
+    batch_from_unit_snapshots(&relayout_slots, &theme.palette, &mut relayout_chart);
+    let polyline = relayout_chart
+        .layers
+        .iter()
+        .find_map(|layer| match layer {
+            ChartLayer::Polyline(line) => Some(line),
+            _ => None,
+        })
+        .expect("polyline layer");
+    assert_eq!(polyline.points.len(), 4);
+    assert!((polyline.points[0].x.0 - 20.0).abs() < 1e-4);
+    assert!((polyline.points[3].x.0 - 200.0).abs() < 1e-4);
+    for pt in &polyline.points {
+        assert!(pt.y.0 >= 32.0 - 1e-4 && pt.y.0 <= 56.0 + 1e-4);
+    }
+
+    let slot_compact = [SparklineSlot {
+        topic: TopicIdx(0),
+        chart_origin: LogicalPoint::new(px(10.0), px(64.0)),
+        chart_size: LogicalSize::new(px(80.0), px(28.0)),
+        range_origin: None,
+        range_size: None,
+    }];
+    cache.build_viewport_batch_into(
+        &topics,
+        &slot_compact,
+        &theme.palette,
+        MarketColorScheme::International,
+        &mut content,
+    );
+    assert_eq!(cache.resamples_total(), 2);
 }
 
 #[test]

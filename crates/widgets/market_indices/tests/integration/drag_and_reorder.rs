@@ -11,6 +11,7 @@ use widget_market_indices::{
     clock::ManualMarketIndicesClock,
     config::{MarketIndicesConfig, MarketIndicesView, SortColumn},
     engine::ProjectedRow,
+    view::{table::TableViewDom, text_sync::effective_height},
 };
 
 use crate::fixtures::{
@@ -27,18 +28,21 @@ fn table_row_screen_y(
     let w = widget_ref(h, pane_id);
     let slot_r = h.rect_of(w.root_view().table().table_slot());
     let scroll_px = w.root_view().table_scroll_px();
+    let dpr = h.window().scale().value().max(1.0);
+    let eff_cat_h = effective_height(TableViewDom::CAT_HEADER_H_PX, dpr);
+    let eff_row_h = effective_height(TableViewDom::ROW_H_PX, dpr);
     let mut y = 0.0_f32;
     for prow in &w.engine().projection().rows {
         match *prow {
-            ProjectedRow::CategoryHeader { .. } => y += 26.0,
+            ProjectedRow::CategoryHeader { .. } => y += eff_cat_h,
             ProjectedRow::Item { topic, .. } => {
                 if w.engine()
                     .topic(topic)
                     .is_some_and(|t| t.code == target_code)
                 {
-                    return slot_r.origin.y.value() + y - scroll_px + 17.0;
+                    return slot_r.origin.y.value() + y - scroll_px + eff_row_h * 0.5;
                 }
-                y += 34.0;
+                y += eff_row_h;
             }
         }
     }

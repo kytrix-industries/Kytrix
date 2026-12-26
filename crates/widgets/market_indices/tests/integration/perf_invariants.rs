@@ -1,21 +1,26 @@
 use std::{sync::Arc, time::Duration};
 
-use kytrix_model::{domains::MarketIndexQuote, memory::InMemoryKytrixHub};
+use kytrix_model::{
+    domains::{MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote},
+    memory::InMemoryKytrixHub,
+};
 use smol_str::SmolStr;
 use ui::{
     event::{InputKind, KeyCode, Modifiers, PointerButton},
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
 };
 use widget::headless::harness::WidgetHarness;
 use widget_market_indices::{
     clock::ManualMarketIndicesClock,
     config::{HeatmapSizing, MarketIndicesConfig, MarketIndicesView},
+    view::{table::TableViewDom, text_sync::effective_height},
 };
 
 use crate::fixtures::{
-    DEFAULT_NOW_MS, build_custom_calendar_state, entitled_session, large_catalog, make_harness,
-    make_intraday, make_quote, sample_catalog, seed_sample_quotes, selection_from_catalog,
-    switch_view, wait_catalog_ready, wait_quote_ready, widget_ref,
+    DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, entitled_session,
+    find_visible_node_by_a11y_in, is_descendant, large_catalog, make_harness, make_intraday,
+    make_quote, sample_catalog, seed_sample_quotes, selection_from_catalog, switch_view, ts,
+    wait_catalog_ready, wait_quote_ready, widget_ref,
 };
 
 fn build_64_harness(
@@ -457,7 +462,8 @@ fn inv_16_grid_scroll_zero_sparkline_resamples() {
 fn inv_17_table_drag_move_motion_only_zero_layout() {
     let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
     let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
-    let row_y = slot_r.origin.y.value() + 26.0 + 17.0;
+    let row_y =
+        slot_r.origin.y.value() + TableViewDom::CAT_HEADER_H_PX + TableViewDom::ROW_H_PX * 0.5;
     h.hover(slot_r.origin.x.value() + 140.0, row_y);
     h.pump_until_idle(40);
     let handle_r = h.rect_of(
@@ -482,14 +488,17 @@ fn inv_17_table_drag_move_motion_only_zero_layout() {
     h.headless.inject_input(
         h.win,
         InputKind::PointerMove {
-            position: LogicalPoint::new(start.x, px(row_y + 34.0)),
+            position: LogicalPoint::new(start.x, px(row_y + TableViewDom::ROW_H_PX)),
             modifiers: Modifiers::empty(),
         },
     );
     let _ = h.pump_frame(16.6);
 
     for step in 0..8 {
-        let pos = LogicalPoint::new(start.x, px(row_y + 34.0 + (step % 2) as f32 * 4.0));
+        let pos = LogicalPoint::new(
+            start.x,
+            px(row_y + TableViewDom::ROW_H_PX + (step % 2) as f32 * 4.0),
+        );
         h.headless.inject_input(
             h.win,
             InputKind::PointerMove {
@@ -509,7 +518,8 @@ fn inv_17_table_drag_move_motion_only_zero_layout() {
 fn inv_18_table_drag_move_zero_node_churn_zero_batch_rebuilds() {
     let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
     let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
-    let row_y = slot_r.origin.y.value() + 26.0 + 17.0;
+    let row_y =
+        slot_r.origin.y.value() + TableViewDom::CAT_HEADER_H_PX + TableViewDom::ROW_H_PX * 0.5;
     h.hover(slot_r.origin.x.value() + 140.0, row_y);
     h.pump_until_idle(40);
     let handle_r = h.rect_of(
@@ -534,7 +544,7 @@ fn inv_18_table_drag_move_zero_node_churn_zero_batch_rebuilds() {
     h.headless.inject_input(
         h.win,
         InputKind::PointerMove {
-            position: LogicalPoint::new(start.x, px(row_y + 34.0)),
+            position: LogicalPoint::new(start.x, px(row_y + TableViewDom::ROW_H_PX)),
             modifiers: Modifiers::empty(),
         },
     );
@@ -543,7 +553,10 @@ fn inv_18_table_drag_move_zero_node_churn_zero_batch_rebuilds() {
     let base_nodes = h.dom_nodes().len();
     let rebuilds_before = h.headless.batch_rebuilds(h.win);
     for step in 0..8 {
-        let pos = LogicalPoint::new(start.x, px(row_y + 34.0 + (step % 2) as f32 * 4.0));
+        let pos = LogicalPoint::new(
+            start.x,
+            px(row_y + TableViewDom::ROW_H_PX + (step % 2) as f32 * 4.0),
+        );
         h.headless.inject_input(
             h.win,
             InputKind::PointerMove {
@@ -1123,4 +1136,275 @@ fn inv_34_table_tick_flash_motion_only_zero_batch_rebuilds() {
     }
     assert!(anim_frames > 0);
     assert_eq!(h.headless.batch_rebuilds(h.win), rebuilds_before);
+}
+
+#[test]
+fn inv_35_grid_resize_sweep_zero_node_churn_zero_overlap() {
+    let (mut h, _, _, _) = build_64_harness(MarketIndicesView::Grid, (1920.0, 1080.0));
+    h.pump_until_idle(60);
+    let base_nodes = h.dom_nodes().len();
+    for &(w, ht) in &[
+        (1280.0, 800.0),
+        (920.0, 640.0),
+        (640.0, 480.0),
+        (420.0, 480.0),
+        (640.0, 480.0),
+        (920.0, 640.0),
+        (1280.0, 800.0),
+        (1920.0, 1080.0),
+    ] {
+        h.resize(w, ht);
+        h.pump_until_idle(40);
+        assert_eq!(h.dom_nodes().len(), base_nodes, "churn at {w}x{ht}");
+        assert_no_overlap(&h);
+    }
+}
+
+#[test]
+fn inv_36_inspector_live_quote_tick_preserves_hover_zero_base_rebuild() {
+    let (mut h, pane_id, hub, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 720.0));
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let card_r = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(2)
+        .expect("card 2");
+    h.click(
+        vp_r.origin.x.value() + card_r.origin.x.value() + card_r.size.width.value() * 0.5,
+        vp_r.origin.y.value() + card_r.origin.y.value() + card_r.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(60);
+
+    let (plot_r, overlay_node, builds_0) = {
+        let body = widget_ref(&h, &pane_id)
+            .root_view()
+            .inspector()
+            .active_body()
+            .expect("body");
+        (
+            h.rect_of(body.plot_box_node()),
+            body.overlay_chart_node(),
+            body.base_build_count(),
+        )
+    };
+    h.hover(
+        plot_r.origin.x.value() + plot_r.size.width.value() * 0.5,
+        plot_r.origin.y.value() + plot_r.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(20);
+    assert!(
+        h.window()
+            .chart_content(overlay_node)
+            .is_some_and(|c| !c.layers.is_empty())
+    );
+
+    let inspected_code = widget_ref(&h, &pane_id)
+        .inspected_topic()
+        .and_then(|t| widget_ref(&h, &pane_id).engine().topic(t))
+        .expect("inspected topic")
+        .code
+        .clone();
+    let other_code = if inspected_code == "IDX0002" {
+        "IDX0004"
+    } else {
+        "IDX0002"
+    };
+
+    let base_nodes = h.dom_nodes().len();
+    let inspected_quote = widget_ref(&h, &pane_id)
+        .engine()
+        .topic_by_code(&inspected_code)
+        .and_then(|t| t.quote)
+        .expect("inspected quote");
+    for seq in 1..=10_i64 {
+        push_small_tick(&hub, other_code, 1020.0, seq);
+        hub.publish_market_index_quote(MarketIndexQuote {
+            code: inspected_code.clone(),
+            last_price: inspected_quote.last_price,
+            open_price: inspected_quote.open_price,
+            high_price: inspected_quote.high_price,
+            low_price: inspected_quote.low_price,
+            prev_close_price: inspected_quote.prev_close_price,
+            change_pct: inspected_quote.change_pct,
+            is_trading: true,
+            timestamp_ms: ts(DEFAULT_NOW_MS + seq * 1_000),
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        let body = widget_ref(&h, &pane_id)
+            .root_view()
+            .inspector()
+            .active_body()
+            .expect("body");
+        assert_eq!(body.base_build_count(), builds_0);
+        assert!(
+            h.window()
+                .chart_content(overlay_node)
+                .is_some_and(|c| !c.layers.is_empty())
+        );
+    }
+
+    for step in 1..=6_i64 {
+        let ts_ms = DEFAULT_NOW_MS + 60_000 * step;
+        let price = inspected_quote.last_price + step as f64 * 2.0;
+        hub.publish_market_index_quote(make_quote(
+            &inspected_code,
+            price,
+            inspected_quote.prev_close_price,
+            true,
+            ts_ms,
+        ));
+        hub.publish_market_index_intraday(MarketIndexIntradaySeries {
+            code: inspected_code.clone(),
+            prev_close_price: inspected_quote.prev_close_price,
+            is_previous_session: false,
+            points: {
+                let mut pts = make_intraday(
+                    &inspected_code,
+                    inspected_quote.prev_close_price,
+                    DEFAULT_NOW_MS - 40 * 120_000,
+                    40,
+                    ((price - inspected_quote.prev_close_price) / inspected_quote.prev_close_price)
+                        * 100.0,
+                    false,
+                )
+                .points;
+                pts.push(MarketIndexIntradayPoint {
+                    timestamp_ms: ts(ts_ms),
+                    price,
+                });
+                pts
+            },
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        h.pump_frames(3, 16.6);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        assert!(
+            h.window()
+                .chart_content(overlay_node)
+                .is_some_and(|c| !c.layers.is_empty())
+        );
+    }
+    assert!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .inspector()
+            .active_body()
+            .expect("body")
+            .base_build_count()
+            > builds_0
+    );
+}
+
+#[test]
+fn inv_37_table_125pct_dpi_scroll_zero_layout_drift() {
+    let (mut h, pane_id, _, _) = build_256_harness(MarketIndicesView::Table);
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(1100.0), px(720.0)),
+        ScaleFactor::new(1.25),
+    );
+    h.pump_until_idle(60);
+
+    let slot = widget_ref(&h, &pane_id).root_view().table().table_slot();
+    let slot_r = h.rect_of(slot);
+    let cx = slot_r.origin.x.value() + slot_r.size.width.value() * 0.5;
+    let cy = slot_r.origin.y.value() + slot_r.size.height.value() * 0.5;
+    for _ in 0..6 {
+        h.wheel_px(cx, cy, 0.0, 200.0, Modifiers::empty());
+    }
+    for _ in 0..6 {
+        h.wheel_px(cx, cy, 0.0, -200.0, Modifiers::empty());
+    }
+    h.pump_until_idle(60);
+
+    let base_nodes = h.dom_nodes().len();
+    let resamples_before = widget_ref(&h, &pane_id).scene().resamples_total();
+    for i in 0..8 {
+        let dy = if i < 4 { 140.0 } else { -140.0 };
+        h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+    assert_eq!(
+        widget_ref(&h, &pane_id).scene().resamples_total(),
+        resamples_before
+    );
+
+    let eff_row_h = effective_height(TableViewDom::ROW_H_PX, 1.25);
+    let nodes = h.dom_nodes();
+    let item_rows: Vec<_> = nodes
+        .iter()
+        .filter(|n| {
+            n.visible
+                && n.width > 200.0
+                && (n.height - eff_row_h).abs() <= 1.5
+                && is_descendant(h.window(), n.id, slot)
+                && n.a11y_role == Some(accesskit::Role::Row)
+        })
+        .collect();
+    assert!(item_rows.len() >= 4);
+    for row in &item_rows {
+        let vr = h.visual_rect_of(row.id);
+        assert!((vr.size.height.value() - eff_row_h).abs() <= 0.5);
+        let row_cy = vr.origin.y.value() + vr.size.height.value() * 0.5;
+        for n in nodes.iter().filter(|n| {
+            n.visible
+                && n.width > 1.0
+                && n.height > 1.0
+                && is_descendant(h.window(), n.id, row.id)
+                && n.text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with('+') || t.starts_with('-') || t.contains(','))
+        }) {
+            let nr = h.visual_rect_of(n.id);
+            let n_cy = nr.origin.y.value() + nr.size.height.value() * 0.5;
+            assert!((n_cy - row_cy).abs() <= 1.0);
+        }
+    }
+}
+
+#[test]
+fn inv_38_compare_movers_table_live_tick_zero_layout_zero_churn() {
+    let (mut h, pane_id, hub, _) = build_64_harness(MarketIndicesView::Compare, (1100.0, 720.0));
+    h.pump_until_idle(60);
+
+    let hdr_node = widget_ref(&h, &pane_id)
+        .root_view()
+        .compare()
+        .movers_header_row_node();
+    let latest_hdr =
+        find_visible_node_by_a11y_in(&h, hdr_node, accesskit::Role::ColumnHeader, "Latest")
+            .expect("Latest header");
+    h.click_node(latest_hdr);
+    h.pump_until_idle(60);
+
+    let base_nodes = h.dom_nodes().len();
+    for seq in 1..=10 {
+        push_small_tick(&hub, "IDX0002", 1020.0, seq);
+        std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+
+    let movers_vp = h.rect_of(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .compare()
+            .movers_viewport_node(),
+    );
+    h.hover(
+        movers_vp.origin.x.value() + 120.0,
+        movers_vp.origin.y.value() + 18.0,
+    );
+    h.pump_frames(4, 16.6);
+    for seq in 11..=15 {
+        push_small_tick(&hub, "IDX0002", 1020.0, seq);
+        std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
 }

@@ -4,7 +4,7 @@ use std::{
 };
 
 use i18n::locale::Locale;
-use kytrix_model::domains::MarketIndexAssetClass;
+use kytrix_model::{calendar::MarketSessionKind, domains::MarketIndexAssetClass};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -14,31 +14,42 @@ use ui::{
     color::Color,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle},
+        feedback::{Badge, BadgeHandle, BadgeTone},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
     },
     event::{KeyCode, PointerButton},
     finance::plot_frame::PlotRect,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        surface::EmptyState,
+    },
     math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, ThemeConfig},
+    theme::{ControlSize, IconSize, MarketColorScheme, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
 
 use crate::{
-    config::{CompareAxis, MAX_COMPARE_TOPICS},
+    config::{CompareAxis, MAX_COMPARE_TOPICS, SortColumn, SortDirection, TableSort},
     engine::MarketIndicesEngine,
-    format::{format_compare_value, format_price},
-    model::{MoveDirection, TopicIdx},
+    format::{
+        format_change_pct, format_compare_value, format_price, format_session_state,
+        format_signed_change,
+    },
+    model::{MoveDirection, TopicIdx, session_badge_tone},
     scene::{
         ComparePlotData, CompareSeriesInput, CompareYAxisMode, build_compare_base_into,
         build_compare_hover,
     },
-    view::actions::{ActionSink, ViewAction, push_action},
+    view::{
+        actions::{ActionSink, ViewAction, push_action},
+        text_sync::effective_height,
+    },
 };
 
 const CHART_CARD_H_PX: f32 = 200.0;
@@ -46,7 +57,102 @@ const Y_AXIS_W_PX: f32 = 56.0;
 const X_AXIS_H_PX: f32 = 18.0;
 const Y_TICK_POOL: usize = 9;
 const X_TICK_POOL: usize = 3;
-const MOVER_ROW_H_PX: f32 = 30.0;
+const HEADER_H_PX: f32 = 28.0;
+pub const MOVER_ROW_H_PX: f32 = 36.0;
+const CELL_EDGE_INSET_PX: f32 = 2.0;
+const ROW_PAD_X_PX: f32 = 8.0;
+const COL_GAP_PX: f32 = 6.0;
+const SWATCH_COL_W_PX: f32 = 14.0;
+const PCT_COL_W_PX: f32 = 72.0;
+const STATUS_COL_W_PX: f32 = 90.0;
+const INSPECT_COL_W_PX: f32 = 28.0;
+const CHANGE_COL_MIN_W_PX: f32 = 500.0;
+const STATUS_COL_MIN_W_PX: f32 = 620.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompareWidthTier {
+    Compact,
+    Medium,
+    Wide,
+}
+
+impl CompareWidthTier {
+    fn from_width(w: f32) -> Self {
+        if w >= STATUS_COL_MIN_W_PX {
+            Self::Wide
+        } else if w >= CHANGE_COL_MIN_W_PX {
+            Self::Medium
+        } else {
+            Self::Compact
+        }
+    }
+
+    const fn shows_column(self, col: CompareMoversColumn) -> bool {
+        match col {
+            CompareMoversColumn::Swatch
+            | CompareMoversColumn::Index
+            | CompareMoversColumn::Latest
+            | CompareMoversColumn::ChangePct
+            | CompareMoversColumn::Inspect => true,
+            CompareMoversColumn::Change => !matches!(self, Self::Compact),
+            CompareMoversColumn::Status => matches!(self, Self::Wide),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum CompareMoversColumn {
+    Swatch = 0,
+    Index = 1,
+    Latest = 2,
+    ChangePct = 3,
+    Change = 4,
+    Status = 5,
+    Inspect = 6,
+}
+
+impl CompareMoversColumn {
+    const ALL: [Self; 7] = [
+        Self::Swatch,
+        Self::Index,
+        Self::Latest,
+        Self::ChangePct,
+        Self::Change,
+        Self::Status,
+        Self::Inspect,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn sort_column(self) -> Option<SortColumn> {
+        match self {
+            Self::Index => Some(SortColumn::Name),
+            Self::Latest => Some(SortColumn::Latest),
+            Self::ChangePct => Some(SortColumn::ChangePct),
+            Self::Change => Some(SortColumn::Change),
+            Self::Status => Some(SortColumn::Status),
+            Self::Swatch | Self::Inspect => None,
+        }
+    }
+
+    const fn is_right_aligned(self) -> bool {
+        matches!(self, Self::Latest | Self::ChangePct | Self::Change)
+    }
+
+    const fn header_key(self) -> Option<&'static str> {
+        match self {
+            Self::Swatch | Self::Inspect => None,
+            Self::Index => Some("widget.market_indices.index"),
+            Self::Latest => Some("widget.market_indices.latest"),
+            Self::ChangePct => Some("widget.market_indices.change_percent"),
+            Self::Change => Some("widget.market_indices.change"),
+            Self::Status => Some("widget.market_indices.sort.status"),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct CompareBaseSig {
@@ -71,22 +177,44 @@ struct CompareChipSlot {
     last_color: Option<Color>,
 }
 
+struct CompareHeaderColDom {
+    col: CompareMoversColumn,
+    root: NodeId,
+    label: Option<NodeId>,
+    sort_icon: Option<NodeId>,
+    last_text: SmolStr,
+    last_sort: Option<SortDirection>,
+}
+
 struct MoverRowSlot {
     root: NodeId,
+    cells: [NodeId; 7],
     dot: NodeId,
     name_lbl: NodeId,
     code_lbl: NodeId,
-    price_lbl: NodeId,
-    move_lbl: NodeId,
+    latest_lbl: NodeId,
+    pct_lbl: NodeId,
+    change_lbl: NodeId,
+    status_badge: BadgeHandle,
     inspect_btn: ButtonHandle,
     bound_topic: Rc<Cell<Option<TopicIdx>>>,
     hidden: bool,
+    last_eff_h: f32,
+    last_tier: Option<CompareWidthTier>,
+    last_tier_quote: Option<CompareWidthTier>,
     last_name: SmolStr,
     last_code: SmolStr,
-    last_price: SmolStr,
-    last_move: SmolStr,
-    last_move_col: Option<Color>,
+    last_latest: SmolStr,
+    last_pct: SmolStr,
+    last_change: SmolStr,
+    last_price_color: Option<Color>,
+    last_pct_color: Option<Color>,
+    last_change_color: Option<Color>,
     last_dot_col: Option<Color>,
+    last_session: Option<(MarketSessionKind, Locale)>,
+    last_quote_ver: u64,
+    last_scheme: Option<MarketColorScheme>,
+    last_is_zh: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +227,7 @@ pub struct CompareViewDom {
     root: NodeId,
     chips_row: NodeId,
     chips: Vec<CompareChipSlot>,
+    chart_card: NodeId,
     chart_title_lbl: NodeId,
     baseline_lbl: NodeId,
     hover_readout_lbl: NodeId,
@@ -114,13 +243,25 @@ pub struct CompareViewDom {
     right_y_ticks: [NodeId; Y_TICK_POOL],
     x_axis_div: NodeId,
     x_ticks: [NodeId; X_TICK_POOL],
-    movers_header_lbl: NodeId,
+    section_divider: NodeId,
+    movers_section: NodeId,
+    movers_header_row: NodeId,
+    movers_header_cols: Vec<CompareHeaderColDom>,
+    movers_header_divider: NodeId,
     movers_viewport: NodeId,
     movers_rows_layer: NodeId,
     movers_empty_wrap: NodeId,
     movers_empty_title: NodeId,
     movers_scrollbar: OverlayScrollbarHandle,
     mover_slots: Vec<MoverRowSlot>,
+    hovered_mover_topic: Rc<Cell<Option<TopicIdx>>>,
+    width_tier: CompareWidthTier,
+    last_header_sort: Option<TableSort>,
+    last_header_locale: Option<Locale>,
+    last_dpr: f32,
+    last_sb_vp_h: f32,
+    last_sb_content_h: f32,
+    last_sb_scroll_px: f32,
     plot_data: ComparePlotData,
     has_plot_data: bool,
     base_chart_content: ChartContent,
@@ -128,6 +269,7 @@ pub struct CompareViewDom {
     base_chart_version: u64,
     hover_chart_version: u64,
     last_base_sig: Option<CompareBaseSig>,
+    last_plotted_topics: Vec<TopicIdx>,
     base_build_count: u64,
     last_hover_x: Option<f32>,
     last_readout_txt: SmolStr,
@@ -157,6 +299,7 @@ impl CompareViewDom {
     ) -> Self {
         let p = ctx.theme.palette;
         let sp = ctx.theme.spacing;
+        let dpr = current_dpr(ctx.window);
 
         let root = ctx.mount_box(
             parent,
@@ -164,8 +307,6 @@ impl CompareViewDom {
                 .column()
                 .fill()
                 .min_size(px(0.0), px(0.0))
-                .padding(LogicalEdges::all(sp.sm))
-                .gap(px(0.0), sp.sm)
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -176,6 +317,7 @@ impl CompareViewDom {
                 .row()
                 .wrap()
                 .width_percent(1.0)
+                .padding(LogicalEdges::xy(sp.sm, sp.xs))
                 .align_center()
                 .gap(sp.xs, sp.xs)
                 .flex_shrink(0.0),
@@ -197,17 +339,17 @@ impl CompareViewDom {
             ));
         }
 
-        let chart_card = ctx.mount_surface(
+        let chart_card = ctx.mount_box(
             root,
-            SurfaceRole::SectionCard,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .height(px(CHART_CARD_H_PX))
-                .padding(LogicalEdges::all(sp.sm))
+                .padding(LogicalEdges::xy(sp.sm, sp.xs))
                 .gap(px(0.0), sp.xs)
                 .flex_shrink(0.0)
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
 
         let chart_hdr = ctx.mount_box(
@@ -430,20 +572,64 @@ impl CompareViewDom {
             }
         });
 
-        let movers_header_lbl = ctx.mount_text_styled(
+        let section_divider = ctx.mount_box(
             root,
-            lang.text("widget.market_indices.compare_movers_title"),
-            single_line_style(
-                &ctx.theme,
-                TextRole::SectionTitle,
-                p.text_secondary,
-                TextAlign::Start,
-            ),
-            LayoutStyle::default().flex_shrink(0.0),
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
+        );
+        ctx.window.set_pointer_transparent(section_divider, true);
+        ctx.set_a11y_hidden(section_divider, true);
+
+        let movers_section = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
         );
 
+        let initial_tier = CompareWidthTier::from_width(ctx.window.viewport().width.0);
+        let movers_header_row = ctx.mount_box(
+            movers_section,
+            row_bar_layout(HEADER_H_PX),
+            VisualStyle::default(),
+        );
+        ctx.set_a11y(movers_header_row, accesskit::Role::Row, "header", None);
+
+        let mut movers_header_cols = Vec::with_capacity(CompareMoversColumn::ALL.len());
+        for col in CompareMoversColumn::ALL {
+            movers_header_cols.push(mount_header_col(
+                ctx,
+                movers_header_row,
+                col,
+                initial_tier,
+                lang,
+                actions,
+                dispatcher,
+            ));
+        }
+
+        let movers_header_divider = ctx.mount_box(
+            movers_section,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(1.0))
+                .flex_shrink(0.0),
+            VisualStyle::default().with_background(p.divider),
+        );
+        ctx.window
+            .set_pointer_transparent(movers_header_divider, true);
+        ctx.set_a11y_hidden(movers_header_divider, true);
+
         let movers_viewport = ctx.mount_box(
-            root,
+            movers_section,
             LayoutStyle::default()
                 .relative()
                 .width_percent(1.0)
@@ -483,6 +669,7 @@ impl CompareViewDom {
 
         let scroll_px_cell = Rc::new(Cell::new(0.0_f32));
         let max_scroll_cell = Rc::new(Cell::new(0.0_f32));
+        let hovered_mover_topic = Rc::new(Cell::new(None));
 
         let a_sb = Rc::clone(actions);
         let d_sb = dispatcher.clone();
@@ -495,29 +682,70 @@ impl CompareViewDom {
         let d_wh = dispatcher.clone();
         let sp_wh = Rc::clone(&scroll_px_cell);
         let ms_wh = Rc::clone(&max_scroll_cell);
+        let hv_vp = Rc::clone(&hovered_mover_topic);
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let a = Rc::clone(&a_wh);
             let d = d_wh.clone();
             let sp = Rc::clone(&sp_wh);
             let ms = Rc::clone(&ms_wh);
+            let hv = Rc::clone(&hv_vp);
             ctx.window.on_event(movers_viewport, phase, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y.abs() > 0.01
-                {
-                    let next = clamp_f32(sp.get() + delta_y, 0.0, ms.get());
-                    sp.set(next);
-                    push_action(&a, &d, ViewAction::ScrollMoversPx(next));
-                    return Propagation::Stop;
+                match ev.event {
+                    RoutedEvent::Scroll { delta_y, .. }
+                        if delta_y.is_finite() && delta_y.abs() > 0.01 =>
+                    {
+                        let next = clamp_f32(sp.get() + delta_y, 0.0, ms.get());
+                        sp.set(next);
+                        push_action(&a, &d, ViewAction::ScrollMoversPx(next));
+                        return Propagation::Stop;
+                    }
+                    RoutedEvent::PointerLeave
+                        if phase == EventPhase::Target && hv.take().is_some() =>
+                    {
+                        push_action(
+                            &a,
+                            &d,
+                            ViewAction::HoverTopic {
+                                topic: None,
+                                anchor: None,
+                                point: None,
+                                enable_preview: false,
+                            },
+                        );
+                    }
+                    _ => {}
                 }
                 Propagation::Continue
             });
         }
 
+        let last_mv_geom = Rc::new(Cell::new((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)));
+        let a_mv = Rc::clone(actions);
+        let d_mv = dispatcher.clone();
+        ctx.window
+            .on_layout_change(movers_viewport, move |geom, _| {
+                let w = geom.world_rect.size.width.0;
+                let h = geom.world_rect.size.height.0;
+                let pw = geom.physical_rect[2];
+                let ph = geom.physical_rect[3];
+                if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                    let (lw, lh, lpw, lph) = last_mv_geom.get();
+                    if (w - lw).abs() > 0.25
+                        || (h - lh).abs() > 0.25
+                        || (pw - lpw).abs() > 0.5
+                        || (ph - lph).abs() > 0.5
+                    {
+                        last_mv_geom.set((w, h, pw, ph));
+                        push_action(&a_mv, &d_mv, ViewAction::ComparePlotResized);
+                    }
+                }
+            });
+
         Self {
             root,
             chips_row,
             chips,
+            chart_card,
             chart_title_lbl,
             baseline_lbl,
             hover_readout_lbl,
@@ -533,13 +761,25 @@ impl CompareViewDom {
             right_y_ticks,
             x_axis_div,
             x_ticks,
-            movers_header_lbl,
+            section_divider,
+            movers_section,
+            movers_header_row,
+            movers_header_cols,
+            movers_header_divider,
             movers_viewport,
             movers_rows_layer,
             movers_empty_wrap,
             movers_empty_title,
             movers_scrollbar,
             mover_slots: Vec::with_capacity(16),
+            hovered_mover_topic,
+            width_tier: initial_tier,
+            last_header_sort: None,
+            last_header_locale: Some(lang.current()),
+            last_dpr: dpr,
+            last_sb_vp_h: -1.0,
+            last_sb_content_h: -1.0,
+            last_sb_scroll_px: -1.0,
             plot_data: ComparePlotData::default(),
             has_plot_data: false,
             base_chart_content: ChartContent::new(),
@@ -547,6 +787,7 @@ impl CompareViewDom {
             base_chart_version: 0,
             hover_chart_version: 0,
             last_base_sig: None,
+            last_plotted_topics: Vec::with_capacity(MAX_COMPARE_TOPICS),
             base_build_count: 0,
             last_hover_x: None,
             last_readout_txt: SmolStr::new_static(""),
@@ -569,6 +810,26 @@ impl CompareViewDom {
 
     pub const fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn chart_card_node(&self) -> NodeId {
+        self.chart_card
+    }
+
+    pub const fn section_divider_node(&self) -> NodeId {
+        self.section_divider
+    }
+
+    pub const fn movers_section_node(&self) -> NodeId {
+        self.movers_section
+    }
+
+    pub const fn movers_header_row_node(&self) -> NodeId {
+        self.movers_header_row
+    }
+
+    pub const fn movers_header_divider_node(&self) -> NodeId {
+        self.movers_header_divider
     }
 
     pub const fn plot_box_node(&self) -> NodeId {
@@ -605,14 +866,13 @@ impl CompareViewDom {
                 .column()
                 .fill()
                 .min_size(px(0.0), px(0.0))
-                .padding(LogicalEdges::all(px(8.0)))
-                .gap(px(0.0), px(8.0))
                 .overflow_hidden()
         } else {
             LayoutStyle::default().display_none()
         };
         let _ = window.set_layout_style(self.root, lay);
         if !visible {
+            self.hovered_mover_topic.set(None);
             self.clear_hover(window);
         }
     }
@@ -660,6 +920,20 @@ impl CompareViewDom {
             .last_hover_x
             .is_some_and(|prev| (prev - lx).abs() < 0.5)
         {
+            return;
+        }
+        self.apply_hover_at_local_x(window, theme, offset, lx);
+    }
+
+    fn apply_hover_at_local_x(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        offset: UtcOffset,
+        lx: f32,
+    ) {
+        if !self.has_plot_data || !lx.is_finite() {
+            self.clear_hover(window);
             return;
         }
         self.last_hover_x = Some(lx);
@@ -744,6 +1018,7 @@ impl CompareViewDom {
                         .row()
                         .wrap()
                         .width_percent(1.0)
+                        .padding(LogicalEdges::xy(sp.sm, sp.xs))
                         .align_center()
                         .gap(sp.xs, sp.xs)
                         .flex_shrink(0.0)
@@ -772,16 +1047,19 @@ impl CompareViewDom {
         }
 
         let plot_rect_screen = ctx.window.node_screen_rect(self.plot_box);
-        let plot_w = if plot_rect_screen.size.width.0 > 4.0 {
-            plot_rect_screen.size.width.0
-        } else {
-            (ctx.window.viewport().width.0 - 160.0).max(160.0)
-        };
-        let plot_h = if plot_rect_screen.size.height.0 > 4.0 {
-            plot_rect_screen.size.height.0
-        } else {
-            (CHART_CARD_H_PX - 64.0).max(80.0)
-        };
+        let plot_w =
+            if plot_rect_screen.size.width.0.is_finite() && plot_rect_screen.size.width.0 > 4.0 {
+                plot_rect_screen.size.width.0
+            } else {
+                let fw = ctx.window.viewport().width.0 - 160.0;
+                if fw.is_finite() { fw.max(160.0) } else { 160.0 }
+            };
+        let plot_h =
+            if plot_rect_screen.size.height.0.is_finite() && plot_rect_screen.size.height.0 > 4.0 {
+                plot_rect_screen.size.height.0
+            } else {
+                (CHART_CARD_H_PX - 64.0).max(80.0)
+            };
 
         let sig_topics: Vec<(TopicIdx, u64)> = compare_entries
             .iter()
@@ -833,6 +1111,18 @@ impl CompareViewDom {
             }
 
             let has_plot_series = !series_inputs.is_empty();
+            let same_plotted_topics = has_plot_series
+                && self.last_plotted_topics.len() == series_inputs.len()
+                && self
+                    .last_plotted_topics
+                    .iter()
+                    .zip(series_inputs.iter())
+                    .all(|(&a, s)| a == s.topic);
+            self.last_plotted_topics.clear();
+            for s in &series_inputs {
+                self.last_plotted_topics.push(s.topic);
+            }
+
             if self.empty_chart_visible == has_plot_series {
                 self.empty_chart_visible = !has_plot_series;
                 let _ = ctx.window.set_layout_style(
@@ -873,7 +1163,14 @@ impl CompareViewDom {
                     .set_chart(self.base_chart_node, ChartContent::new());
                 self.hide_axis_labels(ctx.window);
             }
-            self.clear_hover(ctx.window);
+            if has_plot_series
+                && same_plotted_topics
+                && let Some(lx) = self.last_hover_x
+            {
+                self.apply_hover_at_local_x(ctx.window, &ctx.theme, opts.offset, lx);
+            } else {
+                self.clear_hover(ctx.window);
+            }
         }
 
         self.sync_movers(ctx, lang, engine, &compare_entries, opts.scroll_px);
@@ -888,20 +1185,60 @@ impl CompareViewDom {
         raw_scroll_px: f32,
     ) {
         let vp_rect = ctx.window.node_screen_rect(self.movers_viewport);
-        let vp_w = if vp_rect.size.width.0 > 1.0 {
+        let vp_w = if vp_rect.size.width.0.is_finite() && vp_rect.size.width.0 > 1.0 {
             vp_rect.size.width.0
         } else {
-            (ctx.window.viewport().width.0 - 16.0).max(200.0)
+            let fw = ctx.window.viewport().width.0;
+            if fw.is_finite() { fw.max(200.0) } else { 200.0 }
         };
-        let vp_h = if vp_rect.size.height.0 > 1.0 {
+        let vp_h = if vp_rect.size.height.0.is_finite() && vp_rect.size.height.0 > 1.0 {
             vp_rect.size.height.0
         } else {
             160.0
         };
         self.movers_vp_size = LogicalSize::new(px(vp_w), px(vp_h));
 
+        let next_tier = CompareWidthTier::from_width(vp_w);
+        if self.width_tier != next_tier {
+            self.width_tier = next_tier;
+            for hcol in &self.movers_header_cols {
+                let _ = ctx
+                    .window
+                    .set_layout_style(hcol.root, header_col_layout(hcol.col, next_tier));
+                ctx.window.set_a11y_hidden(
+                    hcol.root,
+                    matches!(
+                        hcol.col,
+                        CompareMoversColumn::Swatch | CompareMoversColumn::Inspect
+                    ) || !next_tier.shows_column(hcol.col),
+                );
+            }
+            for slot in &mut self.mover_slots {
+                slot.last_tier = Some(next_tier);
+                for col in CompareMoversColumn::ALL {
+                    let _ = ctx
+                        .window
+                        .set_layout_style(slot.cells[col.index()], row_col_layout(col, next_tier));
+                }
+            }
+        }
+
+        let compare_sort = engine.compare_sort();
+        if self.last_header_sort != compare_sort || self.last_header_locale != Some(lang.current())
+        {
+            self.last_header_sort = compare_sort;
+            self.last_header_locale = Some(lang.current());
+            self.sync_headers(ctx.window, &ctx.theme, lang, compare_sort, false);
+        }
+
+        let dpr = current_dpr(ctx.window);
+        let eff_row_h = effective_height(MOVER_ROW_H_PX, dpr);
+        if (dpr - self.last_dpr).abs() > 1e-4 {
+            self.last_dpr = dpr;
+        }
+
         let movers = engine.movers_order();
-        self.total_movers_h = movers.len() as f32 * MOVER_ROW_H_PX;
+        self.total_movers_h = movers.len() as f32 * eff_row_h;
         let max_scroll = (self.total_movers_h - vp_h).max(0.0);
         let scroll_px = clamp_f32(raw_scroll_px, 0.0, max_scroll);
         self.scroll_px_cell.set(scroll_px);
@@ -925,8 +1262,7 @@ impl CompareViewDom {
             for slot in &mut self.mover_slots {
                 hide_mover_slot(ctx.window, slot);
             }
-            self.movers_scrollbar
-                .sync(ctx.window, vp_h, self.total_movers_h, scroll_px);
+            self.sync_scrollbar_if_needed(ctx.window, vp_h, scroll_px);
             return;
         } else if self.movers_empty_visible {
             self.movers_empty_visible = false;
@@ -936,11 +1272,11 @@ impl CompareViewDom {
             );
         }
 
-        let first_idx = ((scroll_px / MOVER_ROW_H_PX).floor() as usize).min(movers.len());
-        let visible_rows = (vp_h / MOVER_ROW_H_PX).ceil() as usize + 1;
+        let first_idx = ((scroll_px / eff_row_h).floor() as usize).min(movers.len());
+        let visible_rows = (vp_h / eff_row_h).ceil() as usize + 1;
         let last_idx = (first_idx + visible_rows).min(movers.len());
         let needed = last_idx.saturating_sub(first_idx);
-        let sub_y = -(scroll_px - first_idx as f32 * MOVER_ROW_H_PX);
+        let sub_y = -(scroll_px - first_idx as f32 * eff_row_h);
         if (self.last_movers_sub_y - sub_y).abs() > 0.05 {
             self.last_movers_sub_y = sub_y;
             ctx.window
@@ -952,6 +1288,9 @@ impl CompareViewDom {
                 ctx,
                 lang,
                 self.movers_rows_layer,
+                self.width_tier,
+                eff_row_h,
+                &self.hovered_mover_topic,
                 &self.actions,
                 &self.dispatcher,
             );
@@ -974,14 +1313,90 @@ impl CompareViewDom {
                 slot,
                 topic,
                 series_color,
+                self.width_tier,
+                eff_row_h,
             );
         }
         for slot in &mut self.mover_slots[needed..] {
             hide_mover_slot(ctx.window, slot);
         }
 
-        self.movers_scrollbar
-            .sync(ctx.window, vp_h, self.total_movers_h, scroll_px);
+        self.sync_scrollbar_if_needed(ctx.window, vp_h, scroll_px);
+    }
+
+    fn sync_scrollbar_if_needed(&mut self, window: &mut Window, vp_h: f32, scroll_px: f32) {
+        if (self.last_sb_vp_h - vp_h).abs() > 0.1
+            || (self.last_sb_content_h - self.total_movers_h).abs() > 0.1
+            || (self.last_sb_scroll_px - scroll_px).abs() > 0.1
+        {
+            self.last_sb_vp_h = vp_h;
+            self.last_sb_content_h = self.total_movers_h;
+            self.last_sb_scroll_px = scroll_px;
+            self.movers_scrollbar
+                .sync(window, vp_h, self.total_movers_h, scroll_px);
+        }
+    }
+
+    fn sync_headers(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        sort: Option<TableSort>,
+        force: bool,
+    ) {
+        for hcol in &mut self.movers_header_cols {
+            let Some(key) = hcol.col.header_key() else {
+                continue;
+            };
+            let text = lang.text(key);
+            let active_dir = sort
+                .filter(|s| hcol.col.sort_column() == Some(s.column))
+                .map(|s| s.direction);
+            let text_changed = force || hcol.last_text != text;
+            let sort_changed = force || hcol.last_sort != active_dir;
+
+            if text_changed || sort_changed {
+                hcol.last_text = text.clone();
+                hcol.last_sort = active_dir;
+                let fg = if active_dir.is_some() {
+                    theme.palette.text_primary
+                } else {
+                    theme.palette.text_muted
+                };
+                if let Some(lbl) = hcol.label {
+                    if text_changed {
+                        let align = header_text_align(hcol.col);
+                        window.set_text_content(
+                            lbl,
+                            TextContent::styled(text.clone(), header_label_style(theme, fg, align)),
+                        );
+                    } else {
+                        window.set_text_color(lbl, fg);
+                    }
+                }
+                if text_changed {
+                    window.set_a11y(hcol.root, accesskit::Role::ColumnHeader, text, None);
+                }
+                if sort_changed && let Some(icon_node) = hcol.sort_icon {
+                    if let Some(dir) = active_dir {
+                        let icon_name = match dir {
+                            SortDirection::Asc => IconName::SortAsc,
+                            SortDirection::Desc => IconName::SortDesc,
+                        };
+                        Icon::new(icon_name)
+                            .size(px(10.0))
+                            .color(theme.palette.accent)
+                            .update_node(window, icon_node, theme.palette.accent);
+                        let _ = window
+                            .set_visual_style(icon_node, VisualStyle::default().with_opacity(1.0));
+                    } else {
+                        let _ = window
+                            .set_visual_style(icon_node, VisualStyle::default().with_opacity(0.0));
+                    }
+                }
+            }
+        }
     }
 
     fn sync_axis_labels(&mut self, window: &mut Window, theme: &Theme, plot_w: f32, plot_h: f32) {
@@ -1119,7 +1534,12 @@ impl CompareViewDom {
         }
     }
 
-    pub fn on_theme_or_locale(&mut self, ctx: &mut UiContext<'_>, lang: &LanguageState) {
+    pub fn on_theme_or_locale(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &MarketIndicesEngine,
+    ) {
         let p = ctx.theme.palette;
         self.movers_scrollbar.sync_theme(ctx.window, &ctx.theme);
         let _ = ctx.window.set_visual_style(
@@ -1132,6 +1552,14 @@ impl CompareViewDom {
         );
         let _ = ctx.window.set_visual_style(
             self.x_axis_div,
+            VisualStyle::default().with_background(p.divider),
+        );
+        let _ = ctx.window.set_visual_style(
+            self.section_divider,
+            VisualStyle::default().with_background(p.divider),
+        );
+        let _ = ctx.window.set_visual_style(
+            self.movers_header_divider,
             VisualStyle::default().with_background(p.divider),
         );
 
@@ -1154,12 +1582,18 @@ impl CompareViewDom {
         );
         ctx.window
             .set_text_color(self.empty_chart_lbl, p.text_muted);
-        let _ = ctx.window.set_text(
-            self.movers_header_lbl,
-            lang.text("widget.market_indices.compare_movers_title"),
-        );
-        ctx.window
-            .set_text_color(self.movers_header_lbl, p.text_secondary);
+
+        let hdr_state = header_hover_state_style(&ctx.theme);
+        for hcol in &self.movers_header_cols {
+            if hcol.col.sort_column().is_some() {
+                ctx.window.set_state_style(hcol.root, hdr_state.clone());
+            }
+        }
+        let compare_sort = engine.compare_sort();
+        self.sync_headers(ctx.window, &ctx.theme, lang, compare_sort, true);
+        self.last_header_sort = compare_sort;
+        self.last_header_locale = Some(lang.current());
+
         let empty_msg = lang.text("widget.market_indices.empty_no_matches");
         self.last_movers_empty_txt = empty_msg.clone();
         ctx.set_text(self.movers_empty_title, empty_msg);
@@ -1182,13 +1616,29 @@ impl CompareViewDom {
             ctx.window.set_tooltip(slot.inspect_btn.root(), Some(tip));
             slot.last_name = SmolStr::new_static("");
             slot.last_code = SmolStr::new_static("");
-            slot.last_price = SmolStr::new_static("");
-            slot.last_move = SmolStr::new_static("");
-            slot.last_move_col = None;
+            slot.last_latest = SmolStr::new_static("");
+            slot.last_pct = SmolStr::new_static("");
+            slot.last_change = SmolStr::new_static("");
+            slot.last_price_color = None;
+            slot.last_pct_color = None;
+            slot.last_change_color = None;
             slot.last_dot_col = None;
+            slot.last_session = None;
+            slot.last_quote_ver = u64::MAX;
+            slot.last_scheme = None;
+            slot.last_tier_quote = None;
         }
+        self.last_dpr = 0.0;
+        self.last_sb_vp_h = -1.0;
+        self.last_sb_content_h = -1.0;
+        self.last_sb_scroll_px = -1.0;
         self.last_base_sig = None;
     }
+}
+
+fn current_dpr(window: &Window) -> f32 {
+    let s = window.scale().value();
+    if s.is_finite() { s.max(1.0) } else { 1.0 }
 }
 
 fn mount_chip_slot(
@@ -1201,7 +1651,6 @@ fn mount_chip_slot(
     fallback_topics: &Rc<RefCell<Vec<TopicIdx>>>,
 ) -> CompareChipSlot {
     let p = ctx.theme.palette;
-    let sp = ctx.theme.spacing;
     let root = ctx.mount_box(
         parent,
         LayoutStyle::default().display_none(),
@@ -1261,7 +1710,6 @@ fn mount_chip_slot(
                 }
             }
         });
-    let _ = sp;
 
     CompareChipSlot {
         root,
@@ -1319,7 +1767,7 @@ fn sync_chip_slot(
     }
     if &chip.last_code != code {
         chip.last_code = code.clone();
-        window.set_text_content_paint_only(
+        window.set_text_content(
             chip.code_lbl,
             TextContent::styled(
                 code.clone(),
@@ -1334,7 +1782,7 @@ fn sync_chip_slot(
     }
     if &chip.last_unit != unit {
         chip.last_unit = unit.clone();
-        window.set_text_content_paint_only(
+        window.set_text_content(
             chip.unit_lbl,
             TextContent::styled(
                 unit.clone(),
@@ -1351,8 +1799,161 @@ fn hide_chip_slot(window: &mut Window, chip: &mut CompareChipSlot) {
         chip.last_code = SmolStr::new_static("");
         chip.last_unit = SmolStr::new_static("");
         let _ = window.set_layout_style(chip.root, LayoutStyle::default().display_none());
-        window.set_text_paint_only(chip.code_lbl, "");
-        window.set_text_paint_only(chip.unit_lbl, "");
+        let _ = window.set_text(chip.code_lbl, "");
+        let _ = window.set_text(chip.unit_lbl, "");
+    }
+}
+
+fn mount_header_col(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    col: CompareMoversColumn,
+    tier: CompareWidthTier,
+    lang: &LanguageState,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> CompareHeaderColDom {
+    let sort_col = col.sort_column();
+    let vis = if sort_col.is_some() {
+        VisualStyle::default().with_radius(ctx.theme.radius.base)
+    } else {
+        VisualStyle::default()
+    };
+    let text = col.header_key().map(|k| lang.text(k)).unwrap_or_default();
+    let root = ctx.mount_box(parent, header_col_layout(col, tier), vis);
+    ctx.set_a11y(root, accesskit::Role::ColumnHeader, text.clone(), None);
+    ctx.set_a11y_hidden(
+        root,
+        matches!(
+            col,
+            CompareMoversColumn::Swatch | CompareMoversColumn::Inspect
+        ) || !tier.shows_column(col),
+    );
+
+    if matches!(
+        col,
+        CompareMoversColumn::Swatch | CompareMoversColumn::Inspect
+    ) {
+        return CompareHeaderColDom {
+            col,
+            root,
+            label: None,
+            sort_icon: None,
+            last_text: SmolStr::new_static(""),
+            last_sort: None,
+        };
+    }
+
+    if let Some(sc) = sort_col {
+        ctx.set_focusable(root, FocusPolicy::TabStop);
+        ctx.set_cursor(root, Cursor::Pointer);
+        ctx.window
+            .set_state_style(root, header_hover_state_style(&ctx.theme));
+        let a = Rc::clone(actions);
+        let d = dispatcher.clone();
+        ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
+            if matches!(
+                ev.event,
+                RoutedEvent::Click {
+                    button: PointerButton::Primary,
+                    ..
+                } | RoutedEvent::KeyDown {
+                    key: KeyCode::Enter | KeyCode::Space,
+                    ..
+                }
+            ) {
+                push_action(&a, &d, ViewAction::ClickCompareSort(sc));
+                Propagation::Stop
+            } else {
+                Propagation::Continue
+            }
+        });
+    }
+
+    let align = header_text_align(col);
+    let style = header_label_style(&ctx.theme, ctx.theme.palette.text_muted, align);
+
+    let (label, sort_icon) = if col.is_right_aligned() {
+        let icon = Icon::new(IconName::SortDesc)
+            .size(px(10.0))
+            .color(ctx.theme.palette.accent)
+            .mount(ctx, root);
+        ctx.window.set_pointer_transparent(icon, true);
+        ctx.set_a11y_hidden(icon, true);
+        let _ = ctx
+            .window
+            .set_visual_style(icon, VisualStyle::default().with_opacity(0.0));
+        let lbl = ctx.mount_text_styled(
+            root,
+            text.clone(),
+            style,
+            LayoutStyle::default()
+                .min_width(px(0.0))
+                .flex_shrink(1.0)
+                .overflow_hidden(),
+        );
+        ctx.window.set_pointer_transparent(lbl, true);
+        (Some(lbl), Some(icon))
+    } else if col == CompareMoversColumn::Status {
+        let spacer = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .size(px(10.0), px(10.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(spacer, true);
+        ctx.set_a11y_hidden(spacer, true);
+        let lbl = ctx.mount_text_styled(
+            root,
+            text.clone(),
+            style,
+            LayoutStyle::default()
+                .min_width(px(0.0))
+                .flex_shrink(1.0)
+                .overflow_hidden(),
+        );
+        ctx.window.set_pointer_transparent(lbl, true);
+        let icon = Icon::new(IconName::SortAsc)
+            .size(px(10.0))
+            .color(ctx.theme.palette.accent)
+            .mount(ctx, root);
+        ctx.window.set_pointer_transparent(icon, true);
+        ctx.set_a11y_hidden(icon, true);
+        let _ = ctx
+            .window
+            .set_visual_style(icon, VisualStyle::default().with_opacity(0.0));
+        (Some(lbl), Some(icon))
+    } else {
+        let lbl = ctx.mount_text_styled(
+            root,
+            text.clone(),
+            style,
+            LayoutStyle::default()
+                .min_width(px(0.0))
+                .flex_shrink(1.0)
+                .overflow_hidden(),
+        );
+        ctx.window.set_pointer_transparent(lbl, true);
+        let icon = Icon::new(IconName::SortAsc)
+            .size(px(10.0))
+            .color(ctx.theme.palette.accent)
+            .mount(ctx, root);
+        ctx.window.set_pointer_transparent(icon, true);
+        ctx.set_a11y_hidden(icon, true);
+        let _ = ctx
+            .window
+            .set_visual_style(icon, VisualStyle::default().with_opacity(0.0));
+        (Some(lbl), Some(icon))
+    };
+
+    CompareHeaderColDom {
+        col,
+        root,
+        label,
+        sort_icon,
+        last_text: text,
+        last_sort: None,
     }
 }
 
@@ -1360,15 +1961,17 @@ fn mount_mover_row_slot(
     ctx: &mut UiContext<'_>,
     lang: &LanguageState,
     parent: NodeId,
+    tier: CompareWidthTier,
+    eff_row_h: f32,
+    hovered_mover_topic: &Rc<Cell<Option<TopicIdx>>>,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) -> MoverRowSlot {
     let p = ctx.theme.palette;
-    let sp = ctx.theme.spacing;
 
     let root = ctx.mount_box(
         parent,
-        mover_row_layout(sp.sm),
+        mover_row_layout(eff_row_h),
         VisualStyle::default().with_radius(ctx.theme.radius.base),
     );
     ctx.set_cursor(root, Cursor::Pointer);
@@ -1377,8 +1980,17 @@ fn mount_mover_row_slot(
     ctx.window
         .set_state_style(root, mover_row_state_style(&ctx.theme));
 
+    let cells = std::array::from_fn(|i| {
+        let col = CompareMoversColumn::ALL[i];
+        let cell = ctx.mount_box(root, row_col_layout(col, tier), VisualStyle::default());
+        if col != CompareMoversColumn::Inspect {
+            ctx.window.set_pointer_transparent(cell, true);
+        }
+        cell
+    });
+
     let dot = ctx.mount_box(
-        root,
+        cells[CompareMoversColumn::Swatch.index()],
         LayoutStyle::default()
             .size(px(6.0), px(6.0))
             .flex_shrink(0.0),
@@ -1390,55 +2002,81 @@ fn mount_mover_row_slot(
     ctx.window.set_pointer_transparent(dot, true);
     ctx.set_a11y_hidden(dot, true);
 
-    let name_lbl = ctx.mount_text_styled(
-        root,
-        SmolStr::new_static(""),
-        single_line_style(&ctx.theme, TextRole::Body, p.text_primary, TextAlign::Start),
+    let index_col = ctx.mount_box(
+        cells[CompareMoversColumn::Index.index()],
         LayoutStyle::default()
+            .column()
             .flex_grow(1.0)
-            .flex_shrink(1.0)
-            .min_width(px(0.0)),
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .height_percent(1.0)
+            .justify_center()
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(index_col, true);
+
+    let name_lbl = ctx.mount_text_styled(
+        index_col,
+        SmolStr::new_static(""),
+        row_name_style(&ctx.theme, p.text_primary),
+        LayoutStyle::default()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
     );
     ctx.window.set_pointer_transparent(name_lbl, true);
 
     let code_lbl = ctx.mount_text_styled(
-        root,
+        index_col,
         SmolStr::new_static(""),
-        single_line_style(
-            &ctx.theme,
-            TextRole::NumericCompact,
-            p.text_muted,
-            TextAlign::Start,
-        ),
-        LayoutStyle::default().width(px(68.0)).flex_shrink(0.0),
+        row_code_style(&ctx.theme, p.text_muted),
+        LayoutStyle::default()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
     );
     ctx.window.set_pointer_transparent(code_lbl, true);
 
-    let price_lbl = ctx.mount_text_styled(
-        root,
+    let latest_lbl = ctx.mount_text_styled(
+        cells[CompareMoversColumn::Latest.index()],
         SmolStr::new_static("--"),
-        single_line_style(
-            &ctx.theme,
-            TextRole::NumericCompact,
-            p.text_secondary,
-            TextAlign::End,
-        ),
-        LayoutStyle::default().width(px(76.0)).flex_shrink(0.0),
+        numeric_cell_style(&ctx.theme, p.text_primary),
+        LayoutStyle::default()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
     );
-    ctx.window.set_pointer_transparent(price_lbl, true);
+    ctx.window.set_pointer_transparent(latest_lbl, true);
 
-    let move_lbl = ctx.mount_text_styled(
-        root,
+    let pct_lbl = ctx.mount_text_styled(
+        cells[CompareMoversColumn::ChangePct.index()],
         SmolStr::new_static("--"),
-        single_line_style(
-            &ctx.theme,
-            TextRole::NumericCompact,
-            p.text_muted,
-            TextAlign::End,
-        ),
-        LayoutStyle::default().width(px(68.0)).flex_shrink(0.0),
+        numeric_cell_style(&ctx.theme, p.text_secondary),
+        LayoutStyle::default()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
     );
-    ctx.window.set_pointer_transparent(move_lbl, true);
+    ctx.window.set_pointer_transparent(pct_lbl, true);
+
+    let change_lbl = ctx.mount_text_styled(
+        cells[CompareMoversColumn::Change.index()],
+        SmolStr::new_static("--"),
+        numeric_cell_style(&ctx.theme, p.text_secondary),
+        LayoutStyle::default()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
+    );
+    ctx.window.set_pointer_transparent(change_lbl, true);
+
+    let status_badge = Badge::new("")
+        .tone(BadgeTone::Neutral)
+        .tabular(true)
+        .mount(ctx, cells[CompareMoversColumn::Status.index()]);
+    ctx.window
+        .set_pointer_transparent(status_badge.root(), true);
 
     let bound_topic: Rc<Cell<Option<TopicIdx>>> = Rc::new(Cell::new(None));
     let bt_insp = Rc::clone(&bound_topic);
@@ -1449,11 +2087,15 @@ fn mount_mover_row_slot(
         .style(ButtonStyle::TintOnly)
         .size(ControlSize::Xs)
         .tooltip(inspect_tip)
-        .mount_with(ctx, root, move || {
-            if let Some(topic) = bt_insp.get() {
-                push_action(&a_insp, &d_insp, ViewAction::InspectTopic(topic));
-            }
-        });
+        .mount_with(
+            ctx,
+            cells[CompareMoversColumn::Inspect.index()],
+            move || {
+                if let Some(topic) = bt_insp.get() {
+                    push_action(&a_insp, &d_insp, ViewAction::InspectTopic(topic));
+                }
+            },
+        );
     ctx.window
         .on_event(inspect_btn.root(), EventPhase::Target, |ev, _| {
             if matches!(
@@ -1469,10 +2111,43 @@ fn mount_mover_row_slot(
         });
 
     let bt_row = Rc::clone(&bound_topic);
+    let hov_row = Rc::clone(hovered_mover_topic);
     let a_row = Rc::clone(actions);
     let d_row = dispatcher.clone();
     ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
         match ev.event {
+            RoutedEvent::PointerEnter { .. } => {
+                if let Some(topic) = bt_row.get() {
+                    hov_row.set(Some(topic));
+                    push_action(
+                        &a_row,
+                        &d_row,
+                        ViewAction::HoverTopic {
+                            topic: Some(topic),
+                            anchor: None,
+                            point: None,
+                            enable_preview: false,
+                        },
+                    );
+                }
+            }
+            RoutedEvent::PointerLeave => {
+                if let Some(topic) = bt_row.get()
+                    && hov_row.get() == Some(topic)
+                {
+                    hov_row.set(None);
+                    push_action(
+                        &a_row,
+                        &d_row,
+                        ViewAction::HoverTopic {
+                            topic: None,
+                            anchor: None,
+                            point: None,
+                            enable_preview: false,
+                        },
+                    );
+                }
+            }
             RoutedEvent::Click {
                 button: PointerButton::Primary,
                 ..
@@ -1510,20 +2185,33 @@ fn mount_mover_row_slot(
 
     MoverRowSlot {
         root,
+        cells,
         dot,
         name_lbl,
         code_lbl,
-        price_lbl,
-        move_lbl,
+        latest_lbl,
+        pct_lbl,
+        change_lbl,
+        status_badge,
         inspect_btn,
         bound_topic,
         hidden: false,
+        last_eff_h: eff_row_h,
+        last_tier: Some(tier),
+        last_tier_quote: None,
         last_name: SmolStr::new_static(""),
         last_code: SmolStr::new_static(""),
-        last_price: SmolStr::new_static("--"),
-        last_move: SmolStr::new_static("--"),
-        last_move_col: None,
+        last_latest: SmolStr::new_static("--"),
+        last_pct: SmolStr::new_static("--"),
+        last_change: SmolStr::new_static("--"),
+        last_price_color: None,
+        last_pct_color: None,
+        last_change_color: None,
         last_dot_col: None,
+        last_session: None,
+        last_quote_ver: u64::MAX,
+        last_scheme: None,
+        last_is_zh: false,
     }
 }
 
@@ -1536,23 +2224,36 @@ fn sync_mover_row_slot(
     slot: &mut MoverRowSlot,
     topic: TopicIdx,
     series_color: Option<Color>,
+    tier: CompareWidthTier,
+    eff_row_h: f32,
 ) {
     let Some(rec) = engine.topic(topic) else {
         hide_mover_slot(window, slot);
         return;
     };
     let p = theme.palette;
-    let sp = theme.spacing;
     let rebind = slot.hidden || slot.bound_topic.get() != Some(topic);
     slot.bound_topic.set(Some(topic));
 
-    if slot.hidden {
+    let eff_h_changed = (slot.last_eff_h - eff_row_h).abs() > 1e-4;
+    if slot.hidden || eff_h_changed {
+        let was_hidden = slot.hidden;
         slot.hidden = false;
-        let _ = window.set_layout_style(slot.root, mover_row_layout(sp.sm));
-        window.set_a11y_hidden(slot.root, false);
-        let tip = lang.text("widget.market_indices.compare_inspect_row");
-        slot.inspect_btn.set_label(window, tip.clone());
-        window.set_tooltip(slot.inspect_btn.root(), Some(tip));
+        slot.last_eff_h = eff_row_h;
+        let _ = window.set_layout_style(slot.root, mover_row_layout(eff_row_h));
+        if was_hidden {
+            window.set_a11y_hidden(slot.root, false);
+            let tip = lang.text("widget.market_indices.compare_inspect_row");
+            slot.inspect_btn.set_label(window, tip.clone());
+            window.set_tooltip(slot.inspect_btn.root(), Some(tip));
+        }
+    }
+
+    if slot.last_tier != Some(tier) {
+        slot.last_tier = Some(tier);
+        for col in CompareMoversColumn::ALL {
+            let _ = window.set_layout_style(slot.cells[col.index()], row_col_layout(col, tier));
+        }
     }
 
     if rebind || slot.last_dot_col != series_color {
@@ -1571,80 +2272,127 @@ fn sync_mover_row_slot(
         let _ = window.set_visual_style(slot.dot, vis);
     }
 
-    let name = SmolStr::new(rec.localized_name(is_zh));
-    if rebind || slot.last_name != name {
-        slot.last_name = name.clone();
-        window.set_text_content_paint_only(
-            slot.name_lbl,
-            TextContent::styled(
-                name.clone(),
-                single_line_style(theme, TextRole::Body, p.text_primary, TextAlign::Start),
-            ),
-        );
-        window.set_a11y_label(slot.root, format_smolstr!("{name} ({})", rec.code));
+    let mut a11y_needs_update = false;
+    if rebind || slot.last_is_zh != is_zh {
+        slot.last_is_zh = is_zh;
+        let name = SmolStr::new(rec.localized_name(is_zh));
+        if slot.last_name != name {
+            slot.last_name = name.clone();
+            window.set_text_content_paint_only(
+                slot.name_lbl,
+                TextContent::styled(name, row_name_style(theme, p.text_primary)),
+            );
+            a11y_needs_update = true;
+        }
     }
 
-    if rebind || slot.last_code != rec.code {
+    if slot.last_code != rec.code {
         slot.last_code = rec.code.clone();
         window.set_text_content_paint_only(
             slot.code_lbl,
-            TextContent::styled(
-                rec.code.clone(),
-                single_line_style(
-                    theme,
-                    TextRole::NumericCompact,
-                    p.text_muted,
-                    TextAlign::Start,
-                ),
-            ),
+            TextContent::styled(rec.code.clone(), row_code_style(theme, p.text_muted)),
+        );
+        a11y_needs_update = true;
+    }
+
+    if a11y_needs_update {
+        window.set_a11y_label(
+            slot.root,
+            format_smolstr!("{} ({})", slot.last_name, slot.last_code),
         );
     }
 
-    let (price_txt, move_txt, move_col) = if let Some(q) = rec.quote {
-        let col = match q.direction {
-            MoveDirection::Up => p.market_up,
-            MoveDirection::Down => p.market_down,
-            MoveDirection::Flat => p.text_secondary,
+    if tier.shows_column(CompareMoversColumn::Status) {
+        let session_key = (rec.session.status, lang.current());
+        if rebind || slot.last_session != Some(session_key) {
+            slot.last_session = Some(session_key);
+            slot.status_badge.set_content(
+                window,
+                format_session_state(lang, rec.session.status),
+                session_badge_tone(rec.session.status),
+                theme,
+            );
+        }
+    }
+
+    let quote_ver = rec.quote.map_or(0, |q| q.version);
+    let scheme = theme.config.market_scheme;
+    let quote_tier_changed = slot.last_tier_quote != Some(tier);
+    if rebind
+        || quote_tier_changed
+        || slot.last_quote_ver != quote_ver
+        || slot.last_scheme != Some(scheme)
+    {
+        slot.last_quote_ver = quote_ver;
+        slot.last_scheme = Some(scheme);
+        slot.last_tier_quote = Some(tier);
+
+        let dec = rec.clamped_decimals();
+        let (latest_txt, pct_txt, change_txt, price_col, delta_col) = if let Some(q) = rec.quote {
+            let p_col = match q.direction {
+                MoveDirection::Up => p.market_up,
+                MoveDirection::Down => p.market_down,
+                MoveDirection::Flat => p.text_primary,
+            };
+            let d_col = match q.direction {
+                MoveDirection::Up => p.market_up,
+                MoveDirection::Down => p.market_down,
+                MoveDirection::Flat => p.text_secondary,
+            };
+            (
+                format_price(q.last_price, dec, rec.asset_class),
+                format_change_pct(q.change_pct),
+                format_signed_change(q.delta, dec, rec.asset_class),
+                p_col,
+                d_col,
+            )
+        } else {
+            (
+                SmolStr::new_static("--"),
+                SmolStr::new_static("--"),
+                SmolStr::new_static("--"),
+                p.text_muted,
+                p.text_muted,
+            )
         };
-        (
-            format_price(q.last_price, rec.clamped_decimals(), rec.asset_class),
-            format_compare_value(q.normalized_move, rec.asset_class),
-            col,
-        )
-    } else {
-        (
-            SmolStr::new_static("--"),
-            SmolStr::new_static("--"),
-            p.text_muted,
-        )
-    };
 
-    if rebind || slot.last_price != price_txt {
-        slot.last_price = price_txt.clone();
-        window.set_text_content_paint_only(
-            slot.price_lbl,
-            TextContent::styled(
-                price_txt,
-                single_line_style(
-                    theme,
-                    TextRole::NumericCompact,
-                    p.text_secondary,
-                    TextAlign::End,
-                ),
-            ),
-        );
-    }
+        if slot.last_price_color != Some(price_col) {
+            slot.last_latest = latest_txt.clone();
+            slot.last_price_color = Some(price_col);
+            window.set_text_content_paint_only(
+                slot.latest_lbl,
+                TextContent::styled(latest_txt, numeric_cell_style(theme, price_col)),
+            );
+        } else if slot.last_latest != latest_txt {
+            slot.last_latest = latest_txt.clone();
+            window.set_text_paint_only(slot.latest_lbl, latest_txt);
+        }
 
-    if rebind || slot.last_move != move_txt || slot.last_move_col != Some(move_col) {
-        slot.last_move = move_txt.clone();
-        slot.last_move_col = Some(move_col);
-        window.set_text_content_paint_only(
-            slot.move_lbl,
-            TextContent::styled(
-                move_txt,
-                single_line_style(theme, TextRole::NumericCompact, move_col, TextAlign::End),
-            ),
-        );
+        if slot.last_pct_color != Some(delta_col) {
+            slot.last_pct = pct_txt.clone();
+            slot.last_pct_color = Some(delta_col);
+            window.set_text_content_paint_only(
+                slot.pct_lbl,
+                TextContent::styled(pct_txt, numeric_cell_style(theme, delta_col)),
+            );
+        } else if slot.last_pct != pct_txt {
+            slot.last_pct = pct_txt.clone();
+            window.set_text_paint_only(slot.pct_lbl, pct_txt);
+        }
+
+        if tier.shows_column(CompareMoversColumn::Change) {
+            if slot.last_change_color != Some(delta_col) {
+                slot.last_change = change_txt.clone();
+                slot.last_change_color = Some(delta_col);
+                window.set_text_content_paint_only(
+                    slot.change_lbl,
+                    TextContent::styled(change_txt, numeric_cell_style(theme, delta_col)),
+                );
+            } else if slot.last_change != change_txt {
+                slot.last_change = change_txt.clone();
+                window.set_text_paint_only(slot.change_lbl, change_txt);
+            }
+        }
     }
 }
 
@@ -1654,14 +2402,24 @@ fn hide_mover_slot(window: &mut Window, slot: &mut MoverRowSlot) {
         slot.hidden = true;
         slot.last_name = SmolStr::new_static("");
         slot.last_code = SmolStr::new_static("");
-        slot.last_price = SmolStr::new_static("");
-        slot.last_move = SmolStr::new_static("");
+        slot.last_latest = SmolStr::new_static("");
+        slot.last_pct = SmolStr::new_static("");
+        slot.last_change = SmolStr::new_static("");
+        slot.last_price_color = None;
+        slot.last_pct_color = None;
+        slot.last_change_color = None;
+        slot.last_dot_col = None;
+        slot.last_session = None;
+        slot.last_quote_ver = u64::MAX;
+        slot.last_scheme = None;
+        slot.last_tier_quote = None;
         let _ = window.set_layout_style(slot.root, LayoutStyle::default().display_none());
         window.set_a11y_hidden(slot.root, true);
         window.set_text_paint_only(slot.name_lbl, "");
         window.set_text_paint_only(slot.code_lbl, "");
-        window.set_text_paint_only(slot.price_lbl, "");
-        window.set_text_paint_only(slot.move_lbl, "");
+        window.set_text_paint_only(slot.latest_lbl, "");
+        window.set_text_paint_only(slot.pct_lbl, "");
+        window.set_text_paint_only(slot.change_lbl, "");
     }
 }
 
@@ -1690,16 +2448,139 @@ fn v_div_layout(visible: bool) -> LayoutStyle {
     }
 }
 
-fn mover_row_layout(pad_x: ui::math::LogicalPx) -> LayoutStyle {
+fn row_bar_layout(height_px: f32) -> LayoutStyle {
     LayoutStyle::default()
         .row()
         .width_percent(1.0)
-        .height(px(MOVER_ROW_H_PX))
+        .min_width(px(0.0))
+        .height(px(height_px))
         .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(pad_x, px(0.0)))
+        .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0)))
         .align_center()
-        .gap(pad_x, px(0.0))
+        .gap(px(COL_GAP_PX), px(0.0))
         .overflow_hidden()
+}
+
+fn mover_row_layout(height_px: f32) -> LayoutStyle {
+    row_bar_layout(height_px)
+}
+
+fn col_track_base(col: CompareMoversColumn) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .row()
+        .height_percent(1.0)
+        .align_center()
+        .overflow_hidden();
+    match col {
+        CompareMoversColumn::Swatch => base
+            .width(px(SWATCH_COL_W_PX))
+            .flex_shrink(0.0)
+            .justify_center(),
+        CompareMoversColumn::Index => base
+            .flex_grow(2.2)
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .padding(LogicalEdges {
+                left: px(CELL_EDGE_INSET_PX),
+                right: px(0.0),
+                top: px(0.0),
+                bottom: px(0.0),
+            }),
+        CompareMoversColumn::Latest => base
+            .flex_grow(1.1)
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .padding(LogicalEdges {
+                left: px(0.0),
+                right: px(CELL_EDGE_INSET_PX),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
+            .justify_end(),
+        CompareMoversColumn::ChangePct => base
+            .width(px(PCT_COL_W_PX))
+            .flex_shrink(0.0)
+            .padding(LogicalEdges {
+                left: px(0.0),
+                right: px(CELL_EDGE_INSET_PX),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
+            .justify_end(),
+        CompareMoversColumn::Change => base
+            .flex_grow(1.0)
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .padding(LogicalEdges {
+                left: px(0.0),
+                right: px(CELL_EDGE_INSET_PX),
+                top: px(0.0),
+                bottom: px(0.0),
+            })
+            .justify_end(),
+        CompareMoversColumn::Status => base
+            .width(px(STATUS_COL_W_PX))
+            .flex_shrink(0.0)
+            .justify_center(),
+        CompareMoversColumn::Inspect => base
+            .width(px(INSPECT_COL_W_PX))
+            .flex_shrink(0.0)
+            .justify_center(),
+    }
+}
+
+fn header_col_layout(col: CompareMoversColumn, tier: CompareWidthTier) -> LayoutStyle {
+    let mut base = col_track_base(col);
+    if col.sort_column().is_some() {
+        base = base.gap(px(2.0), px(0.0)).height(px(22.0));
+    }
+    if tier.shows_column(col) {
+        base
+    } else {
+        base.display_none()
+    }
+}
+
+fn row_col_layout(col: CompareMoversColumn, tier: CompareWidthTier) -> LayoutStyle {
+    let base = col_track_base(col);
+    if tier.shows_column(col) {
+        base
+    } else {
+        base.display_none()
+    }
+}
+
+fn header_text_align(col: CompareMoversColumn) -> TextAlign {
+    if col.is_right_aligned() {
+        TextAlign::End
+    } else if matches!(
+        col,
+        CompareMoversColumn::Swatch | CompareMoversColumn::Status | CompareMoversColumn::Inspect
+    ) {
+        TextAlign::Center
+    } else {
+        TextAlign::Start
+    }
+}
+
+fn header_hover_state_style(theme: &Theme) -> NodeStateStyle {
+    let p = theme.palette;
+    let m = theme.motion;
+    NodeStateStyle::default()
+        .with_rest(StateStyleTarget::default().with_fill(Color::TRANSPARENT))
+        .with_hover(StateStyleTarget::default().with_fill(p.hover_veil))
+        .with_pressed(StateStyleTarget::default().with_fill(p.active_veil))
+        .with_focus_ring(theme.focus_ring())
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
+fn header_label_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, color);
+    ts.align = align;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
 }
 
 fn mover_row_state_style(theme: &Theme) -> NodeStateStyle {
@@ -1711,6 +2592,34 @@ fn mover_row_state_style(theme: &Theme) -> NodeStateStyle {
         .with_pressed(StateStyleTarget::default().with_fill(p.active_veil))
         .with_focus_ring(theme.focus_ring())
         .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
+fn row_name_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::ControlLabel, color);
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn row_code_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, color).tabular();
+    ts.align = TextAlign::Start;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Ellipsis;
+    ts.max_lines = Some(1);
+    ts
+}
+
+fn numeric_cell_style(theme: &Theme, color: Color) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Numeric, color);
+    ts.align = TextAlign::End;
+    ts.tabular_nums = true;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts.max_lines = Some(1);
+    ts
 }
 
 fn single_line_style(theme: &Theme, role: TextRole, color: Color, align: TextAlign) -> TextStyle {

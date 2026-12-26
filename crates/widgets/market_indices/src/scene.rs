@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ahash::AHashMap;
 use kytrix_model::domains::{MarketIndexAssetClass, MarketIndexIntradayPoint};
 use smol_str::{SmolStr, format_smolstr};
@@ -135,19 +137,28 @@ fn push_horizontal_grid_pooled(
 struct SparklineKey {
     intraday_ver: u64,
     quote_ver: u64,
-    width_q: u16,
-    height_q: u16,
+    sample_cap: u8,
     scheme: u8,
 }
 
 #[derive(Clone, Debug)]
 struct CachedSparkline {
     key: SparklineKey,
-    rel_pts: Vec<[f32; 2]>,
-    prev_close_rel_y: f32,
+    unit_pts: Arc<[[f32; 2]]>,
+    prev_close_unit_y: f32,
     range_pos_norm: Option<f32>,
     positive: bool,
     is_prev_session: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnitSparkSnapshot {
+    pub intraday_ver: u64,
+    pub quote_ver: u64,
+    pub unit_pts: Arc<[[f32; 2]]>,
+    pub prev_close_unit_y: f32,
+    pub positive: bool,
+    pub is_prev_session: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -163,6 +174,7 @@ pub struct SparklineSlot {
 pub struct SparklineCache {
     entries: AHashMap<TopicIdx, CachedSparkline>,
     pool: LayerPool,
+    pts_scratch: Vec<[f32; 2]>,
     discs_scratch: Vec<DiscInstance>,
     bars_scratch: Vec<BarInstance>,
     resamples_total: u64,
@@ -184,6 +196,34 @@ impl SparklineCache {
 
     pub const fn cache_hits_total(&self) -> u64 {
         self.cache_hits_total
+    }
+
+    pub fn sync_unit_snapshots(
+        &self,
+        topics: &[TopicIdx],
+        out: &mut AHashMap<TopicIdx, UnitSparkSnapshot>,
+    ) {
+        for &topic in topics {
+            let Some(cached) = self.entries.get(&topic) else {
+                continue;
+            };
+            if out.get(&topic).is_some_and(|s| {
+                s.intraday_ver == cached.key.intraday_ver && s.quote_ver == cached.key.quote_ver
+            }) {
+                continue;
+            }
+            out.insert(
+                topic,
+                UnitSparkSnapshot {
+                    intraday_ver: cached.key.intraday_ver,
+                    quote_ver: cached.key.quote_ver,
+                    unit_pts: Arc::clone(&cached.unit_pts),
+                    prev_close_unit_y: cached.prev_close_unit_y,
+                    positive: cached.positive,
+                    is_prev_session: cached.is_prev_session,
+                },
+            );
+        }
     }
 
     pub fn build_viewport_batch_into(
@@ -214,11 +254,15 @@ impl SparklineCache {
             if !(w.is_finite() && h.is_finite() && w > 2.0 && h > 2.0) {
                 continue;
             }
+            let sample_cap = if w < 100.0 {
+                SPARKLINE_SAMPLES_COMPACT as u8
+            } else {
+                SPARKLINE_SAMPLES_WIDE as u8
+            };
             let key = SparklineKey {
                 intraday_ver: rec.intraday.version,
                 quote_ver: rec.quote.map_or(0, |q| q.version),
-                width_q: clamp_f32(w * 2.0, 1.0, 65000.0).round() as u16,
-                height_q: clamp_f32(h * 2.0, 1.0, 65000.0).round() as u16,
+                sample_cap,
                 scheme: scheme_u8,
             };
 
@@ -228,20 +272,20 @@ impl SparklineCache {
                     existing
                 }
                 Some(existing) => {
-                    update_cached_sparkline(rec, key, w, h, existing);
+                    update_cached_sparkline(rec, key, &mut self.pts_scratch, existing);
                     self.resamples_total += 1;
                     existing
                 }
                 None => {
                     let mut created = CachedSparkline {
                         key,
-                        rel_pts: Vec::with_capacity(SPARKLINE_SAMPLES_WIDE),
-                        prev_close_rel_y: h * 0.5,
+                        unit_pts: Arc::from([]),
+                        prev_close_unit_y: 0.5,
                         range_pos_norm: None,
                         positive: true,
                         is_prev_session: false,
                     };
-                    update_cached_sparkline(rec, key, w, h, &mut created);
+                    update_cached_sparkline(rec, key, &mut self.pts_scratch, &mut created);
                     self.resamples_total += 1;
                     self.entries.entry(slot.topic).or_insert(created)
                 }
@@ -253,58 +297,24 @@ impl SparklineCache {
                 continue;
             }
 
-            if cached.rel_pts.len() >= 2 {
-                let mut pts = self.pool.take_polyline_pts();
-                pts.reserve(cached.rel_pts.len());
-                for &[rx, ry] in &cached.rel_pts {
-                    pts.push(LogicalPoint::new(px(ox + rx), px(oy + ry)));
-                }
-
-                let line_col = if cached.is_prev_session {
-                    palette.text_muted
-                } else if cached.positive {
-                    palette.market_up
-                } else {
-                    palette.market_down
-                };
-
-                let base_y = oy + h;
-                let top_alpha = if cached.is_prev_session { 0.08 } else { 0.16 };
-                append_area_strip(
-                    &pts,
-                    base_y,
-                    line_col.with_opacity(top_alpha),
-                    line_col.with_opacity(0.0),
-                    &mut area_mesh,
-                );
-
-                let prev_y = oy + cached.prev_close_rel_y;
-                let dash_count = if w < 90.0 { 4usize } else { 6usize };
-                let pitch = w / dash_count as f32;
-                let dash_w = (pitch * 0.5).max(1.5);
-                let top_y = prev_y - 0.5;
-                let bot_y = prev_y + 0.5;
-                for d in 0..dash_count {
-                    let cx = ox + (d as f32 + 0.5) * pitch;
-                    self.bars_scratch.push(BarInstance::volume_bar(
-                        cx,
-                        dash_w,
-                        top_y,
-                        bot_y,
-                        palette.divider,
-                    ));
-                }
-
-                if let Some(&end_pt) = pts.last() {
-                    self.discs_scratch
-                        .push(DiscInstance::new(end_pt, 2.0, line_col));
-                }
-                out.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-                    pts,
-                    px(1.4),
-                    line_col,
-                )));
-            }
+            project_unit_sparkline(
+                SparkProjTarget {
+                    ox,
+                    oy,
+                    w,
+                    h,
+                    unit_pts: &cached.unit_pts,
+                    prev_close_unit_y: cached.prev_close_unit_y,
+                    positive: cached.positive,
+                    is_prev_session: cached.is_prev_session,
+                },
+                palette,
+                &mut self.pool,
+                &mut area_mesh,
+                &mut self.bars_scratch,
+                &mut self.discs_scratch,
+                out,
+            );
 
             if let (Some(ro), Some(rs)) = (slot.range_origin, slot.range_size)
                 && rs.width.0.is_finite()
@@ -362,15 +372,160 @@ impl SparklineCache {
     }
 }
 
+struct SparkProjTarget<'a> {
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    unit_pts: &'a [[f32; 2]],
+    prev_close_unit_y: f32,
+    positive: bool,
+    is_prev_session: bool,
+}
+
+fn project_unit_sparkline(
+    target: SparkProjTarget<'_>,
+    palette: &TerminalPalette,
+    pool: &mut LayerPool,
+    area_mesh: &mut ColoredMesh,
+    bars_scratch: &mut Vec<BarInstance>,
+    discs_scratch: &mut Vec<DiscInstance>,
+    out: &mut ChartContent,
+) {
+    let SparkProjTarget {
+        ox,
+        oy,
+        w,
+        h,
+        unit_pts,
+        prev_close_unit_y,
+        positive,
+        is_prev_session,
+    } = target;
+    if unit_pts.len() < 2
+        || !(ox.is_finite()
+            && oy.is_finite()
+            && w.is_finite()
+            && h.is_finite()
+            && w > 2.0
+            && h > 2.0)
+    {
+        return;
+    }
+
+    let pad_y = 2.0_f32.min(h * 0.25);
+    let usable_h = (h - pad_y * 2.0).max(1.0);
+
+    let mut pts = pool.take_polyline_pts();
+    pts.reserve(unit_pts.len());
+    for &[u, v] in unit_pts {
+        let cu = clamp_f32(u, 0.0, 1.0);
+        let cv = clamp_f32(v, 0.0, 1.0);
+        pts.push(LogicalPoint::new(
+            px(ox + cu * w),
+            px(oy + pad_y + cv * usable_h),
+        ));
+    }
+
+    let line_col = if is_prev_session {
+        palette.text_muted
+    } else if positive {
+        palette.market_up
+    } else {
+        palette.market_down
+    };
+
+    let base_y = oy + h;
+    let top_alpha = if is_prev_session { 0.08 } else { 0.16 };
+    append_area_strip(
+        &pts,
+        base_y,
+        line_col.with_opacity(top_alpha),
+        line_col.with_opacity(0.0),
+        area_mesh,
+    );
+
+    let prev_v = clamp_f32(prev_close_unit_y, 0.0, 1.0);
+    let prev_y = oy + pad_y + prev_v * usable_h;
+    let dash_count = if w < 90.0 { 4usize } else { 6usize };
+    let pitch = w / dash_count as f32;
+    let dash_w = (pitch * 0.5).max(1.5);
+    let top_y = prev_y - 0.5;
+    let bot_y = prev_y + 0.5;
+    for d in 0..dash_count {
+        let cx = ox + (d as f32 + 0.5) * pitch;
+        bars_scratch.push(BarInstance::volume_bar(
+            cx,
+            dash_w,
+            top_y,
+            bot_y,
+            palette.divider,
+        ));
+    }
+
+    if let Some(&end_pt) = pts.last() {
+        discs_scratch.push(DiscInstance::new(end_pt, 2.0, line_col));
+    }
+    out.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+        pts,
+        px(1.4),
+        line_col,
+    )));
+}
+
+pub fn batch_from_unit_snapshots(
+    slots: &[(LogicalPoint, LogicalSize, &UnitSparkSnapshot)],
+    palette: &TerminalPalette,
+    out: &mut ChartContent,
+) {
+    let mut pool = LayerPool::default();
+    pool.drain_from(&mut out.layers);
+    out.version = out.version.wrapping_add(1).max(1);
+
+    let mut area_mesh = pool.take_mesh();
+    let mut bars_scratch = pool.take_bars();
+    let mut discs_scratch = pool.take_discs();
+
+    for &(origin, size, snap) in slots {
+        project_unit_sparkline(
+            SparkProjTarget {
+                ox: origin.x.0,
+                oy: origin.y.0,
+                w: size.width.0,
+                h: size.height.0,
+                unit_pts: &snap.unit_pts,
+                prev_close_unit_y: snap.prev_close_unit_y,
+                positive: snap.positive,
+                is_prev_session: snap.is_prev_session,
+            },
+            palette,
+            &mut pool,
+            &mut area_mesh,
+            &mut bars_scratch,
+            &mut discs_scratch,
+            out,
+        );
+    }
+
+    if !area_mesh.vertices.is_empty() {
+        out.layers.insert(0, ChartLayer::Mesh(area_mesh));
+    }
+    if !bars_scratch.is_empty() {
+        out.layers.push(ChartLayer::Bars(bars_scratch));
+    }
+    if !discs_scratch.is_empty() {
+        out.layers.push(ChartLayer::Discs(discs_scratch));
+    }
+}
+
 fn update_cached_sparkline(
     rec: &TopicRecord,
     key: SparklineKey,
-    width: f32,
-    height: f32,
+    pts_scratch: &mut Vec<[f32; 2]>,
     out: &mut CachedSparkline,
 ) {
     out.key = key;
-    out.rel_pts.clear();
+    pts_scratch.clear();
     out.positive = rec.quote.is_none_or(|q| q.change_pct >= 0.0);
     out.range_pos_norm = rec
         .quote
@@ -392,7 +547,7 @@ fn update_cached_sparkline(
     };
 
     if pts.len() < 2 {
-        out.prev_close_rel_y = height * 0.5;
+        out.prev_close_unit_y = 0.5;
         if let Some(q) = rec.quote {
             let p0 =
                 if q.prev_close_price.is_finite() && (allow_non_pos || q.prev_close_price > 0.0) {
@@ -407,12 +562,13 @@ fn update_cached_sparkline(
             let min_v = lo - pad * 0.2;
             let max_v = hi + pad * 0.2;
             let span = (max_v - min_v).max(1e-9);
-            let y0 = ((1.0 - clamp_f64((p0 - min_v) / span, 0.0, 1.0)) as f32) * height;
-            let y1 = ((1.0 - clamp_f64((p1 - min_v) / span, 0.0, 1.0)) as f32) * height;
-            out.rel_pts.push([0.0, y0]);
-            out.rel_pts.push([width, y1]);
-            out.prev_close_rel_y = y0;
+            let v0 = (1.0 - clamp_f64((p0 - min_v) / span, 0.0, 1.0)) as f32;
+            let v1 = (1.0 - clamp_f64((p1 - min_v) / span, 0.0, 1.0)) as f32;
+            pts_scratch.push([0.0, v0]);
+            pts_scratch.push([1.0, v1]);
+            out.prev_close_unit_y = v0;
         }
+        out.unit_pts = Arc::from(pts_scratch.as_slice());
         return;
     }
 
@@ -437,15 +593,9 @@ fn update_cached_sparkline(
     let hi = max_v + pad;
     let span = (hi - lo).max(1e-9);
 
-    let pad_y = 2.0f32;
-    let usable_h = (height - pad_y * 2.0).max(1.0);
-    let max_samples = if width < 90.0 {
-        SPARKLINE_SAMPLES_COMPACT
-    } else {
-        SPARKLINE_SAMPLES_WIDE
-    };
+    let max_samples = (key.sample_cap as usize).max(2);
     let sample_count = pts.len().min(max_samples);
-    out.rel_pts.reserve(sample_count);
+    pts_scratch.reserve(sample_count);
 
     for i in 0..sample_count {
         let src_idx = if sample_count == pts.len() {
@@ -454,21 +604,20 @@ fn update_cached_sparkline(
             ((i as f64 * (pts.len() - 1) as f64) / (sample_count - 1) as f64).round() as usize
         };
         let price = pts[src_idx.min(pts.len() - 1)].price;
-        let x = if sample_count <= 1 {
-            width * 0.5
+        let u = if sample_count <= 1 {
+            0.5
         } else {
-            (i as f32 / (sample_count - 1) as f32) * width
+            i as f32 / (sample_count - 1) as f32
         };
-        let norm_y = clamp_f64((price - lo) / span, 0.0, 1.0) as f32;
-        let y = pad_y + (1.0 - norm_y) * usable_h;
-        out.rel_pts.push([x, y]);
+        let v = 1.0 - clamp_f64((price - lo) / span, 0.0, 1.0) as f32;
+        pts_scratch.push([u, v]);
     }
+    out.unit_pts = Arc::from(pts_scratch.as_slice());
 
-    out.prev_close_rel_y = if has_prev {
-        let norm_y = clamp_f64((prev_close - lo) / span, 0.0, 1.0) as f32;
-        pad_y + (1.0 - norm_y) * usable_h
+    out.prev_close_unit_y = if has_prev {
+        1.0 - clamp_f64((prev_close - lo) / span, 0.0, 1.0) as f32
     } else {
-        height * 0.5
+        0.5
     };
 }
 

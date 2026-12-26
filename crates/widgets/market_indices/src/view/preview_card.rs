@@ -7,7 +7,7 @@ use std::{
 };
 
 use i18n::locale::Locale;
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::runtime::Handle;
 use ui::{
@@ -33,6 +33,7 @@ use crate::{
         format_range_pos, format_session_state,
     },
     model::{MoveDirection, TopicIdx, session_status_color},
+    view::text_sync::set_text_shape_aware,
 };
 
 const CARD_WIDTH_PX: f32 = 264.0;
@@ -61,6 +62,12 @@ pub struct PreviewCardDom {
     pending_point: Option<LogicalPoint>,
     hover_entered_at_s: Option<f64>,
     active_topic: Option<TopicIdx>,
+    last_name: SmolStr,
+    last_code: SmolStr,
+    last_price: SmolStr,
+    last_pct: SmolStr,
+    last_session_txt: SmolStr,
+    last_kv_vals: [SmolStr; KV_COUNT],
     last_countdown_txt: SmolStr,
     last_countdown_vis: bool,
     last_currency_vis: Option<bool>,
@@ -86,9 +93,12 @@ impl PreviewCardDom {
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
+                        .height(px(18.0))
+                        .flex_shrink(0.0)
                         .align_center()
                         .justify_between()
-                        .gap(sp.xs, px(0.0)),
+                        .gap(sp.xs, px(0.0))
+                        .overflow_hidden(),
                     VisualStyle::default(),
                 );
                 c.window.set_pointer_transparent(hdr, true);
@@ -103,7 +113,7 @@ impl PreviewCardDom {
                     ),
                     LayoutStyle::default()
                         .flex_grow(1.0)
-                        .flex_shrink(1.0)
+                        .flex_basis(px(0.0))
                         .min_width(px(0.0)),
                 );
                 c.window.set_pointer_transparent(name_lbl, true);
@@ -125,9 +135,12 @@ impl PreviewCardDom {
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
+                        .height(px(18.0))
+                        .flex_shrink(0.0)
                         .align_center()
                         .justify_between()
-                        .gap(sp.xs, px(0.0)),
+                        .gap(sp.xs, px(0.0))
+                        .overflow_hidden(),
                     VisualStyle::default(),
                 );
                 c.window.set_pointer_transparent(quote_row, true);
@@ -140,7 +153,10 @@ impl PreviewCardDom {
                         p.text_primary,
                         TextAlign::Start,
                     ),
-                    LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+                    LayoutStyle::default()
+                        .flex_grow(1.0)
+                        .flex_basis(px(0.0))
+                        .min_width(px(0.0)),
                 );
                 c.window.set_pointer_transparent(price_lbl, true);
                 let pct_lbl = c.mount_text_styled(
@@ -159,9 +175,12 @@ impl PreviewCardDom {
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
+                        .height(px(16.0))
+                        .flex_shrink(0.0)
                         .align_center()
                         .justify_between()
-                        .gap(sp.xs, px(0.0)),
+                        .gap(sp.xs, px(0.0))
+                        .overflow_hidden(),
                     VisualStyle::default(),
                 );
                 c.window.set_pointer_transparent(sess_row, true);
@@ -176,10 +195,13 @@ impl PreviewCardDom {
                     sess_row,
                     LayoutStyle::default()
                         .row()
+                        .flex_grow(1.0)
+                        .flex_basis(px(0.0))
+                        .min_width(px(0.0))
                         .align_center()
-                        .gap(sp.xs, px(0.0))
-                        .flex_shrink(1.0)
-                        .min_width(px(0.0)),
+                        .justify_end()
+                        .gap(px(6.0), px(0.0))
+                        .overflow_hidden(),
                     VisualStyle::default(),
                 );
                 c.window.set_pointer_transparent(sess_right, true);
@@ -215,9 +237,12 @@ impl PreviewCardDom {
                         LayoutStyle::default()
                             .row()
                             .width_percent(1.0)
+                            .height(px(16.0))
+                            .flex_shrink(0.0)
                             .align_center()
                             .justify_between()
-                            .gap(sp.sm, px(0.0)),
+                            .gap(sp.sm, px(0.0))
+                            .overflow_hidden(),
                         VisualStyle::default(),
                     );
                     c.window.set_pointer_transparent(r, true);
@@ -225,7 +250,7 @@ impl PreviewCardDom {
                         r,
                         lang.text(keys[i]),
                         single_line_style(&c.theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-                        LayoutStyle::default().flex_shrink(0.0),
+                        LayoutStyle::default().width(px(88.0)).flex_shrink(0.0),
                     );
                     c.window.set_pointer_transparent(lbl, true);
                     let val = c.mount_text_styled(
@@ -239,7 +264,7 @@ impl PreviewCardDom {
                         ),
                         LayoutStyle::default()
                             .flex_grow(1.0)
-                            .flex_shrink(1.0)
+                            .flex_basis(px(0.0))
                             .min_width(px(0.0)),
                     );
                     c.window.set_pointer_transparent(val, true);
@@ -284,6 +309,12 @@ impl PreviewCardDom {
             pending_point: None,
             hover_entered_at_s: None,
             active_topic: None,
+            last_name: SmolStr::new_static(""),
+            last_code: SmolStr::new_static(""),
+            last_price: SmolStr::new_static(""),
+            last_pct: SmolStr::new_static(""),
+            last_session_txt: SmolStr::new_static(""),
+            last_kv_vals: std::array::from_fn(|_| SmolStr::new_static("")),
             last_countdown_txt: SmolStr::new_static(""),
             last_countdown_vis: false,
             last_currency_vis: None,
@@ -471,10 +502,12 @@ impl PreviewCardDom {
                         LayoutStyle::default().flex_shrink(0.0),
                     );
                 }
-                if self.last_countdown_txt != txt {
-                    self.last_countdown_txt = txt.clone();
-                    window.set_text_paint_only(self.countdown_val, txt);
-                }
+                set_text_shape_aware(
+                    window,
+                    self.countdown_val,
+                    &mut self.last_countdown_txt,
+                    txt,
+                );
             }
             None => {
                 if self.last_countdown_vis {
@@ -484,10 +517,12 @@ impl PreviewCardDom {
                         LayoutStyle::default().display_none(),
                     );
                 }
-                if !self.last_countdown_txt.is_empty() {
-                    self.last_countdown_txt = SmolStr::new_static("");
-                    window.set_text_paint_only(self.countdown_val, "");
-                }
+                set_text_shape_aware(
+                    window,
+                    self.countdown_val,
+                    &mut self.last_countdown_txt,
+                    SmolStr::new_static(""),
+                );
             }
         }
     }
@@ -591,12 +626,19 @@ impl PreviewCardDom {
         let p = theme.palette;
         let is_zh = lang.current() == Locale::ZhCn;
 
-        window.set_text_paint_only(self.name_lbl, SmolStr::new(rec.localized_name(is_zh)));
-        window.set_text_paint_only(self.code_lbl, rec.code.clone());
+        set_text_shape_aware(
+            window,
+            self.name_lbl,
+            &mut self.last_name,
+            SmolStr::new(rec.localized_name(is_zh)),
+        );
+        set_text_shape_aware(window, self.code_lbl, &mut self.last_code, rec.code.clone());
 
         let sess_col = session_status_color(rec.session.status, &p);
-        window.set_text_paint_only(
+        set_text_shape_aware(
+            window,
             self.session_val,
+            &mut self.last_session_txt,
             format_session_state(lang, rec.session.status),
         );
         window.set_text_color(self.session_val, sess_col);
@@ -651,9 +693,9 @@ impl PreviewCardDom {
             )
         };
 
-        window.set_text_paint_only(self.price_lbl, price_txt);
+        set_text_shape_aware(window, self.price_lbl, &mut self.last_price, price_txt);
         window.set_text_color(self.price_lbl, price_col);
-        window.set_text_paint_only(self.pct_lbl, pct_txt);
+        set_text_shape_aware(window, self.pct_lbl, &mut self.last_pct, pct_txt);
         window.set_text_color(self.pct_lbl, delta_col);
 
         for (idx, (row, val_txt)) in self.kv_rows.iter().zip(vals).enumerate() {
@@ -667,19 +709,22 @@ impl PreviewCardDom {
                             LayoutStyle::default()
                                 .row()
                                 .width_percent(1.0)
+                                .height(px(16.0))
+                                .flex_shrink(0.0)
                                 .align_center()
                                 .justify_between()
                                 .gap(theme.spacing.sm, px(0.0))
+                                .overflow_hidden()
                         } else {
                             LayoutStyle::default().display_none()
                         },
                     );
                 }
                 if show_cur {
-                    window.set_text_paint_only(row.val, format_smolstr!("{val_txt}"));
+                    set_text_shape_aware(window, row.val, &mut self.last_kv_vals[idx], val_txt);
                 }
             } else {
-                window.set_text_paint_only(row.val, val_txt);
+                set_text_shape_aware(window, row.val, &mut self.last_kv_vals[idx], val_txt);
             }
         }
     }

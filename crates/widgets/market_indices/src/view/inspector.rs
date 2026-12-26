@@ -38,7 +38,10 @@ use crate::{
     },
     model::{MoveDirection, QuotaStatus, TopicIdx, session_badge_tone},
     scene::{InspectorPlotData, build_inspector_base_into, build_inspector_hover},
-    view::actions::{ActionSink, ViewAction, push_action},
+    view::{
+        actions::{ActionSink, ViewAction, push_action},
+        text_sync::{set_text_content_shape_aware, set_text_shape_aware},
+    },
 };
 
 pub const DOCK_BREAKPOINT_PX: f32 = 800.0;
@@ -53,7 +56,9 @@ const X_TICK_POOL: usize = 3;
 struct InspectorChartSig {
     topic: TopicIdx,
     intraday_ver: u64,
-    quote_ver: u64,
+    prev_close_bits: u64,
+    positive: bool,
+    is_prev_session: bool,
     offset: UtcOffset,
     plot_w_q: i32,
     plot_h_q: i32,
@@ -131,7 +136,13 @@ pub struct InspectorBodyDom {
     last_unsub_txt: SmolStr,
     last_prev_session_vis: Option<bool>,
     last_prev_session_txt: SmolStr,
+    last_price_txt: SmolStr,
+    last_price_col: Option<Color>,
+    last_pct_txt: SmolStr,
+    last_delta_txt: SmolStr,
     last_delta_col: Option<Color>,
+    last_updated_txt: SmolStr,
+    last_metric_vals: [SmolStr; 10],
     last_y_tick_pos: [Option<i32>; Y_TICK_POOL],
     last_y_tick_txt: [SmolStr; Y_TICK_POOL],
     last_x_tick_pos: [Option<i32>; X_TICK_POOL],
@@ -226,7 +237,7 @@ impl InspectorBodyDom {
         let a_cmp = Rc::clone(actions);
         let d_cmp = dispatcher.clone();
         let compare_btn = Button::icon(
-            IconName::Layers,
+            IconName::LineChart,
             lang.text("widget.market_indices.context.add_compare"),
         )
         .size(ControlSize::Xs)
@@ -367,7 +378,10 @@ impl InspectorBodyDom {
                 p.text_primary,
                 TextAlign::Start,
             ),
-            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .min_width(px(0.0)),
         );
         let delta_col = ctx.mount_box(
             price_row,
@@ -732,7 +746,13 @@ impl InspectorBodyDom {
             last_unsub_txt: SmolStr::new_static(""),
             last_prev_session_vis: None,
             last_prev_session_txt: SmolStr::new_static(""),
+            last_price_txt: SmolStr::new_static(""),
+            last_price_col: None,
+            last_pct_txt: SmolStr::new_static(""),
+            last_delta_txt: SmolStr::new_static(""),
             last_delta_col: None,
+            last_updated_txt: SmolStr::new_static(""),
+            last_metric_vals: std::array::from_fn(|_| SmolStr::new_static("")),
             last_y_tick_pos: [None; Y_TICK_POOL],
             last_y_tick_txt: std::array::from_fn(|_| SmolStr::new_static("")),
             last_x_tick_pos: [None; X_TICK_POOL],
@@ -948,28 +968,39 @@ impl InspectorBodyDom {
             };
         self.positive_for_hover = positive;
 
-        window.set_text_content_paint_only(
+        let price_col_changed = theme_changed || self.last_price_col != Some(price_col);
+        self.last_price_col = Some(price_col);
+        set_text_content_shape_aware(
+            window,
             self.price_lbl,
-            TextContent::styled(
-                price_txt.clone(),
-                single_line_style(theme, TextRole::DisplayKpi, price_col, TextAlign::Start),
-            ),
+            &mut self.last_price_txt,
+            price_txt.clone(),
+            single_line_style(theme, TextRole::DisplayKpi, price_col, TextAlign::Start),
+            price_col_changed,
         );
-        window.set_text_content_paint_only(
+        let delta_col_changed = theme_changed || self.last_delta_col != Some(delta_col);
+        set_text_content_shape_aware(
+            window,
             self.pct_lbl,
-            TextContent::styled(
-                pct_txt.clone(),
-                single_line_style(theme, TextRole::Numeric, delta_col, TextAlign::End),
-            ),
+            &mut self.last_pct_txt,
+            pct_txt.clone(),
+            single_line_style(theme, TextRole::Numeric, delta_col, TextAlign::End),
+            delta_col_changed,
         );
-        window.set_text_content_paint_only(
+        set_text_content_shape_aware(
+            window,
             self.delta_lbl,
-            TextContent::styled(
-                delta_txt.clone(),
-                single_line_style(theme, TextRole::NumericCompact, delta_col, TextAlign::End),
-            ),
+            &mut self.last_delta_txt,
+            delta_txt.clone(),
+            single_line_style(theme, TextRole::NumericCompact, delta_col, TextAlign::End),
+            delta_col_changed,
         );
-        window.set_text_paint_only(self.updated_lbl, updated_txt);
+        set_text_shape_aware(
+            window,
+            self.updated_lbl,
+            &mut self.last_updated_txt,
+            updated_txt,
+        );
 
         let show_prev = rec.intraday.is_previous_session;
         if self.last_prev_session_vis != Some(show_prev) {
@@ -1009,31 +1040,52 @@ impl InspectorBodyDom {
             std::array::from_fn(|_| SmolStr::new_static("--"))
         };
 
-        for (cell, val_txt) in self.metrics.iter().zip(metric_values) {
-            window.set_text_paint_only(cell.val, val_txt);
+        for (idx, (cell, val_txt)) in self.metrics.iter().zip(metric_values).enumerate() {
+            set_text_shape_aware(window, cell.val, &mut self.last_metric_vals[idx], val_txt);
         }
-        if theme_changed || self.last_delta_col != Some(delta_col) {
+        if delta_col_changed {
             self.last_delta_col = Some(delta_col);
             window.set_text_color(self.metrics[1].val, delta_col);
             window.set_text_color(self.metrics[2].val, delta_col);
         }
 
         let plot_rect_screen = window.node_screen_rect(self.plot_box);
-        let plot_w = if plot_rect_screen.size.width.0 > 4.0 {
-            plot_rect_screen.size.width.0
+        let plot_w =
+            if plot_rect_screen.size.width.0.is_finite() && plot_rect_screen.size.width.0 > 4.0 {
+                plot_rect_screen.size.width.0
+            } else {
+                240.0
+            };
+        let plot_h =
+            if plot_rect_screen.size.height.0.is_finite() && plot_rect_screen.size.height.0 > 4.0 {
+                plot_rect_screen.size.height.0
+            } else {
+                CHART_HEIGHT_PX
+            };
+
+        let allow_non_pos = rec.asset_class == MarketIndexAssetClass::BondYield;
+        let valid_ref = |v: f64| v.is_finite() && (allow_non_pos || v > 0.0);
+        let prev_close = if valid_ref(rec.intraday.prev_close_price) {
+            rec.intraday.prev_close_price
         } else {
-            240.0
+            rec.quote
+                .map(|q| q.prev_close_price)
+                .filter(|&v| valid_ref(v))
+                .unwrap_or(f64::NAN)
         };
-        let plot_h = if plot_rect_screen.size.height.0 > 4.0 {
-            plot_rect_screen.size.height.0
+        let prev_close_bits = if prev_close.is_finite() {
+            prev_close.to_bits()
         } else {
-            CHART_HEIGHT_PX
+            u64::MAX
         };
+        let is_prev_session = rec.intraday.is_previous_session;
 
         let next_sig = InspectorChartSig {
             topic,
             intraday_ver: rec.intraday.version,
-            quote_ver: rec.quote.map_or(0, |q| q.version),
+            prev_close_bits,
+            positive,
+            is_prev_session,
             offset,
             plot_w_q: (plot_w * 2.0).round() as i32,
             plot_h_q: (plot_h * 2.0).round() as i32,
@@ -1041,8 +1093,13 @@ impl InspectorBodyDom {
         };
 
         if self.last_chart_sig.as_ref() != Some(&next_sig) {
-            self.last_chart_sig = Some(next_sig);
             let has_pts = !rec.intraday.points.is_empty();
+            let same_topic_rebuild = self
+                .last_chart_sig
+                .as_ref()
+                .is_some_and(|s| s.topic == topic)
+                && has_pts;
+            self.last_chart_sig = Some(next_sig);
             if self.no_intraday_visible == has_pts {
                 self.no_intraday_visible = !has_pts;
                 let _ = window.set_layout_style(
@@ -1060,16 +1117,6 @@ impl InspectorBodyDom {
             }
 
             if has_pts {
-                let allow_non_pos = rec.asset_class == MarketIndexAssetClass::BondYield;
-                let valid_ref = |v: f64| v.is_finite() && (allow_non_pos || v > 0.0);
-                let prev_close = if valid_ref(rec.intraday.prev_close_price) {
-                    rec.intraday.prev_close_price
-                } else {
-                    rec.quote
-                        .map(|q| q.prev_close_price)
-                        .filter(|&v| valid_ref(v))
-                        .unwrap_or(f64::NAN)
-                };
                 let plot = PlotRect::new(0.0, 0.0, plot_w, plot_h);
                 build_inspector_base_into(
                     &rec.intraday.points,
@@ -1077,7 +1124,7 @@ impl InspectorBodyDom {
                     dec,
                     rec.asset_class,
                     positive,
-                    rec.intraday.is_previous_session,
+                    is_prev_session,
                     offset,
                     plot,
                     &p,
@@ -1096,7 +1143,11 @@ impl InspectorBodyDom {
                 window.set_chart(self.base_chart_node, ChartContent::new());
                 self.hide_chart_ticks(window);
             }
-            self.clear_hover(window);
+            if same_topic_rebuild && let Some(lx) = self.last_hover_x {
+                self.apply_hover_at_local_x(window, theme, engine, offset, lx);
+            } else {
+                self.clear_hover(window);
+            }
         }
     }
 
@@ -1124,10 +1175,12 @@ impl InspectorBodyDom {
                         LayoutStyle::default().flex_shrink(0.0),
                     );
                 }
-                if self.last_countdown_txt != txt {
-                    self.last_countdown_txt = txt.clone();
-                    window.set_text_paint_only(self.countdown_lbl, txt);
-                }
+                set_text_shape_aware(
+                    window,
+                    self.countdown_lbl,
+                    &mut self.last_countdown_txt,
+                    txt,
+                );
             }
             None => {
                 if self.last_countdown_visible {
@@ -1137,10 +1190,12 @@ impl InspectorBodyDom {
                         LayoutStyle::default().display_none(),
                     );
                 }
-                if !self.last_countdown_txt.is_empty() {
-                    self.last_countdown_txt = SmolStr::new_static("");
-                    window.set_text_paint_only(self.countdown_lbl, "");
-                }
+                set_text_shape_aware(
+                    window,
+                    self.countdown_lbl,
+                    &mut self.last_countdown_txt,
+                    SmolStr::new_static(""),
+                );
             }
         }
     }
@@ -1179,6 +1234,21 @@ impl InspectorBodyDom {
             .last_hover_x
             .is_some_and(|prev| (prev - lx).abs() < 0.5)
         {
+            return;
+        }
+        self.apply_hover_at_local_x(window, theme, engine, offset, lx);
+    }
+
+    fn apply_hover_at_local_x(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        engine: &MarketIndicesEngine,
+        offset: UtcOffset,
+        lx: f32,
+    ) {
+        if !self.has_plot_data || !lx.is_finite() {
+            self.clear_hover(window);
             return;
         }
         self.last_hover_x = Some(lx);
@@ -1268,6 +1338,7 @@ impl InspectorBodyDom {
         self.last_locale = None;
         self.last_theme = None;
         self.last_tick_theme = None;
+        self.last_price_col = None;
         self.last_delta_col = None;
         self.last_asset_txt = SmolStr::new_static("");
         self.last_session_txt = SmolStr::new_static("");

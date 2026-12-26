@@ -100,6 +100,8 @@ define_icons! {
         Image => "image", Quotes => "quotes", Rows => "rows", Cards => "cards",
         Faders => "faders", GearSix => "gear-six",
         List => "list", Article => "article", Sparkle => "sparkle",
+        ListDashes => "list-dashes", ArrowsOutLineVertical => "arrows-out-line-vertical",
+        ArrowsInLineVertical => "arrows-in-line-vertical", LineChart => "chart-line",
     }
     phosphor_fill {
         StarFill => "star-fill",

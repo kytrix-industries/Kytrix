@@ -2,19 +2,36 @@ use std::{sync::Arc, time::Duration};
 
 use data_core::stream::StreamCloseReason;
 use i18n::locale::Locale;
-use kytrix_model::memory::InMemoryKytrixHub;
+use kytrix_model::{
+    domains::{MarketIndexAssetClass, MarketIndicesCatalog},
+    memory::InMemoryKytrixHub,
+};
 use smol_str::SmolStr;
-use widget::headless::assertions::{assert_contains_text, assert_not_contains_text};
+use ui::{
+    chart::ChartLayer,
+    event::Modifiers,
+    kit::icon::IconName,
+    math::{LogicalSize, ScaleFactor, px},
+};
+use widget::{
+    contract::Widget,
+    headless::assertions::{assert_contains_text, assert_not_contains_text},
+};
 use widget_market_indices::{
     clock::ManualMarketIndicesClock,
     config::{MarketIndicesConfig, MarketIndicesView},
+    view::{
+        grid::{CARD_HEIGHT_PX, solve_grid_columns},
+        table::TableViewDom,
+        text_sync::effective_height,
+    },
     widget::ACTION_ADD_FEATURED,
 };
 
 use crate::fixtures::{
-    DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, click_listbox_option,
-    entitled_session, find_visible_node_by_a11y_in, find_visible_text_in, large_catalog,
-    make_harness, make_intraday, make_quote, sample_catalog, seed_sample_quotes,
+    DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, cat, click_listbox_option, def,
+    entitled_session, find_visible_node_by_a11y_in, find_visible_text_in, is_descendant,
+    large_catalog, make_harness, make_intraday, make_quote, sample_catalog, seed_sample_quotes,
     selection_from_catalog, switch_view, visible_texts_in, wait_catalog_ready, wait_quote_ready,
     widget_ref,
 };
@@ -118,10 +135,23 @@ fn chrome_header_toolbar_responsive_overflow_and_footer_contract() {
         find_visible_node_by_a11y_in(
             &h,
             toolbar_root,
-            accesskit::Role::Button,
+            accesskit::Role::RadioGroup,
             "Group by category"
         )
         .is_some()
+    );
+    assert!(
+        find_visible_node_by_a11y_in(
+            &h,
+            toolbar_root,
+            accesskit::Role::RadioButton,
+            "Group by category"
+        )
+        .is_some()
+    );
+    assert!(
+        find_visible_node_by_a11y_in(&h, toolbar_root, accesskit::Role::RadioButton, "Flat list")
+            .is_some()
     );
 
     switch_view(&mut h, &pane_id, MarketIndicesView::Compare);
@@ -129,7 +159,16 @@ fn chrome_header_toolbar_responsive_overflow_and_footer_contract() {
         find_visible_node_by_a11y_in(
             &h,
             toolbar_root,
-            accesskit::Role::Button,
+            accesskit::Role::RadioGroup,
+            "Group by category"
+        )
+        .is_none()
+    );
+    assert!(
+        find_visible_node_by_a11y_in(
+            &h,
+            toolbar_root,
+            accesskit::Role::RadioButton,
             "Group by category"
         )
         .is_none()
@@ -141,7 +180,7 @@ fn chrome_header_toolbar_responsive_overflow_and_footer_contract() {
 
     switch_view(&mut h, &pane_id, MarketIndicesView::Grid);
 
-    h.resize(620.0, 760.0);
+    h.resize(420.0, 760.0);
     h.pump_until_idle(40);
     assert!(h.rect_of(overflow_btn).size.width.value() > 16.0);
     h.click_node(overflow_btn);
@@ -676,4 +715,916 @@ fn minimum_320x200_pane_all_views_toolbar_and_footer_no_overflow() {
         );
         assert_no_overlap(&h);
     }
+}
+
+fn child_image_resource(
+    h: &widget::headless::harness::WidgetHarness,
+    parent: ui::tree::NodeId,
+) -> ui::resources::ResourceId {
+    let img = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| n.visible && is_descendant(h.window(), n.id, parent) && n.kind == "Image")
+        .expect("visible child image");
+    h.window()
+        .image_content(img.id)
+        .expect("image content")
+        .resource_id
+}
+
+#[test]
+fn toolbar_grouping_segmented_and_collapse_icons_verified() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(10)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = sample_catalog();
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 8),
+        view: MarketIndicesView::Grid,
+        group_by_category: true,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 760.0), Some("acct_1"));
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "SPX");
+
+    let toolbar_root = widget_ref(&h, &pane_id).root_view().chrome().toolbar_root();
+    let grouped_btn = find_visible_node_by_a11y_in(
+        &h,
+        toolbar_root,
+        accesskit::Role::RadioButton,
+        "Group by category",
+    )
+    .expect("grouped radio button");
+    let flat_btn =
+        find_visible_node_by_a11y_in(&h, toolbar_root, accesskit::Role::RadioButton, "Flat list")
+            .expect("flat radio button");
+    assert_eq!(
+        child_image_resource(&h, grouped_btn),
+        IconName::ListDashes.resource_id()
+    );
+    assert_eq!(
+        child_image_resource(&h, flat_btn),
+        IconName::List.resource_id()
+    );
+
+    let collapse_btn =
+        find_visible_node_by_a11y_in(&h, toolbar_root, accesskit::Role::Button, "Collapse all")
+            .expect("collapse button");
+    assert_eq!(
+        child_image_resource(&h, collapse_btn),
+        IconName::ArrowsInLineVertical.resource_id()
+    );
+
+    h.click_node(flat_btn);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).config().group_by_category);
+    assert!(
+        find_visible_node_by_a11y_in(&h, toolbar_root, accesskit::Role::Button, "Collapse")
+            .is_none()
+    );
+
+    h.click_node(grouped_btn);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).config().group_by_category);
+    let collapse_btn2 =
+        find_visible_node_by_a11y_in(&h, toolbar_root, accesskit::Role::Button, "Collapse all")
+            .expect("collapse button restored");
+    assert_eq!(
+        child_image_resource(&h, collapse_btn2),
+        IconName::ArrowsInLineVertical.resource_id()
+    );
+
+    h.click_node(collapse_btn2);
+    h.pump_until_idle(40);
+    assert!(
+        widget_ref(&h, &pane_id)
+            .engine()
+            .are_all_categories_collapsed()
+    );
+    let expand_btn =
+        find_visible_node_by_a11y_in(&h, toolbar_root, accesskit::Role::Button, "Expand all")
+            .expect("expand button");
+    assert_eq!(
+        child_image_resource(&h, expand_btn),
+        IconName::ArrowsOutLineVertical.resource_id()
+    );
+
+    h.click_node(expand_btn);
+    h.pump_until_idle(40);
+    assert!(
+        !widget_ref(&h, &pane_id)
+            .engine()
+            .are_all_categories_collapsed()
+    );
+    assert_eq!(
+        child_image_resource(&h, collapse_btn2),
+        IconName::ArrowsInLineVertical.resource_id()
+    );
+
+    h.resize(420.0, 760.0);
+    h.pump_until_idle(40);
+    let overflow_btn = widget_ref(&h, &pane_id)
+        .root_view()
+        .chrome()
+        .overflow_btn_node();
+    h.click_node(overflow_btn);
+    h.pump_until_idle(40);
+    let portal = h.window().portal_root();
+    let group_switch =
+        find_visible_node_by_a11y_in(&h, portal, accesskit::Role::Switch, "Group by category")
+            .expect("overflow group switch");
+    let pop_collapse_btn =
+        find_visible_node_by_a11y_in(&h, portal, accesskit::Role::Button, "Collapse all")
+            .expect("overflow collapse button");
+    assert_eq!(
+        child_image_resource(&h, pop_collapse_btn),
+        IconName::ArrowsInLineVertical.resource_id()
+    );
+    h.click_node(pop_collapse_btn);
+    h.pump_until_idle(40);
+    assert!(
+        widget_ref(&h, &pane_id)
+            .engine()
+            .are_all_categories_collapsed()
+    );
+    assert_eq!(
+        child_image_resource(&h, pop_collapse_btn),
+        IconName::ArrowsOutLineVertical.resource_id()
+    );
+    h.click_node(pop_collapse_btn);
+    h.pump_until_idle(40);
+
+    h.click_node(group_switch);
+    h.pump_until_idle(80);
+    assert!(!widget_ref(&h, &pane_id).config().group_by_category);
+    h.click_node(group_switch);
+    h.pump_until_idle(80);
+    assert!(widget_ref(&h, &pane_id).config().group_by_category);
+    assert_no_overlap(&h);
+}
+
+#[test]
+fn grid_card_layout_always_visible_handle_swapped_code_name_right_aligned_and_category_no_ellipsis()
+{
+    let long_cat_en_1 = "Americas Broad Equity & Sector Benchmarks";
+    let long_cat_zh_1 = "美洲宽基股票与行业基准指数集合";
+    let long_cat_en_2 = "Global Sovereign & Corporate Fixed Income Benchmarks";
+    let long_cat_zh_2 = "全球主权与企业固定收益基准指数";
+    let mut indices = Vec::new();
+    for i in 0..16 {
+        let code = format!("EQ{i:02}");
+        let en = format!("Equity Benchmark {i:02}");
+        let zh = format!("股票基准{i:02}");
+        indices.push(def(
+            &code,
+            "americas_long",
+            &en,
+            &zh,
+            MarketIndexAssetClass::EquityIndex,
+            2,
+            Some("XNYS"),
+            Some("USD"),
+            i < 2,
+        ));
+    }
+    for i in 0..8 {
+        let code = format!("RT{i:02}");
+        let en = format!("Treasury Yield Benchmark {i:02}");
+        let zh = format!("国债收益率基准{i:02}");
+        indices.push(def(
+            &code,
+            "rates_long",
+            &en,
+            &zh,
+            MarketIndexAssetClass::BondYield,
+            3,
+            Some("XCME"),
+            Some("USD"),
+            false,
+        ));
+    }
+    let custom_cat = MarketIndicesCatalog {
+        revision: 1,
+        categories: vec![
+            cat("americas_long", long_cat_en_1, long_cat_zh_1),
+            cat("rates_long", long_cat_en_2, long_cat_zh_2),
+        ],
+        indices: indices.clone(),
+    };
+
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(64)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    hub.state.write().market_indices_catalog = Ok(Some(custom_cat.clone()));
+    for (i, d) in indices.iter().enumerate() {
+        let (last, prev) = if d.asset_class == MarketIndexAssetClass::BondYield {
+            (4.10 + (i as f64) * 0.05, 4.00)
+        } else if i % 2 == 0 {
+            (10020.0, 10000.0)
+        } else {
+            (11234.56, 10000.0)
+        };
+        hub.publish_market_index_quote(make_quote(&d.code, last, prev, true, DEFAULT_NOW_MS));
+        hub.publish_market_index_intraday(make_intraday(
+            &d.code,
+            prev,
+            DEFAULT_NOW_MS - 3_600_000,
+            24,
+            ((last - prev) / prev) * 100.0,
+            false,
+        ));
+    }
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&custom_cat, 24),
+        view: MarketIndicesView::Grid,
+        group_by_category: true,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(hub, clock, cfg, (980.0, 480.0), Some("acct_1"));
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "EQ00");
+
+    let vp = widget_ref(&h, &pane_id).root_view().grid().viewport();
+    let handles_rest: Vec<_> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.width > 0.5
+                && is_descendant(h.window(), n.id, vp)
+                && n.kind == "Image"
+                && h.window()
+                    .image_content(n.id)
+                    .is_some_and(|c| c.resource_id == IconName::DotsSixVertical.resource_id())
+        })
+        .collect();
+    assert!(handles_rest.len() >= 4);
+    for hn in &handles_rest {
+        let handle_box = h.window().parent(hn.id).expect("drag handle box");
+        let box_r = h.rect_of(handle_box);
+        assert!(box_r.size.width.value() >= 10.0);
+        assert!(
+            h.window()
+                .visual_style(handle_box)
+                .map_or(1.0, |s| s.opacity)
+                >= 0.99
+        );
+    }
+
+    let vp_r = h.rect_of(vp);
+    let r0 = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(0)
+        .expect("card 0");
+    h.hover(
+        vp_r.origin.x.value() + r0.origin.x.value() + 30.0,
+        vp_r.origin.y.value() + r0.origin.y.value() + 30.0,
+    );
+    h.pump_frames(4, 16.6);
+    h.hover(2.0, 2.0);
+    h.pump_frames(4, 16.6);
+    let handles_after_leave = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.width > 0.5
+                && is_descendant(h.window(), n.id, vp)
+                && n.kind == "Image"
+                && h.window()
+                    .image_content(n.id)
+                    .is_some_and(|c| c.resource_id == IconName::DotsSixVertical.resource_id())
+        })
+        .count();
+    assert_eq!(handles_after_leave, handles_rest.len());
+
+    let mut checked_cards = 0usize;
+    let nodes = h.dom_nodes();
+    for card_btn in nodes.iter().filter(|n| {
+        n.visible
+            && n.width > 120.0
+            && n.height >= CARD_HEIGHT_PX - 2.0
+            && is_descendant(h.window(), n.id, vp)
+            && n.a11y_role == Some(accesskit::Role::Button)
+    }) {
+        let texts: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.visible && is_descendant(h.window(), n.id, card_btn.id))
+            .filter(|n| n.text.as_deref().is_some_and(|t| !t.is_empty()))
+            .collect();
+        let code_n = texts
+            .iter()
+            .find(|n| {
+                n.text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("EQ") || t.starts_with("RT"))
+            })
+            .expect("code node");
+        let name_n = texts
+            .iter()
+            .find(|n| n.text.as_deref().is_some_and(|t| t.contains("Benchmark")))
+            .expect("name node");
+        assert!(
+            code_n.y < name_n.y,
+            "expected code above name: code_y={} name_y={}",
+            code_n.y,
+            name_n.y
+        );
+
+        let pct_n = texts
+            .iter()
+            .find(|n| {
+                n.text
+                    .as_deref()
+                    .is_some_and(|t| (t.starts_with('+') || t.starts_with('-')) && t.ends_with('%'))
+            })
+            .expect("pct node");
+        let delta_n = texts
+            .iter()
+            .find(|n| {
+                n.text.as_deref().is_some_and(|t| {
+                    (t.starts_with('+') || t.starts_with('-'))
+                        && !t.ends_with('%')
+                        && n.id != pct_n.id
+                })
+            })
+            .expect("delta node");
+        let pct_right = pct_n.x + pct_n.width;
+        let delta_right = delta_n.x + delta_n.width;
+        assert!(
+            (pct_right - delta_right).abs() <= 1.0,
+            "pct_right={pct_right} delta_right={delta_right}"
+        );
+        checked_cards += 1;
+    }
+    assert!(checked_cards >= 4);
+
+    let assert_headers_no_clip = |harness: &widget::headless::harness::WidgetHarness,
+                                  expected_title: &str| {
+        let all = harness.dom_nodes();
+        let title_n = all
+            .iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(harness.window(), n.id, vp)
+                    && n.text.as_deref() == Some(expected_title)
+            })
+            .unwrap_or_else(|| panic!("missing header {expected_title}"));
+        let hdr_btn = all
+            .iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && is_descendant(harness.window(), n.id, vp)
+                    && is_descendant(harness.window(), title_n.id, n.id)
+            })
+            .expect("header button");
+        let count_n = all
+            .iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(harness.window(), n.id, hdr_btn.id)
+                    && n.text
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with('(') && t.ends_with(')'))
+            })
+            .expect("count node");
+        assert!(title_n.x + title_n.width <= count_n.x + 0.5);
+        assert!(count_n.x + count_n.width <= hdr_btn.x + hdr_btn.width + 0.5);
+    };
+
+    assert_headers_no_clip(&h, long_cat_en_1);
+    for _ in 0..4 {
+        h.wheel_px(
+            vp_r.origin.x.value() + 100.0,
+            vp_r.origin.y.value() + 100.0,
+            0.0,
+            180.0,
+            Modifiers::empty(),
+        );
+    }
+    h.pump_until_idle(80);
+    assert_headers_no_clip(&h, long_cat_en_2);
+    for _ in 0..6 {
+        h.wheel_px(
+            vp_r.origin.x.value() + 100.0,
+            vp_r.origin.y.value() + 100.0,
+            0.0,
+            -180.0,
+            Modifiers::empty(),
+        );
+    }
+    h.pump_until_idle(80);
+    assert_headers_no_clip(&h, long_cat_en_1);
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(40);
+    assert_headers_no_clip(&h, long_cat_zh_1);
+    h.set_language(Locale::En);
+    h.pump_until_idle(40);
+
+    switch_view(&mut h, &pane_id, MarketIndicesView::Table);
+    h.click_a11y(accesskit::Role::ColumnHeader, "Latest");
+    h.pump_until_idle(40);
+    switch_view(&mut h, &pane_id, MarketIndicesView::Grid);
+    let handles_sorted = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.width > 0.5
+                && is_descendant(h.window(), n.id, vp)
+                && n.kind == "Image"
+                && h.window()
+                    .image_content(n.id)
+                    .is_some_and(|c| c.resource_id == IconName::DotsSixVertical.resource_id())
+        })
+        .count();
+    assert_eq!(handles_sorted, 0);
+    assert_no_overlap(&h);
+}
+
+#[test]
+fn grid_bounded_fluid_hysteresis_and_maximize_restore_zero_lag_zero_overlap() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(64)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = large_catalog(32);
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    for (i, d) in cat.indices.iter().enumerate() {
+        let base = 1000.0 + i as f64 * 10.0;
+        let last = base * 1.015;
+        hub.publish_market_index_quote(make_quote(&d.code, last, base, true, DEFAULT_NOW_MS));
+        hub.publish_market_index_intraday(make_intraday(
+            &d.code,
+            base,
+            DEFAULT_NOW_MS - 3_600_000,
+            24,
+            1.5,
+            false,
+        ));
+    }
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 32),
+        view: MarketIndicesView::Grid,
+        group_by_category: true,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(hub, clock, cfg, (600.0, 760.0), Some("acct_1"));
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "IDX0000");
+
+    let count_cols = |harness: &widget::headless::harness::WidgetHarness| -> (usize, f32) {
+        let grid = widget_ref(harness, &pane_id).root_view().grid();
+        let mut xs = Vec::new();
+        let mut max_w = 0.0_f32;
+        for i in 0..32 {
+            if let Some(r) = grid.item_rect(i) {
+                max_w = max_w.max(r.size.width.value());
+                let x = r.origin.x.value();
+                if !xs.iter().any(|&px_x: &f32| (px_x - x).abs() < 1.0) {
+                    xs.push(x);
+                }
+            }
+        }
+        (xs.len(), max_w)
+    };
+
+    h.resize(600.0, 760.0);
+    h.pump_until_idle(40);
+    let (cols_600, _) = count_cols(&h);
+    assert_eq!(cols_600, 3);
+
+    h.resize(800.0, 760.0);
+    h.pump_until_idle(40);
+    let (cols_800_up, _) = count_cols(&h);
+    assert_eq!(cols_800_up, 3);
+
+    h.resize(1200.0, 760.0);
+    h.pump_until_idle(40);
+    let (cols_1200, _) = count_cols(&h);
+    assert!(cols_1200 >= 4);
+
+    h.resize(800.0, 760.0);
+    h.pump_until_idle(40);
+    let (cols_800_down, _) = count_cols(&h);
+    assert_eq!(cols_800_down, 4);
+
+    for w in [
+        320.0_f32, 420.0, 600.0, 800.0, 1200.0, 1920.0, 1200.0, 800.0, 600.0, 420.0, 320.0,
+    ] {
+        h.resize(w, 760.0);
+        h.pump_until_idle(40);
+        let (_, max_w) = count_cols(&h);
+        assert!(max_w <= 260.5, "w={w} max_w={max_w}");
+        assert_no_overlap(&h);
+    }
+
+    let (_, _expected_1col) = solve_grid_columns(304.0, 1);
+
+    let assert_frame1_clean = |harness: &widget::headless::harness::WidgetHarness, label: &str| {
+        let grid = widget_ref(harness, &pane_id).root_view().grid();
+        let vp = grid.viewport();
+        let vp_r = harness.rect_of(vp);
+        let nodes = harness.dom_nodes();
+        let card_rects: Vec<_> = nodes
+            .iter()
+            .filter(|n| {
+                n.visible
+                    && n.width > 80.0
+                    && (n.height - CARD_HEIGHT_PX).abs() <= 2.0
+                    && is_descendant(harness.window(), n.id, vp)
+                    && n.a11y_role == Some(accesskit::Role::Button)
+            })
+            .map(|n| (n.x, n.y, n.x + n.width, n.y + n.height))
+            .collect();
+        assert!(!card_rects.is_empty(), "{label}: no visible cards");
+        for (i, &(ax0, ay0, ax1, ay1)) in card_rects.iter().enumerate() {
+            assert!(
+                ax0 >= vp_r.origin.x.value() - 0.5
+                    && ax1 <= vp_r.origin.x.value() + vp_r.size.width.value() + 0.5,
+                "{label}: card {i} outside viewport: [{ax0}, {ax1}] vs [{}, {}]",
+                vp_r.origin.x.value(),
+                vp_r.origin.x.value() + vp_r.size.width.value()
+            );
+            for (j, &(bx0, by0, bx1, by1)) in card_rects.iter().enumerate().skip(i + 1) {
+                let overlap_x = ax0.max(bx0) < ax1.min(bx1) - 0.5;
+                let overlap_y = ay0.max(by0) < ay1.min(by1) - 0.5;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "{label}: card overlap {i}=({ax0},{ay0},{ax1},{ay1}) {j}=({bx0},{by0},{bx1},{by1})"
+                );
+            }
+        }
+        let chart = harness
+            .window()
+            .chart_content(grid.grid_chart_node())
+            .expect("grid chart content");
+        let vp_origin_x = vp_r.origin.x.value();
+        let vp_origin_y = vp_r.origin.y.value();
+        let mut spark_lines = 0usize;
+        for layer in &chart.layers {
+            if let ChartLayer::Polyline(poly) = layer
+                && poly.dash.is_none()
+                && !poly.points.is_empty()
+            {
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for pt in &poly.points {
+                    let sx = vp_origin_x + pt.x.0;
+                    let sy = vp_origin_y + pt.y.0;
+                    min_x = min_x.min(sx);
+                    max_x = max_x.max(sx);
+                    min_y = min_y.min(sy);
+                    max_y = max_y.max(sy);
+                }
+                let inside_some_card = card_rects.iter().any(|&(cx0, cy0, cx1, cy1)| {
+                    min_x >= cx0 - 0.5
+                        && max_x <= cx1 + 0.5
+                        && min_y >= cy0 - 0.5
+                        && max_y <= cy1 + 0.5
+                });
+                assert!(
+                    inside_some_card,
+                    "{label}: orphan sparkline bounds ({min_x}..{max_x}, {min_y}..{max_y})"
+                );
+                spark_lines += 1;
+            }
+        }
+        assert_eq!(spark_lines, card_rects.len(), "{label}: sparkline count");
+    };
+
+    h.resize(1920.0, 1080.0);
+    h.pump_until_idle(40);
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(920.0), px(640.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_frame(16.6);
+    assert_frame1_clean(&h, "maximize_to_restore_frame1");
+    h.pump_until_idle(40);
+
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(1920.0), px(1080.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_frame(16.6);
+    assert_frame1_clean(&h, "restore_to_maximize_frame1");
+}
+
+#[test]
+fn table_multi_dpi_vertical_centering_and_zero_overlay_drift() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(64)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = large_catalog(24);
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    for (i, d) in cat.indices.iter().enumerate() {
+        let base = 1000.0 + i as f64 * 10.0;
+        let last = base * 1.012;
+        hub.publish_market_index_quote(make_quote(&d.code, last, base, true, DEFAULT_NOW_MS));
+        hub.publish_market_index_intraday(make_intraday(
+            &d.code,
+            base,
+            DEFAULT_NOW_MS - 3_600_000,
+            24,
+            1.2,
+            false,
+        ));
+    }
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 24),
+        view: MarketIndicesView::Table,
+        group_by_category: true,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 640.0), Some("acct_1"));
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "IDX0000");
+
+    for dpr in [1.0_f32, 1.25, 1.5, 2.0] {
+        h.headless.resize_window(
+            h.win,
+            LogicalSize::new(px(1100.0), px(640.0)),
+            ScaleFactor::new(dpr),
+        );
+        h.pump_until_idle(40);
+        let eff_row_h = effective_height(TableViewDom::ROW_H_PX, dpr);
+
+        let table = widget_ref(&h, &pane_id).root_view().table();
+        let slot = table.table_slot();
+        let slot_r = h.rect_of(slot);
+        h.wheel_px(
+            slot_r.origin.x.value() + 200.0,
+            slot_r.origin.y.value() + 180.0,
+            0.0,
+            140.0,
+            Modifiers::empty(),
+        );
+        h.pump_until_idle(80);
+
+        let nodes = h.dom_nodes();
+        let mut item_rows: Vec<(ui::tree::NodeId, f32, f32)> = nodes
+            .iter()
+            .filter(|n| {
+                n.visible
+                    && n.width > 200.0
+                    && (n.height - eff_row_h).abs() <= 1.5
+                    && is_descendant(h.window(), n.id, slot)
+                    && n.a11y_role == Some(accesskit::Role::Row)
+            })
+            .filter_map(|n| {
+                let vr = h.visual_rect_of(n.id);
+                let vy = vr.origin.y.value();
+                let vh = vr.size.height.value();
+                (vy >= slot_r.origin.y.value() + 0.5
+                    && vy + vh <= slot_r.origin.y.value() + slot_r.size.height.value() - 0.5)
+                    .then_some((n.id, vy, vh))
+            })
+            .collect();
+        item_rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert!(item_rows.len() >= 4, "dpr={dpr} too few visible item rows");
+
+        let (_, target_y, target_h) = item_rows[item_rows.len() / 2];
+        let target_cy = target_y + target_h * 0.5;
+        h.hover(slot_r.origin.x.value() + 160.0, target_cy);
+        h.pump_frames(4, 16.6);
+
+        let drag_handle = widget_ref(&h, &pane_id)
+            .root_view()
+            .table()
+            .hover_drag_handle_node();
+        let handle_r = h.visual_rect_of(drag_handle);
+        let handle_cy = handle_r.origin.y.value() + handle_r.size.height.value() * 0.5;
+        assert!(
+            (handle_cy - target_cy).abs() <= 1.0,
+            "dpr={dpr} handle_cy={handle_cy} target_cy={target_cy}"
+        );
+
+        let drag_ind = widget_ref(&h, &pane_id)
+            .root_view()
+            .table()
+            .drag_indicator_node();
+        let backdrop = h.window().parent(drag_ind).expect("backdrop layer");
+        let veil_node = h
+            .window()
+            .children(backdrop)
+            .into_iter()
+            .find(|&id| {
+                let r = h.visual_rect_of(id);
+                r.size.height.value() > 20.0
+                    && h.window().node_motion(id).opacity == Some(1.0)
+                    && h.window()
+                        .visual_style(id)
+                        .is_some_and(|s| s.background.alpha() > 0.01 && s.background.alpha() < 0.2)
+            })
+            .expect("visible hover veil");
+        let veil_r = h.visual_rect_of(veil_node);
+        assert!(
+            (veil_r.origin.y.value() - target_y).abs() <= 1.0
+                && (veil_r.size.height.value() - target_h).abs() <= 1.0,
+            "dpr={dpr} veil={veil_r:?} row=({target_y}, {target_h})"
+        );
+
+        let nodes_after = h.dom_nodes();
+        for &(row_id, row_y, row_h) in &item_rows {
+            let row_cy = row_y + row_h * 0.5;
+            for n in nodes_after.iter().filter(|n| {
+                n.visible
+                    && n.width > 1.0
+                    && n.height > 1.0
+                    && is_descendant(h.window(), n.id, row_id)
+                    && n.text.as_deref().is_some_and(|t| {
+                        t.starts_with('+') || t.starts_with('-') || t.contains(',') || t == "Open"
+                    })
+            }) {
+                let nr = h.visual_rect_of(n.id);
+                let n_cy = nr.origin.y.value() + nr.size.height.value() * 0.5;
+                assert!(
+                    (n_cy - row_cy).abs() <= 1.0,
+                    "dpr={dpr} cell {:?} cy={n_cy} row_cy={row_cy}",
+                    n.text
+                );
+            }
+        }
+
+        let first_row_top = item_rows.first().map_or(0.0, |r| r.1);
+        let last_row_bot = item_rows.last().map_or(0.0, |r| r.1 + r.2);
+        let chart_node = widget_ref(&h, &pane_id)
+            .root_view()
+            .table()
+            .table_chart_node();
+        let chart = h
+            .window()
+            .chart_content(chart_node)
+            .expect("table chart content");
+        let mut checked_sparks = 0usize;
+        for layer in &chart.layers {
+            if let ChartLayer::Polyline(poly) = layer
+                && poly.dash.is_none()
+                && !poly.points.is_empty()
+            {
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for pt in &poly.points {
+                    let sy = slot_r.origin.y.value() + pt.y.0;
+                    min_y = min_y.min(sy);
+                    max_y = max_y.max(sy);
+                }
+                let cy = (min_y + max_y) * 0.5;
+                if cy < first_row_top || cy > last_row_bot {
+                    continue;
+                }
+                let matched = item_rows
+                    .iter()
+                    .any(|&(_, ry, rh)| (cy - (ry + rh * 0.5)).abs() <= 1.0);
+                assert!(matched, "dpr={dpr} sparkline cy={cy} drifted from all rows");
+                checked_sparks += 1;
+            }
+        }
+        assert!(
+            checked_sparks >= 4,
+            "dpr={dpr} checked_sparks={checked_sparks}"
+        );
+    }
+}
+
+#[test]
+fn table_and_compare_headers_2px_inset_and_strict_center_alignment() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(10)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = sample_catalog();
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 8),
+        compare_topics: vec![SmolStr::new_static("SPX"), SmolStr::new_static("US10Y")],
+        view: MarketIndicesView::Table,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 640.0), Some("acct_1"));
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "SPX");
+
+    let assert_header_contract = |harness: &mut widget::headless::harness::WidgetHarness,
+                                  header_row: ui::tree::NodeId,
+                                  right_cols: &[&str]| {
+        let idx_col = find_visible_node_by_a11y_in(
+            harness,
+            header_row,
+            accesskit::Role::ColumnHeader,
+            "Index",
+        )
+        .expect("Index header");
+        let idx_col_r = harness.rect_of(idx_col);
+        let idx_lbl = find_visible_text_in(harness, idx_col, "Index").expect("Index label");
+        let idx_lbl_r = harness.rect_of(idx_lbl);
+        let left_inset = idx_lbl_r.origin.x.value() - idx_col_r.origin.x.value();
+        assert!((1.5..=2.5).contains(&left_inset), "left_inset={left_inset}");
+
+        for name in right_cols {
+            let col = harness
+                .dom_nodes()
+                .into_iter()
+                .find(|n| {
+                    n.visible
+                        && n.width > 0.5
+                        && n.height > 0.5
+                        && is_descendant(harness.window(), n.id, header_row)
+                        && n.a11y_role == Some(accesskit::Role::ColumnHeader)
+                        && n.a11y_label.as_deref() == Some(*name)
+                })
+                .unwrap_or_else(|| panic!("missing right header {name}"))
+                .id;
+            let col_r = harness.rect_of(col);
+            let lbl = harness
+                .dom_nodes()
+                .into_iter()
+                .find(|n| {
+                    n.visible
+                        && n.width > 0.5
+                        && n.height > 0.5
+                        && is_descendant(harness.window(), n.id, col)
+                        && n.text.as_deref() == Some(*name)
+                })
+                .unwrap_or_else(|| panic!("missing right label {name}"))
+                .id;
+            let lbl_r = harness.rect_of(lbl);
+            let right_inset = (col_r.origin.x.value() + col_r.size.width.value())
+                - (lbl_r.origin.x.value() + lbl_r.size.width.value());
+            assert!(
+                (1.5..=2.5).contains(&right_inset),
+                "header={name} right_inset={right_inset}"
+            );
+        }
+
+        for state_idx in 0..3 {
+            let status_col = find_visible_node_by_a11y_in(
+                harness,
+                header_row,
+                accesskit::Role::ColumnHeader,
+                "Status",
+            )
+            .expect("Status header");
+            let col_r = harness.rect_of(status_col);
+            let lbl = find_visible_text_in(harness, status_col, "Status").expect("Status label");
+            let lbl_r = harness.rect_of(lbl);
+            let col_cx = col_r.origin.x.value() + col_r.size.width.value() * 0.5;
+            let lbl_cx = lbl_r.origin.x.value() + lbl_r.size.width.value() * 0.5;
+            assert!(
+                (lbl_cx - col_cx).abs() <= 0.75,
+                "state={state_idx} Status center mismatch: lbl_cx={lbl_cx} col_cx={col_cx}"
+            );
+            let sort_img = harness
+                .dom_nodes()
+                .into_iter()
+                .find(|n| is_descendant(harness.window(), n.id, status_col) && n.kind == "Image")
+                .expect("Status sort icon");
+            assert!(
+                sort_img.x >= lbl_r.origin.x.value() + lbl_r.size.width.value() - 0.5,
+                "sort icon must trail label: icon_x={} lbl_right={}",
+                sort_img.x,
+                lbl_r.origin.x.value() + lbl_r.size.width.value()
+            );
+            harness.click_node(status_col);
+            harness.pump_until_idle(40);
+        }
+    };
+
+    let tbl_hdr = widget_ref(&h, &pane_id)
+        .root_view()
+        .table()
+        .header_row_node();
+    assert_header_contract(
+        &mut h,
+        tbl_hdr,
+        &["Latest", "Change", "Change %", "Updated"],
+    );
+
+    switch_view(&mut h, &pane_id, MarketIndicesView::Compare);
+    let cmp_hdr = widget_ref(&h, &pane_id)
+        .root_view()
+        .compare()
+        .movers_header_row_node();
+    assert_header_contract(&mut h, cmp_hdr, &["Latest", "Change %", "Change"]);
+    assert_no_overlap(&h);
 }

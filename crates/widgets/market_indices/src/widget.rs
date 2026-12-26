@@ -72,6 +72,10 @@ pub struct MarketIndicesWidget {
     has_received_quote: bool,
     inspected_code: Option<SmolStr>,
     selector_draft: Option<SelectorDraft>,
+    last_scale_dpr: f32,
+    last_grid_vp_geom: (f32, f32, f32),
+    last_table_slot_geom: (f32, f32, f32),
+    last_compare_vp_geom: (f32, f32, f32),
     service_events_scratch: Vec<ServiceEvent>,
     actions_scratch: Vec<ViewAction>,
     session_sigs_scratch: Vec<SessionVisSig>,
@@ -316,6 +320,61 @@ impl MarketIndicesWidget {
                 || self.root.preview_card().has_visible_countdown(&self.engine));
         self.service.set_countdown_active(active);
     }
+
+    fn check_viewport_and_dpi_changes(
+        &mut self,
+        window: &ui::app::Window,
+        dpr: f32,
+        need_full_sync: &mut bool,
+        need_live_sync: &mut bool,
+    ) {
+        let body_rect = window.node_screen_rect(self.root.chrome().body_root());
+        let bw = body_rect.size.width.0;
+        if bw.is_finite() && bw > 1.0 && (bw - self.root.body_w()).abs() > 0.5 {
+            self.root.set_body_w(bw);
+            *need_full_sync = true;
+        }
+
+        match self.engine.config.view {
+            MarketIndicesView::Grid => {
+                let r = window.node_screen_rect(self.root.grid().viewport());
+                let w = r.size.width.0;
+                let h = r.size.height.0;
+                if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                    let (lw, lh, ldpr) = self.last_grid_vp_geom;
+                    if (w - lw).abs() > 0.25 || (h - lh).abs() > 0.25 || (dpr - ldpr).abs() > 1e-4 {
+                        self.last_grid_vp_geom = (w, h, dpr);
+                        *need_live_sync = true;
+                    }
+                }
+            }
+            MarketIndicesView::Table => {
+                let r = window.node_screen_rect(self.root.table().table_slot());
+                let w = r.size.width.0;
+                let h = r.size.height.0;
+                if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                    let (lw, lh, ldpr) = self.last_table_slot_geom;
+                    if (w - lw).abs() > 0.25 || (h - lh).abs() > 0.25 || (dpr - ldpr).abs() > 1e-4 {
+                        self.last_table_slot_geom = (w, h, dpr);
+                        *need_live_sync = true;
+                    }
+                }
+            }
+            MarketIndicesView::Compare => {
+                let r = window.node_screen_rect(self.root.compare().movers_viewport_node());
+                let w = r.size.width.0;
+                let h = r.size.height.0;
+                if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                    let (lw, lh, ldpr) = self.last_compare_vp_geom;
+                    if (w - lw).abs() > 0.25 || (h - lh).abs() > 0.25 || (dpr - ldpr).abs() > 1e-4 {
+                        self.last_compare_vp_geom = (w, h, dpr);
+                        *need_live_sync = true;
+                    }
+                }
+            }
+            MarketIndicesView::Heatmap => {}
+        }
+    }
 }
 
 impl Widget for MarketIndicesWidget {
@@ -397,6 +456,13 @@ impl Widget for MarketIndicesWidget {
             reduce_motion,
         );
 
+        let raw_dpr = ctx.ui.window.scale().value();
+        let last_scale_dpr = if raw_dpr.is_finite() {
+            raw_dpr.max(1.0)
+        } else {
+            1.0
+        };
+
         let mut widget = Self {
             header_slot: init.header_slot,
             body_slot: init.body_slot,
@@ -419,6 +485,10 @@ impl Widget for MarketIndicesWidget {
             has_received_quote,
             inspected_code: None,
             selector_draft: None,
+            last_scale_dpr,
+            last_grid_vp_geom: (0.0, 0.0, 0.0),
+            last_table_slot_geom: (0.0, 0.0, 0.0),
+            last_compare_vp_geom: (0.0, 0.0, 0.0),
             service_events_scratch: Vec::with_capacity(64),
             actions_scratch: Vec::with_capacity(16),
             session_sigs_scratch: Vec::with_capacity(64),
@@ -553,8 +623,8 @@ impl Widget for MarketIndicesWidget {
                         self.engine
                             .ingest_quote(q, now_s, reduce_motion, &mut self.flash)
                     {
-                        if self.engine.can_skip_project_on_quote()
-                            && self.engine.config.view != MarketIndicesView::Compare
+                        if self.engine.config.view == MarketIndicesView::Compare
+                            || self.engine.can_skip_project_on_quote()
                         {
                             need_breadth = true;
                         } else {
@@ -573,6 +643,9 @@ impl Widget for MarketIndicesWidget {
                     let had_err = self.quotes_error.take().is_some();
                     self.has_received_quote = true;
                     if let Some(topic) = self.engine.ingest_intraday(series) {
+                        if self.engine.config.view == MarketIndicesView::Compare {
+                            need_breadth = true;
+                        }
                         need_live_sync = true;
                         if self.inspected_topic() == Some(topic) {
                             need_inspector_sync = true;
@@ -659,6 +732,7 @@ impl Widget for MarketIndicesWidget {
                             .hide(ctx.ui.window, &ctx.ui.theme);
                         self.root.close_context_menu(ctx.ui.window);
                         if v == MarketIndicesView::Compare {
+                            force_resort = true;
                             need_breadth = true;
                         }
                         need_full_sync = true;
@@ -700,11 +774,12 @@ impl Widget for MarketIndicesWidget {
                         need_full_sync = true;
                     }
                 }
-                ViewAction::ToggleGroupByCategory => {
-                    self.engine.toggle_group_by_category();
-                    ctx.mark_config_dirty();
-                    need_project = true;
-                    need_full_sync = true;
+                ViewAction::SetGroupByCategory(grouped) => {
+                    if self.engine.set_group_by_category(grouped) {
+                        ctx.mark_config_dirty();
+                        need_project = true;
+                        need_full_sync = true;
+                    }
                 }
                 ViewAction::ToggleCollapseAll => {
                     self.engine.toggle_collapse_all();
@@ -825,6 +900,15 @@ impl Widget for MarketIndicesWidget {
                     force_resort = true;
                     need_project = true;
                     need_full_sync = true;
+                }
+                ViewAction::ClickCompareSort(col) => {
+                    let _ = self.engine.cycle_compare_sort(col);
+                    force_resort = true;
+                    need_project = true;
+                    need_full_sync = true;
+                }
+                ViewAction::GridViewportResized | ViewAction::TableViewportResized => {
+                    need_live_sync = true;
                 }
                 ViewAction::ScrollGridPx(px) => {
                     self.root.set_grid_scroll_px(px);
@@ -1237,10 +1321,34 @@ impl Widget for MarketIndicesWidget {
         let frozen = self.root.is_hover_frozen(ctx.ui.window);
         self.engine.set_hover_frozen(frozen);
 
+        let raw_dpr = ctx.ui.window.scale().value();
+        let dpr = if raw_dpr.is_finite() {
+            raw_dpr.max(1.0)
+        } else {
+            1.0
+        };
+        let dpr_changed = (dpr - self.last_scale_dpr).abs() > 1e-4;
+        if dpr_changed {
+            self.last_scale_dpr = dpr;
+            need_live_sync = true;
+        }
+        if dpr_changed
+            || need_full_sync
+            || (self.engine.config.view == MarketIndicesView::Compare && need_live_sync)
+        {
+            self.check_viewport_and_dpi_changes(
+                ctx.ui.window,
+                dpr,
+                &mut need_full_sync,
+                &mut need_live_sync,
+            );
+        }
+
         if need_project {
             self.engine.project(is_zh, now_ms, force_resort);
         } else if need_breadth {
-            self.engine.recompute_breadth_only();
+            self.engine
+                .recompute_breadth_and_movers(is_zh, now_ms, force_resort);
         }
 
         let inspected = self.inspected_topic();

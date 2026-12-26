@@ -130,6 +130,69 @@ fn intraday_buffer_caps_points_and_rolls_over_sessions() {
 }
 
 #[test]
+fn intraday_buffer_push_quote_skips_version_bump_for_unchanged_same_bucket_price() {
+    let mut buf = IntradayBuffer::default();
+    let bucket_ms = IntradayBuffer::bucket_interval_ms(MarketIndexAssetClass::EquityIndex);
+    let base_ts = bucket_ms * 100;
+    buf.apply_series(&MarketIndexIntradaySeries {
+        code: SmolStr::new_static("SPX"),
+        prev_close_price: 5000.0,
+        is_previous_session: true,
+        points: vec![MarketIndexIntradayPoint {
+            timestamp_ms: UnixMillis::new(base_ts).expect("ts"),
+            price: 5010.0,
+        }],
+    });
+    let v_init = buf.version;
+
+    let same_price_from_prev_session = ComputedQuote {
+        last_price: 5010.0,
+        open_price: 5000.0,
+        high_price: 5010.0,
+        low_price: 5000.0,
+        prev_close_price: 5000.0,
+        delta: 10.0,
+        change_pct: 0.2,
+        open_gap: 0.0,
+        amplitude: 0.2,
+        range_pos: Some(1.0),
+        normalized_move: 0.2,
+        direction: MoveDirection::Up,
+        timestamp_ms: base_ts + 5_000,
+        is_trading: true,
+        version: 2,
+    };
+    buf.push_quote(
+        &same_price_from_prev_session,
+        MarketIndexAssetClass::EquityIndex,
+    );
+    assert!(!buf.is_previous_session);
+    assert!(buf.version > v_init);
+    let v_active = buf.version;
+
+    let unchanged_same_bucket = ComputedQuote {
+        timestamp_ms: base_ts + 10_000,
+        version: 3,
+        ..same_price_from_prev_session
+    };
+    buf.push_quote(&unchanged_same_bucket, MarketIndexAssetClass::EquityIndex);
+    assert_eq!(buf.version, v_active);
+    assert_eq!(buf.points.len(), 1);
+    assert_eq!(buf.points[0].timestamp_ms.as_i64(), base_ts + 10_000);
+
+    let changed_same_bucket = ComputedQuote {
+        last_price: 5012.5,
+        timestamp_ms: base_ts + 15_000,
+        version: 4,
+        ..same_price_from_prev_session
+    };
+    buf.push_quote(&changed_same_bucket, MarketIndexAssetClass::EquityIndex);
+    assert!(buf.version > v_active);
+    assert_eq!(buf.points.len(), 1);
+    assert_eq!(buf.points[0].price, 5012.5);
+}
+
+#[test]
 fn calendar_cache_is_authoritative_over_stale_quote_is_trading() {
     let cal_state = MarketCalendarState {
         calendar: test_default_calendar(),

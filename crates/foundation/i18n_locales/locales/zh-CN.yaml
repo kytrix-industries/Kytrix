@@ -1516,6 +1516,7 @@ widget:
       updated_at: 更新时间
     sparkline: 分时
     table: 表格
+    ungrouped: 不分组
     updated_at: 更新时间
   market_trades:
     aggregate_short: 聚合

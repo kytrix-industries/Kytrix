@@ -589,6 +589,10 @@ pub struct MarketIndicesEngine {
     movers_order: Vec<TopicIdx>,
     last_sort_ms: i64,
     last_rank_by_topic: Vec<usize>,
+    compare_sort: Option<TableSort>,
+    compare_sort_dirty: bool,
+    compare_last_sort_ms: i64,
+    compare_last_rank_by_topic: Vec<usize>,
     hover_frozen: bool,
     sort_dirty: bool,
     projection_version: u64,
@@ -621,6 +625,10 @@ impl MarketIndicesEngine {
             movers_order: Vec::new(),
             last_sort_ms: 0,
             last_rank_by_topic: Vec::new(),
+            compare_sort: None,
+            compare_sort_dirty: true,
+            compare_last_sort_ms: 0,
+            compare_last_rank_by_topic: Vec::new(),
             hover_frozen: false,
             sort_dirty: true,
             projection_version: 0,
@@ -846,6 +854,10 @@ impl MarketIndicesEngine {
         self.last_rank_by_topic
             .resize(self.topics.len(), usize::MAX);
         self.last_rank_by_topic.fill(usize::MAX);
+        self.compare_last_rank_by_topic
+            .resize(self.topics.len(), usize::MAX);
+        self.compare_last_rank_by_topic.fill(usize::MAX);
+        self.compare_sort_dirty = true;
         self.catalog = Some(catalog);
         self.sync_topic_flags_from_config();
         self.sort_dirty = true;
@@ -878,6 +890,10 @@ impl MarketIndicesEngine {
                 rec.intraday.apply_series(&series);
             }
         }
+        self.compare_last_rank_by_topic
+            .resize(self.topics.len(), usize::MAX);
+        self.compare_last_rank_by_topic.fill(usize::MAX);
+        self.compare_sort_dirty = true;
         self.sort_dirty = true;
     }
 
@@ -1118,10 +1134,36 @@ impl MarketIndicesEngine {
         true
     }
 
-    pub fn toggle_group_by_category(&mut self) -> bool {
-        self.config.group_by_category = !self.config.group_by_category;
+    pub fn set_group_by_category(&mut self, grouped: bool) -> bool {
+        if self.config.group_by_category == grouped {
+            return false;
+        }
+        self.config.group_by_category = grouped;
         self.sort_dirty = true;
-        self.config.group_by_category
+        true
+    }
+
+    pub const fn compare_sort(&self) -> Option<TableSort> {
+        self.compare_sort
+    }
+
+    pub fn cycle_compare_sort(&mut self, column: SortColumn) -> Option<TableSort> {
+        let next = match self.compare_sort {
+            Some(cur) if cur.column == column => match cur.direction {
+                SortDirection::Desc => Some(TableSort {
+                    column,
+                    direction: SortDirection::Asc,
+                }),
+                SortDirection::Asc => None,
+            },
+            _ => Some(TableSort {
+                column,
+                direction: SortDirection::Desc,
+            }),
+        };
+        self.compare_sort = next;
+        self.compare_sort_dirty = true;
+        next
     }
 
     pub fn is_category_collapsed(&self, cat: CategoryIdx) -> bool {
@@ -1299,6 +1341,10 @@ impl MarketIndicesEngine {
     }
 
     pub fn recompute_breadth_only(&mut self) {
+        self.recompute_breadth_and_movers(false, 0, true);
+    }
+
+    pub fn recompute_breadth_and_movers(&mut self, is_zh: bool, now_ms: i64, force_resort: bool) {
         let mut up = 0usize;
         let mut flat = 0usize;
         let mut down = 0usize;
@@ -1361,14 +1407,58 @@ impl MarketIndicesEngine {
         };
 
         if update_movers {
+            self.sort_movers(is_zh, now_ms, force_resort);
+        }
+    }
+
+    fn sort_movers(&mut self, is_zh: bool, now_ms: i64, force_resort: bool) {
+        let should_resort = force_resort
+            || (!self.hover_frozen
+                && (self.compare_sort_dirty
+                    || now_ms.saturating_sub(self.compare_last_sort_ms)
+                        >= LIVE_RESORT_THROTTLE_MS));
+        if should_resort {
+            match self.compare_sort {
+                None => {
+                    self.movers_order.sort_unstable_by(|&a, &b| {
+                        let ma = self.topics[a.0 as usize]
+                            .quote
+                            .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
+                        let mb = self.topics[b.0 as usize]
+                            .quote
+                            .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
+                        mb.total_cmp(&ma).then_with(|| a.0.cmp(&b.0))
+                    });
+                }
+                Some(sort) => {
+                    self.movers_order.sort_unstable_by(|&a, &b| {
+                        let ra = &self.topics[a.0 as usize];
+                        let rb = &self.topics[b.0 as usize];
+                        compare_topics(ra, rb, sort.column, sort.direction, is_zh)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                }
+            }
+            for (rank, &topic) in self.movers_order.iter().enumerate() {
+                if let Some(slot) = self.compare_last_rank_by_topic.get_mut(topic.0 as usize) {
+                    *slot = rank;
+                }
+            }
+            self.compare_last_sort_ms = now_ms;
+            self.compare_sort_dirty = false;
+        } else {
             self.movers_order.sort_unstable_by(|&a, &b| {
-                let ma = self.topics[a.0 as usize]
-                    .quote
-                    .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
-                let mb = self.topics[b.0 as usize]
-                    .quote
-                    .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
-                mb.total_cmp(&ma).then_with(|| a.0.cmp(&b.0))
+                let ra = self
+                    .compare_last_rank_by_topic
+                    .get(a.0 as usize)
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let rb = self
+                    .compare_last_rank_by_topic
+                    .get(b.0 as usize)
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                ra.cmp(&rb).then_with(|| a.0.cmp(&b.0))
             });
         }
     }
@@ -1462,15 +1552,7 @@ impl MarketIndicesEngine {
             session_limit: self.session_limit,
         };
 
-        self.movers_order.sort_unstable_by(|&a, &b| {
-            let ma = self.topics[a.0 as usize]
-                .quote
-                .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
-            let mb = self.topics[b.0 as usize]
-                .quote
-                .map_or(f64::NEG_INFINITY, |q| q.normalized_move.abs());
-            mb.total_cmp(&ma).then_with(|| a.0.cmp(&b.0))
-        });
+        self.sort_movers(is_zh, now_ms, force_resort);
 
         let should_resort_live = self.config.sort.is_some()
             && (force_resort

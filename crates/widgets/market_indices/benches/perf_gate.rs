@@ -33,7 +33,7 @@ use ui::{
         },
     },
     headless::HeadlessBackend,
-    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
     theme::{MarketColorScheme, Theme},
 };
@@ -58,6 +58,7 @@ use widget_market_indices::{
         ComparePlotData, CompareSeriesInput, InspectorPlotData, SparklineCache, SparklineSlot,
         build_compare_base_into, build_inspector_base_into,
     },
+    view::table::TableViewDom,
     widget::MarketIndicesWidget,
 };
 
@@ -729,7 +730,8 @@ fn main() {
     h64.pump_until_idle(60);
 
     let tbl_slot_r = h64.rect_of(widget_ref(&h64, &pane_64).root_view().table().table_slot());
-    let row0_y = tbl_slot_r.origin.y.value() + 26.0 + 17.0;
+    let row0_y =
+        tbl_slot_r.origin.y.value() + TableViewDom::CAT_HEADER_H_PX + TableViewDom::ROW_H_PX * 0.5;
     h64.hover(tbl_slot_r.origin.x.value() + 140.0, row0_y);
     h64.pump_until_idle(40);
     let tbl_handle_r = h64.rect_of(
@@ -751,7 +753,7 @@ fn main() {
     h64.headless.inject_input(
         h64.win,
         InputKind::PointerMove {
-            position: LogicalPoint::new(px(t_sx), px(row0_y + 34.0)),
+            position: LogicalPoint::new(px(t_sx), px(row0_y + TableViewDom::ROW_H_PX)),
             modifiers: Modifiers::empty(),
         },
     );
@@ -767,7 +769,7 @@ fn main() {
             let y = if tdrag_step % 2 == 1 {
                 row0_y
             } else {
-                row0_y + 34.0
+                row0_y + TableViewDom::ROW_H_PX
             };
             h64.headless.inject_input(
                 h64.win,
@@ -889,6 +891,67 @@ fn main() {
             black_box(out.did_paint);
         },
     );
+    h64.pump_until_idle(60);
+
+    let cmp_mv_r = h64.rect_of(
+        widget_ref(&h64, &pane_64)
+            .root_view()
+            .compare()
+            .movers_viewport_node(),
+    );
+    let mut mv_step = 0usize;
+    suite.measure_us(
+        "market_indices_frame_compare_movers_scroll_us",
+        2,
+        15,
+        1500.0,
+        || {
+            let dy = if (mv_step / 4).is_multiple_of(2) {
+                120.0
+            } else {
+                -120.0
+            };
+            mv_step += 1;
+            h64.headless.inject_input(
+                h64.win,
+                InputKind::Scroll {
+                    position: LogicalPoint::new(
+                        px(cmp_mv_r.origin.x.value() + cmp_mv_r.size.width.value() * 0.5),
+                        px(cmp_mv_r.origin.y.value() + cmp_mv_r.size.height.value() * 0.5),
+                    ),
+                    delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                    phase: ScrollPhase::Update,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = h64.pump_frame(16.6);
+            assert!(out.did_paint || out.motion_only_update);
+            black_box(out.did_layout);
+        },
+    );
+    h64.pump_until_idle(60);
+
+    switch_view(&mut h64, &pane_64, MarketIndicesView::Grid);
+    h64.headless.resize_window(
+        h64.win,
+        LogicalSize::new(px(960.0), px(640.0)),
+        ScaleFactor::ONE,
+    );
+    h64.pump_until_idle(40);
+    let mut grid_resize_step = 0usize;
+    suite.measure_us("market_indices_frame_grid_resize_us", 2, 15, 2500.0, || {
+        grid_resize_step += 1;
+        let (w, ht) = if grid_resize_step % 2 == 1 {
+            (1920.0, 1080.0)
+        } else {
+            (960.0, 640.0)
+        };
+        h64.headless
+            .resize_window(h64.win, LogicalSize::new(px(w), px(ht)), ScaleFactor::ONE);
+        let out = h64.pump_frame(16.6);
+        assert!(out.did_paint || out.did_layout || out.motion_only_update);
+        black_box(out.did_layout);
+    });
 
     let cfg_256 = MarketIndicesConfig {
         selection: catalog_256
