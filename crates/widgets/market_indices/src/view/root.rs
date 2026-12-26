@@ -6,7 +6,7 @@ use ui::{
     app::Window,
     controls::menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
     kit::{context::UiContext, icon::IconName},
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, LogicalSize, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     tree::NodeId,
@@ -25,7 +25,7 @@ use crate::{
         compare::{CompareSyncOptions, CompareViewDom},
         grid::{GridSyncOptions, GridViewDom},
         heatmap::{HeatmapSyncOptions, HeatmapViewDom},
-        inspector::InspectorDom,
+        inspector::{InspectorDom, InspectorPresentation},
         preview_card::PreviewCardDom,
         selector::SelectorModalDom,
         table::{TableSyncOptions, TableViewDom},
@@ -46,6 +46,7 @@ pub struct MarketIndicesRootView {
     dispatcher: Dispatcher,
     chrome: ChromeDom,
     view_stage: NodeId,
+    stage_size_cell: Rc<Cell<LogicalSize>>,
     grid: GridViewDom,
     table: TableViewDom,
     heatmap: HeatmapViewDom,
@@ -93,6 +94,8 @@ impl MarketIndicesRootView {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
+        let stage_size_cell = Rc::new(Cell::new(LogicalSize::ZERO));
+        let ss_stage = Rc::clone(&stage_size_cell);
         let stage_last_size: Rc<Cell<(f32, f32)>> = Rc::new(Cell::new((0.0, 0.0)));
         let a_stage = Rc::clone(&actions);
         let d_stage = dispatcher.clone();
@@ -107,6 +110,7 @@ impl MarketIndicesRootView {
                 && ((w - pw).abs() > 0.5 || (h - ph).abs() > 0.5)
             {
                 stage_last_size.set((w, h));
+                ss_stage.set(geom.world_rect.size);
                 push_action(&a_stage, &d_stage, ViewAction::ComparePlotResized);
             }
         });
@@ -147,6 +151,7 @@ impl MarketIndicesRootView {
             dispatcher,
             chrome,
             view_stage,
+            stage_size_cell,
             grid,
             table,
             heatmap,
@@ -363,7 +368,7 @@ impl MarketIndicesRootView {
             }),
         )
         .icon(if rec.pinned {
-            IconName::PinSlash
+            IconName::PinFill
         } else {
             IconName::Pin
         });
@@ -494,6 +499,13 @@ impl MarketIndicesRootView {
         self.compare
             .set_visible(ctx.window, view == MarketIndicesView::Compare);
 
+        let r = ctx.window.node_screen_rect(self.view_stage);
+        let stage_size = if r.size.is_finite() && r.size.width.0 > 1.0 && r.size.height.0 > 1.0 {
+            r.size
+        } else {
+            self.stage_size_cell.get()
+        };
+
         let drag_tuple = self
             .drag
             .map(|d| (d.source, d.band_idx, d.source_vis_pos, d.target_vis_pos));
@@ -512,6 +524,7 @@ impl MarketIndicesRootView {
                         reduce_motion,
                         dragging: drag_tuple
                             .filter(|_| self.drag.is_some_and(|d| d.kind == DragSurfaceKind::Grid)),
+                        stage_size,
                     },
                 );
                 self.grid_scroll_px = self.grid_scroll_px.min(self.grid.max_scroll_px());
@@ -531,6 +544,7 @@ impl MarketIndicesRootView {
                         dragging: drag_tuple.filter(|_| {
                             self.drag.is_some_and(|d| d.kind == DragSurfaceKind::Table)
                         }),
+                        stage_size,
                     },
                 );
                 self.table_scroll_px = self.table_scroll_px.min(self.table.max_scroll_px());
@@ -543,6 +557,7 @@ impl MarketIndicesRootView {
                     HeatmapSyncOptions {
                         now_ms: (now_s * 1000.0) as i64,
                         hovered_topic: self.hovered_topic,
+                        stage_size,
                     },
                 );
             }
@@ -554,6 +569,7 @@ impl MarketIndicesRootView {
                     CompareSyncOptions {
                         scroll_px: self.movers_scroll_px,
                         offset,
+                        stage_size,
                     },
                 );
                 self.movers_scroll_px = self.movers_scroll_px.min(self.compare.max_scroll_px());
@@ -568,7 +584,7 @@ impl MarketIndicesRootView {
         engine: &mut MarketIndicesEngine,
         scene: &mut SparklineCache,
         flash: &mut TickFlashTracker,
-        inspected_topic: Option<TopicIdx>,
+        inspected: InspectorPresentation,
         draft: Option<&SelectorDraft>,
         offset: UtcOffset,
         now_sec: i64,
@@ -576,15 +592,8 @@ impl MarketIndicesRootView {
         reduce_motion: bool,
     ) {
         self.chrome.sync(ctx, lang, engine, self.body_w);
-        self.inspector.sync(
-            ctx,
-            lang,
-            engine,
-            inspected_topic,
-            self.body_w,
-            offset,
-            now_sec,
-        );
+        self.inspector
+            .sync(ctx, lang, engine, inspected, offset, now_sec);
         self.sync_visible_view_only(
             ctx,
             lang,
@@ -610,7 +619,7 @@ impl MarketIndicesRootView {
         engine: &mut MarketIndicesEngine,
         scene: &mut SparklineCache,
         flash: &mut TickFlashTracker,
-        inspected_topic: Option<TopicIdx>,
+        inspected: InspectorPresentation,
         draft: Option<&SelectorDraft>,
         offset: UtcOffset,
         now_sec: i64,
@@ -626,7 +635,7 @@ impl MarketIndicesRootView {
         self.heatmap.on_theme_or_locale(ctx, lang);
         self.compare.on_theme_or_locale(ctx, lang, engine);
         self.inspector
-            .on_theme_or_locale(ctx, lang, engine, inspected_topic, offset, now_sec);
+            .on_theme_or_locale(ctx, lang, engine, inspected, offset, now_sec);
         let theme = ctx.theme.clone();
         self.preview_card
             .on_theme_or_locale(ctx.window, &theme, lang, engine, offset, now_sec);
@@ -645,7 +654,7 @@ impl MarketIndicesRootView {
             engine,
             scene,
             flash,
-            inspected_topic,
+            inspected,
             draft,
             offset,
             now_sec,

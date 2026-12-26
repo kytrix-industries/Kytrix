@@ -1844,7 +1844,7 @@ impl WatchlistView {
         let mut items: Vec<(IconName, SmolStr, bool, ViewAction)> = Vec::new();
         items.push((
             if is_pinned {
-                IconName::PinSlash
+                IconName::PinFill
             } else {
                 IconName::Pin
             },
@@ -2100,7 +2100,7 @@ impl WatchlistView {
             let _ = ui
                 .window
                 .set_layout_style(slot.row_node, row_bar_layout(row_h));
-            Icon::new(IconName::Pin)
+            Icon::new(IconName::PinFill)
                 .size(px(PIN_ICON_SIZE_PX))
                 .color(p.accent)
                 .update_node(ui.window, slot.pin_icon, p.accent);
@@ -3027,7 +3027,7 @@ fn mount_row_slot(
     let c7 = mount_row_cell(ui, row_node, WatchColumn::Volume, tier);
     let c8 = mount_row_cell(ui, row_node, WatchColumn::Notional, tier);
 
-    let pin_icon = Icon::new(IconName::Pin)
+    let pin_icon = Icon::new(IconName::PinFill)
         .size(px(PIN_ICON_SIZE_PX))
         .color(p.accent)
         .mount(ui, c0);

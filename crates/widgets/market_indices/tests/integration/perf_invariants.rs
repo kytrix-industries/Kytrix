@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use kytrix_model::{
     domains::{MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote},
@@ -13,7 +13,11 @@ use widget::headless::harness::WidgetHarness;
 use widget_market_indices::{
     clock::ManualMarketIndicesClock,
     config::{HeatmapSizing, MarketIndicesConfig, MarketIndicesView},
-    view::{table::TableViewDom, text_sync::effective_height},
+    view::{
+        compare::MOVER_ROW_H_PX,
+        table::{TableColumn, TableViewDom, TableWidthTier},
+        text_sync::effective_height,
+    },
 };
 
 use crate::fixtures::{
@@ -1345,15 +1349,21 @@ fn inv_37_table_125pct_dpi_scroll_zero_layout_drift() {
         })
         .collect();
     assert!(item_rows.len() >= 4);
+    let tbl_slots = widget_ref(&h, &pane_id).root_view().table().row_slots();
     for row in &item_rows {
         let vr = h.visual_rect_of(row.id);
         assert!((vr.size.height.value() - eff_row_h).abs() <= 0.5);
         let row_cy = vr.origin.y.value() + vr.size.height.value() * 0.5;
+        let hl_nodes = tbl_slots
+            .iter()
+            .find(|s| s.row_node() == row.id)
+            .map(|s| (s.high_lbl(), s.low_lbl()));
         for n in nodes.iter().filter(|n| {
             n.visible
                 && n.width > 1.0
                 && n.height > 1.0
                 && is_descendant(h.window(), n.id, row.id)
+                && hl_nodes.is_none_or(|(hi, lo)| n.id != hi && n.id != lo)
                 && n.text
                     .as_deref()
                     .is_some_and(|t| t.starts_with('+') || t.starts_with('-') || t.contains(','))
@@ -1361,6 +1371,14 @@ fn inv_37_table_125pct_dpi_scroll_zero_layout_drift() {
             let nr = h.visual_rect_of(n.id);
             let n_cy = nr.origin.y.value() + nr.size.height.value() * 0.5;
             assert!((n_cy - row_cy).abs() <= 1.0);
+        }
+        if let Some((hi, lo)) = hl_nodes {
+            let hir = h.visual_rect_of(hi);
+            let lor = h.visual_rect_of(lo);
+            let hl_cy = ((hir.origin.y.value() + hir.size.height.value() * 0.5)
+                + (lor.origin.y.value() + lor.size.height.value() * 0.5))
+                * 0.5;
+            assert!((hl_cy - row_cy).abs() <= 1.0);
         }
     }
 }
@@ -1406,5 +1424,228 @@ fn inv_38_compare_movers_table_live_tick_zero_layout_zero_churn() {
         let out = h.pump_frame(16.6);
         assert!(!out.did_layout);
         assert_eq!(h.dom_nodes().len(), base_nodes);
+    }
+}
+
+#[test]
+fn inv_39_table_intra_tier_horizontal_resize_zero_chart_rebuild() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    h.pump_until_idle(60);
+
+    let chart_node = widget_ref(&h, &pane_id)
+        .root_view()
+        .table()
+        .table_chart_node();
+    let chart_ver_0 = h
+        .window()
+        .chart_content(chart_node)
+        .expect("table chart content")
+        .version;
+    let resamples_0 = widget_ref(&h, &pane_id).scene().resamples_total();
+
+    for w in [960.0_f32, 1240.0, 880.0, 1100.0] {
+        h.resize(w, 720.0);
+        h.pump_until_idle(40);
+        let table = widget_ref(&h, &pane_id).root_view().table();
+        assert_eq!(table.width_tier(), TableWidthTier::Wide);
+        assert_eq!(
+            h.window()
+                .chart_content(chart_node)
+                .expect("table chart content")
+                .version,
+            chart_ver_0,
+            "chart rebuilt during intra-tier resize to w={w}"
+        );
+        assert_eq!(
+            widget_ref(&h, &pane_id).scene().resamples_total(),
+            resamples_0
+        );
+        let sp_hdr_r = h.rect_of(table.header_col_node(TableColumn::Sparkline));
+        let chart_r = h.rect_of(chart_node);
+        assert!(
+            (chart_r.origin.x.value() - sp_hdr_r.origin.x.value()).abs() <= 1.0
+                && (chart_r.size.width.value() - sp_hdr_r.size.width.value()).abs() <= 1.0,
+            "w={w}: chart_r={chart_r:?} sp_hdr_r={sp_hdr_r:?}"
+        );
+    }
+}
+
+#[test]
+fn inv_40_table_dom_range_bar_live_quote_tick_zero_layout() {
+    let (mut h, pane_id, hub, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    h.pump_until_idle(60);
+
+    let base_nodes = h.dom_nodes().len();
+    let mut dot_xs = Vec::with_capacity(6);
+    for seq in 1..=6_i64 {
+        let last = if seq % 2 == 1 { 1000.0 } else { 1065.0 };
+        hub.publish_market_index_quote(MarketIndexQuote {
+            code: SmolStr::new_static("IDX0000"),
+            last_price: last,
+            open_price: 1000.0,
+            high_price: 1065.0,
+            low_price: 1000.0,
+            prev_close_price: 1000.0,
+            change_pct: (last - 1000.0) / 10.0,
+            is_trading: true,
+            timestamp_ms: ts(DEFAULT_NOW_MS + seq * 16),
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut applied = false;
+        while std::time::Instant::now() < deadline {
+            let out = h.pump_frame(16.6);
+            assert!(!out.did_layout);
+            assert_eq!(h.dom_nodes().len(), base_nodes);
+            if widget_ref(&h, &pane_id)
+                .engine()
+                .topic_by_code("IDX0000")
+                .and_then(|t| t.quote)
+                .is_some_and(|q| (q.last_price - last).abs() < 1e-6)
+            {
+                applied = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(applied, "quote tick seq={seq} was not ingested within 2s");
+
+        let slot0 = &widget_ref(&h, &pane_id).root_view().table().row_slots()[1];
+        dot_xs.push(h.visual_rect_of(slot0.range_dot()).origin.x.value());
+    }
+    assert!((dot_xs[1] - dot_xs[0]).abs() > 20.0, "dot_xs={dot_xs:?}");
+}
+
+#[test]
+fn inv_41_table_4k_draw_calls_within_budget() {
+    let (mut h, _, _, _) = build_256_harness(MarketIndicesView::Table);
+    h.resize(1440.0, 2160.0);
+    h.pump_until_idle(60);
+    let draw_calls = h.window().last_render_stats().draw_calls;
+    assert!(
+        draw_calls > 0 && draw_calls <= 64,
+        "4K table draw_calls={draw_calls}"
+    );
+}
+
+#[test]
+fn inv_42_tab_switch_visit2_zero_stuck_count_without_quote_tick() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Grid, (1100.0, 900.0));
+    h.pump_until_idle(60);
+
+    let click_tab_frame1 = |harness: &mut WidgetHarness, view: MarketIndicesView| {
+        let tab_bar = widget_ref(harness, &pane_id).root_view().chrome().tab_bar();
+        let idx = match view {
+            MarketIndicesView::Grid => 0,
+            MarketIndicesView::Table => 1,
+            MarketIndicesView::Heatmap => 2,
+            MarketIndicesView::Compare => 3,
+        };
+        let tab_node = *tab_bar.tabs().get(idx).expect("tab node");
+        let r = harness.rect_of(tab_node);
+        harness.headless.click(
+            harness.win,
+            r.origin.x.value() + r.size.width.value() * 0.5,
+            r.origin.y.value() + r.size.height.value() * 0.5,
+        );
+        harness.pump_frame(16.6);
+        assert_eq!(widget_ref(harness, &pane_id).engine().config.view, view);
+    };
+
+    let assert_compare_frame1 = |harness: &WidgetHarness, label: &str| {
+        let root = widget_ref(harness, &pane_id).root_view();
+        let stage_h = harness.rect_of(root.view_stage_node()).size.height.value();
+        let expected_vp_h = (stage_h - 32.0 - 230.0).max(MOVER_ROW_H_PX * 2.0);
+        let expected_rows =
+            ((expected_vp_h / effective_height(MOVER_ROW_H_PX, 1.0)).floor() as usize).min(64);
+        let movers_vp = root.compare().movers_viewport_node();
+        let vp_r = harness.rect_of(movers_vp);
+        let visible_rows = harness
+            .dom_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.width > 100.0
+                    && n.height > 20.0
+                    && is_descendant(harness.window(), n.id, movers_vp)
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.y + n.height >= vp_r.origin.y.value()
+                    && n.y <= vp_r.origin.y.value() + vp_r.size.height.value() + 1.0
+            })
+            .count();
+        assert!(
+            visible_rows >= expected_rows && visible_rows > 6,
+            "{label}: visible_rows={visible_rows} expected>={expected_rows}"
+        );
+    };
+
+    click_tab_frame1(&mut h, MarketIndicesView::Heatmap);
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .heatmap()
+            .treemap_pool()
+            .fitted()
+            .len(),
+        64
+    );
+
+    click_tab_frame1(&mut h, MarketIndicesView::Table);
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+    assert_compare_frame1(&h, "visit1_compare");
+
+    click_tab_frame1(&mut h, MarketIndicesView::Grid);
+    click_tab_frame1(&mut h, MarketIndicesView::Heatmap);
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .heatmap()
+            .treemap_pool()
+            .fitted()
+            .len(),
+        64
+    );
+
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+    assert_compare_frame1(&h, "visit2_compare");
+}
+
+#[test]
+fn inv_43_no_stale_table_column_readback_symbol() {
+    let table_src = include_str!("../../src/view/table.rs");
+    for banned in [
+        concat!("measure_chart_", "column_spans"),
+        concat!("spark_", "span"),
+        concat!("range_", "span"),
+        concat!("last_measured_", "rect_x"),
+    ] {
+        assert!(
+            !table_src.contains(banned),
+            "stale symbol {banned:?} present in table.rs"
+        );
+    }
+
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("crates dir")
+        .join("crates");
+    let mut stack = vec![crates_dir];
+    let banned_pin_slash = concat!("Pin", "Slash");
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read crates dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).expect("read rs file");
+                assert!(
+                    !text.contains(banned_pin_slash),
+                    "stale symbol {banned_pin_slash:?} found in {}",
+                    path.display()
+                );
+            }
+        }
     }
 }

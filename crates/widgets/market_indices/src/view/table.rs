@@ -61,9 +61,11 @@ const SPARK_DRAW_H_PX: f32 = 22.0;
 const RANGE_COL_W_PX: f32 = 60.0;
 const RANGE_DRAW_W_PX: f32 = 52.0;
 const RANGE_DRAW_H_PX: f32 = 10.0;
+const RANGE_TRACK_H_PX: f32 = 3.0;
+const RANGE_DOT_PX: f32 = 5.0;
 const PCT_COL_W_PX: f32 = 72.0;
-const HL_COL_W_PX: f32 = 118.0;
-const SESSION_COL_W_PX: f32 = 90.0;
+const HL_COL_W_PX: f32 = 92.0;
+const SESSION_COL_W_PX: f32 = 88.0;
 const UPDATED_COL_W_PX: f32 = 70.0;
 const DRAG_HANDLE_W_PX: f32 = 14.0;
 const DRAG_INDICATOR_H_PX: f32 = 2.0;
@@ -71,8 +73,8 @@ const HOVER_ROW_OPACITY: f32 = 0.045;
 const HOVER_EDGE_OPACITY: f32 = 0.42;
 const ROW_OVERSCAN: usize = 2;
 
-const TIER1_BREAKPOINT_PX: f32 = 380.0;
-const TIER2_BREAKPOINT_PX: f32 = 560.0;
+const TIER1_BREAKPOINT_PX: f32 = 440.0;
+const TIER2_BREAKPOINT_PX: f32 = 620.0;
 const TIER3_BREAKPOINT_PX: f32 = 820.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +211,7 @@ struct HeaderColDom {
     last_sort: Option<SortDirection>,
 }
 
-struct TableRowSlot {
+pub struct TableRowSlot {
     flash_bar: NodeId,
     row_node: NodeId,
     cat_box: NodeId,
@@ -226,8 +228,12 @@ struct TableRowSlot {
     latest_lbl: NodeId,
     change_lbl: NodeId,
     pct_lbl: NodeId,
-    hl_lbl: NodeId,
+    high_lbl: NodeId,
+    low_lbl: NodeId,
     range_na_lbl: NodeId,
+    range_overlay_wrap: NodeId,
+    range_track: NodeId,
+    range_dot: NodeId,
     session_badge: BadgeHandle,
     updated_lbl: NodeId,
     slot_kind: SlotKind,
@@ -245,13 +251,16 @@ struct TableRowSlot {
     last_latest: SmolStr,
     last_change: SmolStr,
     last_pct: SmolStr,
-    last_hl: SmolStr,
+    last_high: SmolStr,
+    last_low: SmolStr,
     last_updated: SmolStr,
     last_range_na: Option<bool>,
+    last_range_x: Option<f32>,
+    last_range_dot_col: Option<Color>,
     last_price_color: Option<Color>,
     last_change_color: Option<Color>,
     last_pct_color: Option<Color>,
-    last_hl_color: Option<Color>,
+    last_hl_colors: Option<(Color, Color)>,
     last_updated_color: Option<Color>,
     last_hl_key: Option<(u64, u64, u8, u8)>,
     last_ts_key: Option<(i64, i32)>,
@@ -268,6 +277,53 @@ struct TableRowSlot {
     last_span_input_y: f32,
     last_span_dpr: f32,
     flash_active: bool,
+}
+
+impl TableRowSlot {
+    pub const fn row_node(&self) -> NodeId {
+        self.row_node
+    }
+
+    pub const fn cells(&self) -> &[NodeId; 10] {
+        &self.cells
+    }
+
+    pub const fn pin_icon(&self) -> NodeId {
+        self.pin_icon
+    }
+
+    pub const fn high_lbl(&self) -> NodeId {
+        self.high_lbl
+    }
+
+    pub const fn low_lbl(&self) -> NodeId {
+        self.low_lbl
+    }
+
+    pub const fn range_na_lbl(&self) -> NodeId {
+        self.range_na_lbl
+    }
+
+    pub const fn range_overlay_wrap(&self) -> NodeId {
+        self.range_overlay_wrap
+    }
+
+    pub const fn range_track(&self) -> NodeId {
+        self.range_track
+    }
+
+    pub const fn range_dot(&self) -> NodeId {
+        self.range_dot
+    }
+}
+
+struct TableLiveLayout {
+    visible: bool,
+    width_tier: TableWidthTier,
+    header_col_nodes: [NodeId; 10],
+    chart_col_nodes: [NodeId; 10],
+    row_cell_nodes: Vec<[NodeId; 10]>,
+    last_geom: (f32, f32, f32, f32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -317,6 +373,7 @@ pub struct TableSyncOptions {
     pub reduce_motion: bool,
     pub offset: UtcOffset,
     pub dragging: Option<(TopicIdx, usize, usize, usize)>,
+    pub stage_size: LogicalSize,
 }
 
 pub struct TableViewDom {
@@ -326,6 +383,7 @@ pub struct TableViewDom {
     header_divider: NodeId,
     table_slot: NodeId,
     backdrop_layer: NodeId,
+    chart_columns_layer: NodeId,
     hover_veil: NodeId,
     hover_edge: NodeId,
     drag_indicator: NodeId,
@@ -354,17 +412,11 @@ pub struct TableViewDom {
     last_sb_vp_h: f32,
     last_sb_content_h: f32,
     last_sb_scroll_px: f32,
-    last_measured_rect_x: f32,
-    last_measured_rect_y: f32,
-    last_measured_rect_w: f32,
-    last_measured_tier: Option<TableWidthTier>,
     width_tier: TableWidthTier,
     total_content_h: f32,
     viewport_size: LogicalSize,
     last_rows_translate_y: f32,
     last_dpr: f32,
-    spark_span: (f32, f32),
-    range_span: (f32, f32),
     hover_visible: bool,
     last_hover_y: f32,
     last_hover_edge_y: f32,
@@ -374,6 +426,7 @@ pub struct TableViewDom {
     empty_visible: bool,
     last_empty_text: SmolStr,
     shared: Rc<RefCell<TableSharedInteraction>>,
+    live: Rc<RefCell<TableLiveLayout>>,
     actions: ActionSink,
     dispatcher: Dispatcher,
     visible: bool,
@@ -433,6 +486,7 @@ impl TableViewDom {
                 dispatcher,
             ));
         }
+        let header_col_nodes: [NodeId; 10] = std::array::from_fn(|i| header_cols[i].root);
 
         let header_divider = ctx.mount_box(
             root,
@@ -497,15 +551,49 @@ impl TableViewDom {
         ctx.window
             .set_motion_scalar(drag_indicator, PropertyKind::Opacity, 0.0);
 
-        let table_chart_canvas = ctx.mount_chart(
+        let chart_columns_layer = ctx.mount_box(
             table_slot,
-            ChartContent::new(),
             LayoutStyle::default()
+                .row()
                 .absolute()
                 .inset_all(px(0.0))
+                .width_percent(1.0)
+                .height_percent(1.0)
+                .min_width(px(0.0))
+                .padding(LogicalEdges {
+                    left: px(ROW_PAD_LEFT_PX),
+                    right: px(ROW_PAD_RIGHT_PX),
+                    top: px(0.0),
+                    bottom: px(0.0),
+                })
+                .align_center()
+                .gap(px(COL_GAP_PX), px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
-        ctx.set_local_layer(table_chart_canvas, LocalLayer::Raised);
+        ctx.set_local_layer(chart_columns_layer, LocalLayer::Base);
+        ctx.window
+            .set_pointer_transparent(chart_columns_layer, true);
+        ctx.set_a11y_hidden(chart_columns_layer, true);
+
+        let chart_col_nodes: [NodeId; 10] = std::array::from_fn(|i| {
+            let col = TableColumn::ALL[i];
+            let col_node = ctx.mount_box(
+                chart_columns_layer,
+                row_col_layout(col, initial_tier),
+                VisualStyle::default(),
+            );
+            ctx.window.set_pointer_transparent(col_node, true);
+            ctx.set_a11y_hidden(col_node, true);
+            col_node
+        });
+
+        let table_chart_canvas = ctx.mount_chart(
+            chart_col_nodes[TableColumn::Sparkline.index()],
+            ChartContent::new(),
+            LayoutStyle::default().fill(),
+        );
+        ctx.set_local_layer(table_chart_canvas, LocalLayer::Base);
         ctx.window.set_pointer_transparent(table_chart_canvas, true);
         ctx.set_a11y_hidden(table_chart_canvas, true);
 
@@ -519,6 +607,8 @@ impl TableViewDom {
             VisualStyle::default(),
         );
         ctx.window.set_pointer_transparent(rows_layer, true);
+        ctx.window
+            .set_motion_scalar(rows_layer, PropertyKind::TranslateY, 0.0);
 
         let hover_drag_handle = ctx.mount_box(
             table_slot,
@@ -566,24 +656,60 @@ impl TableViewDom {
             dispatcher,
         );
 
-        let last_geom = Rc::new(Cell::new((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)));
+        let live = Rc::new(RefCell::new(TableLiveLayout {
+            visible: true,
+            width_tier: initial_tier,
+            header_col_nodes,
+            chart_col_nodes,
+            row_cell_nodes: Vec::with_capacity(28),
+            last_geom: (0.0, 0.0, 0.0, 0.0),
+        }));
+        let live_cb = Rc::clone(&live);
         let a_sz = Rc::clone(actions);
         let d_sz = dispatcher.clone();
-        ctx.window.on_layout_change(table_slot, move |geom, _| {
+        ctx.window.on_layout_change(table_slot, move |geom, win| {
             let w = geom.world_rect.size.width.0;
             let h = geom.world_rect.size.height.0;
             let pw = geom.physical_rect[2];
             let ph = geom.physical_rect[3];
-            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
-                let (lw, lh, lpw, lph) = last_geom.get();
-                if (w - lw).abs() > 0.25
-                    || (h - lh).abs() > 0.25
-                    || (pw - lpw).abs() > 0.5
-                    || (ph - lph).abs() > 0.5
-                {
-                    last_geom.set((w, h, pw, ph));
-                    push_action(&a_sz, &d_sz, ViewAction::TableViewportResized);
+            if !(w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0) {
+                return;
+            }
+            let mut st = live_cb.borrow_mut();
+            if !st.visible {
+                return;
+            }
+            let (lw, lh, lpw, lph) = st.last_geom;
+            if (w - lw).abs() > 0.25
+                || (h - lh).abs() > 0.25
+                || (pw - lpw).abs() > 0.5
+                || (ph - lph).abs() > 0.5
+            {
+                st.last_geom = (w, h, pw, ph);
+                let next_tier = TableWidthTier::from_width(w);
+                if next_tier != st.width_tier {
+                    st.width_tier = next_tier;
+                    for (i, &hnode) in st.header_col_nodes.iter().enumerate() {
+                        let col = TableColumn::ALL[i];
+                        let _ = win.set_layout_style(hnode, header_col_layout(col, next_tier));
+                        win.set_a11y_hidden(
+                            hnode,
+                            col == TableColumn::Pin || !next_tier.shows_column(col),
+                        );
+                    }
+                    for (i, &cnode) in st.chart_col_nodes.iter().enumerate() {
+                        let col = TableColumn::ALL[i];
+                        let _ = win.set_layout_style(cnode, row_col_layout(col, next_tier));
+                    }
+                    for cells in &st.row_cell_nodes {
+                        for (i, &cell) in cells.iter().enumerate() {
+                            let col = TableColumn::ALL[i];
+                            let _ = win.set_layout_style(cell, row_col_layout(col, next_tier));
+                        }
+                    }
                 }
+                drop(st);
+                push_action(&a_sz, &d_sz, ViewAction::TableViewportResized);
             }
         });
 
@@ -594,6 +720,7 @@ impl TableViewDom {
             header_divider,
             table_slot,
             backdrop_layer,
+            chart_columns_layer,
             hover_veil,
             hover_edge,
             drag_indicator,
@@ -622,17 +749,11 @@ impl TableViewDom {
             last_sb_vp_h: -1.0,
             last_sb_content_h: -1.0,
             last_sb_scroll_px: -1.0,
-            last_measured_rect_x: -1.0,
-            last_measured_rect_y: -1.0,
-            last_measured_rect_w: -1.0,
-            last_measured_tier: None,
             width_tier: initial_tier,
             total_content_h: 0.0,
             viewport_size: LogicalSize::ZERO,
             last_rows_translate_y: 0.0,
             last_dpr: dpr,
-            spark_span: (0.0, 0.0),
-            range_span: (0.0, 0.0),
             hover_visible: false,
             last_hover_y: -1.0,
             last_hover_edge_y: -1.0,
@@ -642,6 +763,7 @@ impl TableViewDom {
             empty_visible: false,
             last_empty_text: empty_title,
             shared,
+            live,
             actions: Rc::clone(actions),
             dispatcher: dispatcher.clone(),
             visible: true,
@@ -662,6 +784,22 @@ impl TableViewDom {
 
     pub const fn table_chart_node(&self) -> NodeId {
         self.table_chart_canvas
+    }
+
+    pub const fn chart_columns_layer_node(&self) -> NodeId {
+        self.chart_columns_layer
+    }
+
+    pub fn header_col_node(&self, col: TableColumn) -> NodeId {
+        self.header_cols[col.index()].root
+    }
+
+    pub fn chart_col_node(&self, col: TableColumn) -> NodeId {
+        self.live.borrow().chart_col_nodes[col.index()]
+    }
+
+    pub fn row_slots(&self) -> &[TableRowSlot] {
+        &self.row_slots
     }
 
     pub const fn drag_indicator_node(&self) -> NodeId {
@@ -694,6 +832,10 @@ impl TableViewDom {
     }
 
     pub fn set_visible(&mut self, window: &mut Window, visible: bool) {
+        self.live.borrow_mut().visible = visible;
+        if !visible {
+            self.live.borrow_mut().last_geom = (0.0, 0.0, 0.0, 0.0);
+        }
         if self.visible == visible {
             return;
         }
@@ -711,6 +853,9 @@ impl TableViewDom {
         if !visible {
             self.hide_hover_overlays(window);
             self.cancel_drag(window);
+            for slot in &mut self.row_slots {
+                slot.last_span_h = -1.0;
+            }
         }
     }
 
@@ -871,21 +1016,31 @@ impl TableViewDom {
         }
 
         let slot_rect = ctx.window.node_screen_rect(self.table_slot);
-        let vp_w = if slot_rect.size.width.0 > 1.0 {
+        let vp_w = if slot_rect.size.width.0.is_finite() && slot_rect.size.width.0 > 1.0 {
             slot_rect.size.width.0
         } else {
-            ctx.window.viewport().width.0.max(320.0)
+            opts.stage_size.width.0.max(320.0)
         };
-        let vp_h = if slot_rect.size.height.0 > 1.0 {
+        let vp_h = if slot_rect.size.height.0.is_finite() && slot_rect.size.height.0 > 1.0 {
             slot_rect.size.height.0
         } else {
-            ctx.window.viewport().height.0.max(160.0)
+            (opts.stage_size.height.0 - HEADER_H_PX - 1.0).max(1.0)
         };
         self.viewport_size = LogicalSize::new(px(vp_w), px(vp_h));
 
         let next_tier = TableWidthTier::from_width(vp_w);
         if self.width_tier != next_tier {
             self.width_tier = next_tier;
+            {
+                let mut live = self.live.borrow_mut();
+                live.width_tier = next_tier;
+                for (i, &cnode) in live.chart_col_nodes.iter().enumerate() {
+                    let col = TableColumn::ALL[i];
+                    let _ = ctx
+                        .window
+                        .set_layout_style(cnode, row_col_layout(col, next_tier));
+                }
+            }
             for hcol in &self.header_cols {
                 let _ = ctx
                     .window
@@ -895,7 +1050,8 @@ impl TableViewDom {
                     hcol.col == TableColumn::Pin || !next_tier.shows_column(hcol.col),
                 );
             }
-            for slot in &self.row_slots {
+            for slot in &mut self.row_slots {
+                slot.last_tier = Some(next_tier);
                 for col in TableColumn::ALL {
                     let _ = ctx
                         .window
@@ -951,25 +1107,10 @@ impl TableViewDom {
             st.max_scroll_px = max_scroll;
         }
 
-        let rect_y_changed = (slot_rect.origin.y.0 - self.last_measured_rect_y).abs() > 0.1;
-        if rect_y_changed {
-            self.last_measured_rect_y = slot_rect.origin.y.0;
-        }
-        if rebuilt_layout || dpr_changed || rect_y_changed {
+        if rebuilt_layout || dpr_changed {
             for slot in &mut self.row_slots {
                 slot.last_span_h = -1.0;
             }
-        }
-
-        if dpr_changed
-            || (slot_rect.origin.x.0 - self.last_measured_rect_x).abs() > 0.25
-            || (slot_rect.size.width.0 - self.last_measured_rect_w).abs() > 0.25
-            || self.last_measured_tier != Some(self.width_tier)
-        {
-            self.last_measured_rect_x = slot_rect.origin.x.0;
-            self.last_measured_rect_w = slot_rect.size.width.0;
-            self.last_measured_tier = Some(self.width_tier);
-            self.measure_chart_column_spans(ctx.window, slot_rect);
         }
 
         let is_empty = self.shared.borrow().layout_rows.is_empty();
@@ -1024,6 +1165,7 @@ impl TableViewDom {
                 self.width_tier,
                 eff_row_h,
             );
+            self.live.borrow_mut().row_cell_nodes.push(slot.cells);
             self.row_slots.push(slot);
         }
 
@@ -1084,12 +1226,14 @@ impl TableViewDom {
         chart_sig = fnv_mix(chart_sig, color_key_u64(ctx.theme.palette.market_up));
         chart_sig = fnv_mix(chart_sig, color_key_u64(ctx.theme.palette.market_down));
         chart_sig = fnv_mix(chart_sig, color_key_u64(ctx.theme.palette.text_muted));
-        chart_sig = fnv_mix(chart_sig, color_key_u64(ctx.theme.palette.accent));
+        chart_sig = fnv_mix(chart_sig, color_key_u64(ctx.theme.palette.divider));
 
         let show_spark = self.width_tier.shows_column(TableColumn::Sparkline);
-        let show_range = self.width_tier.shows_column(TableColumn::RangeBar);
 
-        let allow_visual_rect = !rebuilt_layout && !dpr_changed;
+        let allow_visual_rect = !rebuilt_layout
+            && !dpr_changed
+            && slot_rect.size.width.0 > 1.0
+            && slot_rect.size.height.0 > 1.0;
         let snapshot_len = self.rows_snapshot_scratch.len();
         for slot_idx in 0..snapshot_len {
             let r = self.rows_snapshot_scratch[slot_idx];
@@ -1141,42 +1285,22 @@ impl TableViewDom {
                             is_zh,
                         },
                     );
-                    if show_spark
-                        && self.spark_span.1 > 4.0
-                        && let Some((span_local_y, span_h)) = item_span
-                    {
-                        let spark_w = SPARK_DRAW_W_PX.min(self.spark_span.1);
-                        let spark_x =
-                            self.spark_span.0 + ((self.spark_span.1 - spark_w) * 0.5).max(0.0);
+                    if show_spark && let Some((span_local_y, span_h)) = item_span {
+                        let spark_x = (SPARK_COL_W_PX - SPARK_DRAW_W_PX) * 0.5;
+                        let spark_w = SPARK_DRAW_W_PX;
                         let spark_y = span_local_y + (span_h - SPARK_DRAW_H_PX) * 0.5;
-                        let (range_origin, range_size) = if show_range && self.range_span.1 > 4.0 {
-                            let rw = RANGE_DRAW_W_PX.min(self.range_span.1);
-                            let rx = self.range_span.0 + ((self.range_span.1 - rw) * 0.5).max(0.0);
-                            let ry = span_local_y + (span_h - RANGE_DRAW_H_PX) * 0.5;
-                            (
-                                Some(LogicalPoint::new(px(rx), px(ry))),
-                                Some(LogicalSize::new(px(rw), px(RANGE_DRAW_H_PX))),
-                            )
-                        } else {
-                            (None, None)
-                        };
                         let (qver, iver) = engine.topic(topic).map_or((0, 0), |rec| {
                             (rec.quote.map_or(0, |q| q.version), rec.intraday.version)
                         });
                         chart_sig = fnv_mix(chart_sig, topic.0 as u64);
                         chart_sig = fnv_mix(chart_sig, qver);
                         chart_sig = fnv_mix(chart_sig, iver);
-                        chart_sig = fnv_mix(chart_sig, spark_x.to_bits() as u64);
                         chart_sig = fnv_mix(chart_sig, spark_y.to_bits() as u64);
                         chart_sig = fnv_mix(chart_sig, span_h.to_bits() as u64);
-                        chart_sig = fnv_mix(chart_sig, spark_w.to_bits() as u64);
-                        chart_sig = fnv_mix(chart_sig, u64::from(range_origin.is_some()));
                         self.spark_slots_scratch.push(SparklineSlot {
                             topic,
                             chart_origin: LogicalPoint::new(px(spark_x), px(spark_y)),
                             chart_size: LogicalSize::new(px(spark_w), px(SPARK_DRAW_H_PX)),
-                            range_origin,
-                            range_size,
                         });
                     }
                 }
@@ -1349,6 +1473,13 @@ impl TableViewDom {
                 slot.cat_box,
                 VisualStyle::default().with_background(p.section_card),
             );
+            let _ = ctx.window.set_visual_style(
+                slot.range_track,
+                VisualStyle::default()
+                    .with_background(p.divider)
+                    .with_radius(ctx.theme.radius.pill),
+            );
+            ctx.window.set_text_color(slot.range_na_lbl, p.text_muted);
             slot.last_cat_collapsed = None;
             slot.last_cat_title = SmolStr::new_static("");
             slot.last_cat_count = usize::MAX;
@@ -1360,13 +1491,16 @@ impl TableViewDom {
             slot.last_latest = SmolStr::new_static("");
             slot.last_change = SmolStr::new_static("");
             slot.last_pct = SmolStr::new_static("");
-            slot.last_hl = SmolStr::new_static("");
+            slot.last_high = SmolStr::new_static("");
+            slot.last_low = SmolStr::new_static("");
             slot.last_updated = SmolStr::new_static("");
             slot.last_range_na = None;
+            slot.last_range_x = None;
+            slot.last_range_dot_col = None;
             slot.last_price_color = None;
             slot.last_change_color = None;
             slot.last_pct_color = None;
-            slot.last_hl_color = None;
+            slot.last_hl_colors = None;
             slot.last_updated_color = None;
             slot.last_hl_key = None;
             slot.last_ts_key = None;
@@ -1435,18 +1569,6 @@ impl TableViewDom {
             }
         }
         self.total_content_h = y;
-    }
-
-    fn measure_chart_column_spans(&mut self, window: &Window, slot_rect: LogicalRect) {
-        let measure = |col: TableColumn| -> (f32, f32) {
-            let hr = window.node_screen_rect(self.header_cols[col.index()].root);
-            if hr.size.width.0 > 1.0 && slot_rect.size.width.0 > 1.0 {
-                return (hr.origin.x.0 - slot_rect.origin.x.0, hr.size.width.0);
-            }
-            (0.0, 0.0)
-        };
-        self.spark_span = measure(TableColumn::Sparkline);
-        self.range_span = measure(TableColumn::RangeBar);
     }
 
     fn sync_hover_overlays_from_shared(
@@ -2118,10 +2240,13 @@ fn mount_row_slot(
 
     let pin_icon = Icon::new(IconName::Pin)
         .size(px(PIN_ICON_PX))
-        .color(p.accent)
+        .color(p.text_dim)
         .mount(ctx, cells[TableColumn::Pin.index()]);
     ctx.window.set_pointer_transparent(pin_icon, true);
     ctx.set_a11y_hidden(pin_icon, true);
+    let _ = ctx
+        .window
+        .set_visual_style(pin_icon, VisualStyle::default().with_opacity(0.25));
 
     let name_col = ctx.mount_box(
         cells[TableColumn::Name.index()],
@@ -2229,24 +2354,98 @@ fn mount_row_slot(
     );
     ctx.window.set_pointer_transparent(pct_lbl, true);
 
-    let hl_lbl = ctx.mount_text_styled(
+    let hl_col = ctx.mount_box(
         cells[TableColumn::HighLow.index()],
-        SmolStr::new_static(""),
+        LayoutStyle::default()
+            .column()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .justify_center()
+            .gap(px(0.0), px(1.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(hl_col, true);
+
+    let high_lbl = ctx.mount_text_styled(
+        hl_col,
+        SmolStr::new_static("--"),
         numeric_compact_style(&ctx.theme, p.text_secondary, TextAlign::End),
         LayoutStyle::default()
             .width_percent(1.0)
             .min_width(px(0.0))
             .overflow_hidden(),
     );
-    ctx.window.set_pointer_transparent(hl_lbl, true);
+    ctx.window.set_pointer_transparent(high_lbl, true);
+
+    let low_lbl = ctx.mount_text_styled(
+        hl_col,
+        SmolStr::new_static("--"),
+        numeric_compact_style(&ctx.theme, p.text_muted, TextAlign::End),
+        LayoutStyle::default()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
+    );
+    ctx.window.set_pointer_transparent(low_lbl, true);
 
     let range_na_lbl = ctx.mount_text_styled(
         cells[TableColumn::RangeBar.index()],
-        SmolStr::new_static(""),
+        SmolStr::new_static("--"),
         numeric_compact_style(&ctx.theme, p.text_muted, TextAlign::Center),
         LayoutStyle::default().width_percent(1.0).overflow_hidden(),
     );
     ctx.window.set_pointer_transparent(range_na_lbl, true);
+    let _ = ctx
+        .window
+        .set_visual_style(range_na_lbl, VisualStyle::default().with_opacity(1.0));
+
+    let range_overlay_wrap = ctx.mount_box(
+        cells[TableColumn::RangeBar.index()],
+        LayoutStyle::default()
+            .row()
+            .absolute()
+            .inset_all(px(0.0))
+            .align_center()
+            .justify_center(),
+        VisualStyle::default().with_opacity(0.0),
+    );
+    ctx.window.set_pointer_transparent(range_overlay_wrap, true);
+
+    let range_track_wrap = ctx.mount_box(
+        range_overlay_wrap,
+        LayoutStyle::default()
+            .relative()
+            .size(px(RANGE_DRAW_W_PX), px(RANGE_DRAW_H_PX)),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(range_track_wrap, true);
+
+    let range_track = ctx.mount_box(
+        range_track_wrap,
+        LayoutStyle::default()
+            .absolute()
+            .inset_xy(px(0.0), px((RANGE_DRAW_H_PX - RANGE_TRACK_H_PX) * 0.5))
+            .size(px(RANGE_DRAW_W_PX), px(RANGE_TRACK_H_PX)),
+        VisualStyle::default()
+            .with_background(p.divider)
+            .with_radius(ctx.theme.radius.pill),
+    );
+    ctx.window.set_pointer_transparent(range_track, true);
+    ctx.set_a11y_hidden(range_track, true);
+
+    let range_dot = ctx.mount_box(
+        range_track_wrap,
+        LayoutStyle::default()
+            .absolute()
+            .inset_xy(px(0.0), px((RANGE_DRAW_H_PX - RANGE_DOT_PX) * 0.5))
+            .size(px(RANGE_DOT_PX), px(RANGE_DOT_PX)),
+        VisualStyle::default()
+            .with_background(p.text_muted)
+            .with_radius(ctx.theme.radius.pill),
+    );
+    ctx.window.set_pointer_transparent(range_dot, true);
+    ctx.set_a11y_hidden(range_dot, true);
 
     let session_badge = Badge::new("")
         .tone(BadgeTone::Neutral)
@@ -2283,8 +2482,12 @@ fn mount_row_slot(
         latest_lbl,
         change_lbl,
         pct_lbl,
-        hl_lbl,
+        high_lbl,
+        low_lbl,
         range_na_lbl,
+        range_overlay_wrap,
+        range_track,
+        range_dot,
         session_badge,
         updated_lbl,
         slot_kind: SlotKind::Item,
@@ -2294,7 +2497,7 @@ fn mount_row_slot(
         last_cat_collapsed: None,
         last_cat_title: SmolStr::new_static(""),
         last_cat_count: usize::MAX,
-        last_pinned: Some(false),
+        last_pinned: None,
         last_compare: Some(false),
         last_overflow: Some(false),
         last_name: SmolStr::new_static(""),
@@ -2302,13 +2505,16 @@ fn mount_row_slot(
         last_latest: SmolStr::new_static(""),
         last_change: SmolStr::new_static(""),
         last_pct: SmolStr::new_static(""),
-        last_hl: SmolStr::new_static(""),
+        last_high: SmolStr::new_static(""),
+        last_low: SmolStr::new_static(""),
         last_updated: SmolStr::new_static(""),
         last_range_na: None,
+        last_range_x: None,
+        last_range_dot_col: None,
         last_price_color: None,
         last_change_color: None,
         last_pct_color: None,
-        last_hl_color: None,
+        last_hl_colors: None,
         last_updated_color: None,
         last_hl_key: None,
         last_ts_key: None,
@@ -2514,8 +2720,13 @@ fn sync_item_slot(
 
     if slot.last_pinned != Some(rec.pinned) {
         slot.last_pinned = Some(rec.pinned);
+        let pin_icon_name = if rec.pinned {
+            IconName::PinFill
+        } else {
+            IconName::Pin
+        };
         let pin_col = if rec.pinned { p.accent } else { p.text_dim };
-        Icon::new(IconName::Pin)
+        Icon::new(pin_icon_name)
             .size(px(PIN_ICON_PX))
             .color(pin_col)
             .update_node(window, slot.pin_icon, pin_col);
@@ -2605,7 +2816,7 @@ fn sync_item_slot(
         slot.last_tier_quote = Some(tier);
 
         let dec = rec.clamped_decimals();
-        let (latest_txt, change_txt, pct_txt, price_col, delta_col, range_none) =
+        let (latest_txt, change_txt, pct_txt, price_col, delta_col, range_pos) =
             if let Some(q) = rec.quote {
                 let p_col = match q.direction {
                     MoveDirection::Up => p.market_up,
@@ -2623,7 +2834,7 @@ fn sync_item_slot(
                     format_change_pct(q.change_pct),
                     p_col,
                     d_col,
-                    q.range_pos.is_none(),
+                    q.range_pos.filter(|v| v.is_finite()),
                 )
             } else {
                 (
@@ -2632,7 +2843,7 @@ fn sync_item_slot(
                     SmolStr::new_static("--"),
                     p.text_muted,
                     p.text_muted,
-                    true,
+                    None,
                 )
             };
 
@@ -2675,6 +2886,7 @@ fn sync_item_slot(
         }
 
         if tier.shows_column(TableColumn::HighLow) {
+            let hl_colors = (p.text_secondary, p.text_muted);
             if let Some(q) = rec.quote {
                 let hl_key = (
                     q.high_price.to_bits(),
@@ -2682,59 +2894,117 @@ fn sync_item_slot(
                     dec,
                     rec.asset_class as u8,
                 );
-                if slot.last_hl_key != Some(hl_key) || slot.last_hl_color != Some(p.text_secondary)
-                {
+                if slot.last_hl_key != Some(hl_key) || slot.last_hl_colors != Some(hl_colors) {
                     slot.last_hl_key = Some(hl_key);
-                    let h_s = format_price(q.high_price, dec, rec.asset_class);
-                    let l_s = format_price(q.low_price, dec, rec.asset_class);
-                    let hl_txt = format_smolstr!("{h_s} / {l_s}");
-                    if slot.last_hl_color != Some(p.text_secondary) {
-                        slot.last_hl = hl_txt.clone();
-                        slot.last_hl_color = Some(p.text_secondary);
+                    let high_txt = format_price(q.high_price, dec, rec.asset_class);
+                    let low_txt = format_price(q.low_price, dec, rec.asset_class);
+                    if slot.last_hl_colors != Some(hl_colors) {
+                        slot.last_high = high_txt.clone();
+                        slot.last_low = low_txt.clone();
+                        slot.last_hl_colors = Some(hl_colors);
                         window.set_text_content_paint_only(
-                            slot.hl_lbl,
+                            slot.high_lbl,
                             TextContent::styled(
-                                hl_txt,
-                                numeric_compact_style(theme, p.text_secondary, TextAlign::End),
+                                high_txt,
+                                numeric_compact_style(theme, hl_colors.0, TextAlign::End),
                             ),
                         );
-                    } else if slot.last_hl != hl_txt {
-                        slot.last_hl = hl_txt.clone();
-                        window.set_text_paint_only(slot.hl_lbl, hl_txt);
+                        window.set_text_content_paint_only(
+                            slot.low_lbl,
+                            TextContent::styled(
+                                low_txt,
+                                numeric_compact_style(theme, hl_colors.1, TextAlign::End),
+                            ),
+                        );
+                    } else {
+                        if slot.last_high != high_txt {
+                            slot.last_high = high_txt.clone();
+                            window.set_text_paint_only(slot.high_lbl, high_txt);
+                        }
+                        if slot.last_low != low_txt {
+                            slot.last_low = low_txt.clone();
+                            window.set_text_paint_only(slot.low_lbl, low_txt);
+                        }
                     }
                 }
             } else {
                 slot.last_hl_key = None;
-                let hl_txt = SmolStr::new_static("--");
-                if slot.last_hl_color != Some(p.text_secondary) {
-                    slot.last_hl = hl_txt.clone();
-                    slot.last_hl_color = Some(p.text_secondary);
+                let na_txt = SmolStr::new_static("--");
+                if slot.last_hl_colors != Some(hl_colors) {
+                    slot.last_high = na_txt.clone();
+                    slot.last_low = na_txt.clone();
+                    slot.last_hl_colors = Some(hl_colors);
                     window.set_text_content_paint_only(
-                        slot.hl_lbl,
+                        slot.high_lbl,
                         TextContent::styled(
-                            hl_txt,
-                            numeric_compact_style(theme, p.text_secondary, TextAlign::End),
+                            na_txt.clone(),
+                            numeric_compact_style(theme, hl_colors.0, TextAlign::End),
                         ),
                     );
-                } else if slot.last_hl != hl_txt {
-                    slot.last_hl = hl_txt.clone();
-                    window.set_text_paint_only(slot.hl_lbl, hl_txt);
+                    window.set_text_content_paint_only(
+                        slot.low_lbl,
+                        TextContent::styled(
+                            na_txt,
+                            numeric_compact_style(theme, hl_colors.1, TextAlign::End),
+                        ),
+                    );
+                } else {
+                    if slot.last_high != na_txt {
+                        slot.last_high = na_txt.clone();
+                        window.set_text_paint_only(slot.high_lbl, na_txt.clone());
+                    }
+                    if slot.last_low != na_txt {
+                        slot.last_low = na_txt.clone();
+                        window.set_text_paint_only(slot.low_lbl, na_txt);
+                    }
                 }
             }
         }
 
-        if tier.shows_column(TableColumn::RangeBar) && slot.last_range_na != Some(range_none) {
-            slot.last_range_na = Some(range_none);
-            if range_none {
-                window.set_text_content_paint_only(
-                    slot.range_na_lbl,
-                    TextContent::styled(
-                        SmolStr::new_static("--"),
-                        numeric_compact_style(theme, p.text_muted, TextAlign::Center),
-                    ),
+        if tier.shows_column(TableColumn::RangeBar) {
+            if let Some(pos) = range_pos {
+                if slot.last_range_na != Some(false) {
+                    slot.last_range_na = Some(false);
+                    let _ = window.set_visual_style(
+                        slot.range_na_lbl,
+                        VisualStyle::default().with_opacity(0.0),
+                    );
+                    let _ = window.set_visual_style(
+                        slot.range_overlay_wrap,
+                        VisualStyle::default().with_opacity(1.0),
+                    );
+                }
+                let norm = clamp_f32(pos as f32, 0.0, 1.0);
+                let dot_x = norm * (RANGE_DRAW_W_PX - RANGE_DOT_PX);
+                if slot
+                    .last_range_x
+                    .is_none_or(|prev| (prev - dot_x).abs() > 0.01)
+                {
+                    slot.last_range_x = Some(dot_x);
+                    window.set_motion_scalar(slot.range_dot, PropertyKind::TranslateX, dot_x);
+                }
+                let dot_col = rec.quote.map_or(p.text_muted, |q| match q.direction {
+                    MoveDirection::Up => p.market_up,
+                    MoveDirection::Down => p.market_down,
+                    MoveDirection::Flat => p.text_muted,
+                });
+                if slot.last_range_dot_col != Some(dot_col) {
+                    slot.last_range_dot_col = Some(dot_col);
+                    let _ = window.set_visual_style(
+                        slot.range_dot,
+                        VisualStyle::default()
+                            .with_background(dot_col)
+                            .with_radius(theme.radius.pill),
+                    );
+                }
+            } else if slot.last_range_na != Some(true) {
+                slot.last_range_na = Some(true);
+                let _ = window
+                    .set_visual_style(slot.range_na_lbl, VisualStyle::default().with_opacity(1.0));
+                let _ = window.set_visual_style(
+                    slot.range_overlay_wrap,
+                    VisualStyle::default().with_opacity(0.0),
                 );
-            } else {
-                window.set_text_paint_only(slot.range_na_lbl, "");
             }
         }
 
@@ -2933,7 +3203,7 @@ fn col_track_base(col: TableColumn) -> LayoutStyle {
         TableColumn::Name => base
             .flex_grow(2.2)
             .flex_basis(px(0.0))
-            .min_width(px(0.0))
+            .min_width(px(84.0))
             .padding(LogicalEdges {
                 left: px(CELL_EDGE_INSET_PX),
                 right: px(0.0),
@@ -2944,7 +3214,7 @@ fn col_track_base(col: TableColumn) -> LayoutStyle {
         TableColumn::Latest => base
             .flex_grow(1.1)
             .flex_basis(px(0.0))
-            .min_width(px(0.0))
+            .min_width(px(48.0))
             .padding(LogicalEdges {
                 left: px(0.0),
                 right: px(CELL_EDGE_INSET_PX),
@@ -2955,7 +3225,7 @@ fn col_track_base(col: TableColumn) -> LayoutStyle {
         TableColumn::Change => base
             .flex_grow(1.0)
             .flex_basis(px(0.0))
-            .min_width(px(0.0))
+            .min_width(px(44.0))
             .padding(LogicalEdges {
                 left: px(0.0),
                 right: px(CELL_EDGE_INSET_PX),
@@ -2988,6 +3258,7 @@ fn col_track_base(col: TableColumn) -> LayoutStyle {
             .flex_shrink(0.0)
             .justify_center(),
         TableColumn::RangeBar => base
+            .relative()
             .width(px(RANGE_COL_W_PX))
             .flex_shrink(0.0)
             .justify_center(),

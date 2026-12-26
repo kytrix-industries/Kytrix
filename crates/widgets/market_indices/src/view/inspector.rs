@@ -821,7 +821,7 @@ impl InspectorBodyDom {
             self.pin_btn.set_icon(
                 window,
                 if rec.pinned {
-                    IconName::PinSlash
+                    IconName::PinFill
                 } else {
                     IconName::Pin
                 },
@@ -1478,6 +1478,13 @@ impl InspectorBodyDom {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectorPresentation {
+    Closed,
+    Docked(TopicIdx),
+    Modal(TopicIdx),
+}
+
 pub struct InspectorDom {
     dock_panel: NodeId,
     dock_divider: NodeId,
@@ -1604,37 +1611,44 @@ impl InspectorDom {
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
         engine: &MarketIndicesEngine,
-        topic: Option<TopicIdx>,
-        body_w: f32,
+        presentation: InspectorPresentation,
         offset: UtcOffset,
         now_sec: i64,
     ) {
-        let Some(topic) = topic.filter(|&t| engine.topic(t).is_some()) else {
-            self.close(ctx.window);
-            return;
-        };
-
-        let want_dock = body_w <= 1.0 || body_w >= DOCK_BREAKPOINT_PX;
-        if want_dock {
-            self.close_modal_only(ctx.window);
-            if !self.dock_visible {
-                self.dock_visible = true;
-                self.dock_open_flag.set(true);
-                let _ = ctx.window.set_layout_style(
-                    self.dock_panel,
-                    LayoutStyle::default()
-                        .row()
-                        .width(px(DOCK_WIDTH_PX))
-                        .height_percent(1.0)
-                        .flex_shrink(0.0)
-                        .overflow_hidden(),
-                );
+        match presentation {
+            InspectorPresentation::Closed => {
+                self.close(ctx.window);
             }
-            self.dock_body
-                .sync_topic(ctx.window, &ctx.theme, lang, engine, topic, offset, now_sec);
-        } else {
-            self.hide_dock_only(ctx.window);
-            self.open_or_sync_modal(ctx, lang, engine, topic, offset, now_sec, true);
+            InspectorPresentation::Docked(topic) => {
+                if engine.topic(topic).is_none() {
+                    self.close(ctx.window);
+                    return;
+                }
+                self.close_modal_only(ctx.window);
+                if !self.dock_visible {
+                    self.dock_visible = true;
+                    self.dock_open_flag.set(true);
+                    let _ = ctx.window.set_layout_style(
+                        self.dock_panel,
+                        LayoutStyle::default()
+                            .row()
+                            .width(px(DOCK_WIDTH_PX))
+                            .height_percent(1.0)
+                            .flex_shrink(0.0)
+                            .overflow_hidden(),
+                    );
+                }
+                self.dock_body
+                    .sync_topic(ctx.window, &ctx.theme, lang, engine, topic, offset, now_sec);
+            }
+            InspectorPresentation::Modal(topic) => {
+                if engine.topic(topic).is_none() {
+                    self.close(ctx.window);
+                    return;
+                }
+                self.hide_dock_only(ctx.window);
+                self.open_or_sync_modal(ctx, lang, engine, topic, offset, now_sec, true);
+            }
         }
     }
 
@@ -1675,7 +1689,7 @@ impl InspectorDom {
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
         engine: &MarketIndicesEngine,
-        topic: Option<TopicIdx>,
+        presentation: InspectorPresentation,
         offset: UtcOffset,
         now_sec: i64,
     ) {
@@ -1689,7 +1703,9 @@ impl InspectorDom {
 
         if self.modal.is_some() {
             self.close_modal_only(ctx.window);
-            if let Some(t) = topic.filter(|&x| engine.topic(x).is_some()) {
+            if let InspectorPresentation::Modal(t) = presentation
+                && engine.topic(t).is_some()
+            {
                 self.open_or_sync_modal(ctx, lang, engine, t, offset, now_sec, false);
             }
         }

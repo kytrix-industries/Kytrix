@@ -10,7 +10,7 @@ use kytrix_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::ChartContent,
+    chart::{ChartContent, ChartLayer},
     event::{KeyCode, Modifiers},
     finance::plot_frame::PlotRect,
     kit::icon::IconName,
@@ -25,16 +25,21 @@ use widget_market_indices::{
     config::{
         CompareAxis, MarketIndicesConfig, MarketIndicesView, SortColumn, SortDirection, TableSort,
     },
+    engine::DirectionFilter,
     model::TopicIdx,
     scene::{CompareSeriesInput, CompareYAxisMode, build_compare_base, solve_compare_y_axes},
-    view::{table::TableViewDom, text_sync::effective_height},
+    view::{
+        table::{TableViewDom, TableWidthTier},
+        text_sync::effective_height,
+    },
 };
 
 use crate::fixtures::{
-    DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, cat, def, entitled_session,
-    find_visible_node_by_a11y_in, find_visible_text_in, is_descendant, make_harness, make_intraday,
-    make_intraday_bond_bps, make_quote, right_click, sample_catalog, seed_sample_quotes,
-    selection_from_catalog, switch_view, ts, wait_catalog_ready, wait_quote_ready, widget_ref,
+    DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, cat, click_listbox_option, def,
+    entitled_session, find_visible_node_by_a11y_in, find_visible_text_in, is_descendant,
+    large_catalog, make_harness, make_intraday, make_intraday_bond_bps, make_quote, right_click,
+    sample_catalog, seed_sample_quotes, selection_from_catalog, switch_view, ts,
+    wait_catalog_ready, wait_quote_ready, widget_ref,
 };
 
 #[test]
@@ -918,7 +923,7 @@ fn compare_auto_fallback_and_chip_removal_materialization() {
 }
 
 #[test]
-fn inspector_resize_across_800px_boundary_and_narrow_modal_clamping() {
+fn inspector_narrow_shrink_closes_dock_never_auto_modal_matches_economic_calendar() {
     let hub = Arc::new(InMemoryKytrixHub::new());
     hub.set_entitlements(Some(entitled_session(10)));
     hub.set_market_calendar(build_custom_calendar_state(2, false));
@@ -928,7 +933,7 @@ fn inspector_resize_across_800px_boundary_and_narrow_modal_clamping() {
 
     let cfg = MarketIndicesConfig {
         selection: selection_from_catalog(&cat, 6),
-        view: MarketIndicesView::Grid,
+        view: MarketIndicesView::Table,
         ..MarketIndicesConfig::default()
     };
     let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
@@ -936,45 +941,65 @@ fn inspector_resize_across_800px_boundary_and_narrow_modal_clamping() {
     wait_catalog_ready(&mut h, &pane_id);
     wait_quote_ready(&mut h, &pane_id, "SPX");
 
-    let vp_rect = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
-    let spx_rect = widget_ref(&h, &pane_id)
-        .root_view()
-        .grid()
-        .item_rect(0)
-        .expect("spx rect");
-    h.click(
-        vp_rect.origin.x.value() + spx_rect.origin.x.value() + spx_rect.size.width.value() * 0.5,
-        vp_rect.origin.y.value() + spx_rect.origin.y.value() + spx_rect.size.height.value() * 0.5,
-    );
-    h.pump_until_idle(40);
-    assert!(
-        widget_ref(&h, &pane_id)
-            .root_view()
-            .inspector()
-            .is_dock_visible()
-    );
-    assert!(
-        !widget_ref(&h, &pane_id)
-            .root_view()
-            .inspector()
-            .is_modal_open()
-    );
-
-    h.resize(780.0, 560.0);
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    let row_x = slot_r.origin.x.value() + 160.0;
+    let row_y = slot_r.origin.y.value() + 36.0;
+    h.click(row_x, row_y);
     h.pump_until_idle(40);
     assert!(widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert!(widget_ref(&h, &pane_id).is_countdown_active());
+    assert_eq!(h.window().open_overlay_count(), 0);
+
+    h.resize(760.0, 560.0);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_countdown_active());
+    assert_eq!(h.window().open_overlay_count(), 0);
+
+    let slot_r2 = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.hover(
+        slot_r2.origin.x.value() + 160.0,
+        slot_r2.origin.y.value() + 36.0,
+    );
+    h.pump_frames(15, 16.6);
+    assert!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .preview_card()
+            .is_visible()
+    );
+    h.hover(2.0, 2.0);
+    h.pump_until_idle(40);
+
+    h.resize(1000.0, 640.0);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
+
+    h.resize(760.0, 560.0);
+    h.pump_until_idle(40);
+    let slot_r3 = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.click(
+        slot_r3.origin.x.value() + 160.0,
+        slot_r3.origin.y.value() + 36.0,
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(widget_ref(&h, &pane_id).is_modal_inspector_open());
     assert!(
         widget_ref(&h, &pane_id)
             .root_view()
             .inspector()
             .is_modal_open()
     );
-    assert!(
-        !widget_ref(&h, &pane_id)
-            .root_view()
-            .inspector()
-            .is_dock_visible()
-    );
+    assert_eq!(h.window().open_overlay_count(), 1);
 
     let modal_panel = widget_ref(&h, &pane_id)
         .root_view()
@@ -1010,18 +1035,41 @@ fn inspector_resize_across_800px_boundary_and_narrow_modal_clamping() {
     h.resize(1000.0, 640.0);
     h.pump_until_idle(40);
     assert!(widget_ref(&h, &pane_id).is_inspector_open());
-    assert!(
-        widget_ref(&h, &pane_id)
-            .root_view()
-            .inspector()
-            .is_dock_visible()
+    assert!(widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
+
+    let choose_btn = widget_ref(&h, &pane_id)
+        .root_view()
+        .chrome()
+        .choose_btn_node();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        assert!(win.focus_node(choose_btn, false));
+    }
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_countdown_active());
+    assert_eq!(h.window().open_overlay_count(), 0);
+
+    h.resize(760.0, 560.0);
+    h.pump_until_idle(40);
+    let slot_r4 = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.click(
+        slot_r4.origin.x.value() + 160.0,
+        slot_r4.origin.y.value() + 36.0,
     );
-    assert!(
-        !widget_ref(&h, &pane_id)
-            .root_view()
-            .inspector()
-            .is_modal_open()
-    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 1);
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
 }
 
 #[test]
@@ -1603,4 +1651,823 @@ fn compare_borderless_chart_divider_and_sortable_movers_table() {
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
     assert_no_overlap(&h);
+}
+
+#[test]
+fn challenger_cold_mount_entitlements_edges() {
+    let cat = sample_catalog();
+    {
+        let hub = Arc::new(InMemoryKytrixHub::new());
+        hub.set_entitlements(Some(entitled_session(5)));
+        hub.set_market_calendar(build_custom_calendar_state(2, false));
+        hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+        seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+        let cfg = MarketIndicesConfig {
+            selection: selection_from_catalog(&cat, 8),
+            pinned: vec![SmolStr::new_static("HSI"), SmolStr::new_static("US10Y")],
+            view: MarketIndicesView::Grid,
+            ..MarketIndicesConfig::default()
+        };
+        let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+        let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 760.0), Some("acct_1"));
+        assert_eq!(widget_ref(&h, &pane_id).engine().session_limit(), 5);
+        assert_eq!(widget_ref(&h, &pane_id).engine().breadth().session_limit, 5);
+
+        wait_catalog_ready(&mut h, &pane_id);
+        wait_quote_ready(&mut h, &pane_id, "SPX");
+
+        let eng = widget_ref(&h, &pane_id).engine();
+        assert_eq!(eng.session_limit(), 5);
+        assert_eq!(eng.breadth().session_limit, 5);
+        assert_eq!(eng.breadth().active_count, 5);
+        assert_eq!(eng.breadth().overflow_count, 3);
+        assert_eq!(eng.active_codes().len(), 5);
+        assert!(eng.active_codes().iter().any(|c| c == "HSI"));
+        assert!(eng.active_codes().iter().any(|c| c == "US10Y"));
+    }
+
+    {
+        let big_cat = large_catalog(24);
+        let hub = Arc::new(InMemoryKytrixHub::new());
+        hub.set_entitlements(Some(entitled_session(32)));
+        hub.set_market_calendar(build_custom_calendar_state(2, false));
+        hub.state.write().market_indices_catalog = Ok(Some(big_cat.clone()));
+        for d in &big_cat.indices {
+            hub.publish_market_index_quote(make_quote(
+                &d.code,
+                1010.0,
+                1000.0,
+                true,
+                DEFAULT_NOW_MS,
+            ));
+        }
+        let cfg = MarketIndicesConfig {
+            selection: selection_from_catalog(&big_cat, 24),
+            view: MarketIndicesView::Table,
+            ..MarketIndicesConfig::default()
+        };
+        let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+        let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 760.0), Some("acct_1"));
+        assert_eq!(widget_ref(&h, &pane_id).engine().session_limit(), 32);
+        assert_eq!(
+            widget_ref(&h, &pane_id).engine().breadth().session_limit,
+            32
+        );
+
+        wait_catalog_ready(&mut h, &pane_id);
+        wait_quote_ready(&mut h, &pane_id, "IDX0000");
+
+        let eng = widget_ref(&h, &pane_id).engine();
+        assert_eq!(eng.session_limit(), 32);
+        assert_eq!(eng.breadth().active_count, 24);
+        assert_eq!(eng.breadth().overflow_count, 0);
+    }
+
+    {
+        let hub = Arc::new(InMemoryKytrixHub::new());
+        hub.set_entitlements(None);
+        hub.set_market_calendar(build_custom_calendar_state(2, false));
+        hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+        seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+        let cfg = MarketIndicesConfig {
+            selection: selection_from_catalog(&cat, 10),
+            view: MarketIndicesView::Grid,
+            ..MarketIndicesConfig::default()
+        };
+        let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+        let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 760.0), Some("acct_1"));
+        assert_eq!(widget_ref(&h, &pane_id).engine().session_limit(), 8);
+        assert_eq!(widget_ref(&h, &pane_id).engine().breadth().session_limit, 8);
+
+        wait_catalog_ready(&mut h, &pane_id);
+        wait_quote_ready(&mut h, &pane_id, "SPX");
+
+        let eng = widget_ref(&h, &pane_id).engine();
+        assert_eq!(eng.session_limit(), 8);
+        assert_eq!(eng.breadth().active_count, 8);
+        assert_eq!(eng.breadth().overflow_count, 2);
+    }
+
+    {
+        let hub = Arc::new(InMemoryKytrixHub::new());
+        hub.set_entitlements(Some(entitled_session(0)));
+        hub.set_market_calendar(build_custom_calendar_state(2, false));
+        hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+        seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+        let cfg = MarketIndicesConfig {
+            selection: selection_from_catalog(&cat, 4),
+            view: MarketIndicesView::Compare,
+            ..MarketIndicesConfig::default()
+        };
+        let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+        let (mut h, pane_id) = make_harness(hub, clock, cfg, (900.0, 640.0), Some("acct_1"));
+        assert_eq!(widget_ref(&h, &pane_id).engine().session_limit(), 0);
+        assert_eq!(widget_ref(&h, &pane_id).engine().breadth().session_limit, 0);
+
+        wait_catalog_ready(&mut h, &pane_id);
+        h.pump_until_idle(40);
+        let eng = widget_ref(&h, &pane_id).engine();
+        assert_eq!(eng.session_limit(), 0);
+        assert_eq!(eng.breadth().active_count, 0);
+        assert_eq!(eng.breadth().overflow_count, 4);
+        assert!(eng.active_codes().is_empty());
+    }
+}
+
+#[test]
+fn challenger_multihop_tab_switch_resize_hidden_filter_reverse_quote_frame1_parity() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(32)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = large_catalog(24);
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    for (i, d) in cat.indices.iter().enumerate() {
+        let base = 1000.0 + i as f64 * 10.0;
+        let pct = if i % 2 == 0 { 1.5 } else { -1.2 };
+        hub.publish_market_index_quote(make_quote(
+            &d.code,
+            base * (1.0 + pct * 0.01),
+            base,
+            true,
+            DEFAULT_NOW_MS,
+        ));
+        hub.publish_market_index_intraday(make_intraday(
+            &d.code,
+            base,
+            DEFAULT_NOW_MS - 3_600_000,
+            24,
+            pct,
+            false,
+        ));
+    }
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 24),
+        compare_topics: vec![
+            SmolStr::new_static("IDX0000"),
+            SmolStr::new_static("IDX0001"),
+        ],
+        view: MarketIndicesView::Grid,
+        group_by_category: false,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(
+        Arc::clone(&hub),
+        clock,
+        cfg,
+        (1100.0, 900.0),
+        Some("acct_1"),
+    );
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "IDX0000");
+
+    let click_tab_frame1 = |harness: &mut widget::headless::harness::WidgetHarness,
+                            view: MarketIndicesView| {
+        let tab_bar = widget_ref(harness, &pane_id).root_view().chrome().tab_bar();
+        let idx = match view {
+            MarketIndicesView::Grid => 0,
+            MarketIndicesView::Table => 1,
+            MarketIndicesView::Heatmap => 2,
+            MarketIndicesView::Compare => 3,
+        };
+        let tab_node = *tab_bar.tabs().get(idx).expect("tab node");
+        let r = harness.rect_of(tab_node);
+        harness.headless.click(
+            harness.win,
+            r.origin.x.value() + r.size.width.value() * 0.5,
+            r.origin.y.value() + r.size.height.value() * 0.5,
+        );
+        harness.pump_frame(16.6);
+        assert_eq!(widget_ref(harness, &pane_id).engine().config.view, view);
+    };
+
+    click_tab_frame1(&mut h, MarketIndicesView::Heatmap);
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .heatmap()
+            .treemap_pool()
+            .fitted()
+            .len(),
+        24
+    );
+
+    click_tab_frame1(&mut h, MarketIndicesView::Table);
+    assert_eq!(
+        widget_ref(&h, &pane_id).root_view().table().width_tier(),
+        TableWidthTier::Wide
+    );
+
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+
+    let toolbar_root = widget_ref(&h, &pane_id).root_view().chrome().toolbar_root();
+    let combos: Vec<_> = h
+        .dom_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.width > 1.0
+                && is_descendant(h.window(), n.id, toolbar_root)
+                && n.a11y_role == Some(accesskit::Role::ComboBox)
+        })
+        .collect();
+    assert_eq!(combos.len(), 3);
+    h.click_node(combos[2].id);
+    h.pump_until_idle(40);
+    click_listbox_option(&mut h, "Up");
+    assert_eq!(
+        widget_ref(&h, &pane_id).engine().direction_filter(),
+        DirectionFilter::Up
+    );
+
+    h.resize(540.0, 500.0);
+    h.pump_until_idle(40);
+
+    hub.publish_market_index_quote(make_quote(
+        "IDX0000",
+        975.0,
+        1000.0,
+        true,
+        DEFAULT_NOW_MS + 100,
+    ));
+    hub.publish_market_index_quote(make_quote(
+        "IDX0002",
+        990.0,
+        1020.0,
+        true,
+        DEFAULT_NOW_MS + 100,
+    ));
+    hub.publish_market_index_quote(make_quote(
+        "IDX0001",
+        1040.0,
+        1010.0,
+        true,
+        DEFAULT_NOW_MS + 100,
+    ));
+    hub.publish_market_index_quote(make_quote(
+        "IDX0003",
+        1060.0,
+        1030.0,
+        true,
+        DEFAULT_NOW_MS + 100,
+    ));
+    hub.publish_market_index_quote(make_quote(
+        "IDX0005",
+        1080.0,
+        1050.0,
+        true,
+        DEFAULT_NOW_MS + 100,
+    ));
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX0005")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 1080.0).abs() < 1e-6)
+    });
+
+    click_tab_frame1(&mut h, MarketIndicesView::Heatmap);
+    {
+        let hm = widget_ref(&h, &pane_id).root_view().heatmap();
+        let stage_r = h.rect_of(hm.stage_inner());
+        let fitted = hm.treemap_pool().fitted();
+        assert_eq!(fitted.len(), 13);
+        assert_eq!(hm.treemap_items().len(), 13);
+        assert!(hm.treemap_items().iter().any(|it| it.id == "IDX0001"));
+        assert!(hm.treemap_items().iter().any(|it| it.id == "IDX0005"));
+        assert!(!hm.treemap_items().iter().any(|it| it.id == "IDX0000"));
+        assert!(!hm.treemap_items().iter().any(|it| it.id == "IDX0002"));
+        for tile in fitted {
+            assert!(
+                tile.rect.origin.x.value() + tile.rect.size.width.value()
+                    <= stage_r.size.width.value() + 0.5
+                    && tile.rect.origin.y.value() + tile.rect.size.height.value()
+                        <= stage_r.size.height.value() + 0.5,
+                "resized visit2 heatmap frame1 tile {:?} outside stage {:?}",
+                tile.rect,
+                stage_r
+            );
+        }
+    }
+
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+    h.resize(520.0, 480.0);
+    h.pump_until_idle(40);
+    hub.publish_market_index_quote(make_quote(
+        "IDX0007",
+        1100.0,
+        1070.0,
+        true,
+        DEFAULT_NOW_MS + 200,
+    ));
+    hub.publish_market_index_quote(make_quote(
+        "IDX0009",
+        1120.0,
+        1090.0,
+        true,
+        DEFAULT_NOW_MS + 200,
+    ));
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX0009")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 1120.0).abs() < 1e-6)
+    });
+
+    click_tab_frame1(&mut h, MarketIndicesView::Table);
+    {
+        let eng = widget_ref(&h, &pane_id).engine();
+        assert_eq!(eng.projection().visible_items.len(), 15);
+        let table = widget_ref(&h, &pane_id).root_view().table();
+        assert_eq!(table.width_tier(), TableWidthTier::Narrow);
+        let slot = table.table_slot();
+        let slot_r = h.rect_of(slot);
+        let eff_row_h = effective_height(TableViewDom::ROW_H_PX, 1.0);
+        let expected_rows = ((slot_r.size.height.value() / eff_row_h).floor() as usize).min(15);
+        let visible_rows = h
+            .dom_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.width > 100.0
+                    && (n.height - eff_row_h).abs() <= 1.5
+                    && is_descendant(h.window(), n.id, slot)
+                    && n.a11y_role == Some(accesskit::Role::Row)
+                    && n.y + n.height >= slot_r.origin.y.value()
+                    && n.y <= slot_r.origin.y.value() + slot_r.size.height.value() + 1.0
+            })
+            .count();
+        assert!(visible_rows >= expected_rows && visible_rows >= 5);
+    }
+
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+    h.resize(1100.0, 900.0);
+    h.pump_until_idle(40);
+    hub.publish_market_index_quote(make_quote(
+        "IDX0000",
+        1040.0,
+        1000.0,
+        true,
+        DEFAULT_NOW_MS + 300,
+    ));
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX0000")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 1040.0).abs() < 1e-6)
+    });
+
+    click_tab_frame1(&mut h, MarketIndicesView::Grid);
+    {
+        let eng = widget_ref(&h, &pane_id).engine();
+        assert_eq!(eng.projection().visible_items.len(), 16);
+        let grid = widget_ref(&h, &pane_id).root_view().grid();
+        let vp = grid.viewport();
+        let card_count = h
+            .dom_nodes()
+            .into_iter()
+            .filter(|n| {
+                n.visible
+                    && n.width > 80.0
+                    && n.height > 70.0
+                    && is_descendant(h.window(), n.id, vp)
+                    && n.a11y_role == Some(accesskit::Role::Button)
+            })
+            .count();
+        assert_eq!(card_count, 16);
+        let chart = h
+            .window()
+            .chart_content(grid.grid_chart_node())
+            .expect("grid chart");
+        let sparks = chart
+            .layers
+            .iter()
+            .filter(|l| matches!(l, ChartLayer::Polyline(p) if p.dash.is_none()))
+            .count();
+        assert_eq!(sparks, 16);
+    }
+
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+    hub.publish_market_index_quote(make_quote(
+        "IDX0002",
+        970.0,
+        1020.0,
+        true,
+        DEFAULT_NOW_MS + 400,
+    ));
+    hub.publish_market_index_quote(make_quote(
+        "IDX0011",
+        1150.0,
+        1110.0,
+        true,
+        DEFAULT_NOW_MS + 400,
+    ));
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX0011")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 1150.0).abs() < 1e-6)
+    });
+
+    click_tab_frame1(&mut h, MarketIndicesView::Heatmap);
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .heatmap()
+            .treemap_pool()
+            .fitted()
+            .len(),
+        17
+    );
+
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+    hub.publish_market_index_quote(make_quote(
+        "IDX0004",
+        980.0,
+        1040.0,
+        true,
+        DEFAULT_NOW_MS + 500,
+    ));
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX0004")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 980.0).abs() < 1e-6)
+    });
+
+    click_tab_frame1(&mut h, MarketIndicesView::Table);
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .engine()
+            .projection()
+            .visible_items
+            .len(),
+        16
+    );
+    assert_eq!(
+        widget_ref(&h, &pane_id).root_view().table().width_tier(),
+        TableWidthTier::Wide
+    );
+
+    let group_btn = find_visible_node_by_a11y_in(
+        &h,
+        widget_ref(&h, &pane_id).root_view().chrome().toolbar_root(),
+        accesskit::Role::RadioButton,
+        "Group by category",
+    )
+    .expect("group by category btn");
+    h.click_node(group_btn);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).config().group_by_category);
+
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+    h.resize(640.0, 520.0);
+    h.pump_until_idle(40);
+    hub.publish_market_index_quote(make_quote(
+        "IDX0004",
+        1090.0,
+        1040.0,
+        true,
+        DEFAULT_NOW_MS + 600,
+    ));
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX0004")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 1090.0).abs() < 1e-6)
+    });
+
+    click_tab_frame1(&mut h, MarketIndicesView::Heatmap);
+    {
+        let hm = widget_ref(&h, &pane_id).root_view().heatmap();
+        assert_eq!(hm.treemap_pool().fitted().len(), 17);
+        assert_eq!(hm.treemap_groups().len(), 4);
+    }
+
+    click_tab_frame1(&mut h, MarketIndicesView::Compare);
+    h.resize(1100.0, 900.0);
+    h.pump_until_idle(40);
+    hub.publish_market_index_quote(make_quote(
+        "IDX0006",
+        980.0,
+        1060.0,
+        true,
+        DEFAULT_NOW_MS + 700,
+    ));
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX0006")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 980.0).abs() < 1e-6)
+    });
+
+    click_tab_frame1(&mut h, MarketIndicesView::Grid);
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .engine()
+            .projection()
+            .visible_items
+            .len(),
+        16
+    );
+    assert_eq!(
+        widget_ref(&h, &pane_id).engine().projection().bands.len(),
+        4
+    );
+}
+
+#[test]
+fn challenger_sort_compare_roundtrip_under_500ms_frame1() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(10)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = sample_catalog();
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 6),
+        pinned: Vec::new(),
+        view: MarketIndicesView::Table,
+        group_by_category: false,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        cfg,
+        (1100.0, 760.0),
+        Some("acct_1"),
+    );
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "SPX");
+    wait_quote_ready(&mut h, &pane_id, "HSI");
+    h.click_a11y(accesskit::Role::ColumnHeader, "Latest");
+    h.pump_until_idle(40);
+
+    let first_before = {
+        let eng = widget_ref(&h, &pane_id).engine();
+        eng.topic(eng.projection().visible_items[0])
+            .expect("first")
+            .code
+            .clone()
+    };
+    assert_eq!(first_before, "DJI");
+
+    switch_view(&mut h, &pane_id, MarketIndicesView::Compare);
+    clock.advance_ms(100);
+    hub.publish_market_index_quote(make_quote(
+        "SPX",
+        99_999.0,
+        5500.0,
+        true,
+        DEFAULT_NOW_MS + 100,
+    ));
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("SPX")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 99_999.0).abs() < 1e-6)
+    });
+
+    let tab_bar = widget_ref(&h, &pane_id).root_view().chrome().tab_bar();
+    let tbl_tab = *tab_bar.tabs().get(1).expect("table tab");
+    let r = h.rect_of(tbl_tab);
+    h.headless.click(
+        h.win,
+        r.origin.x.value() + r.size.width.value() * 0.5,
+        r.origin.y.value() + r.size.height.value() * 0.5,
+    );
+    h.pump_frame(16.6);
+    assert_eq!(
+        widget_ref(&h, &pane_id).engine().config.view,
+        MarketIndicesView::Table
+    );
+
+    let first_after = {
+        let eng = widget_ref(&h, &pane_id).engine();
+        eng.topic(eng.projection().visible_items[0])
+            .expect("first after")
+            .code
+            .clone()
+    };
+    assert_eq!(first_after, "SPX");
+}
+
+#[test]
+fn challenger_inspector_state_machine_stress_and_topic_deletion() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(10)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = sample_catalog();
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    seed_sample_quotes(&hub, DEFAULT_NOW_MS);
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 6),
+        view: MarketIndicesView::Table,
+        group_by_category: false,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(
+        Arc::clone(&hub),
+        clock,
+        cfg,
+        (1000.0, 640.0),
+        Some("acct_1"),
+    );
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "SPX");
+
+    let choose_btn = widget_ref(&h, &pane_id)
+        .root_view()
+        .chrome()
+        .choose_btn_node();
+    {
+        let (win, _) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        assert!(win.focus_node(choose_btn, false));
+    }
+
+    h.resize(1000.0, 640.0);
+    h.pump_until_idle(40);
+    let slot_r0 = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.click(
+        slot_r0.origin.x.value() + 160.0,
+        slot_r0.origin.y.value() + 18.0,
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(widget_ref(&h, &pane_id).is_countdown_active());
+
+    h.resize(760.0, 560.0);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert!(!widget_ref(&h, &pane_id).is_countdown_active());
+
+    let slot_hov = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.hover(
+        slot_hov.origin.x.value() + 160.0,
+        slot_hov.origin.y.value() + 18.0,
+    );
+    h.pump_frames(15, 16.6);
+    assert!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .preview_card()
+            .is_visible()
+    );
+    h.hover(2.0, 2.0);
+    h.pump_until_idle(40);
+
+    h.resize(1000.0, 640.0);
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+
+    switch_view(&mut h, &pane_id, MarketIndicesView::Grid);
+    h.resize(760.0, 560.0);
+    h.pump_until_idle(40);
+    let vp_r = h.rect_of(widget_ref(&h, &pane_id).root_view().grid().viewport());
+    let spx_grid_r = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .item_rect(0)
+        .expect("spx grid rect");
+    h.click(
+        vp_r.origin.x.value() + spx_grid_r.origin.x.value() + spx_grid_r.size.width.value() * 0.5,
+        vp_r.origin.y.value() + spx_grid_r.origin.y.value() + spx_grid_r.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 1);
+    let pre_esc_focus = h.window().focused_node();
+    assert!(pre_esc_focus.is_some());
+    h.key_tap(KeyCode::Tab, Modifiers::empty());
+    h.pump_until_idle(20);
+    let modal_panel = widget_ref(&h, &pane_id)
+        .root_view()
+        .inspector()
+        .modal_panel_node()
+        .expect("modal panel");
+    assert!(
+        h.window()
+            .focused_node()
+            .is_some_and(|n| is_descendant(h.window(), n, modal_panel))
+    );
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert!(!widget_ref(&h, &pane_id).is_countdown_active());
+    assert_eq!(h.window().focused_node(), pre_esc_focus);
+
+    switch_view(&mut h, &pane_id, MarketIndicesView::Table);
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.click(
+        slot_r.origin.x.value() + 160.0,
+        slot_r.origin.y.value() + 18.0,
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 1);
+    assert!(widget_ref(&h, &pane_id).is_countdown_active());
+
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert!(!widget_ref(&h, &pane_id).is_countdown_active());
+    let _ = choose_btn;
+
+    let slot_r2 = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.click(
+        slot_r2.origin.x.value() + 160.0,
+        slot_r2.origin.y.value() + 18.0,
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_modal_inspector_open());
+
+    h.resize(1000.0, 640.0);
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
+
+    let slot_r3 = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    right_click(
+        &mut h,
+        slot_r3.origin.x.value() + 160.0,
+        slot_r3.origin.y.value() + 18.0,
+    );
+    h.pump_until_idle(40);
+    h.click_text("Remove index");
+    h.pump_until_idle(40);
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert!(!widget_ref(&h, &pane_id).is_countdown_active());
+
+    h.resize(760.0, 560.0);
+    h.pump_until_idle(40);
+    let slot_r4 = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.click(
+        slot_r4.origin.x.value() + 160.0,
+        slot_r4.origin.y.value() + 18.0,
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 1);
+    assert!(widget_ref(&h, &pane_id).is_countdown_active());
+
+    let mut pruned_cat = cat;
+    pruned_cat.revision = 2;
+    pruned_cat.indices.retain(|d| d.code != "NDX");
+    {
+        let mut st = hub.state.write();
+        for prod in &st.market_indices_catalog_producers {
+            let _ = prod.try_push(pruned_cat.clone());
+        }
+        st.market_indices_catalog = Ok(Some(pruned_cat));
+    }
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("NDX")
+            .is_none()
+    });
+    h.pump_until_idle(60);
+
+    assert!(!widget_ref(&h, &pane_id).is_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).docked_inspector_open());
+    assert!(!widget_ref(&h, &pane_id).is_modal_inspector_open());
+    assert_eq!(h.window().open_overlay_count(), 0);
+    assert!(!widget_ref(&h, &pane_id).is_countdown_active());
 }

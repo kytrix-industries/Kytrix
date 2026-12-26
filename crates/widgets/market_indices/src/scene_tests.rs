@@ -87,8 +87,6 @@ fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
         topic: TopicIdx(0),
         chart_origin: LogicalPoint::new(px(10.0), px(20.0)),
         chart_size: LogicalSize::new(px(120.0), px(32.0)),
-        range_origin: Some(LogicalPoint::new(px(10.0), px(54.0))),
-        range_size: Some(LogicalSize::new(px(120.0), px(6.0))),
     }];
     cache.build_viewport_batch_into(
         &topics,
@@ -105,8 +103,6 @@ fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
         topic: TopicIdx(0),
         chart_origin: LogicalPoint::new(px(10.0), px(64.0)),
         chart_size: LogicalSize::new(px(120.0), px(32.0)),
-        range_origin: Some(LogicalPoint::new(px(10.0), px(98.0))),
-        range_size: Some(LogicalSize::new(px(120.0), px(6.0))),
     }];
     cache.build_viewport_batch_into(
         &topics,
@@ -122,8 +118,6 @@ fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
         topic: TopicIdx(0),
         chart_origin: LogicalPoint::new(px(12.0), px(70.0)),
         chart_size: LogicalSize::new(px(220.0), px(40.0)),
-        range_origin: None,
-        range_size: None,
     }];
     cache.build_viewport_batch_into(
         &topics,
@@ -178,8 +172,6 @@ fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
         topic: TopicIdx(0),
         chart_origin: LogicalPoint::new(px(10.0), px(64.0)),
         chart_size: LogicalSize::new(px(80.0), px(28.0)),
-        range_origin: None,
-        range_size: None,
     }];
     cache.build_viewport_batch_into(
         &topics,

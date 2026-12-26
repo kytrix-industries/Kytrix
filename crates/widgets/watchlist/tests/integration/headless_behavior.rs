@@ -2848,7 +2848,7 @@ fn pinned_entry_uses_pin_slash_in_hover_and_context_menu_and_no_kind_badges() {
         .into_iter()
         .find_map(|c| harness.window().image_content(c).map(|img| img.resource_id))
         .expect("unpin menu icon");
-    assert_eq!(unpin_item_icon, IconName::PinSlash.resource_id());
+    assert_eq!(unpin_item_icon, IconName::PinFill.resource_id());
 }
 
 #[test]

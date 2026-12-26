@@ -494,8 +494,6 @@ fn main() {
                 topic: widget_market_indices::model::TopicIdx(0),
                 chart_origin: LogicalPoint::new(px(10.0), px(y_shift)),
                 chart_size: LogicalSize::new(px(140.0), px(28.0)),
-                range_origin: Some(LogicalPoint::new(px(10.0), px(y_shift + 30.0))),
-                range_size: Some(LogicalSize::new(px(140.0), px(6.0))),
             }];
             spark_cache.build_viewport_batch_into(
                 spark_engine.topics(),
@@ -952,6 +950,71 @@ fn main() {
         assert!(out.did_paint || out.did_layout || out.motion_only_update);
         black_box(out.did_layout);
     });
+
+    switch_view(&mut h64, &pane_64, MarketIndicesView::Table);
+    h64.headless.resize_window(
+        h64.win,
+        LogicalSize::new(px(1100.0), px(640.0)),
+        ScaleFactor::ONE,
+    );
+    h64.pump_until_idle(40);
+    let mut table_resize_step = 0usize;
+    suite.measure_us(
+        "market_indices_frame_table_tier_resize_us",
+        2,
+        15,
+        2500.0,
+        || {
+            table_resize_step += 1;
+            let (w, ht) = if table_resize_step % 2 == 1 {
+                (760.0, 640.0)
+            } else {
+                (1100.0, 640.0)
+            };
+            h64.headless
+                .resize_window(h64.win, LogicalSize::new(px(w), px(ht)), ScaleFactor::ONE);
+            let out = h64.pump_frame(16.6);
+            assert!(out.did_paint || out.did_layout || out.motion_only_update);
+            black_box(out.did_layout);
+        },
+    );
+
+    switch_view(&mut h64, &pane_64, MarketIndicesView::Grid);
+    h64.headless.resize_window(
+        h64.win,
+        LogicalSize::new(px(1100.0), px(720.0)),
+        ScaleFactor::ONE,
+    );
+    h64.pump_until_idle(40);
+    let tab_centers: [(f32, f32); 4] = std::array::from_fn(|i| {
+        let tab_node = *widget_ref(&h64, &pane_64)
+            .root_view()
+            .chrome()
+            .tab_bar()
+            .tabs()
+            .get(i)
+            .expect("tab node");
+        let r = h64.rect_of(tab_node);
+        (
+            r.origin.x.value() + r.size.width.value() * 0.5,
+            r.origin.y.value() + r.size.height.value() * 0.5,
+        )
+    });
+    let mut tab_step = 0usize;
+    suite.measure_us(
+        "market_indices_frame_tab_switch_roundtrip_us",
+        2,
+        15,
+        2000.0,
+        || {
+            tab_step = (tab_step + 1) % 4;
+            let (tx, ty) = tab_centers[tab_step];
+            h64.headless.click(h64.win, tx, ty);
+            let out = h64.pump_frame(16.6);
+            assert!(out.did_paint || out.did_layout || out.motion_only_update);
+            black_box(out.did_paint);
+        },
+    );
 
     let cfg_256 = MarketIndicesConfig {
         selection: catalog_256

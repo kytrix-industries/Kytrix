@@ -595,6 +595,7 @@ pub struct MarketIndicesEngine {
     compare_last_rank_by_topic: Vec<usize>,
     hover_frozen: bool,
     sort_dirty: bool,
+    projection_dirty: bool,
     projection_version: u64,
 }
 
@@ -631,12 +632,21 @@ impl MarketIndicesEngine {
             compare_last_rank_by_topic: Vec::new(),
             hover_frozen: false,
             sort_dirty: true,
+            projection_dirty: false,
             projection_version: 0,
         }
     }
 
     pub const fn projection_version(&self) -> u64 {
         self.projection_version
+    }
+
+    pub fn mark_projection_dirty(&mut self) {
+        self.projection_dirty = true;
+    }
+
+    pub fn take_projection_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.projection_dirty, false)
     }
 
     pub fn can_skip_project_on_quote(&self) -> bool {
@@ -1658,6 +1668,7 @@ impl MarketIndicesEngine {
             self.last_sort_ms = now_ms;
             self.sort_dirty = false;
         }
+        self.projection_dirty = false;
         self.projection_version = self.projection_version.wrapping_add(1).max(1);
     }
 

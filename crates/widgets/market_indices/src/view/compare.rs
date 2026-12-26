@@ -221,6 +221,7 @@ struct MoverRowSlot {
 pub struct CompareSyncOptions {
     pub scroll_px: f32,
     pub offset: UtcOffset,
+    pub stage_size: LogicalSize,
 }
 
 pub struct CompareViewDom {
@@ -280,6 +281,8 @@ pub struct CompareViewDom {
     last_movers_sub_y: f32,
     total_movers_h: f32,
     movers_vp_size: LogicalSize,
+    last_plot_sz: Rc<Cell<(f32, f32)>>,
+    last_mv_geom: Rc<Cell<(f32, f32, f32, f32)>>,
     scroll_px_cell: Rc<Cell<f32>>,
     max_scroll_cell: Rc<Cell<f32>>,
     actions: ActionSink,
@@ -558,15 +561,16 @@ impl CompareViewDom {
             });
 
         let last_plot_sz = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
+        let lp_sz = Rc::clone(&last_plot_sz);
         let a_sz = Rc::clone(actions);
         let d_sz = dispatcher.clone();
         ctx.window.on_layout_change(plot_box, move |geom, _| {
             let w = geom.world_rect.size.width.0;
             let h = geom.world_rect.size.height.0;
             if w.is_finite() && h.is_finite() && w > 4.0 && h > 4.0 {
-                let (pw, ph) = last_plot_sz.get();
+                let (pw, ph) = lp_sz.get();
                 if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
-                    last_plot_sz.set((w, h));
+                    lp_sz.set((w, h));
                     push_action(&a_sz, &d_sz, ViewAction::ComparePlotResized);
                 }
             }
@@ -720,6 +724,7 @@ impl CompareViewDom {
         }
 
         let last_mv_geom = Rc::new(Cell::new((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)));
+        let lm_geom = Rc::clone(&last_mv_geom);
         let a_mv = Rc::clone(actions);
         let d_mv = dispatcher.clone();
         ctx.window
@@ -729,13 +734,13 @@ impl CompareViewDom {
                 let pw = geom.physical_rect[2];
                 let ph = geom.physical_rect[3];
                 if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
-                    let (lw, lh, lpw, lph) = last_mv_geom.get();
+                    let (lw, lh, lpw, lph) = lm_geom.get();
                     if (w - lw).abs() > 0.25
                         || (h - lh).abs() > 0.25
                         || (pw - lpw).abs() > 0.5
                         || (ph - lph).abs() > 0.5
                     {
-                        last_mv_geom.set((w, h, pw, ph));
+                        lm_geom.set((w, h, pw, ph));
                         push_action(&a_mv, &d_mv, ViewAction::ComparePlotResized);
                     }
                 }
@@ -798,6 +803,8 @@ impl CompareViewDom {
             last_movers_sub_y: 0.0,
             total_movers_h: 0.0,
             movers_vp_size: LogicalSize::ZERO,
+            last_plot_sz,
+            last_mv_geom,
             scroll_px_cell,
             max_scroll_cell,
             actions: Rc::clone(actions),
@@ -872,6 +879,8 @@ impl CompareViewDom {
         };
         let _ = window.set_layout_style(self.root, lay);
         if !visible {
+            self.last_plot_sz.set((0.0, 0.0));
+            self.last_mv_geom.set((0.0, 0.0, 0.0, 0.0));
             self.hovered_mover_topic.set(None);
             self.clear_hover(window);
         }
@@ -1050,9 +1059,10 @@ impl CompareViewDom {
         let plot_w =
             if plot_rect_screen.size.width.0.is_finite() && plot_rect_screen.size.width.0 > 4.0 {
                 plot_rect_screen.size.width.0
+            } else if opts.stage_size.width.0.is_finite() && opts.stage_size.width.0 > 4.0 {
+                (opts.stage_size.width.0 - 140.0).max(160.0)
             } else {
-                let fw = ctx.window.viewport().width.0 - 160.0;
-                if fw.is_finite() { fw.max(160.0) } else { 160.0 }
+                160.0
             };
         let plot_h =
             if plot_rect_screen.size.height.0.is_finite() && plot_rect_screen.size.height.0 > 4.0 {
@@ -1173,7 +1183,15 @@ impl CompareViewDom {
             }
         }
 
-        self.sync_movers(ctx, lang, engine, &compare_entries, opts.scroll_px);
+        self.sync_movers(
+            ctx,
+            lang,
+            engine,
+            &compare_entries,
+            opts.scroll_px,
+            opts.stage_size,
+            has_chips,
+        );
     }
 
     fn sync_movers(
@@ -1183,18 +1201,25 @@ impl CompareViewDom {
         engine: &MarketIndicesEngine,
         compare_entries: &[(TopicIdx, Color)],
         raw_scroll_px: f32,
+        stage_size: LogicalSize,
+        has_chips: bool,
     ) {
         let vp_rect = ctx.window.node_screen_rect(self.movers_viewport);
         let vp_w = if vp_rect.size.width.0.is_finite() && vp_rect.size.width.0 > 1.0 {
             vp_rect.size.width.0
+        } else if stage_size.width.0.is_finite() && stage_size.width.0 > 1.0 {
+            stage_size.width.0.max(200.0)
         } else {
-            let fw = ctx.window.viewport().width.0;
-            if fw.is_finite() { fw.max(200.0) } else { 200.0 }
+            200.0
         };
         let vp_h = if vp_rect.size.height.0.is_finite() && vp_rect.size.height.0 > 1.0 {
             vp_rect.size.height.0
+        } else if stage_size.height.0.is_finite() && stage_size.height.0 > 1.0 {
+            let chips_h = if has_chips { 32.0 } else { 0.0 };
+            (stage_size.height.0 - chips_h - (CHART_CARD_H_PX + 1.0 + HEADER_H_PX + 1.0))
+                .max(MOVER_ROW_H_PX * 2.0)
         } else {
-            160.0
+            MOVER_ROW_H_PX * 2.0
         };
         self.movers_vp_size = LogicalSize::new(px(vp_w), px(vp_h));
 

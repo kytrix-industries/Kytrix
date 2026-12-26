@@ -428,7 +428,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .mount(&mut ctx, btn_r2);
-        Button::icon(IconName::Pin, "Active")
+        Button::icon(IconName::PinFill, "Active")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Default)
             .active(true)

@@ -146,7 +146,6 @@ struct CachedSparkline {
     key: SparklineKey,
     unit_pts: Arc<[[f32; 2]]>,
     prev_close_unit_y: f32,
-    range_pos_norm: Option<f32>,
     positive: bool,
     is_prev_session: bool,
 }
@@ -166,8 +165,6 @@ pub struct SparklineSlot {
     pub topic: TopicIdx,
     pub chart_origin: LogicalPoint,
     pub chart_size: LogicalSize,
-    pub range_origin: Option<LogicalPoint>,
-    pub range_size: Option<LogicalSize>,
 }
 
 #[derive(Default)]
@@ -281,7 +278,6 @@ impl SparklineCache {
                         key,
                         unit_pts: Arc::from([]),
                         prev_close_unit_y: 0.5,
-                        range_pos_norm: None,
                         positive: true,
                         is_prev_session: false,
                     };
@@ -315,43 +311,6 @@ impl SparklineCache {
                 &mut self.discs_scratch,
                 out,
             );
-
-            if let (Some(ro), Some(rs)) = (slot.range_origin, slot.range_size)
-                && rs.width.0.is_finite()
-                && rs.width.0 > 4.0
-                && rs.height.0.is_finite()
-                && rs.height.0 > 1.0
-            {
-                let rx = ro.x.0;
-                let ry = ro.y.0;
-                let rw = rs.width.0;
-                let rh = rs.height.0;
-                let track_h = clamp_f32(rh.min(4.0), 2.0, 4.0);
-                let cy = ry + rh * 0.5;
-                let top_y = cy - track_h * 0.5;
-                let bot_y = cy + track_h * 0.5;
-                self.bars_scratch.push(BarInstance::volume_bar(
-                    rx + rw * 0.5,
-                    rw,
-                    top_y,
-                    bot_y,
-                    palette.divider,
-                ));
-                if let Some(pos) = cached.range_pos_norm {
-                    let norm = clamp_f32(pos, 0.0, 1.0);
-                    let marker_x = rx + norm * rw;
-                    let marker_col = if cached.positive {
-                        palette.market_up
-                    } else {
-                        palette.market_down
-                    };
-                    self.discs_scratch.push(DiscInstance::new(
-                        LogicalPoint::new(px(marker_x), px(cy)),
-                        2.5,
-                        marker_col,
-                    ));
-                }
-            }
         }
 
         if !area_mesh.vertices.is_empty() {
@@ -527,11 +486,6 @@ fn update_cached_sparkline(
     out.key = key;
     pts_scratch.clear();
     out.positive = rec.quote.is_none_or(|q| q.change_pct >= 0.0);
-    out.range_pos_norm = rec
-        .quote
-        .and_then(|q| q.range_pos)
-        .filter(|v| v.is_finite())
-        .map(|v| clamp_f64(v, 0.0, 1.0) as f32);
     out.is_prev_session = rec.intraday.is_previous_session;
 
     let allow_non_pos = rec.asset_class == MarketIndexAssetClass::BondYield;

@@ -1,17 +1,27 @@
 use std::{sync::Arc, time::Duration};
 
+use i18n::locale::Locale;
 use kytrix_model::{
+    calendar::{
+        CalendarCoverage, CompiledMarketCalendar, MARKET_CALENDAR_SCHEMA_VERSION,
+        MarketCalendarDocument, MarketCalendarEntry, MarketCalendarState, MarketGroup,
+        MarketSessionKind, SessionWindow, WeeklySchedule,
+    },
     domains::{
         MarketIndexAssetClass, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
-        MarketIndicesCatalog,
+        MarketIndexQuote, MarketIndicesCatalog,
     },
     memory::InMemoryKytrixHub,
 };
 use smol_str::SmolStr;
 use ui::{
     chart::ChartLayer,
+    color::Color,
     event::Modifiers,
+    kit::icon::IconName,
     math::{LogicalSize, ScaleFactor, px},
+    style::FontFamilyRole,
+    theme::{TextRole, Theme},
 };
 use widget::headless::assertions::assert_contains_text;
 use widget_market_indices::{
@@ -19,7 +29,7 @@ use widget_market_indices::{
     config::{MarketIndicesConfig, MarketIndicesView},
     view::{
         grid::{CARD_HEIGHT_PX, solve_grid_columns},
-        table::TableViewDom,
+        table::{TableColumn, TableViewDom, TableWidthTier},
         text_sync::{effective_height, same_tabular_width_shape},
     },
 };
@@ -27,8 +37,8 @@ use widget_market_indices::{
 use crate::fixtures::{
     DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, cat, def, entitled_session,
     find_visible_node_by_a11y_in, find_visible_text_in, is_descendant, large_catalog, make_harness,
-    make_intraday, make_quote, sample_catalog, selection_from_catalog, switch_view, ts,
-    wait_catalog_ready, wait_quote_ready, widget_ref,
+    make_intraday, make_quote, sample_catalog, seed_sample_quotes, selection_from_catalog,
+    switch_view, ts, wait_catalog_ready, wait_quote_ready, widget_ref,
 };
 
 #[test]
@@ -702,14 +712,18 @@ fn probe_3_table_175x_dpi_and_runtime_dpi_switch_with_active_hover() {
             "{label}: edge_bot={actual_edge_bot} expected={expected_edge_bot}"
         );
 
+        let table = widget_ref(harness, &pane_id).root_view().table();
         let nodes_now = harness.dom_nodes();
         for &(row_id, row_y, row_h) in &item_rows {
             let row_cy = row_y + row_h * 0.5;
+            let row_slot = table.row_slots().iter().find(|s| s.row_node() == row_id);
+            let hl_nodes = row_slot.map(|s| (s.high_lbl(), s.low_lbl()));
             for n in nodes_now.iter().filter(|n| {
                 n.visible
                     && n.width > 1.0
                     && n.height > 1.0
                     && is_descendant(harness.window(), n.id, row_id)
+                    && hl_nodes.is_none_or(|(hi, lo)| n.id != hi && n.id != lo)
                     && n.text.as_deref().is_some_and(|t| {
                         t.starts_with('+') || t.starts_with('-') || t.contains(',') || t == "Open"
                     })
@@ -722,20 +736,28 @@ fn probe_3_table_175x_dpi_and_runtime_dpi_switch_with_active_hover() {
                     n.text
                 );
             }
+            if let Some((hi, lo)) = hl_nodes {
+                let hir = harness.visual_rect_of(hi);
+                let lor = harness.visual_rect_of(lo);
+                let hl_cy = ((hir.origin.y.value() + hir.size.height.value() * 0.5)
+                    + (lor.origin.y.value() + lor.size.height.value() * 0.5))
+                    * 0.5;
+                assert!(
+                    (hl_cy - row_cy).abs() <= 1.0,
+                    "{label}: high/low pair cy={hl_cy} row_cy={row_cy}"
+                );
+            }
         }
 
         let first_row_top = item_rows.first().map_or(0.0, |r| r.1);
         let last_row_bot = item_rows.last().map_or(0.0, |r| r.1 + r.2);
-        let chart_node = widget_ref(harness, &pane_id)
-            .root_view()
-            .table()
-            .table_chart_node();
+        let chart_node = table.table_chart_node();
+        let chart_rect = harness.rect_of(chart_node);
         let chart = harness
             .window()
             .chart_content(chart_node)
             .expect("table chart content");
         let mut checked_sparks = 0usize;
-        let mut checked_ranges = 0usize;
         for layer in &chart.layers {
             if let ChartLayer::Polyline(poly) = layer
                 && poly.dash.is_none()
@@ -744,7 +766,7 @@ fn probe_3_table_175x_dpi_and_runtime_dpi_switch_with_active_hover() {
                 let mut min_y = f32::INFINITY;
                 let mut max_y = f32::NEG_INFINITY;
                 for pt in &poly.points {
-                    let sy = slot_rect.origin.y.value() + pt.y.0;
+                    let sy = chart_rect.origin.y.value() + pt.y.0;
                     min_y = min_y.min(sy);
                     max_y = max_y.max(sy);
                 }
@@ -758,19 +780,34 @@ fn probe_3_table_175x_dpi_and_runtime_dpi_switch_with_active_hover() {
                     );
                     checked_sparks += 1;
                 }
-            } else if let ChartLayer::Discs(discs) = layer {
-                for d in discs {
-                    let sy = slot_rect.origin.y.value() + d.center.y.0;
-                    if sy >= first_row_top && sy <= last_row_bot && d.radius >= 2.3 {
-                        assert!(
-                            item_rows
-                                .iter()
-                                .any(|&(_, ry, rh)| (sy - (ry + rh * 0.5)).abs() <= 1.0),
-                            "{label}: range marker sy={sy} drifted"
-                        );
-                        checked_ranges += 1;
-                    }
-                }
+            }
+        }
+        let mut checked_ranges = 0usize;
+        for slot in table.row_slots() {
+            if let Some(&(_, ry, rh)) = item_rows.iter().find(|&&(id, _, _)| id == slot.row_node())
+            {
+                let row_cy = ry + rh * 0.5;
+                assert_eq!(
+                    harness
+                        .window()
+                        .visual_style(slot.range_overlay_wrap())
+                        .map(|st| st.opacity),
+                    Some(1.0),
+                    "{label}: expected visible range_overlay_wrap"
+                );
+                let track_r = harness.visual_rect_of(slot.range_track());
+                let track_cy = track_r.origin.y.value() + track_r.size.height.value() * 0.5;
+                assert!(
+                    (track_cy - row_cy).abs() <= 1.0,
+                    "{label}: range_track cy={track_cy} row_cy={row_cy}"
+                );
+                let dot_r = harness.visual_rect_of(slot.range_dot());
+                let dot_cy = dot_r.origin.y.value() + dot_r.size.height.value() * 0.5;
+                assert!(
+                    (dot_cy - row_cy).abs() <= 1.0,
+                    "{label}: range_dot cy={dot_cy} row_cy={row_cy}"
+                );
+                checked_ranges += 1;
             }
         }
         assert!(checked_sparks >= 4, "{label}: sparks={checked_sparks}");
@@ -1162,4 +1199,738 @@ fn probe_5_empty_disconnected_zero_quote_and_single_point_intraday() {
         );
     }
     assert_no_overlap(&h_zero);
+}
+
+fn pin_color_close(a: Color, b: Color) -> bool {
+    let sa = a.to_srgb_u8();
+    let sb = b.to_srgb_u8();
+    (0..4).all(|i| sa[i].abs_diff(sb[i]) <= 2)
+}
+
+#[test]
+fn probe_6_table_breakpoint_oscillation_818px_6digit_hl_and_range_bar_extremes() {
+    let custom_cat = MarketIndicesCatalog {
+        revision: 1,
+        categories: vec![cat("americas", "Americas", "美洲")],
+        indices: vec![
+            def(
+                "IDX5D",
+                "americas",
+                "Five Digit Index",
+                "五位指数",
+                MarketIndexAssetClass::EquityIndex,
+                2,
+                Some("XNYS"),
+                Some("USD"),
+                true,
+            ),
+            def(
+                "IDX6D",
+                "americas",
+                "Six Digit Extreme",
+                "六位极值",
+                MarketIndexAssetClass::EquityIndex,
+                2,
+                Some("XNYS"),
+                Some("USD"),
+                false,
+            ),
+            def(
+                "IDXLO",
+                "americas",
+                "Low Floor Extreme",
+                "低位极值",
+                MarketIndexAssetClass::EquityIndex,
+                2,
+                Some("XNYS"),
+                Some("USD"),
+                false,
+            ),
+            def(
+                "IDXFLAT",
+                "americas",
+                "Flat High Equals Low",
+                "平盘极值",
+                MarketIndexAssetClass::EquityIndex,
+                2,
+                Some("XNYS"),
+                Some("USD"),
+                false,
+            ),
+            def(
+                "IDXNA",
+                "americas",
+                "No Quote Pending",
+                "无报价",
+                MarketIndexAssetClass::EquityIndex,
+                2,
+                Some("XNYS"),
+                Some("USD"),
+                false,
+            ),
+            def(
+                "IDXYLD",
+                "americas",
+                "Negative Bond Yield",
+                "负收益率",
+                MarketIndexAssetClass::BondYield,
+                3,
+                Some("XCME"),
+                Some("USD"),
+                false,
+            ),
+        ],
+    };
+
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(10)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    hub.state.write().market_indices_catalog = Ok(Some(custom_cat.clone()));
+
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("IDX5D"),
+        last_price: 50_388.99,
+        open_price: 50_300.00,
+        high_price: 50_554.51,
+        low_price: 50_223.47,
+        prev_close_price: 50_250.00,
+        change_pct: 0.28,
+        is_trading: true,
+        timestamp_ms: ts(DEFAULT_NOW_MS),
+    });
+    hub.publish_market_index_intraday(make_intraday(
+        "IDX5D",
+        50_250.0,
+        DEFAULT_NOW_MS - 1_200_000,
+        20,
+        0.28,
+        false,
+    ));
+
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("IDX6D"),
+        last_price: 123_456.78,
+        open_price: 120_000.00,
+        high_price: 123_456.78,
+        low_price: 100_000.01,
+        prev_close_price: 121_000.00,
+        change_pct: 2.03,
+        is_trading: true,
+        timestamp_ms: ts(DEFAULT_NOW_MS),
+    });
+    hub.publish_market_index_intraday(make_intraday(
+        "IDX6D",
+        121_000.0,
+        DEFAULT_NOW_MS - 1_200_000,
+        20,
+        3.31,
+        false,
+    ));
+
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("IDXLO"),
+        last_price: 100_000.00,
+        open_price: 101_000.00,
+        high_price: 110_000.00,
+        low_price: 100_000.00,
+        prev_close_price: 101_000.00,
+        change_pct: -0.99,
+        is_trading: true,
+        timestamp_ms: ts(DEFAULT_NOW_MS),
+    });
+    hub.publish_market_index_intraday(make_intraday(
+        "IDXLO",
+        101_000.0,
+        DEFAULT_NOW_MS - 1_200_000,
+        20,
+        -1.49,
+        false,
+    ));
+
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("IDXFLAT"),
+        last_price: 1000.00,
+        open_price: 1000.00,
+        high_price: 1000.00,
+        low_price: 1000.00,
+        prev_close_price: 1000.00,
+        change_pct: 0.0,
+        is_trading: true,
+        timestamp_ms: ts(DEFAULT_NOW_MS),
+    });
+
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("IDXYLD"),
+        last_price: -0.150,
+        open_price: -0.200,
+        high_price: -0.100,
+        low_price: -0.250,
+        prev_close_price: -0.200,
+        change_pct: 25.0,
+        is_trading: true,
+        timestamp_ms: ts(DEFAULT_NOW_MS),
+    });
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&custom_cat, 6),
+        pinned: vec![SmolStr::new_static("IDX5D")],
+        view: MarketIndicesView::Table,
+        group_by_category: false,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(
+        Arc::clone(&hub),
+        clock,
+        cfg,
+        (1100.0, 700.0),
+        Some("acct_1"),
+    );
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "IDX5D");
+    h.pump_until_idle(40);
+
+    let pane_chrome_w = 1100.0
+        - h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot())
+            .size
+            .width
+            .value();
+
+    let sequence = [
+        (439.0_f32, TableWidthTier::Compact),
+        (440.0_f32, TableWidthTier::Narrow),
+        (439.0_f32, TableWidthTier::Compact),
+        (440.0_f32, TableWidthTier::Narrow),
+        (619.0_f32, TableWidthTier::Narrow),
+        (620.0_f32, TableWidthTier::Medium),
+        (619.0_f32, TableWidthTier::Narrow),
+        (620.0_f32, TableWidthTier::Medium),
+        (818.0_f32, TableWidthTier::Medium),
+        (819.0_f32, TableWidthTier::Medium),
+        (820.0_f32, TableWidthTier::Wide),
+        (819.0_f32, TableWidthTier::Medium),
+        (820.0_f32, TableWidthTier::Wide),
+        (818.0_f32, TableWidthTier::Medium),
+        (1100.0_f32, TableWidthTier::Wide),
+    ];
+
+    for dpr in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        for &(slot_w, expected_tier) in &sequence {
+            let win_w = slot_w + pane_chrome_w;
+            h.headless.resize_window(
+                h.win,
+                LogicalSize::new(px(win_w), px(700.0)),
+                ScaleFactor::new(dpr),
+            );
+            h.pump_frame(16.6);
+            assert_no_overlap(&h);
+            h.pump_until_idle(40);
+            assert_no_overlap(&h);
+
+            let table = widget_ref(&h, &pane_id).root_view().table();
+            let actual_slot_w = h.rect_of(table.table_slot()).size.width.value();
+            assert!(
+                (actual_slot_w - slot_w).abs() <= 0.5,
+                "dpr={dpr} expected slot_w={slot_w} got {actual_slot_w}"
+            );
+            assert_eq!(
+                table.width_tier(),
+                expected_tier,
+                "slot_w={slot_w} dpr={dpr}"
+            );
+
+            if matches!(expected_tier, TableWidthTier::Medium | TableWidthTier::Wide) {
+                let hl_hdr_r = h.rect_of(table.header_col_node(TableColumn::HighLow));
+                let sp_hdr_r = h.rect_of(table.header_col_node(TableColumn::Sparkline));
+                let hl_right = hl_hdr_r.origin.x.value() + hl_hdr_r.size.width.value();
+                let sp_x0 = sp_hdr_r.origin.x.value();
+                let sp_x1 = sp_x0 + sp_hdr_r.size.width.value();
+                assert!(
+                    hl_right <= sp_x0 + 0.5,
+                    "slot_w={slot_w} dpr={dpr} hl_right={hl_right} sp_x0={sp_x0}"
+                );
+
+                let chart_node = table.table_chart_node();
+                let chart_r = h.rect_of(chart_node);
+                let chart = h
+                    .window()
+                    .chart_content(chart_node)
+                    .expect("table sparkline chart");
+                let mut poly_count = 0usize;
+                for layer in &chart.layers {
+                    if let ChartLayer::Polyline(poly) = layer
+                        && poly.dash.is_none()
+                        && !poly.points.is_empty()
+                    {
+                        for pt in &poly.points {
+                            let vx = chart_r.origin.x.value() + pt.x.0;
+                            assert!(
+                                vx >= sp_x0 - 0.5 && vx <= sp_x1 + 0.5,
+                                "slot_w={slot_w} dpr={dpr} vertex x={vx} outside Sparkline [{sp_x0}, {sp_x1}]"
+                            );
+                            assert!(
+                                vx >= hl_right - 0.5,
+                                "slot_w={slot_w} dpr={dpr} vertex x={vx} overlaps HighLow right={hl_right}"
+                            );
+                        }
+                        poly_count += 1;
+                    }
+                }
+                assert_eq!(
+                    poly_count, 5,
+                    "slot_w={slot_w} dpr={dpr} poly_count={poly_count}"
+                );
+
+                let slots = table.row_slots();
+                for (idx, exp_hi, exp_lo) in [
+                    (0usize, "50,554.51", "50,223.47"),
+                    (1usize, "123,456.78", "100,000.01"),
+                    (2usize, "110,000.00", "100,000.00"),
+                    (5usize, "-0.100%", "-0.250%"),
+                ] {
+                    let s = &slots[idx];
+                    assert_eq!(h.window().text(s.high_lbl()), Some(exp_hi));
+                    assert_eq!(h.window().text(s.low_lbl()), Some(exp_lo));
+                    let cell_r = h.visual_rect_of(s.cells()[TableColumn::HighLow.index()]);
+                    let hi_r = h.visual_rect_of(s.high_lbl());
+                    let lo_r = h.visual_rect_of(s.low_lbl());
+                    assert!(hi_r.origin.x.value() >= cell_r.origin.x.value() - 0.5);
+                    assert!(
+                        hi_r.origin.x.value() + hi_r.size.width.value()
+                            <= cell_r.origin.x.value() + cell_r.size.width.value() + 0.5
+                    );
+                    assert!(lo_r.origin.x.value() >= cell_r.origin.x.value() - 0.5);
+                    assert!(
+                        lo_r.origin.x.value() + lo_r.size.width.value()
+                            <= cell_r.origin.x.value() + cell_r.size.width.value() + 0.5
+                    );
+                    assert!(
+                        hi_r.origin.y.value() + hi_r.size.height.value()
+                            <= lo_r.origin.y.value() + 0.5
+                    );
+                }
+            }
+
+            if expected_tier == TableWidthTier::Wide {
+                let slots = table.row_slots();
+                for idx in [0usize, 1, 2, 5] {
+                    let s = &slots[idx];
+                    assert_eq!(
+                        h.window()
+                            .visual_style(s.range_overlay_wrap())
+                            .map(|st| st.opacity),
+                        Some(1.0)
+                    );
+                    assert_eq!(
+                        h.window()
+                            .visual_style(s.range_na_lbl())
+                            .map(|st| st.opacity),
+                        Some(0.0)
+                    );
+                    let tr = h.visual_rect_of(s.range_track());
+                    let dr = h.visual_rect_of(s.range_dot());
+                    assert!(
+                        dr.origin.x.value() >= tr.origin.x.value() - 0.5
+                            && dr.origin.x.value() + dr.size.width.value()
+                                <= tr.origin.x.value() + tr.size.width.value() + 0.5,
+                        "slot_w={slot_w} dpr={dpr} idx={idx} dot={dr:?} track={tr:?}"
+                    );
+                }
+                let tr1 = h.visual_rect_of(slots[1].range_track());
+                let dr1 = h.visual_rect_of(slots[1].range_dot());
+                assert!(
+                    ((dr1.origin.x.value() + dr1.size.width.value())
+                        - (tr1.origin.x.value() + tr1.size.width.value()))
+                    .abs()
+                        <= 1.0,
+                    "range_pos > 1.0 must clamp dot to right edge"
+                );
+                let tr2 = h.visual_rect_of(slots[2].range_track());
+                let dr2 = h.visual_rect_of(slots[2].range_dot());
+                assert!(
+                    (dr2.origin.x.value() - tr2.origin.x.value()).abs() <= 1.0,
+                    "range_pos < 0.0 must clamp dot to left edge"
+                );
+                for na_idx in [3usize, 4] {
+                    assert_eq!(
+                        h.window()
+                            .visual_style(slots[na_idx].range_overlay_wrap())
+                            .map(|st| st.opacity),
+                        Some(0.0)
+                    );
+                    assert_eq!(
+                        h.window()
+                            .visual_style(slots[na_idx].range_na_lbl())
+                            .map(|st| st.opacity),
+                        Some(1.0)
+                    );
+                }
+            }
+        }
+    }
+
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("IDX5D"),
+        last_price: 50_300.0,
+        open_price: 50_300.0,
+        high_price: 50_300.0,
+        low_price: 50_300.0,
+        prev_close_price: 50_250.0,
+        change_pct: 0.1,
+        is_trading: true,
+        timestamp_ms: ts(DEFAULT_NOW_MS + 1000),
+    });
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX5D")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 50_300.0).abs() < 1e-6)
+    });
+    h.pump_until_idle(40);
+    {
+        let s0 = &widget_ref(&h, &pane_id).root_view().table().row_slots()[0];
+        assert_eq!(
+            h.window()
+                .visual_style(s0.range_overlay_wrap())
+                .map(|st| st.opacity),
+            Some(0.0)
+        );
+        assert_eq!(
+            h.window()
+                .visual_style(s0.range_na_lbl())
+                .map(|st| st.opacity),
+            Some(1.0)
+        );
+    }
+    hub.publish_market_index_quote(MarketIndexQuote {
+        code: SmolStr::new_static("IDX5D"),
+        last_price: 50_500.0,
+        open_price: 50_300.0,
+        high_price: f64::NAN,
+        low_price: f64::INFINITY,
+        prev_close_price: 50_250.0,
+        change_pct: 0.5,
+        is_trading: true,
+        timestamp_ms: ts(DEFAULT_NOW_MS + 2000),
+    });
+    h.pump_until(Duration::from_secs(2), |harness| {
+        widget_ref(harness, &pane_id)
+            .engine()
+            .topic_by_code("IDX5D")
+            .and_then(|t| t.quote)
+            .is_some_and(|q| (q.last_price - 50_500.0).abs() < 1e-6)
+    });
+    h.pump_until_idle(40);
+    {
+        let s0 = &widget_ref(&h, &pane_id).root_view().table().row_slots()[0];
+        assert_eq!(
+            h.window()
+                .visual_style(s0.range_overlay_wrap())
+                .map(|st| st.opacity),
+            Some(0.0)
+        );
+        assert_eq!(
+            h.window()
+                .visual_style(s0.range_na_lbl())
+                .map(|st| st.opacity),
+            Some(1.0)
+        );
+    }
+}
+
+#[test]
+fn probe_7_table_fresh_mounted_and_scrolled_in_unpinned_pin_init() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(64)));
+    hub.set_market_calendar(build_custom_calendar_state(2, false));
+    let cat = large_catalog(32);
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    for (i, d) in cat.indices.iter().enumerate() {
+        let base = 1000.0 + i as f64 * 10.0;
+        hub.publish_market_index_quote(make_quote(
+            &d.code,
+            base * 1.01,
+            base,
+            true,
+            DEFAULT_NOW_MS,
+        ));
+    }
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 32),
+        pinned: vec![SmolStr::new_static("IDX0000")],
+        view: MarketIndicesView::Table,
+        group_by_category: false,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(DEFAULT_NOW_MS));
+    let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 260.0), Some("acct_1"));
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "IDX0000");
+
+    let initial_slots = widget_ref(&h, &pane_id)
+        .root_view()
+        .table()
+        .mounted_row_slots();
+    assert!(
+        initial_slots < 16,
+        "expected <16 slots at 260px height, got {initial_slots}"
+    );
+
+    h.resize(1100.0, 960.0);
+    h.pump_frame(16.6);
+    h.pump_until_idle(40);
+
+    let after_slots = widget_ref(&h, &pane_id)
+        .root_view()
+        .table()
+        .mounted_row_slots();
+    assert!(
+        after_slots > initial_slots + 6,
+        "expected fresh slots mounted: {initial_slots} -> {after_slots}"
+    );
+
+    let accent = Theme::dark().palette.accent;
+    {
+        let slots = widget_ref(&h, &pane_id).root_view().table().row_slots();
+        let img0 = h
+            .window()
+            .image_content(slots[0].pin_icon())
+            .expect("slot 0 pin");
+        assert_eq!(img0.resource_id, IconName::PinFill.resource_id());
+        assert!(pin_color_close(img0.tint, accent));
+
+        for (idx, s) in slots.iter().enumerate().skip(1) {
+            if !h.window().is_alive(s.pin_icon()) {
+                continue;
+            }
+            let row_vis = h
+                .dom_nodes()
+                .into_iter()
+                .any(|n| n.id == s.row_node() && n.visible);
+            if !row_vis {
+                continue;
+            }
+            let img = h
+                .window()
+                .image_content(s.pin_icon())
+                .expect("unpinned slot img");
+            assert_eq!(
+                img.resource_id,
+                IconName::Pin.resource_id(),
+                "slot {idx} should be Pin"
+            );
+            assert!(
+                !pin_color_close(img.tint, accent),
+                "slot {idx} must not have accent tint"
+            );
+            let op = h
+                .window()
+                .visual_style(s.pin_icon())
+                .map_or(1.0, |v| v.opacity);
+            assert!(op <= 0.30, "slot {idx} opacity={op}");
+        }
+    }
+
+    let pin_cell_r = h.visual_rect_of(
+        widget_ref(&h, &pane_id).root_view().table().row_slots()[initial_slots + 2].pin_icon(),
+    );
+    h.click(
+        pin_cell_r.origin.x.value() + pin_cell_r.size.width.value() * 0.5,
+        pin_cell_r.origin.y.value() + pin_cell_r.size.height.value() * 0.5,
+    );
+    h.pump_until_idle(40);
+    {
+        let slots = widget_ref(&h, &pane_id).root_view().table().row_slots();
+        let img1 = h
+            .window()
+            .image_content(slots[1].pin_icon())
+            .expect("newly pinned slot 1");
+        assert_eq!(img1.resource_id, IconName::PinFill.resource_id());
+        assert!(pin_color_close(img1.tint, accent));
+        let op1 = h
+            .window()
+            .visual_style(slots[1].pin_icon())
+            .map_or(1.0, |v| v.opacity);
+        assert!((op1 - 1.0).abs() <= 0.01);
+    }
+}
+
+fn build_overnight_countdown_calendar() -> MarketCalendarState {
+    let mon_schedule = vec![SessionWindow {
+        kind: MarketSessionKind::Overnight,
+        start_min: 0,
+        end_min: 24 * 60,
+    }];
+    let tue_schedule = vec![SessionWindow {
+        kind: MarketSessionKind::Open,
+        start_min: 0,
+        end_min: 10,
+    }];
+    let week = WeeklySchedule {
+        mon: mon_schedule,
+        tue: tue_schedule.clone(),
+        wed: tue_schedule.clone(),
+        thu: tue_schedule.clone(),
+        fri: tue_schedule,
+        sat: Vec::new(),
+        sun: Vec::new(),
+    };
+    let doc = MarketCalendarDocument {
+        schema_version: MARKET_CALENDAR_SCHEMA_VERSION,
+        generated_at_ms: DEFAULT_NOW_MS,
+        coverage: CalendarCoverage {
+            from: SmolStr::new_static("2025-01-01"),
+            to: SmolStr::new_static("2028-12-31"),
+        },
+        markets: vec![MarketCalendarEntry {
+            mic: SmolStr::new_static("XNYS"),
+            group: MarketGroup::Americas,
+            timezone: SmolStr::new_static("Etc/UTC"),
+            schedule: week,
+            overrides: Vec::new(),
+        }],
+    };
+    let compiled = CompiledMarketCalendar::compile(2, doc).expect("compile calendar");
+    MarketCalendarState {
+        calendar: Arc::new(compiled),
+        generation: 2,
+        source_tier: kytrix_model::calendar::CalendarSourceTier::RemoteFresh,
+        syncing: false,
+        last_synced_at_ms: Some(ts(DEFAULT_NOW_MS)),
+        last_error: None,
+    }
+}
+
+#[test]
+fn probe_8_preview_card_zh_en_typography_and_long_countdown_alignment() {
+    let test_now_ms = 1_778_457_601_000;
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    hub.set_entitlements(Some(entitled_session(10)));
+    hub.set_market_calendar(build_overnight_countdown_calendar());
+    let cat = sample_catalog();
+    hub.state.write().market_indices_catalog = Ok(Some(cat.clone()));
+    seed_sample_quotes(&hub, test_now_ms);
+
+    let cfg = MarketIndicesConfig {
+        selection: selection_from_catalog(&cat, 4),
+        view: MarketIndicesView::Table,
+        group_by_category: false,
+        ..MarketIndicesConfig::default()
+    };
+    let clock = Arc::new(ManualMarketIndicesClock::from_i64(test_now_ms));
+    let (mut h, pane_id) = make_harness(hub, clock, cfg, (1100.0, 760.0), Some("acct_1"));
+    wait_catalog_ready(&mut h, &pane_id);
+    wait_quote_ready(&mut h, &pane_id, "SPX");
+
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    h.hover(
+        slot_r.origin.x.value() + 160.0,
+        slot_r.origin.y.value() + 18.0,
+    );
+    h.pump_frames(15, 16.6);
+
+    let assert_preview_session_row = |harness: &widget::headless::harness::WidgetHarness,
+                                      lbl_txt: &str,
+                                      val_txt: &str,
+                                      tag: &str| {
+        let preview_root = widget_ref(harness, &pane_id)
+            .root_view()
+            .preview_card()
+            .root()
+            .expect("preview card root");
+        let root_r = harness.rect_of(preview_root);
+        let nodes = harness.dom_nodes();
+        let session_lbl = nodes
+            .iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(harness.window(), n.id, preview_root)
+                    && n.text.as_deref() == Some(lbl_txt)
+            })
+            .unwrap_or_else(|| panic!("{tag}: missing session_lbl {lbl_txt:?}"));
+        let session_val = nodes
+            .iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(harness.window(), n.id, preview_root)
+                    && n.text.as_deref() == Some(val_txt)
+                    && (n.y - session_lbl.y).abs() < 8.0
+            })
+            .unwrap_or_else(|| panic!("{tag}: missing session_val {val_txt:?}"));
+        let countdown_val = nodes
+            .iter()
+            .find(|n| {
+                n.visible
+                    && is_descendant(harness.window(), n.id, preview_root)
+                    && n.id != session_lbl.id
+                    && n.id != session_val.id
+                    && (n.y - session_lbl.y).abs() < 8.0
+                    && n.text.as_deref().is_some_and(|t| !t.is_empty())
+            })
+            .unwrap_or_else(|| panic!("{tag}: missing countdown_val"));
+
+        let meta_style = Theme::dark().text_style(TextRole::Meta, Color::WHITE);
+        for node in [session_lbl.id, session_val.id, countdown_val.id] {
+            let style = harness
+                .window()
+                .text_content(node)
+                .and_then(|c| c.style_override.as_ref())
+                .expect("styled text");
+            assert_eq!(style.font_size, meta_style.font_size, "{tag}");
+            assert_eq!(style.family_role, FontFamilyRole::Sans, "{tag}");
+            assert_eq!(style.font_weight, 400, "{tag}");
+            assert!(
+                (style.line_height - meta_style.line_height).abs() < 1e-4,
+                "{tag}"
+            );
+            assert!(style.tabular_nums, "{tag}");
+        }
+
+        assert!(
+            countdown_val
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("23h 59m")),
+            "{tag}: expected 24h long countdown, got {:?}",
+            countdown_val.text
+        );
+        let cy_lbl = session_lbl.y + session_lbl.height * 0.5;
+        let cy_val = session_val.y + session_val.height * 0.5;
+        let cy_cd = countdown_val.y + countdown_val.height * 0.5;
+        assert!(
+            (cy_lbl - cy_val).abs() <= 0.5,
+            "{tag}: cy_lbl={cy_lbl} cy_val={cy_val}"
+        );
+        assert!(
+            (cy_val - cy_cd).abs() <= 0.5,
+            "{tag}: cy_val={cy_val} cy_cd={cy_cd}"
+        );
+        assert!(
+            session_lbl.x + session_lbl.width <= session_val.x + 0.5,
+            "{tag}: lbl overlaps val: lbl=({},{}) val=({},{}) cd={:?}",
+            session_lbl.x,
+            session_lbl.width,
+            session_val.x,
+            session_val.width,
+            countdown_val.text
+        );
+        assert!(
+            session_val.x + session_val.width <= countdown_val.x + 0.5,
+            "{tag}: val overlaps countdown"
+        );
+        assert!(
+            countdown_val.x + countdown_val.width
+                <= root_r.origin.x.value() + root_r.size.width.value() + 0.5,
+            "{tag}: countdown overflows card"
+        );
+    };
+
+    assert_preview_session_row(&h, "Session", "Overnight", "en_long_countdown");
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(40);
+    assert_preview_session_row(&h, "交易时段", "夜盘", "zh_long_countdown");
+    assert_no_overlap(&h);
 }

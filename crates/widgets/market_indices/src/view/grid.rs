@@ -274,6 +274,7 @@ pub struct GridSyncOptions {
     pub now_s: f64,
     pub reduce_motion: bool,
     pub dragging: Option<(TopicIdx, usize, usize, usize)>,
+    pub stage_size: LogicalSize,
 }
 
 pub struct GridViewDom {
@@ -540,7 +541,13 @@ impl GridViewDom {
             return;
         }
         self.visible = visible;
-        self.live.borrow_mut().visible = visible;
+        {
+            let mut live = self.live.borrow_mut();
+            live.visible = visible;
+            if !visible {
+                live.vp_size = LogicalSize::ZERO;
+            }
+        }
         let lay = if visible {
             LayoutStyle::default()
                 .column()
@@ -747,15 +754,17 @@ impl GridViewDom {
         let vp_rect = ctx.window.node_screen_rect(self.viewport);
         let vp_w = if vp_rect.size.width.0.is_finite() && vp_rect.size.width.0 > 1.0 {
             vp_rect.size.width.0
+        } else if opts.stage_size.width.0.is_finite() && opts.stage_size.width.0 > 1.0 {
+            opts.stage_size.width.0
         } else {
-            let fw = ctx.window.viewport().width.0;
-            if fw.is_finite() { fw.max(320.0) } else { 320.0 }
+            320.0
         };
         let vp_h = if vp_rect.size.height.0.is_finite() && vp_rect.size.height.0 > 1.0 {
             vp_rect.size.height.0
+        } else if opts.stage_size.height.0.is_finite() && opts.stage_size.height.0 > 1.0 {
+            opts.stage_size.height.0
         } else {
-            let fh = ctx.window.viewport().height.0;
-            if fh.is_finite() { fh.max(200.0) } else { 200.0 }
+            200.0
         };
         self.viewport_size = LogicalSize::new(px(vp_w), px(vp_h));
 
@@ -988,8 +997,6 @@ impl GridViewDom {
                 topic: entry.topic,
                 chart_origin: LogicalPoint::new(px(ox), px(oy)),
                 chart_size: LogicalSize::new(px(cw), px(ch)),
-                range_origin: None,
-                range_size: None,
             });
         }
 
@@ -2272,7 +2279,7 @@ fn sync_card_slot(
         slot.last_pinned = Some(pin_key);
         slot.pin_btn.set_active(window, rec.pinned, theme);
         let pin_icon = if rec.pinned {
-            IconName::PinSlash
+            IconName::PinFill
         } else {
             IconName::Pin
         };

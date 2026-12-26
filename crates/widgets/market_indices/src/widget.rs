@@ -32,6 +32,7 @@ use crate::{
     service::{MarketIndicesService, ServiceError, ServiceEvent},
     view::{
         actions::{DragSurfaceKind, ViewAction},
+        inspector::{DOCK_BREAKPOINT_PX, InspectorPresentation},
         root::{DragState, MarketIndicesRootView},
     },
 };
@@ -71,10 +72,13 @@ pub struct MarketIndicesWidget {
     quotes_error: Option<ServiceError>,
     has_received_quote: bool,
     inspected_code: Option<SmolStr>,
+    docked_inspector_open: bool,
+    modal_inspector_open: bool,
     selector_draft: Option<SelectorDraft>,
     last_scale_dpr: f32,
     last_grid_vp_geom: (f32, f32, f32),
     last_table_slot_geom: (f32, f32, f32),
+    last_heatmap_stage_geom: (f32, f32, f32),
     last_compare_vp_geom: (f32, f32, f32),
     service_events_scratch: Vec<ServiceEvent>,
     actions_scratch: Vec<ViewAction>,
@@ -110,6 +114,44 @@ impl MarketIndicesWidget {
 
     pub fn is_inspector_open(&self) -> bool {
         self.inspected_topic().is_some()
+            && (self.docked_inspector_open || self.modal_inspector_open)
+    }
+
+    pub const fn docked_inspector_open(&self) -> bool {
+        self.docked_inspector_open
+    }
+
+    pub const fn is_modal_inspector_open(&self) -> bool {
+        self.modal_inspector_open
+    }
+
+    fn inspector_presentation(&self) -> InspectorPresentation {
+        if let Some(topic) = self.inspected_topic() {
+            if self.docked_inspector_open {
+                InspectorPresentation::Docked(topic)
+            } else if self.modal_inspector_open {
+                InspectorPresentation::Modal(topic)
+            } else {
+                InspectorPresentation::Closed
+            }
+        } else {
+            InspectorPresentation::Closed
+        }
+    }
+
+    fn reconcile_inspector_presentation(&mut self, body_w: f32) -> bool {
+        if body_w.is_finite() && body_w > 1.0 && body_w < DOCK_BREAKPOINT_PX {
+            if self.docked_inspector_open {
+                self.docked_inspector_open = false;
+                self.inspected_code = None;
+                return true;
+            }
+        } else if body_w >= DOCK_BREAKPOINT_PX && self.modal_inspector_open {
+            self.modal_inspector_open = false;
+            self.docked_inspector_open = true;
+            return true;
+        }
+        false
     }
 
     pub const fn is_selector_open(&self) -> bool {
@@ -190,6 +232,8 @@ impl MarketIndicesWidget {
         self.quotes_error = None;
         self.has_received_quote = false;
         self.inspected_code = None;
+        self.docked_inspector_open = false;
+        self.modal_inspector_open = false;
         self.selector_draft = None;
         self.root.close_selector(ctx.ui.window, false);
         self.root.inspector_mut().close(ctx.ui.window);
@@ -332,6 +376,7 @@ impl MarketIndicesWidget {
         let bw = body_rect.size.width.0;
         if bw.is_finite() && bw > 1.0 && (bw - self.root.body_w()).abs() > 0.5 {
             self.root.set_body_w(bw);
+            let _ = self.reconcile_inspector_presentation(bw);
             *need_full_sync = true;
         }
 
@@ -372,7 +417,18 @@ impl MarketIndicesWidget {
                     }
                 }
             }
-            MarketIndicesView::Heatmap => {}
+            MarketIndicesView::Heatmap => {
+                let r = window.node_screen_rect(self.root.heatmap().stage_inner());
+                let w = r.size.width.0;
+                let h = r.size.height.0;
+                if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                    let (lw, lh, ldpr) = self.last_heatmap_stage_geom;
+                    if (w - lw).abs() > 0.25 || (h - lh).abs() > 0.25 || (dpr - ldpr).abs() > 1e-4 {
+                        self.last_heatmap_stage_geom = (w, h, dpr);
+                        *need_live_sync = true;
+                    }
+                }
+            }
         }
     }
 }
@@ -408,10 +464,23 @@ impl Widget for MarketIndicesWidget {
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
         let last_market_scheme = ctx.ui.theme.config.market_scheme;
 
-        let mut engine = MarketIndicesEngine::new(init.config, DEFAULT_SESSION_LIMIT);
         let matching_warm = init
             .warm
             .filter(|w| w.account_id == account_id && account_id.is_some());
+        let initial_session_limit = if matching_warm.is_none() {
+            data_source
+                .as_ref()
+                .and_then(|ds| {
+                    ds.subscribe_entitlements()
+                        .borrow()
+                        .as_ref()
+                        .map(|e| e.features.market_indices)
+                })
+                .unwrap_or(DEFAULT_SESSION_LIMIT)
+        } else {
+            DEFAULT_SESSION_LIMIT
+        };
+        let mut engine = MarketIndicesEngine::new(init.config, initial_session_limit);
         let mut has_received_quote = false;
         if let Some(warm) = matching_warm {
             has_received_quote = !warm.quotes.is_empty();
@@ -448,7 +517,7 @@ impl Widget for MarketIndicesWidget {
             &mut engine,
             &mut scene,
             &mut flash,
-            None,
+            InspectorPresentation::Closed,
             None,
             last_time_zone,
             now_s_int,
@@ -484,10 +553,13 @@ impl Widget for MarketIndicesWidget {
             quotes_error: None,
             has_received_quote,
             inspected_code: None,
+            docked_inspector_open: false,
+            modal_inspector_open: false,
             selector_draft: None,
             last_scale_dpr,
             last_grid_vp_geom: (0.0, 0.0, 0.0),
             last_table_slot_geom: (0.0, 0.0, 0.0),
+            last_heatmap_stage_geom: (0.0, 0.0, 0.0),
             last_compare_vp_geom: (0.0, 0.0, 0.0),
             service_events_scratch: Vec::with_capacity(64),
             actions_scratch: Vec::with_capacity(16),
@@ -545,7 +617,7 @@ impl Widget for MarketIndicesWidget {
             self.last_language = current_lang;
             self.last_market_scheme = current_scheme;
             self.last_time_zone = current_tz;
-            let inspected = self.inspected_topic();
+            let inspected = self.inspector_presentation();
             self.root.on_theme_or_locale(
                 &mut ctx.ui,
                 &ctx.host.language,
@@ -601,6 +673,16 @@ impl Widget for MarketIndicesWidget {
                         draft.recompute(&self.engine);
                         need_selector_sync = true;
                     }
+                    if self.inspected_topic().is_none()
+                        && (self.inspected_code.is_some()
+                            || self.docked_inspector_open
+                            || self.modal_inspector_open)
+                    {
+                        self.inspected_code = None;
+                        self.docked_inspector_open = false;
+                        self.modal_inspector_open = false;
+                        need_inspector_sync = true;
+                    }
                     force_resort = true;
                     need_project = true;
                     need_full_sync = true;
@@ -626,6 +708,7 @@ impl Widget for MarketIndicesWidget {
                         if self.engine.config.view == MarketIndicesView::Compare
                             || self.engine.can_skip_project_on_quote()
                         {
+                            self.engine.mark_projection_dirty();
                             need_breadth = true;
                         } else {
                             need_project = true;
@@ -734,6 +817,19 @@ impl Widget for MarketIndicesWidget {
                         if v == MarketIndicesView::Compare {
                             force_resort = true;
                             need_breadth = true;
+                        } else if self.engine.take_projection_dirty() {
+                            force_resort = true;
+                            need_project = true;
+                        }
+                        match v {
+                            MarketIndicesView::Grid => self.last_grid_vp_geom = (0.0, 0.0, 0.0),
+                            MarketIndicesView::Table => self.last_table_slot_geom = (0.0, 0.0, 0.0),
+                            MarketIndicesView::Heatmap => {
+                                self.last_heatmap_stage_geom = (0.0, 0.0, 0.0);
+                            }
+                            MarketIndicesView::Compare => {
+                                self.last_compare_vp_geom = (0.0, 0.0, 0.0);
+                            }
                         }
                         need_full_sync = true;
                     }
@@ -822,6 +918,8 @@ impl Widget for MarketIndicesWidget {
                             && self.engine.topic_by_code(code).is_none_or(|r| !r.selected)
                         {
                             self.inspected_code = None;
+                            self.docked_inspector_open = false;
+                            self.modal_inspector_open = false;
                             need_inspector_sync = true;
                         }
                         need_quote_sub_sync = true;
@@ -833,6 +931,9 @@ impl Widget for MarketIndicesWidget {
                 ViewAction::BodyResized(w) => {
                     if w.is_finite() && w > 1.0 && (self.root.body_w() - w).abs() > 0.5 {
                         self.root.set_body_w(w);
+                        if self.reconcile_inspector_presentation(w) {
+                            need_inspector_sync = true;
+                        }
                         need_full_sync = true;
                     }
                 }
@@ -845,6 +946,13 @@ impl Widget for MarketIndicesWidget {
                 ViewAction::InspectTopic(topic) => {
                     if let Some(rec) = self.engine.topic(topic) {
                         self.inspected_code = Some(rec.code.clone());
+                        if self.root.body_w() <= 1.0 || self.root.body_w() >= DOCK_BREAKPOINT_PX {
+                            self.docked_inspector_open = true;
+                            self.modal_inspector_open = false;
+                        } else {
+                            self.docked_inspector_open = false;
+                            self.modal_inspector_open = true;
+                        }
                         self.root
                             .preview_card_mut()
                             .hide(ctx.ui.window, &ctx.ui.theme);
@@ -880,6 +988,8 @@ impl Widget for MarketIndicesWidget {
                         ctx.mark_config_dirty();
                         if removed_code.is_some() && self.inspected_code == removed_code {
                             self.inspected_code = None;
+                            self.docked_inspector_open = false;
+                            self.modal_inspector_open = false;
                             need_inspector_sync = true;
                         }
                         need_quote_sub_sync = true;
@@ -907,7 +1017,9 @@ impl Widget for MarketIndicesWidget {
                     need_project = true;
                     need_full_sync = true;
                 }
-                ViewAction::GridViewportResized | ViewAction::TableViewportResized => {
+                ViewAction::GridViewportResized
+                | ViewAction::TableViewportResized
+                | ViewAction::HeatmapViewportResized => {
                     need_live_sync = true;
                 }
                 ViewAction::ScrollGridPx(px) => {
@@ -1163,6 +1275,8 @@ impl Widget for MarketIndicesWidget {
                 }
                 ViewAction::CloseInspector => {
                     self.inspected_code = None;
+                    self.docked_inspector_open = false;
+                    self.modal_inspector_open = false;
                     self.root.inspector_mut().close(ctx.ui.window);
                 }
                 ViewAction::InspectorHover(pos) => {
@@ -1179,6 +1293,8 @@ impl Widget for MarketIndicesWidget {
                 ViewAction::InspectorModalDismissed(pid) => {
                     if self.root.inspector_mut().handle_modal_dismissed(pid) {
                         self.inspected_code = None;
+                        self.docked_inspector_open = false;
+                        self.modal_inspector_open = false;
                     }
                 }
                 ViewAction::InspectorPlotResized => {
@@ -1281,6 +1397,8 @@ impl Widget for MarketIndicesWidget {
                                 && self.engine.topic_by_code(code).is_none_or(|r| !r.selected)
                             {
                                 self.inspected_code = None;
+                                self.docked_inspector_open = false;
+                                self.modal_inspector_open = false;
                             }
                             if self.engine.config.selection.is_empty() {
                                 self.has_received_quote = false;
@@ -1351,7 +1469,7 @@ impl Widget for MarketIndicesWidget {
                 .recompute_breadth_and_movers(is_zh, now_ms, force_resort);
         }
 
-        let inspected = self.inspected_topic();
+        let inspected = self.inspector_presentation();
         if need_full_sync {
             self.root.sync_all(
                 &mut ctx.ui,
@@ -1396,18 +1514,18 @@ impl Widget for MarketIndicesWidget {
                 );
             }
             if need_inspector_sync {
-                let body_w = self.root.body_w();
                 self.root.inspector_mut().sync(
                     &mut ctx.ui,
                     &ctx.host.language,
                     &self.engine,
                     inspected,
-                    body_w,
                     current_tz,
                     now_s_int,
                 );
             } else if need_countdown_sync {
-                if let Some(topic) = inspected {
+                if let InspectorPresentation::Docked(topic) | InspectorPresentation::Modal(topic) =
+                    inspected
+                {
                     self.root.inspector_mut().sync_countdown_only(
                         ctx.ui.window,
                         &ctx.host.language,
@@ -1472,7 +1590,7 @@ impl Widget for MarketIndicesWidget {
                         ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
                     self.engine.project(is_zh, now_ms, true);
                     self.sync_quote_subscription(false);
-                    let inspected = self.inspected_topic();
+                    let inspected = self.inspector_presentation();
                     self.root.sync_all(
                         &mut ctx.ui,
                         &ctx.host.language,
@@ -1506,7 +1624,7 @@ impl Widget for MarketIndicesWidget {
         let now_s_int = now_ms.div_euclid(1_000);
         let now_s = ctx.ui.window.clock_s();
         let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
-        let inspected = self.inspected_topic();
+        let inspected = self.inspector_presentation();
 
         self.root.on_theme_or_locale(
             &mut ctx.ui,

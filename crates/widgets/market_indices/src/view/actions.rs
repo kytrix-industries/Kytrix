@@ -50,6 +50,7 @@ pub enum ViewAction {
     ClickCompareSort(SortColumn),
     GridViewportResized,
     TableViewportResized,
+    HeatmapViewportResized,
     ScrollGridPx(f32),
     ScrollTablePx(f32),
     ScrollMoversPx(f32),

@@ -460,7 +460,7 @@ impl PinTips {
     fn spec(&mut self, pinned: bool, pin_disabled: bool, tr: &Translate) -> (IconName, SmolStr) {
         if pinned {
             (
-                IconName::PinSlash,
+                IconName::PinFill,
                 self.unpin
                     .get_or_insert_with(|| tr.text("shell.market_hours.unpin_tooltip"))
                     .clone(),
@@ -499,6 +499,7 @@ fn patch_row_pin_button(
     }
     let (icon, tip) = tips.spec(pinned, pin_disabled, tr);
     row.pin_btn.set_icon(window, icon, theme);
+    row.pin_btn.set_active(window, pinned, theme);
     row.pin_btn.set_disabled(window, pin_disabled, theme);
     window.set_tooltip(row.pin_btn.root(), Some(tip.clone()));
     window.set_a11y_label(row.pin_btn.root(), tip);
@@ -896,6 +897,7 @@ fn mount_market_row(
     let pin_btn = Button::icon(pin_icon, pin_tip.clone())
         .size(ControlSize::Xs)
         .style(ButtonStyle::TintOnly)
+        .active(pinned)
         .disabled(pin_disabled)
         .tooltip(pin_tip)
         .mount_with(ctx, top_right, move || {
@@ -1004,7 +1006,7 @@ fn mount_market_row(
 fn pin_button_spec(pinned: bool, pin_disabled: bool, tr: &Translate) -> (IconName, SmolStr) {
     if pinned {
         (
-            IconName::PinSlash,
+            IconName::PinFill,
             tr.text("shell.market_hours.unpin_tooltip"),
         )
     } else if pin_disabled {

@@ -69,7 +69,7 @@ define_icons! {
         Close => "x", Search => "magnifying-glass", Filter => "funnel",
         Sliders => "sliders-horizontal", SortAsc => "sort-ascending", SortDesc => "sort-descending",
         ArrowUp => "arrow-up", ArrowDown => "arrow-down", Refresh => "arrows-clockwise",
-        Copy => "copy", Pin => "push-pin", PinSlash => "push-pin-slash", Lock => "lock", Eye => "eye", EyeOff => "eye-slash",
+        Copy => "copy", Pin => "push-pin-simple", Lock => "lock", Eye => "eye", EyeOff => "eye-slash",
         AlertTriangle => "warning", Info => "info", CheckCircle => "check-circle",
         XCircle => "x-circle", Settings => "gear", Bell => "bell", BellSlash => "bell-slash", Maximize => "square",
         Restore => "copy-simple", Minimize => "minus", ExternalLink => "arrow-square-out",
@@ -104,6 +104,7 @@ define_icons! {
         ArrowsInLineVertical => "arrows-in-line-vertical", LineChart => "chart-line",
     }
     phosphor_fill {
+        PinFill => "push-pin-simple-fill",
         StarFill => "star-fill",
         NumberSquareOneFill => "number-square-one-fill",
         NumberSquareTwoFill => "number-square-two-fill",

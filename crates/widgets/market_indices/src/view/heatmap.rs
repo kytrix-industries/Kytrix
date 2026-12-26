@@ -42,6 +42,7 @@ const POINTER_MOVE_EPSILON_PX: f32 = 1.0;
 pub struct HeatmapSyncOptions {
     pub now_ms: i64,
     pub hovered_topic: Option<TopicIdx>,
+    pub stage_size: LogicalSize,
 }
 
 #[derive(Clone, Debug)]
@@ -108,10 +109,19 @@ impl HeatmapViewDom {
 
         let stage_size_cell: Rc<Cell<Option<LogicalSize>>> = Rc::new(Cell::new(None));
         let ss_obs = Rc::clone(&stage_size_cell);
+        let a_hm = Rc::clone(actions);
+        let d_hm = dispatcher.clone();
         ctx.window.on_layout_change(stage_inner, move |geom, _| {
             let s = geom.world_rect.size;
             if s.is_finite() && s.width.0 > 1.0 && s.height.0 > 1.0 {
-                ss_obs.set(Some(s));
+                let changed = ss_obs.get().is_none_or(|prev| {
+                    (s.width.0 - prev.width.0).abs() > 0.25
+                        || (s.height.0 - prev.height.0).abs() > 0.25
+                });
+                if changed {
+                    ss_obs.set(Some(s));
+                    push_action(&a_hm, &d_hm, ViewAction::HeatmapViewportResized);
+                }
             }
         });
 
@@ -316,6 +326,7 @@ impl HeatmapViewDom {
         };
         let _ = window.set_layout_style(self.root, lay);
         if !visible {
+            self.stage_size_cell.set(None);
             self.hovered_tile_cell.set(None);
             self.last_pointer_pos_cell.set(None);
             if self.treemap_visible {
@@ -386,14 +397,18 @@ impl HeatmapViewDom {
                 let r = ctx.window.node_screen_rect(self.stage_inner);
                 if r.size.is_finite() && r.size.width.0 > 1.0 && r.size.height.0 > 1.0 {
                     r.size
-                } else {
-                    let vp = ctx.window.viewport();
+                } else if opts.stage_size.is_finite() {
                     LogicalSize::new(
-                        px((vp.width.0 - 4.0).max(160.0)),
-                        px((vp.height.0 - 96.0).max(120.0)),
+                        px((opts.stage_size.width.0 - 2.0).max(0.0)),
+                        px((opts.stage_size.height.0 - 2.0).max(0.0)),
                     )
+                } else {
+                    LogicalSize::ZERO
                 }
             });
+        if !(stage_size.is_finite() && stage_size.width.0 > 1.0 && stage_size.height.0 > 1.0) {
+            return;
+        }
 
         let sizing = engine.config.heatmap_sizing;
         let sizing_changed = self.last_sizing != Some(sizing);

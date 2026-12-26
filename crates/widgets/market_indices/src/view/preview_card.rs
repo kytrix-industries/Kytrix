@@ -208,24 +208,14 @@ impl PreviewCardDom {
                 let session_val = c.mount_text_styled(
                     sess_right,
                     SmolStr::new_static(""),
-                    single_line_style(
-                        &c.theme,
-                        TextRole::CompactLabel,
-                        p.text_primary,
-                        TextAlign::End,
-                    ),
+                    single_line_style(&c.theme, TextRole::Meta, p.text_primary, TextAlign::End),
                     LayoutStyle::default().flex_shrink(0.0),
                 );
                 c.window.set_pointer_transparent(session_val, true);
                 let countdown_val = c.mount_text_styled(
                     sess_right,
                     SmolStr::new_static(""),
-                    single_line_style(
-                        &c.theme,
-                        TextRole::NumericCompact,
-                        p.text_muted,
-                        TextAlign::End,
-                    ),
+                    single_line_style(&c.theme, TextRole::Meta, p.text_muted, TextAlign::End),
                     LayoutStyle::default().display_none(),
                 );
                 c.window.set_pointer_transparent(countdown_val, true);

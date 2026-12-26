@@ -555,9 +555,21 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
     }
     set_locale(&mut h, Locale::En);
 
-    for (mic, exp_icon, exp_tip) in [
-        ("XNYS", IconName::PinSlash, "Unpin from status bar"),
-        ("XNAS", IconName::Pin, "Pin to status bar"),
+    for (mic, exp_icon, exp_tip, exp_rest, exp_hover) in [
+        (
+            "XNYS",
+            IconName::PinFill,
+            "Unpin from status bar",
+            palette.accent,
+            palette.accent_hover,
+        ),
+        (
+            "XNAS",
+            IconName::Pin,
+            "Pin to status bar",
+            palette.text_secondary,
+            palette.text_primary,
+        ),
     ] {
         let btn = h
             .shell
@@ -572,7 +584,7 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
             let icon_node = win.children(btn)[0];
             let img = win.image_content(icon_node).expect("pin icon");
             assert_eq!(img.resource_id, exp_icon.resource_id());
-            assert_color_close(img.tint, palette.text_secondary);
+            assert_color_close(img.tint, exp_rest);
         }
         let center = h.node_center(btn);
         h.move_pointer(center);
@@ -583,7 +595,7 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
         assert!(win.is_hovered(btn));
         let icon_node = win.children(btn)[0];
         let hover_fill = win.node_motion(icon_node).fill.expect("pin hover fill");
-        assert_color_close(hover_fill, palette.text_primary);
+        assert_color_close(hover_fill, exp_hover);
     }
 
     for mic in ["XNYS", "XLON", "XSHG", "FX"] {
@@ -718,12 +730,11 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
     {
         let win = h.headless.window(h.win_id).expect("win");
         assert_eq!(win.focus_policy(xnys_pin), FocusPolicy::TabStop);
-        assert_eq!(
-            win.image_content(win.children(xnys_pin)[0])
-                .expect("pinned icon")
-                .resource_id,
-            IconName::PinSlash.resource_id()
-        );
+        let xnys_img = win
+            .image_content(win.children(xnys_pin)[0])
+            .expect("pinned icon");
+        assert_eq!(xnys_img.resource_id, IconName::PinFill.resource_id());
+        assert_color_close(xnys_img.tint, palette.accent);
     }
 
     let sixth_pin = h
