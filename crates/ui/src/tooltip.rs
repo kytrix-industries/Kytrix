@@ -74,10 +74,18 @@ impl From<String> for TooltipContent {
 
 pub type TooltipBuilder = Rc<dyn Fn() -> Option<TooltipContent>>;
 
+#[derive(Clone, Debug)]
+pub struct TruncateTooltip {
+    pub text_node: NodeId,
+    pub content: TooltipContent,
+    pub truncated: bool,
+}
+
 #[derive(Clone)]
 pub enum TooltipSource {
     Static(TooltipContent),
     Dynamic(TooltipBuilder),
+    WhenTruncated(Box<TruncateTooltip>),
 }
 
 impl fmt::Debug for TooltipSource {
@@ -85,6 +93,7 @@ impl fmt::Debug for TooltipSource {
         match self {
             Self::Static(content) => f.debug_tuple("Static").field(content).finish(),
             Self::Dynamic(_) => f.write_str("Dynamic(..)"),
+            Self::WhenTruncated(spec) => f.debug_tuple("WhenTruncated").field(spec).finish(),
         }
     }
 }
@@ -94,6 +103,7 @@ impl TooltipSource {
         match self {
             Self::Static(content) => !content.is_empty(),
             Self::Dynamic(_) => true,
+            Self::WhenTruncated(spec) => spec.truncated && !spec.content.is_empty(),
         }
     }
 
@@ -101,12 +111,18 @@ impl TooltipSource {
         match self {
             Self::Static(content) => (!content.is_empty()).then(|| content.clone()),
             Self::Dynamic(builder) => builder().filter(|c| !c.is_empty()),
+            Self::WhenTruncated(spec) => {
+                (spec.truncated && !spec.content.is_empty()).then(|| spec.content.clone())
+            }
         }
     }
 
     pub fn static_text(&self) -> Option<&str> {
         match self {
             Self::Static(content) if !content.is_empty() => Some(content.text.as_str()),
+            Self::WhenTruncated(spec) if spec.truncated && !spec.content.is_empty() => {
+                Some(spec.content.text.as_str())
+            }
             _ => None,
         }
     }

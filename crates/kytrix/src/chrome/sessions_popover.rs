@@ -517,7 +517,6 @@ fn patch_market_row(
     tr: &Translate,
     tips: &mut PinTips,
 ) -> bool {
-    let is_zh = tr.locale() == Locale::ZhCn;
     let mut mutated = false;
 
     if snap.status != row.last_status {
@@ -536,32 +535,24 @@ fn patch_market_row(
     {
         match (snap.override_kind, &mut row.override_badge) {
             (Some(kind), Some(badge)) => {
-                badge.set_content(
-                    window,
-                    tr.text(kind.i18n_key()),
-                    override_badge_tone(kind),
-                    theme,
-                );
-                let tip = snap
-                    .override_reason
-                    .as_ref()
-                    .map(|r| SmolStr::new(r.pick(is_zh)));
-                window.set_tooltip(badge.root(), tip);
+                let label = format_override_badge_label(kind, snap.override_reason.as_ref(), tr);
+                badge.set_content(window, label, override_badge_tone(kind), theme);
             }
             (Some(kind), None) => {
                 let _ = window.set_layout_style(
                     row.override_slot,
-                    LayoutStyle::default().row().align_center().flex_shrink(0.0),
+                    LayoutStyle::default()
+                        .row()
+                        .align_center()
+                        .flex_shrink(1.0)
+                        .min_width(px(0.0)),
                 );
                 let mut ctx = UiContext::new(window, Arc::clone(theme));
-                let badge = Badge::new(tr.text(kind.i18n_key()))
+                let label = format_override_badge_label(kind, snap.override_reason.as_ref(), tr);
+                let badge = Badge::new(label)
                     .tone(override_badge_tone(kind))
+                    .truncate(true)
                     .mount(&mut ctx, row.override_slot);
-                let tip = snap
-                    .override_reason
-                    .as_ref()
-                    .map(|r| SmolStr::new(r.pick(is_zh)));
-                ctx.window.set_tooltip(badge.root(), tip);
                 row.override_badge = Some(badge);
             }
             (None, _) => {
@@ -828,7 +819,6 @@ fn mount_market_row(
     tr: &Translate,
     actions: &Rc<RefCell<Vec<SessionsPopoverAction>>>,
 ) -> MarketRowNodes {
-    let is_zh = tr.locale() == Locale::ZhCn;
     let theme = Arc::clone(&ctx.theme);
     let p = theme.palette;
     let sp = theme.spacing;
@@ -949,17 +939,18 @@ fn mount_market_row(
     let (override_slot, override_badge) = if let Some(kind) = snap.override_kind {
         let slot = ctx.mount_box(
             bottom_left,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .flex_shrink(1.0)
+                .min_width(px(0.0)),
             VisualStyle::default(),
         );
-        let badge = Badge::new(tr.text(kind.i18n_key()))
+        let label = format_override_badge_label(kind, snap.override_reason.as_ref(), tr);
+        let badge = Badge::new(label)
             .tone(override_badge_tone(kind))
+            .truncate(true)
             .mount(ctx, slot);
-        let tip = snap
-            .override_reason
-            .as_ref()
-            .map(|r| SmolStr::new(r.pick(is_zh)));
-        ctx.window.set_tooltip(badge.root(), tip);
         (slot, Some(badge))
     } else {
         let slot = ctx.mount_box(
@@ -1071,5 +1062,40 @@ const fn override_badge_tone(kind: DayOverrideKind) -> BadgeTone {
         DayOverrideKind::Holiday | DayOverrideKind::EarlyClose => BadgeTone::Warning,
         DayOverrideKind::SpecialHours => BadgeTone::Info,
         DayOverrideKind::AdHocHalt => BadgeTone::Danger,
+    }
+}
+
+pub(crate) fn format_override_badge_label(
+    kind: DayOverrideKind,
+    reason: Option<&LocalizedLabel>,
+    tr: &Translate,
+) -> SmolStr {
+    let kind_label = tr.text(kind.i18n_key());
+    let is_zh = tr.locale() == Locale::ZhCn;
+    let Some(raw_reason) = reason
+        .map(|r| r.pick(is_zh).trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return kind_label;
+    };
+    if contains_ignore_case(raw_reason, kind_label.as_str()) {
+        SmolStr::new(raw_reason)
+    } else {
+        format_smolstr!("{kind_label} · {raw_reason}")
+    }
+}
+
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return false;
+    }
+    if needle.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(n.len())
+            .any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        haystack.contains(needle)
     }
 }

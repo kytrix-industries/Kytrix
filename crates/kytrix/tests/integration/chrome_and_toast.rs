@@ -475,13 +475,15 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
                 .expect("override badge label")
                 .text
                 .as_str(),
-            "Early Close"
+            "Early Close · Christmas Eve"
         );
-        assert_eq!(win.tooltip(override_badge), Some("Christmas Eve"));
+        assert_eq!(win.tooltip(override_badge), None);
 
         assert!(
-            texts.iter().any(|(_, t)| t.as_str() == "Holiday"),
-            "expected Holiday override badge on 2026-12-24"
+            texts
+                .iter()
+                .any(|(_, t)| t.as_str() == "Holiday · Christmas Eve"),
+            "expected Holiday · Christmas Eve override badge on 2026-12-24"
         );
         assert!(
             h.shell
@@ -526,6 +528,29 @@ fn market_calendar_statusbar_pinned_chips_and_sessions_popover() {
                     .as_str(),
                 full_name
             );
+        }
+        for (mic, expected_override) in [
+            ("XNYS", "平安夜提前休市"),
+            ("XHKG", "提前休市 · 平安夜半日市"),
+            ("XETR", "休市 · 平安夜"),
+        ] {
+            let row = h
+                .shell
+                .statusbar()
+                .sessions_market_row_node(mic)
+                .expect("override market row zh");
+            let bottom = win.children(row)[1];
+            let bottom_left = win.children(bottom)[0];
+            let override_slot = win.children(bottom_left)[1];
+            let override_badge = win.children(override_slot)[0];
+            assert_eq!(
+                win.text_content(win.children(override_badge)[0])
+                    .expect("zh override badge label")
+                    .text
+                    .as_str(),
+                expected_override
+            );
+            assert_eq!(win.tooltip(override_badge), None);
         }
     }
     set_locale(&mut h, Locale::En);

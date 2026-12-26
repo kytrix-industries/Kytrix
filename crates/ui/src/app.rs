@@ -45,8 +45,8 @@ use crate::{
     },
     theme::Theme,
     tooltip::{
-        TooltipContent, TooltipController, TooltipSource, TooltipStyle, dismiss_tooltip,
-        refresh_active_tooltip, resolve_tooltip_content, sync_tooltip_after_hover,
+        TooltipContent, TooltipController, TooltipSource, TooltipStyle, TruncateTooltip,
+        dismiss_tooltip, refresh_active_tooltip, resolve_tooltip_content, sync_tooltip_after_hover,
         sync_tooltip_source_change, sync_tooltip_style_change, tick_tooltip,
     },
     tree::{
@@ -217,6 +217,8 @@ pub struct Window {
     node_scopes: AHashMap<NodeId, ScopeId>,
     pending_disposed_scopes: Vec<ScopeId>,
     culled_clip_roots: AHashSet<NodeId>,
+    truncate_tooltip_anchors: AHashSet<NodeId>,
+    truncate_tooltips_dirty: bool,
     pending_popup_damage: Option<[f32; 4]>,
     synced_atlas_seq: u64,
     caret_reset_s: f64,
@@ -304,6 +306,8 @@ impl Window {
             node_scopes: AHashMap::new(),
             pending_disposed_scopes: Vec::new(),
             culled_clip_roots: AHashSet::new(),
+            truncate_tooltip_anchors: AHashSet::new(),
+            truncate_tooltips_dirty: false,
             pending_popup_damage: None,
             synced_atlas_seq: 0,
             caret_reset_s: 0.0,
@@ -782,6 +786,50 @@ impl Window {
         } else {
             return;
         }
+        if !self.truncate_tooltip_anchors.is_empty() {
+            self.truncate_tooltip_anchors.remove(&node);
+        }
+        sync_tooltip_source_change(self, node);
+    }
+    pub fn set_tooltip_when_truncated(
+        &mut self,
+        node: NodeId,
+        text_node: NodeId,
+        text: Option<SmolStr>,
+    ) {
+        let normalized = text.filter(|t| !t.is_empty()).map(TooltipContent::plain);
+        if let Ok(r) = self.tree.rare_mut(node) {
+            let unchanged = match (&r.tooltip, &normalized) {
+                (None, None) => true,
+                (Some(TooltipSource::WhenTruncated(prev)), Some(next_content)) => {
+                    prev.text_node == text_node && prev.content == *next_content
+                }
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            r.tooltip = normalized.map(|content| {
+                TooltipSource::WhenTruncated(Box::new(TruncateTooltip {
+                    text_node,
+                    content,
+                    truncated: false,
+                }))
+            });
+        } else {
+            return;
+        }
+        if self
+            .tree
+            .rare(node)
+            .and_then(|r| r.tooltip.as_ref())
+            .is_some()
+        {
+            self.truncate_tooltip_anchors.insert(node);
+            self.truncate_tooltips_dirty = true;
+        } else {
+            self.truncate_tooltip_anchors.remove(&node);
+        }
         sync_tooltip_source_change(self, node);
     }
     pub fn set_dynamic_tooltip(
@@ -797,6 +845,9 @@ impl Window {
         } else {
             return;
         }
+        if !self.truncate_tooltip_anchors.is_empty() {
+            self.truncate_tooltip_anchors.remove(&node);
+        }
         sync_tooltip_source_change(self, node);
     }
     pub fn clear_tooltip(&mut self, node: NodeId) {
@@ -807,6 +858,9 @@ impl Window {
             r.tooltip = None;
         } else {
             return;
+        }
+        if !self.truncate_tooltip_anchors.is_empty() {
+            self.truncate_tooltip_anchors.remove(&node);
         }
         sync_tooltip_source_change(self, node);
     }
@@ -2293,6 +2347,9 @@ impl Window {
             self.reconcile_interactive_states();
         }
         if !self.tree.dirty.layout_dirty && self.has_ever_painted {
+            if !self.truncate_tooltip_anchors.is_empty() && self.truncate_tooltips_dirty {
+                self.sync_truncate_tooltips(shaper);
+            }
             return false;
         }
         let (texts, images) = (&self.texts, &self.images);
@@ -2320,6 +2377,9 @@ impl Window {
             );
         }
         self.apply_popups();
+        if !self.truncate_tooltip_anchors.is_empty() {
+            self.sync_truncate_tooltips(shaper);
+        }
         self.position_tooltip();
         self.layout.clear_changed_nodes();
         self.pending_popup_damage = None;
@@ -2342,6 +2402,7 @@ impl Window {
             !self.scroll_observers.is_empty() || !self.scroll_observer_owners.is_empty();
         let has_lay_obs = !self.layout_observers.is_empty();
         let has_culled = !self.culled_clip_roots.is_empty();
+        let has_trunc_tips = !self.truncate_tooltip_anchors.is_empty();
         let (stale_tip, owned) = if nodes.len() <= 16 {
             let owned = if self.interaction.popups.is_empty() {
                 Vec::new()
@@ -2383,6 +2444,9 @@ impl Window {
             self.scroll.remove_node(n);
             if has_culled {
                 self.culled_clip_roots.remove(&n);
+            }
+            if has_trunc_tips {
+                self.truncate_tooltip_anchors.remove(&n);
             }
             if has_sc_obs {
                 if let Some(removed_entries) = self.scroll_observers.remove(&n) {
@@ -3629,7 +3693,9 @@ impl Window {
         if did_layout {
             self.flush_layout_observers();
         }
+        let mut extra_layout = false;
         if self.tree.dirty.layout_dirty {
+            extra_layout = true;
             let (texts, images) = (&self.texts, &self.images);
             let extra = self.layout.compute(
                 &mut self.tree,
@@ -3646,8 +3712,59 @@ impl Window {
             layout_report.cache_misses += extra.cache_misses;
         }
         self.apply_popups();
+        if !self.truncate_tooltip_anchors.is_empty()
+            && (did_layout || extra_layout || self.truncate_tooltips_dirty)
+        {
+            self.sync_truncate_tooltips(shaper);
+        }
         self.position_tooltip();
         (did_cascade, did_layout, layout_report)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_truncate_tooltips(&mut self, shaper: &mut TextShaper) {
+        self.truncate_tooltips_dirty = false;
+        let mut changed: SmallVec<[NodeId; 4]> = SmallVec::new();
+        for &anchor in &self.truncate_tooltip_anchors {
+            let Some(TooltipSource::WhenTruncated(spec)) =
+                self.tree.rare(anchor).and_then(|r| r.tooltip.as_ref())
+            else {
+                continue;
+            };
+            let (text_node, prev) = (spec.text_node, spec.truncated);
+            let next = self.is_text_node_truncated(shaper, text_node);
+            if next != prev
+                && let Ok(r) = self.tree.rare_mut(anchor)
+                && let Some(TooltipSource::WhenTruncated(spec)) = r.tooltip.as_mut()
+            {
+                spec.truncated = next;
+                changed.push(anchor);
+            }
+        }
+        for anchor in changed {
+            sync_tooltip_source_change(self, anchor);
+        }
+    }
+
+    fn is_text_node_truncated(&self, shaper: &mut TextShaper, node: NodeId) -> bool {
+        let (Some(c), Some(g)) = (
+            self.tree
+                .is_alive(node)
+                .then(|| self.texts.get(node))
+                .flatten(),
+            self.tree.geometry(node),
+        ) else {
+            return false;
+        };
+        let lw = g.local_rect.size.width.0;
+        if c.text.is_empty() || !(lw.is_finite() && lw > 0.0) {
+            return false;
+        }
+        let style = Self::text_style_for(&self.tree, c.style_override.as_ref(), node);
+        shaper
+            .shape(&c.text, &c.spans, &style, Some(lw.max(1.0) + 0.01))
+            .truncated
     }
 
     fn run_paint_phase(

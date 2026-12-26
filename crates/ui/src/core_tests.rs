@@ -46,14 +46,15 @@ use crate::{
         edit::{TextBuffer, TextEditor, sanitize_input},
         shaper::{
             CaretAffinity, FastFont, FastFontSpec, FastLineLayout, FastShaperTable, TextContent,
-            TextShaper, TextSpan, TextStore, TextStyle, TextWrap, as_glyph_run,
+            TextOverflow, TextShaper, TextSpan, TextStore, TextStyle, TextWrap, as_glyph_run,
             compute_box_metrics, resolve_cap_height,
         },
     },
-    theme::{CANVAS_RAW_BLUR_ALPHA, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
+    theme::{CANVAS_RAW_BLUR_ALPHA, TextRole, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
     tooltip::{
-        TooltipContent, apply_visible_tooltip_content, dismiss_tooltip, mount_tooltip_nodes,
-        refresh_active_tooltip, resolve_tooltip_content, sync_tooltip_style_change, tick_tooltip,
+        TooltipContent, TooltipSource, TruncateTooltip, apply_visible_tooltip_content,
+        dismiss_tooltip, mount_tooltip_nodes, refresh_active_tooltip, resolve_tooltip_content,
+        sync_tooltip_style_change, tick_tooltip,
     },
     tree::{
         DirtyFlags, DomTree, Hitbox, HitboxList, ImageNodeId, LayoutGeometry, NodeId, NodeKind,
@@ -3926,8 +3927,11 @@ fn text_shaper_color_strip_nowrap_normalize_ellipsis_and_two_gen_cache() {
     let ts_ell_nowrap = TextStyle::default()
         .with_wrap(TextWrap::NoWrap)
         .with_overflow(TextOverflow::Ellipsis);
+    let p_empty = shaper.shape("", &[], &ts_ell_nowrap, Some(50.0));
+    assert!(!p_empty.truncated);
     let p_fit = shaper.shape("BTC", &[], &ts_ell_nowrap, Some(200.0));
     assert_eq!(p_fit.lines.len(), 1);
+    assert!(!p_fit.truncated);
     let p_trunc = shaper.shape(
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
         &[],
@@ -3935,6 +3939,7 @@ fn text_shaper_color_strip_nowrap_normalize_ellipsis_and_two_gen_cache() {
         Some(52.0),
     );
     assert_eq!(p_trunc.lines.len(), 1);
+    assert!(p_trunc.truncated);
     assert!(p_trunc.width <= 52.5);
     assert!(!p_trunc.lines[0].runs.is_empty());
 
@@ -3945,18 +3950,21 @@ fn text_shaper_color_strip_nowrap_normalize_ellipsis_and_two_gen_cache() {
         Some(72.0),
     );
     assert_eq!(p_cjk_trunc.lines.len(), 1);
+    assert!(p_cjk_trunc.truncated);
     assert!(p_cjk_trunc.width <= 72.5);
     assert!(!p_cjk_trunc.lines[0].runs.is_empty());
 
     let ts_ell_cjk_tight = ts_ell_nowrap.clone().with_size(px(14.0));
     let p_cjk_tiny = shaper.shape("中中中中中", &[], &ts_ell_cjk_tight, Some(12.0));
     assert_eq!(p_cjk_tiny.lines.len(), 1);
+    assert!(p_cjk_tiny.truncated);
 
     let ts_ell_wrap_fit = TextStyle::default()
         .with_wrap(TextWrap::Word)
         .with_overflow(TextOverflow::Ellipsis);
     let p_wrap_fit = shaper.shape("short", &[], &ts_ell_wrap_fit, Some(240.0));
     assert_eq!(p_wrap_fit.lines.len(), 1);
+    assert!(!p_wrap_fit.truncated);
 
     let ts_ell_parley = TextStyle::default()
         .with_wrap(TextWrap::Word)
@@ -3966,6 +3974,7 @@ fn text_shaper_color_strip_nowrap_normalize_ellipsis_and_two_gen_cache() {
     let long_multi = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
     let p_parley1 = shaper.shape(long_multi, &[], &ts_ell_parley, Some(72.0));
     assert_eq!(p_parley1.lines.len(), 2);
+    assert!(p_parley1.truncated);
     let ts_ell_parley_blue = ts_ell_parley.clone().with_color(Color::hex(0x4D80FF));
     let p_parley2 = shaper.shape(
         "omega sigma tau upsilon phi chi psi alpha beta gamma delta",
@@ -4454,4 +4463,186 @@ fn hitbox_list_affine_sync_remap_and_dom_tree_remove_children_except() {
             .is_empty()
     );
     assert!(tree.remove_children_except(c1, None).is_err());
+}
+
+#[test]
+fn tooltip_when_truncated_lifecycle_and_debug() {
+    let mut shaper = TextShaper::new();
+    let mut atlas = GlyphAtlas::new(512, 2);
+    let mut win = Window::new(
+        WindowId::new(1, 2),
+        "trunc",
+        LogicalSize::new(px(300.0), px(200.0)),
+        ScaleFactor::ONE,
+    );
+    let theme = Theme::from_config(ThemeConfig::default());
+    let ell_style = theme
+        .text_style(TextRole::CompactLabel, theme.palette.text_primary)
+        .with_wrap(TextWrap::NoWrap)
+        .with_overflow(TextOverflow::Ellipsis)
+        .with_max_lines(Some(1));
+    let (
+        short_box,
+        short_lbl,
+        long_box,
+        long_lbl,
+        hidden_box,
+        hidden_lbl,
+        empty_box,
+        empty_lbl,
+        non_text_box,
+    ) = {
+        let mut ctx = UiContext::new(&mut win, Arc::clone(&theme));
+        let root_c = ctx.root();
+        let col = ctx.mount_box_plain(root_c, LayoutStyle::default().column().width(px(100.0)));
+        let short_box = ctx.mount_box_plain(
+            col,
+            LayoutStyle::default()
+                .row()
+                .size(px(100.0), px(20.0))
+                .overflow_hidden(),
+        );
+        let short_lbl = ctx.mount_text_styled(
+            short_box,
+            "Short",
+            ell_style.clone(),
+            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+        );
+        let long_box = ctx.mount_box_plain(
+            col,
+            LayoutStyle::default()
+                .row()
+                .size(px(70.0), px(20.0))
+                .overflow_hidden(),
+        );
+        let long_lbl = ctx.mount_text_styled(
+            long_box,
+            "Special Hours · Pre-Holiday Overnight Closed",
+            ell_style.clone(),
+            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+        );
+        let hidden_box = ctx.mount_box_plain(col, LayoutStyle::default().display_none());
+        let hidden_lbl = ctx.mount_text_styled(
+            hidden_box,
+            "Hidden Very Long Label",
+            ell_style.clone(),
+            LayoutStyle::default(),
+        );
+        let empty_box = ctx.mount_box_plain(col, LayoutStyle::default().size(px(40.0), px(20.0)));
+        let empty_lbl = ctx.mount_text_styled(
+            empty_box,
+            "",
+            ell_style,
+            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+        );
+        let non_text_box =
+            ctx.mount_box_plain(col, LayoutStyle::default().size(px(40.0), px(20.0)));
+        (
+            short_box,
+            short_lbl,
+            long_box,
+            long_lbl,
+            hidden_box,
+            hidden_lbl,
+            empty_box,
+            empty_lbl,
+            non_text_box,
+        )
+    };
+
+    let src_false = TooltipSource::WhenTruncated(Box::new(TruncateTooltip {
+        text_node: long_lbl,
+        content: TooltipContent::plain("Full"),
+        truncated: false,
+    }));
+    let src_true = TooltipSource::WhenTruncated(Box::new(TruncateTooltip {
+        text_node: long_lbl,
+        content: TooltipContent::plain("Full"),
+        truncated: true,
+    }));
+    assert!(format!("{src_false:?}").contains("WhenTruncated"));
+    assert!(!src_false.has_potential_content());
+    assert!(src_false.resolve().is_none());
+    assert!(src_false.static_text().is_none());
+    assert!(src_true.has_potential_content());
+    assert_eq!(src_true.resolve(), Some(TooltipContent::plain("Full")));
+    assert_eq!(src_true.static_text(), Some("Full"));
+
+    win.set_tooltip_when_truncated(short_box, short_lbl, None);
+    win.set_tooltip_when_truncated(short_box, short_lbl, Some("Short".into()));
+    win.set_tooltip_when_truncated(short_box, short_lbl, Some("Short".into()));
+    win.set_tooltip_when_truncated(
+        long_box,
+        long_lbl,
+        Some("Special Hours · Pre-Holiday Overnight Closed".into()),
+    );
+    win.set_tooltip_when_truncated(
+        hidden_box,
+        hidden_lbl,
+        Some("Hidden Very Long Label".into()),
+    );
+    win.set_tooltip_when_truncated(empty_box, empty_lbl, Some("NonEmptyTip".into()));
+    win.set_tooltip_when_truncated(non_text_box, non_text_box, Some("NonText".into()));
+
+    let mut dummy_r = HeadlessRenderer::new_headless(300, 200, BackendMode::Software).expect("sw");
+    let _ = win.step_frame(0.0, 0.016, &mut shaper, &mut atlas, &mut dummy_r);
+    assert_eq!(win.tooltip(short_box), None);
+    assert_eq!(win.resolve_tooltip(short_box), None);
+    assert_eq!(
+        win.tooltip(long_box),
+        Some("Special Hours · Pre-Holiday Overnight Closed")
+    );
+    assert_eq!(
+        win.resolve_tooltip(long_box),
+        Some(TooltipContent::plain(
+            "Special Hours · Pre-Holiday Overnight Closed"
+        ))
+    );
+    assert_eq!(win.tooltip(hidden_box), None);
+    assert_eq!(win.tooltip(empty_box), None);
+    assert_eq!(win.tooltip(non_text_box), None);
+
+    let short_center = win.node_rect(short_box).expect("short rect").center();
+    let _ = win.handle_input(&InputKind::PointerMove {
+        position: short_center,
+        modifiers: Modifiers::empty(),
+    });
+    assert!(win.next_timer_deadline_s().is_none());
+    assert!(win.active_tooltip().is_none());
+
+    let long_center = win.node_rect(long_box).expect("long rect").center();
+    let _ = win.handle_input(&InputKind::PointerMove {
+        position: long_center,
+        modifiers: Modifiers::empty(),
+    });
+    assert!(win.next_timer_deadline_s().is_some());
+    tick_tooltip(&mut win, 1.0);
+    let (active_anchor, _) = win.active_tooltip().expect("truncated tooltip visible");
+    assert_eq!(active_anchor, long_box);
+
+    let _ = win.set_text(long_lbl, "Fit");
+    win.set_tooltip_when_truncated(long_box, long_lbl, Some("Fit".into()));
+    let _ = win.step_frame(1.1, 0.016, &mut shaper, &mut atlas, &mut dummy_r);
+    assert_eq!(win.tooltip(long_box), None);
+    assert!(win.active_tooltip().is_none());
+
+    let _ = win.set_text(long_lbl, "Another Extremely Long Reason That Overflows");
+    let _ = win.step_frame(1.2, 0.016, &mut shaper, &mut atlas, &mut dummy_r);
+    win.set_tooltip_when_truncated(
+        long_box,
+        long_lbl,
+        Some("Another Extremely Long Reason That Overflows".into()),
+    );
+    assert!(!win.flush_layout(&mut shaper));
+    assert_eq!(
+        win.tooltip(long_box),
+        Some("Another Extremely Long Reason That Overflows")
+    );
+
+    win.set_tooltip(short_box, Some("StaticOverride".into()));
+    win.set_dynamic_tooltip(empty_box, || Some(TooltipContent::plain("Dyn")));
+    win.clear_tooltip(hidden_box);
+    win.set_tooltip_when_truncated(non_text_box, non_text_box, None);
+    win.remove_node(long_box);
+    win.set_tooltip_when_truncated(long_box, long_lbl, Some("Dead".into()));
 }

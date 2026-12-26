@@ -291,6 +291,7 @@ pub struct ShapedParagraph {
     pub height: f32,
     pub lines: Vec<ShapedLine>,
     pub used_fast_path: bool,
+    pub truncated: bool,
 }
 
 impl ShapedParagraph {
@@ -995,10 +996,13 @@ impl FastShaperTable {
                 advance: pen,
                 glyphs,
             });
-            let lw = if let Some(lim) = ellipsis_lim.filter(|&lim| pen > lim) {
-                self.apply_fast_ellipsis(&mut runs, &mut clusters, lim, ls, color, bl)?
+            let (lw, truncated) = if let Some(lim) = ellipsis_lim.filter(|&lim| pen > lim) {
+                (
+                    self.apply_fast_ellipsis(&mut runs, &mut clusters, lim, ls, color, bl)?,
+                    true,
+                )
             } else {
-                pen.max(0.0)
+                (pen.max(0.0), false)
             };
             let mut line = ShapedLine {
                 byte_start: 0,
@@ -1018,6 +1022,7 @@ impl FastShaperTable {
                 height: lh,
                 lines: vec![line],
                 used_fast_path: true,
+                truncated,
             });
         }
         let mut clusters = Vec::with_capacity(text.len().min(4096));
@@ -1126,10 +1131,13 @@ impl FastShaperTable {
         let (max_over, max_under) = (m0[0], m0[1]);
         let (bl, lh) = (max_over, max_over + max_under);
         runs.iter_mut().for_each(|r| r.baseline = bl);
-        let lw = if let Some(lim) = ellipsis_lim.filter(|&lim| pen > lim) {
-            self.apply_fast_ellipsis(&mut runs, &mut clusters, lim, ls, color, bl)?
+        let (lw, truncated) = if let Some(lim) = ellipsis_lim.filter(|&lim| pen > lim) {
+            (
+                self.apply_fast_ellipsis(&mut runs, &mut clusters, lim, ls, color, bl)?,
+                true,
+            )
         } else {
-            pen.max(0.0)
+            (pen.max(0.0), false)
         };
         let mut line = ShapedLine {
             byte_start: 0,
@@ -1149,6 +1157,7 @@ impl FastShaperTable {
             height: lh,
             lines: vec![line],
             used_fast_path: true,
+            truncated,
         })
     }
 }
@@ -1499,6 +1508,7 @@ impl TextShaper {
                 height: fs * lh,
                 lines: Vec::new(),
                 used_fast_path: false,
+                truncated: false,
             };
         }
         let lay = self.build_parley(
@@ -1612,11 +1622,13 @@ impl TextShaper {
                 .iter_mut()
                 .for_each(|l| l.shift_x(((aw - l.width) * af).max(0.0)));
         }
+        let mut truncated = false;
         if style.overflow == TextOverflow::Ellipsis
             && let Some(lim) = mw
             && let Some(last) = lines.last_mut()
             && (trunc || last.width > lim)
         {
+            truncated = true;
             let mut er = self.cached_ellipsis_run(style);
             let (budget, mut kept, mut stopped) =
                 ((lim - er.advance).max(0.0), last.x_offset, false);
@@ -1648,6 +1660,7 @@ impl TextShaper {
             height: lines.last().map_or(fs * lh, |l| l.bottom),
             lines,
             used_fast_path: false,
+            truncated,
         }
     }
 

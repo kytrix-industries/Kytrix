@@ -20,6 +20,7 @@ use crate::{
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
     style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{IconSize, OverlaySurfaceRole, TextRole, Theme, clamp01},
     tree::{FocusPolicy, NodeId},
 };
@@ -56,6 +57,7 @@ fn badge_text_style(
     fg: Color,
     tabular: bool,
     mono: bool,
+    truncate: bool,
 ) -> crate::text::shaper::TextStyle {
     let mut ts = theme.text_style(
         if mono {
@@ -68,7 +70,16 @@ fn badge_text_style(
     if mono {
         ts = ts.with_weight(500);
     }
-    if tabular { ts.tabular() } else { ts }
+    if tabular {
+        ts = ts.tabular();
+    }
+    if truncate {
+        ts = ts
+            .with_wrap(TextWrap::NoWrap)
+            .with_overflow(TextOverflow::Ellipsis)
+            .with_max_lines(Some(1));
+    }
+    ts
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +90,7 @@ pub struct BadgeHandle {
     label_node: NodeId,
     tabular: bool,
     mono: bool,
+    truncate: bool,
     tone: BadgeTone,
 }
 
@@ -118,6 +130,7 @@ impl BadgeHandle {
         if !window.is_alive(self.root) {
             return;
         }
+        let tip = self.truncate.then(|| next_text.clone());
         let tone_changed = self.tone != tone;
         if tone_changed {
             self.tone = tone;
@@ -137,11 +150,20 @@ impl BadgeHandle {
                 .text_content(self.label_node)
                 .cloned()
                 .expect("badge label");
-            c.style_override = Some(badge_text_style(theme, fg, self.tabular, self.mono));
+            c.style_override = Some(badge_text_style(
+                theme,
+                fg,
+                self.tabular,
+                self.mono,
+                self.truncate,
+            ));
             c.version = c.version.wrapping_add(1);
             window.set_text_content(self.label_node, c);
         } else {
             let _ = window.set_text(self.label_node, next_text);
+        }
+        if let Some(tip) = tip {
+            window.set_tooltip_when_truncated(self.root, self.label_node, Some(tip));
         }
     }
 }
@@ -153,6 +175,7 @@ widget_struct! {
         leading_icon: Option<IconName> = None,
         tabular: bool = true,
         mono: bool = false,
+        truncate: bool = false,
     }
     new(label: impl Into<SmolStr> => label: SmolStr = label.into())
     setters {
@@ -161,21 +184,25 @@ widget_struct! {
         const_some leading_icon: IconName;
         const tabular: bool;
         const mono: bool;
+        const truncate: bool;
     }
 }
 
 impl Badge {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> BadgeHandle {
         let (fg, bg) = badge_colors(&ctx.theme, self.tone);
-        let node = ctx.box_bg(
-            parent,
-            row_c(ctx.theme.spacing.xs.0)
-                .height(px(20.0))
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .flex_shrink(0.0),
-            bg,
-            ctx.theme.radius.base,
-        );
+        let base_layout = row_c(ctx.theme.spacing.xs.0)
+            .height(px(20.0))
+            .padding(LogicalEdges::xy(px(6.0), px(0.0)));
+        let root_layout = if self.truncate {
+            base_layout
+                .flex_shrink(1.0)
+                .min_width(px(0.0))
+                .overflow_hidden()
+        } else {
+            base_layout.flex_shrink(0.0)
+        };
+        let node = ctx.box_bg(parent, root_layout, bg, ctx.theme.radius.base);
         let dot_node = self.live_dot.then(|| {
             ctx.box_bg(
                 node,
@@ -192,11 +219,21 @@ impl Badge {
             ctx.set_pointer_transparent(ic_node);
             (ic_node, ic)
         });
-        let label_node = ctx.text_plain(
-            node,
-            self.label.clone(),
-            badge_text_style(&ctx.theme, fg, self.tabular, self.mono),
-        );
+        let ts = badge_text_style(&ctx.theme, fg, self.tabular, self.mono, self.truncate);
+        let label_node = if self.truncate {
+            ctx.mount_text_styled(
+                node,
+                self.label.clone(),
+                ts,
+                ls().flex_shrink(1.0).min_width(px(0.0)),
+            )
+        } else {
+            ctx.text_plain(node, self.label.clone(), ts)
+        };
+        if self.truncate {
+            ctx.window
+                .set_tooltip_when_truncated(node, label_node, Some(self.label.clone()));
+        }
         BadgeHandle {
             root: node,
             dot_node,
@@ -204,6 +241,7 @@ impl Badge {
             label_node,
             tabular: self.tabular,
             mono: self.mono,
+            truncate: self.truncate,
             tone: self.tone,
         }
     }

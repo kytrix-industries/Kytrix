@@ -35,7 +35,7 @@ use ui::{
         surface::CanvasRoot,
     },
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
-    style::{FontFamilyRole, LayoutStyle},
+    style::{FontFamilyRole, LayoutStyle, VisualStyle},
     theme::{ControlSize, MarketColorScheme, Theme, ThemeConfig},
     tree::ScrollAxes,
 };
@@ -1210,6 +1210,146 @@ fn badge_leading_icon_mount_and_in_place_updates() {
         assert_eq!(mono_style1.family_role, FontFamilyRole::Mono);
         assert_eq!(mono_style1.font_weight, 500);
         assert_eq!(mono_style1.color, p.info);
+    }
+}
+
+#[test]
+fn badge_truncate_ellipsis_and_conditional_tooltip() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "badge_truncate",
+            LogicalSize::new(px(320.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let (short_badge, mut long_badge, sibling_node) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let canvas = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = ctx.mount_box(
+            canvas,
+            LayoutStyle::default()
+                .column()
+                .width(px(220.0))
+                .gap(px(0.0), px(8.0)),
+            VisualStyle::default(),
+        );
+        let row_short = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .gap(px(4.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        let short_badge = Badge::new("圣诞节休市")
+            .tone(BadgeTone::Warning)
+            .truncate(true)
+            .mount(&mut ctx, row_short);
+
+        let row_long = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(px(8.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        let long_badge = Badge::new("Special Hours · Pre-Holiday Overnight Closed")
+            .tone(BadgeTone::Info)
+            .truncate(true)
+            .mount(&mut ctx, row_long);
+        let sibling_node = ctx.mount_box(
+            row_long,
+            LayoutStyle::default()
+                .size(px(80.0), px(16.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        (short_badge, long_badge, sibling_node)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let (short_center, long_center) = {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.tooltip(short_badge.root()), None);
+        assert_eq!(
+            w.tooltip(long_badge.root()),
+            Some("Special Hours · Pre-Holiday Overnight Closed")
+        );
+        let long_rect = w.node_rect(long_badge.root()).expect("long rect");
+        let sib_rect = w.node_rect(sibling_node).expect("sib rect");
+        assert!(long_rect.origin.x.0 + long_rect.size.width.0 <= sib_rect.origin.x.0 + 0.5);
+        assert!(long_rect.size.width.0 <= 135.0);
+        (
+            w.node_rect(short_badge.root())
+                .expect("short rect")
+                .center(),
+            long_rect.center(),
+        )
+    };
+
+    let _ = app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: short_center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 600.0).expect("hover short");
+    assert!(app.window(wid).expect("w").active_tooltip().is_none());
+
+    let _ = app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: long_center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 600.0).expect("hover long");
+    {
+        let w = app.window(wid).expect("w");
+        let (anchor, _) = w.active_tooltip().expect("truncated tooltip visible");
+        assert_eq!(anchor, long_badge.root());
+        let tip_lbl = w.active_tooltip_label().expect("tip label");
+        assert_eq!(
+            w.text(tip_lbl),
+            Some("Special Hours · Pre-Holiday Overnight Closed")
+        );
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        long_badge.set_content(w, "Holiday", BadgeTone::Danger, &theme);
+    }
+    let _ = app.step_window(wid, 16.0).expect("shrink to fit");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.tooltip(long_badge.root()), None);
+        assert!(w.active_tooltip().is_none());
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        long_badge.set_content(
+            w,
+            "Halted · Emergency Market Wide Circuit Breaker Triggered",
+            BadgeTone::Danger,
+            &theme,
+        );
+    }
+    let _ = app.step_window(wid, 16.0).expect("grow to truncate");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(
+            w.tooltip(long_badge.root()),
+            Some("Halted · Emergency Market Wide Circuit Breaker Triggered")
+        );
     }
 }
 
