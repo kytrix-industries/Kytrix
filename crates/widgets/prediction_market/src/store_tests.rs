@@ -180,7 +180,7 @@ fn series_store_color_slots_are_deterministic_and_support_3plus_legs() {
     );
     assert_eq!(
         store.missing_legs(store.detail_visible_legs(), PredictionRange::Day1),
-        vec![leg1_no.clone()]
+        vec![leg1_no]
     );
     store.ingest_live(
         PredictionRange::Day1,

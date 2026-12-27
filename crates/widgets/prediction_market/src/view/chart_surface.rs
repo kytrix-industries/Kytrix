@@ -38,7 +38,7 @@ use crate::{
     },
 };
 
-const LEGEND_BAR_H_PX: f32 = 26.0;
+const LEGEND_BAR_H_PX: f32 = 24.0;
 const RIGHT_AXIS_W_PX: f32 = 54.0;
 const LEFT_AXIS_W_PX: f32 = 46.0;
 const X_AXIS_H_PX: f32 = 22.0;
@@ -1085,9 +1085,18 @@ impl ChartSurface {
 
         let right_ts = axis_tick_ts(theme, theme.palette.text_secondary, TextAlign::Start);
         let max_y = (canvas_h - Y_TICK_H_PX).max(0.0);
+        let mut last_placed_ry: Option<f32> = None;
         for i in 0..MAX_Y_TICKS {
-            if let Some(tick) = scene.y_ticks.get(i) {
+            let show_tick = scene.y_ticks.get(i).and_then(|tick| {
                 let ty = clamp_f32(tick.y - Y_TICK_H_PX * 0.5, 0.0, max_y).round();
+                if last_placed_ry.is_some_and(|prev| (ty - prev).abs() < Y_TICK_H_PX + 2.0) {
+                    None
+                } else {
+                    last_placed_ry = Some(ty);
+                    Some((tick, ty))
+                }
+            });
+            if let Some((tick, ty)) = show_tick {
                 self.right_y_ticks[i].sync_styled(window, tick.label.clone(), right_ts.clone());
                 if !self.right_y_shown[i] || (self.right_y_last_y[i] - ty).abs() > 0.25 {
                     self.right_y_last_y[i] = ty;
@@ -1183,9 +1192,18 @@ impl ChartSurface {
         let max_y = (canvas_h - Y_TICK_H_PX).max(0.0);
 
         let left_ts = axis_tick_ts(theme, theme.palette.text_secondary, TextAlign::End);
+        let mut last_placed_ly: Option<f32> = None;
         for i in 0..MAX_Y_TICKS {
-            if let Some(tick) = scene.left_y_ticks.get(i) {
+            let show_tick = scene.left_y_ticks.get(i).and_then(|tick| {
                 let ty = clamp_f32(tick.y - Y_TICK_H_PX * 0.5, 0.0, max_y).round();
+                if last_placed_ly.is_some_and(|prev| (ty - prev).abs() < Y_TICK_H_PX + 2.0) {
+                    None
+                } else {
+                    last_placed_ly = Some(ty);
+                    Some((tick, ty))
+                }
+            });
+            if let Some((tick, ty)) = show_tick {
                 self.left_y_ticks[i].sync_styled(window, tick.label.clone(), left_ts.clone());
                 if !self.left_y_shown[i] || (self.left_y_last_y[i] - ty).abs() > 0.25 {
                     self.left_y_last_y[i] = ty;
@@ -1211,9 +1229,18 @@ impl ChartSurface {
         }
 
         let right_ts = axis_tick_ts(theme, theme.palette.text_secondary, TextAlign::Start);
+        let mut last_placed_ry: Option<f32> = None;
         for i in 0..MAX_Y_TICKS {
-            if let Some(tick) = scene.right_y_ticks.get(i) {
+            let show_tick = scene.right_y_ticks.get(i).and_then(|tick| {
                 let ty = clamp_f32(tick.y - Y_TICK_H_PX * 0.5, 0.0, max_y).round();
+                if last_placed_ry.is_some_and(|prev| (ty - prev).abs() < Y_TICK_H_PX + 2.0) {
+                    None
+                } else {
+                    last_placed_ry = Some(ty);
+                    Some((tick, ty))
+                }
+            });
+            if let Some((tick, ty)) = show_tick {
                 self.right_y_ticks[i].sync_styled(window, tick.label.clone(), right_ts.clone());
                 if !self.right_y_shown[i] || (self.right_y_last_y[i] - ty).abs() > 0.25 {
                     self.right_y_last_y[i] = ty;

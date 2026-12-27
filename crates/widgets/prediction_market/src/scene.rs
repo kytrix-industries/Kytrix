@@ -157,13 +157,22 @@ impl YScaleTransform {
     }
 
     pub fn generate_ticks(&self, plot: PlotRect, unit: OddsUnit) -> Vec<AxisTick> {
+        const MIN_Y_TICK_GAP_PX: f32 = 22.0;
         if !(plot.height.is_finite() && plot.height > 12.0) {
             return Vec::new();
         }
         match self.scale {
             ChartScale::ZeroToHundred => {
-                const LEVELS: [f64; 5] = [0.0, 0.25, 0.50, 0.75, 1.0];
-                LEVELS
+                let levels: &[f64] = if plot.height >= 4.0 * MIN_Y_TICK_GAP_PX {
+                    &[0.0, 0.25, 0.50, 0.75, 1.0]
+                } else if plot.height >= 2.0 * MIN_Y_TICK_GAP_PX {
+                    &[0.0, 0.50, 1.0]
+                } else if plot.height >= MIN_Y_TICK_GAP_PX {
+                    &[0.0, 1.0]
+                } else {
+                    &[0.50]
+                };
+                levels
                     .iter()
                     .map(|&p| AxisTick {
                         y: self.prob_to_y(p, plot),
@@ -172,18 +181,35 @@ impl YScaleTransform {
                     .collect()
             }
             ChartScale::Auto => {
-                let nice = compute_nice_scale(self.lo * 100.0, self.hi * 100.0, 5);
-                nice.ticks
-                    .into_iter()
-                    .map(|pct| pct * 0.01)
-                    .filter(|&p| {
-                        p >= self.lo - 1e-6 && p <= self.hi + 1e-6 && (0.0..=1.0).contains(&p)
-                    })
-                    .map(|p| AxisTick {
-                        y: self.prob_to_y(p, plot),
+                let target_ticks = ((plot.height / 28.0).floor() as usize).clamp(2, 5);
+                let nice = compute_nice_scale(self.lo * 100.0, self.hi * 100.0, target_ticks);
+                let mut out = Vec::with_capacity(nice.ticks.len());
+                let mut last_y: Option<f32> = None;
+                for pct in nice.ticks {
+                    let p = pct * 0.01;
+                    if p < self.lo - 1e-6 || p > self.hi + 1e-6 || !(0.0..=1.0).contains(&p) {
+                        continue;
+                    }
+                    let y = self.prob_to_y(p, plot);
+                    if let Some(prev_y) = last_y
+                        && (prev_y - y).abs() < MIN_Y_TICK_GAP_PX
+                    {
+                        continue;
+                    }
+                    last_y = Some(y);
+                    out.push(AxisTick {
+                        y,
                         label: format_odds_axis(p, unit),
-                    })
-                    .collect()
+                    });
+                }
+                if out.is_empty() {
+                    let mid_p = clamp_f64(0.5 * (self.lo + self.hi), 0.0, 1.0);
+                    out.push(AxisTick {
+                        y: self.prob_to_y(mid_p, plot),
+                        label: format_odds_axis(mid_p, unit),
+                    });
+                }
+                out
             }
             ChartScale::Logit => {
                 const CANDIDATES: [f64; 13] = [
@@ -198,7 +224,7 @@ impl YScaleTransform {
                     }
                     let y = self.prob_to_y(p, plot);
                     if let Some(prev_y) = last_y
-                        && (prev_y - y).abs() < 22.0
+                        && (prev_y - y).abs() < MIN_Y_TICK_GAP_PX
                     {
                         continue;
                     }

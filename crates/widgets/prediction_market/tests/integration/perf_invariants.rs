@@ -14,15 +14,17 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     event::{InputKind, KeyCode, Modifiers, PointerButton},
+    headless::node_effective_screen_rect,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
 };
 use widget::{
-    headless::assertions::{BarAnchor, assert_edge_anchored_bar},
+    headless::assertions::{BarAnchor, assert_edge_anchored_bar, find_node_by_a11y},
     instrument_tabs::{InstrumentTabEntry, InstrumentTabsConfig},
 };
 use widget_prediction_market::{
     clock::ManualPredictionClock,
-    config::{PredictionMarketTabConfig, SubPanelTab, WidgetMode},
+    config::{DetailTab, PredictionMarketTabConfig, PrimarySubpanelTab, SubPanelDock, WidgetMode},
+    viewport::DetailHostMode,
     widget::PredictionMarketWidget,
 };
 
@@ -66,7 +68,8 @@ fn seed_scanner_fixture(hub: &MockPredictionHub) {
 }
 
 fn spawn_monitor_6_curves(
-    sub_tab: SubPanelTab,
+    primary: PrimarySubpanelTab,
+    detail_init: Option<(&str, DetailTab)>,
     extra_outcomes: usize,
 ) -> (
     Arc<MockPredictionHub>,
@@ -102,13 +105,19 @@ fn spawn_monitor_6_curves(
         .iter()
         .filter_map(|m| m.default_leg.clone())
         .collect();
+    let all_legs: Vec<PredictionLegRef> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
     hub.set_event_detail(detail);
-    let all_series = make_series_for_range(&legs, PredictionRange::All, 96, BASE_NOW_MS, false);
-    let h1_series = make_series_for_range(&legs, PredictionRange::Hour1, 30, BASE_NOW_MS, false);
+    let all_series = make_series_for_range(&all_legs, PredictionRange::All, 96, BASE_NOW_MS, false);
+    let h1_series =
+        make_series_for_range(&all_legs, PredictionRange::Hour1, 30, BASE_NOW_MS, false);
     hub.set_series_default(ev.clone(), all_series.clone());
     hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(all_series));
     hub.set_series_for_range(ev.clone(), PredictionRange::Hour1, Ok(h1_series));
-    for l in &legs {
+    for l in &all_legs {
         hub.set_book(
             l.clone(),
             Ok(make_book(l.clone(), 48, Decimal::new(1, 2), BASE_NOW_MS)),
@@ -117,6 +126,10 @@ fn spawn_monitor_6_curves(
     }
 
     let pinned: Vec<SmolStr> = (0..6).map(|i| format_smolstr!("m-{i:02}")).collect();
+    let (detail_market_id, detail_tab) = match detail_init {
+        Some((mid, dt)) => (Some(SmolStr::new(mid)), dt),
+        None => (None, DetailTab::YesNoChart),
+    };
     let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
     let audio = make_test_audio();
     let cfg = InstrumentTabsConfig::single_with_config(
@@ -124,7 +137,9 @@ fn spawn_monitor_6_curves(
         PredictionMarketTabConfig {
             mode: WidgetMode::Monitor,
             event: Some(ev),
-            subpanel_tab: sub_tab,
+            primary_tab: primary,
+            detail_market_id,
+            detail_tab,
             pinned_market_ids: pinned,
             whale_sound_enabled: true,
             ..PredictionMarketTabConfig::default()
@@ -332,7 +347,7 @@ fn inv_05_scanner_30s_poll_steady_zero_churn_zero_layout() {
 
 #[test]
 fn inv_06_scanner_hidden_zero_background_poll() {
-    let (hub, clock, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (hub, clock, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let rpcs0 = hub.rpc_counts().events;
     clock.advance_secs(90);
     h.pump_frames(10, 16.6);
@@ -344,16 +359,16 @@ fn inv_07_monitor_draw_calls_bounded_all_modes() {
     let hub = MockPredictionHub::new();
     let detail = make_threshold_ladder_event("ev-dc-all", BASE_NOW_MS);
     let ev = detail.event.clone();
-    let legs: Vec<_> = detail
+    let all_legs: Vec<_> = detail
         .markets
         .iter()
-        .filter_map(|m| m.default_leg.clone())
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
         .collect();
     hub.set_event_detail(detail);
-    let series = make_series_for_range(&legs, PredictionRange::All, 64, BASE_NOW_MS, false);
+    let series = make_series_for_range(&all_legs, PredictionRange::All, 64, BASE_NOW_MS, false);
     hub.set_series_default(ev.clone(), series.clone());
     hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
-    for l in &legs {
+    for l in &all_legs {
         hub.set_book(
             l.clone(),
             Ok(make_book(l.clone(), 24, Decimal::new(1, 2), BASE_NOW_MS)),
@@ -378,13 +393,37 @@ fn inv_07_monitor_draw_calls_bounded_all_modes() {
     );
     wait_monitor_ready(&mut h);
 
-    for label in ["Outcomes", "Order Book", "Depth", "Trades", "Rules"] {
+    let (_, row0) = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.outcomes())
+        .and_then(|o| o.first_bar_and_row())
+        .expect("outcome row 0");
+    let r0 = h.visual_rect_of(row0);
+    h.click(
+        r0.origin.x.0 + r0.size.width.0 * 0.5,
+        r0.origin.y.0 + r0.size.height.0 * 0.5,
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+    });
+    h.pump_until_idle(25);
+
+    for (label, max_dc) in [
+        ("Yes/No Chart", 80usize),
+        ("Order Book", 72),
+        ("Depth", 72),
+        ("Trades", 72),
+        ("Rules", 72),
+        ("Outcomes", 72),
+    ] {
         h.click_text(label);
         h.pump_until_idle(25);
         let dc = h.window().last_render_stats().draw_calls;
         assert!(
-            dc > 0 && dc <= 72,
-            "draw_calls={dc} out of (0, 72] on sub-tab {label}"
+            dc > 0 && dc <= max_dc,
+            "draw_calls={dc} out of (0, {max_dc}] on tab {label}"
         );
     }
     h.click_text("Distribution");
@@ -398,7 +437,7 @@ fn inv_07_monitor_draw_calls_bounded_all_modes() {
 
 #[test]
 fn inv_08_monitor_idle_60_frames_zero_redraw() {
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (_, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let nodes0 = h.dom_nodes().len();
     for i in 0..60 {
         let out = h.pump_frame(16.6);
@@ -410,7 +449,7 @@ fn inv_08_monitor_idle_60_frames_zero_redraw() {
 
 #[test]
 fn inv_09_chart_hover_sweep_zero_base_rebuild_zero_layout_zero_churn() {
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (_, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let plot_r = h.rect_of(
         pm_widget(&h, &h.primary_pane)
             .chart_surface()
@@ -454,7 +493,7 @@ fn inv_09_chart_hover_sweep_zero_base_rebuild_zero_layout_zero_churn() {
 
 #[test]
 fn inv_10_chart_hover_subpixel_same_index_noop() {
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (_, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let plot_r = h.rect_of(
         pm_widget(&h, &h.primary_pane)
             .chart_surface()
@@ -486,7 +525,7 @@ fn inv_10_chart_hover_subpixel_same_index_noop() {
 
 #[test]
 fn inv_11_chart_hover_y_follow_motion_only_zero_batch_rebuild() {
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (_, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let (plot_r, ch_h) = {
         let cs = pm_widget(&h, &h.primary_pane)
             .chart_surface()
@@ -527,7 +566,7 @@ fn inv_11_chart_hover_y_follow_motion_only_zero_batch_rebuild() {
 
 #[test]
 fn inv_12_chart_hover_exit_zero_layout_zero_churn() {
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (_, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let plot_r = h.rect_of(
         pm_widget(&h, &h.primary_pane)
             .chart_surface()
@@ -566,7 +605,7 @@ fn inv_12_chart_hover_exit_zero_layout_zero_churn() {
 
 #[test]
 fn inv_13_chart_pan_zoom_reset_zero_churn_zero_rpc() {
-    let (hub, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (hub, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let (plot_r, xaxis_r) = {
         let cs = pm_widget(&h, &h.primary_pane)
             .chart_surface()
@@ -619,7 +658,7 @@ fn inv_13_chart_pan_zoom_reset_zero_churn_zero_rpc() {
 
 #[test]
 fn inv_14_chart_shift_drag_ruler_zero_base_rebuild_zero_churn() {
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (_, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let plot_r = h.rect_of(
         pm_widget(&h, &h.primary_pane)
             .chart_surface()
@@ -687,7 +726,7 @@ fn inv_14_chart_shift_drag_ruler_zero_base_rebuild_zero_churn() {
 
 #[test]
 fn inv_15_chart_live_series_tick_zero_churn_zero_layout_tabular() {
-    let (hub, _, legs, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (hub, _, legs, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     h.pump_until(Duration::from_secs(3), |_| hub.active_series_streams() >= 1);
     h.pump_until_idle(20);
 
@@ -718,7 +757,7 @@ fn inv_15_chart_live_series_tick_zero_churn_zero_layout_tabular() {
 
 #[test]
 fn inv_16_legend_hover_highlight_zero_series_clone_zero_churn() {
-    let (hub, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (hub, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let chips = pm_widget(&h, &h.primary_pane)
         .chart_surface()
         .expect("chart")
@@ -743,7 +782,7 @@ fn inv_16_legend_hover_highlight_zero_series_clone_zero_churn() {
 
 #[test]
 fn inv_17_range_cache_hit_zero_rpc_and_strict_window_isolation() {
-    let (hub, _, legs, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (hub, _, legs, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let all_bounds = pm_widget(&h, &h.primary_pane)
         .series()
         .get(&legs[0], PredictionRange::All)
@@ -784,7 +823,11 @@ fn inv_17_range_cache_hit_zero_rpc_and_strict_window_isolation() {
 
 #[test]
 fn inv_18_book_live_delta_zero_layout_zero_churn_zero_toolbar_rebuild() {
-    let (hub, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Book, 6);
+    let (hub, _, _, mut h) = spawn_monitor_6_curves(
+        PrimarySubpanelTab::Outcomes,
+        Some(("m-00", DetailTab::Book)),
+        6,
+    );
     h.pump_until(Duration::from_secs(3), |harness| {
         !pm_widget(harness, &harness.primary_pane)
             .book_snapshot()
@@ -819,7 +862,11 @@ fn inv_18_book_live_delta_zero_layout_zero_churn_zero_toolbar_rebuild() {
 
 #[test]
 fn inv_19_book_depth_bar_anim_motion_only_and_edge_anchored() {
-    let (hub, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Book, 6);
+    let (hub, _, _, mut h) = spawn_monitor_6_curves(
+        PrimarySubpanelTab::Outcomes,
+        Some(("m-00", DetailTab::Book)),
+        6,
+    );
     h.pump_until(Duration::from_secs(3), |harness| {
         !pm_widget(harness, &harness.primary_pane)
             .book_snapshot()
@@ -884,7 +931,12 @@ fn inv_19_book_depth_bar_anim_motion_only_and_edge_anchored() {
 
 #[test]
 fn inv_20_book_hover_vwap_card_and_projection_zero_layout_zero_churn() {
-    let (hub, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Book, 6);
+    let (hub, _, _, _, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Right,
+        0.45,
+        LogicalSize::new(px(1200.0), px(700.0)),
+        Some(("m-00", DetailTab::Book)),
+    );
     h.pump_until(Duration::from_secs(3), |harness| {
         !pm_widget(harness, &harness.primary_pane)
             .book_snapshot()
@@ -946,7 +998,11 @@ fn inv_20_book_hover_vwap_card_and_projection_zero_layout_zero_churn() {
 
 #[test]
 fn inv_21_book_wheel_scroll_zero_node_churn() {
-    let (hub, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Book, 6);
+    let (hub, _, _, mut h) = spawn_monitor_6_curves(
+        PrimarySubpanelTab::Outcomes,
+        Some(("m-00", DetailTab::Book)),
+        6,
+    );
     h.pump_until(Duration::from_secs(3), |harness| {
         pm_widget(harness, &harness.primary_pane)
             .book_snapshot()
@@ -980,7 +1036,11 @@ fn inv_21_book_wheel_scroll_zero_node_churn() {
 
 #[test]
 fn inv_22_depth_live_tick_zero_layout_zero_churn() {
-    let (hub, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Depth, 6);
+    let (hub, _, _, mut h) = spawn_monitor_6_curves(
+        PrimarySubpanelTab::Outcomes,
+        Some(("m-00", DetailTab::Depth)),
+        6,
+    );
     h.pump_until(Duration::from_secs(3), |harness| {
         !pm_widget(harness, &harness.primary_pane)
             .book_snapshot()
@@ -1015,7 +1075,11 @@ fn inv_22_depth_live_tick_zero_layout_zero_churn() {
 
 #[test]
 fn inv_23_trades_burst_64_zero_churn_ring_capped_500() {
-    let (hub, clock, legs, mut h) = spawn_monitor_6_curves(SubPanelTab::Trades, 6);
+    let (hub, clock, legs, mut h) = spawn_monitor_6_curves(
+        PrimarySubpanelTab::Outcomes,
+        Some(("m-00", DetailTab::Trades)),
+        6,
+    );
     h.pump_until(Duration::from_secs(3), |harness| {
         !pm_widget(harness, &harness.primary_pane)
             .trades()
@@ -1058,7 +1122,7 @@ fn inv_23_trades_burst_64_zero_churn_ring_capped_500() {
 
 #[test]
 fn inv_24_outcomes_sort_and_scroll_zero_node_churn() {
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 64);
+    let (_, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 64);
     let nodes0 = h.dom_nodes().len();
     let tb0 = pm_widget(&h, &h.primary_pane).toolbar_rebuilds();
 
@@ -1089,10 +1153,22 @@ fn inv_24_outcomes_sort_and_scroll_zero_node_churn() {
 #[test]
 fn inv_25_subtab_roundtrip_and_dock_toggle_zero_mount_churn() {
     let mounts_before = PredictionMarketWidget::telemetry().subpanel_mounts;
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let det_mounts_before = PredictionMarketWidget::telemetry().detail_panel_mounts;
+    let (_, _, _, mut h) = spawn_monitor_6_curves(
+        PrimarySubpanelTab::Outcomes,
+        Some(("m-00", DetailTab::YesNoChart)),
+        6,
+    );
     let tb0 = pm_widget(&h, &h.primary_pane).toolbar_rebuilds();
 
-    for tab in ["Order Book", "Depth", "Trades", "Rules", "Outcomes"] {
+    for tab in [
+        "Order Book",
+        "Depth",
+        "Trades",
+        "Yes/No Chart",
+        "Rules",
+        "Outcomes",
+    ] {
         h.click_text(tab);
         h.pump_until_idle(20);
     }
@@ -1101,14 +1177,25 @@ fn inv_25_subtab_roundtrip_and_dock_toggle_zero_mount_churn() {
         pm_widget(&h, &h.primary_pane).subpanel_mounts() - mounts_before,
         1
     );
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_panel_mounts() - det_mounts_before,
+        1
+    );
 
-    for tab in ["Order Book", "Depth", "Trades", "Rules", "Outcomes"] {
+    for tab in [
+        "Order Book",
+        "Depth",
+        "Trades",
+        "Yes/No Chart",
+        "Rules",
+        "Outcomes",
+    ] {
         h.click_text(tab);
         h.pump_until_idle(20);
     }
-    h.click_a11y(accesskit::Role::Button, "Dock bottom");
+    h.click_a11y(accesskit::Role::RadioButton, "Top-bottom split");
     h.pump_until_idle(20);
-    h.click_a11y(accesskit::Role::Button, "Dock right");
+    h.click_a11y(accesskit::Role::RadioButton, "Side-by-side split");
     h.pump_until_idle(20);
     h.click_a11y(accesskit::Role::Button, "Collapse sub-panel");
     h.pump_until_idle(20);
@@ -1119,13 +1206,17 @@ fn inv_25_subtab_roundtrip_and_dock_toggle_zero_mount_churn() {
         pm_widget(&h, &h.primary_pane).subpanel_mounts() - mounts_before,
         1
     );
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_panel_mounts() - det_mounts_before,
+        1
+    );
     assert_eq!(pm_widget(&h, &h.primary_pane).toolbar_rebuilds() - tb0, 0);
     assert_eq!(h.dom_nodes().len(), nodes_after_warm);
 }
 
 #[test]
 fn inv_26_responsive_resize_sweep_zero_churn_and_text_integrity() {
-    let (_, _, _, mut h) = spawn_monitor_6_curves(SubPanelTab::Outcomes, 6);
+    let (_, _, _, mut h) = spawn_monitor_6_curves(PrimarySubpanelTab::Outcomes, None, 6);
     let nodes0 = h.dom_nodes().len();
     let tb0 = pm_widget(&h, &h.primary_pane).toolbar_rebuilds();
 
@@ -1170,12 +1261,20 @@ fn inv_27_warm_tab_switch_zero_refetch_preserves_state() {
     );
     let ev_a = detail_a.event.clone();
     let ev_b = detail_b.event.clone();
-    let leg_a = detail_a.markets[0].default_leg.clone().unwrap();
-    let leg_b = detail_b.markets[0].default_leg.clone().unwrap();
+    let legs_a: Vec<PredictionLegRef> = detail_a
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    let legs_b: Vec<PredictionLegRef> = detail_b
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
     hub.set_event_detail(detail_a);
     hub.set_event_detail(detail_b);
-    let sa = make_series_for_range(&[leg_a], PredictionRange::All, 64, BASE_NOW_MS, false);
-    let sb = make_series_for_range(&[leg_b], PredictionRange::All, 64, BASE_NOW_MS, false);
+    let sa = make_series_for_range(&legs_a, PredictionRange::All, 64, BASE_NOW_MS, false);
+    let sb = make_series_for_range(&legs_b, PredictionRange::All, 64, BASE_NOW_MS, false);
     hub.set_series_default(ev_a.clone(), sa.clone());
     hub.set_series_for_range(ev_a.clone(), PredictionRange::All, Ok(sa));
     hub.set_series_default(ev_b.clone(), sb.clone());
@@ -1322,4 +1421,647 @@ fn inv_28_chart_mode_trend_distribution_toggle_zero_churn_zero_rpc() {
     assert_eq!(hub.rpc_counts().series - rpcs0, 0);
     assert_eq!(pm_widget(&h, &h.primary_pane).toolbar_rebuilds() - tb0, 0);
     assert_eq!(h.dom_nodes().len(), nodes0);
+}
+
+fn find_switch_in_row(window: &ui::app::Window, label: &str) -> ui::headless::DomDumpNode {
+    let nodes = ui::headless::dump_dom_nodes(window);
+    let lbl = nodes
+        .iter()
+        .find(|n| n.visible && n.text.as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("no visible setting row label {label:?}"));
+    let left_id = lbl.parent.expect("label parent");
+    let row_id = window.parent(left_id).expect("setting row");
+    nodes
+        .into_iter()
+        .find(|n| {
+            if !n.visible || n.a11y_role != Some(accesskit::Role::Switch) {
+                return false;
+            }
+            let mut cur = Some(n.id);
+            while let Some(c) = cur {
+                if c == row_id {
+                    return true;
+                }
+                cur = window.parent(c);
+            }
+            false
+        })
+        .unwrap_or_else(|| panic!("no switch in setting row {label:?}"))
+}
+
+fn spawn_dual_chart_monitor(
+    dock: SubPanelDock,
+    split_ratio: f32,
+    size: LogicalSize,
+    detail_init: Option<(&str, DetailTab)>,
+) -> (
+    Arc<MockPredictionHub>,
+    Arc<ManualPredictionClock>,
+    Vec<PredictionLegRef>,
+    PredictionLegRef,
+    widget::headless::harness::WidgetHarness,
+) {
+    let hub = MockPredictionHub::new();
+    let specs = [
+        ("m-00", "Outcome 00", 0.45, "macro"),
+        ("m-01", "Outcome 01", 0.28, "macro"),
+        ("m-02", "Outcome 02", 0.16, "macro"),
+        ("m-03", "Outcome 03", 0.11, "macro"),
+        ("m-04", "Outcome 04", 0.06, "macro"),
+        ("m-05", "Outcome 05", 0.04, "macro"),
+    ];
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-dual-inv",
+        "Dual Chart Invariant Event",
+        &specs,
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let primary_legs: Vec<PredictionLegRef> = detail
+        .markets
+        .iter()
+        .filter_map(|m| m.default_leg.clone())
+        .collect();
+    let detail_no_leg = detail.markets[0].legs[1].leg.clone();
+    let all_legs: Vec<PredictionLegRef> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    hub.set_event_detail(detail);
+    let all_series = make_series_for_range(&all_legs, PredictionRange::All, 96, BASE_NOW_MS, false);
+    hub.set_series_default(ev.clone(), all_series.clone());
+    hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(all_series));
+    for l in &all_legs {
+        hub.set_book(
+            l.clone(),
+            Ok(make_book(l.clone(), 32, Decimal::new(1, 2), BASE_NOW_MS)),
+        );
+        hub.set_trades(l.clone(), Ok(make_trades(l, 24, BASE_NOW_MS, 8)));
+    }
+
+    let pinned: Vec<SmolStr> = specs.iter().take(4).map(|s| SmolStr::new(s.0)).collect();
+    let (detail_market_id, detail_tab) = match detail_init {
+        Some((mid, dt)) => (Some(SmolStr::new(mid)), dt),
+        None => (None, DetailTab::YesNoChart),
+    };
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: dock,
+                split_ratio,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id,
+                detail_tab,
+                pinned_market_ids: pinned,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        None,
+        None,
+        size,
+    );
+    wait_monitor_ready(&mut h);
+    if detail_init.is_some_and(|(_, dt)| dt == DetailTab::YesNoChart) {
+        h.pump_until(Duration::from_secs(3), |harness| {
+            pm_widget(harness, &harness.primary_pane)
+                .detail_viewport()
+                .has_data
+        });
+        h.pump_until_idle(25);
+    }
+    (hub, clock, primary_legs, detail_no_leg, h)
+}
+
+#[test]
+fn inv_29_dual_chart_concurrent_live_tick_zero_churn_zero_layout() {
+    let (hub, _, primary_legs, detail_no_leg, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Bottom,
+        0.55,
+        LogicalSize::new(px(1200.0), px(720.0)),
+        Some(("m-00", DetailTab::YesNoChart)),
+    );
+    h.pump_until(Duration::from_secs(3), |_| hub.active_series_streams() >= 1);
+    h.pump_until_idle(25);
+
+    let nodes0 = h.dom_nodes().len();
+    let tb0 = pm_widget(&h, &h.primary_pane).toolbar_rebuilds();
+    let sub0 = pm_widget(&h, &h.primary_pane).subpanel_mounts();
+    let det0 = pm_widget(&h, &h.primary_pane).detail_panel_mounts();
+    let main_len0 = pm_widget(&h, &h.primary_pane)
+        .series()
+        .get(&primary_legs[1], PredictionRange::All)
+        .map_or(0, |b| b.len());
+    let det_len0 = pm_widget(&h, &h.primary_pane)
+        .series()
+        .get(&detail_no_leg, PredictionRange::All)
+        .map_or(0, |b| b.len());
+
+    for i in 1..=24i64 {
+        let mut batch: Vec<PredictionSeries> = primary_legs[..4]
+            .iter()
+            .enumerate()
+            .map(|(k, l)| PredictionSeries {
+                leg: l.clone(),
+                points: vec![PredictionPricePoint {
+                    timestamp: ts(BASE_NOW_MS + i * 60_000),
+                    probability: dec(0.451 - (k as f64) * 0.08 + ((i % 7) as f64) * 0.001),
+                }],
+                candles: Vec::new(),
+            })
+            .collect();
+        batch.push(PredictionSeries {
+            leg: detail_no_leg.clone(),
+            points: vec![PredictionPricePoint {
+                timestamp: ts(BASE_NOW_MS + i * 60_000),
+                probability: dec(0.549 - ((i % 7) as f64) * 0.001),
+            }],
+            candles: Vec::new(),
+        });
+        hub.push_series_live(batch);
+        std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout, "dual live tick {i} triggered layout");
+        assert_eq!(h.dom_nodes().len(), nodes0);
+    }
+
+    h.pump_until(Duration::from_secs(2), |harness| {
+        let s = pm_widget(harness, &harness.primary_pane).series();
+        s.get(&primary_legs[1], PredictionRange::All)
+            .is_some_and(|b| b.len() > main_len0)
+            && s.get(&detail_no_leg, PredictionRange::All)
+                .is_some_and(|b| b.len() > det_len0)
+    });
+    assert_eq!(pm_widget(&h, &h.primary_pane).toolbar_rebuilds() - tb0, 0);
+    assert_eq!(pm_widget(&h, &h.primary_pane).subpanel_mounts() - sub0, 0);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_panel_mounts() - det0,
+        0
+    );
+    assert_eq!(h.dom_nodes().len(), nodes0);
+}
+
+#[test]
+fn inv_30_dual_chart_hover_surface_isolation_and_detail_y_motion_only() {
+    let (_, _, _, _, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Bottom,
+        0.55,
+        LogicalSize::new(px(1200.0), px(720.0)),
+        Some(("m-00", DetailTab::YesNoChart)),
+    );
+    let (main_r, det_r, det_ch_h) = {
+        let w = pm_widget(&h, &h.primary_pane);
+        let mc = w.chart_surface().expect("main chart");
+        let dc = w.detail_chart_surface().expect("detail chart");
+        (
+            h.rect_of(mc.plot_host()),
+            h.rect_of(dc.plot_host()),
+            dc.crosshair_h(),
+        )
+    };
+
+    h.hover(
+        main_r.origin.x.0 + main_r.size.width.0 * 0.2,
+        main_r.origin.y.0 + main_r.size.height.0 * 0.5,
+    );
+    h.pump_until_idle(20);
+    let nodes0 = h.dom_nodes().len();
+    let det_base0 = pm_widget(&h, &h.primary_pane).detail_base_chart_builds();
+    let det_hu0 = pm_widget(&h, &h.primary_pane).detail_hover_updates();
+
+    for i in 0..20 {
+        let frac = 0.15 + (i as f32 / 20.0) * 0.70;
+        let x = main_r.origin.x.0 + main_r.size.width.0 * frac;
+        let y = main_r.origin.y.0 + main_r.size.height.0 * 0.45;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout, "main hover sweep {i} triggered layout");
+        assert_eq!(h.dom_nodes().len(), nodes0);
+    }
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_base_chart_builds() - det_base0,
+        0
+    );
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_hover_updates() - det_hu0,
+        0
+    );
+
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(20);
+    h.hover(
+        det_r.origin.x.0 + det_r.size.width.0 * 0.2,
+        det_r.origin.y.0 + det_r.size.height.0 * 0.5,
+    );
+    h.pump_until_idle(20);
+
+    let main_base0 = pm_widget(&h, &h.primary_pane).base_chart_builds();
+    let main_hu0 = pm_widget(&h, &h.primary_pane).hover_updates();
+    for i in 0..20 {
+        let frac = 0.15 + (i as f32 / 20.0) * 0.70;
+        let x = det_r.origin.x.0 + det_r.size.width.0 * frac;
+        let y = det_r.origin.y.0 + det_r.size.height.0 * 0.45;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(!out.did_layout, "detail hover sweep {i} triggered layout");
+        assert_eq!(h.dom_nodes().len(), nodes0);
+    }
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).base_chart_builds() - main_base0,
+        0
+    );
+    assert_eq!(pm_widget(&h, &h.primary_pane).hover_updates() - main_hu0, 0);
+
+    let dx = det_r.origin.x.0 + det_r.size.width.0 * 0.5;
+    let dy1 = det_r.origin.y.0 + det_r.size.height.0 * 0.28;
+    h.hover(dx, dy1);
+    h.pump_until_idle(20);
+    let ty_before = h.window().node_motion(det_ch_h).translate.y;
+    let br0 = h.headless.batch_rebuilds(h.win);
+    let det_base1 = pm_widget(&h, &h.primary_pane).detail_base_chart_builds();
+
+    let dy2 = det_r.origin.y.0 + det_r.size.height.0 * 0.74;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(dx), px(dy2)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let out = h.pump_frame(16.6);
+    assert!(!out.did_layout && !out.did_paint && out.motion_only_update);
+    assert_eq!(h.headless.batch_rebuilds(h.win) - br0, 0);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_base_chart_builds() - det_base1,
+        0
+    );
+    let ty_after = h.window().node_motion(det_ch_h).translate.y;
+    assert!((ty_after - ty_before).abs() > 10.0);
+}
+
+#[test]
+fn inv_31_detail_panel_tier_resize_transitions_zero_mount_churn() {
+    let (_, _, _, _, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Right,
+        0.45,
+        LogicalSize::new(px(1200.0), px(700.0)),
+        Some(("m-00", DetailTab::YesNoChart)),
+    );
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight
+    );
+
+    let sub0 = pm_widget(&h, &h.primary_pane).subpanel_mounts();
+    let det0 = pm_widget(&h, &h.primary_pane).detail_panel_mounts();
+    let tb0 = pm_widget(&h, &h.primary_pane).toolbar_rebuilds();
+    let nodes0 = h.dom_nodes().len();
+
+    let sequence = [
+        (1000.0f32, 700.0f32, DetailHostMode::DockBottom),
+        (1000.0, 460.0, DetailHostMode::Hidden),
+        (1200.0, 700.0, DetailHostMode::DockRight),
+    ];
+    for cycle in 0..3 {
+        for (w, ht, expected_mode) in sequence {
+            h.headless
+                .resize_window(h.win, LogicalSize::new(px(w), px(ht)), ScaleFactor::ONE);
+            h.pump_until_idle(25);
+            assert_eq!(
+                pm_widget(&h, &h.primary_pane).detail_host_mode(),
+                expected_mode,
+                "cycle {cycle} size {w}x{ht} mode mismatch"
+            );
+            assert_eq!(h.dom_nodes().len(), nodes0);
+            h.assert_rendered_text_integrity();
+        }
+    }
+
+    assert_eq!(pm_widget(&h, &h.primary_pane).subpanel_mounts() - sub0, 0);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_panel_mounts() - det0,
+        0
+    );
+    assert_eq!(pm_widget(&h, &h.primary_pane).toolbar_rebuilds() - tb0, 0);
+}
+
+fn is_descendant_of(
+    window: &ui::app::Window,
+    mut node: ui::tree::NodeId,
+    ancestor: ui::tree::NodeId,
+) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = window.parent(node) else {
+            return false;
+        };
+        node = parent;
+    }
+}
+
+fn click_outcome_row_by_label(h: &mut widget::headless::harness::WidgetHarness, label: &str) {
+    let outcomes_root = pm_widget(h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.outcomes())
+        .expect("outcomes view")
+        .root();
+    let node = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.text.as_deref() == Some(label)
+                && is_descendant_of(h.window(), n.id, outcomes_root)
+        })
+        .unwrap_or_else(|| panic!("no visible outcome row with label {label:?}"));
+    let r = h.visual_rect_of(node.id);
+    h.click(
+        r.origin.x.0 + r.size.width.0 * 0.5,
+        r.origin.y.0 + r.size.height.0 * 0.5,
+    );
+}
+
+#[test]
+fn inv_32_detail_modal_promote_and_dismiss_zero_node_leak() {
+    let (_, _, _, _, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Right,
+        0.45,
+        LogicalSize::new(px(1000.0), px(460.0)),
+        None,
+    );
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::Hidden
+    );
+    let nodes_before_modal = h.dom_nodes().len();
+
+    for cycle in 0..3 {
+        click_outcome_row_by_label(&mut h, "Outcome 00");
+        h.pump_until_idle(25);
+        assert!(
+            h.window().has_open_modal(),
+            "cycle {cycle}: Tier 3 click must open Detail Modal"
+        );
+        for tab in ["Order Book", "Depth", "Trades", "Yes/No Chart"] {
+            h.click_text(tab);
+            h.pump_until_idle(25);
+        }
+        h.key_tap(KeyCode::Escape, Modifiers::empty());
+        h.pump_until_idle(60);
+        assert!(!h.window().has_open_modal());
+        assert_eq!(
+            h.dom_nodes().len(),
+            nodes_before_modal,
+            "cycle {cycle}: dismissing Detail Modal leaked DOM nodes"
+        );
+    }
+
+    click_outcome_row_by_label(&mut h, "Outcome 00");
+    h.pump_until_idle(25);
+    assert!(h.window().has_open_modal());
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(1200.0), px(700.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_until_idle(30);
+    assert!(!h.window().has_open_modal());
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight
+    );
+    for tab in ["Order Book", "Depth", "Trades", "Yes/No Chart"] {
+        h.click_text(tab);
+        h.pump_until_idle(25);
+    }
+    h.click_a11y(accesskit::Role::Button, "Close detail panel");
+    h.pump_until_idle(25);
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(1000.0), px(460.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_until_idle(25);
+    let nodes_after_inline_warm = h.dom_nodes().len();
+
+    for cycle in 0..3 {
+        click_outcome_row_by_label(&mut h, "Outcome 00");
+        h.pump_until_idle(25);
+        assert!(h.window().has_open_modal());
+        for tab in ["Order Book", "Depth", "Trades", "Yes/No Chart"] {
+            h.click_text(tab);
+            h.pump_until_idle(25);
+        }
+        h.headless.resize_window(
+            h.win,
+            LogicalSize::new(px(1200.0), px(700.0)),
+            ScaleFactor::ONE,
+        );
+        h.pump_until_idle(30);
+        assert!(!h.window().has_open_modal());
+        assert_eq!(
+            pm_widget(&h, &h.primary_pane).detail_host_mode(),
+            DetailHostMode::DockRight
+        );
+        h.click_a11y(accesskit::Role::Button, "Close detail panel");
+        h.pump_until_idle(25);
+        h.headless.resize_window(
+            h.win,
+            LogicalSize::new(px(1000.0), px(460.0)),
+            ScaleFactor::ONE,
+        );
+        h.pump_until_idle(25);
+        assert!(!h.window().has_open_modal());
+        assert_eq!(
+            h.dom_nodes().len(),
+            nodes_after_inline_warm,
+            "promote cycle {cycle}: Modal auto-promote + dismiss leaked DOM nodes"
+        );
+    }
+}
+
+#[test]
+fn inv_33_summary_strip_intrinsic_kpi_tick_zero_layout_zero_churn() {
+    let hub = MockPredictionHub::new();
+    let mut detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-summary-inv33",
+        "Summary Intrinsic KPI Tick Event",
+        &[
+            ("sk-1", "Lead Outcome", 0.451, "macro"),
+            ("sk-2", "Runner Up", 0.351, "macro"),
+            ("sk-3", "Third Place", 0.240, "macro"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let end_ms = BASE_NOW_MS + 15 * 86_400_000 + 23 * 3_600_000;
+    detail.end_time = Some(ts(end_ms));
+    for m in &mut detail.markets {
+        m.end_time = Some(ts(end_ms));
+    }
+    detail.markets[0].best_bid = None;
+    detail.markets[0].best_ask = None;
+
+    let ev = detail.event.clone();
+    let lead_leg = detail.markets[0].default_leg.clone().expect("lead leg");
+    let all_legs: Vec<PredictionLegRef> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    hub.set_event_detail(detail);
+    let series = make_series_for_range(&all_legs, PredictionRange::All, 64, BASE_NOW_MS, false);
+    hub.set_series_default(ev.clone(), series.clone());
+    hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
+
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(720.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |_| hub.active_series_streams() >= 1);
+    hub.push_series_live(vec![PredictionSeries {
+        leg: lead_leg.clone(),
+        points: vec![PredictionPricePoint {
+            timestamp: ts(BASE_NOW_MS + 60_000),
+            probability: dec(0.451),
+        }],
+        candles: Vec::new(),
+    }]);
+    h.pump_until_idle(25);
+
+    for key in [
+        "Lead:", "24h:", "Vol:", "Liq:", "Left:", "OI:", "Sum:", "APY:",
+    ] {
+        assert!(
+            h.visible_texts().iter().any(|t| t == key),
+            "expected {key} visible at 1400x720"
+        );
+    }
+
+    let nodes0 = h.dom_nodes().len();
+    let tb0 = pm_widget(&h, &h.primary_pane).toolbar_rebuilds();
+
+    for i in 1..=20i64 {
+        let p = 0.451 + ((i % 9) as f64) * 0.001;
+        let step_ms = BASE_NOW_MS + (i + 1) * 60_000;
+        clock.set(BASE_NOW_MS + (i % 10) * 3_600_000);
+        hub.push_series_live(vec![PredictionSeries {
+            leg: lead_leg.clone(),
+            points: vec![PredictionPricePoint {
+                timestamp: ts(step_ms),
+                probability: dec(p),
+            }],
+            candles: Vec::new(),
+        }]);
+        std::thread::sleep(Duration::from_millis(2));
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout,
+            "same-advance-shape summary KPI tick {i} triggered layout: {out:?}"
+        );
+        assert_eq!(h.dom_nodes().len(), nodes0);
+    }
+    assert_eq!(pm_widget(&h, &h.primary_pane).toolbar_rebuilds() - tb0, 0);
+
+    hub.push_series_live(vec![PredictionSeries {
+        leg: lead_leg,
+        points: vec![PredictionPricePoint {
+            timestamp: ts(BASE_NOW_MS + 30 * 60_000),
+            probability: dec(0.085),
+        }],
+        candles: Vec::new(),
+    }]);
+    h.pump_until_idle(25);
+    assert_eq!(h.dom_nodes().len(), nodes0);
+    h.assert_rendered_text_integrity();
+}
+
+#[test]
+fn inv_34_chart_options_popover_toggle_and_dismiss_zero_node_leak() {
+    let (_, _, _, _, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Right,
+        0.65,
+        LogicalSize::new(px(1200.0), px(720.0)),
+        None,
+    );
+    let nodes_closed = h.dom_nodes().len();
+    let opt_btn = pm_widget(&h, &h.primary_pane).chart_options_button();
+
+    h.click_node(opt_btn);
+    h.pump_until_idle(25);
+    let nodes_open = h.dom_nodes().len();
+    assert!(nodes_open > nodes_closed);
+
+    for _ in 0..3 {
+        for lbl in [
+            "50% midline",
+            "Bid/Ask spread guides",
+            "Future-dimming mask",
+        ] {
+            let sw = find_switch_in_row(h.window(), lbl);
+            let r = node_effective_screen_rect(h.window(), sw.id).expect("sw rect");
+            h.headless.click(
+                h.win,
+                r.origin.x.0 + r.size.width.0 * 0.5,
+                r.origin.y.0 + r.size.height.0 * 0.5,
+            );
+            let out = h.pump_frame(16.6);
+            assert!(!out.did_layout, "toggling {lbl} caused relayout");
+            h.pump_until_idle(60);
+            assert_eq!(h.dom_nodes().len(), nodes_open);
+        }
+    }
+
+    h.click_text("Probability (%)");
+    h.pump_until_idle(20);
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::ListBox, "").is_some());
+    h.click_text("Price (¢)");
+    h.pump_until_idle(20);
+
+    h.click_node(opt_btn);
+    h.pump_until_idle(60);
+    assert!(!h.window().has_open_popups());
+    assert_eq!(
+        h.dom_nodes().len(),
+        nodes_closed,
+        "dismissing Chart Options Popover must leak zero DOM nodes"
+    );
 }

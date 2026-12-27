@@ -20,7 +20,7 @@ use ui::{
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme},
-    tree::NodeId,
+    tree::{NodeId, ScrollAxes},
 };
 use widget::services::LanguageState;
 
@@ -183,9 +183,10 @@ impl DetailPanelDom {
                 .flex_grow(1.0)
                 .min_width(px(0.0))
                 .height_percent(1.0)
-                .overflow_hidden(),
+                .overflow_scroll(),
             VisualStyle::default(),
         );
+        ui.enable_scroll(tab_bar_wrap, ScrollAxes::Horizontal);
         let tab_bar = mount_detail_tab_bar(
             ui,
             tab_bar_wrap,
@@ -705,7 +706,7 @@ fn mount_detail_tab_bar(
     ];
     let a = Rc::clone(actions);
     let d = dispatcher.clone();
-    TabBar::new(items, active.index())
+    let handle = TabBar::new(items, active.index())
         .size(ControlSize::Xs)
         .flush_bottom(true)
         .mount_with(ui, parent, move |idx| {
@@ -714,7 +715,39 @@ fn mount_detail_tab_bar(
                 &d,
                 ViewAction::SelectDetailTab(DetailTab::from_index(idx)),
             );
-        })
+        });
+    let sp = ui.theme.spacing;
+    let _ = ui.window.set_layout_style(
+        handle.root(),
+        LayoutStyle::default()
+            .row()
+            .align_center()
+            .gap(sp.xxs, px(0.0))
+            .height_percent(1.0)
+            .flex_shrink(0.0),
+    );
+    for &tab in handle.tabs() {
+        let _ = ui.window.set_layout_style(
+            tab,
+            LayoutStyle::default()
+                .column()
+                .justify_between()
+                .align_center()
+                .height_percent(1.0)
+                .flex_shrink(0.0),
+        );
+        if let Some(&row) = ui.window.children(tab).first() {
+            let _ = ui.window.set_layout_style(
+                row,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+                    .flex_grow(1.0),
+            );
+        }
+    }
+    handle
 }
 
 fn leg_control_slot_layout(shown: bool, gap_x: ui::math::LogicalPx) -> LayoutStyle {

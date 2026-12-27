@@ -37,7 +37,7 @@ use ui::{
     event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     finance::plot_frame::PlotRect,
     headless::HeadlessBackend,
-    math::{LogicalPoint, LogicalSize, px},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
     reactive::ReactiveRuntime,
     theme::Theme,
@@ -58,8 +58,8 @@ use widget::{
 use widget_prediction_market::{
     clock::{ManualPredictionClock, PredictionClock},
     config::{
-        ChartScale, OddsUnit, PredictionMarketTabConfig, ScannerFilterConfig, SubPanelTab,
-        WidgetMode,
+        ChartScale, DetailTab, OddsUnit, PredictionMarketTabConfig, PrimarySubpanelTab,
+        ScannerFilterConfig, SubPanelDock, WidgetMode,
     },
     distribution::detect_implied_distribution,
     math::format_odds,
@@ -69,7 +69,7 @@ use widget_prediction_market::{
         build_depth_scene, build_distribution_scene,
     },
     store::{GroupedBookSnapshot, PredictionBookEngine, ScannerStore, SeriesBuffer, TradeTapeRing},
-    viewport::ChartViewport,
+    viewport::{ChartViewport, DetailHostMode},
     widget::{PredictionMarketWidget, WIDGET_ID},
 };
 
@@ -900,14 +900,14 @@ fn seed_bench_hub(hub: &BenchHub) -> (PredictionEventDetail, PredictionEventDeta
     let detail_b = make_monitor_event("ev-bench-b", 6);
     for detail in [&detail_a, &detail_b] {
         hub.set_event_detail(detail.clone());
-        let legs: Vec<PredictionLegRef> = detail
+        let all_legs: Vec<PredictionLegRef> = detail
             .markets
             .iter()
-            .filter_map(|m| m.default_leg.clone())
+            .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
             .collect();
-        let series = make_series(&legs, 2_048, BASE_NOW_MS - 2_048 * 60_000, 60_000);
+        let series = make_series(&all_legs, 2_048, BASE_NOW_MS - 2_048 * 60_000, 60_000);
         hub.set_series(detail.event.clone(), series);
-        for leg in &legs {
+        for leg in &all_legs {
             hub.set_book(
                 leg.clone(),
                 make_book(leg.clone(), 64, 0.005, Decimal::new(1, 2)),
@@ -955,7 +955,7 @@ fn main() {
                     event: Some(detail_a.event.clone()),
                     pinned_market_ids: pinned_a.clone(),
                     show_future_dimming: true,
-                    subpanel_tab: SubPanelTab::Outcomes,
+                    primary_tab: PrimarySubpanelTab::Outcomes,
                     ..PredictionMarketTabConfig::default()
                 },
             },
@@ -967,7 +967,7 @@ fn main() {
                     mode: WidgetMode::Monitor,
                     event: Some(detail_b.event.clone()),
                     pinned_market_ids: pinned_b,
-                    subpanel_tab: SubPanelTab::Outcomes,
+                    primary_tab: PrimarySubpanelTab::Outcomes,
                     ..PredictionMarketTabConfig::default()
                 },
             },
@@ -1336,7 +1336,7 @@ fn main() {
             mode: WidgetMode::Monitor,
             event: Some(detail_a.event.clone()),
             pinned_market_ids: pinned_a,
-            subpanel_tab: SubPanelTab::Outcomes,
+            primary_tab: PrimarySubpanelTab::Outcomes,
             ..PredictionMarketTabConfig::default()
         },
     );
@@ -1469,7 +1469,7 @@ fn main() {
                 let out = h.pump_frame(16.6);
                 assert!(
                     !out.did_layout && out.did_paint,
-                    "pm_live_series_tick_frame_us unexpected frame outcome: {out:?}"
+                    "pm_trade_tape_burst_64_frame_us unexpected frame outcome: {out:?}"
                 );
             },
         )
@@ -1553,6 +1553,18 @@ fn main() {
     );
     harness.key_tap(ui::event::KeyCode::Escape, Modifiers::empty());
     harness.pump_until_idle(20);
+
+    let (_, row0_open) = pm_widget(&harness, &harness.primary_pane)
+        .subpanel()
+        .and_then(|s| s.outcomes())
+        .and_then(|o| o.first_bar_and_row())
+        .expect("outcomes row 0");
+    let r0_open = harness.visual_rect_of(row0_open);
+    harness.click(
+        r0_open.origin.x.0 + r0_open.size.width.0 * 0.5,
+        r0_open.origin.y.0 + r0_open.size.height.0 * 0.5,
+    );
+    harness.pump_until_idle(25);
 
     harness.click_text("Order Book");
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -1643,7 +1655,7 @@ fn main() {
                 let out = h.pump_frame(16.6);
                 assert!(
                     !out.did_layout && out.did_paint,
-                    "pm_live_series_tick_frame_us unexpected frame outcome: {out:?}"
+                    "pm_trade_tape_burst_64_frame_us unexpected frame outcome: {out:?}"
                 );
             },
         )
@@ -1695,6 +1707,304 @@ fn main() {
         harness.headless.click(harness.win, tx, ty);
         let out = harness.pump_frame(16.6);
         assert!(out.did_paint);
+    });
+    drop(harness);
+
+    let dual_hub = BenchHub::new();
+    let (dual_detail_a, _) = seed_bench_hub(&dual_hub);
+    let dual_clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let dual_legs: Vec<PredictionLegRef> = dual_detail_a
+        .markets
+        .iter()
+        .filter_map(|m| m.default_leg.clone())
+        .collect();
+    let dual_no_leg = dual_detail_a.markets[0].legs[1].leg.clone();
+    let dual_pinned: Vec<SmolStr> = dual_detail_a
+        .markets
+        .iter()
+        .take(4)
+        .map(|m| m.market.market_id.clone())
+        .collect();
+    let mut dual_h = build_harness(
+        single_pane_doc(InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&dual_detail_a.event)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(dual_detail_a.event.clone()),
+                pinned_market_ids: dual_pinned,
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.55,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("m-0")),
+                detail_tab: DetailTab::YesNoChart,
+                ..PredictionMarketTabConfig::default()
+            },
+        )),
+        Arc::clone(&dual_hub),
+        Arc::clone(&dual_clock),
+    );
+    dual_h.pump_until(Duration::from_secs(5), |h| {
+        let w = pm_widget(h, &h.primary_pane);
+        w.viewport().has_data
+            && w.detail_viewport().has_data
+            && w.detail_chart_surface().is_some()
+            && dual_hub.active_series_streams() >= 1
+    });
+    dual_h.pump_until_idle(30);
+    let dual_pane = dual_h.primary_pane.clone();
+
+    let mut dual_tick_seq = 0i64;
+    suite.measure_probe_us("pm_dual_chart_live_tick_frame_us", 1_500.0, || {
+        sample_probe_median(
+            3,
+            15,
+            &mut dual_h,
+            |h| {
+                dual_tick_seq += 1;
+                let t = BASE_NOW_MS + dual_tick_seq * 60_000;
+                let mut batch: Vec<PredictionSeries> = dual_legs[..4]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, l)| PredictionSeries {
+                        leg: l.clone(),
+                        points: vec![PredictionPricePoint {
+                            timestamp: ts(t),
+                            probability: dec(
+                                0.381 - (k as f64) * 0.045 + ((dual_tick_seq % 7) as f64) * 0.001
+                            ),
+                        }],
+                        candles: Vec::new(),
+                    })
+                    .collect();
+                batch.push(PredictionSeries {
+                    leg: dual_no_leg.clone(),
+                    points: vec![PredictionPricePoint {
+                        timestamp: ts(t),
+                        probability: dec(0.619 - ((dual_tick_seq % 7) as f64) * 0.001),
+                    }],
+                    candles: Vec::new(),
+                });
+                assert!(dual_hub.push_series(batch) >= 1);
+                wait_service_inbox(h, &dual_pane);
+            },
+            |h| {
+                let out = h.pump_frame(16.6);
+                assert!(
+                    !out.did_layout && out.did_paint,
+                    "pm_dual_chart_live_tick_frame_us unexpected outcome: {out:?}"
+                );
+            },
+        )
+    });
+
+    let det_plot_r = dual_h.rect_of(
+        pm_widget(&dual_h, &dual_pane)
+            .detail_chart_surface()
+            .expect("detail chart")
+            .plot_host(),
+    );
+    let det_hover_x = det_plot_r.origin.x.0 + det_plot_r.size.width.0 * 0.50;
+    let det_hover_y = det_plot_r.origin.y.0 + det_plot_r.size.height.0 * 0.45;
+    dual_h.hover(det_hover_x, det_hover_y);
+    dual_h.pump_until_idle(20);
+    let mut det_y_step = 0usize;
+    suite.measure_us(
+        "pm_dual_chart_detail_hover_y_motion_only_frame_us",
+        4,
+        21,
+        450.0,
+        || {
+            det_y_step += 1;
+            let dy = ((det_y_step % 7) as f32 - 3.0) * 10.0;
+            dual_h.headless.inject_input(
+                dual_h.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(det_hover_x), px(det_hover_y + dy)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = dual_h.pump_frame(16.6);
+            assert!(
+                !out.did_layout && !out.did_paint && out.motion_only_update,
+                "pm_dual_chart_detail_hover_y_motion_only_frame_us unexpected: {out:?}"
+            );
+        },
+    );
+
+    let main_base_before_scrub = pm_widget(&dual_h, &dual_pane).base_chart_builds();
+    let mut det_x_step = 0usize;
+    suite.measure_us(
+        "pm_dual_chart_detail_hover_x_scrub_frame_us",
+        4,
+        21,
+        1_200.0,
+        || {
+            det_x_step += 1;
+            let frac = 0.15 + ((det_x_step % 17) as f32) * 0.04;
+            let x = det_plot_r.origin.x.0 + det_plot_r.size.width.0 * frac;
+            let y = det_plot_r.origin.y.0 + det_plot_r.size.height.0 * 0.42;
+            dual_h.headless.inject_input(
+                dual_h.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(x), px(y)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = dual_h.pump_frame(16.6);
+            assert!(!out.did_layout && (out.did_paint || out.motion_only_update));
+        },
+    );
+    assert_eq!(
+        pm_widget(&dual_h, &dual_pane).base_chart_builds() - main_base_before_scrub,
+        0
+    );
+    drop(dual_h);
+
+    let dock_hub = BenchHub::new();
+    let (dock_detail, _) = seed_bench_hub(&dock_hub);
+    let dock_clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut dock_h = build_harness(
+        single_pane_doc(InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&dock_detail.event)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(dock_detail.event.clone()),
+                subpanel_dock: SubPanelDock::Right,
+                split_ratio: 0.45,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("m-0")),
+                detail_tab: DetailTab::YesNoChart,
+                ..PredictionMarketTabConfig::default()
+            },
+        )),
+        Arc::clone(&dock_hub),
+        Arc::clone(&dock_clock),
+    );
+    dock_h.pump_until(Duration::from_secs(5), |h| {
+        let w = pm_widget(h, &h.primary_pane);
+        w.viewport().has_data
+            && w.detail_viewport().has_data
+            && w.detail_host_mode() == DetailHostMode::DockRight
+    });
+    dock_h.pump_until_idle(30);
+    let dock_pane = dock_h.primary_pane.clone();
+    let dock_mounts0 = pm_widget(&dock_h, &dock_pane).detail_panel_mounts();
+    let dock_sizes = [
+        LogicalSize::new(px(1000.0), px(700.0)),
+        LogicalSize::new(px(1000.0), px(460.0)),
+        LogicalSize::new(px(1200.0), px(700.0)),
+    ];
+    let mut dock_step = 0usize;
+    suite.measure_probe_us("pm_subpanel_detail_dock_transition_frame_us", 2_200.0, || {
+        sample_probe_median(
+            3,
+            15,
+            &mut dock_h,
+            |h| {
+                let sz = dock_sizes[dock_step % dock_sizes.len()];
+                dock_step += 1;
+                h.headless.resize_window(h.win, sz, ScaleFactor::ONE);
+                let _ = h.pump_frame(16.6);
+            },
+            |h| {
+                let out = h.pump_frame(16.6);
+                assert!(
+                    out.did_paint,
+                    "pm_subpanel_detail_dock_transition_frame_us expected did_paint, got {out:?}"
+                );
+            },
+        )
+    });
+    assert_eq!(
+        pm_widget(&dock_h, &dock_pane).detail_panel_mounts() - dock_mounts0,
+        0
+    );
+    drop(dock_h);
+
+    let sum_hub = BenchHub::new();
+    let mut sum_detail = make_monitor_event("ev-bench-summary", 3);
+    let sum_end_ms = BASE_NOW_MS + 15 * 86_400_000 + 23 * 3_600_000;
+    sum_detail.end_time = Some(ts(sum_end_ms));
+    for m in &mut sum_detail.markets {
+        m.end_time = Some(ts(sum_end_ms));
+    }
+    sum_detail.markets[0].best_bid = None;
+    sum_detail.markets[0].best_ask = None;
+    let sum_ev = sum_detail.event.clone();
+    let sum_lead_leg = sum_detail.markets[0].default_leg.clone().expect("lead leg");
+    let sum_all_legs: Vec<PredictionLegRef> = sum_detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    sum_hub.set_event_detail(sum_detail);
+    sum_hub.set_series(
+        sum_ev.clone(),
+        make_series(&sum_all_legs, 64, BASE_NOW_MS - 64 * 60_000, 60_000),
+    );
+    let sum_clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut sum_h = build_harness(
+        single_pane_doc(InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&sum_ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(sum_ev),
+                subpanel_open: false,
+                ..PredictionMarketTabConfig::default()
+            },
+        )),
+        Arc::clone(&sum_hub),
+        Arc::clone(&sum_clock),
+    );
+    sum_h.headless.resize_window(
+        sum_h.win,
+        LogicalSize::new(px(1400.0), px(720.0)),
+        ScaleFactor::ONE,
+    );
+    sum_h.pump_until(Duration::from_secs(5), |h| {
+        pm_widget(h, &h.primary_pane).viewport().has_data && sum_hub.active_series_streams() >= 1
+    });
+    sum_hub.push_series(vec![PredictionSeries {
+        leg: sum_lead_leg.clone(),
+        points: vec![PredictionPricePoint {
+            timestamp: ts(BASE_NOW_MS + 60_000),
+            probability: dec(0.451),
+        }],
+        candles: Vec::new(),
+    }]);
+    sum_h.pump_until_idle(30);
+    let sum_pane = sum_h.primary_pane.clone();
+
+    let mut sum_seq = 0i64;
+    suite.measure_probe_us("pm_summary_strip_kpi_tick_frame_us", 600.0, || {
+        sample_probe_median(
+            3,
+            21,
+            &mut sum_h,
+            |h| {
+                sum_seq += 1;
+                sum_clock.set(BASE_NOW_MS + (sum_seq % 10) * 3_600_000);
+                let p = 0.451 + ((sum_seq % 9) as f64) * 0.001;
+                assert!(
+                    sum_hub.push_series(vec![PredictionSeries {
+                        leg: sum_lead_leg.clone(),
+                        points: vec![PredictionPricePoint {
+                            timestamp: ts(BASE_NOW_MS + (sum_seq + 1) * 60_000),
+                            probability: dec(p),
+                        }],
+                        candles: Vec::new(),
+                    }]) >= 1
+                );
+                wait_service_inbox(h, &sum_pane);
+            },
+            |h| {
+                let out = h.pump_frame(16.6);
+                assert!(
+                    !out.did_layout && out.did_paint,
+                    "pm_summary_strip_kpi_tick_frame_us unexpected outcome: {out:?}"
+                );
+            },
+        )
     });
 
     suite.finish();

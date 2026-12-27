@@ -128,7 +128,7 @@ impl SubPanelContainer {
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(ch.pane_toolbar)
+                .height(ch.control_xs)
                 .flex_shrink(0.0)
                 .padding(LogicalEdges::xy(sp.xs, px(0.0)))
                 .align_center()
@@ -570,12 +570,15 @@ impl SubPanelContainer {
         self.last_layout_sig = Some(sig);
 
         let bar_h = theme.chrome.pane_toolbar.0;
+        let narrow_bar_h = theme.chrome.control_xs.0;
         match tier {
             BreakpointTier::Narrow => {
                 if !self.narrow_bar_visible {
                     self.narrow_bar_visible = true;
-                    let _ = window
-                        .set_layout_style(self.narrow_bar_slot, header_bar_layout(true, bar_h));
+                    let _ = window.set_layout_style(
+                        self.narrow_bar_slot,
+                        header_bar_layout(true, narrow_bar_h),
+                    );
                 }
                 if self.primary_tab_visible {
                     self.primary_tab_visible = false;
@@ -621,8 +624,10 @@ impl SubPanelContainer {
             BreakpointTier::Medium | BreakpointTier::Wide => {
                 if self.narrow_bar_visible {
                     self.narrow_bar_visible = false;
-                    let _ = window
-                        .set_layout_style(self.narrow_bar_slot, header_bar_layout(false, bar_h));
+                    let _ = window.set_layout_style(
+                        self.narrow_bar_slot,
+                        header_bar_layout(false, narrow_bar_h),
+                    );
                 }
                 if !self.primary_tab_visible {
                     self.primary_tab_visible = true;

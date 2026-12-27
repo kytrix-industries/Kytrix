@@ -21,7 +21,7 @@ use widget::{
 };
 use widget_prediction_market::{
     clock::ManualPredictionClock,
-    config::{PredictionMarketTabConfig, SubPanelTab, WidgetMode},
+    config::{DetailTab, PredictionMarketTabConfig, PrimarySubpanelTab, WidgetMode},
 };
 
 use crate::fixtures::{
@@ -205,7 +205,7 @@ fn non_uniform_text_length_recycling_zero_overlap() {
             PredictionMarketTabConfig {
                 mode: WidgetMode::Monitor,
                 event: Some(ev),
-                subpanel_tab: SubPanelTab::Outcomes,
+                primary_tab: PrimarySubpanelTab::Outcomes,
                 ..PredictionMarketTabConfig::default()
             },
         ),
@@ -437,7 +437,9 @@ fn stale_out_of_order_rest_vs_ws_book_race_rejected() {
             PredictionMarketTabConfig {
                 mode: WidgetMode::Monitor,
                 event: Some(ev),
-                subpanel_tab: SubPanelTab::Book,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("mr-1")),
+                detail_tab: DetailTab::Book,
                 ..PredictionMarketTabConfig::default()
             },
         ),
@@ -519,6 +521,7 @@ fn series_loading_error_empty_and_single_point_states() {
             PredictionMarketTabConfig {
                 mode: WidgetMode::Monitor,
                 event: Some(ev),
+                detail_dismissed_by_user: true,
                 ..PredictionMarketTabConfig::default()
             },
         ),
