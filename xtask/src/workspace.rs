@@ -312,7 +312,7 @@ fn normalize_git_path(raw: &str) -> String {
     s
 }
 
-fn normalize_rel_path(path: &Path) -> String {
+pub(crate) fn normalize_rel_path(path: &Path) -> String {
     let mut s = path.to_string_lossy().replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {
         s = rest.to_owned();
@@ -320,12 +320,12 @@ fn normalize_rel_path(path: &Path) -> String {
     s
 }
 
-fn normalize_abs_path(path: &Path) -> String {
+pub(crate) fn normalize_abs_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     raw.strip_prefix("//?/").unwrap_or(&raw).to_owned()
 }
 
-fn relative_dir(abs_dir: &Path, norm_root: &str, canon_root: &str) -> String {
+pub(crate) fn relative_dir(abs_dir: &Path, norm_root: &str, canon_root: &str) -> String {
     let norm_dir = normalize_abs_path(abs_dir);
     if let Some(rel) = strip_path_prefix_case_aware(&norm_dir, norm_root) {
         return rel;

@@ -7,6 +7,15 @@ on:
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      run_live_venue:
+        description: "Run live exchange protocol verification (cargo xtask live-venue)"
+        type: boolean
+        default: false
+      live_venues:
+        description: "Venues to probe: 'all' or comma-separated list (binance,okx,hyperliquid,polymarket,kalshi,longbridge)"
+        type: string
+        default: "all"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -269,7 +278,7 @@ jobs:
 
   release-perf-check:
     name: release-perf-check (${{ matrix.job }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.run_live_venue)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -336,3 +345,67 @@ jobs:
         env:
           AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.job == 'windows-x64' && '1' || '0' }}
         run: cargo xtask perf-gate --profile release
+
+  live-venue-protocol:
+    name: live-venue-protocol
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live_venue == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install native dependencies (linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler pkg-config cmake
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+          key: ci-linux-x64-live-venue
+
+      - name: Live exchange protocol verification
+        env:
+          LIVE_VENUES: ${{ inputs.live_venues }}
+          HTTPS_PROXY: ${{ secrets.HTTPS_PROXY }}
+          HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
+          NO_PROXY: ${{ secrets.NO_PROXY }}
+          KYTRIX_LIVE_KALSHI_API_KEY: ${{ secrets.KYTRIX_LIVE_KALSHI_API_KEY }}
+          KYTRIX_LIVE_KALSHI_PRIVATE_KEY: ${{ secrets.KYTRIX_LIVE_KALSHI_PRIVATE_KEY }}
+          KYTRIX_LIVE_LONGBRIDGE_APP_KEY: ${{ secrets.KYTRIX_LIVE_LONGBRIDGE_APP_KEY }}
+          KYTRIX_LIVE_LONGBRIDGE_APP_SECRET: ${{ secrets.KYTRIX_LIVE_LONGBRIDGE_APP_SECRET }}
+          KYTRIX_LIVE_LONGBRIDGE_ACCESS_TOKEN: ${{ secrets.KYTRIX_LIVE_LONGBRIDGE_ACCESS_TOKEN }}
+          KYTRIX_LIVE_LONGBRIDGE_REGION: ${{ secrets.KYTRIX_LIVE_LONGBRIDGE_REGION }}
+        run: |
+          for var in HTTPS_PROXY HTTP_PROXY NO_PROXY \
+            KYTRIX_LIVE_KALSHI_API_KEY KYTRIX_LIVE_KALSHI_PRIVATE_KEY \
+            KYTRIX_LIVE_LONGBRIDGE_APP_KEY KYTRIX_LIVE_LONGBRIDGE_APP_SECRET \
+            KYTRIX_LIVE_LONGBRIDGE_ACCESS_TOKEN KYTRIX_LIVE_LONGBRIDGE_REGION; do
+            if [ -z "${!var}" ]; then
+              unset "$var"
+            fi
+          done
+          if [ -z "$LIVE_VENUES" ] || [ "$LIVE_VENUES" = "all" ]; then
+            cargo xtask live-venue --all
+          else
+            IFS=',' read -r -a venues <<< "$LIVE_VENUES"
+            args=()
+            for v in "${venues[@]}"; do
+              v="${v//[[:space:]]/}"
+              if [ -n "$v" ]; then
+                args+=(--venue "$v")
+              fi
+            done
+            if [ "${#args[@]}" -eq 0 ]; then
+              cargo xtask live-venue --all
+            else
+              cargo xtask live-venue "${args[@]}"
+            fi
+          fi

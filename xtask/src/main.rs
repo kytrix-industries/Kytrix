@@ -10,6 +10,9 @@ mod coverage_tests;
 mod dxil;
 #[cfg(test)]
 mod dxil_tests;
+mod live_venue;
+#[cfg(test)]
+mod live_venue_tests;
 mod perf_gate;
 #[cfg(test)]
 mod perf_gate_tests;
@@ -57,6 +60,11 @@ fn run_cli(args: Vec<String>) -> Result<ExitCode, CliError> {
 
         "coverage" => {
             run_coverage(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        "live-venue" => {
+            run_live_venue(args)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -165,6 +173,95 @@ fn run_coverage(args: impl Iterator<Item = String>) -> Result<(), CliError> {
     Ok(())
 }
 
+fn parse_live_venue_options(
+    mut args: impl Iterator<Item = String>,
+) -> Result<live_venue::LiveVenueOptions, CliError> {
+    let mut changed = false;
+    let mut all = false;
+    let mut venues: Vec<live_venue::LiveVenue> = Vec::new();
+    let mut base: Option<String> = None;
+    let mut retries: Option<u32> = None;
+    let mut dry_run = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--changed" => {
+                if changed || all || !venues.is_empty() {
+                    return Err(CliError::UnexpectedArgument(arg));
+                }
+                changed = true;
+            }
+            "--all" => {
+                if changed || all || !venues.is_empty() {
+                    return Err(CliError::UnexpectedArgument(arg));
+                }
+                all = true;
+            }
+            "--venue" => {
+                if changed || all {
+                    return Err(CliError::UnexpectedArgument(arg));
+                }
+                let raw = args.next().ok_or(CliError::MissingLiveVenueArg)?;
+                for part in raw.split(',') {
+                    let parsed = live_venue::LiveVenue::from_arg(part)
+                        .ok_or_else(|| CliError::UnexpectedArgument(part.to_owned()))?;
+                    if !venues.contains(&parsed) {
+                        venues.push(parsed);
+                    }
+                }
+            }
+            "--base" => {
+                if base.is_some() {
+                    return Err(CliError::UnexpectedArgument(arg));
+                }
+                let ref_name = args.next().ok_or(CliError::MissingLiveVenueArg)?;
+                base = Some(ref_name);
+            }
+            "--retries" => {
+                if retries.is_some() {
+                    return Err(CliError::UnexpectedArgument(arg));
+                }
+                let raw = args.next().ok_or(CliError::MissingLiveVenueArg)?;
+                let parsed = raw
+                    .parse::<u32>()
+                    .map_err(|_| CliError::UnexpectedArgument(raw))?;
+                retries = Some(parsed);
+            }
+            "--dry-run" => {
+                dry_run = true;
+            }
+            other => return Err(CliError::UnexpectedArgument(other.to_owned())),
+        }
+    }
+
+    if base.is_some() && (all || !venues.is_empty()) {
+        return Err(CliError::InvalidLiveVenueArgs(
+            "`--base` requires `--changed`".to_owned(),
+        ));
+    }
+
+    let scope = if all {
+        live_venue::LiveVenueScope::All
+    } else if !venues.is_empty() {
+        live_venue::LiveVenueScope::Venues(venues)
+    } else {
+        live_venue::LiveVenueScope::Changed { base }
+    };
+
+    Ok(live_venue::LiveVenueOptions {
+        scope,
+        retries: retries.unwrap_or(live_venue::DEFAULT_RETRIES),
+        dry_run,
+    })
+}
+
+fn run_live_venue(args: impl Iterator<Item = String>) -> Result<(), CliError> {
+    let opts = parse_live_venue_options(args)?;
+    let root = repository_root()?;
+    live_venue::run(&root, &opts)?;
+    Ok(())
+}
+
 fn parse_perf_gate_options(
     mut args: impl Iterator<Item = String>,
 ) -> Result<perf_gate::PerfGateOptions, CliError> {
@@ -241,6 +338,7 @@ fn parse_verify_options(
             }
             "--skip-dxil" => opts.skip_dxil = true,
             "--skip-spv" => opts.skip_spv = true,
+            "--skip-live-venue" => opts.skip_live_venue = true,
             other => return Err(CliError::UnexpectedArgument(other.to_owned())),
         }
     }
@@ -313,8 +411,9 @@ fn print_usage() {
         "  cargo xtask audit\n",
         "  cargo xtask bump-version <major|minor|patch>\n",
         "  cargo xtask coverage [--group foundation|data|platform|ui | --crate <name> | --changed [--base <ref>]]\n",
+        "  cargo xtask live-venue [--changed [--base <ref>] | --all | --venue <name>...] [--retries <n>] [--dry-run]\n",
         "  cargo xtask perf-gate [--profile perf-gate|release] [--package <pkg>]... [--changed [--base <ref>]] [--rounds <n>] [--baseline <path>] [--save-baseline <path>] [--max-regression-pct <pct>]\n",
-        "  cargo xtask verify [--fast] [--baseline <path>] [--full-perf] [--base <ref>] [--skip-dxil] [--skip-spv]\n",
+        "  cargo xtask verify [--fast] [--baseline <path>] [--full-perf] [--base <ref>] [--skip-dxil] [--skip-spv] [--skip-live-venue]\n",
         "  cargo xtask verify-dxil\n",
         "  cargo xtask verify-spv\n",
         "\n",
@@ -328,11 +427,15 @@ fn print_usage() {
         "coverage runs LLVM source-based coverage (crate lines >= 95%, crate regions >= 90%,\n",
         "file lines >= 90%) against foundation, data, platform, and ui crates.\n",
         "\n",
+        "live-venue runs dependency-closure change-triggered live exchange protocol probes\n",
+        "(default --changed) via `venue_live_tests`, skipping cleanly when no venue code or\n",
+        "underlying venue dependency changed.\n",
+        "\n",
         "perf-gate validates performance redlines, Criterion bench compilation, and\n",
         "optional baseline regression comparisons.\n",
         "\n",
         "verify orchestrates fmt, audit, clippy, workspace tests, coverage, perf-gate,\n",
-        "verify-dxil (Windows), and verify-spv (Linux).\n",
+        "verify-dxil (Windows), verify-spv (Linux), and live-venue --changed.\n",
         "\n",
         "verify-dxil recompiles all 16 D3D12 HLSL entry points via dxc.exe and compares\n",
         "each output byte-for-byte against the committed .dxil files.\n",
@@ -345,11 +448,11 @@ fn print_usage() {
 #[derive(Debug, Error)]
 enum CliError {
     #[error(
-        "missing command (expected `audit`, `bump-version`, `coverage`, `perf-gate`, `verify`, `verify-dxil`, or `verify-spv`)"
+        "missing command (expected `audit`, `bump-version`, `coverage`, `live-venue`, `perf-gate`, `verify`, `verify-dxil`, or `verify-spv`)"
     )]
     MissingCommand,
     #[error(
-        "unknown command `{0}` (expected `audit`, `bump-version`, `coverage`, `perf-gate`, `verify`, `verify-dxil`, or `verify-spv`)"
+        "unknown command `{0}` (expected `audit`, `bump-version`, `coverage`, `live-venue`, `perf-gate`, `verify`, `verify-dxil`, or `verify-spv`)"
     )]
     UnknownCommand(String),
     #[error("missing version bump kind (expected `major`, `minor`, or `patch`)")]
@@ -360,6 +463,10 @@ enum CliError {
     MissingCoverageArg,
     #[error("invalid coverage options: {0}")]
     InvalidCoverageArgs(String),
+    #[error("missing value for live-venue flag")]
+    MissingLiveVenueArg,
+    #[error("invalid live-venue options: {0}")]
+    InvalidLiveVenueArgs(String),
     #[error("missing value for perf-gate flag")]
     MissingPerfGateArg,
     #[error("missing value for verify flag")]
@@ -374,6 +481,8 @@ enum CliError {
     Bump(#[from] bump::BumpError),
     #[error(transparent)]
     Coverage(#[from] coverage::CoverageError),
+    #[error(transparent)]
+    LiveVenue(#[from] live_venue::LiveVenueError),
     #[error(transparent)]
     PerfGate(#[from] perf_gate::PerfGateError),
     #[error(transparent)]

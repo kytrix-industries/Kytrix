@@ -51,9 +51,11 @@
     * `cargo test --workspace`（macOS 下使用 `cargo test --workspace -- --test-threads=1`）
     * `cargo xtask coverage`（L0/L1/L2 + L-Platform 共 18 个基石 crate 满足 A 方案双阈值：Crate Lines ≥ 95.00%、Crate Regions ≥ 90.00%、单文件 Lines ≥ 90.00%）
     * `cargo xtask perf-gate --baseline target/perf-baseline.json`（默认使用 `[profile.perf-gate]` 与 5% 回归阈值；涉及发布级延迟验证时可追加 `cargo xtask perf-gate --profile release`）
-    * Windows 下另须通过 `cargo xtask verify-dxil`
+    * Windows 下另须通过 `cargo xtask verify-dxil`（Linux 下为 `cargo xtask verify-spv`）
+    * `cargo xtask live-venue --changed`（`cargo xtask verify` 步骤 `[8/8]` 自动执行）：基于 `cargo metadata --format-version 1` 精确计算 6 个 `venue_*` crate 的内部 workspace 依赖闭包（normal + build，如 `venue_*`、`transport`、`platform_proxy`、`platform_keyring`、`config`、`data_core`、`market_model`、`market_runtime`、`i18n`）与外部第三方依赖闭包，结合 `Cargo.lock` 变更集合、根 `Cargo.toml`（`[workspace.dependencies]` 键级 diff 及 `[profile.*]`/`[patch.*]`）、`.cargo/config.toml`、`rust-toolchain.toml` 与 `crates/testing/venue_live_tests/` 变动精准触发受影响交易所；未触及任何交易所代码或其底层依赖时自动 `[SKIP]` 且不发起网络请求。现网验证仅对瞬态网络/超时/限流错误执行有界退避重试（默认 `--retries 2`），凡协议解码错误（`MarketError::Protocol`）、非法请求（`MarketError::InvalidRequest`）、凭证缺失（`MarketError::CredentialsRequired`）或语义不变量失败均**零重试立即快速失败**。
 * 触及对应子目录时，须在此基础上叠加执行该子目录 `AGENTS.md` 规定的专属门禁（如 `--group foundation`、`--group data`、`--crate ui`、`--group platform`）。
-* 所有验收命令必须在最后一次改动后验证通过；严禁通过新增 `#[allow(...)]`、跳过或忽略测试（`#[ignore]`）、放宽 `perf-gate` 回归阈值（`--max-regression-pct`）或人为刷分/逃避覆盖率等方式绕过失败。
+* 凡变更触及任一交易所 crate 或其底层依赖（包括 `transport`/`platform_proxy`/`market_runtime` 等内部传递依赖及对应外部 `Cargo.lock` 依赖），最终交付前**严禁**在 `cargo xtask verify` 中使用 `--skip-live-venue` 跳过现网协议门禁。
+* 所有验收命令必须在最后一次改动后验证通过；严禁通过新增 `#[allow(...)]`、跳过或忽略测试（`#[ignore]`）、在触及交易所或其底层依赖时使用 `--skip-live-venue`、放宽 `perf-gate` 回归阈值（`--max-regression-pct`）或人为刷分/逃避覆盖率等方式绕过失败。
 * 若因宿主环境或工具链缺失导致任一命令无法执行，必须如实报告阻塞原因，不得声称验收通过。
 
 ## 8. 数值边界与热路径安全

@@ -17,7 +17,7 @@ use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::value::RawValue;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
 const MAX_RETAINED_SCRATCH_CAP: usize = 2 * 1024 * 1024;
 
@@ -70,10 +70,24 @@ impl WireTradeSide {
     }
 }
 
+pub(crate) trait HyperliquidInfoReq: Serialize {
+    fn info_kind(&self) -> &'static str;
+
+    fn info_dex(&self) -> Option<&str> {
+        None
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct InfoTypeReq {
     #[serde(rename = "type")]
     pub kind: &'static str,
+}
+
+impl HyperliquidInfoReq for InfoTypeReq {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
 }
 
 #[derive(Serialize)]
@@ -84,6 +98,16 @@ pub(crate) struct InfoDexReq<'a> {
     pub dex: Option<&'a str>,
 }
 
+impl HyperliquidInfoReq for InfoDexReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
+
+    fn info_dex(&self) -> Option<&str> {
+        self.dex
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct InfoCoinReq<'a> {
     #[serde(rename = "type")]
@@ -92,12 +116,24 @@ pub(crate) struct InfoCoinReq<'a> {
     pub coin: &'a str,
 }
 
+impl HyperliquidInfoReq for InfoCoinReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct CandleSnapshotReq<'a> {
     #[serde(rename = "type")]
     pub kind: &'static str,
     #[serde(rename = "req")]
     pub req: CandleSnapshotInner<'a>,
+}
+
+impl HyperliquidInfoReq for CandleSnapshotReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
 }
 
 #[derive(Serialize)]
@@ -122,6 +158,16 @@ pub(crate) struct InfoUserReq<'a> {
     pub dex: Option<&'a str>,
 }
 
+impl HyperliquidInfoReq for InfoUserReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
+
+    fn info_dex(&self) -> Option<&str> {
+        self.dex
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct InfoUserFillsReq<'a> {
     #[serde(rename = "type")]
@@ -130,6 +176,12 @@ pub(crate) struct InfoUserFillsReq<'a> {
     pub user: &'a str,
     #[serde(rename = "aggregateByTime")]
     pub aggregate_by_time: bool,
+}
+
+impl HyperliquidInfoReq for InfoUserFillsReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
 }
 
 #[derive(Serialize)]
@@ -146,6 +198,12 @@ pub(crate) struct InfoUserFillsByTimeReq<'a> {
     pub aggregate_by_time: bool,
 }
 
+impl HyperliquidInfoReq for InfoUserFillsByTimeReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct InfoUserLedgerReq<'a> {
     #[serde(rename = "type")]
@@ -154,6 +212,12 @@ pub(crate) struct InfoUserLedgerReq<'a> {
     pub user: &'a str,
     #[serde(rename = "startTime")]
     pub start_time: i64,
+}
+
+impl HyperliquidInfoReq for InfoUserLedgerReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
 }
 
 #[derive(Serialize)]
@@ -166,6 +230,12 @@ pub(crate) struct InfoUserFundingReq<'a> {
     pub start_time: i64,
     #[serde(rename = "endTime")]
     pub end_time: i64,
+}
+
+impl HyperliquidInfoReq for InfoUserFundingReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
 }
 
 #[derive(Deserialize)]
@@ -264,16 +334,12 @@ pub(crate) struct WireOutcomeQuestion {
     pub settled_named_outcomes: Vec<u64>,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct WireOutcomeTemplates {
-    #[serde(default, rename = "templates")]
-    pub templates: Vec<WireOutcomeTemplate>,
-}
+pub(crate) type WireOutcomeTemplates = Vec<WireOutcomeTemplate>;
 
 #[derive(Deserialize)]
 pub(crate) struct WireOutcomeTemplate {
     #[serde(rename = "id")]
-    pub id: u64,
+    pub id: SmolStr,
     #[serde(rename = "name")]
     pub name: SmolStr,
 }
@@ -485,12 +551,6 @@ pub(crate) struct WireHistoricalOrder {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct WireFillLiquidation {
-    #[serde(default, rename = "method")]
-    pub method: SmolStr,
-}
-
-#[derive(Deserialize)]
 pub(crate) struct WireUserFill {
     #[serde(rename = "coin")]
     pub coin: SmolStr,
@@ -509,7 +569,7 @@ pub(crate) struct WireUserFill {
     #[serde(rename = "closedPnl")]
     pub closed_pnl: WireDecimal,
     #[serde(default, rename = "hash")]
-    pub hash: SmolStr,
+    pub hash: Option<SmolStr>,
     #[serde(default, rename = "oid")]
     pub oid: u64,
     #[serde(default, rename = "crossed")]
@@ -521,15 +581,15 @@ pub(crate) struct WireUserFill {
     #[serde(rename = "tid")]
     pub tid: u64,
     #[serde(default, rename = "liquidation")]
-    pub liquidation: Option<WireFillLiquidation>,
+    pub liquidation: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireLedgerUpdate {
     #[serde(rename = "time")]
     pub time: UnixMillis,
-    #[serde(rename = "hash")]
-    pub hash: SmolStr,
+    #[serde(default, rename = "hash")]
+    pub hash: Option<SmolStr>,
     #[serde(rename = "delta")]
     pub delta: WireLedgerDelta,
 }
@@ -578,7 +638,7 @@ pub(crate) struct WireFundingLedgerEntry {
     #[serde(rename = "time")]
     pub time: UnixMillis,
     #[serde(default, rename = "hash")]
-    pub hash: SmolStr,
+    pub hash: Option<SmolStr>,
     #[serde(rename = "delta")]
     pub delta: WireFundingDelta,
 }
@@ -1138,13 +1198,11 @@ pub(crate) struct WsSpotStateData {
 
 #[derive(Deserialize)]
 pub(crate) struct WsOpenOrdersData {
-    #[serde(default, rename = "isSnapshot")]
-    pub is_snapshot: bool,
     #[serde(default, rename = "user")]
     pub user: Option<SmolStr>,
     #[serde(default, rename = "dex")]
     pub dex: Option<SmolStr>,
-    #[serde(default, rename = "orders", alias = "openOrders")]
+    #[serde(default, rename = "orders")]
     pub orders: Vec<WireOpenOrder>,
 }
 
@@ -1152,7 +1210,7 @@ pub(crate) enum WireWsFundingItem {
     Nested(WireFundingLedgerEntry),
     Flat {
         time: UnixMillis,
-        hash: SmolStr,
+        hash: Option<SmolStr>,
         coin: SmolStr,
         usdc: WireDecimal,
         szi: WireDecimal,
@@ -1181,7 +1239,7 @@ impl<'de> Visitor<'de> for WireWsFundingItemVisitor {
         while let Some(key) = map.next_key::<Cow<'de, str>>()? {
             match key.as_ref() {
                 "time" => time = Some(map.next_value()?),
-                "hash" => hash = Some(map.next_value()?),
+                "hash" => hash = map.next_value()?,
                 "delta" => delta = Some(map.next_value()?),
                 "coin" => coin = Some(map.next_value()?),
                 "usdc" => usdc = Some(map.next_value()?),
@@ -1194,7 +1252,6 @@ impl<'de> Visitor<'de> for WireWsFundingItemVisitor {
         }
 
         let time = time.ok_or_else(|| de::Error::missing_field("time"))?;
-        let hash = hash.unwrap_or_default();
         if let Some(delta) = delta {
             return Ok(WireWsFundingItem::Nested(WireFundingLedgerEntry {
                 time,
@@ -1338,8 +1395,8 @@ impl FastAssetCtxDecoder {
         }
         .deserialize(&mut de)
         .and_then(|()| de.end())
-        .map_err(|_| MarketError::Protocol {
-            reason: SmolStr::new_static("invalid fastAssetCtxs json"),
+        .map_err(|err| MarketError::Protocol {
+            reason: format_smolstr!("hyperliquid fastAssetCtxs decode: {err}"),
         });
         self.shrink_oversized();
         res

@@ -65,13 +65,14 @@ use crate::{
     },
     categories::{all_categories, classify_tags, other_category, resolve_category_filter},
     clob::{
-        ClobBookLevelDto, decode_batch_history_json, decode_trades_json, history_window,
-        parse_snapshot_levels, parse_trade_side,
+        ClobBookLevelDto, MAX_HISTORY_PAGES, MAX_TRADES_PAGES, decode_price_history_json,
+        decode_trades_json, history_interval, parse_snapshot_levels, parse_trade_side,
     },
     gamma::{GammaTagDto, MAX_CHILD_EVENT_PAGES, decode_events_page_json},
     http_client::{
-        WireId, WireNumber, WireTimestamp, build_url, f64_to_decimal, map_http_status,
-        map_transport_error, parse_iso_timestamp,
+        ConditionIdCache, MAX_POLYMARKET_BODY_BYTES, WireId, WireNumber, WireTimestamp, build_url,
+        extract_error_detail, f64_to_decimal, map_http_status, map_transport_error,
+        normalize_condition_id, parse_iso_timestamp, polymarket_http_profile,
     },
     ws::{
         AssetRefTracker, WsStreamSink, attach_ws_session, decode_order_book_updates,
@@ -193,6 +194,31 @@ async fn spawn_truncated_http_server() -> SocketAddr {
                 let _ = stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"short\":1}")
                     .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_oversized_header_http_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    rt.spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let rt_inner = tokio::runtime::Handle::try_current().unwrap();
+            rt_inner.spawn(async move {
+                let mut scratch = [0u8; 512];
+                let _ = stream.read(&mut scratch).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    MAX_POLYMARKET_BODY_BYTES + 1024
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.shutdown().await;
             });
         }
@@ -507,6 +533,10 @@ fn wire_primitives_url_builder_and_error_mapping() {
         Err(MarketError::InvalidRequest { .. })
     ));
 
+    let profile = polymarket_http_profile();
+    assert_eq!(profile.max_body_bytes, MAX_POLYMARKET_BODY_BYTES);
+    assert!(profile.max_body_bytes >= 32 * 1024 * 1024);
+
     assert_eq!(
         map_transport_error(TransportError::Cancelled),
         MarketError::Cancelled
@@ -523,6 +553,25 @@ fn wire_primitives_url_builder_and_error_mapping() {
         }),
         MarketError::Timeout
     );
+    match map_transport_error(TransportError::ResponseBodyTooLarge {
+        limit: 8_388_608,
+        actual: Some(11_560_000),
+    }) {
+        MarketError::Protocol { reason } => {
+            assert!(reason.contains("11560000"));
+            assert!(reason.contains("8388608"));
+        }
+        other => panic!("expected Protocol for ResponseBodyTooLarge, got {other:?}"),
+    }
+    match map_transport_error(TransportError::ResponseBodyTooLarge {
+        limit: 8_388_608,
+        actual: None,
+    }) {
+        MarketError::Protocol { reason } => {
+            assert!(reason.contains("8388608"));
+        }
+        other => panic!("expected Protocol for ResponseBodyTooLarge without actual, got {other:?}"),
+    }
     assert!(matches!(
         map_transport_error(TransportError::ResponseRead {
             reason: SmolStr::new_static("eof"),
@@ -544,6 +593,10 @@ fn wire_primitives_url_builder_and_error_mapping() {
     assert!(matches!(
         map_http_status(StatusCode::NOT_FOUND, false),
         MarketError::InvalidRequest { .. }
+    ));
+    assert!(matches!(
+        map_http_status(StatusCode::GONE, false),
+        MarketError::Protocol { .. }
     ));
     assert_eq!(
         map_http_status(StatusCode::REQUEST_TIMEOUT, false),
@@ -569,36 +622,68 @@ fn wire_primitives_url_builder_and_error_mapping() {
         MarketError::Protocol { .. }
     ));
 
-    let now = 1_750_000_000i64;
-    let w1h = history_window(PredictionRange::Hour1, now);
-    assert_eq!(w1h.fidelity, 1);
-    assert_eq!(w1h.interval, None);
-    assert_eq!(w1h.start_ts, Some(now - 3_600));
-    assert_eq!(w1h.end_ts, Some(now));
+    assert_eq!(extract_error_detail(b""), None);
+    assert_eq!(extract_error_detail(b"   "), None);
+    assert_eq!(extract_error_detail(&[0xff, 0xfe]), None);
+    assert_eq!(
+        extract_error_detail(br#"{"error":"  CLOB price history has been retired  "}"#),
+        Some(SmolStr::new_static("CLOB price history has been retired"))
+    );
+    assert_eq!(
+        extract_error_detail(br#"{"error":"   "}"#),
+        Some(SmolStr::new_static(r#"{"error":"   "}"#))
+    );
+    assert_eq!(
+        extract_error_detail(b"plain text error"),
+        Some(SmolStr::new_static("plain text error"))
+    );
+    let long_utf8 = format!("{}{}", "a".repeat(239), "€€€");
+    let truncated_detail = extract_error_detail(long_utf8.as_bytes()).unwrap();
+    assert_eq!(truncated_detail.len(), 239);
 
-    let w6h = history_window(PredictionRange::Hour6, now);
-    assert_eq!(w6h.fidelity, 5);
-    assert_eq!(w6h.start_ts, Some(now - 21_600));
+    let valid_64 = "0x01471AAE5379796E82E11F351B5BD8C2DE000000000000000000000000000000";
+    let valid_62 = "0X01471aae5379796e82e11f351b5bd8c2de0000000000000000000000000000";
+    assert_eq!(
+        normalize_condition_id(valid_64).as_deref(),
+        Some("0x01471aae5379796e82e11f351b5bd8c2de000000000000000000000000000000")
+    );
+    assert_eq!(
+        normalize_condition_id(valid_62).as_deref(),
+        Some("0x01471aae5379796e82e11f351b5bd8c2de0000000000000000000000000000")
+    );
+    assert_eq!(normalize_condition_id("0xdeadbeef"), None);
+    assert_eq!(normalize_condition_id("not-hex"), None);
+    assert_eq!(
+        normalize_condition_id(
+            "0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        ),
+        None
+    );
 
-    let w1d = history_window(PredictionRange::Day1, now);
-    assert_eq!(w1d.fidelity, 10);
-    assert_eq!(w1d.start_ts, Some(now - 86_400));
+    let cache = ConditionIdCache::with_capacity(2);
+    let cid_a = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let cid_b = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    cache.insert("  ", cid_a);
+    cache.insert("t1", "invalid-cid");
+    cache.insert_many(["t1"], "invalid-cid");
+    assert_eq!(cache.get("t1"), None);
+    cache.insert("t1", cid_a);
+    cache.insert("t1", cid_a);
+    cache.insert("t1", cid_b);
+    assert_eq!(cache.get("t1").as_deref(), Some(cid_b));
+    cache.insert_many(["t2", "t3"], cid_a);
+    assert_eq!(cache.get("t1"), None);
+    assert_eq!(cache.get("t2").as_deref(), Some(cid_a));
+    assert_eq!(cache.get("t3").as_deref(), Some(cid_a));
+    cache.clear();
+    assert_eq!(cache.get("t2"), None);
 
-    let w1w = history_window(PredictionRange::Week1, now);
-    assert_eq!(w1w.fidelity, 60);
-    assert_eq!(w1w.start_ts, Some(now - 604_800));
-
-    let w1m = history_window(PredictionRange::Month1, now);
-    assert_eq!(w1m.fidelity, 60);
-    assert_eq!(w1m.interval, Some("1m"));
-    assert_eq!(w1m.start_ts, None);
-    assert_eq!(w1m.end_ts, None);
-
-    let wall = history_window(PredictionRange::All, now);
-    assert_eq!(wall.fidelity, 720);
-    assert_eq!(wall.interval, Some("max"));
-    assert_eq!(wall.start_ts, None);
-    assert_eq!(wall.end_ts, None);
+    assert_eq!(history_interval(PredictionRange::Hour1), "1h");
+    assert_eq!(history_interval(PredictionRange::Hour6), "6h");
+    assert_eq!(history_interval(PredictionRange::Day1), "1d");
+    assert_eq!(history_interval(PredictionRange::Week1), "1w");
+    assert_eq!(history_interval(PredictionRange::Month1), "1m");
+    assert_eq!(history_interval(PredictionRange::All), "max");
 }
 
 #[test]
@@ -1388,6 +1473,68 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
         })
     ));
 
+    let oversized_addr = spawn_oversized_header_http_server().await;
+    let oversized_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: format_smolstr!("http://{oversized_addr}"),
+        clob_http: format_smolstr!("http://{oversized_addr}"),
+        data_http: format_smolstr!("http://{oversized_addr}"),
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
+    });
+    match oversized_adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Polymarket,
+                category: None,
+                search: None,
+                cursor: None,
+                page_size: 12,
+            },
+        )
+        .await
+    {
+        Err(MarketError::Protocol { reason }) => {
+            assert!(reason.contains("GET /events/keyset"));
+            assert!(reason.contains("too large"));
+        }
+        other => panic!("expected Protocol on oversized body, got {other:?}"),
+    }
+
+    let large_body_handler: HttpHandler = Arc::new(|path, _query, _body| match path.as_str() {
+        "/events/keyset" => {
+            let pad = " ".repeat(9 * 1024 * 1024);
+            (
+                StatusCode::OK,
+                format!(
+                    r#"{{"events":[{{"id":"ev-big","title":"Big Sports Page","markets":[]}}],"next_cursor":null}}{pad}"#
+                ),
+            )
+        }
+        _ => (StatusCode::NOT_FOUND, String::new()),
+    });
+    let large_addr = spawn_http_server(large_body_handler).await;
+    let large_adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: format_smolstr!("http://{large_addr}"),
+        clob_http: format_smolstr!("http://{large_addr}"),
+        data_http: format_smolstr!("http://{large_addr}"),
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
+    });
+    let large_page = large_adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Polymarket,
+                category: None,
+                search: None,
+                cursor: None,
+                page_size: 12,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(large_page.events.len(), 1);
+    assert_eq!(large_page.events[0].title.as_str(), "Big Sports Page");
+
     transport.lifecycle().cancel();
     assert_eq!(
         adapter
@@ -1413,36 +1560,78 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
 }
 
 #[tokio::test]
-async fn clob_batch_history_and_order_book_loopback() {
-    let batch_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let batch_clone = Arc::clone(&batch_bodies);
-    let handler: HttpHandler = Arc::new(move |path, query, body| {
+async fn data_api_v2_price_history_and_clob_order_book_loopback() {
+    let seen_history: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_history);
+    let paged_hits = Arc::new(AtomicU32::new(0));
+    let paged_srv = Arc::clone(&paged_hits);
+    let handler: HttpHandler = Arc::new(move |path, query, _body| {
         let q = query.as_deref().unwrap_or("");
         match path.as_str() {
-            "/batch-prices-history" => {
-                let text = String::from_utf8_lossy(&body).into_owned();
-                batch_clone.lock().push(text.clone());
-                if text.contains("err-tok") {
-                    return (StatusCode::TOO_MANY_REQUESTS, String::new());
-                }
-                let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-                let markets = parsed["markets"].as_array().unwrap();
-                let mut map = serde_json::Map::new();
-                for (i, m) in markets.iter().enumerate() {
-                    let id = m.as_str().unwrap();
-                    if id == "tok-missing" {
-                        continue;
+            "/v2/prices-history" => {
+                seen_clone.lock().push((path.clone(), query.clone()));
+                let params: AHashMap<String, String> = url::form_urlencoded::parse(q.as_bytes())
+                    .into_owned()
+                    .collect();
+                let token = params.get("token_id").map(String::as_str).unwrap_or("");
+                let cursor = params.get("cursor").map(String::as_str);
+                match token {
+                    "err-tok" => (StatusCode::TOO_MANY_REQUESTS, String::new()),
+                    "gone-tok" => (
+                        StatusCode::GONE,
+                        r#"{"error":"endpoint retired"}"#.to_owned(),
+                    ),
+                    "tok-missing" => (
+                        StatusCode::OK,
+                        r#"{"data":[],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#.to_owned(),
+                    ),
+                    "tok-null" => (
+                        StatusCode::OK,
+                        r#"{"data":null,"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#.to_owned(),
+                    ),
+                    "tok-paged" => match cursor {
+                        None => (
+                            StatusCode::OK,
+                            r#"{"data":[{"timestamp":1700000060,"price":0.52,"resolution_seconds":60}],"pagination":{"limit":1,"offset":0,"has_more":true,"next_cursor":" cur-2 "}}"#.to_owned(),
+                        ),
+                        Some("cur-2") => (
+                            StatusCode::OK,
+                            r#"{"data":[{"timestamp":1700000060,"price":0.52,"resolution_seconds":60},{"timestamp":1700000000,"price":0.48,"resolution_seconds":60},{"timestamp":1700000120,"price":0.58,"resolution_seconds":0}],"pagination":{"limit":3,"offset":1,"has_more":true,"next_cursor":"cur-2"}}"#.to_owned(),
+                        ),
+                        _ => (StatusCode::BAD_REQUEST, String::new()),
+                    },
+                    "tok-infinite" => {
+                        let n = paged_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            StatusCode::OK,
+                            format!(
+                                r#"{{"data":[{{"timestamp":{},"price":0.5,"resolution_seconds":60}}],"pagination":{{"limit":1,"offset":0,"has_more":true,"next_cursor":"c-{n}"}}}}"#,
+                                1_700_000_000i64 + i64::from(n) * 60
+                            ),
+                        )
                     }
-                    let pts = serde_json::json!([
-                        {"t": 1700000120 + i as i64, "p": 0.65},
-                        {"t": 1700000060 + i as i64, "p": 0.55},
-                        {"t": -10, "p": 0.5},
-                        {"t": 1700000180, "p": -0.2}
-                    ]);
-                    map.insert(id.to_owned(), pts);
+                    other => {
+                        let offset = other
+                            .strip_prefix("tok-")
+                            .and_then(|n| n.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let resp = serde_json::json!({
+                            "data": [
+                                {"timestamp": 1700000120 + offset, "price": 0.65, "resolution_seconds": 60},
+                                {"timestamp": 1700000060 + offset, "price": 0.55, "resolution_seconds": 60},
+                                {"timestamp": -10, "price": 0.5, "resolution_seconds": 60},
+                                {"timestamp": 1700000180, "price": -0.2, "resolution_seconds": 60}
+                            ],
+                            "pagination": {
+                                "limit": 10000,
+                                "offset": 0,
+                                "has_more": false,
+                                "next_cursor": null
+                            }
+                        });
+                        (StatusCode::OK, resp.to_string())
+                    }
                 }
-                let resp = serde_json::json!({ "history": map });
-                (StatusCode::OK, resp.to_string())
             }
             "/book" if q == "token_id=tok-ok" => (
                 StatusCode::OK,
@@ -1484,52 +1673,75 @@ async fn clob_batch_history_and_order_book_loopback() {
     assert!(empty.is_empty());
 
     let mut legs = Vec::new();
-    for i in 0..22 {
+    for i in 0..10 {
         legs.push(leg_ref("e1", "m1", &format!("tok-{i}")));
     }
     legs.push(leg_ref("e1", "m1", "tok-0"));
     legs.push(leg_ref("e1", "m1", "tok-missing"));
+    legs.push(leg_ref("e1", "m1", "tok-null"));
 
     let series = adapter
         .prediction_series(&ctx, event_ref("e1"), legs, PredictionRange::Day1)
         .await
         .unwrap();
-    assert_eq!(series.len(), 24);
+    assert_eq!(series.len(), 13);
     assert_eq!(series[0].points.len(), 2);
     assert!(series[0].points[0].timestamp < series[0].points[1].timestamp);
     assert_eq!(series[0].points[0].probability, Decimal::new(55, 2));
-    assert_eq!(series[22].points, series[0].points);
-    assert!(series[23].points.is_empty());
+    assert_eq!(series[10].points, series[0].points);
+    assert!(series[11].points.is_empty());
+    assert!(series[12].points.is_empty());
 
     {
-        let bodies = batch_bodies.lock();
-        assert_eq!(bodies.len(), 2);
-        let b0: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
-        let b1: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
-        assert_eq!(b0["markets"].as_array().unwrap().len(), 20);
-        assert_eq!(b1["markets"].as_array().unwrap().len(), 3);
-        assert_eq!(b0["fidelity"], 10);
-        assert!(b0.get("interval").is_none());
-        assert!(b0.get("start_ts").is_some());
-        assert!(b0.get("end_ts").is_some());
+        let reqs = seen_history.lock();
+        assert_eq!(reqs.len(), 12);
+        assert!(reqs.iter().all(|(p, q)| p == "/v2/prices-history"
+            && q.as_deref().unwrap_or("").contains("interval=1d")));
     }
 
-    let _all = adapter
+    let paged = adapter
         .prediction_series(
             &ctx,
             event_ref("e1"),
-            vec![leg_ref("e1", "m1", "tok-0")],
+            vec![leg_ref("e1", "m1", "tok-paged")],
             PredictionRange::All,
         )
         .await
         .unwrap();
+    assert_eq!(paged.len(), 1);
+    assert_eq!(paged[0].points.len(), 3);
+    assert_eq!(
+        paged[0].points[0].timestamp,
+        UnixMillis::from_secs(1_700_000_000).unwrap()
+    );
+    assert_eq!(
+        paged[0].points[1].timestamp,
+        UnixMillis::from_secs(1_700_000_060).unwrap()
+    );
+    assert_eq!(
+        paged[0].points[2].timestamp,
+        UnixMillis::from_secs(1_700_000_120).unwrap()
+    );
     {
-        let bodies = batch_bodies.lock();
-        let last: serde_json::Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
-        assert_eq!(last["fidelity"], 720);
-        assert_eq!(last["interval"], "max");
-        assert!(last.get("start_ts").is_none());
+        let reqs = seen_history.lock();
+        assert!(reqs.iter().any(|(p, q)| p == "/v2/prices-history"
+            && q.as_deref() == Some("token_id=tok-paged&interval=max&cursor=cur-2")));
     }
+
+    let capped = adapter
+        .prediction_series(
+            &ctx,
+            event_ref("e1"),
+            vec![leg_ref("e1", "m1", "tok-infinite")],
+            PredictionRange::Week1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        paged_hits.load(Ordering::SeqCst) as usize,
+        MAX_HISTORY_PAGES
+    );
+    assert_eq!(capped[0].points.len(), MAX_HISTORY_PAGES);
 
     assert_eq!(
         adapter
@@ -1543,6 +1755,21 @@ async fn clob_batch_history_and_order_book_loopback() {
             .unwrap_err(),
         MarketError::RateLimited
     );
+    match adapter
+        .prediction_series(
+            &ctx,
+            event_ref("e1"),
+            vec![leg_ref("e1", "m1", "gone-tok")],
+            PredictionRange::Hour1,
+        )
+        .await
+    {
+        Err(MarketError::Protocol { reason }) => {
+            assert!(reason.contains("GET /v2/prices-history"));
+            assert!(reason.contains("endpoint retired"));
+        }
+        other => panic!("expected Protocol on HTTP 410, got {other:?}"),
+    }
     assert!(matches!(
         adapter
             .prediction_series(
@@ -2578,46 +2805,116 @@ async fn gamma_event_detail_enriched_metadata_and_resolution_status_loopback() {
 
 #[tokio::test]
 async fn data_api_prediction_trades_loopback_and_fault_matrix() {
+    const CID_OK: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const CID_OTHER: &str = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    const CID_PAGED: &str = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const CID_EMPTY: &str = "0x4444444444444444444444444444444444444444444444444444444444444444";
+    const CID_429: &str = "0x5555555555555555555555555555555555555555555555555555555555555555";
+    const CID_500: &str = "0x6666666666666666666666666666666666666666666666666666666666666666";
+    const CID_BAD: &str = "0x7777777777777777777777777777777777777777777777777777777777777777";
+    const CID_CACHED: &str = "0x8888888888888888888888888888888888888888888888888888888888888888";
+    const CID_INF: &str = "0x9999999999999999999999999999999999999999999999999999999999999999";
+
     let seen_queries: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen_queries);
+    let inf_hits = Arc::new(AtomicU32::new(0));
+    let inf_srv = Arc::clone(&inf_hits);
     let handler: HttpHandler = Arc::new(move |path, query, _body| {
         seen_clone.lock().push((path.clone(), query.clone()));
         let q = query.as_deref().unwrap_or("");
         match path.as_str() {
-            "/trades" if q.contains("asset=tok-ok") => (
+            "/events/ev-cached" => (
                 StatusCode::OK,
-                r#"[
-                    {"asset":"tok-other","conditionId":"0xabc","price":0.9,"size":10,"side":"BUY","timestamp":1713398500,"transactionHash":"0xskip1"},
-                    {"asset_id":"tok-wrong","conditionId":"0xabc","price":0.9,"size":10,"side":"BUY","timestamp":1713398500,"transactionHash":"0xskip2"},
-                    {"asset":"tok-ok","conditionId":"0xother_cond","price":0.55,"size":"100","side":"BUY","timestamp":1713398400,"transactionHash":"0xtx1"},
-                    {"asset_id":"tok-ok","price":"0.60","size":"25.5","side":"sell","timestamp":"1713398450000","id":77},
-                    {"price":0.42,"size":10,"side":"BUY","timestamp":"2026-01-01T00:00:00Z"},
-                    {"asset":"tok-ok","price":"-0.1","size":5,"side":"BUY","timestamp":1713398410,"id":"bad-neg-price"},
-                    {"asset":"tok-ok","price":"0.5","size":"0","side":"BUY","timestamp":1713398410,"id":"bad-zero-size"},
-                    {"asset":"tok-ok","price":"0.5","size":"5","side":"HOLD","timestamp":1713398410,"id":"bad-side"},
-                    {"asset":"tok-ok","price":"0.5","size":"5","side":"BUY","timestamp":"bad-ts","id":"bad-ts"},
-                    {"asset":"tok-ok","price":"79228162514264337593543950335","size":"10","side":"BUY","timestamp":1713398410,"id":"overflow"}
-                ]"#
-                .to_owned(),
+                format!(
+                    r#"{{"id":"ev-cached","title":"Cached Event","markets":[{{"id":"m-cached","conditionId":"{CID_CACHED}","version":"v2","positionIds":["tok-cached-yes","tok-cached-no"],"outcomes":["Yes","No"]}}]}}"#
+                ),
             ),
-            "/trades" if q.contains("asset=tok-cid") => (
+            "/events/keyset" if q.contains("parent_event_id=ev-cached") => {
+                (StatusCode::OK, r#"{"events":[]}"#.to_owned())
+            }
+            "/v2/tokens" if q == "token_id=tok-ok" => (
                 StatusCode::OK,
-                r#"[
-                    {"asset":"tok-cid","conditionId":"0xdeadbeef","price":0.75,"size":20,"side":"BUY","timestamp":1713398401,"transactionHash":"0xmatch"},
-                    {"asset":"tok-cid","conditionId":"0x00000000","price":0.25,"size":20,"side":"SELL","timestamp":1713398402,"transactionHash":"0xmismatch"}
-                ]"#
-                .to_owned(),
+                format!(
+                    r#"{{"data":[{{"token_id":"tok-ok","condition_id":"{CID_OK}","opposite_token_id":"tok-opp"}}]}}"#
+                ),
             ),
-            "/trades" if q.contains("asset=tok-empty") => (StatusCode::OK, "[]".to_owned()),
-            "/trades" if q.contains("asset=tok-429") => {
-                (StatusCode::TOO_MANY_REQUESTS, String::new())
+            "/v2/tokens" if q == "token_id=tok-unknown" => {
+                (StatusCode::OK, r#"{"data":[]}"#.to_owned())
             }
-            "/trades" if q.contains("asset=tok-500") => {
-                (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+            "/v2/tokens" if q == "token_id=tok-null-envelope" => {
+                (StatusCode::OK, r#"{"data":null}"#.to_owned())
             }
-            "/trades" if q.contains("asset=tok-malformed") => {
-                (StatusCode::OK, "{broken".to_owned())
+            "/v2/tokens" if q == "token_id=tok-bad-cid" => (
+                StatusCode::OK,
+                r#"{"data":[{"token_id":"tok-bad-cid","condition_id":"not-a-cid"}]}"#.to_owned(),
+            ),
+            "/v2/tokens" if q == "token_id=tok-400" => (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid token id: tok-400","code":"invalid_request"}"#.to_owned(),
+            ),
+            "/v2/trades" if q.contains(CID_OK) => (
+                StatusCode::OK,
+                format!(
+                    r#"{{"data":[
+                        {{"token_id":"tok-other","condition_id":"{CID_OK}","price":0.9,"size":10,"side":"BUY","timestamp":1713398500,"transaction_hash":"0xskip1"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OTHER}","price":0.9,"size":10,"side":"BUY","timestamp":1713398500,"transaction_hash":"0xskip2"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OK}","price":0.55,"size":100,"side":"BUY","timestamp":1713398400,"transaction_hash":"0xtx1"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OK}","price":0.60,"size":25.5,"side":"sell","timestamp":"1713398450000","transaction_hash":"0xtx2"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OK}","price":0.42,"size":10,"side":"BUY","timestamp":"2026-01-01T00:00:00Z","transaction_hash":""}},
+                        {{"token_id":"tok-opp","condition_id":"{CID_OK}","price":0.45,"size":30,"side":"SELL","timestamp":1713398460,"transaction_hash":"0xopp1"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OK}","price":-0.1,"size":5,"side":"BUY","timestamp":1713398410,"transaction_hash":"0xbad1"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OK}","price":1.5,"size":5,"side":"BUY","timestamp":1713398410,"transaction_hash":"0xbad2"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OK}","price":0.5,"size":0,"side":"BUY","timestamp":1713398410,"transaction_hash":"0xbad3"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OK}","price":0.5,"size":5,"side":"HOLD","timestamp":1713398410,"transaction_hash":"0xbad4"}},
+                        {{"token_id":"tok-ok","condition_id":"{CID_OK}","price":0.5,"size":5,"side":"BUY","timestamp":"bad-ts","transaction_hash":"0xbad5"}}
+                    ],"pagination":{{"limit":1000,"offset":0,"has_more":false,"next_cursor":null}}}}"#
+                ),
+            ),
+            "/v2/trades" if q.contains(CID_CACHED) => (
+                StatusCode::OK,
+                format!(
+                    r#"{{"data":[{{"token_id":"tok-cached-yes","condition_id":"{CID_CACHED}","price":0.64,"size":50,"side":"BUY","timestamp":1713398600,"transaction_hash":"0xcached1"}}],"pagination":{{"limit":40,"offset":0,"has_more":false,"next_cursor":null}}}}"#
+                ),
+            ),
+            "/v2/trades" if q.contains(CID_PAGED) => {
+                if q.contains("cursor=tr-p2") {
+                    (
+                        StatusCode::OK,
+                        format!(
+                            r#"{{"data":[{{"token_id":"tok-paged","condition_id":"{CID_PAGED}","price":0.58,"size":12,"side":"SELL","timestamp":1713398390,"transaction_hash":"0xp2"}}],"pagination":{{"limit":4,"offset":4,"has_more":false,"next_cursor":null}}}}"#
+                        ),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        format!(
+                            r#"{{"data":[
+                                {{"token_id":"tok-other-side","condition_id":"{CID_PAGED}","price":0.42,"size":10,"side":"BUY","timestamp":1713398410,"transaction_hash":"0xother"}},
+                                {{"token_id":"tok-paged","condition_id":"{CID_PAGED}","price":0.55,"size":8,"side":"BUY","timestamp":1713398400,"transaction_hash":"0xp1"}}
+                            ],"pagination":{{"limit":4,"offset":0,"has_more":true,"next_cursor":"tr-p2"}}}}"#
+                        ),
+                    )
+                }
             }
+            "/v2/trades" if q.contains(CID_INF) => {
+                let n = inf_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    StatusCode::OK,
+                    format!(
+                        r#"{{"data":[{{"token_id":"tok-other","condition_id":"{CID_INF}","price":0.5,"size":1,"side":"BUY","timestamp":1713398400,"transaction_hash":"0xinf{n}"}}],"pagination":{{"limit":2,"offset":0,"has_more":true,"next_cursor":"tr-inf-{n}"}}}}"#
+                    ),
+                )
+            }
+            "/v2/trades" if q.contains(CID_EMPTY) => (
+                StatusCode::OK,
+                r#"{"data":null,"pagination":{"limit":20,"offset":0,"has_more":false,"next_cursor":null}}"#.to_owned(),
+            ),
+            "/v2/trades" if q.contains(CID_429) => (StatusCode::TOO_MANY_REQUESTS, String::new()),
+            "/v2/trades" if q.contains(CID_500) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "upstream database timeout".to_owned(),
+            ),
+            "/v2/trades" if q.contains(CID_BAD) => (StatusCode::OK, "{broken".to_owned()),
             _ => (StatusCode::NOT_FOUND, String::new()),
         }
     });
@@ -2651,7 +2948,7 @@ async fn data_api_prediction_trades_loopback_and_fault_matrix() {
             event_ref("e1"),
             Vec::new(),
             leg_ref("e1", "m1", "tok-ok"),
-            1000,
+            1_500,
         )
         .await
         .unwrap();
@@ -2671,7 +2968,7 @@ async fn data_api_prediction_trades_loopback_and_fault_matrix() {
                 .as_i64()
         )
     );
-    assert_eq!(trades[1].trade_id.as_str(), "77");
+    assert_eq!(trades[1].trade_id.as_str(), "0xtx2");
     assert_eq!(trades[1].side, TradeSide::Sell);
     assert_eq!(trades[1].price, Decimal::new(60, 2));
     assert_eq!(trades[1].size, Decimal::new(255, 1));
@@ -2688,12 +2985,30 @@ async fn data_api_prediction_trades_loopback_and_fault_matrix() {
         UnixMillis::new(1_713_398_400_000).unwrap()
     );
 
-    assert!(
-        seen_queries
-            .lock()
-            .iter()
-            .any(|(p, q)| p == "/trades" && q.as_deref() == Some("asset=tok-ok&limit=500"))
-    );
+    {
+        let reqs = seen_queries.lock();
+        assert!(
+            reqs.iter()
+                .any(|(p, q)| p == "/v2/tokens" && q.as_deref() == Some("token_id=tok-ok"))
+        );
+        assert!(reqs.iter().any(|(p, q)| p == "/v2/trades"
+            && q.as_deref() == Some(&format!("condition={CID_OK}&limit=1000"))));
+    }
+
+    seen_queries.lock().clear();
+    let opp_trades = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "m1", "tok-opp"),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(opp_trades.len(), 1);
+    assert_eq!(opp_trades[0].trade_id.as_str(), "0xopp1");
+    assert!(!seen_queries.lock().iter().any(|(p, _)| p == "/v2/tokens"));
 
     let truncated = adapter
         .prediction_trades(
@@ -2709,30 +3024,117 @@ async fn data_api_prediction_trades_loopback_and_fault_matrix() {
     assert_eq!(truncated[0].trade_id, trades[0].trade_id);
     assert_eq!(truncated[1].trade_id, trades[1].trade_id);
 
-    let cid_matched = adapter
+    let detail = adapter
+        .prediction_event(&ctx, event_ref("ev-cached"))
+        .await
+        .unwrap();
+    assert_eq!(detail.markets.len(), 1);
+    seen_queries.lock().clear();
+    let cached_trades = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("ev-cached"),
+            Vec::new(),
+            detail.markets[0].legs[0].leg.clone(),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached_trades.len(), 1);
+    assert_eq!(cached_trades[0].trade_id.as_str(), "0xcached1");
+    assert!(!seen_queries.lock().iter().any(|(p, _)| p == "/v2/tokens"));
+
+    let paged_trades = adapter
         .prediction_trades(
             &ctx,
             event_ref("e1"),
             Vec::new(),
-            leg_ref("e1", "0xDEADBEEF", "tok-cid"),
-            10,
+            leg_ref("e1", CID_PAGED, "tok-paged"),
+            2,
         )
         .await
         .unwrap();
-    assert_eq!(cid_matched.len(), 1);
-    assert_eq!(cid_matched[0].trade_id.as_str(), "0xmatch");
+    assert_eq!(paged_trades.len(), 2);
+    assert_eq!(paged_trades[0].trade_id.as_str(), "0xp1");
+    assert_eq!(paged_trades[1].trade_id.as_str(), "0xp2");
+
+    let inf_trades = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", CID_INF, "tok-never"),
+            5,
+        )
+        .await
+        .unwrap();
+    assert!(inf_trades.is_empty());
+    assert_eq!(inf_hits.load(Ordering::SeqCst) as usize, MAX_TRADES_PAGES);
 
     let empty = adapter
         .prediction_trades(
             &ctx,
             event_ref("e1"),
             Vec::new(),
-            leg_ref("e1", "m1", "tok-empty"),
+            leg_ref("e1", CID_EMPTY, "tok-empty"),
             20,
         )
         .await
         .unwrap();
     assert!(empty.is_empty());
+
+    let unknown = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "m1", "tok-unknown"),
+            20,
+        )
+        .await
+        .unwrap();
+    assert!(unknown.is_empty());
+
+    let null_env = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "m1", "tok-null-envelope"),
+            20,
+        )
+        .await
+        .unwrap();
+    assert!(null_env.is_empty());
+
+    assert!(matches!(
+        adapter
+            .prediction_trades(
+                &ctx,
+                event_ref("e1"),
+                Vec::new(),
+                leg_ref("e1", "m1", "tok-bad-cid"),
+                20,
+            )
+            .await,
+        Err(MarketError::Protocol { .. })
+    ));
+    match adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", "m1", "tok-400"),
+            20,
+        )
+        .await
+    {
+        Err(MarketError::InvalidRequest { reason }) => {
+            assert!(reason.contains("GET /v2/tokens"));
+            assert!(reason.contains("invalid token id: tok-400"));
+        }
+        other => panic!("expected InvalidRequest on 400, got {other:?}"),
+    }
 
     assert_eq!(
         adapter
@@ -2740,40 +3142,47 @@ async fn data_api_prediction_trades_loopback_and_fault_matrix() {
                 &ctx,
                 event_ref("e1"),
                 Vec::new(),
-                leg_ref("e1", "m1", "tok-429"),
+                leg_ref("e1", CID_429, "tok-429"),
                 20,
             )
             .await
             .unwrap_err(),
         MarketError::RateLimited
     );
-    assert!(matches!(
-        adapter
-            .prediction_trades(
-                &ctx,
-                event_ref("e1"),
-                Vec::new(),
-                leg_ref("e1", "m1", "tok-500"),
-                20,
-            )
-            .await,
+    match adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", CID_500, "tok-500"),
+            20,
+        )
+        .await
+    {
         Err(MarketError::Network {
+            reason,
             retryable: true,
-            ..
-        })
-    ));
-    assert!(matches!(
-        adapter
-            .prediction_trades(
-                &ctx,
-                event_ref("e1"),
-                Vec::new(),
-                leg_ref("e1", "m1", "tok-malformed"),
-                20,
-            )
-            .await,
-        Err(MarketError::Protocol { .. })
-    ));
+        }) => {
+            assert!(reason.contains("GET /v2/trades"));
+            assert!(reason.contains("upstream database timeout"));
+        }
+        other => panic!("expected retryable Network on 500, got {other:?}"),
+    }
+    match adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("e1"),
+            Vec::new(),
+            leg_ref("e1", CID_BAD, "tok-malformed"),
+            20,
+        )
+        .await
+    {
+        Err(MarketError::Protocol { reason }) => {
+            assert!(reason.contains("GET /v2/trades"));
+        }
+        other => panic!("expected Protocol on malformed json, got {other:?}"),
+    }
     assert!(matches!(
         adapter
             .prediction_trades(
@@ -3092,20 +3501,27 @@ proptest! {
 
 #[tokio::test]
 async fn gate2_probe_trades_timestamp_boundaries_uppercase_cid_and_ws_zero_price() {
+    const CID_EDGE_LOWER: &str =
+        "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    const CID_EDGE_UPPER: &str =
+        "0XDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF";
+    const CID_WRONG: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
     let handler: HttpHandler = Arc::new(|path, query, _body| {
         let q = query.as_deref().unwrap_or("");
         match path.as_str() {
-            "/trades" if q.contains("asset=tok-edge") => (
+            "/v2/trades" if q.contains(CID_EDGE_LOWER) => (
                 StatusCode::OK,
-                r#"[
-                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0","size":"10","side":"BUY","timestamp":0,"transactionHash":"0xzero"},
-                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0.5","size":"2","side":"BUY","timestamp":-1,"transactionHash":"0xneg"},
-                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0.5","size":"2","side":"BUY","timestamp":99999999999,"transactionHash":"0xsecbound"},
-                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0.5","size":"2","side":"SELL","timestamp":100000000000,"transactionHash":"0xmsbound"},
-                    {"asset":"tok-edge","conditionId":"0xdeadbeef","price":"0.5","size":"2","side":"BUY","timestamp":"2026-01-01","transactionHash":"0xdateonly"},
-                    {"asset":"tok-edge","conditionId":"0x00000000","price":"0.9","size":"5","side":"BUY","timestamp":"2026-02-01T00:00:00Z","transactionHash":"0xwrongcid"}
-                ]"#
-                .to_owned(),
+                format!(
+                    r#"{{"data":[
+                        {{"token_id":"tok-edge","condition_id":"{CID_EDGE_LOWER}","price":0,"size":10,"side":"BUY","timestamp":0,"transaction_hash":"0xzero"}},
+                        {{"token_id":"tok-edge","condition_id":"{CID_EDGE_LOWER}","price":0.5,"size":2,"side":"BUY","timestamp":-1,"transaction_hash":"0xneg"}},
+                        {{"token_id":"tok-edge","condition_id":"{CID_EDGE_LOWER}","price":0.5,"size":2,"side":"BUY","timestamp":99999999999,"transaction_hash":"0xsecbound"}},
+                        {{"token_id":"tok-edge","condition_id":"{CID_EDGE_LOWER}","price":0.5,"size":2,"side":"SELL","timestamp":100000000000,"transaction_hash":"0xmsbound"}},
+                        {{"token_id":"tok-edge","condition_id":"{CID_EDGE_LOWER}","price":0.5,"size":2,"side":"BUY","timestamp":"2026-01-01","transaction_hash":"0xdateonly"}},
+                        {{"token_id":"tok-edge","condition_id":"{CID_WRONG}","price":0.9,"size":5,"side":"BUY","timestamp":"2026-02-01T00:00:00Z","transaction_hash":"0xwrongcid"}}
+                    ],"pagination":{{"limit":100,"offset":0,"has_more":false,"next_cursor":null}}}}"#
+                ),
             ),
             _ => (StatusCode::NOT_FOUND, String::new()),
         }
@@ -3125,7 +3541,7 @@ async fn gate2_probe_trades_timestamp_boundaries_uppercase_cid_and_ws_zero_price
             &ctx,
             event_ref("e1"),
             Vec::new(),
-            leg_ref("e1", "0XDEADBEEF", "tok-edge"),
+            leg_ref("e1", CID_EDGE_UPPER, "tok-edge"),
             50,
         )
         .await
@@ -3133,7 +3549,7 @@ async fn gate2_probe_trades_timestamp_boundaries_uppercase_cid_and_ws_zero_price
     assert!(!trades.iter().any(|t| t.trade_id.as_str() == "0xneg"));
     assert!(
         !trades.iter().any(|t| t.trade_id.as_str() == "0xwrongcid"),
-        "uppercase 0X condition_id should still filter mismatching conditionId"
+        "uppercase 0X condition_id should still filter mismatching condition_id"
     );
     assert!(
         trades
@@ -3203,25 +3619,36 @@ async fn wave3_overflow_bounds_pagination_cap_and_backpressure_resync() {
     assert_eq!(cards[0].options[1].probability, None);
     assert!(decode_events_page_json(b"{broken").is_err());
 
-    let hist = decode_batch_history_json(
-        br#"{"extra":true,"history":{"tok1":[{"t":1700000060,"p":"0.6"},{"t":1700000000,"p":0.4},{"t":1700000000,"p":"0.4\u0030"},{"t":1700000120,"p":null},{"t":1700000180,"p":0.1234567890123456789012345678901},{"t":1700000240,"p":1.8}]}}"#,
+    let tok1_hist = decode_price_history_json(
+        br#"{"extra":true,"data":[{"timestamp":1700000060,"price":"0.6","resolution_seconds":60},{"timestamp":1700000000,"price":0.4,"resolution_seconds":60},{"timestamp":1700000000,"price":"0.4\u0030","resolution_seconds":60},{"timestamp":1700000120,"price":null,"resolution_seconds":60},{"timestamp":1700000180,"price":0.1234567890123456789012345678901,"resolution_seconds":60},{"timestamp":1700000240,"price":1.8,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#,
     )
     .unwrap();
-    let tok1_hist = hist.get("tok1").unwrap();
     assert_eq!(tok1_hist.len(), 3);
     assert_eq!(tok1_hist[0].probability, Decimal::new(4, 1));
     assert_eq!(tok1_hist[1].probability, Decimal::new(6, 1));
-    assert!(decode_batch_history_json(b"{broken").is_err());
-    assert!(decode_batch_history_json(br#"{"history":{}} trailing"#).is_err());
+    assert!(
+        decode_price_history_json(br#"{"data":null}"#)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(decode_price_history_json(b"{}").is_err());
+    assert!(decode_price_history_json(b"{broken").is_err());
+    assert!(decode_price_history_json(br#"{"data":[]} trailing"#).is_err());
 
     let leg = leg_ref("e1", "m1", "tok1");
     let trs = decode_trades_json(
-        br#"[{"asset":"tok1","price":"0.5","size":"2","side":"BUY","timestamp":1700000000}]"#,
+        br#"{"data":[{"token_id":"tok1","price":0.5,"size":2,"side":"BUY","timestamp":1700000000,"transaction_hash":"0x1"}],"pagination":{"limit":10,"offset":0,"has_more":false,"next_cursor":null}}"#,
         &leg,
         10,
     )
     .unwrap();
     assert_eq!(trs.len(), 1);
+    assert!(
+        decode_trades_json(br#"{"data":null}"#, &leg, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(decode_trades_json(b"{}", &leg, 10).is_err());
     assert!(decode_trades_json(b"{broken", &leg, 10).is_err());
 
     let empty_series = decode_series_updates("{}", &[], &AHashMap::new());
@@ -3493,4 +3920,127 @@ proptest! {
             None => prop_assert!(res.is_empty()),
         }
     }
+
+    #[test]
+    fn prop_v2_price_history_fast_and_serde_equivalence(
+        points in prop::collection::vec((1_700_000_000i64..=1_700_050_000i64, 0i64..=10_000i64), 0..24),
+    ) {
+        let mut compact = String::from(r#"{"data":["#);
+        let mut spaced = String::from(r#"{ "extra": 1, "data": ["#);
+        for (i, &(ts, bps)) in points.iter().enumerate() {
+            if i > 0 {
+                compact.push(',');
+                spaced.push(',');
+            }
+            let prob = Decimal::new(bps, 4);
+            let entry = format!(r#"{{"timestamp":{ts},"price":{prob},"resolution_seconds":60}}"#);
+            compact.push_str(&entry);
+            spaced.push_str(&entry);
+        }
+        compact.push_str(
+            r#"],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#,
+        );
+        spaced.push_str(
+            r#"], "pagination": {"limit":10000,"offset":0,"has_more":false,"next_cursor":null} }"#,
+        );
+        let fast = decode_price_history_json(compact.as_bytes()).unwrap();
+        let serde_res = decode_price_history_json(spaced.as_bytes()).unwrap();
+        prop_assert_eq!(fast, serde_res);
+    }
+}
+
+#[test]
+fn clob_v2_fast_path_and_streaming_edge_cases() {
+    let fast_sorted = decode_price_history_json(
+        br#"{"data":[{"timestamp":1700000000,"price":0.25,"resolution_seconds":60},{"timestamp":1700000060,"price":1,"resolution_seconds":0}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(fast_sorted.len(), 2);
+    assert_eq!(fast_sorted[0].probability, Decimal::new(25, 2));
+    assert_eq!(fast_sorted[1].probability, Decimal::ONE);
+
+    let fast_unsorted = decode_price_history_json(
+        br#"{"data":[{"timestamp":1700000120,"price":0.7,"resolution_seconds":60},{"timestamp":1700000060,"price":0.3,"resolution_seconds":60},{"timestamp":1700000060,"price":0.3,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(fast_unsorted.len(), 2);
+    assert_eq!(fast_unsorted[0].probability, Decimal::new(3, 1));
+    assert_eq!(fast_unsorted[1].probability, Decimal::new(7, 1));
+
+    let fast_empty = decode_price_history_json(
+        br#"{"data":[],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#,
+    )
+    .unwrap();
+    assert!(fast_empty.is_empty());
+
+    let sci_fallback = decode_price_history_json(
+        br#"{"data":[{"timestamp":1700000000,"price":1e-2,"resolution_seconds":60},{"timestamp":1700000060,"price":0.1234567890123456789,"resolution_seconds":60},{"timestamp":1700000120,"price":1.2,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(sci_fallback.len(), 2);
+    assert_eq!(sci_fallback[0].probability, Decimal::new(1, 2));
+
+    let overflow_ts = decode_price_history_json(
+        br#"{"data":[{"timestamp":999999999999999999,"price":0.5,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#,
+    )
+    .unwrap();
+    assert!(overflow_ts.is_empty());
+
+    assert!(decode_price_history_json(br#"{"data":[{"price":0.5}]}"#).is_err());
+    assert!(decode_price_history_json(br#"{"data":[{"timestamp":1700000000}]}"#).is_err());
+    for invalid_json in [
+        br#"{"data":[{"timestamp":1700000000,"price":.5,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#.as_slice(),
+        br#"{"data":[{"timestamp":1700000000,"price":1.,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#.as_slice(),
+        br#"{"data":[{"timestamp":1700000000,"price":0.,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#.as_slice(),
+        br#"{"data":[{"timestamp":1700000000,"price":00.5,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#.as_slice(),
+        br#"{"data":[{"timestamp":01700000000,"price":0.5,"resolution_seconds":60}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#.as_slice(),
+        br#"{"data":[{"timestamp":1700000000,"price":0.5,"resolution_seconds":060}],"pagination":{"limit":10000,"offset":0,"has_more":false,"next_cursor":null}}"#.as_slice(),
+        br#"{"data":[{"timestamp":1700000000,"price":0.5,"resolution_seconds":60}],"pagination":{"limit":010,"offset":0,"has_more":false,"next_cursor":null}}"#.as_slice(),
+    ] {
+        assert!(matches!(
+            decode_price_history_json(invalid_json),
+            Err(MarketError::Protocol { .. })
+        ));
+    }
+
+    let leg = leg_ref("e1", "m1", "tok1");
+    let trades_asc = decode_trades_json(
+        br#"{"extra":true,"data":[{"proxy_wallet":"0x1","token_id":"tok1","price":0.4,"size":5,"side":"BUY","timestamp":1700000000,"transaction_hash":"0x1"},{"proxy_wallet":"0x2","token_id":"tok1","price":0.6,"size":5,"side":"SELL","timestamp":1700000100,"transaction_hash":"0x2"}],"pagination":{"limit":10,"offset":0,"has_more":false,"next_cursor":null}}"#,
+        &leg,
+        10,
+    )
+    .unwrap();
+    assert_eq!(trades_asc.len(), 2);
+    assert_eq!(trades_asc[0].trade_id.as_str(), "0x2");
+    assert_eq!(trades_asc[1].trade_id.as_str(), "0x1");
+
+    let trades_desc = decode_trades_json(
+        br#"{"data":[{"token_id":"tok1","price":0.6,"size":5,"side":"SELL","timestamp":1700000100,"transaction_hash":"0x2"},{"token_id":"tok1","price":0.4,"size":5,"side":"BUY","timestamp":1700000000,"transaction_hash":"0x1"}]}"#,
+        &leg,
+        10,
+    )
+    .unwrap();
+    assert_eq!(trades_desc.len(), 2);
+    assert_eq!(trades_desc[0].trade_id.as_str(), "0x2");
+
+    let trades_unsorted_and_edge = decode_trades_json(
+        br#"{"data":[
+            {"token_id":"tok1","price":0.5,"size":2,"side":"BUY","timestamp":1700000050,"transaction_hash":"0xmid"},
+            {"token_id":"tok1","price":0.1234567890123456,"size":0.1234567890123456,"side":"BUY","timestamp":1700000200,"transaction_hash":"0xhi_scale"},
+            {"token_id":"tok1","price":"0.25","size":"4","side":"SELL","timestamp":1700000010,"transaction_hash":"0xquoted"},
+            {"token_id":"tok1","price":1e-2,"size":1e2,"side":"BUY","timestamp":1700000090,"transaction_hash":"0xsci"},
+            {"token_id":"tok1","price":0.5,"side":"BUY","timestamp":1700000030,"transaction_hash":"0xnosize"},
+            {"price":0.5,"size":2,"side":"BUY","timestamp":1700000040,"transaction_hash":"0xnotok"}
+        ]}"#,
+        &leg,
+        10,
+    )
+    .unwrap();
+    assert_eq!(trades_unsorted_and_edge.len(), 4);
+    assert_eq!(trades_unsorted_and_edge[0].trade_id.as_str(), "0xhi_scale");
+    assert_eq!(trades_unsorted_and_edge[1].trade_id.as_str(), "0xsci");
+    assert_eq!(trades_unsorted_and_edge[1].notional, Decimal::ONE);
+    assert_eq!(trades_unsorted_and_edge[2].trade_id.as_str(), "0xmid");
+    assert_eq!(trades_unsorted_and_edge[3].trade_id.as_str(), "0xquoted");
+    assert_eq!(trades_unsorted_and_edge[3].notional, Decimal::ONE);
 }

@@ -5720,6 +5720,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "venue_live_tests"
+version = "0.0.3"
+dependencies = [
+ "config",
+ "data_core",
+ "market_model",
+ "market_runtime",
+ "smol_str",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "transport",
+ "venue_binance",
+ "venue_hyperliquid",
+ "venue_kalshi",
+ "venue_longbridge",
+ "venue_okx",
+ "venue_polymarket",
+ "zeroize",
+]
+
+[[package]]
 name = "venue_longbridge"
 version = "0.0.3"
 dependencies = [

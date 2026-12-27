@@ -68,11 +68,11 @@ use yawc::frame::{Frame, OpCode};
 use crate::{
     adapter::HyperliquidAdapter,
     catalog::{
-        CatalogIndex, derive_outcome_category, encode_outcome_leg_id, next_utc_hour_boundary,
-        normalize_perp_coin, parse_compact_utc, parse_kv_description, resolve_outcome_title,
-        resolve_side_label, substitute_template,
+        CatalogIndex, build_template_map, derive_outcome_category, encode_outcome_leg_id,
+        extract_end_time, next_utc_hour_boundary, normalize_perp_coin, parse_compact_utc,
+        parse_kv_description, resolve_outcome_title, resolve_side_label, substitute_template,
     },
-    client::{map_transport_error, register_ws_sub},
+    client::{decode_json_response, map_transport_error, register_ws_sub},
     config::{
         DEFAULT_HTTP_URL, DEFAULT_WS_URL, HL_OUTCOME_CAPS, HL_PERP_CAPS, HL_PERP_DEX_CAPS,
         HL_SPOT_CAPS, HYPERLIQUID_MAX_FILLS_WINDOW_MS, HYPERLIQUID_MAX_ORDER_BOOK_DEPTH,
@@ -90,8 +90,9 @@ use crate::{
         derive_transfer_direction, parse_fill_direction, resolve_dex_coin,
     },
     wire::{
-        FastAssetCtxDecoder, InfoTypeReq, WireClearinghouseState, WireDecimal,
-        WireFastAssetCtxPatch, WireLedgerDelta, WireTradeSide, WsChannelHeader,
+        FastAssetCtxDecoder, InfoDexReq, InfoTypeReq, WireClearinghouseState, WireDecimal,
+        WireFastAssetCtxPatch, WireFundingLedgerEntry, WireLedgerDelta, WireLedgerUpdate,
+        WireOutcomeTemplates, WireTradeSide, WireUserFill, WsChannelHeader,
         decode_ws_all_mids_for_targets, decode_ws_channel, decode_ws_channel_borrowed_str,
         extract_ws_channel, extract_ws_data_str_field, matches_ws_channel, parse_opt_tx_hash,
         ws_filter_channel_and_coin, ws_filter_channel_and_user, ws_filter_open_orders,
@@ -375,7 +376,7 @@ fn mock_catalog_response(req: &serde_json::Value) -> Option<String> {
                     },
                     {
                         "outcome": 27037,
-                        "name": "template:1",
+                        "name": "template:sportsContestWinner",
                         "description": "competition:NBA|participantA:Pistons|participantB:Wizards|resolutionDeadline:20261117-0000|shortNameA:DET|shortNameB:WAS",
                         "sideSpecs": [
                             { "name": "template:{shortNameA}" },
@@ -446,11 +447,22 @@ fn mock_catalog_response(req: &serde_json::Value) -> Option<String> {
             .to_string(),
         ),
         ("outcomeTemplates", _) => Some(
-            serde_json::json!({
-                "templates": [
-                    { "id": 1, "name": "{participantA} vs {participantB}" }
-                ]
-            })
+            serde_json::json!([
+                {
+                    "id": "sportsContestWinner",
+                    "role": { "standaloneOutcome": { "sideNames": ["{shortNameA}", "{shortNameB}"] } },
+                    "name": "{participantA} vs {participantB}",
+                    "description": "Resolves to winning participant.",
+                    "keywords": [["participantA", "string"], ["participantB", "string"]]
+                },
+                {
+                    "id": "priceTouch",
+                    "role": { "standaloneOutcome": { "sideNames": ["Yes", "No"] } },
+                    "name": "{perp} touches {target} by {time}",
+                    "description": "Resolves to Yes if mark price touches target.",
+                    "keywords": [["perp", "string"], ["target", "string"], ["time", "dateTime"]]
+                }
+            ])
             .to_string(),
         ),
         _ => None,
@@ -637,10 +649,15 @@ fn cold_catalog_index_resolution_and_outcome_helpers() {
         "1-{missing}-{unclosed"
     );
     let mut tpls = ahash::AHashMap::new();
-    tpls.insert(SmolStr::new_static("1"), SmolStr::new_static("T {a}"));
+    tpls.insert(
+        SmolStr::new_static("priceTouch"),
+        SmolStr::new_static("{perp} touches {target} by {time}"),
+    );
+    let kv_touch =
+        parse_kv_description("perp:HYPE|target:80|time:20270101-0000|priceDescription:HYPE mark");
     assert_eq!(
-        resolve_outcome_title("template:1", &kv, &tpls).as_str(),
-        "T 1"
+        resolve_outcome_title("template:priceTouch", &kv_touch, &tpls).as_str(),
+        "HYPE touches 80 by 20270101-0000"
     );
     assert_eq!(
         resolve_outcome_title("template:nope", &kv, &tpls).as_str(),
@@ -663,6 +680,30 @@ fn cold_catalog_index_resolution_and_outcome_helpers() {
         derive_outcome_category(&empty_kv, None).key.as_str(),
         "other"
     );
+    let kv_sport = parse_kv_description("sport:Basketball");
+    assert_eq!(
+        derive_outcome_category(&kv_sport, Some("out")).key.as_str(),
+        "sports"
+    );
+    let kv_bucket = parse_kv_description("class:priceBucket|underlying:BTC");
+    assert_eq!(
+        derive_outcome_category(&kv_bucket, None).key.as_str(),
+        "crypto"
+    );
+
+    for (key, ts) in [
+        ("expiry", "20261110-0600"),
+        ("resolutionDeadline", "20261117-0000"),
+        ("time", "20270101-0000"),
+        ("decisionDeadline", "20270317-1900"),
+        ("dateTime", "20270201-1200"),
+        ("listingDeadline", "20270601-0000"),
+        ("deadline", "20270701-1800"),
+    ] {
+        let desc = format!("{key}:{ts}");
+        let parsed_kv = parse_kv_description(&desc);
+        assert_eq!(extract_end_time(&parsed_kv), parse_compact_utc(ts));
+    }
 
     assert_eq!(parse_compact_utc("19700101-0000"), Some(UnixMillis::ZERO));
     assert!(parse_compact_utc("20261110-0600").is_some());
@@ -909,10 +950,19 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
                     )
                 }
             }
-            "meta" => (StatusCode::TOO_MANY_REQUESTS, None, String::new()),
+            "meta" => {
+                if req.get("dex").and_then(|v| v.as_str()) == Some("xyz") {
+                    (StatusCode::OK, None, "not-json".to_owned())
+                } else if req.get("dex").and_then(|v| v.as_str()) == Some("flx") {
+                    (StatusCode::INTERNAL_SERVER_ERROR, None, String::new())
+                } else {
+                    (StatusCode::TOO_MANY_REQUESTS, None, String::new())
+                }
+            }
             "perpDexs" => (StatusCode::INTERNAL_SERVER_ERROR, None, String::new()),
             "l2Book" => (StatusCode::BAD_REQUEST, None, String::new()),
             "recentTrades" => (StatusCode::OK, None, "not-json".to_owned()),
+            "outcomeTemplates" => (StatusCode::OK, None, r#"{"templates":[]}"#.to_owned()),
             _ => (StatusCode::OK, None, "[]".to_owned()),
         }
     })
@@ -1004,13 +1054,34 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(
-        err_500,
-        MarketError::Network {
-            retryable: true,
-            ..
+    match err_500 {
+        MarketError::Network { reason, retryable } => {
+            assert!(retryable);
+            assert_eq!(reason.as_str(), "hyperliquid perpDexs http 500");
         }
-    ));
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err_dex_500 = adapter
+        .client()
+        .post_info::<_, serde_json::Value>(
+            &ctx,
+            &InfoDexReq {
+                kind: "meta",
+                dex: Some("flx"),
+            },
+            2,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    match err_dex_500 {
+        MarketError::Network { reason, retryable } => {
+            assert!(retryable);
+            assert_eq!(reason.as_str(), "hyperliquid meta(flx) http 500");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 
     let err_400 = adapter
         .client()
@@ -1022,7 +1093,12 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(err_400, MarketError::Protocol { .. }));
+    match err_400 {
+        MarketError::Protocol { reason } => {
+            assert_eq!(reason.as_str(), "hyperliquid l2Book http 400");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 
     let err_json = adapter
         .client()
@@ -1036,7 +1112,62 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(err_json, MarketError::Protocol { .. }));
+    match err_json {
+        MarketError::Protocol { reason } => {
+            assert!(
+                reason.starts_with("hyperliquid recentTrades decode: "),
+                "unexpected decode error: {reason}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err_dex_json = adapter
+        .client()
+        .post_info::<_, serde_json::Value>(
+            &ctx,
+            &InfoDexReq {
+                kind: "meta",
+                dex: Some("xyz"),
+            },
+            2,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    match err_dex_json {
+        MarketError::Protocol { reason } => {
+            assert!(
+                reason.starts_with("hyperliquid meta(xyz) decode: "),
+                "unexpected dex decode error: {reason}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let err_legacy_templates = adapter
+        .client()
+        .post_info::<_, WireOutcomeTemplates>(
+            &ctx,
+            &InfoTypeReq {
+                kind: "outcomeTemplates",
+            },
+            2,
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+    match err_legacy_templates {
+        MarketError::Protocol { reason } => {
+            assert!(
+                reason.starts_with("hyperliquid outcomeTemplates decode: "),
+                "unexpected outcomeTemplates decode error: {reason}"
+            );
+            assert!(reason.contains("invalid type: map, expected a sequence"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 
     let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let raw_addr = raw_listener.local_addr().unwrap();
@@ -2357,7 +2488,7 @@ async fn cold_start_spot_collision_disambiguation_matches_loaded_catalog() {
             "meta" => serde_json::json!({ "universe": [] }).to_string(),
             "perpDexs" => serde_json::json!([null]).to_string(),
             "outcomeMeta" => serde_json::json!({ "outcomes": [], "questions": [] }).to_string(),
-            "outcomeTemplates" => serde_json::json!({ "templates": [] }).to_string(),
+            "outcomeTemplates" => serde_json::json!([]).to_string(),
             "spotMeta" => serde_json::json!({
                 "tokens": [
                     { "name": "USDC", "szDecimals": 8, "index": 0 },
@@ -3939,12 +4070,11 @@ async fn wallet_extended_ws_channels_all_dexs_spot_orders_fundings_twap() {
         serde_json::json!({
             "channel": "openOrders",
             "data": {
-                "isSnapshot": true,
-                "user": user.to_hex().as_str(),
                 "dex": "xyz",
-                "openOrders": [
+                "user": user.to_hex().as_str(),
+                "orders": [
                     {
-                        "coin": "NVDA", "side": "B", "limitPx": "140.0", "sz": "2.0", "origSz": "3.0",
+                        "coin": "xyz:NVDA", "side": "B", "limitPx": "140.0", "sz": "2.0", "origSz": "3.0",
                         "oid": 500, "timestamp": 1_700_000_000_000i64, "orderType": "Limit",
                         "reduceOnly": false, "isTrigger": true, "isPositionTpsl": true
                     }
@@ -4131,11 +4261,7 @@ async fn prediction_event_resolved_outcome_and_trades_fault_matrix() {
                 })
                 .to_string(),
             ),
-            "outcomeTemplates" => (
-                StatusCode::OK,
-                None,
-                serde_json::json!({ "templates": [] }).to_string(),
-            ),
+            "outcomeTemplates" => (StatusCode::OK, None, "[]".to_owned()),
             "spotMetaAndAssetCtxs" => (
                 StatusCode::OK,
                 None,
@@ -4669,7 +4795,7 @@ async fn gate2_probe_multi_outcome_vs_standalone_trades_and_overflow() {
                 })
                 .to_string(),
             ),
-            "outcomeTemplates" => (StatusCode::OK, None, r#"{"templates":[]}"#.to_owned()),
+            "outcomeTemplates" => (StatusCode::OK, None, "[]".to_owned()),
             "spotMetaAndAssetCtxs" => (
                 StatusCode::OK,
                 None,
@@ -5460,7 +5586,7 @@ async fn prediction_volume_parity_overflow_and_dedup() {
                 ]
             })
             .to_string(),
-            "outcomeTemplates" => r#"{"templates":[]}"#.to_owned(),
+            "outcomeTemplates" => "[]".to_owned(),
             "spotMetaAndAssetCtxs" => serde_json::json!([
                 { "tokens": [], "universe": [] },
                 [
@@ -5675,13 +5801,37 @@ async fn ws_single_pass_filters_fast_ctx_decode_gap_and_single_dex_open_orders()
     let _ = ws.tx.send(MockWsCmd::Text(
         serde_json::json!({
             "channel": "openOrders",
-            "data": { "user": u_hex, "isSnapshot": true, "orders": [] }
+            "data": {
+                "dex": "",
+                "user": u_hex,
+                "orders": [
+                    {
+                        "coin": "@107",
+                        "side": "B",
+                        "limitPx": "22.0",
+                        "sz": "1.0",
+                        "origSz": "1.0",
+                        "oid": 700,
+                        "timestamp": 1_700_000_000_000i64,
+                        "orderType": "Limit",
+                        "reduceOnly": false,
+                        "isTrigger": false,
+                        "isPositionTpsl": false
+                    }
+                ]
+            }
         })
         .to_string(),
     ));
     match next_item(&mut single_orders).await {
-        HyperliquidWalletUpdate::OpenOrders { dex, orders, .. } => {
+        HyperliquidWalletUpdate::OpenOrders {
+            dex,
+            is_snapshot,
+            orders,
+            ..
+        } => {
             assert!(dex.is_none());
+            assert!(is_snapshot);
             assert!(orders.is_empty());
         }
         other => panic!("unexpected update: {other:?}"),
@@ -5771,7 +5921,7 @@ fn perf_module_helpers_exercise() {
             r#"{"universe":[{"name":"xyz:NVDA","szDecimals":2}]}"#,
         )],
         r#"{"outcomes":[],"questions":[]}"#,
-        r#"{"templates":[]}"#,
+        r#"[]"#,
     )
     .unwrap();
     assert_eq!(count, 2);
@@ -6013,4 +6163,138 @@ fn wire_malformed_edge_cases_and_visitors() {
 
     let huge_bad = STANDARD.encode(vec![0u8; 2_200_000]);
     assert!(decoder.decode_each(&huge_bad, 1024, |_, _| {}).is_err());
+
+    let bad_fast_json = deflate_b64("{not-json}");
+    match decode_fast_asset_ctxs(&bad_fast_json, 1024) {
+        Err(MarketError::Protocol { reason }) => {
+            assert!(
+                reason.starts_with("hyperliquid fastAssetCtxs decode: "),
+                "unexpected fastAssetCtxs error: {reason}"
+            );
+        }
+        Err(other) => panic!("unexpected fastAssetCtxs decode error: {other:?}"),
+        Ok(_) => panic!("expected fastAssetCtxs decode error"),
+    }
+}
+
+#[test]
+fn live_outcome_templates_nullable_wire_fields_and_decode_diagnostics() {
+    let raw_templates = serde_json::json!([
+        {
+            "id": "priceTouch",
+            "role": { "standaloneOutcome": { "sideNames": ["Yes", "No"] } },
+            "name": "{perp} touches {target} by {time}",
+            "description": "Resolves to Yes if mark touches target.",
+            "keywords": [["perp", "string"], ["target", "string"], ["time", "dateTime"]]
+        },
+        {
+            "id": "binaryPrice",
+            "role": { "standaloneOutcome": { "sideNames": ["Yes", "No"] } },
+            "name": "{perp} above {threshold} at {time}?",
+            "description": "Binary perp price outcome.",
+            "keywords": [["perp", "string"], ["threshold", "string"], ["time", "dateTime"]]
+        },
+        {
+            "id": "policyRateDecision",
+            "role": "question",
+            "name": "{institution} {decisionLabel} rate decision",
+            "description": "Policy rate decision.",
+            "keywords": [["institution", "string"], ["decisionLabel", "string"], ["decisionDeadline", "dateTime"]]
+        }
+    ])
+    .to_string();
+    let templates: WireOutcomeTemplates =
+        decode_json_response(raw_templates.as_bytes(), "outcomeTemplates", None).unwrap();
+    let map = build_template_map(&templates);
+    assert_eq!(map.len(), 3);
+
+    let kv_touch = parse_kv_description(
+        "perp:HYPE|priceDescription:HYPE-USDC perp mark|seconds:3|target:80|time:20270101-0000",
+    );
+    assert_eq!(
+        resolve_outcome_title("template:priceTouch", &kv_touch, &map).as_str(),
+        "HYPE touches 80 by 20270101-0000"
+    );
+    assert_eq!(
+        extract_end_time(&kv_touch),
+        parse_compact_utc("20270101-0000")
+    );
+
+    let kv_bin = parse_kv_description(
+        "perp:xyz:SP500|priceDescription:the Hyperliquid xyz:SP500 perp trade|seconds:90|threshold:7460|time:20261230-2100",
+    );
+    assert_eq!(
+        resolve_outcome_title("template:binaryPrice", &kv_bin, &map).as_str(),
+        "xyz:SP500 above 7460 at 20261230-2100?"
+    );
+
+    let kv_rate = parse_kv_description(
+        "decisionDeadline:20270317-1900|decisionLabel:January 2027|institution:Federal Open Market Committee |scheduledDecision:20270127-1900",
+    );
+    assert_eq!(
+        resolve_outcome_title("template:policyRateDecision", &kv_rate, &map).as_str(),
+        "Federal Open Market Committee January 2027 rate decision"
+    );
+    assert_eq!(
+        extract_end_time(&kv_rate),
+        parse_compact_utc("20270317-1900")
+    );
+
+    let fill_with_null_hash_and_liq: WireUserFill = serde_json::from_str(
+        r#"{"coin":"ONDO","px":"0.1524","sz":"1380.0","side":"B","time":1798320040446,"startPosition":"15108.0","dir":"Open Long","closedPnl":"0.0","hash":null,"oid":643530042907,"crossed":false,"fee":"0.0","tid":652755963382500,"liquidation":{"liquidatedUser":"0xb667bf12667bbc22324d33a9b7a2ccd8169f4662","markPx":"0.15251","method":null},"feeToken":"USDC","twapId":null}"#,
+    )
+    .unwrap();
+    assert!(fill_with_null_hash_and_liq.hash.is_none());
+    assert!(fill_with_null_hash_and_liq.liquidation.is_some());
+
+    let fill_with_null_liq: WireUserFill = serde_json::from_str(
+        r#"{"coin":"BTC","px":"50000.0","sz":"0.1","side":"A","time":1798320040446,"startPosition":"0.1","closedPnl":"0.0","fee":"0.0","tid":1,"liquidation":null}"#,
+    )
+    .unwrap();
+    assert!(fill_with_null_liq.liquidation.is_none());
+
+    let ledger_null_hash: WireLedgerUpdate = serde_json::from_str(
+        r#"{"time":1798320040446,"hash":null,"delta":{"type":"deposit","usdc":"100.0"}}"#,
+    )
+    .unwrap();
+    assert!(ledger_null_hash.hash.is_none());
+
+    let funding_null_hash: WireFundingLedgerEntry = serde_json::from_str(
+        r#"{"time":1798320040446,"hash":null,"delta":{"type":"funding","coin":"BTC","usdc":"0.1","szi":"0.2","fundingRate":"0.0001","nSamples":null}}"#,
+    )
+    .unwrap();
+    assert!(funding_null_hash.hash.is_none());
+
+    let ws_funding_null_hash: crate::wire::WireWsFundingItem = serde_json::from_str(
+        r#"{"time":1798320040446,"hash":null,"coin":"HYPE","usdc":"-1.0","szi":"10.0","fundingRate":"0.0000125","nSamples":null}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        ws_funding_null_hash,
+        crate::wire::WireWsFundingItem::Flat { hash: None, .. }
+    ));
+
+    let decode_err = decode_json_response::<WireOutcomeTemplates>(
+        br#"{"templates":[]}"#,
+        "outcomeTemplates",
+        None,
+    )
+    .err()
+    .unwrap();
+    match decode_err {
+        MarketError::Protocol { reason } => {
+            assert!(reason.starts_with("hyperliquid outcomeTemplates decode: "));
+        }
+        other => panic!("unexpected decode error: {other:?}"),
+    }
+
+    let dex_decode_err =
+        decode_json_response::<serde_json::Value>(b"bad", "metaAndAssetCtxs", Some("xyz"))
+            .unwrap_err();
+    match dex_decode_err {
+        MarketError::Protocol { reason } => {
+            assert!(reason.starts_with("hyperliquid metaAndAssetCtxs(xyz) decode: "));
+        }
+        other => panic!("unexpected dex decode error: {other:?}"),
+    }
 }

@@ -4,7 +4,7 @@
 
 Kytrix is a **latency-critical, multi-platform desktop financial terminal** running natively on Windows 11 (Win32 + D3D12), macOS 14+ (AppKit + Metal), and Linux (Wayland + Vulkan). Testing, coverage, static auditing, and performance regression gates are architectural invariants rather than optional afterthoughts.
 
-This constitution governs **every crate, test binary, benchmark, `xtask` orchestrator rule, Cargo profile, and CI workflow** across all 48 workspace crates (L0, L-Platform, L1–L5):
+This constitution governs **every crate, test binary, benchmark, `xtask` orchestrator rule, Cargo profile, and CI workflow** across all 49 workspace crates (L0, L-Platform, L1–L5):
 
 - **L0 Foundation (`crates/foundation/*`, 5 crates)**: `audio`, `config`, `i18n`, `i18n_locales`, `transport` (zero OS SDK dependencies, zero `*_ffi.rs`; `config` delegates to `platform_keyring`, `transport` delegates to `platform_proxy`, `audio` delegates to `platform_audio`).
 - **L-Platform OS Abstraction & Native Backends (`crates/platform/*`, 8 zero-feature leaf crates)**:
@@ -14,7 +14,7 @@ This constitution governs **every crate, test binary, benchmark, `xtask` orchest
 - **L2 UI Engine (`crates/ui`, 1 crate)**: Core math/color/theme, layout, reactive DOM, scene/damage, text/IME (`parley` + `platform_font`), controls, finance primitives, `ui::headless`, `ui::perf`, and pure-Rust bridges delegating OS primitives, windowing, and GPU backends (Win32/D3D12, AppKit/Metal, Wayland/Vulkan) to `crates/platform/*` (zero OS SDK dependencies, zero `*_ffi.rs`).
 - **L3 Workspace & Domain Widgets (`crates/widget`, `crates/widget_registry`, `crates/widgets/*`, 18 crates)**: Pane tree, tab strip, follow groups, `widget::headless::WidgetHarness`, and all 16 perf-gated financial widgets.
 - **L4 Desktop Shell (`crates/kytrix`, 1 crate)**: `TitleBar`, `StatusBar`, `ToastHost`, workspace/connection-center popovers, unified `SplitPicker` instrument/prediction selectors, stacked credentials modal, settings, and updater.
-- **L5 Local AI & Quality Infrastructure (`crates/ai/*`, `xtask`, 3 crates)**: `llama_sys`, `local_ai`, and `xtask` quality orchestrator.
+- **L5 Local AI & Quality Infrastructure (`crates/ai/*`, `crates/testing/*`, `xtask`, 4 crates)**: `llama_sys`, `local_ai`, `venue_live_tests` (live exchange protocol verification runner), and `xtask` quality orchestrator.
 
 ---
 
@@ -51,9 +51,9 @@ Every `*_ffi.rs` file must contain **only** direct OS/FFI handle calls and minim
 
 ---
 
-## 3. L0–L5 48-Crate Test, Coverage & Performance Matrix
+## 3. L0–L5 49-Crate Test, Coverage & Performance Matrix
 
-| Layer | Crate (`48` total) | Unit Tests (`src/`) | Integration Tests (`tests/` — `26` bins) | Perf Benches (`[[bench]]`) | Coverage Gate | Invariants / Metrics |
+| Layer | Crate (`49` total) | Unit Tests (`src/`) | Integration Tests (`tests/` — `26` bins) | Perf Benches (`[[bench]]`) | Coverage Gate | Invariants / Metrics |
 | --- | --- | --- | --- | --- | --- | --- |
 | **L0** | `audio` | `src/audio_tests.rs` | `tests/zero_alloc.rs` (`#[global_allocator]`) | `benches/perf_gate.rs` | Scheme A (`foundation`) | Zero heap alloc (`play_cue`/`RtMixer`) + `proptest` · **7** latency metrics |
 | **L0** | `config` | `src/config_tests.rs` | `—` | `—` | Scheme A (`foundation`) | `proptest` + `InMemorySecretStore` / `MockKeyringBackend` |
@@ -102,9 +102,10 @@ Every `*_ffi.rs` file must contain **only** direct OS/FFI handle calls and minim
 | **L4** | `kytrix` | `src/brand_tests.rs`, `src/chrome/titlebar_tests.rs` | `tests/integration/main.rs` (`8` test mods + `harness`) | `benches/perf_gate.rs` | `—` | **13** invariants / **33** latency metrics |
 | **L5** | `llama_sys` | `—` | `—` | `—` | `—` | C/FFI bindgen sys crate |
 | **L5** | `local_ai` | `src/local_ai_tests.rs` | `—` | `—` | `—` | Translation pipeline, cache, errors |
-| **L5** | `xtask` | `src/{workspace,audit,coverage,perf_gate,verify,bump,dxil,spv}_tests.rs` | `—` | `—` | `—` | Quality orchestrator self-tests |
+| **L5** | `venue_live_tests` | `src/runner_tests.rs` | `—` | `—` | `—` | Live exchange protocol verification runner (6 venues: 4 public mandatory + 2 env-credential optional; offline `cargo test`, driven by `cargo xtask live-venue`) |
+| **L5** | `xtask` | `src/{workspace,audit,coverage,live_venue,perf_gate,verify,bump,dxil,spv}_tests.rs` | `—` | `—` | `—` | Quality orchestrator self-tests |
 
-**Workspace Totals**: **48** crates · **20** Scheme A coverage crates · **26** integration test binaries · **21** `perf_gate` benchmark packages · **409** structural invariants (`cargo test`) · **312** Windows (**321** 3-OS) latency metrics (`cargo xtask perf-gate`).
+**Workspace Totals**: **49** crates · **20** Scheme A coverage crates · **26** integration test binaries · **21** `perf_gate` benchmark packages · **409** structural invariants (`cargo test`) · **312** Windows (**321** 3-OS) latency metrics (`cargo xtask perf-gate`).
 
 ---
 
@@ -137,8 +138,9 @@ strip = "debuginfo"
 | --- | --- | --- |
 | `cargo xtask audit` | Zero flags | Executes all 18 zero-allowlist static checks across the workspace. |
 | `cargo xtask coverage` | `[--group foundation\|data\|ui\|platform \| --crate <name> \| --changed [--base <ref>]]` | Single parallel `cargo test --no-run` + direct binary execution + Scheme A thresholds (`>= 95%` crate lines, `>= 90%` crate regions, `>= 90%` file lines). |
+| `cargo xtask live-venue` | `[--changed [--base <ref>] \| --all \| --venue <name>...] [--retries <n>] [--dry-run]` | Dependency-closure change-triggered (default `--changed`) live exchange protocol gate invoking `cargo run --package venue_live_tests -- --venues <csv> --retries <n>` across `{binance, okx, hyperliquid, polymarket, kalshi, longbridge}`. Computes normal+build `internal_deps` and `external_deps` per `venue_*` via `cargo metadata --format-version 1`, diffs `Cargo.lock` and root `Cargo.toml` keys cleanly, skips with `[SKIP]` when unaffected, retries transient network errors up to `--retries` (default `2`), and fails fast with zero retries on protocol/request/invariant errors. |
 | `cargo xtask perf-gate` | `[--profile perf-gate\|release] [--package <pkg>]... [--changed [--base <ref>]] [--rounds <n>] [--baseline <path>] [--save-baseline <path>] [--max-regression-pct <pct>]` | Single parallel `cargo bench --no-run` for `perf_gate` targets + single-process per-package `KYTRIX_PERF_ROUNDS` sampling (`7` rounds by default in baseline mode) + redline & tiered-floor (`5.0 µs` for `>= 50 µs`, `(base * 0.10).max(0.25)` µs for `< 50 µs`) CI-separated baseline regression gate. |
-| `cargo xtask verify` | `[--fast] [--baseline <path>] [--full-perf] [--base <ref>] [--skip-dxil] [--skip-spv]` | Orchestrates `fmt` -> `audit` -> `clippy` -> `test` -> `coverage` -> `perf-gate` -> `verify-dxil` (Windows) / `verify-spv` (Linux). |
+| `cargo xtask verify` | `[--fast] [--baseline <path>] [--full-perf] [--base <ref>] [--skip-dxil] [--skip-spv] [--skip-live-venue]` | Orchestrates `fmt` -> `audit` -> `clippy` -> `test` -> `coverage` -> `perf-gate` -> `verify-dxil` (Windows) / `verify-spv` (Linux) -> `live-venue --changed`. |
 | `cargo xtask verify-dxil` | Zero flags (Windows) | Recompiles all 16 D3D12 HLSL entry points (including `fs_srgb_premul_resolve`) in `crates/platform/desktop_render/src/windows/shaders/` via `dxc.exe` and compares byte-for-byte against committed `.dxil` binaries. |
 | `cargo xtask verify-spv` | Zero flags (Linux) | Recompiles all 15 Vulkan GLSL shaders in `crates/platform/desktop_render/src/linux/shaders/` via `glslangValidator -V`, validates both compiled and committed `.spv` binaries via `spirv-val --target-env vulkan1.3`, verifies SPIR-V magic/execution-model/entry-point parity, and checks byte-for-byte equality when the generator version word matches. |
 | `cargo xtask bump-version` | `<major\|minor\|patch>` | Updates workspace/packager versions and scaffolds `release_notes/vX.Y.Z/`. |
@@ -170,7 +172,7 @@ strip = "debuginfo"
 
 ### 5.1 Tier 0 — Local Fast Iteration (`cargo xtask verify --fast`)
 
-Executed during active development. Runs formatting, all 18 static `audit` checks, workspace `clippy --all-targets -- -D warnings`, full `cargo test --workspace` (including all 409 structural invariants), plus `coverage --changed` and `perf-gate --changed` computed over the reverse transitive closure of modified files (`xtask/src/workspace.rs`), and `verify-dxil` on Windows / `verify-spv` on Linux.
+Executed during active development. Runs formatting, all 18 static `audit` checks, workspace `clippy --all-targets -- -D warnings`, full `cargo test --workspace` (including all 409 structural invariants), plus `coverage --changed` and `perf-gate --changed` computed over the reverse transitive closure of modified files (`xtask/src/workspace.rs`), `verify-dxil` on Windows / `verify-spv` on Linux, and `live-venue --changed` (zero-cost `[SKIP]` whenever no venue crate or underlying venue dependency closure changed).
 
 ```powershell
 cargo xtask verify --fast
@@ -184,7 +186,7 @@ Executed before completing any code, asset, or build-configuration change:
 # 1. Capture pre-edit baseline (stored under target/, never committed)
 cargo xtask perf-gate --save-baseline target/perf-baseline.json
 
-# 2. Run full verification after final edits
+# 2. Run full verification after final edits (includes step [8/8] live-venue --changed)
 cargo xtask verify --baseline target/perf-baseline.json --full-perf
 ```
 
@@ -199,25 +201,34 @@ cargo xtask coverage
 cargo xtask perf-gate --baseline target/perf-baseline.json
 cargo xtask verify-dxil
 cargo xtask verify-spv
+cargo xtask live-venue --changed
 cargo build --package kytrix --examples
 ```
 
-On macOS, run `cargo test --workspace -- --test-threads=1`. `cargo xtask verify` automatically handles `--test-threads=1`, runs `verify-dxil` on Windows, and runs `verify-spv` on Linux.
+On macOS, run `cargo test --workspace -- --test-threads=1`. `cargo xtask verify` automatically handles `--test-threads=1`, runs `verify-dxil` on Windows, runs `verify-spv` on Linux, and runs `live-venue --changed` as step `[8/8]`.
+
+**Change-Triggered Live Venue Protocol Gate (`cargo xtask live-venue`)**:
+- Computes exact normal + build `internal_deps` and `external_deps` closures for all 6 `venue_*` packages via `cargo metadata --format-version 1` (`binance`, `okx`, `hyperliquid`, `polymarket` public mandatory; `kalshi` and `longbridge` env-credential gated with clean `SKIPPED` when unconfigured).
+- Direct `crates/data/venues/<venue>/**` or `crates/testing/venue_live_tests/src/<venue>.rs` edits trigger only that venue; shared internal deps (`transport`, `platform_proxy`, `platform_keyring`, `config`, `data_core`, `market_model`, `market_runtime`, `i18n`), shared `venue_live_tests` harness files, `.cargo/config.toml`, `rust-toolchain.toml`, and `[profile.*]` / `[patch.*]` changes trigger all affected venues; `Cargo.lock` and `[workspace.dependencies]` changes are diffed per crate key against each venue's exact closure so non-venue edits (`ui`, `parley`, `ash`, `taffy`, new workspace members) skip with zero network traffic.
+- Transient network/timeout/rate-limit errors retry up to `--retries` (default `2`) with exponential backoff; `MarketError::Protocol`, `MarketError::InvalidRequest`, `MarketError::CredentialsRequired`, and invariant failures fail fast with **zero retries**.
+- Whenever a task modifies venue code or any underlying venue dependency, `--skip-live-venue` **must not** be used for final delivery. Inspect triggers without network I/O via `cargo xtask live-venue --changed --dry-run`, or probe explicitly via `--venue <name>...` / `--all`.
 
 ### 5.3 Tier 2 — 3-OS Parallel CI DAG (`.github/workflows/ci.yml`)
 
-GitHub Actions executes a fail-fast parallel DAG across `windows-2025` (`windows-x64`), `macos-26` (`macos-arm64`), and `ubuntu-24.04` (`linux-x64`):
+GitHub Actions executes a fail-fast, **100% offline** parallel DAG on `push` and `pull_request` across `windows-2025` (`windows-x64`), `macos-26` (`macos-arm64`), and `ubuntu-24.04` (`linux-x64`) (live exchange probes are intentionally never auto-run on `push`/`pull_request` because GitHub US runners receive HTTP 451 from Binance):
 
 ```text
                 ┌──► clippy-and-test (Win / macOS / Linux)
 lint-and-audit ─┼──► coverage (Win / macOS / Linux, all 20 crates)
 (ubuntu-24.04)  └──► perf-gate (Win / macOS / Linux, [profile.perf-gate] + Win verify-dxil + Linux verify-spv)
 
-release-perf-check (nightly schedule + workflow_dispatch, Win / macOS / Linux, --profile release)
+release-perf-check  (nightly schedule + workflow_dispatch when run_live_venue=false, Win / macOS / Linux, --profile release)
+live-venue-protocol (manual workflow_dispatch when run_live_venue=true, ubuntu-24.04, cargo xtask live-venue)
 ```
 
 1. **`lint-and-audit`** (`ubuntu-24.04`): Fails fast in minutes on `cargo +nightly fmt --all -- --check` and `cargo xtask audit`.
 2. **`clippy-and-test`** (`needs: lint-and-audit`, 3-OS matrix): `cargo +nightly clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace` (`-- --test-threads=1` on macOS).
 3. **`coverage`** (`needs: lint-and-audit`, 3-OS matrix): `cargo xtask coverage` across all 20 L0/L1/L2/L-Platform baseline crates under Scheme A.
 4. **`perf-gate`** (`needs: lint-and-audit`, 3-OS matrix): `cargo xtask perf-gate` across all 21 packages under `[profile.perf-gate]`, plus `cargo xtask verify-dxil` on Windows and `cargo xtask verify-spv` on Linux.
-5. **`release-perf-check`** (`schedule` nightly + `workflow_dispatch`, 3-OS matrix): `cargo xtask perf-gate --profile release` verifying Fat-LTO production binary latency redlines.
+5. **`release-perf-check`** (`schedule` nightly + `workflow_dispatch` when `run_live_venue == false`, 3-OS matrix): `cargo xtask perf-gate --profile release` verifying Fat-LTO production binary latency redlines.
+6. **`live-venue-protocol`** (`workflow_dispatch` when `run_live_venue == true`, `ubuntu-24.04`): Manual live exchange protocol probe running `cargo xtask live-venue` over `inputs.live_venues` (default `all`), forwarding optional `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` and Kalshi/Longbridge credential secrets when configured.

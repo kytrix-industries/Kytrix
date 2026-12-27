@@ -643,15 +643,13 @@ pub fn decode_trade_updates(
         let Some(timestamp) = event.timestamp.and_then(WireTimestamp::to_unix_millis) else {
             return;
         };
-        let Some(price) = non_negative_wire(event.price) else {
+        let Some(price) = unit_prob_wire(event.price) else {
             return;
         };
         let Some(size) = positive_wire(event.size) else {
             return;
         };
-        let Some(notional) = price.checked_mul(size) else {
-            return;
-        };
+        let notional = price.saturating_mul(size);
         let Some(side) = parse_trade_side(event.side.as_deref()) else {
             return;
         };

@@ -139,14 +139,12 @@ fn handle_open_orders_frame(
             orders.push(order);
         }
     }
-    if data.is_snapshot || data.orders.is_empty() || !orders.is_empty() {
-        let _ = producer.try_push(HyperliquidWalletUpdate::OpenOrders {
-            address: st.addr,
-            dex: frame_dex,
-            is_snapshot: data.is_snapshot,
-            orders,
-        });
-    }
+    let _ = producer.try_push(HyperliquidWalletUpdate::OpenOrders {
+        address: st.addr,
+        dex: frame_dex,
+        is_snapshot: true,
+        orders,
+    });
 }
 
 impl HyperliquidWalletAdapter for HyperliquidAdapter {
@@ -1347,13 +1345,12 @@ pub(crate) fn convert_user_fill(
     listing: ListingKey,
     raw: &WireUserFill,
 ) -> HyperliquidUserFill {
-    let liquidation = raw.liquidation.as_ref().map(|l| &l.method).is_some();
     HyperliquidUserFill {
         address,
         listing,
         tid: raw.tid,
         oid: raw.oid,
-        hash: parse_opt_tx_hash(raw.hash.as_str()),
+        hash: raw.hash.as_deref().and_then(parse_opt_tx_hash),
         timestamp: raw.time,
         side: raw.side.into_trade_side(),
         quantity: raw.sz.0,
@@ -1363,7 +1360,7 @@ pub(crate) fn convert_user_fill(
         fee: raw.fee.0,
         fee_token: raw.fee_token.clone(),
         crossed: raw.crossed,
-        liquidation,
+        liquidation: raw.liquidation.is_some(),
         direction: raw.dir.as_deref().and_then(parse_fill_direction),
     }
 }
@@ -1617,7 +1614,7 @@ fn convert_funding_ledger_entry(
         address,
         listing,
         timestamp: item.time,
-        hash: parse_opt_tx_hash(item.hash.as_str()),
+        hash: item.hash.as_deref().and_then(parse_opt_tx_hash),
         usdc: item.delta.usdc.0,
         position_size: item.delta.szi.0,
         funding_rate: item.delta.funding_rate.0,
@@ -1648,7 +1645,7 @@ fn convert_ws_funding_item(
                 address,
                 listing,
                 timestamp: *time,
-                hash: parse_opt_tx_hash(hash.as_str()),
+                hash: hash.as_deref().and_then(parse_opt_tx_hash),
                 usdc: usdc.0,
                 position_size: szi.0,
                 funding_rate: funding_rate.0,
@@ -1679,7 +1676,7 @@ fn map_ledger_events(address: EvmAddress, raw: &[WireLedgerUpdate]) -> Vec<Hyper
 
         out.push(HyperliquidLedgerEvent {
             address,
-            hash: parse_opt_tx_hash(item.hash.as_str()),
+            hash: item.hash.as_deref().and_then(parse_opt_tx_hash),
             kind: d.kind.clone(),
             asset,
             amount,

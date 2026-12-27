@@ -1,15 +1,17 @@
-use std::fmt;
+use std::{borrow::Cow, collections::VecDeque, fmt};
 
+use ahash::AHashMap;
 use bytes::Bytes;
 use data_core::{
     decimal::{Decimal, parse_decimal},
     time::UnixMillis,
 };
-use http::{HeaderMap, HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
+use http::{Method, StatusCode};
 use market_model::error::MarketError;
 use market_runtime::adapter::VenueContext;
+use parking_lot::RwLock;
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer,
     de::{self, DeserializeOwned, Visitor},
 };
 use smol_str::{SmolStr, format_smolstr};
@@ -21,7 +23,113 @@ use transport::{
 use url::Url;
 
 pub const POLYMARKET_ROUTE_KEY: RouteKey = RouteKey::new_static("venue:polymarket");
-const MAX_POLYMARKET_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_POLYMARKET_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CONDITION_CACHE_ENTRIES: usize = 8_192;
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const MAX_ERROR_DETAIL_BYTES: usize = 240;
+
+pub const fn polymarket_http_profile() -> HttpProfile {
+    let mut profile = HttpProfile::api();
+    profile.max_body_bytes = MAX_POLYMARKET_BODY_BYTES;
+    profile
+}
+
+pub fn normalize_condition_id(raw: &str) -> Option<SmolStr> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    if (hex.len() == 62 || hex.len() == 64) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(SmolStr::from(trimmed.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+struct ConditionCacheInner {
+    map: AHashMap<SmolStr, SmolStr>,
+    order: VecDeque<SmolStr>,
+    max_entries: usize,
+}
+
+impl Default for ConditionCacheInner {
+    fn default() -> Self {
+        Self {
+            map: AHashMap::new(),
+            order: VecDeque::new(),
+            max_entries: MAX_CONDITION_CACHE_ENTRIES,
+        }
+    }
+}
+
+impl ConditionCacheInner {
+    fn insert_locked(&mut self, token_id: &str, condition_id: &SmolStr) {
+        let token = token_id.trim();
+        if token.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.map.get_mut(token) {
+            if existing != condition_id {
+                *existing = condition_id.clone();
+            }
+            return;
+        }
+        while self.map.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        let key = SmolStr::new(token);
+        self.order.push_back(key.clone());
+        self.map.insert(key, condition_id.clone());
+    }
+}
+
+#[derive(Default)]
+pub struct ConditionIdCache {
+    inner: RwLock<ConditionCacheInner>,
+}
+
+impl ConditionIdCache {
+    pub fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            inner: RwLock::new(ConditionCacheInner {
+                map: AHashMap::with_capacity(cap.min(256)),
+                order: VecDeque::with_capacity(cap.min(256)),
+                max_entries: cap,
+            }),
+        }
+    }
+
+    pub fn insert(&self, token_id: &str, condition_id: &str) {
+        let Some(normalized) = normalize_condition_id(condition_id) else {
+            return;
+        };
+        self.inner.write().insert_locked(token_id, &normalized);
+    }
+
+    pub fn insert_many<'a>(&self, tokens: impl IntoIterator<Item = &'a str>, condition_id: &str) {
+        let Some(normalized) = normalize_condition_id(condition_id) else {
+            return;
+        };
+        let mut guard = self.inner.write();
+        for token in tokens {
+            guard.insert_locked(token, &normalized);
+        }
+    }
+
+    pub fn get(&self, token_id: &str) -> Option<SmolStr> {
+        self.inner.read().map.get(token_id.trim()).cloned()
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.write();
+        guard.map.clear();
+        guard.order.clear();
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WireNumber(Option<Decimal>);
@@ -285,16 +393,83 @@ pub fn build_url(
     Ok(extend_url(&base_url, segments, query))
 }
 
+#[derive(Deserialize)]
+struct ApiErrorEnvelope<'a> {
+    #[serde(borrow, default, rename = "error")]
+    error: Option<Cow<'a, str>>,
+}
+
+fn truncate_error_detail(raw: &str) -> Option<SmolStr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_ERROR_DETAIL_BYTES {
+        return Some(SmolStr::new(trimmed));
+    }
+    let mut end = MAX_ERROR_DETAIL_BYTES;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(SmolStr::new(&trimmed[..end]))
+}
+
+pub(crate) fn extract_error_detail(body: &[u8]) -> Option<SmolStr> {
+    if body.is_empty() {
+        return None;
+    }
+    if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope<'_>>(body)
+        && let Some(msg) = env.error.as_deref().and_then(truncate_error_detail)
+    {
+        return Some(msg);
+    }
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(truncate_error_detail)
+}
+
+pub(crate) fn decode_json_error(operation: &str, err: serde_json::Error) -> MarketError {
+    MarketError::Protocol {
+        reason: format_smolstr!("failed to decode polymarket {operation}: {err}"),
+    }
+}
+
 pub fn map_transport_error(err: TransportError) -> MarketError {
     if err.is_cancelled() {
         MarketError::Cancelled
     } else if err.is_timeout() {
         MarketError::Timeout
     } else {
-        MarketError::Network {
-            reason: SmolStr::new(err.to_string()),
-            retryable: true,
+        match err {
+            TransportError::ResponseBodyTooLarge { limit, actual } => {
+                let reason = match actual {
+                    Some(bytes) => format_smolstr!(
+                        "polymarket response body too large ({bytes} bytes exceeds limit of {limit} bytes)"
+                    ),
+                    None => {
+                        format_smolstr!("polymarket response body exceeds limit of {limit} bytes")
+                    }
+                };
+                MarketError::Protocol { reason }
+            }
+            other => MarketError::Network {
+                reason: SmolStr::new(other.to_string()),
+                retryable: true,
+            },
         }
+    }
+}
+
+fn map_transport_error_for(err: TransportError, method: &Method, path: &str) -> MarketError {
+    match map_transport_error(err) {
+        MarketError::Protocol { reason } => MarketError::Protocol {
+            reason: format_smolstr!("{method} {path}: {reason}"),
+        },
+        MarketError::Network { reason, retryable } => MarketError::Network {
+            reason: format_smolstr!("{method} {path}: {reason}"),
+            retryable,
+        },
+        other => other,
     }
 }
 
@@ -304,6 +479,9 @@ pub fn map_http_status(status: StatusCode, is_order_book: bool) -> MarketError {
         StatusCode::NOT_FOUND if is_order_book => MarketError::NoOrderBook,
         StatusCode::NOT_FOUND => MarketError::InvalidRequest {
             reason: SmolStr::new_static("polymarket resource not found"),
+        },
+        StatusCode::GONE => MarketError::Protocol {
+            reason: SmolStr::new_static("polymarket endpoint retired (http 410)"),
         },
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => MarketError::Timeout,
         s if s.is_server_error() => MarketError::Network {
@@ -319,13 +497,78 @@ pub fn map_http_status(status: StatusCode, is_order_book: bool) -> MarketError {
     }
 }
 
+fn enrich_reason(method: &Method, path: &str, base: &str, detail: Option<&str>) -> SmolStr {
+    match detail {
+        Some(msg) => format_smolstr!("{method} {path}: {base}: {msg}"),
+        None => format_smolstr!("{method} {path}: {base}"),
+    }
+}
+
+fn map_http_error(
+    status: StatusCode,
+    is_order_book: bool,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+) -> MarketError {
+    let detail = extract_error_detail(body);
+    let detail_ref = detail.as_deref();
+    match map_http_status(status, is_order_book) {
+        MarketError::Protocol { reason } => MarketError::Protocol {
+            reason: enrich_reason(method, path, reason.as_str(), detail_ref),
+        },
+        MarketError::InvalidRequest { reason } => MarketError::InvalidRequest {
+            reason: enrich_reason(method, path, reason.as_str(), detail_ref),
+        },
+        MarketError::Network { reason, retryable } => MarketError::Network {
+            reason: enrich_reason(method, path, reason.as_str(), detail_ref),
+            retryable,
+        },
+        other => other,
+    }
+}
+
 pub(crate) async fn get_bytes(
     ctx: &VenueContext,
     url: Url,
     is_order_book: bool,
 ) -> Result<Bytes, MarketError> {
-    let request = HttpRequest::get(POLYMARKET_ROUTE_KEY, url, HttpProfile::api());
-    execute_json_bytes(ctx, request, is_order_book).await
+    let path = SmolStr::new(url.path());
+    let request = HttpRequest::get(POLYMARKET_ROUTE_KEY, url, polymarket_http_profile());
+    let cancel = ctx.transport.lifecycle().token();
+    let response = ctx
+        .transport
+        .http()
+        .send(request, &cancel)
+        .await
+        .map_err(|err| map_transport_error_for(err, &Method::GET, path.as_str()))?;
+    let status = response.status;
+    if !status.is_success() {
+        if matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::REQUEST_TIMEOUT
+                | StatusCode::GATEWAY_TIMEOUT
+        ) || (status == StatusCode::NOT_FOUND && is_order_book)
+        {
+            return Err(map_http_status(status, is_order_book));
+        }
+        let err_body = response
+            .read_bytes_limited(MAX_ERROR_BODY_BYTES, &cancel)
+            .await
+            .unwrap_or_default();
+        return Err(map_http_error(
+            status,
+            is_order_book,
+            &Method::GET,
+            path.as_str(),
+            &err_body,
+        ));
+    }
+    response
+        .read_bytes_limited(MAX_POLYMARKET_BODY_BYTES, &cancel)
+        .await
+        .map_err(|err| map_transport_error_for(err, &Method::GET, path.as_str()))
 }
 
 pub(crate) async fn get_json<T: DeserializeOwned>(
@@ -333,50 +576,8 @@ pub(crate) async fn get_json<T: DeserializeOwned>(
     url: Url,
     is_order_book: bool,
 ) -> Result<T, MarketError> {
+    let path = SmolStr::new(url.path());
     let body = get_bytes(ctx, url, is_order_book).await?;
-    serde_json::from_slice(&body).map_err(|err| MarketError::Protocol {
-        reason: SmolStr::new(err.to_string()),
-    })
-}
-
-pub(crate) async fn post_bytes<Req: Serialize>(
-    ctx: &VenueContext,
-    url: Url,
-    payload: &Req,
-) -> Result<Bytes, MarketError> {
-    let mut headers = HeaderMap::with_capacity(1);
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let body = Bytes::from(
-        serde_json::to_vec(payload).expect("polymarket json request serialization is infallible"),
-    );
-    let request = HttpRequest {
-        route_key: POLYMARKET_ROUTE_KEY,
-        method: Method::POST,
-        url,
-        profile: HttpProfile::api(),
-        headers,
-        body: Some(body),
-    };
-    execute_json_bytes(ctx, request, false).await
-}
-
-async fn execute_json_bytes(
-    ctx: &VenueContext,
-    request: HttpRequest,
-    is_order_book: bool,
-) -> Result<Bytes, MarketError> {
-    let cancel = ctx.transport.lifecycle().token();
-    let response = ctx
-        .transport
-        .http()
-        .send(request, &cancel)
-        .await
-        .map_err(map_transport_error)?;
-    if !response.status.is_success() {
-        return Err(map_http_status(response.status, is_order_book));
-    }
-    response
-        .read_bytes_limited(MAX_POLYMARKET_BODY_BYTES, &cancel)
-        .await
-        .map_err(map_transport_error)
+    serde_json::from_slice(&body)
+        .map_err(|err| decode_json_error(format_smolstr!("GET {path}").as_str(), err))
 }

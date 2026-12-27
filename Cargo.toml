@@ -48,6 +48,7 @@ members = [
     "crates/widgets/watchlist",
     "crates/widgets/x_feed",
     "crates/kytrix",
+    "crates/testing/venue_live_tests",
     "xtask",
 ]
 default-members = ["crates/kytrix"]

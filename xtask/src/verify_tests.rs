@@ -7,6 +7,7 @@ use crate::{
     audit::AuditError,
     coverage::CoverageError,
     dxil::DxilError,
+    live_venue::LiveVenueError,
     parse_verify_options,
     perf_gate::PerfGateError,
     spv::SpvError,
@@ -22,12 +23,14 @@ fn verify_options_default_and_cli_parsing_cover_all_flags() {
     assert!(defaults.base.is_none());
     assert!(!defaults.skip_dxil);
     assert!(!defaults.skip_spv);
+    assert!(!defaults.skip_live_venue);
 
     let parsed_default = parse_verify_options(Vec::<String>::new().into_iter()).expect("empty");
     assert!(!parsed_default.fast);
     assert!(!parsed_default.full_perf);
     assert!(!parsed_default.skip_dxil);
     assert!(!parsed_default.skip_spv);
+    assert!(!parsed_default.skip_live_venue);
     assert!(parsed_default.baseline.is_none());
     assert!(parsed_default.base.is_none());
 
@@ -41,6 +44,7 @@ fn verify_options_default_and_cli_parsing_cover_all_flags() {
             "origin/main",
             "--skip-dxil",
             "--skip-spv",
+            "--skip-live-venue",
         ]
         .into_iter()
         .map(str::to_owned),
@@ -55,6 +59,7 @@ fn verify_options_default_and_cli_parsing_cover_all_flags() {
     assert_eq!(parsed_all.base.as_deref(), Some("origin/main"));
     assert!(parsed_all.skip_dxil);
     assert!(parsed_all.skip_spv);
+    assert!(parsed_all.skip_live_venue);
 
     assert!(matches!(
         parse_verify_options(["--baseline"].into_iter().map(str::to_owned)),
@@ -97,6 +102,10 @@ fn verify_error_conversions_and_display_messages_are_distinct() {
     .into();
     assert!(matches!(from_spv, VerifyError::Spv(_)));
     assert!(from_spv.to_string().contains("glslangValidator"));
+
+    let from_live: VerifyError = LiveVenueError::MissingResolveGraph.into();
+    assert!(matches!(from_live, VerifyError::LiveVenue(_)));
+    assert!(from_live.to_string().contains("resolve graph"));
 }
 
 #[test]

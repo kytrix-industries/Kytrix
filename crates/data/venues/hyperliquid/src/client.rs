@@ -30,7 +30,7 @@ use url::Url;
 use crate::{
     config::{HyperliquidEndpoints, RateLimitConfig},
     rate_limit::RateLimiter,
-    wire::WsSubMessage,
+    wire::{HyperliquidInfoReq, WsSubMessage},
 };
 
 pub(crate) const ROUTE_KEY_HYPERLIQUID: &str = "venue:hyperliquid";
@@ -61,25 +61,29 @@ impl HyperliquidClient {
         &self.endpoints
     }
 
-    pub(crate) async fn post_info<Req: Serialize, Resp: DeserializeOwned>(
+    pub(crate) async fn post_info<Req: HyperliquidInfoReq, Resp: DeserializeOwned>(
         &self,
         ctx: &VenueContext,
         req: &Req,
         weight: u32,
         cancel: &CancellationToken,
     ) -> Result<Resp, MarketError> {
+        let kind = req.info_kind();
+        let dex = req.info_dex();
         let payload = serde_json::to_vec(req).map_err(|_| MarketError::InvalidRequest {
-            reason: SmolStr::new_static("failed to serialize hyperliquid request"),
+            reason: format_smolstr!("failed to serialize hyperliquid {kind} request"),
         })?;
         let raw = self
-            .post_info_bytes(ctx, Bytes::from(payload), weight, cancel)
+            .post_info_bytes(ctx, kind, dex, Bytes::from(payload), weight, cancel)
             .await?;
-        decode_json_response(&raw)
+        decode_json_response(&raw, kind, dex)
     }
 
     pub(crate) async fn post_info_bytes(
         &self,
         ctx: &VenueContext,
+        kind: &str,
+        dex: Option<&str>,
         body: Bytes,
         weight: u32,
         cancel: &CancellationToken,
@@ -129,14 +133,14 @@ impl HyperliquidClient {
 
             if response.status.is_server_error() {
                 return Err(MarketError::Network {
-                    reason: format_smolstr!("hyperliquid http {}", response.status.as_u16()),
+                    reason: format_http_status_reason(kind, dex, response.status),
                     retryable: true,
                 });
             }
 
             if !response.status.is_success() {
                 return Err(MarketError::Protocol {
-                    reason: format_smolstr!("hyperliquid http {}", response.status.as_u16()),
+                    reason: format_http_status_reason(kind, dex, response.status),
                 });
             }
 
@@ -361,13 +365,29 @@ pub(crate) fn noop_gap<S>(_state: &mut S) {}
 
 pub(crate) fn decode_json_response<Resp: DeserializeOwned>(
     raw: &[u8],
+    kind: &str,
+    dex: Option<&str>,
 ) -> Result<Resp, MarketError> {
-    serde_json::from_slice(raw).map_err(invalid_json_error)
+    serde_json::from_slice(raw).map_err(|err| invalid_json_error(kind, dex, err))
 }
 
-fn invalid_json_error(_: serde_json::Error) -> MarketError {
-    MarketError::Protocol {
-        reason: SmolStr::new_static("failed to decode hyperliquid json response"),
+#[cold]
+#[inline(never)]
+fn invalid_json_error(kind: &str, dex: Option<&str>, err: serde_json::Error) -> MarketError {
+    let reason = match dex {
+        Some(d) => format_smolstr!("hyperliquid {kind}({d}) decode: {err}"),
+        None => format_smolstr!("hyperliquid {kind} decode: {err}"),
+    };
+    MarketError::Protocol { reason }
+}
+
+#[cold]
+#[inline(never)]
+fn format_http_status_reason(kind: &str, dex: Option<&str>, status: StatusCode) -> SmolStr {
+    let code = status.as_u16();
+    match dex {
+        Some(d) => format_smolstr!("hyperliquid {kind}({d}) http {code}"),
+        None => format_smolstr!("hyperliquid {kind} http {code}"),
     }
 }
 

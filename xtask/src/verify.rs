@@ -6,7 +6,7 @@ use std::{
 
 use thiserror::Error;
 
-use crate::{audit, coverage, dxil, perf_gate, spv};
+use crate::{audit, coverage, dxil, live_venue, perf_gate, spv};
 
 #[derive(Clone, Debug, Default)]
 pub struct VerifyOptions {
@@ -16,6 +16,7 @@ pub struct VerifyOptions {
     pub base: Option<String>,
     pub skip_dxil: bool,
     pub skip_spv: bool,
+    pub skip_live_venue: bool,
 }
 
 #[derive(Debug, Error)]
@@ -38,16 +39,18 @@ pub enum VerifyError {
     Dxil(#[from] dxil::DxilError),
     #[error(transparent)]
     Spv(#[from] spv::SpvError),
+    #[error(transparent)]
+    LiveVenue(#[from] live_venue::LiveVenueError),
 }
 
 pub fn run(root: &Path, options: &VerifyOptions) -> Result<(), VerifyError> {
-    println!("==> [1/7] cargo +nightly fmt --all -- --check");
+    println!("==> [1/8] cargo +nightly fmt --all -- --check");
     run_cargo(root, &["+nightly", "fmt", "--all", "--", "--check"])?;
 
-    println!("==> [2/7] cargo xtask audit");
+    println!("==> [2/8] cargo xtask audit");
     audit::run(root)?;
 
-    println!("==> [3/7] cargo +nightly clippy --workspace --all-targets -- -D warnings");
+    println!("==> [3/8] cargo +nightly clippy --workspace --all-targets -- -D warnings");
     run_cargo(
         root,
         &[
@@ -61,14 +64,14 @@ pub fn run(root: &Path, options: &VerifyOptions) -> Result<(), VerifyError> {
         ],
     )?;
 
-    println!("==> [4/7] cargo test --workspace");
+    println!("==> [4/8] cargo test --workspace");
     if cfg!(target_os = "macos") {
         run_cargo(root, &["test", "--workspace", "--", "--test-threads=1"])?;
     } else {
         run_cargo(root, &["test", "--workspace"])?;
     }
 
-    println!("==> [5/7] cargo xtask coverage");
+    println!("==> [5/8] cargo xtask coverage");
     let cov_scope = if options.fast {
         coverage::CoverageScope::Changed {
             base: options.base.clone(),
@@ -78,7 +81,7 @@ pub fn run(root: &Path, options: &VerifyOptions) -> Result<(), VerifyError> {
     };
     coverage::run(root, cov_scope)?;
 
-    println!("==> [6/7] cargo xtask perf-gate");
+    println!("==> [6/8] cargo xtask perf-gate");
     let perf_opts = perf_gate::PerfGateOptions {
         profile: perf_gate::PerfGateProfile::PerfGate,
         changed: !options.full_perf,
@@ -92,10 +95,10 @@ pub fn run(root: &Path, options: &VerifyOptions) -> Result<(), VerifyError> {
     {
         let _ = options.skip_spv;
         if !options.skip_dxil {
-            println!("==> [7/7] cargo xtask verify-dxil");
+            println!("==> [7/8] cargo xtask verify-dxil");
             dxil::run(root)?;
         } else {
-            println!("==> [7/7] verify-dxil skipped (--skip-dxil)");
+            println!("==> [7/8] verify-dxil skipped (--skip-dxil)");
         }
     }
 
@@ -103,17 +106,31 @@ pub fn run(root: &Path, options: &VerifyOptions) -> Result<(), VerifyError> {
     {
         let _ = options.skip_dxil;
         if !options.skip_spv {
-            println!("==> [7/7] cargo xtask verify-spv");
+            println!("==> [7/8] cargo xtask verify-spv");
             spv::run(root)?;
         } else {
-            println!("==> [7/7] verify-spv skipped (--skip-spv)");
+            println!("==> [7/8] verify-spv skipped (--skip-spv)");
         }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (options.skip_dxil, options.skip_spv);
-        println!("==> [7/7] verify-dxil / verify-spv skipped (non-Windows/non-Linux host)");
+        println!("==> [7/8] verify-dxil / verify-spv skipped (non-Windows/non-Linux host)");
+    }
+
+    if !options.skip_live_venue {
+        println!("==> [8/8] cargo xtask live-venue --changed");
+        let live_opts = live_venue::LiveVenueOptions {
+            scope: live_venue::LiveVenueScope::Changed {
+                base: options.base.clone(),
+            },
+            retries: live_venue::DEFAULT_RETRIES,
+            dry_run: false,
+        };
+        live_venue::run(root, &live_opts)?;
+    } else {
+        println!("==> [8/8] live-venue skipped (--skip-live-venue)");
     }
 
     println!("[PASS] verify completed all checks");

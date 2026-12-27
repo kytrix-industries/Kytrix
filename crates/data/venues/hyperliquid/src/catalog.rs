@@ -25,7 +25,8 @@ use crate::{
     rate_limit::WEIGHT_HEAVY,
     wire::{
         InfoDexReq, InfoTypeReq, WireAssetCtx, WireCandle, WireL2Book, WireL2Level, WireOutcome,
-        WireOutcomeMeta, WireOutcomeTemplates, WirePerpDex, WirePerpMeta, WireSpotMeta, WireTrade,
+        WireOutcomeMeta, WireOutcomeTemplate, WireOutcomeTemplates, WirePerpDex, WirePerpMeta,
+        WireSpotMeta, WireTrade,
     },
 };
 
@@ -394,10 +395,10 @@ pub(crate) fn normalize_perp_coin(raw_name: &str, dex: Option<&str>) -> (SmolStr
     }
 }
 
-pub(crate) fn build_template_map(templates: &WireOutcomeTemplates) -> AHashMap<SmolStr, SmolStr> {
-    let mut map = AHashMap::with_capacity(templates.templates.len());
-    for tpl in &templates.templates {
-        map.insert(format_smolstr!("{}", tpl.id), tpl.name.clone());
+pub(crate) fn build_template_map(templates: &[WireOutcomeTemplate]) -> AHashMap<SmolStr, SmolStr> {
+    let mut map = AHashMap::with_capacity(templates.len());
+    for tpl in templates {
+        map.insert(tpl.id.clone(), tpl.name.clone());
     }
     map
 }
@@ -494,17 +495,30 @@ pub(crate) fn outcome_side_labels(
         .collect()
 }
 
+const OUTCOME_END_TIME_KEYS: [&str; 7] = [
+    "expiry",
+    "resolutionDeadline",
+    "time",
+    "decisionDeadline",
+    "dateTime",
+    "listingDeadline",
+    "deadline",
+];
+
 pub(crate) fn derive_outcome_category(
     kv: &AHashMap<&str, &str>,
     venue: Option<&str>,
 ) -> PredictionCategory {
-    if kv.contains_key("competition") {
+    if kv.contains_key("competition") || kv.contains_key("sport") {
         return PredictionCategory {
             key: SmolStr::new_static("sports"),
             label: SmolStr::new_static("Sports"),
         };
     }
-    if kv.get("class").is_some_and(|c| *c == "priceBinary") {
+    if kv
+        .get("class")
+        .is_some_and(|c| matches!(*c, "priceBinary" | "priceBucket"))
+    {
         return PredictionCategory {
             key: SmolStr::new_static("crypto"),
             label: SmolStr::new_static("Crypto"),
@@ -523,9 +537,10 @@ pub(crate) fn derive_outcome_category(
 }
 
 pub(crate) fn extract_end_time(kv: &AHashMap<&str, &str>) -> Option<UnixMillis> {
-    kv.get("expiry")
-        .or_else(|| kv.get("resolutionDeadline"))
-        .and_then(|raw| parse_compact_utc(raw))
+    OUTCOME_END_TIME_KEYS
+        .iter()
+        .filter_map(|key| kv.get(key))
+        .find_map(|raw| parse_compact_utc(raw))
 }
 
 fn parse_two_digits(b0: u8, b1: u8) -> u8 {

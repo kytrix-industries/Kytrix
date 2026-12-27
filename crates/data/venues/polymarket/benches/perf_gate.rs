@@ -12,7 +12,7 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use venue_polymarket::{
-    clob::{decode_batch_history_json, decode_trades_json},
+    clob::{decode_price_history_json, decode_trades_json},
     gamma::decode_events_page_json,
     ws::{decode_order_book_updates, decode_series_updates, decode_trade_updates},
 };
@@ -307,31 +307,33 @@ fn make_gamma_events_50_bytes() -> Vec<u8> {
     out.into_bytes()
 }
 
-fn make_clob_history_20x500_bytes() -> Vec<u8> {
-    let mut out = String::with_capacity(512 * 1024);
-    out.push_str(r#"{"history":{"#);
+fn make_clob_history_20x500_pages() -> Vec<Vec<u8>> {
+    let mut pages = Vec::with_capacity(20);
     for t in 0..20usize {
-        if t > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, r#""tok-{t:02}":["#);
+        let mut out = String::with_capacity(32 * 1024);
+        out.push_str(r#"{"data":["#);
         for p in 0..500usize {
             if p > 0 {
                 out.push(',');
             }
             let ts = 1_700_000_000i64 + (p as i64) * 60;
             let prob = Decimal::new((2000 + ((t * 31 + p * 7) % 6000)) as i64, 4);
-            let _ = write!(out, r#"{{"t":{ts},"p":{prob}}}"#);
+            let _ = write!(
+                out,
+                r#"{{"timestamp":{ts},"price":{prob},"resolution_seconds":60}}"#
+            );
         }
-        out.push(']');
+        out.push_str(
+            r#"],"pagination":{"limit":500,"offset":0,"has_more":false,"next_cursor":null}}"#,
+        );
+        pages.push(out.into_bytes());
     }
-    out.push_str("}}");
-    out.into_bytes()
+    pages
 }
 
 fn make_clob_trades_500_bytes() -> Vec<u8> {
     let mut out = String::with_capacity(128 * 1024);
-    out.push('[');
+    out.push_str(r#"{"data":["#);
     for i in 0..500usize {
         if i > 0 {
             out.push(',');
@@ -341,10 +343,10 @@ fn make_clob_trades_500_bytes() -> Vec<u8> {
         let p = Decimal::new((4500 + (i % 1000)) as i64, 4);
         let _ = write!(
             out,
-            r#"{{"asset":"tok-bench-1","price":"{p}","size":"25.5","side":"{side}","timestamp":{ts},"transactionHash":"0xtx{i:04}"}}"#
+            r#"{{"token_id":"tok-bench-1","condition_id":"0x01471aae5379796e82e11f351b5bd8c2de000000000000000000000000000000","price":{p},"size":25.5,"side":"{side}","timestamp":{ts},"transaction_hash":"0xtx{i:04}"}}"#
         );
     }
-    out.push(']');
+    out.push_str(r#"],"pagination":{"limit":500,"offset":0,"has_more":false,"next_cursor":null}}"#);
     out.into_bytes()
 }
 
@@ -431,14 +433,16 @@ fn main() {
         },
     );
 
-    let history_20x500 = make_clob_history_20x500_bytes();
+    let history_20x500 = make_clob_history_20x500_pages();
     suite.measure_batched_us(
         "polymarket_clob_decode_history_20x500_us",
         8,
         16,
         5_000.0,
         || {
-            black_box(decode_batch_history_json(black_box(&history_20x500)).expect("history"));
+            for page in &history_20x500 {
+                black_box(decode_price_history_json(black_box(page)).expect("history"));
+            }
         },
     );
 

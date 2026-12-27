@@ -412,24 +412,24 @@ fn make_catalog_fixtures() -> CatalogFixtures {
         let tpl = (i % 10) + 1;
         let _ = write!(
             outcome_meta,
-            r#"{{"outcome":{},"name":"template:{tpl}","description":"competition:NBA|participantA:TeamA{i}|participantB:TeamB{i}|expiry:20261201-1200","sideSpecs":[{{"name":"Yes"}},{{"name":"No"}}],"quoteToken":"USDC"}}"#,
+            r#"{{"outcome":{},"name":"template:tpl{tpl}","description":"competition:NBA|participantA:TeamA{i}|participantB:TeamB{i}|expiry:20261201-1200","sideSpecs":[{{"name":"Yes"}},{{"name":"No"}}],"quoteToken":"USDC"}}"#,
             30_000 + i
         );
     }
     outcome_meta.push_str(r#"],"questions":[]}"#);
 
     let mut outcome_templates = String::with_capacity(1024);
-    outcome_templates.push_str(r#"{"templates":["#);
+    outcome_templates.push('[');
     for i in 1..=10usize {
         if i > 1 {
             outcome_templates.push(',');
         }
         let _ = write!(
             outcome_templates,
-            r#"{{"id":{i},"name":"{{participantA}} vs {{participantB}} #{i}"}}"#
+            r#"{{"id":"tpl{i}","name":"{{participantA}} vs {{participantB}} #{i}"}}"#
         );
     }
-    outcome_templates.push_str("]}");
+    outcome_templates.push(']');
 
     CatalogFixtures {
         perp_meta,

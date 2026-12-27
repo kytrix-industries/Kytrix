@@ -28,7 +28,7 @@ use url::Url;
 use crate::{
     clob::{fetch_prediction_order_book, fetch_prediction_series, fetch_prediction_trades},
     gamma::{fetch_event_detail, fetch_events_page},
-    http_client::{POLYMARKET_ROUTE_KEY, parse_base_url},
+    http_client::{ConditionIdCache, POLYMARKET_ROUTE_KEY, parse_base_url},
     ws::{
         AssetRefTracker, WS_HEARTBEAT_INTERVAL, subscribe_order_book, subscribe_series,
         subscribe_trades,
@@ -66,6 +66,7 @@ pub struct PolymarketAdapter {
     data_url: Result<Url, MarketError>,
     heartbeat_interval: Duration,
     ws_assets: Arc<AssetRefTracker>,
+    condition_cache: ConditionIdCache,
 }
 
 impl Default for PolymarketAdapter {
@@ -90,6 +91,7 @@ impl PolymarketAdapter {
             data_url,
             heartbeat_interval: WS_HEARTBEAT_INTERVAL,
             ws_assets: Arc::new(AssetRefTracker::default()),
+            condition_cache: ConditionIdCache::default(),
         }
     }
 
@@ -179,6 +181,7 @@ impl VenueAdapter for PolymarketAdapter {
 
     fn disconnect(&self) {
         self.ws_assets.clear();
+        self.condition_cache.clear();
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
@@ -238,7 +241,7 @@ impl PredictionAdapter for PolymarketAdapter {
     ) -> BoxFuture<'a, Result<PredictionEventDetail, MarketError>> {
         Box::pin(async move {
             let base = self.gamma_base()?;
-            fetch_event_detail(ctx, base, event).await
+            fetch_event_detail(ctx, base, &self.condition_cache, event).await
         })
     }
 
@@ -250,7 +253,7 @@ impl PredictionAdapter for PolymarketAdapter {
         range: PredictionRange,
     ) -> BoxFuture<'a, Result<Vec<PredictionSeries>, MarketError>> {
         Box::pin(async move {
-            let base = self.clob_base()?;
+            let base = self.data_base()?;
             fetch_prediction_series(ctx, base, event, legs, range).await
         })
     }
@@ -317,7 +320,7 @@ impl PredictionAdapter for PolymarketAdapter {
     ) -> BoxFuture<'a, Result<Vec<PredictionTrade>, MarketError>> {
         Box::pin(async move {
             let base = self.data_base()?;
-            fetch_prediction_trades(ctx, base, event, leg, limit).await
+            fetch_prediction_trades(ctx, base, &self.condition_cache, event, leg, limit).await
         })
     }
 

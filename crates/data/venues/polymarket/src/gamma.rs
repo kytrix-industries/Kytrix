@@ -22,7 +22,10 @@ use url::Url;
 use crate::{
     adapter::validate_predict_route,
     categories::{all_categories, classify_tags, resolve_category_filter},
-    http_client::{WireId, WireNumber, extend_url, get_json, parse_iso_timestamp},
+    http_client::{
+        ConditionIdCache, WireId, WireNumber, decode_json_error, extend_url, get_json,
+        parse_iso_timestamp,
+    },
 };
 
 const DEFAULT_PAGE_SIZE: usize = 20;
@@ -237,9 +240,7 @@ struct GammaPublicSearchResponse {
 
 pub fn decode_events_page_json(bytes: &[u8]) -> Result<Vec<PredictionEventCard>, MarketError> {
     let resp: GammaEventsKeysetResponse =
-        serde_json::from_slice(bytes).map_err(|err| MarketError::Protocol {
-            reason: SmolStr::new(err.to_string()),
-        })?;
+        serde_json::from_slice(bytes).map_err(|err| decode_json_error("gamma events page", err))?;
     let route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
     let mut events = Vec::with_capacity(resp.events.len());
     for raw in resp.events {
@@ -341,6 +342,7 @@ pub(crate) async fn fetch_events_page(
 pub(crate) async fn fetch_event_detail(
     ctx: &VenueContext,
     base_url: &Url,
+    condition_cache: &ConditionIdCache,
     event: PredictionEventRef,
 ) -> Result<PredictionEventDetail, MarketError> {
     validate_predict_route(&event.route)?;
@@ -378,6 +380,7 @@ pub(crate) async fn fetch_event_detail(
         &parent_title,
         true,
         parent.markets,
+        condition_cache,
         &mut seen_markets,
         &mut markets,
     )?;
@@ -399,6 +402,7 @@ pub(crate) async fn fetch_event_detail(
                 &child_title,
                 false,
                 child.markets,
+                condition_cache,
                 &mut seen_markets,
                 &mut markets,
             )?;
@@ -634,6 +638,7 @@ fn append_event_markets(
     group_label: &SmolStr,
     headline: bool,
     raw_markets: Vec<GammaMarketDto>,
+    condition_cache: &ConditionIdCache,
     seen_markets: &mut AHashSet<SmolStr>,
     out: &mut Vec<PredictionMarket>,
 ) -> Result<(), MarketError> {
@@ -685,6 +690,9 @@ fn append_event_markets(
         }
         if legs.is_empty() {
             continue;
+        }
+        if let Some(cid) = condition_id.as_deref() {
+            condition_cache.insert_many(legs.iter().map(|l| l.leg.leg_id.as_str()), cid);
         }
         let default_leg = legs
             .iter()
