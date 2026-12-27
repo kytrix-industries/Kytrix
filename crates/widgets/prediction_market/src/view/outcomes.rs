@@ -853,7 +853,12 @@ impl OutcomesView {
         }
 
         let p = theme.palette;
-        let has_rect = slot_rect.size.width.0 > 1.0 && slot_rect.size.height.0 > 1.0;
+        let has_rect = slot_rect.origin.x.0.is_finite()
+            && slot_rect.origin.y.0.is_finite()
+            && slot_rect.size.width.0.is_finite()
+            && slot_rect.size.height.0.is_finite()
+            && slot_rect.size.width.0 > 1.0
+            && slot_rect.size.height.0 > 1.0;
         let name_ts = outcome_name_ts(&theme);
         let prob_ts = outcome_num_ts(&theme, p.text_primary, true);
         let vol_ts = outcome_num_ts(&theme, p.text_muted, false);
@@ -979,9 +984,12 @@ impl OutcomesView {
             slot.spread_text
                 .sync_styled(window, spr_or_apy, spr_ts.clone());
 
-            if has_rect && row.raw_prob > 0.002 {
-                let bar_w = (slot_rect.size.width.0 * clamp_f64(row.eff_prob, 0.0, 1.0) as f32)
-                    .clamp(0.0, slot_rect.size.width.0);
+            if has_rect && row.raw_prob.is_finite() && row.raw_prob > 0.002 {
+                let bar_w = clamp_f32(
+                    slot_rect.size.width.0 * clamp_f64(row.eff_prob, 0.0, 1.0) as f32,
+                    0.0,
+                    slot_rect.size.width.0,
+                );
                 let bar_y = slot_rect.origin.y.0 + local_y + 1.0;
                 let bar_h = (eff_h - 2.0).max(2.0);
                 let bar_col = match row.color_slot {

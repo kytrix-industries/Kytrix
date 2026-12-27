@@ -340,10 +340,63 @@ pub fn parse_raw_decimal(raw: &serde_json::value::RawValue) -> Option<Decimal> {
     s.parse::<f64>().ok().and_then(f64_to_decimal)
 }
 
+const DAYS_IN_MONTH: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    let mut acc = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    Some(acc)
+}
+
+fn parse_rfc3339_utc_fast(raw: &str) -> Option<UnixMillis> {
+    let b = raw.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+        || !matches!(b[19], b'Z' | b'z')
+    {
+        return None;
+    }
+    let year = i64::from(parse_ascii_digits(&b[0..4])?);
+    let month = parse_ascii_digits(&b[5..7])?;
+    let day = parse_ascii_digits(&b[8..10])?;
+    let hour = parse_ascii_digits(&b[11..13])?;
+    let min = parse_ascii_digits(&b[14..16])?;
+    let sec = parse_ascii_digits(&b[17..19])?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = DAYS_IN_MONTH[(month - 1) as usize] + u32::from(month == 2 && leap);
+    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m_adj = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * m_adj + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec);
+    UnixMillis::new(secs.checked_mul(1_000)?)
+}
+
 pub fn parse_iso_timestamp(raw: &str) -> Option<UnixMillis> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if let Some(ts) = parse_rfc3339_utc_fast(trimmed) {
+        return Some(ts);
     }
     let ts = trimmed
         .parse::<jiff::Timestamp>()

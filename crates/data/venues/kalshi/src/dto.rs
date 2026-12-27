@@ -88,10 +88,63 @@ pub fn parse_fp(fp: Option<&str>, legacy_int: Option<i64>) -> Option<Decimal> {
     legacy_int.map(Decimal::from)
 }
 
+const DAYS_IN_MONTH: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    let mut acc = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u32::from(b - b'0');
+    }
+    Some(acc)
+}
+
+fn parse_rfc3339_utc_fast(raw: &str) -> Option<UnixMillis> {
+    let b = raw.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+        || !matches!(b[19], b'Z' | b'z')
+    {
+        return None;
+    }
+    let year = i64::from(parse_ascii_digits(&b[0..4])?);
+    let month = parse_ascii_digits(&b[5..7])?;
+    let day = parse_ascii_digits(&b[8..10])?;
+    let hour = parse_ascii_digits(&b[11..13])?;
+    let min = parse_ascii_digits(&b[14..16])?;
+    let sec = parse_ascii_digits(&b[17..19])?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = DAYS_IN_MONTH[(month - 1) as usize] + u32::from(month == 2 && leap);
+    if day == 0 || day > max_day || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m_adj = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * m_adj + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec);
+    UnixMillis::new(secs.checked_mul(1_000)?)
+}
+
 pub fn parse_kalshi_timestamp_iso(raw: &str) -> Option<UnixMillis> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if let Some(ts) = parse_rfc3339_utc_fast(trimmed) {
+        return Some(ts);
     }
     let ts = trimmed
         .parse::<jiff::Timestamp>()
@@ -204,11 +257,9 @@ impl WireTimestamp {
 
     pub fn from_str_raw(raw: &str) -> Self {
         let trimmed = raw.trim();
-        let ts = if let Ok(num) = trimmed.parse::<i64>() {
-            parse_kalshi_ts_auto(num)
-        } else {
-            parse_kalshi_timestamp_iso(trimmed)
-        };
+        let ts = parse_rfc3339_utc_fast(trimmed)
+            .or_else(|| trimmed.parse::<i64>().ok().and_then(parse_kalshi_ts_auto))
+            .or_else(|| parse_kalshi_timestamp_iso(trimmed));
         Self(ts)
     }
 
@@ -627,7 +678,7 @@ pub struct KalshiEventDto {
     #[serde(default)]
     pub mutually_exclusive: Option<bool>,
     #[serde(default)]
-    pub strike_date: Option<SmolStr>,
+    pub strike_date: WireTimestamp,
     #[serde(default)]
     pub settlement_sources: Vec<KalshiSettlementSourceDto>,
     #[serde(default)]
@@ -637,8 +688,6 @@ pub struct KalshiEventDto {
 #[derive(Clone, Debug, Deserialize)]
 pub struct KalshiMarketDto {
     pub ticker: SmolStr,
-    #[serde(default)]
-    pub event_ticker: Option<SmolStr>,
     #[serde(default)]
     pub series_ticker: Option<SmolStr>,
     #[serde(default)]
@@ -656,59 +705,51 @@ pub struct KalshiMarketDto {
     #[serde(default)]
     pub yes_bid: Option<i64>,
     #[serde(default)]
-    pub yes_bid_dollars: Option<SmolStr>,
+    pub yes_bid_dollars: WireScalar,
     #[serde(default)]
     pub yes_ask: Option<i64>,
     #[serde(default)]
-    pub yes_ask_dollars: Option<SmolStr>,
-    #[serde(default)]
-    pub no_bid: Option<i64>,
-    #[serde(default)]
-    pub no_bid_dollars: Option<SmolStr>,
-    #[serde(default)]
-    pub no_ask: Option<i64>,
-    #[serde(default)]
-    pub no_ask_dollars: Option<SmolStr>,
+    pub yes_ask_dollars: WireScalar,
     #[serde(default)]
     pub last_price: Option<i64>,
     #[serde(default)]
-    pub last_price_dollars: Option<SmolStr>,
+    pub last_price_dollars: WireScalar,
     #[serde(default)]
     pub previous_price: Option<i64>,
     #[serde(default)]
-    pub previous_price_dollars: Option<SmolStr>,
+    pub previous_price_dollars: WireScalar,
     #[serde(default)]
     pub previous_yes_bid: Option<i64>,
     #[serde(default)]
-    pub previous_yes_bid_dollars: Option<SmolStr>,
+    pub previous_yes_bid_dollars: WireScalar,
     #[serde(default)]
     pub previous_yes_ask: Option<i64>,
     #[serde(default)]
-    pub previous_yes_ask_dollars: Option<SmolStr>,
+    pub previous_yes_ask_dollars: WireScalar,
     #[serde(default)]
     pub volume: Option<i64>,
     #[serde(default)]
-    pub volume_fp: Option<SmolStr>,
+    pub volume_fp: WireScalar,
     #[serde(default)]
     pub volume_24h: Option<i64>,
     #[serde(default)]
-    pub volume_24h_fp: Option<SmolStr>,
+    pub volume_24h_fp: WireScalar,
     #[serde(default)]
     pub liquidity: Option<i64>,
     #[serde(default)]
-    pub liquidity_dollars: Option<SmolStr>,
+    pub liquidity_dollars: WireScalar,
     #[serde(default)]
     pub open_interest: Option<i64>,
     #[serde(default)]
-    pub open_interest_fp: Option<SmolStr>,
+    pub open_interest_fp: WireScalar,
     #[serde(default)]
-    pub close_time: Option<SmolStr>,
+    pub close_time: WireTimestamp,
     #[serde(default)]
-    pub expiration_time: Option<SmolStr>,
+    pub expiration_time: WireTimestamp,
     #[serde(default)]
-    pub expected_expiration_time: Option<SmolStr>,
+    pub expected_expiration_time: WireTimestamp,
     #[serde(default)]
-    pub latest_expiration_time: Option<SmolStr>,
+    pub latest_expiration_time: WireTimestamp,
     #[serde(default)]
     pub rules_primary: Option<SmolStr>,
     #[serde(default)]
@@ -716,53 +757,91 @@ pub struct KalshiMarketDto {
     #[serde(default)]
     pub tick_size: Option<i64>,
     #[serde(default)]
-    pub price_level_structure: Option<SmolStr>,
-    #[serde(default)]
     pub price_ranges: Vec<KalshiPriceRangeDto>,
+}
+
+fn wire_dollars(dollars: WireScalar, legacy_cents: Option<i64>) -> Option<Decimal> {
+    dollars
+        .to_decimal()
+        .or_else(|| legacy_cents.map(|cents| Decimal::new(cents, 2)))
+}
+
+fn wire_fp(fp: WireScalar, legacy_int: Option<i64>) -> Option<Decimal> {
+    fp.to_decimal().or_else(|| legacy_int.map(Decimal::from))
+}
+
+fn clone_trimmed_smol(opt: Option<&SmolStr>) -> Option<SmolStr> {
+    let orig = opt?;
+    let trimmed = orig.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == orig.len() {
+        Some(orig.clone())
+    } else {
+        Some(SmolStr::new(trimmed))
+    }
+}
+
+fn best_bid_ask_spread_from(
+    bid_raw: Option<Decimal>,
+    ask_raw: Option<Decimal>,
+) -> (Option<Decimal>, Option<Decimal>, Option<Decimal>) {
+    let raw_bid = bid_raw.filter(|b| *b > Decimal::ZERO && *b <= Decimal::ONE);
+    let raw_ask = ask_raw.filter(|a| {
+        *a > Decimal::ZERO && (*a < Decimal::ONE || (*a == Decimal::ONE && raw_bid.is_some()))
+    });
+    let (bid, ask) = match (raw_bid, raw_ask) {
+        (Some(b), Some(a)) if b > a => (None, None),
+        pair => pair,
+    };
+    let spread = match (bid, ask) {
+        (Some(b), Some(a)) => Some(a - b),
+        _ => None,
+    };
+    (bid, ask, spread)
 }
 
 impl KalshiMarketDto {
     pub fn yes_probability(&self) -> Option<Decimal> {
-        let bid = parse_dollars(self.yes_bid_dollars.as_deref(), self.yes_bid);
-        let ask = parse_dollars(self.yes_ask_dollars.as_deref(), self.yes_ask);
-        let last = parse_dollars(self.last_price_dollars.as_deref(), self.last_price);
+        let bid = wire_dollars(self.yes_bid_dollars, self.yes_bid);
+        let ask = wire_dollars(self.yes_ask_dollars, self.yes_ask);
+        let last = wire_dollars(self.last_price_dollars, self.last_price);
         compute_yes_probability(bid, ask, last)
+    }
+
+    fn yes_bid_ask_and_prob(&self) -> (Option<Decimal>, Option<Decimal>, Option<Decimal>) {
+        let bid = wire_dollars(self.yes_bid_dollars, self.yes_bid);
+        let ask = wire_dollars(self.yes_ask_dollars, self.yes_ask);
+        let last = wire_dollars(self.last_price_dollars, self.last_price);
+        let prob = compute_yes_probability(bid, ask, last);
+        (bid, ask, prob)
     }
 
     pub fn previous_yes_probability(&self) -> Option<Decimal> {
-        let bid = parse_dollars(
-            self.previous_yes_bid_dollars.as_deref(),
-            self.previous_yes_bid,
-        );
-        let ask = parse_dollars(
-            self.previous_yes_ask_dollars.as_deref(),
-            self.previous_yes_ask,
-        );
-        let last = parse_dollars(self.previous_price_dollars.as_deref(), self.previous_price);
+        let bid = wire_dollars(self.previous_yes_bid_dollars, self.previous_yes_bid);
+        let ask = wire_dollars(self.previous_yes_ask_dollars, self.previous_yes_ask);
+        let last = wire_dollars(self.previous_price_dollars, self.previous_price);
+        if bid.is_none() && ask.is_none() && last.is_none() {
+            return None;
+        }
         compute_yes_probability(bid, ask, last)
     }
 
-    pub fn change_24h(&self) -> Option<Decimal> {
-        let cur = self.yes_probability()?;
+    fn change_24h_from(&self, cur: Option<Decimal>) -> Option<Decimal> {
         let prev = self.previous_yes_probability()?;
+        Some(cur? - prev)
+    }
+
+    pub fn change_24h(&self) -> Option<Decimal> {
+        let prev = self.previous_yes_probability()?;
+        let cur = self.yes_probability()?;
         Some(cur - prev)
     }
 
     pub fn best_bid_ask_spread(&self) -> (Option<Decimal>, Option<Decimal>, Option<Decimal>) {
-        let raw_bid = parse_dollars(self.yes_bid_dollars.as_deref(), self.yes_bid)
-            .filter(|b| *b > Decimal::ZERO && *b <= Decimal::ONE);
-        let raw_ask = parse_dollars(self.yes_ask_dollars.as_deref(), self.yes_ask).filter(|a| {
-            *a > Decimal::ZERO && (*a < Decimal::ONE || (*a == Decimal::ONE && raw_bid.is_some()))
-        });
-        let (bid, ask) = match (raw_bid, raw_ask) {
-            (Some(b), Some(a)) if b > a => (None, None),
-            pair => pair,
-        };
-        let spread = match (bid, ask) {
-            (Some(b), Some(a)) => Some(a - b),
-            _ => None,
-        };
-        (bid, ask, spread)
+        let bid = wire_dollars(self.yes_bid_dollars, self.yes_bid);
+        let ask = wire_dollars(self.yes_ask_dollars, self.yes_ask);
+        best_bid_ask_spread_from(bid, ask)
     }
 
     pub fn parsed_price_ranges(&self) -> Vec<KalshiPriceRange> {
@@ -797,25 +876,14 @@ impl KalshiMarketDto {
     }
 
     pub fn close_time_ms(&self) -> Option<UnixMillis> {
-        self.close_time
-            .as_deref()
-            .and_then(parse_kalshi_timestamp_iso)
+        self.close_time.to_unix_millis()
     }
 
     pub fn end_time(&self) -> Option<UnixMillis> {
         self.expected_expiration_time
-            .as_deref()
-            .and_then(parse_kalshi_timestamp_iso)
-            .or_else(|| {
-                self.expiration_time
-                    .as_deref()
-                    .and_then(parse_kalshi_timestamp_iso)
-            })
-            .or_else(|| {
-                self.latest_expiration_time
-                    .as_deref()
-                    .and_then(parse_kalshi_timestamp_iso)
-            })
+            .to_unix_millis()
+            .or_else(|| self.expiration_time.to_unix_millis())
+            .or_else(|| self.latest_expiration_time.to_unix_millis())
             .or_else(|| self.close_time_ms())
     }
 
@@ -840,17 +908,8 @@ impl KalshiMarketDto {
 }
 
 pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<PredictionEventCard> {
-    let ticker = raw.event_ticker.trim();
-    if ticker.is_empty() {
-        return None;
-    }
-    let title = raw
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(SmolStr::new)
-        .unwrap_or_else(|| SmolStr::new(ticker));
+    let event_id = clone_trimmed_smol(Some(&raw.event_ticker))?;
+    let title = clone_trimmed_smol(raw.title.as_ref()).unwrap_or_else(|| event_id.clone());
     let category = classify_category(raw.category.as_deref());
 
     let mut total_vol = Decimal::ZERO;
@@ -863,37 +922,50 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
     let mut has_oi = false;
     let mut end_time: Option<UnixMillis> = None;
 
-    let mut open_markets: Vec<&KalshiMarketDto> = Vec::with_capacity(raw.markets.len());
-    let mut oracle_statuses = Vec::with_capacity(raw.markets.len());
+    let mut open_count = 0usize;
+    let mut single_open_idx = 0usize;
+    let mut saw_any_oracle = false;
+    let mut saw_active_oracle = false;
+    let mut saw_proposed_oracle = false;
+    let mut saw_disputed_oracle = false;
 
-    for market in &raw.markets {
+    for (idx, market) in raw.markets.iter().enumerate() {
         let (is_open, _, oracle_status, _) =
             normalize_market_status(market.status.as_deref(), market.result.as_deref());
-        oracle_statuses.push(oracle_status);
-        if is_open {
-            open_markets.push(market);
+        saw_any_oracle = true;
+        match oracle_status {
+            PredictionOracleStatus::Disputed => saw_disputed_oracle = true,
+            PredictionOracleStatus::Proposed => saw_proposed_oracle = true,
+            PredictionOracleStatus::Active => saw_active_oracle = true,
+            PredictionOracleStatus::Resolved => {}
         }
-        let m_vol_24h = parse_fp(market.volume_24h_fp.as_deref(), market.volume_24h)
-            .filter(|v| !v.is_sign_negative());
+        if is_open {
+            if open_count == 0 {
+                single_open_idx = idx;
+            }
+            open_count += 1;
+        }
+        let m_vol_24h =
+            wire_fp(market.volume_24h_fp, market.volume_24h).filter(|v| !v.is_sign_negative());
         if let Some(v24) = m_vol_24h {
             total_vol_24h = total_vol_24h.saturating_add(v24);
             has_vol_24h = true;
         }
-        if let Some(v) = parse_fp(market.volume_fp.as_deref(), market.volume)
+        if let Some(v) = wire_fp(market.volume_fp, market.volume)
             .filter(|v| !v.is_sign_negative())
             .or(m_vol_24h)
         {
             total_vol = total_vol.saturating_add(v);
             has_vol = true;
         }
-        if let Some(l) = parse_dollars(market.liquidity_dollars.as_deref(), market.liquidity)
+        if let Some(l) = wire_dollars(market.liquidity_dollars, market.liquidity)
             .filter(|v| !v.is_sign_negative())
         {
             total_liq = total_liq.saturating_add(l);
             has_liq = true;
         }
-        if let Some(oi) = parse_fp(market.open_interest_fp.as_deref(), market.open_interest)
-            .filter(|v| !v.is_sign_negative())
+        if let Some(oi) =
+            wire_fp(market.open_interest_fp, market.open_interest).filter(|v| !v.is_sign_negative())
         {
             total_oi = total_oi.saturating_add(oi);
             has_oi = true;
@@ -905,21 +977,37 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
             });
         }
     }
-    if open_markets.is_empty() {
-        open_markets = raw.markets.iter().collect();
-    }
     if end_time.is_none() {
-        end_time = raw
-            .strike_date
-            .as_deref()
-            .and_then(parse_kalshi_timestamp_iso);
+        end_time = raw.strike_date.to_unix_millis();
     }
 
-    let (options, headline_market) = if open_markets.len() == 1 {
-        let single = open_markets[0];
-        let yes_prob = single.yes_probability();
+    let oracle_status = if saw_disputed_oracle {
+        PredictionOracleStatus::Disputed
+    } else if saw_proposed_oracle {
+        PredictionOracleStatus::Proposed
+    } else if saw_active_oracle || !saw_any_oracle {
+        PredictionOracleStatus::Active
+    } else {
+        PredictionOracleStatus::Resolved
+    };
+
+    let only_open = open_count > 0 && open_count < raw.markets.len();
+    let effective_count = if open_count > 0 {
+        open_count
+    } else {
+        raw.markets.len()
+    };
+
+    let (options, best_bid, best_ask, spread, change_24h) = if effective_count == 1 {
+        let single = if open_count == 1 {
+            &raw.markets[single_open_idx]
+        } else {
+            &raw.markets[0]
+        };
+        let (bid_raw, ask_raw, yes_prob) = single.yes_bid_ask_and_prob();
         let no_prob = yes_prob.map(|p| Decimal::ONE - p);
-        let delta = single.change_24h();
+        let delta = single.change_24h_from(yes_prob);
+        let (best_bid, best_ask, spread) = best_bid_ask_spread_from(bid_raw, ask_raw);
         let yes_label = single
             .yes_sub_title
             .as_deref()
@@ -947,63 +1035,64 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
                     change_24h: delta.map(|d| -d),
                 },
             ],
-            Some(single),
+            best_bid,
+            best_ask,
+            spread,
+            delta,
         )
     } else {
-        let mut list: Vec<(PredictionOptionSummary, &KalshiMarketDto)> = open_markets
-            .iter()
-            .map(|&market| {
-                let label = market
-                    .yes_sub_title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        market
-                            .subtitle
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or_else(|| {
-                        market
-                            .title
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .map(SmolStr::new)
-                    .unwrap_or_else(|| market.ticker.clone());
-                (
-                    PredictionOptionSummary {
-                        label,
-                        probability: market.yes_probability(),
-                        change_24h: market.change_24h(),
-                    },
-                    market,
-                )
-            })
-            .collect();
-        list.sort_by_key(|(opt, _)| std::cmp::Reverse(opt.probability));
-        let headline = list.first().map(|(_, m)| *m);
-        let opts = list.into_iter().map(|(opt, _)| opt).collect();
-        (opts, headline)
-    };
+        let mut opts = Vec::with_capacity(effective_count);
+        let mut has_headline = false;
+        let mut headline_prob: Option<Decimal> = None;
+        let mut headline_bid_raw: Option<Decimal> = None;
+        let mut headline_ask_raw: Option<Decimal> = None;
+        let mut headline_change: Option<Decimal> = None;
 
-    let (best_bid, best_ask, spread) = headline_market
-        .map(KalshiMarketDto::best_bid_ask_spread)
-        .unwrap_or((None, None, None));
-    let change_24h = headline_market.and_then(KalshiMarketDto::change_24h);
+        for market in &raw.markets {
+            if only_open {
+                let (is_open, _, _, _) =
+                    normalize_market_status(market.status.as_deref(), market.result.as_deref());
+                if !is_open {
+                    continue;
+                }
+            }
+            let label = clone_trimmed_smol(market.yes_sub_title.as_ref())
+                .or_else(|| clone_trimmed_smol(market.subtitle.as_ref()))
+                .or_else(|| clone_trimmed_smol(market.title.as_ref()))
+                .unwrap_or_else(|| market.ticker.clone());
+            let (bid_raw, ask_raw, prob) = market.yes_bid_ask_and_prob();
+            let delta = market.change_24h_from(prob);
+            if !has_headline || prob > headline_prob {
+                has_headline = true;
+                headline_prob = prob;
+                headline_bid_raw = bid_raw;
+                headline_ask_raw = ask_raw;
+                headline_change = delta;
+            }
+            opts.push(PredictionOptionSummary {
+                label,
+                probability: prob,
+                change_24h: delta,
+            });
+        }
+        opts.sort_by_key(|opt| std::cmp::Reverse(opt.probability));
+        let (best_bid, best_ask, spread) = if has_headline {
+            best_bid_ask_spread_from(headline_bid_raw, headline_ask_raw)
+        } else {
+            (None, None, None)
+        };
+        (opts, best_bid, best_ask, spread, headline_change)
+    };
 
     Some(PredictionEventCard {
         event: PredictionEventRef {
             route: route.clone(),
-            event_id: SmolStr::new(ticker),
+            event_id,
         },
         title,
         category,
         tags: Vec::new(),
-        oracle_status: aggregate_oracle_status(oracle_statuses),
+        oracle_status,
         options,
         volume: has_vol.then_some(total_vol),
         volume_24h: has_vol_24h.then_some(total_vol_24h),
@@ -1063,7 +1152,7 @@ pub fn map_event_detail(
             event: event_ref.clone(),
             market_id: SmolStr::new(ticker),
         };
-        let yes_prob = m.yes_probability();
+        let (bid_raw, ask_raw, yes_prob) = m.yes_bid_ask_and_prob();
         let no_prob = yes_prob.map(|p| Decimal::ONE - p);
         let yes_label = m
             .yes_sub_title
@@ -1102,15 +1191,14 @@ pub fn map_event_detail(
 
         let (_, status, oracle_status, resolved_outcome) =
             normalize_market_status(m.status.as_deref(), m.result.as_deref());
-        let volume = parse_fp(m.volume_fp.as_deref(), m.volume).filter(|v| !v.is_sign_negative());
-        let volume_24h =
-            parse_fp(m.volume_24h_fp.as_deref(), m.volume_24h).filter(|v| !v.is_sign_negative());
-        let liquidity = parse_dollars(m.liquidity_dollars.as_deref(), m.liquidity)
-            .filter(|v| !v.is_sign_negative());
-        let open_interest = parse_fp(m.open_interest_fp.as_deref(), m.open_interest)
-            .filter(|v| !v.is_sign_negative());
-        let (best_bid, best_ask, _) = m.best_bid_ask_spread();
-        let change_24h = m.change_24h();
+        let volume = wire_fp(m.volume_fp, m.volume).filter(|v| !v.is_sign_negative());
+        let volume_24h = wire_fp(m.volume_24h_fp, m.volume_24h).filter(|v| !v.is_sign_negative());
+        let liquidity =
+            wire_dollars(m.liquidity_dollars, m.liquidity).filter(|v| !v.is_sign_negative());
+        let open_interest =
+            wire_fp(m.open_interest_fp, m.open_interest).filter(|v| !v.is_sign_negative());
+        let (best_bid, best_ask, _) = best_bid_ask_spread_from(bid_raw, ask_raw);
+        let change_24h = m.change_24h_from(yes_prob);
         let tick_size = Some(m.tick_size_decimal(yes_prob));
         let close_time = m.close_time_ms();
         let end_time = m.end_time();
@@ -1210,12 +1298,7 @@ pub fn map_event_detail(
         liquidity: has_liq.then_some(total_liq),
         open_interest: has_oi.then_some(total_oi),
         close_time: max_close,
-        end_time: max_end.or_else(|| {
-            raw_event
-                .strike_date
-                .as_deref()
-                .and_then(parse_kalshi_timestamp_iso)
-        }),
+        end_time: max_end.or_else(|| raw_event.strike_date.to_unix_millis()),
         markets,
     }
 }

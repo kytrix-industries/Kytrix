@@ -308,6 +308,7 @@ struct RowSlotDom {
     last_meta_rev: u64,
     last_chain: Option<WalletChain>,
     last_dir: Option<TransferDirection>,
+    last_tx_kind: Option<WalletTxKind>,
     last_tier: TransferTier,
     last_amount_text: SmolStr,
     last_usd_text: SmolStr,
@@ -563,6 +564,78 @@ impl ToolbarOverflowState {
 
 type ToolbarOverflowController = Rc<RefCell<ToolbarOverflowState>>;
 
+struct SummaryTextSlot {
+    last_text: SmolStr,
+    capacity_text: SmolStr,
+    capacity_w: f32,
+    pending_clock_s: f64,
+    needs_measure_w: bool,
+}
+
+impl SummaryTextSlot {
+    fn new(initial: &'static str) -> Self {
+        let text = SmolStr::new_static(initial);
+        Self {
+            last_text: text.clone(),
+            capacity_text: text,
+            capacity_w: f32::NAN,
+            pending_clock_s: f64::NAN,
+            needs_measure_w: true,
+        }
+    }
+
+    fn sync(
+        &mut self,
+        window: &mut Window,
+        node: NodeId,
+        text: SmolStr,
+        make_style: impl FnOnce() -> TextStyle,
+        force: bool,
+        now_s: f64,
+    ) {
+        if !force && self.last_text == text {
+            return;
+        }
+        let style = make_style();
+        if self.last_text == text {
+            window.set_text_content_paint_only(node, TextContent::styled(text, style));
+            return;
+        }
+        let cur_w = window.node_screen_rect(node).size.width.0;
+        let cur_valid = cur_w.is_finite() && cur_w > 0.5;
+        if self.needs_measure_w
+            && cur_valid
+            && (!self.pending_clock_s.is_finite() || now_s != self.pending_clock_s)
+        {
+            self.capacity_w = cur_w;
+            self.needs_measure_w = false;
+        }
+        let paint_only = if !self.needs_measure_w && cur_valid {
+            if self.capacity_w.is_finite() && (cur_w - self.capacity_w).abs() <= 0.5 {
+                !self.capacity_text.is_empty()
+                    && fits_tabular_width_shape(text.as_str(), self.capacity_text.as_str())
+            } else {
+                self.capacity_text = self.last_text.clone();
+                self.capacity_w = cur_w;
+                !self.capacity_text.is_empty()
+                    && fits_tabular_width_shape(text.as_str(), self.capacity_text.as_str())
+            }
+        } else {
+            false
+        };
+        self.last_text = text.clone();
+        if paint_only {
+            window.set_text_content_paint_only(node, TextContent::styled(text, style));
+        } else {
+            self.capacity_text = text.clone();
+            self.capacity_w = f32::NAN;
+            self.pending_clock_s = now_s;
+            self.needs_measure_w = true;
+            window.set_text_content(node, TextContent::styled(text, style));
+        }
+    }
+}
+
 pub struct CryptoWalletsView {
     header_slot: NodeId,
     body_root: NodeId,
@@ -597,10 +670,10 @@ pub struct CryptoWalletsView {
     responsive_tier: ResponsiveTier,
     alerts_active: bool,
     last_filter_count: usize,
-    last_in_text: SmolStr,
-    last_out_text: SmolStr,
-    last_net_text: SmolStr,
-    last_counts_text: SmolStr,
+    in_text_slot: SummaryTextSlot,
+    out_text_slot: SummaryTextSlot,
+    net_text_slot: SummaryTextSlot,
+    counts_text_slot: SummaryTextSlot,
     last_dominance_rect: LogicalRect,
     dominance_initialized: bool,
     dominance_in_w: f32,
@@ -952,10 +1025,10 @@ impl CryptoWalletsView {
             responsive_tier,
             alerts_active,
             last_filter_count: init_filter_count,
-            last_in_text: SmolStr::new_static("IN $0"),
-            last_out_text: SmolStr::new_static("OUT $0"),
-            last_net_text: SmolStr::new_static("NET $0"),
-            last_counts_text: SmolStr::new_static("0 txs"),
+            in_text_slot: SummaryTextSlot::new("IN $0"),
+            out_text_slot: SummaryTextSlot::new("OUT $0"),
+            net_text_slot: SummaryTextSlot::new("NET $0"),
+            counts_text_slot: SummaryTextSlot::new("0 txs"),
             last_dominance_rect: LogicalRect::ZERO,
             dominance_initialized: false,
             dominance_in_w: 0.0,
@@ -1459,6 +1532,12 @@ impl CryptoWalletsView {
 
         let mut eth_lbl_cache: Option<SmolStr> = None;
         let mut sol_lbl_cache: Option<SmolStr> = None;
+        let kind_badge_ts = badge_text_style(&theme, p.text_secondary);
+        let compact_kind_ts = single_line_meta_style(&theme, p.text_muted, TextAlign::End);
+        let amount_ts = amount_text_style(&theme, p.text_primary);
+        let usd_normal_ts = numeric_text_style(&theme, p.text_primary, TextAlign::End);
+        let parties_ts = parties_text_style(&theme, p.text_secondary);
+        let time_ts = summary_text_style(&theme, p.text_muted, TextAlign::End);
 
         self.pool.visible_count = self.pool.visible_scratch.len();
         for &binding in self.pool.keyed.bindings() {
@@ -1538,20 +1617,23 @@ impl CryptoWalletsView {
                 }
 
                 let tx_kind = meta.tx_kind();
-                let kind_text = lang.text(tx_kind_label_key(tx_kind));
-                if force_styles || slot.last_kind_text != kind_text {
-                    let same_shape = !slot.last_kind_text.is_empty()
-                        && same_tabular_width_shape(
-                            slot.last_kind_text.as_str(),
-                            kind_text.as_str(),
+                if force_styles || slot.last_tx_kind != Some(tx_kind) {
+                    slot.last_tx_kind = Some(tx_kind);
+                    let kind_text = lang.text(tx_kind_label_key(tx_kind));
+                    if force_styles || slot.last_kind_text != kind_text {
+                        let same_shape = !slot.last_kind_text.is_empty()
+                            && same_tabular_width_shape(
+                                slot.last_kind_text.as_str(),
+                                kind_text.as_str(),
+                            );
+                        slot.last_kind_text = kind_text.clone();
+                        set_text_content_checked(
+                            ui.window,
+                            slot.kind_badge_text,
+                            TextContent::styled(kind_text, kind_badge_ts.clone()),
+                            same_shape,
                         );
-                    slot.last_kind_text = kind_text.clone();
-                    set_text_content_checked(
-                        ui.window,
-                        slot.kind_badge_text,
-                        TextContent::styled(kind_text, badge_text_style(&theme, p.text_secondary)),
-                        same_shape,
-                    );
+                    }
                 }
 
                 if tier_mode == ResponsiveTier::Compact {
@@ -1574,10 +1656,7 @@ impl CryptoWalletsView {
                         set_text_content_checked(
                             ui.window,
                             slot.compact_kind_node,
-                            TextContent::styled(
-                                full_kind,
-                                single_line_meta_style(&theme, p.text_muted, TextAlign::End),
-                            ),
+                            TextContent::styled(full_kind, compact_kind_ts.clone()),
                             same_shape,
                         );
                     }
@@ -1595,7 +1674,7 @@ impl CryptoWalletsView {
                     slot.last_amount_text = amt_text.clone();
                     ui.window.set_text_content_paint_only(
                         slot.amount_node,
-                        TextContent::styled(amt_text, amount_text_style(&theme, p.text_primary)),
+                        TextContent::styled(amt_text, amount_ts.clone()),
                     );
                 }
 
@@ -1606,16 +1685,15 @@ impl CryptoWalletsView {
                 };
                 if force_styles || slot.last_usd_text != usd_text || slot.last_tier != tier {
                     slot.last_usd_text = usd_text.clone();
-                    let usd_col = match tier {
-                        TransferTier::Normal => p.text_primary,
-                        TransferTier::Large | TransferTier::Whale => tone_col,
+                    let usd_ts = match tier {
+                        TransferTier::Normal => usd_normal_ts.clone(),
+                        TransferTier::Large | TransferTier::Whale => {
+                            numeric_text_style(&theme, tone_col, TextAlign::End)
+                        }
                     };
                     ui.window.set_text_content_paint_only(
                         slot.usd_node,
-                        TextContent::styled(
-                            usd_text,
-                            numeric_text_style(&theme, usd_col, TextAlign::End),
-                        ),
+                        TextContent::styled(usd_text, usd_ts),
                     );
                 }
 
@@ -1627,18 +1705,17 @@ impl CryptoWalletsView {
                     || slot.last_parties_text != parties_text
                 {
                     slot.last_parties_text = parties_text.clone();
-                    let ts = parties_text_style(&theme, p.text_secondary);
                     match tier_mode {
                         ResponsiveTier::Wide => {
                             ui.window.set_text_content_paint_only(
                                 slot.wide_parties_node,
-                                TextContent::styled(parties_text, ts),
+                                TextContent::styled(parties_text, parties_ts.clone()),
                             );
                         }
                         ResponsiveTier::Compact => {
                             ui.window.set_text_content_paint_only(
                                 slot.compact_parties_node,
-                                TextContent::styled(parties_text, ts),
+                                TextContent::styled(parties_text, parties_ts.clone()),
                             );
                         }
                     }
@@ -1671,10 +1748,7 @@ impl CryptoWalletsView {
                 if ts_changed {
                     ui.window.set_text_content_paint_only(
                         slot.time_node,
-                        TextContent::styled(
-                            time_text,
-                            summary_text_style(&theme, p.text_muted, TextAlign::End),
-                        ),
+                        TextContent::styled(time_text, time_ts.clone()),
                     );
                     slot.last_ts = Some(meta.timestamp_ms);
                     slot.last_tz_secs = tz_secs;
@@ -1920,66 +1994,47 @@ impl CryptoWalletsView {
             txs_s
         };
 
-        if force || self.last_in_text != in_text {
-            let same_shape = !self.last_in_text.is_empty()
-                && same_tabular_width_shape(self.last_in_text.as_str(), in_text.as_str());
-            self.last_in_text = in_text.clone();
-            set_text_content_checked(
-                window,
-                self.in_metric_node,
-                TextContent::styled(
-                    in_text,
-                    summary_text_style(theme, theme.market_color(true), TextAlign::Start),
-                ),
-                same_shape,
-            );
-        }
-        if force || self.last_out_text != out_text {
-            let same_shape = !self.last_out_text.is_empty()
-                && same_tabular_width_shape(self.last_out_text.as_str(), out_text.as_str());
-            self.last_out_text = out_text.clone();
-            set_text_content_checked(
-                window,
-                self.out_metric_node,
-                TextContent::styled(
-                    out_text,
-                    summary_text_style(theme, theme.market_color(false), TextAlign::End),
-                ),
-                same_shape,
-            );
-        }
-        if force || self.last_net_text != net_text {
-            let same_shape = !self.last_net_text.is_empty()
-                && same_tabular_width_shape(self.last_net_text.as_str(), net_text.as_str());
-            self.last_net_text = net_text.clone();
-            let net_col = if summary.net_usd > 0.5 {
-                theme.market_color(true)
-            } else if summary.net_usd < -0.5 {
-                theme.market_color(false)
-            } else {
-                theme.palette.text_secondary
-            };
-            set_text_content_checked(
-                window,
-                self.net_metric_node,
-                TextContent::styled(net_text, summary_text_style(theme, net_col, TextAlign::End)),
-                same_shape,
-            );
-        }
-        if force || self.last_counts_text != counts_text {
-            let same_shape = !self.last_counts_text.is_empty()
-                && same_tabular_width_shape(self.last_counts_text.as_str(), counts_text.as_str());
-            self.last_counts_text = counts_text.clone();
-            set_text_content_checked(
-                window,
-                self.counts_metric_node,
-                TextContent::styled(
-                    counts_text,
-                    summary_text_style(theme, theme.palette.text_muted, TextAlign::End),
-                ),
-                same_shape,
-            );
-        }
+        let now_s = window.clock_s();
+
+        self.in_text_slot.sync(
+            window,
+            self.in_metric_node,
+            in_text,
+            || summary_text_style(theme, theme.market_color(true), TextAlign::Start),
+            force,
+            now_s,
+        );
+        self.out_text_slot.sync(
+            window,
+            self.out_metric_node,
+            out_text,
+            || summary_text_style(theme, theme.market_color(false), TextAlign::End),
+            force,
+            now_s,
+        );
+        let net_col = if summary.net_usd > 0.5 {
+            theme.market_color(true)
+        } else if summary.net_usd < -0.5 {
+            theme.market_color(false)
+        } else {
+            theme.palette.text_secondary
+        };
+        self.net_text_slot.sync(
+            window,
+            self.net_metric_node,
+            net_text,
+            || summary_text_style(theme, net_col, TextAlign::End),
+            force,
+            now_s,
+        );
+        self.counts_text_slot.sync(
+            window,
+            self.counts_metric_node,
+            counts_text,
+            || summary_text_style(theme, theme.palette.text_muted, TextAlign::End),
+            force,
+            now_s,
+        );
 
         let track_rect = window.node_screen_rect(self.dominance_track);
         let rect_changed = !rects_close(track_rect, self.last_dominance_rect);
@@ -4083,6 +4138,7 @@ fn ensure_pool_capacity(
             last_meta_rev: u64::MAX,
             last_chain: None,
             last_dir: None,
+            last_tx_kind: None,
             last_tier: TransferTier::Normal,
             last_amount_text: SmolStr::new_static(""),
             last_usd_text: SmolStr::new_static(""),
@@ -4574,6 +4630,24 @@ fn badge_text_style(theme: &Theme, color: Color) -> TextStyle {
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
+}
+
+fn fits_tabular_width_shape(candidate: &str, capacity: &str) -> bool {
+    if candidate.len() > capacity.len() {
+        return false;
+    }
+    let mut cap_chars = capacity.chars();
+    for ca in candidate.chars() {
+        let found = cap_chars.by_ref().any(|cb| match (ca, cb) {
+            ('0'..='9', '0'..='9') => true,
+            ('+' | '-', '+' | '-') => true,
+            _ => ca == cb,
+        });
+        if !found {
+            return false;
+        }
+    }
+    true
 }
 
 fn same_tabular_width_shape(a: &str, b: &str) -> bool {

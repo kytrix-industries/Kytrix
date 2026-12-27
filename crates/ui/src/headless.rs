@@ -201,16 +201,20 @@ pub fn effective_opacity(window: &Window, node: NodeId) -> f32 {
         {
             return 0.0;
         }
-        op *= slot.visual_style.opacity.clamp(0.0, 1.0);
+        let raw_op = slot.visual_style.opacity;
+        if !(raw_op.is_finite() && raw_op > 0.0) {
+            return 0.0;
+        }
+        op *= raw_op.clamp(0.0, 1.0);
         if let Some(m_op) = window.timeline().node_motion(n).opacity {
             op *= fin_f32(m_op, 1.0).clamp(0.0, 1.0);
         }
-        if op <= 0.0 {
+        if !(op.is_finite() && op > 0.0) {
             return 0.0;
         }
         cur = tree.parent(n);
     }
-    op.clamp(0.0, 1.0)
+    fin_f32(op, 0.0).clamp(0.0, 1.0)
 }
 
 pub fn node_effective_screen_rect(window: &Window, node: NodeId) -> Option<LogicalRect> {
@@ -297,13 +301,17 @@ fn transform_rect_preserving_origin(tf: Affine2D, r: LogicalRect) -> LogicalRect
     if tf.is_identity() {
         return r;
     }
-    if r.size.width.0 <= 0.0 || r.size.height.0 <= 0.0 {
+    if !(r.size.width.0.is_finite()
+        && r.size.width.0 > 0.0
+        && r.size.height.0.is_finite()
+        && r.size.height.0 > 0.0)
+    {
         let [x, y] = tf.transform_xy(r.origin.x.0, r.origin.y.0);
         return LogicalRect::new(
             px(fin_f32(x, 0.0)),
             px(fin_f32(y, 0.0)),
-            px(r.size.width.0.max(0.0)),
-            px(r.size.height.0.max(0.0)),
+            px(fin_f32(r.size.width.0, 0.0).max(0.0)),
+            px(fin_f32(r.size.height.0, 0.0).max(0.0)),
         );
     }
     tf.transform_rect(r)
@@ -339,17 +347,29 @@ fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [x0, y0, x1, y1]
 }
 
+struct CollectTextParams<'a> {
+    window: &'a Window,
+    shaper: &'a mut TextShaper,
+    dpr: f32,
+    portal_root: NodeId,
+    out: &'a mut Vec<RenderedTextSample>,
+}
+
 fn collect_rendered_texts(window: &Window, shaper: &mut TextShaper) -> Vec<RenderedTextSample> {
     let dpr = window.scale().value().max(1.0);
     let vp = window.viewport_px();
     let vp_rect = [0.0, 0.0, vp[0] as f32 / dpr, vp[1] as f32 / dpr];
     let portal_root = window.portal_root();
     let mut out = Vec::new();
-    collect_rendered_text_node(
+    let mut params = CollectTextParams {
         window,
         shaper,
         dpr,
         portal_root,
+        out: &mut out,
+    };
+    collect_rendered_text_node(
+        &mut params,
         window.root(),
         None,
         TextInspectWalk {
@@ -364,40 +384,38 @@ fn collect_rendered_texts(window: &Window, shaper: &mut TextShaper) -> Vec<Rende
             row_center_y: f32::NAN,
             row_center: false,
         },
-        &mut out,
     );
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_rendered_text_node(
-    window: &Window,
-    shaper: &mut TextShaper,
-    dpr: f32,
-    portal_root: NodeId,
+    params: &mut CollectTextParams<'_>,
     node: NodeId,
     parent: Option<NodeId>,
     w: TextInspectWalk,
-    out: &mut Vec<RenderedTextSample>,
 ) {
+    let window = params.window;
+    let dpr = params.dpr;
+    let portal_root = params.portal_root;
     let tree = window.tree();
     let Some(slot) = tree.slot(node) else {
         return;
     };
-    let node_op = slot.visual_style.opacity.clamp(0.0, 1.0);
+    let raw_op = slot.visual_style.opacity;
     if slot.layout_style.taffy.display == taffy::style::Display::None
         || slot.geometry.overflow_hidden
         || !slot.inherited_style.visible
-        || node_op <= 0.0
+        || !(raw_op.is_finite() && raw_op > 0.0)
     {
         return;
     }
+    let node_op = raw_op.clamp(0.0, 1.0);
     let snap = window.timeline().node_motion(node);
     let snap_op = snap
         .opacity
         .map_or(1.0, |o| fin_f32(o, 1.0).clamp(0.0, 1.0));
     let eff_op = w.op * node_op * snap_op;
-    if eff_op <= 0.001 {
+    if !(eff_op.is_finite() && eff_op > 0.001) {
         return;
     }
 
@@ -468,7 +486,7 @@ fn collect_rendered_text_node(
             0.0
         };
         let max_w = (lw > 0.0).then_some((lw - res).max(1.0) + 0.01);
-        let shaped = shaper.shape(&c.text, &c.spans, &style, max_w);
+        let shaped = params.shaper.shape(&c.text, &c.spans, &style, max_w);
 
         let (mut gx0, mut gx1) = (f32::INFINITY, f32::NEG_INFINITY);
         for line in &shaped.lines {
@@ -530,7 +548,7 @@ fn collect_rendered_text_node(
                 )
             });
 
-        out.push(RenderedTextSample {
+        params.out.push(RenderedTextSample {
             id: node,
             parent,
             text: c.text.to_string(),
@@ -611,16 +629,7 @@ fn collect_rendered_text_node(
         kids.sort_by_key(|&c| tree.rare(c).map_or(0, |r| r.z_index));
     }
     for c in kids {
-        collect_rendered_text_node(
-            window,
-            shaper,
-            dpr,
-            portal_root,
-            c,
-            Some(node),
-            child_walk,
-            out,
-        );
+        collect_rendered_text_node(params, c, Some(node), child_walk);
     }
 }
 

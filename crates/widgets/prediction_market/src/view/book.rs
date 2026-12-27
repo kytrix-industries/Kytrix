@@ -1171,7 +1171,12 @@ fn sync_book_side_pool(
     }
 
     let side_col = theme.market_color(!pool.is_ask);
-    let has_rect = slot_rect.size.width.0 > 1.0 && slot_rect.size.height.0 > 1.0;
+    let has_rect = slot_rect.origin.x.0.is_finite()
+        && slot_rect.origin.y.0.is_finite()
+        && slot_rect.size.width.0.is_finite()
+        && slot_rect.size.height.0.is_finite()
+        && slot_rect.size.width.0 > 1.0
+        && slot_rect.size.height.0 > 1.0;
     let right_edge = slot_rect.origin.x.0 + slot_rect.size.width.0;
 
     let bindings_len = pool.pool.bindings().len().min(visible.len());

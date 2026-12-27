@@ -300,7 +300,7 @@ fn make_gamma_events_50_bytes() -> Vec<u8> {
         let tid = tags[i % tags.len()];
         let _ = write!(
             out,
-            r#"{{"id":"ev-{i:03}","slug":"pm-event-{i:03}","title":"Polymarket Event {i}","volume":"125000.50","volume24hr":"42000.25","liquidity":45000.25,"openInterest":81000.5,"endDate":"2026-12-31T00:00:00Z","tags":[{{"id":"{tid}","slug":"s","label":"Tag{tid}"}}],"markets":[{{"id":"m-{i}-a","groupItemTitle":"Option A","version":"v2","resolutionStatus":"active","active":true,"closed":false,"bestBid":0.61,"bestAsk":0.63,"spread":0.02,"oneDayPriceChange":0.04,"orderPriceMinTickSize":0.001,"outcomes":"[\"Yes\",\"No\"]","outcomePrices":"[\"0.62\",\"0.38\"]","positionIds":"[\"t-{i}-y\",\"t-{i}-n\"]"}},{{"id":"m-{i}-b","groupItemTitle":"Option B","version":"v2","resolutionStatus":"active","active":true,"closed":false,"bestBid":0.37,"bestAsk":0.39,"spread":0.02,"oneDayPriceChange":-0.04,"orderPriceMinTickSize":0.001,"outcomes":"[\"Yes\",\"No\"]","outcomePrices":"[\"0.38\",\"0.62\"]","positionIds":"[\"t-{i}-b-y\",\"t-{i}-b-n\"]"}}]}}"#
+            r#"{{"id":"ev-{i:03}","title":"Polymarket Event {i}","volume":"125000.50","liquidity":45000.25,"endDate":"2026-12-31T00:00:00Z","tags":[{{"id":"{tid}","slug":"s"}}],"markets":[{{"id":"m-{i}-a","groupItemTitle":"Option A","version":"v1","active":true,"closed":false,"outcomes":"[\"Yes\",\"No\"]","outcomePrices":"[\"0.62\",\"0.38\"]","clobTokenIds":"[\"t-{i}-y\",\"t-{i}-n\"]"}},{{"id":"m-{i}-b","groupItemTitle":"Option B","version":"v1","active":true,"closed":false,"outcomes":"[\"Yes\",\"No\"]","outcomePrices":"[\"0.38\",\"0.62\"]","clobTokenIds":"[\"t-{i}-b-y\",\"t-{i}-b-n\"]"}}]}}"#
         );
     }
     out.push_str(r#"],"next_cursor":"c-50"}"#);

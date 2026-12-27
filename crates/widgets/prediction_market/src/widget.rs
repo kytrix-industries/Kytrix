@@ -374,8 +374,8 @@ impl Widget for PredictionMarketWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WIDGET_ID,
         "widget.names.prediction_market",
-        WidgetCategory::Market,
-        IconName::Compass,
+        WidgetCategory::Macro,
+        IconName::Activity,
         WidgetConfigSchemaVersion::V1,
     )
     .with_description("widget.descriptions.prediction_market")

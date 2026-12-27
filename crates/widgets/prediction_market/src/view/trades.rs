@@ -738,7 +738,12 @@ impl TradesView {
         let normal_notional_ts = trade_numeric_style(theme, p.text_secondary, TextAlign::End);
         let whale_notional_ts = trade_numeric_style(theme, p.warning, TextAlign::End);
 
-        let has_rect = slot_rect.size.width.0 > 1.0 && slot_rect.size.height.0 > 1.0;
+        let has_rect = slot_rect.origin.x.0.is_finite()
+            && slot_rect.origin.y.0.is_finite()
+            && slot_rect.size.width.0.is_finite()
+            && slot_rect.size.height.0.is_finite()
+            && slot_rect.size.width.0 > 1.0
+            && slot_rect.size.height.0 > 1.0;
         for si in 0..used {
             let row_idx = first_idx + si;
             let Some(row) = trades.filtered_row(row_idx) else {
