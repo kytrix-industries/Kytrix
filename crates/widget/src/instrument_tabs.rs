@@ -292,6 +292,15 @@ pub trait InstrumentTabBehavior {
     ) {
     }
 
+    fn on_pick_requested(
+        &mut self,
+        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        _is_active: bool,
+        _ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        false
+    }
+
     fn unmount(&mut self, _ctx: &mut WidgetContext<'_>) {}
 }
 
@@ -1153,6 +1162,18 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         body: &mut B,
         ctx: &mut WidgetContext<'_>,
     ) {
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+            let is_active = pos == self.active_tab;
+            if body.on_pick_requested(&mut self.tabs[pos], is_active, ctx) {
+                if !is_active {
+                    self.switch_to_index(pos, false, body, ctx);
+                } else {
+                    self.sync_active_surface(ctx);
+                    self.sync_strip(body, ctx, false);
+                }
+                return;
+            }
+        }
         let current = self
             .selection_for_tab(&tab_id)
             .or_else(|| self.active_selection());

@@ -15,4 +15,6 @@ pub mod tab_strip;
 pub mod warm_cache;
 
 #[cfg(test)]
+mod instrument_tabs_tests;
+#[cfg(test)]
 mod persistence_tests;

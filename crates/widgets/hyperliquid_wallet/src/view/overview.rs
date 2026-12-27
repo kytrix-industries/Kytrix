@@ -597,14 +597,17 @@ impl OverviewView {
         );
         let ls_top = ctx.mount_box(
             ls_box,
-            row_w(sp.xs.0).justify_between().align_center(),
+            row_w(sp.xs.0)
+                .justify_between()
+                .align_center()
+                .overflow_hidden(),
             VisualStyle::default(),
         );
         let sum_ls_lbl = ctx.mount_text_styled(
             ls_top,
             lang.text("widget.hyperliquid_wallet.long_short_ratio"),
             single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-            ls().flex_shrink(1.0).min_width(px(0.0)),
+            ls().flex_shrink(1.0).min_width(px(0.0)).overflow_hidden(),
         );
         let sum_ls_val = ctx.mount_text_styled(
             ls_top,
@@ -1078,24 +1081,32 @@ impl OverviewView {
                         .overflow_hidden()
                 },
             );
+            let _ = window.set_layout_style(
+                self.sum_ls_lbl,
+                if show_narrow_feed {
+                    ls().display_none()
+                } else {
+                    ls().flex_shrink(1.0).min_width(px(0.0)).overflow_hidden()
+                },
+            );
         }
 
         let locale_changed = self.last_locale != Some(lang.current());
         if locale_changed {
             self.last_locale = Some(lang.current());
-            ctx.window.set_text_paint_only(
+            ctx.window.set_text(
                 self.sum_equity_lbl,
                 lang.text("widget.hyperliquid_wallet.total_equity"),
             );
-            ctx.window.set_text_paint_only(
+            ctx.window.set_text(
                 self.sum_upnl_lbl,
                 lang.text("widget.hyperliquid_wallet.unrealized_pnl"),
             );
-            ctx.window.set_text_paint_only(
+            ctx.window.set_text(
                 self.sum_period_lbl,
                 lang.text("widget.hyperliquid_wallet.period_pnl"),
             );
-            ctx.window.set_text_paint_only(
+            ctx.window.set_text(
                 self.sum_ls_lbl,
                 lang.text("widget.hyperliquid_wallet.long_short_ratio"),
             );

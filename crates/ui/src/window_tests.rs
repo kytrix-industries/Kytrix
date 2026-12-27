@@ -5352,3 +5352,337 @@ fn node_visual_rect_sums_nested_translates_sanitizes_nan_and_dead_node() {
     assert_eq!(w.node_visual_rect(dead), LogicalRect::ZERO);
     let _ = OverlaySurfaceRole::GlassFloating;
 }
+
+#[test]
+fn headless_effective_opacity_screen_rect_and_rendered_texts_cover_all_branches() {
+    use crate::{
+        headless::{effective_opacity, node_effective_screen_rect},
+        math::LogicalEdges,
+        style::{Clip, GradientKind, GradientStyle, InheritValue, InheritedPatch, TransformStyle},
+        text::{
+            edit::TextEditor,
+            shaper::{TextAlign, TextContent, TextStyle},
+        },
+        tree::{ScrollAxes, TextNodeId, WindowId},
+    };
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    assert!(
+        headless
+            .inspect_rendered_texts(WindowId::new(999, 1))
+            .is_empty()
+    );
+    let win = headless
+        .create_window(
+            "headless-inspect",
+            LogicalSize::new(px(600.0), px(400.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let (
+        dead,
+        hidden_display,
+        hidden_vis,
+        hidden_op,
+        hidden_motion_op,
+        scaled_box,
+        rotated_box,
+        rect_ov_box,
+        scroll_box,
+        zero_txt,
+        normal_txt,
+        editor_txt,
+        multi_txt,
+        portal_txt,
+    ) = {
+        let w = headless.window_mut(win).expect("win");
+        let root = w.root();
+        let dead = NodeId::new(8888, 1, 0);
+
+        let hidden_display = w
+            .create_box(
+                root,
+                LayoutStyle::default().display_none(),
+                VisualStyle::default(),
+            )
+            .expect("hd");
+        let hidden_vis = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+            )
+            .expect("hv");
+        let _ = w.set_inherited_patch(
+            hidden_vis,
+            InheritedPatch {
+                visible: InheritValue::Value(false),
+                ..InheritedPatch::default()
+            },
+        );
+        let hidden_op = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default().with_opacity(0.0),
+            )
+            .expect("ho");
+        let hidden_motion_op = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default().with_opacity(0.5),
+            )
+            .expect("hmo");
+        w.set_motion_scalar(hidden_motion_op, PropertyKind::Opacity, 0.0);
+
+        let scaled_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(20.0), px(20.0))
+                    .size(px(100.0), px(20.0)),
+                VisualStyle::default().with_background(Color::rgb8(40, 50, 60)),
+            )
+            .expect("sb");
+        w.set_motion_scalar(scaled_box, PropertyKind::ScaleX, 0.5);
+
+        let rotated_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(20.0), px(50.0))
+                    .size(px(60.0), px(20.0)),
+                VisualStyle::default()
+                    .with_gradient(GradientStyle {
+                        kind: GradientKind::Horizontal,
+                        start: Color::rgba8(10, 20, 30, 120),
+                        end: Color::rgba8(20, 30, 40, 200),
+                    })
+                    .with_transform(TransformStyle {
+                        translate: LogicalPoint::new(px(5.0), px(3.0)),
+                        ..TransformStyle::default()
+                    }),
+            )
+            .expect("rb");
+        w.set_motion_scalar(rotated_box, PropertyKind::Rotate, 0.1);
+
+        let rect_ov_box = w
+            .create_box(
+                root,
+                LayoutStyle::default().absolute(),
+                VisualStyle::default().with_background(Color::rgb8(10, 120, 80)),
+            )
+            .expect("rov");
+        w.set_motion_rect(rect_ov_box, [30.0, 90.0, 80.0, 18.0]);
+        w.set_motion_scalar(rect_ov_box, PropertyKind::Opacity, 0.4);
+
+        let scroll_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(120.0))
+                    .size(px(240.0), px(120.0))
+                    .column()
+                    .clip(Clip::Bounds),
+                VisualStyle::default().with_border(px(1.0), Color::rgb8(80, 80, 90)),
+            )
+            .expect("scroll");
+        w.enable_scroll(scroll_box, ScrollAxes::Vertical);
+
+        let row = w
+            .create_box(
+                scroll_box,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .height(px(28.0))
+                    .gap(px(8.0), px(0.0)),
+                VisualStyle::default(),
+            )
+            .expect("row");
+        let ts = TextStyle {
+            font_size: px(12.0),
+            color: Color::rgb8(240, 240, 240),
+            ..TextStyle::default()
+        };
+        let normal_txt = w
+            .create_text(
+                row,
+                TextNodeId(1),
+                LayoutStyle::default(),
+                VisualStyle::default(),
+                TextContent::styled("Hello 123", ts.clone()),
+            )
+            .expect("nt");
+        let zero_txt = w
+            .create_text(
+                row,
+                TextNodeId(2),
+                LayoutStyle::default(),
+                VisualStyle::default(),
+                TextContent::styled("", ts.clone()),
+            )
+            .expect("zt");
+        let _blank_txt = w
+            .create_text(
+                row,
+                TextNodeId(3),
+                LayoutStyle::default(),
+                VisualStyle::default(),
+                TextContent::styled("   ", ts.clone()),
+            )
+            .expect("bt");
+
+        let ed_box = w
+            .create_box(
+                scroll_box,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .size(px(120.0), px(24.0))
+                    .clip(Clip::Bounds),
+                VisualStyle::default().with_background(Color::rgb8(24, 24, 30)),
+            )
+            .expect("ed_box");
+        let editor_txt = w
+            .create_text(
+                ed_box,
+                TextNodeId(4),
+                LayoutStyle::default().fill(),
+                VisualStyle::default(),
+                TextContent::styled(
+                    "999.99",
+                    TextStyle {
+                        align: TextAlign::End,
+                        ..ts.clone()
+                    },
+                ),
+            )
+            .expect("ed_txt");
+        let mut ed = TextEditor::new();
+        ed.target_text_node = Some(editor_txt);
+        ed.set_text("999.99");
+        w.insert_editor(ed_box, ed);
+
+        let multi_txt = w
+            .create_text(
+                scroll_box,
+                TextNodeId(5),
+                LayoutStyle::default().size(px(120.0), px(50.0)),
+                VisualStyle::default(),
+                TextContent::styled("Line one\nLine two", ts.clone()),
+            )
+            .expect("multi");
+        w.set_z_index(multi_txt, 2);
+
+        let portal_root = w.portal_root();
+        let popup = w
+            .create_box(
+                portal_root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(300.0), px(20.0))
+                    .padding(LogicalEdges::all(px(6.0))),
+                VisualStyle::default().with_background(Color::rgb8(30, 30, 36)),
+            )
+            .expect("popup");
+        w.set_z_index(popup, 1001);
+        let portal_txt = w
+            .create_text(
+                popup,
+                TextNodeId(6),
+                LayoutStyle::default(),
+                VisualStyle::default(),
+                TextContent::styled("Popup", ts),
+            )
+            .expect("pt");
+
+        (
+            dead,
+            hidden_display,
+            hidden_vis,
+            hidden_op,
+            hidden_motion_op,
+            scaled_box,
+            rotated_box,
+            rect_ov_box,
+            scroll_box,
+            zero_txt,
+            normal_txt,
+            editor_txt,
+            multi_txt,
+            portal_txt,
+        )
+    };
+
+    headless.step_window(win, 16.6).expect("step1");
+    {
+        let w = headless.window_mut(win).expect("win");
+        w.set_text_paint_only(zero_txt, "PAINT_ONLY_ZERO");
+        w.set_scroll_offset(scroll_box, LogicalPoint::new(px(0.0), px(4.0)));
+    }
+    headless.step_window(win, 16.6).expect("step2");
+
+    {
+        let w = headless.window(win).expect("win");
+        assert_eq!(effective_opacity(w, dead), 0.0);
+        assert_eq!(effective_opacity(w, hidden_display), 0.0);
+        assert_eq!(effective_opacity(w, hidden_vis), 0.0);
+        assert_eq!(effective_opacity(w, hidden_op), 0.0);
+        assert_eq!(effective_opacity(w, hidden_motion_op), 0.0);
+        assert!((effective_opacity(w, rect_ov_box) - 0.4).abs() < 1e-4);
+        assert!((effective_opacity(w, normal_txt) - 1.0).abs() < 1e-4);
+
+        assert!(node_effective_screen_rect(w, dead).is_none());
+        let sb_r = node_effective_screen_rect(w, scaled_box).expect("sb");
+        assert!((sb_r.origin.x.0 - 45.0).abs() < 0.5);
+        assert!((sb_r.size.width.0 - 50.0).abs() < 0.5);
+        let rb_r = node_effective_screen_rect(w, rotated_box).expect("rb");
+        assert!(rb_r.size.width.0 > 55.0);
+        let rov_r = node_effective_screen_rect(w, rect_ov_box).expect("rov");
+        assert!((rov_r.origin.x.0 - 30.0).abs() < 0.5);
+        assert!((rov_r.size.width.0 - 80.0).abs() < 0.5);
+    }
+
+    let samples = headless.inspect_rendered_texts(win);
+    let zero_sample = samples
+        .iter()
+        .find(|s| s.id == zero_txt)
+        .expect("zero sample");
+    assert!(zero_sample.layout_rect.size.width.0 <= 0.5);
+    assert!(zero_sample.glyph_rect.size.width.0 > 30.0);
+    assert!(zero_sample.clipped_glyph_rect.is_some());
+
+    let normal_sample = samples
+        .iter()
+        .find(|s| s.id == normal_txt)
+        .expect("normal sample");
+    assert!(normal_sample.is_clipped_by_ancestor);
+    assert!(normal_sample.nearest_bg_node == Some(scroll_box));
+    assert!(normal_sample.nearest_bg_clips);
+
+    let ed_sample = samples
+        .iter()
+        .find(|s| s.id == editor_txt)
+        .expect("editor sample");
+    assert!(ed_sample.is_editor);
+
+    let multi_sample = samples
+        .iter()
+        .find(|s| s.id == multi_txt)
+        .expect("multi sample");
+    assert!(multi_sample.glyph_rect.size.height.0 > 20.0);
+    assert_eq!(multi_sample.stacking_key, (0, 2));
+
+    let portal_sample = samples
+        .iter()
+        .find(|s| s.id == portal_txt)
+        .expect("portal sample");
+    assert_eq!(portal_sample.stacking_key, (1001, 1001));
+    assert!(!portal_sample.nearest_bg_clips);
+}

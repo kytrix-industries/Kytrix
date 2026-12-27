@@ -504,10 +504,15 @@ impl WidgetHarness {
         self.readback().save_png(path).expect("save png");
     }
 
+    pub fn assert_rendered_text_integrity(&mut self) {
+        assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
+    }
+
     pub fn run_standard_ui_gates(&mut self) {
         let dark_img = self.readback();
         assertions::assert_not_blank(&dark_img);
-        assertions::assert_no_visible_text_overlap(self.window());
+        assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
+        assertions::assert_no_zero_size_charts(self.window());
         if let Some(container) = self.manager.stage().pane_container(&self.primary_pane) {
             assertions::assert_non_zero_area(self.window(), container);
         }
@@ -515,14 +520,24 @@ impl WidgetHarness {
         self.set_market_scheme(MarketColorScheme::Asia);
         let asia_img = self.readback();
         assertions::assert_not_blank(&asia_img);
+        assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
+        assertions::assert_no_zero_size_charts(self.window());
         self.set_market_scheme(MarketColorScheme::International);
 
         self.set_language(Locale::ZhCn);
+        let zh_img = self.readback();
+        assertions::assert_not_blank(&zh_img);
+        assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
+        assertions::assert_no_zero_size_charts(self.window());
         self.set_language(Locale::En);
 
         self.resize(420.0, 340.0);
+        self.pump_frame(16.6);
         let narrow = self.readback();
         assertions::assert_not_blank(&narrow);
+        assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
+        assertions::assert_no_zero_size_charts(self.window());
         self.resize(1280.0, 800.0);
+        self.pump_frame(16.6);
     }
 }

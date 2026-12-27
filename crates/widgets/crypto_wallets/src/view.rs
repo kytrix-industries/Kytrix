@@ -1540,10 +1540,17 @@ impl CryptoWalletsView {
                 let tx_kind = meta.tx_kind();
                 let kind_text = lang.text(tx_kind_label_key(tx_kind));
                 if force_styles || slot.last_kind_text != kind_text {
+                    let same_shape = !slot.last_kind_text.is_empty()
+                        && same_tabular_width_shape(
+                            slot.last_kind_text.as_str(),
+                            kind_text.as_str(),
+                        );
                     slot.last_kind_text = kind_text.clone();
-                    ui.window.set_text_content_paint_only(
+                    set_text_content_checked(
+                        ui.window,
                         slot.kind_badge_text,
                         TextContent::styled(kind_text, badge_text_style(&theme, p.text_secondary)),
+                        same_shape,
                     );
                 }
 
@@ -1558,13 +1565,20 @@ impl CryptoWalletsView {
                         || slot.last_tier_mode != Some(tier_mode)
                         || slot.last_compact_kind_text != full_kind
                     {
+                        let same_shape = !slot.last_compact_kind_text.is_empty()
+                            && same_tabular_width_shape(
+                                slot.last_compact_kind_text.as_str(),
+                                full_kind.as_str(),
+                            );
                         slot.last_compact_kind_text = full_kind.clone();
-                        ui.window.set_text_content_paint_only(
+                        set_text_content_checked(
+                            ui.window,
                             slot.compact_kind_node,
                             TextContent::styled(
                                 full_kind,
                                 single_line_meta_style(&theme, p.text_muted, TextAlign::End),
                             ),
+                            same_shape,
                         );
                     }
                 }
@@ -1907,26 +1921,36 @@ impl CryptoWalletsView {
         };
 
         if force || self.last_in_text != in_text {
+            let same_shape = !self.last_in_text.is_empty()
+                && same_tabular_width_shape(self.last_in_text.as_str(), in_text.as_str());
             self.last_in_text = in_text.clone();
-            window.set_text_content_paint_only(
+            set_text_content_checked(
+                window,
                 self.in_metric_node,
                 TextContent::styled(
                     in_text,
                     summary_text_style(theme, theme.market_color(true), TextAlign::Start),
                 ),
+                same_shape,
             );
         }
         if force || self.last_out_text != out_text {
+            let same_shape = !self.last_out_text.is_empty()
+                && same_tabular_width_shape(self.last_out_text.as_str(), out_text.as_str());
             self.last_out_text = out_text.clone();
-            window.set_text_content_paint_only(
+            set_text_content_checked(
+                window,
                 self.out_metric_node,
                 TextContent::styled(
                     out_text,
                     summary_text_style(theme, theme.market_color(false), TextAlign::End),
                 ),
+                same_shape,
             );
         }
         if force || self.last_net_text != net_text {
+            let same_shape = !self.last_net_text.is_empty()
+                && same_tabular_width_shape(self.last_net_text.as_str(), net_text.as_str());
             self.last_net_text = net_text.clone();
             let net_col = if summary.net_usd > 0.5 {
                 theme.market_color(true)
@@ -1935,19 +1959,25 @@ impl CryptoWalletsView {
             } else {
                 theme.palette.text_secondary
             };
-            window.set_text_content_paint_only(
+            set_text_content_checked(
+                window,
                 self.net_metric_node,
                 TextContent::styled(net_text, summary_text_style(theme, net_col, TextAlign::End)),
+                same_shape,
             );
         }
         if force || self.last_counts_text != counts_text {
+            let same_shape = !self.last_counts_text.is_empty()
+                && same_tabular_width_shape(self.last_counts_text.as_str(), counts_text.as_str());
             self.last_counts_text = counts_text.clone();
-            window.set_text_content_paint_only(
+            set_text_content_checked(
+                window,
                 self.counts_metric_node,
                 TextContent::styled(
                     counts_text,
                     summary_text_style(theme, theme.palette.text_muted, TextAlign::End),
                 ),
+                same_shape,
             );
         }
 
@@ -3915,7 +3945,7 @@ fn ensure_pool_capacity(
             chain_badge_box,
             SmolStr::new_static(""),
             badge_text_style(theme, p.info),
-            LayoutStyle::default().flex_shrink(0.0),
+            LayoutStyle::default().width_percent(1.0).flex_shrink(0.0),
         );
         ui.window.set_pointer_transparent(chain_badge_text, true);
 
@@ -3937,7 +3967,7 @@ fn ensure_pool_capacity(
             dir_badge_box,
             SmolStr::new_static(""),
             badge_text_style(theme, p.text_secondary),
-            LayoutStyle::default().flex_shrink(0.0),
+            LayoutStyle::default().width_percent(1.0).flex_shrink(0.0),
         );
         ui.window.set_pointer_transparent(dir_badge_text, true);
 
@@ -4544,6 +4574,43 @@ fn badge_text_style(theme: &Theme, color: Color) -> TextStyle {
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
+}
+
+fn same_tabular_width_shape(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut ia = a.chars();
+    let mut ib = b.chars();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                let matches = match (ca, cb) {
+                    ('0'..='9', '0'..='9') => true,
+                    ('+' | '-', '+' | '-') => true,
+                    _ => ca == cb,
+                };
+                if !matches {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn set_text_content_checked(
+    window: &mut Window,
+    node: NodeId,
+    content: TextContent,
+    paint_only: bool,
+) {
+    if paint_only {
+        window.set_text_content_paint_only(node, content);
+    } else {
+        window.set_text_content(node, content);
+    }
 }
 
 fn amount_text_style(theme: &Theme, color: Color) -> TextStyle {

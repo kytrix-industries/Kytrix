@@ -16,13 +16,14 @@ use crate::{
         Modifiers, PointerButton, ScrollDelta, ScrollPhase,
     },
     interaction::DispatchOutcome,
-    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{Affine2D, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, fin_f32, px},
     reactive::ReactiveRuntime,
     render::{
         bridge::NativeRenderer,
         types::{BackendMode, RendererBackend},
     },
-    text::shaper::TextStyle,
+    style::Clip,
+    text::shaper::{ShapedLine, TextAlign, TextShaper, TextStyle},
     tree::{NodeId, NodeKind, WindowId},
 };
 
@@ -164,6 +165,465 @@ fn collect_node(
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderedTextSample {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub text: String,
+    pub layout_rect: LogicalRect,
+    pub glyph_rect: LogicalRect,
+    pub clipped_glyph_rect: Option<LogicalRect>,
+    pub effective_opacity: f32,
+    pub stacking_key: (i32, i32),
+    pub is_clipped_by_ancestor: bool,
+    pub is_editor: bool,
+    pub is_truncated: bool,
+    pub nearest_bg_node: Option<NodeId>,
+    pub nearest_bg_rect: Option<LogicalRect>,
+    pub nearest_bg_clips: bool,
+    pub clip_rect: LogicalRect,
+}
+
+pub fn effective_opacity(window: &Window, node: NodeId) -> f32 {
+    let tree = window.tree();
+    if !tree.is_alive(node) {
+        return 0.0;
+    }
+    let mut op = 1.0f32;
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        let Some(slot) = tree.slot(n) else {
+            return 0.0;
+        };
+        if slot.layout_style.taffy.display == taffy::style::Display::None
+            || slot.geometry.overflow_hidden
+            || !slot.inherited_style.visible
+        {
+            return 0.0;
+        }
+        op *= slot.visual_style.opacity.clamp(0.0, 1.0);
+        if let Some(m_op) = window.timeline().node_motion(n).opacity {
+            op *= fin_f32(m_op, 1.0).clamp(0.0, 1.0);
+        }
+        if op <= 0.0 {
+            return 0.0;
+        }
+        cur = tree.parent(n);
+    }
+    op.clamp(0.0, 1.0)
+}
+
+pub fn node_effective_screen_rect(window: &Window, node: NodeId) -> Option<LogicalRect> {
+    let tree = window.tree();
+    if !tree.is_alive(node) {
+        return None;
+    }
+    tree.geometry(node)?;
+    let mut chain: SmallVec<[NodeId; 16]> = SmallVec::new();
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        chain.push(n);
+        cur = tree.parent(n);
+    }
+    chain.reverse();
+
+    let dpr = window.scale().value().max(1.0);
+    let mut scroll = Vec2::ZERO;
+    let mut world_tf = Affine2D::IDENTITY;
+    for &n in &chain {
+        let slot = tree.slot(n)?;
+        let lr = scrolled_logical_rect(slot.geometry.physical_rect, scroll, dpr);
+        let snap = window.timeline().node_motion(n);
+        let static_tf = slot.visual_style.transform.to_affine(lr);
+        let pivot = Vec2::new(
+            lr.origin.x.0 + lr.size.width.0 * 0.5,
+            lr.origin.y.0 + lr.size.height.0 * 0.5,
+        );
+        let motion_tf = snapshot_logical_affine(snap, pivot);
+        world_tf = static_tf.then(motion_tf).then(world_tf);
+        if n == node {
+            let base = snap.rect_override().map_or(lr, |[x, y, w, h]| {
+                LogicalRect::new(px(x), px(y), px(w), px(h))
+            });
+            return Some(transform_rect_preserving_origin(world_tf, base));
+        }
+        if let Some(s) = window.scroll().get(n) {
+            scroll = Vec2::new(scroll.x + s.offset.x.0, scroll.y + s.offset.y.0);
+        }
+    }
+    None
+}
+
+fn scrolled_logical_rect(phys: [f32; 4], scroll: Vec2, dpr: f32) -> LogicalRect {
+    let sx = (scroll.x * dpr).round();
+    let sy = (scroll.y * dpr).round();
+    LogicalRect::new(
+        px((phys[0] - sx) / dpr),
+        px((phys[1] - sy) / dpr),
+        px(phys[2] / dpr),
+        px(phys[3] / dpr),
+    )
+}
+
+fn snapshot_logical_affine(snap: NodeMotionSnapshot, pivot: Vec2) -> Affine2D {
+    let (px_c, py_c) = (fin_f32(pivot.x, 0.0), fin_f32(pivot.y, 0.0));
+    let (sx, sy) = (
+        fin_f32(snap.scale.x, 1.0).max(0.0),
+        fin_f32(snap.scale.y, 1.0).max(0.0),
+    );
+    let (rot, tx, ty) = (
+        fin_f32(snap.rotate_rad, 0.0),
+        fin_f32(snap.translate.x, 0.0),
+        fin_f32(snap.translate.y, 0.0),
+    );
+    let has_s = (sx - 1.0).abs() > 1e-6 || (sy - 1.0).abs() > 1e-6;
+    if rot != 0.0 || has_s {
+        let mut m = Affine2D::translate(-px_c, -py_c);
+        if has_s {
+            m = m.then(Affine2D::scale(sx, sy));
+        }
+        if rot != 0.0 {
+            m = m.then(Affine2D::rotate(rot));
+        }
+        m.then(Affine2D::translate(px_c + tx, py_c + ty))
+    } else if tx != 0.0 || ty != 0.0 {
+        Affine2D::translate(tx, ty)
+    } else {
+        Affine2D::IDENTITY
+    }
+}
+
+fn transform_rect_preserving_origin(tf: Affine2D, r: LogicalRect) -> LogicalRect {
+    if tf.is_identity() {
+        return r;
+    }
+    if r.size.width.0 <= 0.0 || r.size.height.0 <= 0.0 {
+        let [x, y] = tf.transform_xy(r.origin.x.0, r.origin.y.0);
+        return LogicalRect::new(
+            px(fin_f32(x, 0.0)),
+            px(fin_f32(y, 0.0)),
+            px(r.size.width.0.max(0.0)),
+            px(r.size.height.0.max(0.0)),
+        );
+    }
+    tf.transform_rect(r)
+}
+
+#[derive(Clone, Copy)]
+struct TextInspectWalk {
+    scroll: Vec2,
+    world_tf: Affine2D,
+    op: f32,
+    clip_rect: [f32; 4],
+    clipped_by_ancestor: bool,
+    portal_z: i32,
+    local_z: i32,
+    nearest_bg: Option<(NodeId, LogicalRect, bool)>,
+    row_center_y: f32,
+    row_center: bool,
+}
+
+fn opt_center_line(line: &ShapedLine, fs: f32) -> f32 {
+    match line.runs.as_slice() {
+        [] => line.baseline - fs * 0.35,
+        [r] => r.baseline - r.opt_mid,
+        runs => runs.iter().map(|r| r.baseline - r.opt_mid).sum::<f32>() / runs.len() as f32,
+    }
+}
+
+fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[2].min(b[2]).max(x0);
+    let y1 = a[3].min(b[3]).max(y0);
+    [x0, y0, x1, y1]
+}
+
+fn collect_rendered_texts(window: &Window, shaper: &mut TextShaper) -> Vec<RenderedTextSample> {
+    let dpr = window.scale().value().max(1.0);
+    let vp = window.viewport_px();
+    let vp_rect = [0.0, 0.0, vp[0] as f32 / dpr, vp[1] as f32 / dpr];
+    let portal_root = window.portal_root();
+    let mut out = Vec::new();
+    collect_rendered_text_node(
+        window,
+        shaper,
+        dpr,
+        portal_root,
+        window.root(),
+        None,
+        TextInspectWalk {
+            scroll: Vec2::ZERO,
+            world_tf: Affine2D::IDENTITY,
+            op: 1.0,
+            clip_rect: vp_rect,
+            clipped_by_ancestor: false,
+            portal_z: 0,
+            local_z: 0,
+            nearest_bg: None,
+            row_center_y: f32::NAN,
+            row_center: false,
+        },
+        &mut out,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_rendered_text_node(
+    window: &Window,
+    shaper: &mut TextShaper,
+    dpr: f32,
+    portal_root: NodeId,
+    node: NodeId,
+    parent: Option<NodeId>,
+    w: TextInspectWalk,
+    out: &mut Vec<RenderedTextSample>,
+) {
+    let tree = window.tree();
+    let Some(slot) = tree.slot(node) else {
+        return;
+    };
+    let node_op = slot.visual_style.opacity.clamp(0.0, 1.0);
+    if slot.layout_style.taffy.display == taffy::style::Display::None
+        || slot.geometry.overflow_hidden
+        || !slot.inherited_style.visible
+        || node_op <= 0.0
+    {
+        return;
+    }
+    let snap = window.timeline().node_motion(node);
+    let snap_op = snap
+        .opacity
+        .map_or(1.0, |o| fin_f32(o, 1.0).clamp(0.0, 1.0));
+    let eff_op = w.op * node_op * snap_op;
+    if eff_op <= 0.001 {
+        return;
+    }
+
+    let lr = scrolled_logical_rect(slot.geometry.physical_rect, w.scroll, dpr);
+    let static_tf = slot.visual_style.transform.to_affine(lr);
+    let pivot = Vec2::new(
+        lr.origin.x.0 + lr.size.width.0 * 0.5,
+        lr.origin.y.0 + lr.size.height.0 * 0.5,
+    );
+    let motion_tf = snapshot_logical_affine(snap, pivot);
+    let world_tf = static_tf.then(motion_tf).then(w.world_tf);
+    let base_lr = snap.rect_override().map_or(lr, |[x, y, rw, rh]| {
+        LogicalRect::new(px(x), px(y), px(rw), px(rh))
+    });
+    let screen_rect = transform_rect_preserving_origin(world_tf, base_lr);
+
+    let node_z = slot.rare.as_deref().map_or(0, |r| r.z_index);
+    let (portal_z, local_z) = if parent == Some(portal_root) {
+        (node_z, node_z)
+    } else {
+        (w.portal_z, w.local_z.max(node_z))
+    };
+
+    let clip = slot.layout_style.clip;
+    let clips_children = !matches!(clip, Clip::None);
+    let (child_clip_rect, child_clipped) = if clips_children {
+        (
+            intersect_rect(
+                w.clip_rect,
+                [
+                    screen_rect.origin.x.0,
+                    screen_rect.origin.y.0,
+                    screen_rect.right().0,
+                    screen_rect.bottom().0,
+                ],
+            ),
+            true,
+        )
+    } else {
+        (w.clip_rect, w.clipped_by_ancestor)
+    };
+
+    let next_bg = if matches!(slot.kind, NodeKind::Box) {
+        let vis = &slot.visual_style;
+        let has_painted_bg = !vis.background.is_transparent()
+            || vis.gradient.is_some()
+            || snap.fill.is_some_and(|c| !c.is_transparent())
+            || (vis.border.width.0 > 0.0 && !vis.border.color.is_transparent());
+        if has_painted_bg {
+            Some((node, screen_rect, clips_children))
+        } else {
+            w.nearest_bg
+        }
+    } else {
+        w.nearest_bg
+    };
+
+    if matches!(slot.kind, NodeKind::Text(_))
+        && let Some(c) = window.texts().get(node)
+        && !c.text.trim().is_empty()
+    {
+        let is_editor = window.text_to_editor().contains_key(&node);
+        let style = Window::text_style_for(tree, c.style_override.as_ref(), node);
+        let lw = slot.geometry.local_rect.size.width.0.max(lr.size.width.0);
+        let res = if is_editor && style.align == TextAlign::End {
+            3.0
+        } else {
+            0.0
+        };
+        let max_w = (lw > 0.0).then_some((lw - res).max(1.0) + 0.01);
+        let shaped = shaper.shape(&c.text, &c.spans, &style, max_w);
+
+        let (mut gx0, mut gx1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for line in &shaped.lines {
+            if line.runs.is_empty() {
+                gx0 = gx0.min(line.x_offset);
+                gx1 = gx1.max(line.x_offset + line.width);
+            } else {
+                for run in &line.runs {
+                    gx0 = gx0.min(run.x_start);
+                    gx1 = gx1.max(run.x_start + run.advance);
+                }
+            }
+        }
+        if !gx0.is_finite() || !gx1.is_finite() || gx1 < gx0 {
+            gx0 = 0.0;
+            gx1 = shaped.width.max(0.0);
+        }
+
+        let (gy0, gy1) = if let [l] = shaped.lines.as_slice()
+            && (lr.size.height.0 - (l.bottom - l.top).max(1.0)).abs() <= 2.0
+        {
+            let align_self = slot.layout_style.taffy.align_self;
+            let row_cy = (w.row_center_y.is_finite()
+                && align_self.map_or(w.row_center, |a| a == taffy::style::AlignItems::CENTER))
+            .then_some(w.row_center_y)
+            .filter(|&cy| ((lr.origin.y.0 + lr.size.height.0 * 0.5) - cy).abs() <= 1.5);
+            let target_cy = row_cy.unwrap_or(lr.origin.y.0 + lr.size.height.0 * 0.5);
+            let base_y = target_cy - opt_center_line(l, style.font_size.0);
+            (base_y + l.top, base_y + l.bottom)
+        } else if let (Some(first), Some(last)) = (shaped.lines.first(), shaped.lines.last()) {
+            (lr.origin.y.0 + first.top, lr.origin.y.0 + last.bottom)
+        } else {
+            (lr.origin.y.0, lr.origin.y.0 + shaped.height.max(0.0))
+        };
+
+        let local_glyph = LogicalRect::new(
+            px(lr.origin.x.0 + gx0),
+            px(gy0),
+            px((gx1 - gx0).max(0.0)),
+            px((gy1 - gy0).max(0.0)),
+        );
+        let glyph_rect = transform_rect_preserving_origin(world_tf, local_glyph);
+        let clipped = intersect_rect(
+            [
+                glyph_rect.origin.x.0,
+                glyph_rect.origin.y.0,
+                glyph_rect.right().0,
+                glyph_rect.bottom().0,
+            ],
+            w.clip_rect,
+        );
+        let clipped_glyph_rect =
+            ((clipped[2] - clipped[0]) > 0.5 && (clipped[3] - clipped[1]) > 0.5).then(|| {
+                LogicalRect::new(
+                    px(clipped[0]),
+                    px(clipped[1]),
+                    px(clipped[2] - clipped[0]),
+                    px(clipped[3] - clipped[1]),
+                )
+            });
+
+        out.push(RenderedTextSample {
+            id: node,
+            parent,
+            text: c.text.to_string(),
+            layout_rect: screen_rect,
+            glyph_rect,
+            clipped_glyph_rect,
+            effective_opacity: eff_op,
+            stacking_key: (portal_z, local_z),
+            is_clipped_by_ancestor: w.clipped_by_ancestor,
+            is_editor,
+            is_truncated: shaped.truncated,
+            nearest_bg_node: w.nearest_bg.map(|(id, _, _)| id),
+            nearest_bg_rect: w.nearest_bg.map(|(_, r, _)| r),
+            nearest_bg_clips: w.nearest_bg.is_some_and(|(_, _, c)| c),
+            clip_rect: LogicalRect::new(
+                px(w.clip_rect[0]),
+                px(w.clip_rect[1]),
+                px((w.clip_rect[2] - w.clip_rect[0]).max(0.0)),
+                px((w.clip_rect[3] - w.clip_rect[1]).max(0.0)),
+            ),
+        });
+    }
+
+    if slot.children.is_empty() {
+        return;
+    }
+
+    let tf = &slot.layout_style.taffy;
+    let (is_flex_row, align_items_center) = if tf.display == taffy::style::Display::Flex
+        && matches!(
+            tf.flex_direction,
+            taffy::style::FlexDirection::Row | taffy::style::FlexDirection::RowReverse
+        ) {
+        (true, tf.align_items == taffy::style::AlignItems::CENTER)
+    } else {
+        (false, false)
+    };
+    let (child_scroll, row_cy) = match window.scroll().get(node) {
+        Some(s) => {
+            let cs = Vec2::new(w.scroll.x + s.offset.x.0, w.scroll.y + s.offset.y.0);
+            let cy = if is_flex_row {
+                (slot.geometry.physical_rect[1] - (cs.y * dpr).round()
+                    + slot.geometry.physical_rect[3] * 0.5)
+                    / dpr
+            } else {
+                f32::NAN
+            };
+            (cs, cy)
+        }
+        None => (
+            w.scroll,
+            if is_flex_row {
+                lr.origin.y.0 + lr.size.height.0 * 0.5
+            } else {
+                f32::NAN
+            },
+        ),
+    };
+
+    let child_walk = TextInspectWalk {
+        scroll: child_scroll,
+        world_tf,
+        op: eff_op,
+        clip_rect: child_clip_rect,
+        clipped_by_ancestor: child_clipped,
+        portal_z,
+        local_z,
+        nearest_bg: next_bg,
+        row_center_y: row_cy,
+        row_center: align_items_center,
+    };
+
+    let mut kids: SmallVec<[NodeId; 16]> = SmallVec::from_slice(tree.children_slice(node));
+    if kids
+        .iter()
+        .any(|&c| tree.rare(c).is_some_and(|r| r.z_index != 0))
+    {
+        kids.sort_by_key(|&c| tree.rare(c).map_or(0, |r| r.z_index));
+    }
+    for c in kids {
+        collect_rendered_text_node(
+            window,
+            shaper,
+            dpr,
+            portal_root,
+            c,
+            Some(node),
+            child_walk,
+            out,
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HeadlessBackend {
     #[default]
@@ -177,6 +637,7 @@ pub struct HeadlessApp {
     now_s: f64,
     backend_kind: HeadlessBackend,
     renderers: AHashMap<WindowId, HeadlessRenderer>,
+    inspect_shaper: TextShaper,
 }
 
 impl Default for HeadlessApp {
@@ -192,6 +653,7 @@ impl HeadlessApp {
             now_s: 0.0,
             backend_kind,
             renderers: AHashMap::new(),
+            inspect_shaper: TextShaper::new(),
         }
     }
     pub fn clock_s(&self) -> f64 {
@@ -490,6 +952,13 @@ impl HeadlessApp {
     }
     pub fn dump_dom(&self, id: WindowId) -> Vec<DomDumpNode> {
         self.app.window(id).map_or_else(Vec::new, dump_dom_nodes)
+    }
+    pub fn inspect_rendered_texts(&mut self, id: WindowId) -> Vec<RenderedTextSample> {
+        let Some(window) = self.app.window(id) else {
+            return Vec::new();
+        };
+        self.inspect_shaper.set_locale(window.locale());
+        collect_rendered_texts(window, &mut self.inspect_shaper)
     }
     pub fn step_window(&mut self, id: WindowId, dt_ms: f64) -> Result<FrameOutcome, RenderError> {
         let dt_s = if dt_ms.is_finite() && dt_ms > 0.0 {
