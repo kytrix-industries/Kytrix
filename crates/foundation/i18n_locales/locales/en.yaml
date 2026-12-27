@@ -492,8 +492,6 @@ error:
   prediction_market:
     no_markets: This prediction event publishes no tradable market
     timeout: The prediction request timed out after %{seconds}s
-  prediction_selector:
-    interrupted: The prediction event read stopped unexpectedly
 instrument_selector:
   empty: No trading instruments available
   filter_placeholder: Filter symbols
@@ -1564,6 +1562,13 @@ widget:
     taker_pressure: Taker buy / sell ratio
     whale_badge: Large
   prediction_market:
+    ai:
+      no_content: Nothing to translate
+      original_badge: Original
+      toast_failed: Translation failed. Please try again.
+      toast_model_unset: Select a translation model in Settings > AI > Translation.
+      toast_unavailable: Local AI translation is not available in this build.
+      translated_badge: Translated
     ai_error: Translation failed
     ai_model_unset: Select a translation model in Settings > AI
     ai_show_original: Original
@@ -1578,7 +1583,23 @@ widget:
     binary_no: 'No'
     binary_yes: 'Yes'
     book:
+      depth_2pp: ±2pp Depth
+      grouping: Grouping
+      grouping_tooltip: Group order book levels by tick multiple
+      hover_avg_price: VWAP
+      hover_cum_notional: Cum. Notional
+      hover_cum_qty: Cum. Size
+      hover_slippage: Est. Slippage
+      last: Last
+      mid: Mid
+      project_price: Project on chart
+      slippage_1k: $1k
+      slippage_25k: $25k
+      slippage_5k: $5k
+      slippage_label: Slippage
+      slippage_unfillable: Illiquid
       spread: 'Spread: %{spread}'
+      wide_spread_warning: 'Wide spread (%{spread})'
     book_all: All
     book_asks: Asks
     book_bids: Bids
@@ -1590,6 +1611,33 @@ widget:
     book_slippage: Slippage
     book_total: Total
     book_vwap: VWAP
+    chart:
+      ask_guide: Ask
+      bid_guide: Bid
+      candles: Candlesticks
+      dist_24h_ago: 24h ago
+      dist_cdf: CDF
+      dist_empty: Not enough strikes for distribution
+      dist_ev: Expected Value
+      dist_ev_short: EV
+      dist_p25: P25
+      dist_p50: Median
+      dist_p75: P75
+      dist_pdf: PDF
+      dist_today: Today
+      future_dimming: Future-dimming mask
+      headline_last_trade: Last trade
+      headline_midpoint: Midpoint
+      headline_wide_spread_note: Wide spread · showing last trade
+      mode_distribution: Distribution
+      mode_label: Chart Mode
+      mode_trend: Trend
+      more_options: More
+      ruler_annualized: Annualized
+      ruler_delta: 'Δ %{delta}'
+      ruler_duration: Duration
+      ruler_esc_hint: Press Esc to clear
+      volume_bars: Volume bars
     chart_options: Chart options
     condition_id: Condition ID
     countdown_ended: Ended
@@ -1605,6 +1653,10 @@ widget:
       hover: '%{month} %{day}, %{time}'
       month_year: '%{month} %{year}'
       pm: PM
+    depth:
+      ask_2pp: Ask +2pp
+      bid_2pp: Bid -2pp
+      empty: No depth data available
     depth_avg_price: Avg Price
     depth_cumulative: Cumulative
     depth_shares: Shares
@@ -1635,17 +1687,45 @@ widget:
     no_outcomes: No tradable outcomes in this event
     no_rules: No resolution rules provided.
     no_series_data: No probability history available
+    oracle:
+      active: Active
+      banner_closing_soon: 'Trading closes in %{time}'
+      banner_disputed: Oracle resolution is under dispute — settlement delayed
+      banner_proposed: Oracle resolution proposed — awaiting challenge window
+      banner_resolved: 'Market resolved: %{outcome}'
+      banner_resolved_generic: This market has been resolved
+      closing_soon: Closing Soon
+      disputed: Disputed
+      proposed: Proposed
+      resolved: Resolved
+    outcomes:
+      apy: APY
+      open_interest: OI
+      pinned_count: '%{count}/6 plotted'
+      spread: Spread
     outcomes_bind: Show in sub-panel
     outcomes_change: 24h Chg
     outcomes_drilldown: Inspect Yes/No
     outcomes_liquidity: Liquidity
-    outcomes_max_curves_notice: Chart displays at most 12 outcomes simultaneously
+    outcomes_max_curves_notice: Chart displays at most 6 outcomes simultaneously
     outcomes_name: Outcome
     outcomes_prob: Prob
     outcomes_status: Status
     outcomes_volume: Volume
     overround_sum: Overround Σ
     overround_tooltip: Sum of implied probabilities across mutually exclusive outcomes (100% indicates fair pricing).
+    quant:
+      binary_risk_cue: 'Binary payout risk: 100% loss if outcome resolves No'
+      implied_apy: Implied APY
+      implied_apy_short: APY
+      implied_apy_tooltip: Zero-coupon annualized return if this outcome resolves to 100% at expiry
+      implied_apy_value: '%{apy} APY'
+      open_interest: Open Interest
+      open_interest_short: OI
+      overround_value: 'Σ %{sum}'
+      vig_normalize: Normalize (100%)
+      vig_normalized_badge: 100% Norm
+      vig_tooltip: Normalize mutually exclusive implied probabilities to sum to 100%
     range:
       all: ALL
       day_1: 1D
@@ -1658,14 +1738,64 @@ widget:
     resolution_source: Resolution source
     resolved_outcome: Resolved outcome
     retry: Retry
+    rules:
+      close_time: Trading Close
+      copied: Copied
+      copy_id: Copy ID
+      event_section: Event Rules
+      expiry_time: Resolution Expiry
+      independent_markets: Independent Markets
+      market_section: Focused Market Rules
+      mutually_exclusive: Mutually Exclusive
+      open_external: 'Open on %{venue}'
+      open_external_generic: Open External Page
+      tick_size: Tick Size
     rules_button: Rules
     rules_title: Market Rules & Details
     scale_auto: Auto
     scale_full: 0–100%
     scale_label: Y-Axis Scale
     scale_logit: Logit
+    scanner:
+      all_categories: All Categories
+      all_disconnected_hint: Connect Polymarket, Kalshi, or Hyperliquid to scan live prediction events.
+      all_disconnected_title: No Prediction Venues Connected
+      all_venues: All Venues
+      auto_refresh_countdown: 'Auto-refresh in %{seconds}s'
+      back_to_scanner: Scanner
+      change_24h: 24h
+      configure_credentials: Configure Credentials
+      connect_venue: 'Connect %{venue}'
+      connecting_venue: 'Connecting %{venue}…'
+      disconnected_hint: 'Connect %{venue} to browse prediction events.'
+      empty: No matching prediction events
+      error: Failed to load prediction events
+      events_count: '%{count} events'
+      expires_in: 'Ends %{time}'
+      implied_apy: APY
+      kalshi_credentials_hint: Kalshi requires API credentials before connecting.
+      loading: Loading prediction events…
+      more_markets: '+%{count} more markets'
+      more_options: '+%{count} more'
+      network_settings: Network Settings
+      open_interest: OI
+      open_monitor: Open Event
+      refresh: Refresh
+      refresh_tooltip: Refresh now
+      search_placeholder: Search prediction events…
+      sort_change_24h: '|24h Δpp|'
+      sort_end_time: Expiring Soon
+      sort_implied_apy: Implied APY
+      sort_label: Sort
+      sort_liquidity: Liquidity
+      sort_open_interest: Open Interest
+      sort_spread: Spread
+      sort_volume_24h: 24h Volume
+      spread: Spread
+      title: Prediction Markets
+      updated_just_now: Updated just now
     select_event: Select prediction event
-    select_event_prompt: <p align="center">Select a prediction event</p>
+    select_event_prompt: Select a prediction event
     select_market: Select market
     select_market_group: Select market category
     series_load_failed: Failed to load probability history
@@ -1678,8 +1808,16 @@ widget:
     tab_book: Order Book
     tab_depth: Depth
     tab_outcomes: Outcomes
+    tab_rules: Rules
     tab_trades: Trades
     timeframe: Prediction market timeframe
+    trades:
+      all: All
+      buy_flow: 'Buy %{pct}'
+      sell_flow: 'Sell %{pct}'
+      stream_paused: Stream paused
+      whale_threshold: Whale Threshold
+      whale_threshold_tooltip: Minimum trade notional flagged as a whale trade
     trades_buy: Buy
     trades_empty: No recent trades
     trades_min_filter: Min Notional
@@ -2458,6 +2596,7 @@ settings_ui:
     title: AI
     translation:
       title: Translation
+      unavailable: Local translation is not available in this build
   appearance:
     language: Language
     language_description: Choose the display language
@@ -2628,22 +2767,6 @@ venue:
   longbridge: Longbridge
   okx: OKX
   polymarket: Polymarket
-
-prediction_selector:
-  all: All
-  more_markets: "+%{count} more markets"
-  more_options: "+%{count} more"
-  next: Next
-  no_matching_events: No matching events
-  page: Page %{page}
-  previous: Previous
-  search_placeholder: Search prediction events
-  translate: Translate
-  translate_tooltip_model_unset: Select a model in Settings > AI > Translation first
-  translate_tooltip_no_content: There is nothing to translate
-  translate_tooltip_page_loading: Wait for the page to finish loading
-  translate_tooltip_unavailable: Local translation is not available in this build
-  translating: Translating…
 
 shell:
   command_input:
@@ -2816,15 +2939,10 @@ shell:
     filter_placeholder: Filter symbols…
     network_settings: Network Settings
     no_instruments: No matching instruments
-    prediction_scope_all: All Markets
-    prediction_title: Select Prediction Event
     route_direct: Direct
     route_system: System Proxy
     scopes: Market Scopes
-    search_events_placeholder: Search prediction events...
     trading_title: Select Instrument
-    translate_events: Translate
-    translating_events: Translating...
   updater:
     new_version_button: "New version: v%{version}"
     update_now: Download & Update

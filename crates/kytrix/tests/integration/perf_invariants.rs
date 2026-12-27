@@ -66,14 +66,9 @@ use market_model::{
     instrument::{InstrumentKind, InstrumentSelection, ListingKey},
     market::{Adjustment, TimeFrame},
     ports::{MarketDataSource, VenueDirectory},
-    prediction::{
-        PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
-        PredictionOptionSummary,
-    },
     venue::{
-        BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-        LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, POLYMARKET_PREDICT, ScopeDescriptor, VenueId,
-        VenueRoute,
+        BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, HYPERLIQUID_CORE_PERP, LONGBRIDGE_US,
+        OKX_SPOT, OKX_SWAP, ScopeDescriptor, VenueId, VenueRoute,
     },
 };
 use market_runtime::{
@@ -630,142 +625,6 @@ fn kytrix_selectors_preserve_modal_shell_root_node_id_across_switches_and_2k_fil
     for _ in 0..8 {
         h.step_ms(16.0);
     }
-
-    let pm_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
-    let hl_route = VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core");
-    let cat_macro = PredictionCategory {
-        key: SmolStr::new_static("macro"),
-        label: SmolStr::new_static("Macro"),
-    };
-    let pm_events: Vec<PredictionEventCard> = (0..12)
-        .map(|i| PredictionEventCard {
-            event: PredictionEventRef {
-                route: pm_route.clone(),
-                event_id: format_smolstr!("pm-ev-{i}"),
-            },
-            title: format_smolstr!("PM Event {i}"),
-            category: cat_macro.clone(),
-            end_time: UnixMillis::new(1_785_500_000_000),
-            volume: Some(parse_decimal("100000").expect("dec")),
-            liquidity: Some(parse_decimal("50000").expect("dec")),
-            options: vec![PredictionOptionSummary {
-                label: SmolStr::new_static("Yes"),
-                probability: Some(parse_decimal("0.55").expect("dec")),
-            }],
-        })
-        .collect();
-    h.market.set_catalog(
-        vec![ScopeDescriptor {
-            route: pm_route,
-            has_catalog: true,
-            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
-        }],
-        Vec::new(),
-    );
-    h.market
-        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
-    h.market
-        .set_venue_state(VenueId::Hyperliquid, VenueLoadState::Unloaded);
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Polymarket,
-        Ok(PredictionEventsPage {
-            events: pm_events,
-            categories: vec![cat_macro],
-            next_cursor: None,
-        }),
-    );
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Hyperliquid,
-        Ok(PredictionEventsPage {
-            events: vec![PredictionEventCard {
-                event: PredictionEventRef {
-                    route: hl_route,
-                    event_id: SmolStr::new_static("hl-ev-0"),
-                },
-                title: SmolStr::new_static("HL Event 0"),
-                category: PredictionCategory {
-                    key: SmolStr::new_static("crypto"),
-                    label: SmolStr::new_static("Crypto"),
-                },
-                end_time: UnixMillis::new(1_785_500_000_000),
-                volume: None,
-                liquidity: None,
-                options: vec![],
-            }],
-            categories: vec![],
-            next_cursor: None,
-        }),
-    );
-
-    let pred_handle = h.shell.open_instrument_picker(
-        InstrumentPickerRequest {
-            pane_id: PaneId::new_static("inv-pred"),
-            tab_id: None,
-            capability: InstrumentCapabilitySpec {
-                required_capability: CapabilityId::PredictionEvents,
-                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                venue_only: None,
-            },
-            current: None,
-            purpose: InstrumentPickerPurpose::ReplaceTab,
-        },
-        Box::new(|_| {}),
-    );
-    h.wait_until(Duration::from_secs(2), |h| {
-        h.shell
-            .selector_modal()
-            .prediction()
-            .is_some_and(|p| p.cards().len() == 12)
-    });
-    h.step_ms(16.0);
-
-    let pred_modal_root = h
-        .shell
-        .selector_modal()
-        .prediction()
-        .expect("pred")
-        .mounted_modal()
-        .expect("pred modal root");
-
-    let services = h.shell.services().clone();
-    h.shell
-        .selector_modal_mut()
-        .prediction_mut()
-        .expect("pred")
-        .select_venue(VenueId::Hyperliquid, &services);
-    h.step_ms(16.0);
-    assert_eq!(
-        h.shell
-            .selector_modal()
-            .prediction()
-            .expect("pred")
-            .mounted_modal(),
-        Some(pred_modal_root),
-        "prediction selector switching to unloaded venue must preserve ModalShell root NodeId"
-    );
-
-    h.shell
-        .selector_modal_mut()
-        .prediction_mut()
-        .expect("pred")
-        .select_venue(VenueId::Polymarket, &services);
-    h.wait_until(Duration::from_secs(2), |h| {
-        h.shell
-            .selector_modal()
-            .prediction()
-            .is_some_and(|p| p.cards().len() == 12)
-    });
-    h.step_ms(16.0);
-    assert_eq!(
-        h.shell
-            .selector_modal()
-            .prediction()
-            .expect("pred")
-            .mounted_modal(),
-        Some(pred_modal_root),
-        "prediction selector switching back to loaded venue must preserve ModalShell root NodeId"
-    );
-    drop(pred_handle);
 }
 
 #[test]
@@ -917,7 +776,6 @@ fn kytrix_new_surfaces_zero_text_overlap_in_en_and_zh_cn() {
     seed_2k_binance_listings(&h);
     let okx_swap = VenueRoute::new_static(VenueId::Okx, OKX_SWAP);
     let hl_perp = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
-    let pm_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
     h.market.set_venue_load_fixture(
         VenueId::Okx,
         vec![ScopeDescriptor {
@@ -946,43 +804,6 @@ fn kytrix_new_surfaces_zero_text_overlap_in_en_and_zh_cn() {
             InstrumentKind::Perpetual,
         )],
     );
-    let cat_macro = PredictionCategory {
-        key: SmolStr::new_static("macro"),
-        label: SmolStr::new_static("Macro"),
-    };
-    let pm_events: Vec<PredictionEventCard> = (0..12)
-        .map(|i| PredictionEventCard {
-            event: PredictionEventRef {
-                route: pm_route.clone(),
-                event_id: format_smolstr!("ev-{i}"),
-            },
-            title: format_smolstr!("Will event {i} happen before year end?"),
-            category: cat_macro.clone(),
-            end_time: UnixMillis::new(1_785_500_000_000),
-            volume: Some(parse_decimal("500000").expect("dec")),
-            liquidity: Some(parse_decimal("120000").expect("dec")),
-            options: vec![
-                PredictionOptionSummary {
-                    label: SmolStr::new_static("Yes"),
-                    probability: Some(parse_decimal("0.64").expect("dec")),
-                },
-                PredictionOptionSummary {
-                    label: SmolStr::new_static("No"),
-                    probability: Some(parse_decimal("0.36").expect("dec")),
-                },
-            ],
-        })
-        .collect();
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Polymarket,
-        Ok(PredictionEventsPage {
-            events: pm_events,
-            categories: vec![cat_macro],
-            next_cursor: None,
-        }),
-    );
-    h.market
-        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
     h.market
         .state
         .write()
@@ -1093,35 +914,6 @@ fn kytrix_new_surfaces_zero_text_overlap_in_en_and_zh_cn() {
             h.step_ms(16.0);
         }
         drop(trading_handle);
-        for _ in 0..6 {
-            h.step_ms(16.0);
-        }
-
-        let pred_handle = h.shell.open_instrument_picker(
-            InstrumentPickerRequest {
-                pane_id: PaneId::new_static("overlap-pred"),
-                tab_id: None,
-                capability: InstrumentCapabilitySpec {
-                    required_capability: CapabilityId::PredictionEvents,
-                    kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                    venue_only: None,
-                },
-                current: None,
-                purpose: InstrumentPickerPurpose::ReplaceTab,
-            },
-            Box::new(|_| {}),
-        );
-        h.wait_until(Duration::from_secs(2), |h| {
-            h.shell
-                .selector_modal()
-                .prediction()
-                .is_some_and(|p| p.cards().len() == 12)
-        });
-        for _ in 0..4 {
-            h.step_ms(16.0);
-        }
-        assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
-        drop(pred_handle);
         for _ in 0..6 {
             h.step_ms(16.0);
         }
@@ -4293,152 +4085,6 @@ fn kytrix_trading_selector_pooled_rows_and_incremental_filter_zero_node_churn() 
         assert_eq!(&win.children(rows_slot)[..14], pool_nodes_before.as_slice());
         assert_eq!(win.live_node_count(), total_nodes_before);
     }
-    drop(handle);
-}
-
-#[test]
-fn kytrix_prediction_selector_debounce_zero_typing_churn_and_inplace_card_selection() {
-    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
-    let mut h = TestHarness::build(false, None, fixed);
-    h.resize(1280.0, 720.0);
-
-    let pm_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
-    let cat_macro = PredictionCategory {
-        key: SmolStr::new_static("macro"),
-        label: SmolStr::new_static("Macro"),
-    };
-    let make_cards = |prefix: &str| -> Vec<PredictionEventCard> {
-        (0..12)
-            .map(|i| PredictionEventCard {
-                event: PredictionEventRef {
-                    route: pm_route.clone(),
-                    event_id: format_smolstr!("{prefix}-{i}"),
-                },
-                title: format_smolstr!("{prefix} Event {i}"),
-                category: cat_macro.clone(),
-                end_time: UnixMillis::new(1_785_500_000_000),
-                volume: Some(parse_decimal("100000").expect("dec")),
-                liquidity: Some(parse_decimal("50000").expect("dec")),
-                options: vec![PredictionOptionSummary {
-                    label: SmolStr::new_static("Yes"),
-                    probability: Some(parse_decimal("0.55").expect("dec")),
-                }],
-            })
-            .collect()
-    };
-
-    h.market.set_catalog(
-        vec![ScopeDescriptor {
-            route: pm_route.clone(),
-            has_catalog: true,
-            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
-        }],
-        Vec::new(),
-    );
-    h.market
-        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Polymarket,
-        Ok(PredictionEventsPage {
-            events: make_cards("Initial"),
-            categories: vec![cat_macro.clone()],
-            next_cursor: None,
-        }),
-    );
-
-    let handle = h.shell.open_instrument_picker(
-        InstrumentPickerRequest {
-            pane_id: PaneId::new_static("inv-pred-debounce"),
-            tab_id: None,
-            capability: InstrumentCapabilitySpec {
-                required_capability: CapabilityId::PredictionEvents,
-                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                venue_only: None,
-            },
-            current: None,
-            purpose: InstrumentPickerPurpose::ReplaceTab,
-        },
-        Box::new(|_| {}),
-    );
-    h.wait_until(Duration::from_secs(2), |h| {
-        h.shell
-            .selector_modal()
-            .prediction()
-            .is_some_and(|p| p.cards().len() == 12)
-    });
-    for _ in 0..4 {
-        h.step_ms(16.0);
-    }
-
-    let modal_root = h
-        .shell
-        .selector_modal()
-        .prediction()
-        .expect("pred")
-        .mounted_modal()
-        .expect("modal root");
-    let (nodes_before, live_before) = {
-        let win = h.headless.window(h.win_id).expect("win");
-        (collect_subtree_ids(win, modal_root), win.live_node_count())
-    };
-
-    h.shell
-        .selector_modal_mut()
-        .prediction_mut()
-        .expect("pred")
-        .select_event(PredictionEventRef {
-            route: pm_route.clone(),
-            event_id: SmolStr::new_static("Initial-3"),
-        });
-    h.step_ms(16.0);
-    {
-        let win = h.headless.window(h.win_id).expect("win");
-        assert_eq!(
-            collect_subtree_ids(win, modal_root),
-            nodes_before,
-            "selecting prediction card must highlight in-place with zero node churn"
-        );
-        assert_eq!(win.live_node_count(), live_before);
-    }
-
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Polymarket,
-        Ok(PredictionEventsPage {
-            events: make_cards("Debounced"),
-            categories: vec![cat_macro],
-            next_cursor: None,
-        }),
-    );
-
-    h.shell
-        .selector_modal_mut()
-        .prediction_mut()
-        .expect("pred")
-        .set_search_query(SmolStr::new_static("debounced"));
-    h.step_ms(16.0);
-    {
-        let win = h.headless.window(h.win_id).expect("win");
-        assert_eq!(
-            collect_subtree_ids(win, modal_root),
-            nodes_before,
-            "typing during 300ms debounce window must not rebuild cards"
-        );
-        assert_eq!(
-            h.shell.selector_modal().prediction().expect("pred").cards()[0]
-                .event
-                .event_id
-                .as_str(),
-            "Initial-0"
-        );
-    }
-
-    h.wait_until(Duration::from_secs(2), |h| {
-        h.shell.selector_modal().prediction().is_some_and(|p| {
-            p.cards()
-                .first()
-                .is_some_and(|c| c.event.event_id.as_str() == "Debounced-0")
-        })
-    });
     drop(handle);
 }
 

@@ -53,7 +53,7 @@ use kytrix::{
         titlebar::{TITLEBAR_HEIGHT, TitleBar, TitleBarState},
         workspace_popover::{WorkspacePopover, WorkspacePopoverInput},
     },
-    selector::{prediction::PredictionSelector, trading::TradingSelector},
+    selector::trading::TradingSelector,
     settings::{
         modal::{SettingsContext, SettingsModal},
         search::SettingsPageId,
@@ -77,14 +77,9 @@ use market_model::{
     market::{Adjustment, TimeFrame},
     memory::InMemoryMarketHub,
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
-    prediction::{
-        PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
-        PredictionOptionSummary,
-    },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-        LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, POLYMARKET_PREDICT, ScopeDescriptor, VenueId,
-        VenueRoute,
+        LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, ScopeDescriptor, VenueId, VenueRoute,
     },
 };
 use market_runtime::{
@@ -937,50 +932,6 @@ impl BenchShell {
     }
 }
 
-fn prediction_events_page(route: VenueRoute) -> PredictionEventsPage {
-    let cats = [
-        ("macro", "Macro"),
-        ("crypto", "Crypto"),
-        ("politics", "Politics"),
-        ("sports", "Sports"),
-    ];
-    let categories: Vec<PredictionCategory> = cats
-        .iter()
-        .map(|(k, l)| PredictionCategory {
-            key: SmolStr::new_static(k),
-            label: SmolStr::new_static(l),
-        })
-        .collect();
-    let events = (0..12)
-        .map(|i| PredictionEventCard {
-            event: PredictionEventRef {
-                route: route.clone(),
-                event_id: format_smolstr!("ev-{i}"),
-            },
-            title: format_smolstr!("Prediction Event Title {i}"),
-            category: categories[i % categories.len()].clone(),
-            end_time: UnixMillis::new(1_785_500_000_000),
-            volume: Some(parse_decimal("1250000").expect("dec")),
-            liquidity: Some(parse_decimal("240000").expect("dec")),
-            options: vec![
-                PredictionOptionSummary {
-                    label: SmolStr::new_static("Yes"),
-                    probability: Some(parse_decimal("0.62").expect("dec")),
-                },
-                PredictionOptionSummary {
-                    label: SmolStr::new_static("No"),
-                    probability: Some(parse_decimal("0.38").expect("dec")),
-                },
-            ],
-        })
-        .collect();
-    PredictionEventsPage {
-        events,
-        categories,
-        next_cursor: None,
-    }
-}
-
 fn main() {
     PerfSuite::spin_warmup_cpu();
 
@@ -1476,156 +1427,6 @@ fn main() {
             .window_mut(bench_shell.win_id)
             .expect("win");
         trading_selector.unmount(win);
-    }
-    bench_shell.pump_idle();
-
-    let pm_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
-    let hl_route = VenueRoute::new_static(VenueId::Hyperliquid, "outcome-core");
-    bench_shell.market.set_catalog(
-        vec![
-            ScopeDescriptor {
-                route: pm_route.clone(),
-                has_catalog: true,
-                capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
-            },
-            ScopeDescriptor {
-                route: hl_route.clone(),
-                has_catalog: true,
-                capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
-            },
-        ],
-        Vec::new(),
-    );
-    bench_shell
-        .market
-        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
-    bench_shell
-        .market
-        .set_venue_state(VenueId::Hyperliquid, VenueLoadState::Loaded);
-    {
-        let mut guard = bench_shell.market.state.write();
-        guard
-            .prediction_pages
-            .insert(VenueId::Polymarket, Ok(prediction_events_page(pm_route)));
-        guard
-            .prediction_pages
-            .insert(VenueId::Hyperliquid, Ok(prediction_events_page(hl_route)));
-    }
-
-    let mut pred_selector = PredictionSelector::new(
-        InstrumentPickerRequest {
-            pane_id: PaneId::new_static("bench-pred"),
-            tab_id: None,
-            capability: InstrumentCapabilitySpec {
-                required_capability: CapabilityId::PredictionEvents,
-                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                venue_only: None,
-            },
-            current: None,
-            purpose: InstrumentPickerPurpose::ReplaceTab,
-        },
-        &bench_shell.services,
-        Box::new(|_| {}),
-    );
-    while pred_selector.is_loading() {
-        pred_selector.tick(&bench_shell.services, &tr, 0.016);
-        std::thread::yield_now();
-    }
-    {
-        let win = bench_shell
-            .headless
-            .window_mut(bench_shell.win_id)
-            .expect("win");
-        pred_selector.rebuild(win, &theme, &bench_shell.services, &tr);
-    }
-
-    let mut toggle_pred = false;
-    suite.measure_us(
-        "kytrix_prediction_selector_split_sync_us",
-        5,
-        31,
-        600.0,
-        || {
-            toggle_pred = !toggle_pred;
-            let next_venue = if toggle_pred {
-                VenueId::Hyperliquid
-            } else {
-                VenueId::Polymarket
-            };
-            pred_selector.select_venue(next_venue, &bench_shell.services);
-            while pred_selector.is_loading() {
-                pred_selector.tick(&bench_shell.services, &tr, 0.016);
-                std::thread::yield_now();
-            }
-            let win = bench_shell
-                .headless
-                .window_mut(bench_shell.win_id)
-                .expect("win");
-            pred_selector.rebuild(win, &theme, &bench_shell.services, &tr);
-            black_box(pred_selector.cards().len());
-        },
-    );
-    pred_selector.select_venue(VenueId::Polymarket, &bench_shell.services);
-    while pred_selector.is_loading() {
-        pred_selector.tick(&bench_shell.services, &tr, 0.016);
-        std::thread::yield_now();
-    }
-    {
-        let win = bench_shell
-            .headless
-            .window_mut(bench_shell.win_id)
-            .expect("win");
-        pred_selector.rebuild(win, &theme, &bench_shell.services, &tr);
-    }
-    for _ in 0..24 {
-        let out = bench_shell
-            .headless
-            .step_window(bench_shell.win_id, 16.6)
-            .expect("pred selector settle");
-        if out.idle {
-            break;
-        }
-    }
-    let pred_events: Vec<PredictionEventRef> = pred_selector
-        .cards()
-        .iter()
-        .map(|card| card.event.clone())
-        .collect();
-    assert!(!pred_events.is_empty());
-
-    let mut pred_sel_idx = 0usize;
-    suite.measure_us(
-        "kytrix_prediction_selector_split_frame_us",
-        3,
-        21,
-        1_200.0,
-        || {
-            pred_sel_idx = (pred_sel_idx + 1) % pred_events.len();
-            pred_selector.select_event(pred_events[pred_sel_idx].clone());
-            {
-                let win = bench_shell
-                    .headless
-                    .window_mut(bench_shell.win_id)
-                    .expect("win");
-                pred_selector.rebuild(win, &theme, &bench_shell.services, &tr);
-            }
-            let out = bench_shell
-                .headless
-                .step_window(bench_shell.win_id, 16.6)
-                .expect("pred split frame");
-            assert!(
-                out.did_paint,
-                "kytrix_prediction_selector_split_frame_us must paint"
-            );
-            black_box((pred_selector.cards().len(), out.render_stats.draw_calls));
-        },
-    );
-    {
-        let win = bench_shell
-            .headless
-            .window_mut(bench_shell.win_id)
-            .expect("win");
-        pred_selector.unmount(win);
     }
     bench_shell.pump_idle();
 

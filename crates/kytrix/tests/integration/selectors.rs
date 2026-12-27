@@ -6,12 +6,12 @@ use aws_lc_rs::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use config::schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute};
-use data_core::{decimal::parse_decimal, time::UnixMillis, translation::LocalTranslator};
+use data_core::{decimal::parse_decimal, translation::LocalTranslator};
 use i18n::locale::Locale;
 use jiff::Timestamp;
 use kytrix::{
     app::{ai_runtime::SwappableLocalTranslator, services::ROUTE_BINANCE},
-    selector::{modal::SelectorKind, trading::ActiveTarget},
+    selector::trading::ActiveTarget,
     settings::search::SettingsPageId,
 };
 use market_model::{
@@ -20,14 +20,10 @@ use market_model::{
         ContractDate, Instrument, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
         OptionKind, QuantityKind,
     },
-    prediction::{
-        PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
-        PredictionOptionSummary,
-    },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
-        HYPERLIQUID_CORE_SPOT, KALSHI_PREDICT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP,
-        POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute,
+        HYPERLIQUID_CORE_SPOT, KALSHI_PREDICT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP, ScopeDescriptor,
+        VenueId, VenueRoute,
     },
 };
 use parking_lot::Mutex;
@@ -52,13 +48,12 @@ use crate::harness::{
 };
 
 #[test]
-fn instrument_selector_trading_and_prediction_flows() {
+fn instrument_selector_trading_flows() {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let mut h = TestHarness::build(false, None, fixed);
 
     let binance_spot = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let binance_perp = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
-    let polymarket = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
 
     let scopes = vec![
         ScopeDescriptor {
@@ -71,11 +66,6 @@ fn instrument_selector_trading_and_prediction_flows() {
             capabilities: perp_caps(),
             has_catalog: true,
         },
-        ScopeDescriptor {
-            route: polymarket.clone(),
-            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
-            has_catalog: false,
-        },
     ];
     let listings = vec![
         make_listing(binance_spot.clone(), "BTCUSDT", "BTC", InstrumentKind::Spot),
@@ -86,8 +76,6 @@ fn instrument_selector_trading_and_prediction_flows() {
     h.market.set_catalog(scopes, listings);
     h.market
         .set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
-    h.market
-        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
 
     let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
     let picked_cb = Arc::clone(&picked);
@@ -108,7 +96,7 @@ fn instrument_selector_trading_and_prediction_flows() {
         }),
     );
     h.step_ms(16.0);
-    assert_eq!(h.shell.selector_modal().kind(), Some(SelectorKind::Trading));
+    assert!(h.shell.selector_modal().trading().is_some());
 
     {
         let trading = h
@@ -150,128 +138,6 @@ fn instrument_selector_trading_and_prediction_flows() {
     drop(auto_close_handle);
     h.step_ms(16.0);
     assert!(!h.shell.selector_modal().is_open());
-
-    let ev_ref = PredictionEventRef {
-        route: polymarket,
-        event_id: SmolStr::new_static("fed-rate-cut-2026"),
-    };
-    let cat_macro = PredictionCategory {
-        key: SmolStr::new_static("macro"),
-        label: SmolStr::new_static("Macro"),
-    };
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Polymarket,
-        Ok(PredictionEventsPage {
-            events: vec![PredictionEventCard {
-                event: ev_ref.clone(),
-                title: SmolStr::new_static("Will the Fed cut rates in July 2026?"),
-                category: cat_macro.clone(),
-                options: vec![
-                    PredictionOptionSummary {
-                        label: SmolStr::new_static("Yes"),
-                        probability: Some(parse_decimal("0.64").expect("dec")),
-                    },
-                    PredictionOptionSummary {
-                        label: SmolStr::new_static("No"),
-                        probability: Some(parse_decimal("0.36").expect("dec")),
-                    },
-                ],
-                volume: Some(parse_decimal("4200000").expect("dec")),
-                liquidity: Some(parse_decimal("850000").expect("dec")),
-                end_time: UnixMillis::new(1_785_500_000_000),
-            }],
-            categories: vec![cat_macro],
-            next_cursor: None,
-        }),
-    );
-
-    h.shell
-        .services()
-        .config
-        .update(|cfg: &mut AppConfig| {
-            cfg.locale = Locale::ZhCn;
-            Ok(())
-        })
-        .expect("set zh-CN");
-    h.sync_config();
-    h.shell.services().ai_translator.set_custom_backend(
-        SmolStr::new_static("fake-hy-mt2"),
-        Arc::new(FakeLocalTranslator),
-    );
-
-    let pred_picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
-    let pred_cb = Arc::clone(&pred_picked);
-    let _pred_handle = h.shell.open_instrument_picker(
-        InstrumentPickerRequest {
-            pane_id: PaneId::generate(),
-            tab_id: None,
-            capability: InstrumentCapabilitySpec {
-                required_capability: CapabilityId::PredictionEvents,
-                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                venue_only: None,
-            },
-            current: None,
-            purpose: InstrumentPickerPurpose::ReplaceTab,
-        },
-        Box::new(move |sel| {
-            *pred_cb.lock() = Some(sel);
-        }),
-    );
-    assert_eq!(
-        h.shell.selector_modal().kind(),
-        Some(SelectorKind::Prediction)
-    );
-    h.wait_until(Duration::from_secs(3), |h| {
-        h.shell
-            .selector_modal()
-            .prediction()
-            .is_some_and(|p| p.cards().len() == 1)
-    });
-
-    let started = {
-        let services = h.shell.services().clone();
-        let tr = h.shell.host().language.translate().clone();
-        let pred = h
-            .shell
-            .selector_modal_mut()
-            .prediction_mut()
-            .expect("prediction selector");
-        pred.start_translation(&services, &tr)
-    };
-    assert!(started);
-    let ev_check = ev_ref.clone();
-    h.wait_until(Duration::from_secs(3), |h| {
-        h.shell
-            .selector_modal()
-            .prediction()
-            .and_then(|p| p.translated_title(&ev_check))
-            .is_some()
-    });
-    let translated = h
-        .shell
-        .selector_modal()
-        .prediction()
-        .expect("pred")
-        .translated_title(&ev_ref)
-        .expect("translated title")
-        .clone();
-    assert!(translated.starts_with("[zh-CN] "));
-
-    h.shell
-        .selector_modal_mut()
-        .prediction_mut()
-        .expect("pred")
-        .select_event(ev_ref);
-    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
-    h.step_ms(16.0);
-    assert!(!h.shell.selector_modal().is_open());
-    assert_eq!(
-        pred_picked
-            .lock()
-            .as_ref()
-            .map(|s| s.listing.symbol.as_str()),
-        Some("fed-rate-cut-2026")
-    );
 }
 
 #[test]
@@ -359,7 +225,7 @@ fn candlestick_add_tab_picker_stays_open_selects_symbol_and_drags_tab_out() {
         h.step_ms(16.0);
     }
     assert!(h.shell.selector_modal().is_open());
-    assert_eq!(h.shell.selector_modal().kind(), Some(SelectorKind::Trading));
+    assert!(h.shell.selector_modal().trading().is_some());
 
     {
         let trading = h
@@ -753,7 +619,7 @@ fn normalized_instrument_selector_and_tab_header_end_to_end_all_venues() {
         h.step_ms(16.0);
     }
     assert!(h.shell.selector_modal().is_open());
-    assert_eq!(h.shell.selector_modal().kind(), Some(SelectorKind::Trading));
+    assert!(h.shell.selector_modal().trading().is_some());
     let check_visible = |win: &ui::app::Window| -> Vec<String> {
         dom_nodes(win)
             .into_iter()
@@ -1745,164 +1611,6 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
 }
 
 #[test]
-fn prediction_selector_overlay_scrollbar_and_symmetric_gutter() {
-    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
-    let mut h = TestHarness::build(false, None, fixed);
-
-    let route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
-    h.market.set_catalog(
-        vec![ScopeDescriptor {
-            route: route.clone(),
-            has_catalog: true,
-            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
-        }],
-        Vec::new(),
-    );
-    h.market
-        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
-
-    let cat_macro = PredictionCategory {
-        key: SmolStr::new_static("macro"),
-        label: SmolStr::new_static("Macro"),
-    };
-    let events: Vec<PredictionEventCard> = (0..16)
-        .map(|i| PredictionEventCard {
-            event: PredictionEventRef {
-                route: route.clone(),
-                event_id: format_smolstr!("ev-{i}"),
-            },
-            title: format_smolstr!("Prediction Event {i}"),
-            category: cat_macro.clone(),
-            end_time: UnixMillis::new(1_785_500_000_000),
-            volume: None,
-            liquidity: None,
-            options: vec![PredictionOptionSummary {
-                label: SmolStr::new_static("Yes"),
-                probability: Some(parse_decimal("0.55").expect("dec")),
-            }],
-        })
-        .collect();
-
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Polymarket,
-        Ok(PredictionEventsPage {
-            events,
-            categories: vec![cat_macro],
-            next_cursor: None,
-        }),
-    );
-
-    let _picker = h.shell.open_instrument_picker(
-        InstrumentPickerRequest {
-            pane_id: PaneId::generate(),
-            tab_id: None,
-            capability: InstrumentCapabilitySpec {
-                required_capability: CapabilityId::PredictionEvents,
-                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                venue_only: None,
-            },
-            current: None,
-            purpose: InstrumentPickerPurpose::ReplaceTab,
-        },
-        Box::new(|_| {}),
-    );
-    h.wait_until(Duration::from_secs(2), |h| {
-        h.shell
-            .selector_modal()
-            .prediction()
-            .is_some_and(|p| p.cards().len() == 12)
-    });
-    for _ in 0..4 {
-        h.step_ms(16.0);
-    }
-
-    let modal_node = h
-        .shell
-        .selector_modal()
-        .prediction()
-        .expect("prediction")
-        .mounted_modal()
-        .expect("prediction modal");
-
-    let (vp_node, hit_node, outer_rect) = {
-        let win = h.headless.window(h.win_id).expect("win");
-        let sv = dom_nodes(win)
-            .into_iter()
-            .find(|n| {
-                is_descendant(win, n.id, modal_node)
-                    && n.a11y_role == Some(accesskit::Role::ScrollView)
-            })
-            .expect("prediction ScrollView")
-            .id;
-        let outer = win.parent(sv).expect("ScrollArea outer");
-        let outer_children = win.children(outer);
-        assert!(outer_children.len() >= 3);
-        let thumb = outer_children[1];
-        let hit = outer_children[2];
-
-        let outer_r = win.node_screen_rect(outer);
-        let vp_r = win.node_screen_rect(sv);
-        let grid = win.children(sv)[0];
-        let grid_r = win.node_screen_rect(grid);
-
-        let left_pad = grid_r.origin.x.0 - vp_r.origin.x.0;
-        let right_pad =
-            (vp_r.origin.x.0 + vp_r.size.width.0) - (grid_r.origin.x.0 + grid_r.size.width.0);
-        assert!(
-            (left_pad - right_pad).abs() < 0.5 && left_pad.abs() < 0.5,
-            "prediction grid must have symmetric zero horizontal gutter: left={left_pad}, right={right_pad}"
-        );
-
-        let thumb_r = win
-            .node_motion(thumb)
-            .rect_override()
-            .expect("prediction scrollbar thumb rect");
-        assert!(
-            (thumb_r[2] - THUMB_REST_THICKNESS_PX).abs() < 0.1,
-            "prediction rest thumb width must be {THUMB_REST_THICKNESS_PX}, got {}",
-            thumb_r[2]
-        );
-        assert!(
-            ((thumb_r[0] + thumb_r[2])
-                - (outer_r.origin.x.0 + outer_r.size.width.0 - EDGE_INSET_PX))
-                .abs()
-                < 0.5
-        );
-        (sv, hit, outer_r)
-    };
-
-    let hit_center = {
-        let win = h.headless.window(h.win_id).expect("win");
-        let r = win
-            .node_motion(hit_node)
-            .rect_override()
-            .expect("prediction hit rect");
-        LogicalPoint::new(px(r[0] + r[2] * 0.5), px(r[1] + r[3] * 0.5))
-    };
-    h.move_pointer(hit_center);
-    h.pointer_down(hit_center);
-    let drag_end = LogicalPoint::new(
-        hit_center.x,
-        px(outer_rect.origin.y.0 + outer_rect.size.height.0),
-    );
-    h.move_pointer(drag_end);
-    h.pointer_up(drag_end);
-    h.step_ms(16.0);
-    let scroll_y = h
-        .headless
-        .window(h.win_id)
-        .expect("win")
-        .scroll_offset(vp_node)
-        .y
-        .0;
-    assert!(
-        scroll_y > 10.0,
-        "prediction scrollbar thumb drag must scroll viewport, got y={scroll_y}"
-    );
-    let _: NodeId = vp_node;
-}
-
-#[test]
 fn trading_selector_split_picker_unloaded_venue_connect_proxy_route_enter_block_and_inplace_transition()
  {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
@@ -2369,166 +2077,6 @@ fn trading_selector_stacked_longbridge_credentials_save_autoconnect_and_escape_l
 }
 
 #[test]
-fn prediction_selector_split_picker_unloaded_connect_and_inplace_3col_cards() {
-    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
-    let mut h = TestHarness::build(false, None, fixed);
-
-    let poly_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
-    h.market.set_venue_load_fixture(
-        VenueId::Polymarket,
-        vec![ScopeDescriptor {
-            route: poly_route.clone(),
-            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
-            has_catalog: false,
-        }],
-        Vec::new(),
-    );
-    let cat_macro = PredictionCategory {
-        key: SmolStr::new_static("macro"),
-        label: SmolStr::new_static("Macro"),
-    };
-    let events: Vec<PredictionEventCard> = (0..6)
-        .map(|i| PredictionEventCard {
-            event: PredictionEventRef {
-                route: poly_route.clone(),
-                event_id: format_smolstr!("ev-{i}"),
-            },
-            title: format_smolstr!("Prediction Market Event {i}"),
-            category: cat_macro.clone(),
-            end_time: UnixMillis::new(1_785_500_000_000),
-            volume: Some(parse_decimal("500000").expect("dec")),
-            liquidity: Some(parse_decimal("100000").expect("dec")),
-            options: vec![PredictionOptionSummary {
-                label: SmolStr::new_static("Yes"),
-                probability: Some(parse_decimal("0.60").expect("dec")),
-            }],
-        })
-        .collect();
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Polymarket,
-        Ok(PredictionEventsPage {
-            events,
-            categories: vec![cat_macro],
-            next_cursor: None,
-        }),
-    );
-
-    let _picker = h.shell.open_instrument_picker(
-        InstrumentPickerRequest {
-            pane_id: PaneId::generate(),
-            tab_id: None,
-            capability: InstrumentCapabilitySpec {
-                required_capability: CapabilityId::PredictionEvents,
-                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                venue_only: None,
-            },
-            current: None,
-            purpose: InstrumentPickerPurpose::ReplaceTab,
-        },
-        Box::new(|_| {}),
-    );
-    for _ in 0..6 {
-        h.step_ms(16.0);
-    }
-
-    let modal0 = {
-        let pred = h
-            .shell
-            .selector_modal()
-            .prediction()
-            .expect("prediction selector");
-        assert_eq!(
-            pred.available_venues(),
-            &[VenueId::Polymarket, VenueId::Kalshi, VenueId::Hyperliquid]
-        );
-        assert_eq!(pred.active_venue(), Some(VenueId::Polymarket));
-        assert!(!pred.is_active_venue_loaded());
-        assert!(pred.cards().is_empty());
-        assert!(!pred.is_loading());
-        pred.mounted_modal().expect("prediction modal")
-    };
-
-    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
-    h.step_ms(16.0);
-    assert!(
-        h.shell.selector_modal().is_open(),
-        "Enter on unloaded prediction venue must be blocked"
-    );
-
-    let connect_btn = {
-        let win = h.headless.window(h.win_id).expect("win");
-        let label = h
-            .shell
-            .host()
-            .language
-            .translate()
-            .format("shell.selector.connect_venue", &[("venue", &"Polymarket")]);
-        find_visible_button_by_text(win, modal0, label.as_str()).expect("connect polymarket btn")
-    };
-    h.click_node(connect_btn);
-
-    h.wait_until(Duration::from_secs(3), |h| {
-        h.shell
-            .selector_modal()
-            .prediction()
-            .is_some_and(|p| p.is_active_venue_loaded() && p.cards().len() == 6)
-    });
-    for _ in 0..4 {
-        h.step_ms(16.0);
-    }
-
-    let modal_after = h
-        .shell
-        .selector_modal()
-        .prediction()
-        .expect("pred")
-        .mounted_modal()
-        .expect("modal");
-    assert_eq!(
-        modal_after, modal0,
-        "PredictionSelector must transition from connect card to 3-column event cards in-place"
-    );
-    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
-
-    let hl_row = {
-        let win = h.headless.window(h.win_id).expect("win");
-        dom_nodes(win)
-            .into_iter()
-            .find(|n| {
-                n.visible
-                    && is_descendant(win, n.id, modal_after)
-                    && n.text.as_deref() == Some("Hyperliquid")
-            })
-            .and_then(|n| win.parent(n.id))
-            .expect("hyperliquid left row")
-    };
-    h.click_node(hl_row);
-    for _ in 0..4 {
-        h.step_ms(16.0);
-    }
-    {
-        let pred = h.shell.selector_modal().prediction().expect("pred");
-        assert_eq!(pred.active_venue(), Some(VenueId::Hyperliquid));
-        assert!(!pred.is_active_venue_loaded());
-        assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
-    }
-
-    h.shell
-        .services()
-        .config
-        .update(|cfg: &mut AppConfig| {
-            cfg.locale = Locale::ZhCn;
-            Ok(())
-        })
-        .expect("set zh-CN");
-    h.sync_config();
-    for _ in 0..4 {
-        h.step_ms(16.0);
-    }
-    assert_no_visible_text_overlap(h.headless.window(h.win_id).expect("win"));
-}
-
-#[test]
 fn stacked_longbridge_modal_blocks_escape_while_saving_restores_picker_focus_and_focuses_search_on_save()
  {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
@@ -2741,149 +2289,6 @@ fn stacked_longbridge_modal_blocks_escape_while_saving_restores_picker_focus_and
     }
 }
 
-#[test]
-fn prediction_selector_stacked_settings_escape_and_connect_focuses_search() {
-    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
-    let mut h = TestHarness::build(false, None, fixed);
-
-    let poly_route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
-    h.market.set_venue_load_fixture(
-        VenueId::Polymarket,
-        vec![ScopeDescriptor {
-            route: poly_route.clone(),
-            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
-            has_catalog: false,
-        }],
-        Vec::new(),
-    );
-    let cat_macro = PredictionCategory {
-        key: SmolStr::new_static("macro"),
-        label: SmolStr::new_static("Macro"),
-    };
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Polymarket,
-        Ok(PredictionEventsPage {
-            events: vec![PredictionEventCard {
-                event: PredictionEventRef {
-                    route: poly_route,
-                    event_id: SmolStr::new_static("ev-focus"),
-                },
-                title: SmolStr::new_static("Focus Verification Event"),
-                category: cat_macro.clone(),
-                end_time: UnixMillis::new(1_785_500_000_000),
-                volume: Some(parse_decimal("500000").expect("dec")),
-                liquidity: Some(parse_decimal("100000").expect("dec")),
-                options: vec![PredictionOptionSummary {
-                    label: SmolStr::new_static("Yes"),
-                    probability: Some(parse_decimal("0.60").expect("dec")),
-                }],
-            }],
-            categories: vec![cat_macro],
-            next_cursor: None,
-        }),
-    );
-
-    let _picker = h.shell.open_instrument_picker(
-        InstrumentPickerRequest {
-            pane_id: PaneId::generate(),
-            tab_id: None,
-            capability: InstrumentCapabilitySpec {
-                required_capability: CapabilityId::PredictionEvents,
-                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                venue_only: None,
-            },
-            current: None,
-            purpose: InstrumentPickerPurpose::ReplaceTab,
-        },
-        Box::new(|_| {}),
-    );
-    for _ in 0..6 {
-        h.step_ms(16.0);
-    }
-
-    let modal0 = h
-        .shell
-        .selector_modal()
-        .prediction()
-        .expect("prediction")
-        .mounted_modal()
-        .expect("prediction modal");
-
-    let net_btn = {
-        let win = h.headless.window(h.win_id).expect("win");
-        let label = h
-            .shell
-            .host()
-            .language
-            .translate()
-            .text("shell.selector.network_settings");
-        find_visible_button_by_text(win, modal0, label.as_str()).expect("network settings btn")
-    };
-    h.click_node(net_btn);
-    for _ in 0..6 {
-        h.step_ms(16.0);
-    }
-    assert!(h.shell.settings_modal().is_open());
-    assert!(h.shell.selector_modal().is_open());
-    assert_eq!(
-        h.headless
-            .window(h.win_id)
-            .expect("win")
-            .open_overlay_count(),
-        2
-    );
-
-    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
-    for _ in 0..12 {
-        h.step_ms(16.0);
-    }
-    assert!(!h.shell.settings_modal().is_open());
-    assert!(h.shell.selector_modal().is_open());
-    {
-        let win = h.headless.window(h.win_id).expect("win");
-        let focused = win
-            .focused_node()
-            .expect("focus must be restored inside PredictionSelector after Escape");
-        assert!(is_descendant(win, focused, modal0));
-    }
-
-    let connect_btn = {
-        let win = h.headless.window(h.win_id).expect("win");
-        let label = h
-            .shell
-            .host()
-            .language
-            .translate()
-            .format("shell.selector.connect_venue", &[("venue", &"Polymarket")]);
-        find_visible_button_by_text(win, modal0, label.as_str()).expect("connect polymarket btn")
-    };
-    h.click_node(connect_btn);
-    h.wait_until(Duration::from_secs(3), |h| {
-        h.shell
-            .selector_modal()
-            .prediction()
-            .is_some_and(|p| p.is_active_venue_loaded() && p.cards().len() == 1)
-    });
-    for _ in 0..6 {
-        h.step_ms(16.0);
-    }
-
-    let win = h.headless.window(h.win_id).expect("win");
-    let search_input = dom_nodes(win)
-        .into_iter()
-        .find(|n| {
-            n.visible
-                && is_descendant(win, n.id, modal0)
-                && n.a11y_role == Some(accesskit::Role::TextInput)
-        })
-        .expect("visible prediction search input after Polymarket connect");
-    assert_eq!(
-        win.focused_node(),
-        Some(search_input.id),
-        "PredictionSelector SearchInput must receive focus after connecting venue in-place"
-    );
-}
-
 fn generate_test_rsa_2048_pkcs8_pem() -> String {
     let kp = RsaKeyPair::generate(KeySize::Rsa2048).expect("generate rsa 2048");
     let pkcs8_der = kp.as_der().expect("pkcs8 der");
@@ -2898,7 +2303,7 @@ fn generate_test_rsa_2048_pkcs8_pem() -> String {
 }
 
 #[test]
-fn kalshi_credentials_modal_and_selector() {
+fn kalshi_credentials_modal_and_host_translator() {
     use config::secret::SecretStore;
 
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
@@ -2930,7 +2335,7 @@ fn kalshi_credentials_modal_and_selector() {
     h.market.set_venue_load_fixture(
         VenueId::Kalshi,
         vec![ScopeDescriptor {
-            route: kalshi_route.clone(),
+            route: kalshi_route,
             capabilities: CapabilitySet::EMPTY
                 .with(CapabilityId::PredictionEvents)
                 .with(CapabilityId::PredictionOrderBook)
@@ -2939,160 +2344,49 @@ fn kalshi_credentials_modal_and_selector() {
         }],
         Vec::new(),
     );
-    let cat_econ = PredictionCategory {
-        key: SmolStr::new_static("economics"),
-        label: SmolStr::new_static("Economics"),
-    };
-    let kalshi_ev_ref = PredictionEventRef {
-        route: kalshi_route.clone(),
-        event_id: SmolStr::new_static("KXFED-26JUL"),
-    };
-    h.market.state.write().prediction_pages.insert(
-        VenueId::Kalshi,
-        Ok(PredictionEventsPage {
-            events: vec![
-                PredictionEventCard {
-                    event: kalshi_ev_ref.clone(),
-                    title: SmolStr::new_static("Fed Decision in July 2026?"),
-                    category: cat_econ.clone(),
-                    end_time: UnixMillis::new(1_785_500_000_000),
-                    volume: Some(parse_decimal("150000").expect("dec")),
-                    liquidity: Some(parse_decimal("32000").expect("dec")),
-                    options: vec![PredictionOptionSummary {
-                        label: SmolStr::new_static("Cut 25bps"),
-                        probability: Some(parse_decimal("0.55").expect("dec")),
-                    }],
-                },
-                PredictionEventCard {
-                    event: PredictionEventRef {
-                        route: kalshi_route,
-                        event_id: SmolStr::new_static("KXCPI-26JUL"),
-                    },
-                    title: SmolStr::new_static("July CPI Above 2.5%?"),
-                    category: cat_econ.clone(),
-                    end_time: UnixMillis::new(1_785_600_000_000),
-                    volume: Some(parse_decimal("90000").expect("dec")),
-                    liquidity: Some(parse_decimal("18000").expect("dec")),
-                    options: vec![PredictionOptionSummary {
-                        label: SmolStr::new_static("Yes"),
-                        probability: Some(parse_decimal("0.42").expect("dec")),
-                    }],
-                },
-            ],
-            categories: vec![cat_econ],
-            next_cursor: None,
-        }),
-    );
 
-    let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
-    let picked_cb = Arc::clone(&picked);
-    let _picker = h.shell.open_instrument_picker(
-        InstrumentPickerRequest {
-            pane_id: PaneId::generate(),
-            tab_id: None,
-            capability: InstrumentCapabilitySpec {
-                required_capability: CapabilityId::PredictionEvents,
-                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
-                venue_only: None,
-            },
-            current: None,
-            purpose: InstrumentPickerPurpose::ReplaceTab,
-        },
-        Box::new(move |sel| {
-            *picked_cb.lock() = Some(sel);
-        }),
-    );
-    for _ in 0..6 {
-        h.step_ms(16.0);
-    }
-
-    let modal0 = h
-        .shell
-        .selector_modal()
-        .prediction()
-        .expect("pred")
-        .mounted_modal()
-        .expect("prediction modal");
-
-    let kalshi_row = {
-        let win = h.headless.window(h.win_id).expect("win");
-        dom_nodes(win)
-            .into_iter()
-            .find(|n| {
-                n.visible && is_descendant(win, n.id, modal0) && n.text.as_deref() == Some("Kalshi")
-            })
-            .and_then(|n| win.parent(n.id))
-            .expect("kalshi left row")
-    };
-    h.click_node(kalshi_row);
-    for _ in 0..6 {
-        h.step_ms(16.0);
-    }
-
-    {
-        let pred = h.shell.selector_modal().prediction().expect("pred");
-        assert_eq!(pred.active_venue(), Some(VenueId::Kalshi));
-        assert!(!pred.is_active_venue_loaded());
-    }
-    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
-    h.step_ms(16.0);
-    assert!(h.shell.selector_modal().is_open());
-
-    let creds_btn = {
-        let win = h.headless.window(h.win_id).expect("win");
-        let label = h
+    let open_kalshi_creds_via_connection_center = |h: &mut TestHarness| {
+        h.click_node(h.shell.statusbar().right_slot_node());
+        for _ in 0..8 {
+            h.step_ms(16.0);
+        }
+        assert!(h.shell.statusbar().connection_popover_open());
+        let venue_cards = h
             .shell
-            .host()
-            .language
-            .translate()
-            .text("shell.selector.configure_credentials");
-        find_visible_button_by_text(win, modal0, label.as_str())
-            .expect("kalshi configure credentials btn")
+            .statusbar()
+            .connection_center_venue_card_nodes()
+            .expect("connection center venue cards");
+        let kalshi_card = venue_cards[VenueId::Kalshi as usize];
+        let creds_btn = {
+            let win = h.headless.window(h.win_id).expect("win");
+            dom_nodes(win)
+                .into_iter()
+                .find(|n| {
+                    n.visible
+                        && is_descendant(win, n.id, kalshi_card)
+                        && n.a11y_role == Some(accesskit::Role::Button)
+                })
+                .expect("kalshi configure credentials button in connection center")
+                .id
+        };
+        h.click_node(creds_btn);
+        for _ in 0..6 {
+            h.step_ms(16.0);
+        }
     };
-    h.click_node(creds_btn);
-    for _ in 0..6 {
-        h.step_ms(16.0);
-    }
+
+    open_kalshi_creds_via_connection_center(&mut h);
     assert!(h.shell.kalshi_credentials_modal().is_open());
     assert!(h.shell.kalshi_credentials_modal().auto_connect_on_save());
-    assert!(h.shell.selector_modal().is_open());
-    assert_eq!(
-        h.headless
-            .window(h.win_id)
-            .expect("win")
-            .open_overlay_count(),
-        2
-    );
+    assert!(!h.shell.statusbar().connection_popover_open());
 
     assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
     for _ in 0..12 {
         h.step_ms(16.0);
     }
     assert!(!h.shell.kalshi_credentials_modal().is_open());
-    assert!(h.shell.selector_modal().is_open());
-    {
-        let win = h.headless.window(h.win_id).expect("win");
-        let focused = win
-            .focused_node()
-            .expect("focus restored to PredictionSelector after dismissing Kalshi modal");
-        assert!(is_descendant(win, focused, modal0));
-    }
 
-    let creds_btn_2 = {
-        let win = h.headless.window(h.win_id).expect("win");
-        let label = h
-            .shell
-            .host()
-            .language
-            .translate()
-            .text("shell.selector.configure_credentials");
-        find_visible_button_by_text(win, modal0, label.as_str())
-            .expect("kalshi configure credentials btn 2")
-    };
-    h.click_node(creds_btn_2);
-    for _ in 0..6 {
-        h.step_ms(16.0);
-    }
+    open_kalshi_creds_via_connection_center(&mut h);
     assert!(h.shell.kalshi_credentials_modal().is_open());
 
     let (key_id_node, rsa_node, import_btn, save_btn, banner_node) = {
@@ -3192,10 +2486,6 @@ fn kalshi_credentials_modal_and_selector() {
                 .services()
                 .venue_directory
                 .is_loaded(VenueId::Kalshi)
-            && h.shell
-                .selector_modal()
-                .prediction()
-                .is_some_and(|p| p.is_active_venue_loaded() && p.cards().len() == 2)
     });
     for _ in 0..6 {
         h.step_ms(16.0);
@@ -3233,31 +2523,6 @@ fn kalshi_credentials_modal_and_selector() {
         assert_eq!(stored_key_id.as_str(), "kalshi-test-key-id");
         assert_eq!(stored_pem.as_str(), valid_pem.as_str());
     });
-
-    let modal_after = h
-        .shell
-        .selector_modal()
-        .prediction()
-        .expect("pred")
-        .mounted_modal()
-        .expect("modal after");
-    assert_eq!(
-        modal_after, modal0,
-        "Kalshi connect must transition PredictionSelector in-place from credential card to event cards"
-    );
-
-    h.shell
-        .selector_modal_mut()
-        .prediction_mut()
-        .expect("pred")
-        .select_event(kalshi_ev_ref);
-    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
-    h.step_ms(16.0);
-    assert!(!h.shell.selector_modal().is_open());
-    assert_eq!(
-        picked.lock().as_ref().map(|s| s.listing.symbol.as_str()),
-        Some("KXFED-26JUL")
-    );
 
     h.shell
         .settings_modal_mut()

@@ -492,8 +492,6 @@ error:
   prediction_market:
     no_markets: 该预测事件没有可交易市场
     timeout: 预测请求在 %{seconds} 秒后超时
-  prediction_selector:
-    interrupted: 预测事件读取任务异常终止
 instrument_selector:
   empty: 暂无可用交易品种
   filter_placeholder: 筛选交易对
@@ -1564,6 +1562,13 @@ widget:
     taker_pressure: 主动买卖成交占比
     whale_badge: 大单
   prediction_market:
+    ai:
+      no_content: 暂无可翻译内容
+      original_badge: 原文
+      toast_failed: 翻译失败，请稍后重试。
+      toast_model_unset: 请先在 设置 > AI > 翻译 中选择翻译模型。
+      toast_unavailable: 当前版本不支持本地 AI 翻译。
+      translated_badge: 译文
     ai_error: 翻译失败
     ai_model_unset: 请先在设置 > AI 中选择翻译模型
     ai_show_original: 原文
@@ -1578,7 +1583,23 @@ widget:
     binary_no: 否
     binary_yes: 是
     book:
+      depth_2pp: ±2pp 深度
+      grouping: 步进聚合
+      grouping_tooltip: 按最小变动价位的倍数聚合盘口档位
+      hover_avg_price: 成交均价
+      hover_cum_notional: 累计金额
+      hover_cum_qty: 累计数量
+      hover_slippage: 预估滑点
+      last: 最新
+      mid: 中间价
+      project_price: 图表投影价位
+      slippage_1k: $1k
+      slippage_25k: $25k
+      slippage_5k: $5k
+      slippage_label: 冲击滑点
+      slippage_unfillable: 深度不足
       spread: '价差: %{spread}'
+      wide_spread_warning: '点差过宽（%{spread}）'
     book_all: 买卖盘
     book_asks: 卖盘
     book_bids: 买盘
@@ -1590,6 +1611,33 @@ widget:
     book_slippage: 滑点
     book_total: 累计
     book_vwap: 均价
+    chart:
+      ask_guide: 卖一
+      bid_guide: 买一
+      candles: K线
+      dist_24h_ago: 24h 前
+      dist_cdf: 累积分布
+      dist_empty: 档位不足，无法生成隐含分布
+      dist_ev: 期望值 (EV)
+      dist_ev_short: 期望
+      dist_p25: 25% 分位
+      dist_p50: 中位数
+      dist_p75: 75% 分位
+      dist_pdf: 概率密度
+      dist_today: 当前
+      future_dimming: 未来区间暗化
+      headline_last_trade: 最新成交
+      headline_midpoint: 中间价
+      headline_wide_spread_note: 点差较宽 · 显示最新成交
+      mode_distribution: 隐含分布
+      mode_label: 图表模式
+      mode_trend: 走势
+      more_options: 更多
+      ruler_annualized: 年化
+      ruler_delta: '变动 %{delta}'
+      ruler_duration: 跨度
+      ruler_esc_hint: 按 Esc 退出
+      volume_bars: 成交量柱
     chart_options: 图表选项
     condition_id: 条件 ID
     countdown_ended: 已截止
@@ -1605,6 +1653,10 @@ widget:
       hover: '%{month}%{day}日 %{time}'
       month_year: '%{year}年%{month}'
       pm: 下午
+    depth:
+      ask_2pp: 卖盘 +2pp
+      bid_2pp: 买盘 -2pp
+      empty: 暂无深度数据
     depth_avg_price: 平均价格
     depth_cumulative: 累计深度
     depth_shares: 份额
@@ -1635,17 +1687,45 @@ widget:
     no_outcomes: 该事件暂无可交易结果
     no_rules: 暂无结算规则说明。
     no_series_data: 暂无概率历史数据
+    oracle:
+      active: 交易中
+      banner_closing_soon: '距封盘仅剩 %{time}'
+      banner_disputed: 预言机结算结果存在争议，最终结算已延后
+      banner_proposed: 预言机已提交结算提案，正在等待争议期结束
+      banner_resolved: '市场已结算：%{outcome}'
+      banner_resolved_generic: 该市场已完成结算
+      closing_soon: 即将封盘
+      disputed: 争议中
+      proposed: 结算提案
+      resolved: 已结算
+    outcomes:
+      apy: 年化
+      open_interest: 持仓
+      pinned_count: '已绘制 %{count}/6'
+      spread: 点差
     outcomes_bind: 在副面板查看
     outcomes_change: 24h 变化
     outcomes_drilldown: 查看 Yes/No
     outcomes_liquidity: 流动性
-    outcomes_max_curves_notice: 图表最多同时显示 12 条结果曲线
+    outcomes_max_curves_notice: 图表最多同时显示 6 条结果曲线
     outcomes_name: 结果
     outcomes_prob: 概率
     outcomes_status: 状态
     outcomes_volume: 成交量
     overround_sum: 概率和 Σ
     overround_tooltip: 互斥结果隐含概率之和（100% 表示理论无溢价）。
+    quant:
+      binary_risk_cue: 二元结算风险：若结果未达成，本金将全部归零
+      implied_apy: 隐含年化
+      implied_apy_short: 年化
+      implied_apy_tooltip: 按到期结算为 100% 折算的零息债券隐含年化收益
+      implied_apy_value: '年化 %{apy}'
+      open_interest: 未平仓持仓
+      open_interest_short: 持仓
+      overround_value: 'Σ %{sum}'
+      vig_normalize: 去水归一 (100%)
+      vig_normalized_badge: 已归一
+      vig_tooltip: 剔除平台溢价，将互斥结果隐含概率归一化至 100%
     range:
       all: ALL
       day_1: 1D
@@ -1658,14 +1738,64 @@ widget:
     resolution_source: 结算来源
     resolved_outcome: 结算结果
     retry: 重试
+    rules:
+      close_time: 交易截止
+      copied: 已复制
+      copy_id: 复制 ID
+      event_section: 事件规则
+      expiry_time: 结算到期
+      independent_markets: 独立市场
+      market_section: 当前市场规则
+      mutually_exclusive: 互斥多选
+      open_external: '在 %{venue} 打开'
+      open_external_generic: 打开外部页面
+      tick_size: 最小价差
     rules_button: 规则
     rules_title: 市场规则与详情
     scale_auto: 自动
     scale_full: 0–100%
     scale_label: 纵轴刻度
     scale_logit: Logit
+    scanner:
+      all_categories: 全部分类
+      all_disconnected_hint: 连接 Polymarket、Kalshi 或 Hyperliquid 以浏览实时预测事件。
+      all_disconnected_title: 暂无已连接的预测市场平台
+      all_venues: 全部平台
+      auto_refresh_countdown: '%{seconds} 秒后自动刷新'
+      back_to_scanner: 市场扫描
+      change_24h: 24h
+      configure_credentials: 配置凭据
+      connect_venue: '连接 %{venue}'
+      connecting_venue: '正在连接 %{venue}…'
+      disconnected_hint: '连接 %{venue} 以浏览预测事件。'
+      empty: 暂无匹配的预测事件
+      error: 加载预测事件失败
+      events_count: '%{count} 个事件'
+      expires_in: '%{time} 截止'
+      implied_apy: 年化
+      kalshi_credentials_hint: 连接 Kalshi 前需要先配置 API 凭据。
+      loading: 正在加载预测事件…
+      more_markets: '还有 %{count} 个市场'
+      more_options: '还有 %{count} 个'
+      network_settings: 代理设置
+      open_interest: 持仓
+      open_monitor: 查看详情
+      refresh: 刷新
+      refresh_tooltip: 立即刷新
+      search_placeholder: 搜索预测事件…
+      sort_change_24h: 24h 涨跌幅
+      sort_end_time: 即将到期
+      sort_implied_apy: 隐含年化
+      sort_label: 排序
+      sort_liquidity: 流动性
+      sort_open_interest: 持仓量
+      sort_spread: 点差
+      sort_volume_24h: 24h 成交量
+      spread: 点差
+      title: 预测市场扫描
+      updated_just_now: 刚刚更新
     select_event: 选择预测事件
-    select_event_prompt: <p align="center">请选择一个预测事件</p>
+    select_event_prompt: 请选择一个预测事件
     select_market: 选择市场
     select_market_group: 选择市场分类
     series_load_failed: 加载概率历史失败
@@ -1678,8 +1808,16 @@ widget:
     tab_book: 订单簿
     tab_depth: 深度图
     tab_outcomes: 全部结果
+    tab_rules: 规则
     tab_trades: 成交
     timeframe: 预测市场时间范围
+    trades:
+      all: 全部
+      buy_flow: '买 %{pct}'
+      sell_flow: '卖 %{pct}'
+      stream_paused: 成交推送已暂停
+      whale_threshold: 大单阈值
+      whale_threshold_tooltip: 标记为大单并触发提示音的最小成交额
     trades_buy: 买入
     trades_empty: 暂无近期成交
     trades_min_filter: 最小金额
@@ -2458,6 +2596,7 @@ settings_ui:
     title: AI
     translation:
       title: 翻译
+      unavailable: 当前版本不支持本地翻译
   appearance:
     language: 语言
     language_description: 选择显示的语言
@@ -2626,22 +2765,6 @@ venue:
   longbridge: 长桥
   okx: 欧易
   polymarket: Polymarket
-
-prediction_selector:
-  all: 全部
-  more_markets: 还有 %{count} 个市场
-  more_options: 还有 %{count} 个
-  next: 下一页
-  no_matching_events: 暂无相关事件
-  page: 第 %{page} 页
-  previous: 上一页
-  search_placeholder: 搜索预测事件
-  translate: 翻译
-  translate_tooltip_model_unset: 请先在设置-AI-翻译中配置使用的模型
-  translate_tooltip_no_content: 没有可翻译的内容
-  translate_tooltip_page_loading: 等待页面加载完成
-  translate_tooltip_unavailable: 当前版本不支持本地翻译
-  translating: 翻译中…
 
 shell:
   command_input:
@@ -2814,15 +2937,10 @@ shell:
     filter_placeholder: 搜索标的代码或名称…
     network_settings: 代理设置
     no_instruments: 没有匹配的标的
-    prediction_scope_all: 全部市场
-    prediction_title: 选择预测事件
     route_direct: 直连
     route_system: 系统代理
     scopes: 市场范围
-    search_events_placeholder: 搜索预测事件...
     trading_title: 选择交易标的
-    translate_events: 翻译
-    translating_events: 翻译中...
   updater:
     new_version_button: "有新版本：v%{version}"
     update_now: 下载并更新

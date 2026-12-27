@@ -390,8 +390,7 @@ impl ShellApp {
         let kytrix_popover = KytrixPopover::new();
         let mut settings_modal = SettingsModal::new();
         settings_modal.set_dispatcher(host.dispatcher.clone());
-        let mut selector_modal = InstrumentSelectorModal::new();
-        selector_modal.set_dispatcher(host.dispatcher.clone());
+        let selector_modal = InstrumentSelectorModal::new();
         let mut credentials_modal = LongbridgeCredentialsModal::new();
         credentials_modal.set_dispatcher(host.dispatcher.clone());
         let mut kalshi_credentials_modal = KalshiCredentialsModal::new();
@@ -895,7 +894,7 @@ impl ShellApp {
         &mut self,
         window: &mut Window,
         reactive: &mut ReactiveRuntime,
-        dt_s: f64,
+        _dt_s: f64,
     ) -> bool {
         self.host.dispatcher.run_pending();
         if self.recovery_dismiss_requested.replace(false) {
@@ -1423,7 +1422,7 @@ impl ShellApp {
         self.auth_login.sync(window, &theme, &tr_now);
 
         self.selector_modal
-            .tick(window, &theme, &self.services, &tr_now, dt_s);
+            .tick(window, &theme, &self.services, &tr_now);
         for req in self.selector_modal.drain_shell_requests() {
             match req {
                 SelectorShellRequest::ConnectVenue(venue) => {

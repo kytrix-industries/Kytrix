@@ -8,100 +8,27 @@ use config::{
     schema::NetworkSettings,
 };
 use i18n::{locale::Locale, translate::Translate};
-use market_model::{
-    error::VenueLoadState,
-    instrument::InstrumentKind,
-    venue::{CapabilityId, VenueId},
-};
-use smol_str::SmolStr;
+use market_model::{error::VenueLoadState, venue::VenueId};
 use tokio::sync::watch;
 use ui::{
     app::Window,
     event::KeyCode,
     interaction::PopupId,
     math::LogicalSize,
-    runtime::types::Dispatcher,
     theme::{Theme, ThemeConfig},
 };
-use widget::{
-    descriptor::InstrumentKindFilter,
-    services::{InstrumentPickedCallback, InstrumentPickerRequest, PickerHandle},
-};
+use widget::services::{InstrumentPickedCallback, InstrumentPickerRequest, PickerHandle};
 
 use crate::{
-    app::{ai_runtime::AiModelRuntimeState, services::ShellServices},
+    app::services::ShellServices,
     selector::{
-        prediction::PredictionSelector,
         trading::{TradingSelector, snapshot_venue_states},
         venue_connect::SelectorShellRequest,
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum SelectorKind {
-    Trading,
-    Prediction,
-}
-
-enum ActiveSelector {
-    Trading(Box<TradingSelector>),
-    Prediction(Box<PredictionSelector>),
-}
-
-impl ActiveSelector {
-    fn kind(&self) -> SelectorKind {
-        match self {
-            Self::Trading(_) => SelectorKind::Trading,
-            Self::Prediction(_) => SelectorKind::Prediction,
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Trading(sel) => sel.is_closed(),
-            Self::Prediction(sel) => sel.is_closed(),
-        }
-    }
-
-    fn is_dirty(&self) -> bool {
-        match self {
-            Self::Trading(sel) => sel.is_dirty(),
-            Self::Prediction(sel) => sel.is_dirty(),
-        }
-    }
-
-    fn mounted_overlay(&self) -> Option<PopupId> {
-        match self {
-            Self::Trading(sel) => sel.mounted_overlay(),
-            Self::Prediction(sel) => sel.mounted_overlay(),
-        }
-    }
-
-    fn drain_shell_requests(&mut self) -> Vec<SelectorShellRequest> {
-        match self {
-            Self::Trading(sel) => sel.drain_shell_requests(),
-            Self::Prediction(sel) => sel.drain_shell_requests(),
-        }
-    }
-
-    fn cancel(&mut self) {
-        match self {
-            Self::Trading(sel) => sel.cancel(),
-            Self::Prediction(sel) => sel.cancel(),
-        }
-    }
-
-    fn unmount_animated(&mut self, window: &mut Window, theme: &Theme) {
-        match self {
-            Self::Trading(sel) => sel.unmount_animated(window, theme),
-            Self::Prediction(sel) => sel.unmount_animated(window, theme),
-        }
-    }
-}
-
 pub struct InstrumentSelectorModal {
-    active: Option<ActiveSelector>,
-    dispatcher: Option<Dispatcher>,
+    active: Option<Box<TradingSelector>>,
     generation: u64,
     active_generation: Arc<AtomicU64>,
     pending_unmount: Vec<PopupId>,
@@ -110,7 +37,6 @@ pub struct InstrumentSelectorModal {
     venues_cfg_rx: Option<watch::Receiver<Arc<VenuesSnapshot>>>,
     catalog_gen_rx: Option<watch::Receiver<u64>>,
     network_rx: Option<watch::Receiver<Arc<NetworkSnapshot>>>,
-    ai_state_rx: Option<watch::Receiver<AiModelRuntimeState>>,
     last_catalog_gen: u64,
     last_venue_states: [(VenueLoadState, bool); VenueId::ALL.len()],
     last_network: Option<NetworkSettings>,
@@ -118,7 +44,6 @@ pub struct InstrumentSelectorModal {
     last_locale: Option<Locale>,
     last_theme_config: Option<ThemeConfig>,
     last_viewport: LogicalSize,
-    last_ai_model_id: Option<SmolStr>,
 }
 
 impl Default for InstrumentSelectorModal {
@@ -131,7 +56,6 @@ impl InstrumentSelectorModal {
     pub fn new() -> Self {
         Self {
             active: None,
-            dispatcher: None,
             generation: 0,
             active_generation: Arc::new(AtomicU64::new(0)),
             pending_unmount: Vec::new(),
@@ -140,7 +64,6 @@ impl InstrumentSelectorModal {
             venues_cfg_rx: None,
             catalog_gen_rx: None,
             network_rx: None,
-            ai_state_rx: None,
             last_catalog_gen: 0,
             last_venue_states: std::array::from_fn(|_| (VenueLoadState::Unloaded, false)),
             last_network: None,
@@ -148,14 +71,6 @@ impl InstrumentSelectorModal {
             last_locale: None,
             last_theme_config: None,
             last_viewport: LogicalSize::ZERO,
-            last_ai_model_id: None,
-        }
-    }
-
-    pub fn set_dispatcher(&mut self, dispatcher: Dispatcher) {
-        self.dispatcher = Some(dispatcher.clone());
-        if let Some(ActiveSelector::Prediction(sel)) = self.active.as_mut() {
-            sel.set_dispatcher(dispatcher);
         }
     }
 
@@ -179,14 +94,11 @@ impl InstrumentSelectorModal {
         let _ = catalog_gen_rx.borrow_and_update();
         let mut network_rx = services.config.subscribe_network();
         let net_snap = network_rx.borrow_and_update().clone();
-        let mut ai_state_rx = services.ai_translator.subscribe();
-        let _ = ai_state_rx.borrow_and_update();
 
         self.venue_states_rx = Some(venue_states_rx);
         self.venues_cfg_rx = Some(venues_cfg_rx);
         self.catalog_gen_rx = Some(catalog_gen_rx);
         self.network_rx = Some(network_rx);
-        self.ai_state_rx = Some(ai_state_rx);
 
         let venue_states = snapshot_venue_states(services.venue_directory.as_ref());
         let catalog = services.catalog.snapshot();
@@ -196,29 +108,16 @@ impl InstrumentSelectorModal {
         self.last_network = Some(network.clone());
         self.last_network_gen = net_snap.generation;
         self.last_locale = Some(tr.locale());
-        self.last_ai_model_id = services.ai_translator.loaded_model_id();
 
-        let selector = match selector_kind_for(&request) {
-            SelectorKind::Prediction => {
-                let mut pred = PredictionSelector::new(request, services, callback);
-                if let Some(disp) = &self.dispatcher {
-                    pred.set_dispatcher(disp.clone());
-                }
-                ActiveSelector::Prediction(Box::new(pred))
-            }
-            SelectorKind::Trading => {
-                ActiveSelector::Trading(Box::new(TradingSelector::new_with_states(
-                    request,
-                    catalog,
-                    Arc::clone(&services.venue_directory),
-                    venue_states,
-                    network,
-                    tr.clone(),
-                    callback,
-                )))
-            }
-        };
-        self.active = Some(selector);
+        self.active = Some(Box::new(TradingSelector::new_with_states(
+            request,
+            catalog,
+            Arc::clone(&services.venue_directory),
+            venue_states,
+            network,
+            tr.clone(),
+            callback,
+        )));
 
         let active_gen = Arc::clone(&self.active_generation);
         PickerHandle::new(move || {
@@ -232,20 +131,12 @@ impl InstrumentSelectorModal {
             && self.generation != 0
     }
 
-    pub fn kind(&self) -> Option<SelectorKind> {
-        if !self.is_open() {
-            return None;
-        }
-        self.active.as_ref().map(ActiveSelector::kind)
-    }
-
     pub fn close(&mut self) {
         self.active_generation.store(0, Ordering::Release);
         self.venue_states_rx = None;
         self.venues_cfg_rx = None;
         self.catalog_gen_rx = None;
         self.network_rx = None;
-        self.ai_state_rx = None;
         if let Some(mut active) = self.active.take() {
             self.pending_shell_requests
                 .extend(active.drain_shell_requests());
@@ -267,11 +158,10 @@ impl InstrumentSelectorModal {
     pub fn handle_key(&mut self, code: KeyCode) -> bool {
         self.reconcile_closed();
         let handled = match self.active.as_mut() {
-            Some(ActiveSelector::Trading(sel)) => sel.handle_key(code),
-            Some(ActiveSelector::Prediction(sel)) => sel.handle_key(code),
+            Some(sel) => sel.handle_key(code),
             None => false,
         };
-        if self.active.as_ref().is_some_and(ActiveSelector::is_closed) {
+        if self.active.as_ref().is_some_and(|sel| sel.is_closed()) {
             self.close();
         }
         handled
@@ -283,7 +173,6 @@ impl InstrumentSelectorModal {
         theme: &Arc<Theme>,
         services: &ShellServices,
         tr: &Translate,
-        dt_s: f64,
     ) {
         self.flush_pending_unmounts(window);
         self.reconcile_closed();
@@ -333,28 +222,13 @@ impl InstrumentSelectorModal {
             }
         }
 
-        let ai_rx_changed = self
-            .ai_state_rx
-            .as_mut()
-            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
-        let mut ai_model_changed = false;
-        if ai_rx_changed && let Some(rx) = &mut self.ai_state_rx {
-            let _ = rx.borrow_and_update();
-            let next_ai_model = services.ai_translator.loaded_model_id();
-            if next_ai_model != self.last_ai_model_id {
-                self.last_ai_model_id = next_ai_model;
-                ai_model_changed = true;
-            }
-        }
-
         let locale = tr.locale();
         let theme_cfg = theme.config;
         let viewport = window.viewport();
 
         let mut needs_rebuild = self.last_locale != Some(locale)
             || self.last_theme_config != Some(theme_cfg)
-            || self.last_viewport != viewport
-            || ai_model_changed;
+            || self.last_viewport != viewport;
 
         if venue_states_changed || venues_cfg_changed || catalog_rx_changed || network_changed {
             let venue_states = if venue_states_changed || venues_cfg_changed {
@@ -377,38 +251,22 @@ impl InstrumentSelectorModal {
             {
                 self.last_catalog_gen = catalog_gen;
                 self.last_venue_states = venue_states.clone();
-                match self.active.as_mut() {
-                    Some(ActiveSelector::Trading(sel)) => {
-                        sel.sync_venue_states_with_snapshot(catalog, venue_states, network);
-                    }
-                    Some(ActiveSelector::Prediction(sel)) => {
-                        sel.sync_venue_states_with_snapshot(services, venue_states, network);
-                    }
-                    None => {}
+                if let Some(sel) = self.active.as_mut() {
+                    sel.sync_venue_states_with_snapshot(catalog, venue_states, network);
                 }
                 needs_rebuild = true;
             }
         }
 
-        match self.active.as_mut() {
-            Some(ActiveSelector::Trading(sel)) => {
-                if sel.drain_ui_actions() {
-                    needs_rebuild = true;
-                }
-                self.pending_shell_requests
-                    .extend(sel.drain_shell_requests());
+        if let Some(sel) = self.active.as_mut() {
+            if sel.drain_ui_actions() {
+                needs_rebuild = true;
             }
-            Some(ActiveSelector::Prediction(sel)) => {
-                if sel.tick(services, tr, dt_s) {
-                    needs_rebuild = true;
-                }
-                self.pending_shell_requests
-                    .extend(sel.drain_shell_requests());
-            }
-            None => {}
+            self.pending_shell_requests
+                .extend(sel.drain_shell_requests());
         }
 
-        if self.active.as_ref().is_some_and(ActiveSelector::is_closed) {
+        if self.active.as_ref().is_some_and(|sel| sel.is_closed()) {
             if let Some(mut active) = self.active.take() {
                 self.pending_shell_requests
                     .extend(active.drain_shell_requests());
@@ -418,23 +276,16 @@ impl InstrumentSelectorModal {
             self.venues_cfg_rx = None;
             self.catalog_gen_rx = None;
             self.network_rx = None;
-            self.ai_state_rx = None;
             self.active_generation.store(0, Ordering::Release);
             return;
         }
 
-        if needs_rebuild || self.active.as_ref().is_some_and(ActiveSelector::is_dirty) {
-            self.rebuild(window, theme, services, tr);
+        if needs_rebuild || self.active.as_ref().is_some_and(|sel| sel.is_dirty()) {
+            self.rebuild(window, theme, tr);
         }
     }
 
-    pub fn rebuild(
-        &mut self,
-        window: &mut Window,
-        theme: &Arc<Theme>,
-        services: &ShellServices,
-        tr: &Translate,
-    ) {
+    pub fn rebuild(&mut self, window: &mut Window, theme: &Arc<Theme>, tr: &Translate) {
         self.flush_pending_unmounts(window);
         self.reconcile_closed();
         self.flush_pending_unmounts(window);
@@ -443,10 +294,8 @@ impl InstrumentSelectorModal {
         self.last_theme_config = Some(theme.config);
         self.last_viewport = window.viewport();
 
-        match self.active.as_mut() {
-            Some(ActiveSelector::Trading(sel)) => sel.rebuild(window, theme, tr),
-            Some(ActiveSelector::Prediction(sel)) => sel.rebuild(window, theme, services, tr),
-            None => {}
+        if let Some(sel) = self.active.as_mut() {
+            sel.rebuild(window, theme, tr);
         }
     }
 
@@ -454,36 +303,12 @@ impl InstrumentSelectorModal {
         if !self.is_open() {
             return None;
         }
-        match self.active.as_ref() {
-            Some(ActiveSelector::Trading(sel)) => Some(sel),
-            _ => None,
-        }
+        self.active.as_deref()
     }
 
     pub fn trading_mut(&mut self) -> Option<&mut TradingSelector> {
         self.reconcile_closed();
-        match self.active.as_mut() {
-            Some(ActiveSelector::Trading(sel)) => Some(sel),
-            _ => None,
-        }
-    }
-
-    pub fn prediction(&self) -> Option<&PredictionSelector> {
-        if !self.is_open() {
-            return None;
-        }
-        match self.active.as_ref() {
-            Some(ActiveSelector::Prediction(sel)) => Some(sel),
-            _ => None,
-        }
-    }
-
-    pub fn prediction_mut(&mut self) -> Option<&mut PredictionSelector> {
-        self.reconcile_closed();
-        match self.active.as_mut() {
-            Some(ActiveSelector::Prediction(sel)) => Some(sel),
-            _ => None,
-        }
+        self.active.as_deref_mut()
     }
 
     fn reconcile_closed(&mut self) {
@@ -492,7 +317,7 @@ impl InstrumentSelectorModal {
         }
         let handle_dropped = self.generation != 0
             && self.active_generation.load(Ordering::Acquire) != self.generation;
-        let closed = self.active.as_ref().is_some_and(ActiveSelector::is_closed);
+        let closed = self.active.as_ref().is_some_and(|sel| sel.is_closed());
         if handle_dropped || closed {
             self.close();
         }
@@ -502,15 +327,5 @@ impl InstrumentSelectorModal {
         for pid in self.pending_unmount.drain(..) {
             let _ = window.dismiss_overlay(pid);
         }
-    }
-}
-
-pub fn selector_kind_for(request: &InstrumentPickerRequest) -> SelectorKind {
-    if request.capability.required_capability == CapabilityId::PredictionEvents
-        || request.capability.kind_filter == InstrumentKindFilter::Kind(InstrumentKind::Outcome)
-    {
-        SelectorKind::Prediction
-    } else {
-        SelectorKind::Trading
     }
 }

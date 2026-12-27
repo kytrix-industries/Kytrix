@@ -121,7 +121,7 @@ All dialogs and modals across `crates/kytrix`, `crates/widget`, and `crates/widg
 | --- | --- | --- |
 | `ModalPreset::Confirm` | `400px` | Destructive confirmations, workspace recovery, reset prompts (`ConfirmDialog`) |
 | `ModalPreset::Form` | `520px – 640px` | Wallet import/send, alert creation, updater progress, single-panel edit forms, stacked `LongbridgeCredentialsModal` (`520px` via `OverlayPortal`) |
-| `ModalPreset::SplitPicker` | `760px – 960px` | Settings modal, unified `TradingSelector` (`760px`) & `PredictionSelector` (`960px`) with in-place venue connect cards, candlestick indicator/layout picker |
+| `ModalPreset::SplitPicker` | `760px – 960px` | Settings modal, unified `TradingSelector` (`760px`) with in-place venue connect cards, candlestick indicator/layout picker |
 
 ### Mandatory `ModalShell` Anatomy
 

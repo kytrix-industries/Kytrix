@@ -892,7 +892,7 @@ pub(super) fn mount_ai_models(
         0
     } else {
         AlertBanner::new(
-            tr.text("prediction_selector.translate_tooltip_unavailable"),
+            tr.text("settings_ui.ai.translation.unavailable"),
             AlertTone::Info,
         )
         .mount(ui, parent);
