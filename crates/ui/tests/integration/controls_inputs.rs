@@ -1868,6 +1868,11 @@ fn button_tone_success_visuals_motion_and_new_icon_variants() {
         IconName::BrandTelegram,
         IconName::BrandDiscord,
         IconName::BrandX,
+        IconName::ArrowUUpLeft,
+        IconName::SquareHalfFill,
+        IconName::SquareHalfBottomFill,
+        IconName::SquareSplitHorizontalFill,
+        IconName::SquareSplitVerticalFill,
     ];
     for icon in new_icons {
         assert_eq!(IconName::from_resource_id(icon.resource_id()), Some(icon));
@@ -2599,4 +2604,89 @@ fn button_inline_label_tabular_zero_layout_fast_path_and_pane_footer_centering()
     }
     let nontab_tick = app.step_window(wid, 16.0).expect("nontab 59s -> 58s");
     assert!(nontab_tick.did_layout);
+}
+
+#[test]
+fn switch_re_enable_and_setting_row_disabled_tooltip() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "switch-setting-row-tip",
+            LogicalSize::new(px(480.0), px(240.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let toggles = Rc::new(Cell::new(0u32));
+    let tip_text = "Area fill is only available for single-outcome line charts";
+    let (row, mut sw) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(12.0))),
+        );
+        let t = Rc::clone(&toggles);
+        let (row, sw) = SettingRow::new("Area Fill").mount_with(&mut ctx, root, |ctx, slot| {
+            Switch::new(false)
+                .disabled(true)
+                .mount_with(ctx, slot, move || t.set(t.get() + 1))
+        });
+        ctx.window.set_tooltip(row, Some(tip_text.into()));
+        (row, sw)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let sw_center = {
+        let w = app.window_mut(wid).expect("w");
+        assert!(sw.disabled());
+        assert!(!sw.set_disabled(w, true, &theme));
+        w.node_rect(sw.root()).expect("sw rect").center()
+    };
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: sw_center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = app.step_window(wid, 16.0).expect("hover start");
+    let _ = app.step_window(wid, 500.0).expect("tooltip delay");
+    {
+        let w = app.window(wid).expect("w");
+        let (anchor, _) = w
+            .active_tooltip()
+            .expect("setting row tooltip shown over disabled switch");
+        assert_eq!(anchor, row);
+        let tip_lbl = w.active_tooltip_label().expect("tip label");
+        assert_eq!(w.text(tip_lbl), Some(tip_text));
+    }
+
+    app.click(wid, sw_center.x.0, sw_center.y.0);
+    let _ = app.step_window(wid, 16.0).expect("disabled click ignored");
+    assert_eq!(toggles.get(), 0);
+    assert!(!sw.checked());
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(sw.set_disabled(w, false, &theme));
+        assert!(!sw.set_disabled(w, false, &theme));
+        assert!(!sw.disabled());
+        w.set_tooltip(row, None);
+    }
+    let _ = app.step_window(wid, 16.0).expect("re-enabled");
+    app.click(wid, sw_center.x.0, sw_center.y.0);
+    let _ = app.step_window(wid, 16.0).expect("click re-enabled");
+    assert_eq!(toggles.get(), 1);
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(sw.set_checked(w, true, &theme));
+        assert!(sw.set_disabled(w, true, &theme));
+        assert!(sw.set_disabled(w, false, &theme));
+        w.remove_node(sw.root());
+        assert!(!sw.set_disabled(w, true, &theme));
+    }
 }

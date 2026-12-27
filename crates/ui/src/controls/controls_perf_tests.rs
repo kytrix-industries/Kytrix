@@ -686,3 +686,89 @@ fn checkbox_and_radio_group_paint_only_opacity_zero_layout() {
         assert!(!out.did_layout);
     }
 }
+
+#[test]
+fn select_dynamic_trigger_icon_and_fill_width_zero_churn_invariants() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "select-dyn-fill-perf",
+            LogicalSize::new(px(640.0), px(240.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let venue_opts = vec![
+        SelectOption::new("all", "All Venues"),
+        SelectOption::new("poly", "Polymarket").icon(IconName::BrandPolymarket),
+        SelectOption::new("kalshi", "Kalshi").icon(IconName::BrandKalshi),
+    ];
+    let cat_opts = vec![
+        SelectOption::new("all", "All Categories"),
+        SelectOption::new("pol", "Politics & Elections"),
+        SelectOption::new("cry", "Crypto"),
+    ];
+
+    let (mut venue_sel, mut fill_sel) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .row()
+                .width(px(560.0))
+                .gap(px(8.0), px(0.0)),
+        );
+        let venue_sel = Select::new(venue_opts, Some(0))
+            .size(ControlSize::Xs)
+            .width(px(160.0))
+            .animate_enter(false)
+            .mount(&mut ctx, root);
+        let fill_sel = Select::new(cat_opts, Some(0))
+            .size(ControlSize::Xs)
+            .fit_content(true)
+            .fill_width(true)
+            .animate_enter(false)
+            .mount(&mut ctx, root);
+        (venue_sel, fill_sel)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+    let base_nodes = app.window(wid).expect("w").live_node_count();
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(venue_sel.set_selected(w, Some(1), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("none to some");
+    assert_eq!(app.window(wid).expect("w").live_node_count(), base_nodes);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(venue_sel.set_selected(w, Some(2), &theme));
+    }
+    let swap_out = app.step_window(wid, 16.0).expect("some to some");
+    assert!(!swap_out.did_layout);
+    assert!(swap_out.did_paint);
+    assert_eq!(app.window(wid).expect("w").live_node_count(), base_nodes);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(venue_sel.set_selected(w, Some(0), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("some to none");
+    assert_eq!(app.window(wid).expect("w").live_node_count(), base_nodes);
+
+    for next in [Some(1), Some(2), Some(0)] {
+        {
+            let w = app.window_mut(wid).expect("w");
+            assert!(fill_sel.set_selected(w, next, &theme));
+        }
+        let out = app.step_window(wid, 16.0).expect("fill select switch");
+        assert!(!out.did_layout);
+        assert!(out.did_paint);
+        assert_eq!(app.window(wid).expect("w").live_node_count(), base_nodes);
+    }
+}

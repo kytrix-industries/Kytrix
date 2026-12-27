@@ -305,6 +305,56 @@ fn sync_trigger_chevron(
     );
 }
 
+fn trigger_label_color(theme: &Theme, has_selection: bool, open: bool, ghost: bool) -> Color {
+    let p = theme.palette;
+    if open {
+        p.accent
+    } else if has_selection {
+        if ghost {
+            p.text_secondary
+        } else {
+            p.text_primary
+        }
+    } else {
+        p.text_muted
+    }
+}
+
+fn resolve_select_trigger_icon(
+    options: &[SelectOption],
+    selected: Option<usize>,
+    leading_icon: Option<IconName>,
+    icon_only_trigger: bool,
+) -> Option<(IconName, bool)> {
+    if let Some(ic) = selected.and_then(|i| options.get(i)).and_then(|o| o.icon) {
+        return Some((ic, true));
+    }
+    if let Some(ic) = leading_icon {
+        return Some((ic, false));
+    }
+    if icon_only_trigger {
+        return Some((IconName::Activity, false));
+    }
+    None
+}
+
+fn select_trigger_icon_tint(
+    theme: &Theme,
+    from_option: bool,
+    has_selection: bool,
+    icon_only_trigger: bool,
+    open: bool,
+    ghost: bool,
+) -> Color {
+    if open {
+        theme.palette.accent
+    } else if from_option || icon_only_trigger {
+        trigger_label_color(theme, has_selection, false, ghost)
+    } else {
+        theme.palette.text_muted
+    }
+}
+
 fn sync_trigger_label_tint(
     window: &mut Window,
     label_node: Option<NodeId>,
@@ -316,17 +366,7 @@ fn sync_trigger_label_tint(
     let Some(ln) = label_node else {
         return;
     };
-    let fg = if open {
-        theme.palette.accent
-    } else if has_selection {
-        if ghost {
-            theme.palette.text_secondary
-        } else {
-            theme.palette.text_primary
-        }
-    } else {
-        theme.palette.text_muted
-    };
+    let fg = trigger_label_color(theme, has_selection, open, ghost);
     if let Some(mut c) = window.text_content(ln).cloned()
         && c.style_override.as_ref().is_some_and(|s| s.color != fg)
     {
@@ -336,31 +376,22 @@ fn sync_trigger_label_tint(
     }
 }
 
-fn sync_trigger_display(
+fn sync_trigger_label_and_a11y(
     window: &mut Window,
     trigger: NodeId,
     label_node: Option<NodeId>,
-    trigger_icon_node: Option<NodeId>,
     options: &[SelectOption],
     selected: Option<usize>,
     placeholder: &SmolStr,
+    open: bool,
     ghost: bool,
-    fit_content: bool,
+    resize_on_text: bool,
     theme: &Theme,
 ) {
-    let p = theme.palette;
     let sel_opt = selected.and_then(|i| options.get(i));
     let sel = sel_opt.map(SelectOption::trigger_text);
     let cur = sel.clone().unwrap_or_else(|| placeholder.clone());
-    let fg = if sel.is_some() {
-        if ghost {
-            p.text_secondary
-        } else {
-            p.text_primary
-        }
-    } else {
-        p.text_muted
-    };
+    let fg = trigger_label_color(theme, sel.is_some(), open, ghost);
     if let Some(ln) = label_node
         && let Some(mut c) = window.text_content(ln).cloned()
     {
@@ -368,19 +399,12 @@ fn sync_trigger_display(
         if c.text != cur || color_changed {
             (c.text, c.version) = (cur.clone(), c.version.wrapping_add(1));
             c.style_override.as_mut().expect("trigger text style").color = fg;
-            if fit_content {
+            if resize_on_text {
                 window.set_text_content(ln, c);
             } else {
                 window.set_text_content_paint_only(ln, c);
             }
         }
-    }
-    if let Some(in_node) = trigger_icon_node
-        && let Some(ic_name) = sel_opt.and_then(|o| o.icon)
-    {
-        Icon::new(ic_name)
-            .icon_size(IconSize::Sm)
-            .update_node(window, in_node, fg);
     }
     window.set_a11y_value(trigger, sel);
     window.set_a11y_label(trigger, cur);
@@ -938,12 +962,18 @@ struct SelectState {
     options: Arc<[SelectOption]>,
     selected: Option<usize>,
     disabled: bool,
+    trigger_icon_node: Option<NodeId>,
+    trigger_icon_visible: bool,
     open: Option<SelectOpenState>,
 }
 
 struct SelectRt {
     placeholder: SmolStr,
     fit_content: bool,
+    fill_width: bool,
+    icon_size: IconSize,
+    leading_icon: Option<IconName>,
+    icon_only_trigger: bool,
     min_w: f32,
     max_h: f32,
     popup_side: PopupSide,
@@ -952,11 +982,77 @@ struct SelectRt {
     ghost: bool,
     theme: Arc<Theme>,
     trigger: NodeId,
-    trigger_icon_node: Option<NodeId>,
     label_node: Option<NodeId>,
     chevron_node: NodeId,
     on_select: Option<Rc<RefCell<dyn FnMut(usize)>>>,
     state: RefCell<SelectState>,
+}
+
+fn sync_select_trigger_icon(
+    window: &mut Window,
+    rt: &SelectRt,
+    st: &mut SelectState,
+    theme: &Theme,
+    open: bool,
+) {
+    let Some(icon_node) = st.trigger_icon_node else {
+        return;
+    };
+    let resolved = resolve_select_trigger_icon(
+        &st.options,
+        st.selected,
+        rt.leading_icon,
+        rt.icon_only_trigger,
+    );
+    match resolved {
+        Some((ic, from_opt)) => {
+            if !st.trigger_icon_visible {
+                let sz = rt.icon_size.px();
+                let _ = window.set_layout_style(icon_node, ls().size(sz, sz).flex_shrink(0.0));
+                st.trigger_icon_visible = true;
+            }
+            let tint = select_trigger_icon_tint(
+                theme,
+                from_opt,
+                st.selected.is_some(),
+                rt.icon_only_trigger,
+                open,
+                rt.ghost,
+            );
+            Icon::new(ic)
+                .icon_size(rt.icon_size)
+                .color(tint)
+                .update_node(window, icon_node, tint);
+        }
+        None => {
+            if st.trigger_icon_visible {
+                let _ = window.set_layout_style(icon_node, ls().display_none());
+                st.trigger_icon_visible = false;
+            }
+        }
+    }
+}
+
+fn sync_select_trigger_display(
+    window: &mut Window,
+    rt: &SelectRt,
+    st: &mut SelectState,
+    theme: &Theme,
+    open: bool,
+) {
+    sync_trigger_label_and_a11y(
+        window,
+        rt.trigger,
+        rt.label_node,
+        &st.options,
+        st.selected,
+        &rt.placeholder,
+        open,
+        rt.ghost,
+        rt.fit_content && !rt.fill_width,
+        theme,
+    );
+    sync_select_trigger_icon(window, rt, st, theme, open);
 }
 
 #[derive(Clone)]
@@ -993,18 +1089,8 @@ impl SelectHandle {
                 return false;
             }
             st.selected = clamped;
-            sync_trigger_display(
-                window,
-                self.rt.trigger,
-                self.rt.label_node,
-                self.rt.trigger_icon_node,
-                &st.options,
-                clamped,
-                &self.rt.placeholder,
-                self.rt.ghost,
-                self.rt.fit_content,
-                theme,
-            );
+            let open = st.open.is_some();
+            sync_select_trigger_display(window, &self.rt, &mut st, theme, open);
             let vp = st.open.as_ref().map(|o| o.vp);
             (clamped, vp)
         };
@@ -1047,18 +1133,24 @@ impl SelectHandle {
         let mut st = self.rt.state.borrow_mut();
         st.options = Arc::from(options);
         st.selected = selected.filter(|&i| i < st.options.len());
-        sync_trigger_display(
-            window,
-            self.rt.trigger,
-            self.rt.label_node,
-            self.rt.trigger_icon_node,
-            &st.options,
-            st.selected,
-            &self.rt.placeholder,
-            self.rt.ghost,
-            self.rt.fit_content,
-            theme,
-        );
+        if !self.rt.icon_only_trigger
+            && st.trigger_icon_node.is_none()
+            && let Some(first_ic) = st.options.iter().find_map(|o| o.icon)
+        {
+            let mut ctx = UiContext::new(window, Arc::clone(&self.rt.theme));
+            let node = ctx.icon(
+                self.rt.trigger,
+                first_ic,
+                self.rt.icon_size.px().0,
+                theme.palette.text_muted,
+            );
+            ctx.set_pointer_transparent(node);
+            ctx.set_layout_style(node, ls().display_none());
+            let _ = ctx.window.reorder_child(self.rt.trigger, node, 0);
+            st.trigger_icon_node = Some(node);
+            st.trigger_icon_visible = false;
+        }
+        sync_select_trigger_display(window, &self.rt, &mut st, theme, false);
     }
 
     pub fn set_disabled(&mut self, window: &mut Window, disabled: bool, theme: &Theme) -> bool {
@@ -1107,6 +1199,7 @@ widget_struct! {
         size: ControlSize = ControlSize::Sm,
         width: LogicalPx = px(140.0),
         fit_content: bool = false,
+        fill_width: bool = false,
         popup_min_width: LogicalPx = px(0.0),
         max_popup_height: LogicalPx = px(280.0),
         popup_side: PopupSide = PopupSide::Bottom,
@@ -1126,6 +1219,7 @@ widget_struct! {
         const size: ControlSize;
         const width: LogicalPx;
         const fit_content: bool;
+        const fill_width: bool;
         const popup_min_width: LogicalPx;
         const max_popup_height: LogicalPx;
         const popup_side: PopupSide;
@@ -1148,7 +1242,18 @@ impl Select {
     ) -> SelectHandle {
         let p = ctx.theme.palette;
         let trigger_h = self.size.height();
-        let trigger_layout = if self.fit_content {
+        let trigger_layout = if self.fill_width {
+            ls().row()
+                .height(trigger_h)
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0))
+                .padding(LogicalEdges::xy(self.size.pad_x(), px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(ctx.theme.spacing.xs, px(0.0))
+                .overflow_hidden()
+        } else if self.fit_content {
             let (pad_x, gap_x) = if self.icon_only_trigger {
                 (px(6.0), px(4.0))
             } else {
@@ -1171,18 +1276,12 @@ impl Select {
         if let Some(tip) = &self.tooltip {
             ctx.window.set_tooltip(trigger, Some(tip.clone()));
         }
-        let sel_opt = self.selected.and_then(|i| self.options.get(i));
+        let icon_size = self.size.icon_size();
+        let selected = self.selected.filter(|&i| i < self.options.len());
+        let sel_opt = selected.and_then(|i| self.options.get(i));
         let sel = sel_opt.map(SelectOption::trigger_text);
         let cur = sel.clone().unwrap_or_else(|| self.placeholder.clone());
-        let fg = if sel.is_some() {
-            if self.ghost {
-                p.text_secondary
-            } else {
-                p.text_primary
-            }
-        } else {
-            p.text_muted
-        };
+        let fg = trigger_label_color(&ctx.theme, sel.is_some(), false, self.ghost);
         ctx.configure_interactive(
             trigger,
             accesskit::Role::ComboBox,
@@ -1200,45 +1299,80 @@ impl Select {
             self.disabled,
             self.ghost,
         );
-        let (trigger_icon_node, label_node) = if self.icon_only_trigger {
-            let icon = sel_opt
-                .and_then(|o| o.icon)
-                .or(self.leading_icon)
-                .unwrap_or(IconName::Activity);
-            let icon_node = ctx.icon(trigger, icon, self.size.icon_size().px().0, fg);
+        let init_icon = resolve_select_trigger_icon(
+            &self.options,
+            selected,
+            self.leading_icon,
+            self.icon_only_trigger,
+        );
+        let (trigger_icon_node, trigger_icon_visible, label_node) = if self.icon_only_trigger {
+            let (icon, from_opt) = init_icon.expect("icon-only trigger resolves icon");
+            let tint = select_trigger_icon_tint(
+                &ctx.theme,
+                from_opt,
+                selected.is_some(),
+                true,
+                false,
+                self.ghost,
+            );
+            let icon_node = ctx.icon(trigger, icon, icon_size.px().0, tint);
             ctx.set_pointer_transparent(icon_node);
-            (Some(icon_node), None)
+            (Some(icon_node), true, None)
         } else {
-            if let Some(icon) = self.leading_icon {
-                let lead = ctx.icon(trigger, icon, self.size.icon_size().px().0, p.text_muted);
-                ctx.set_pointer_transparent(lead);
-            }
+            let first_opt_icon = self.options.iter().find_map(|o| o.icon);
+            let (trigger_icon_node, trigger_icon_visible) = match init_icon {
+                Some((icon, from_opt)) => {
+                    let tint = select_trigger_icon_tint(
+                        &ctx.theme,
+                        from_opt,
+                        selected.is_some(),
+                        false,
+                        false,
+                        self.ghost,
+                    );
+                    let icon_node = ctx.icon(trigger, icon, icon_size.px().0, tint);
+                    ctx.set_pointer_transparent(icon_node);
+                    (Some(icon_node), true)
+                }
+                None => match first_opt_icon {
+                    Some(icon) => {
+                        let icon_node = ctx.icon(trigger, icon, icon_size.px().0, p.text_muted);
+                        ctx.set_pointer_transparent(icon_node);
+                        ctx.set_layout_style(icon_node, ls().display_none());
+                        (Some(icon_node), false)
+                    }
+                    None => (None, false),
+                },
+            };
             let mut label_ts = ctx.theme.text_style(self.size.text_role(), fg);
             label_ts.wrap = TextWrap::NoWrap;
             label_ts.overflow = TextOverflow::Ellipsis;
             label_ts.max_lines = Some(1);
-            let label_layout = if self.fit_content {
+            let label_layout = if self.fit_content && !self.fill_width {
                 ls().flex_shrink(0.0)
             } else {
                 ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0))
             };
             let label_node = ctx.mount_text_styled(trigger, cur, label_ts, label_layout);
             ctx.set_pointer_transparent(label_node);
-            (None, Some(label_node))
+            (trigger_icon_node, trigger_icon_visible, Some(label_node))
         };
         let chevron_icon = chevron_for(self.popup_side, false);
         let chevron_node = ctx.icon(trigger, chevron_icon, IconSize::Xs.px().0, p.text_muted);
         ctx.set_pointer_transparent(chevron_node);
-        let min_w = if self.fit_content {
+        let min_w = if self.fill_width || self.fit_content {
             self.popup_min_width.0
         } else {
             self.width.0.max(self.popup_min_width.0)
         };
         let options: Arc<[SelectOption]> = Arc::from(self.options.clone());
-        let selected = self.selected.filter(|&i| i < options.len());
         let rt = Rc::new(SelectRt {
             placeholder: self.placeholder.clone(),
             fit_content: self.fit_content,
+            fill_width: self.fill_width,
+            icon_size,
+            leading_icon: self.leading_icon,
+            icon_only_trigger: self.icon_only_trigger,
             min_w,
             max_h: self.max_popup_height.0,
             popup_side: self.popup_side,
@@ -1247,7 +1381,6 @@ impl Select {
             ghost: self.ghost,
             theme: Arc::clone(&ctx.theme),
             trigger,
-            trigger_icon_node,
             label_node,
             chevron_node,
             on_select,
@@ -1255,6 +1388,8 @@ impl Select {
                 options,
                 selected,
                 disabled: self.disabled,
+                trigger_icon_node,
+                trigger_icon_visible,
                 open: None,
             }),
         });
@@ -1278,7 +1413,8 @@ impl Select {
 fn sync_select_open(win: &mut Window, rt: &SelectRt, open: bool) {
     win.set_a11y_expanded(rt.trigger, Some(open));
     let (disabled, has_sel) = {
-        let st = rt.state.borrow();
+        let mut st = rt.state.borrow_mut();
+        sync_select_trigger_icon(win, rt, &mut st, &rt.theme, open);
         (st.disabled, st.selected.is_some())
     };
     apply_trigger_style(win, rt.trigger, &rt.theme, open, disabled, rt.ghost);
@@ -1367,23 +1503,12 @@ fn handle_select_list_key(
 }
 
 fn commit_select_option(rt: &Rc<SelectRt>, window: &mut Window, idx: usize) {
-    rt.state.borrow_mut().selected = Some(idx);
-    {
-        let st = rt.state.borrow();
-        sync_trigger_display(
-            window,
-            rt.trigger,
-            rt.label_node,
-            rt.trigger_icon_node,
-            &st.options,
-            Some(idx),
-            &rt.placeholder,
-            rt.ghost,
-            rt.fit_content,
-            &rt.theme,
-        );
-    }
-    let pid = rt.state.borrow().open.as_ref().expect("open select").pid;
+    let pid = {
+        let mut st = rt.state.borrow_mut();
+        st.selected = Some(idx);
+        sync_select_trigger_display(window, rt, &mut st, &rt.theme, false);
+        st.open.as_ref().expect("open select").pid
+    };
     window.dismiss_overlay(pid);
     if let Some(cb) = &rt.on_select {
         (cb.borrow_mut())(idx);
@@ -1565,7 +1690,6 @@ struct ComboboxRt {
     anim: bool,
     theme: Arc<Theme>,
     trigger: NodeId,
-    trigger_icon_node: Option<NodeId>,
     label_node: Option<NodeId>,
     chevron_node: NodeId,
     on_select: Option<Rc<RefCell<dyn FnMut(usize)>>>,
@@ -1606,14 +1730,14 @@ impl ComboboxHandle {
                 return false;
             }
             st.selected = clamped;
-            sync_trigger_display(
+            sync_trigger_label_and_a11y(
                 window,
                 self.rt.trigger,
                 self.rt.label_node,
-                self.rt.trigger_icon_node,
                 &st.options,
                 clamped,
                 &self.rt.placeholder,
+                st.open.is_some(),
                 false,
                 false,
                 theme,
@@ -1660,14 +1784,14 @@ impl ComboboxHandle {
         let mut st = self.rt.state.borrow_mut();
         st.options = Arc::from(options);
         st.selected = selected.filter(|&i| i < st.options.len());
-        sync_trigger_display(
+        sync_trigger_label_and_a11y(
             window,
             self.rt.trigger,
             self.rt.label_node,
-            self.rt.trigger_icon_node,
             &st.options,
             st.selected,
             &self.rt.placeholder,
+            false,
             false,
             false,
             theme,
@@ -1780,11 +1904,10 @@ impl Combobox {
         );
         ctx.set_a11y_expanded(trigger, Some(false));
         apply_trigger_style(ctx.window, trigger, &ctx.theme, false, self.disabled, false);
-        let trigger_icon_node = self.leading_icon.map(|icon| {
+        if let Some(icon) = self.leading_icon {
             let lead = ctx.icon(trigger, icon, self.size.icon_size().px().0, p.text_muted);
             ctx.set_pointer_transparent(lead);
-            lead
-        });
+        }
         let mut label_ts = ctx.theme.text_style(self.size.text_role(), fg);
         label_ts.wrap = TextWrap::NoWrap;
         label_ts.overflow = TextOverflow::Ellipsis;
@@ -1812,7 +1935,6 @@ impl Combobox {
             anim: self.animate_enter,
             theme: Arc::clone(&ctx.theme),
             trigger,
-            trigger_icon_node,
             label_node: Some(label_node),
             chevron_node,
             on_select,
@@ -1881,23 +2003,23 @@ fn set_combobox_highlight(rt: &Rc<ComboboxRt>, win: &mut Window, next: usize) {
 }
 
 fn commit_combobox_option(rt: &Rc<ComboboxRt>, window: &mut Window, idx: usize) {
-    rt.state.borrow_mut().selected = Some(idx);
-    {
-        let st = rt.state.borrow();
-        sync_trigger_display(
+    let pid = {
+        let mut st = rt.state.borrow_mut();
+        st.selected = Some(idx);
+        sync_trigger_label_and_a11y(
             window,
             rt.trigger,
             rt.label_node,
-            rt.trigger_icon_node,
             &st.options,
             Some(idx),
             &rt.placeholder,
             false,
             false,
+            false,
             &rt.theme,
         );
-    }
-    let pid = rt.state.borrow().open.as_ref().expect("open combobox").pid;
+        st.open.as_ref().expect("open combobox").pid
+    };
     window.dismiss_overlay(pid);
     if let Some(cb) = &rt.on_select {
         (cb.borrow_mut())(idx);

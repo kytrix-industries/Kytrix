@@ -643,3 +643,409 @@ fn dropdown_context_menu_popover_hover_card_and_tooltip_lifecycle() {
     }
     let _ = app.step_window(wid, 16.0).expect("cleanup");
 }
+
+#[test]
+fn select_dynamic_trigger_icon_shows_hides_and_tints() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "select-dynamic-icon",
+            LogicalSize::new(px(720.0), px(400.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let p = theme.palette;
+    let venue_opts = vec![
+        SelectOption::new("all", "All Venues"),
+        SelectOption::new("poly", "Polymarket").icon(IconName::BrandPolymarket),
+        SelectOption::new("kalshi", "Kalshi").icon(IconName::BrandKalshi),
+    ];
+    let tz_opts = vec![
+        SelectOption::new("utc", "UTC"),
+        SelectOption::new("ny", "New York").icon(IconName::Clock),
+    ];
+    let icon_only_opts = vec![
+        SelectOption::new("a", "Alpha"),
+        SelectOption::new("b", "Beta").icon(IconName::Star),
+    ];
+    let plain_opts = vec![
+        SelectOption::new("p1", "Plain One"),
+        SelectOption::new("p2", "Plain Two"),
+    ];
+
+    let (mut venue_sel, mut ghost_lead_sel, mut icon_only_sel, mut plain_sel) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .row()
+                .gap(px(8.0), px(0.0))
+                .padding(LogicalEdges::all(px(12.0))),
+        );
+        let venue_sel = Select::new(venue_opts, Some(0))
+            .size(ControlSize::Xs)
+            .width(px(150.0))
+            .animate_enter(false)
+            .mount(&mut ctx, root);
+        let ghost_lead_sel = Select::new(tz_opts, Some(0))
+            .size(ControlSize::Xs)
+            .ghost(true)
+            .leading_icon(IconName::Globe)
+            .animate_enter(false)
+            .mount(&mut ctx, root);
+        let icon_only_sel = Select::new(icon_only_opts, None)
+            .size(ControlSize::Xs)
+            .icon_only_trigger(true)
+            .fit_content(true)
+            .animate_enter(false)
+            .mount(&mut ctx, root);
+        let plain_sel = Select::new(plain_opts.clone(), Some(0))
+            .size(ControlSize::Xs)
+            .animate_enter(false)
+            .mount(&mut ctx, root);
+        (venue_sel, ghost_lead_sel, icon_only_sel, plain_sel)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let (venue_icon, venue_label, ghost_icon, icon_only_node) = {
+        let w = app.window(wid).expect("w");
+        let vc = w.children(venue_sel.root());
+        assert_eq!(vc.len(), 3);
+        assert_eq!(w.node_rect(vc[0]).expect("hidden icon").size.width.0, 0.0);
+
+        let gc = w.children(ghost_lead_sel.root());
+        assert_eq!(gc.len(), 3);
+        let gimg = w.image_content(gc[0]).expect("ghost lead img");
+        assert_eq!(gimg.resource_id, IconName::Globe.resource_id());
+        assert_eq!(gimg.tint, p.text_muted);
+
+        let ic = w.children(icon_only_sel.root());
+        assert_eq!(ic.len(), 2);
+        let iimg = w.image_content(ic[0]).expect("icon only img");
+        assert_eq!(iimg.resource_id, IconName::Activity.resource_id());
+        assert_eq!(iimg.tint, p.text_muted);
+
+        let pc = w.children(plain_sel.root());
+        assert_eq!(pc.len(), 2);
+
+        (vc[0], vc[1], gc[0], ic[0])
+    };
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(venue_sel.open(w, false));
+    }
+    let _ = app.step_window(wid, 16.0).expect("open with icon None");
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert_eq!(
+            w.node_rect(venue_icon).expect("still hidden").size.width.0,
+            0.0
+        );
+        assert!(venue_sel.close(w));
+    }
+    let _ = app.step_window(wid, 16.0).expect("close with icon None");
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(venue_sel.set_selected(w, Some(1), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("select polymarket");
+    {
+        let w = app.window(wid).expect("w");
+        let r = w.node_rect(venue_icon).expect("shown icon");
+        assert_eq!(r.size.width.0, 12.0);
+        assert_eq!(r.size.height.0, 12.0);
+        let img = w.image_content(venue_icon).expect("poly img");
+        assert_eq!(img.resource_id, IconName::BrandPolymarket.resource_id());
+        assert_eq!(img.tint, p.text_primary);
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(venue_sel.set_selected(w, Some(2), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("select kalshi");
+    {
+        let w = app.window(wid).expect("w");
+        let img = w.image_content(venue_icon).expect("kalshi img");
+        assert_eq!(img.resource_id, IconName::BrandKalshi.resource_id());
+        assert_eq!(img.tint, p.text_primary);
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(venue_sel.open(w, false));
+    }
+    let _ = app.step_window(wid, 16.0).expect("open tint accent");
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert_eq!(
+            w.image_content(venue_icon).expect("open img").tint,
+            p.accent
+        );
+        assert_eq!(
+            w.text_content(venue_label)
+                .and_then(|c| c.style_override.as_ref())
+                .expect("lbl style")
+                .color,
+            p.accent
+        );
+        assert!(venue_sel.set_selected(w, Some(1), &theme));
+        let img = w.image_content(venue_icon).expect("open swap img");
+        assert_eq!(img.resource_id, IconName::BrandPolymarket.resource_id());
+        assert_eq!(img.tint, p.accent);
+        assert!(venue_sel.set_disabled(w, true, &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("disable closes popup");
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(!venue_sel.is_open());
+        assert_eq!(
+            w.image_content(venue_icon).expect("disabled img").tint,
+            p.text_primary
+        );
+        assert_eq!(w.visual_style(venue_sel.root()).expect("vis").opacity, 0.45);
+        assert!(venue_sel.set_disabled(w, false, &theme));
+        assert!(venue_sel.set_selected(w, Some(0), &theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("hide icon again");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.children(venue_sel.root()).len(), 3);
+        assert_eq!(
+            w.node_rect(venue_icon).expect("re-hidden").size.width.0,
+            0.0
+        );
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(ghost_lead_sel.open(w, false));
+        assert_eq!(
+            w.image_content(ghost_icon).expect("ghost open").tint,
+            p.accent
+        );
+        assert!(ghost_lead_sel.close(w));
+        assert_eq!(
+            w.image_content(ghost_icon).expect("ghost closed").tint,
+            p.text_muted
+        );
+        assert!(ghost_lead_sel.set_selected(w, Some(1), &theme));
+        let img = w.image_content(ghost_icon).expect("ghost opt icon");
+        assert_eq!(img.resource_id, IconName::Clock.resource_id());
+        assert_eq!(img.tint, p.text_secondary);
+        assert!(ghost_lead_sel.set_selected(w, None, &theme));
+        let fallback = w.image_content(ghost_icon).expect("ghost fallback");
+        assert_eq!(fallback.resource_id, IconName::Globe.resource_id());
+        assert_eq!(fallback.tint, p.text_muted);
+
+        assert!(icon_only_sel.set_selected(w, Some(0), &theme));
+        let io_act = w.image_content(icon_only_node).expect("io activity");
+        assert_eq!(io_act.resource_id, IconName::Activity.resource_id());
+        assert_eq!(io_act.tint, p.text_primary);
+        assert!(icon_only_sel.set_selected(w, Some(1), &theme));
+        let io_star = w.image_content(icon_only_node).expect("io star");
+        assert_eq!(io_star.resource_id, IconName::Star.resource_id());
+        assert_eq!(io_star.tint, p.text_primary);
+        assert!(icon_only_sel.open(w, false));
+        assert_eq!(
+            w.image_content(icon_only_node).expect("io open").tint,
+            p.accent
+        );
+        assert!(icon_only_sel.close(w));
+
+        let upgraded = vec![
+            SelectOption::new("h1", "All"),
+            SelectOption::new("h2", "Hyperliquid").icon(IconName::BrandHyperliquid),
+        ];
+        plain_sel.set_options(w, upgraded, Some(1), &theme);
+    }
+    let _ = app.step_window(wid, 16.0).expect("lazy mount icon");
+    {
+        let w = app.window_mut(wid).expect("w");
+        let pc = w.children(plain_sel.root());
+        assert_eq!(pc.len(), 3);
+        let lazy_img = w.image_content(pc[0]).expect("lazy icon at index 0");
+        assert_eq!(
+            lazy_img.resource_id,
+            IconName::BrandHyperliquid.resource_id()
+        );
+        assert_eq!(lazy_img.tint, p.text_primary);
+        assert_eq!(w.node_rect(pc[0]).expect("lazy rect").size.width.0, 12.0);
+        plain_sel.set_options(w, plain_opts, Some(0), &theme);
+    }
+    let _ = app.step_window(wid, 16.0).expect("lazy icon hide");
+    {
+        let w = app.window(wid).expect("w");
+        let pc = w.children(plain_sel.root());
+        assert_eq!(w.node_rect(pc[0]).expect("hidden lazy").size.width.0, 0.0);
+    }
+}
+
+#[test]
+fn select_fill_width_expands_and_ellipsizes_narrow() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "select-fill-width",
+            LogicalSize::new(px(640.0), px(360.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let opts = vec![
+        SelectOption::new("all", "All Categories"),
+        SelectOption::new(
+            "long",
+            "Very Long Prediction Market Category Name That Must Ellipsize Cleanly",
+        ),
+    ];
+
+    let (bar, right_sib, mut fill_sel, mut bare_fill_sel) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .gap(px(0.0), px(12.0))
+                .padding(LogicalEdges::all(px(12.0))),
+        );
+        let bar = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width(px(500.0))
+                .height(px(32.0))
+                .align_center()
+                .gap(px(8.0), px(0.0)),
+            Default::default(),
+        );
+        let _left_sib = ctx.mount_box(
+            bar,
+            LayoutStyle::default()
+                .size(px(80.0), px(24.0))
+                .flex_shrink(0.0),
+            Default::default(),
+        );
+        let fill_sel = Select::new(opts.clone(), Some(0))
+            .size(ControlSize::Xs)
+            .fit_content(true)
+            .fill_width(true)
+            .popup_min_width(px(160.0))
+            .animate_enter(false)
+            .mount(&mut ctx, bar);
+        let right_sib = ctx.mount_box(
+            bar,
+            LayoutStyle::default()
+                .size(px(80.0), px(24.0))
+                .flex_shrink(0.0),
+            Default::default(),
+        );
+
+        let narrow_host = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width(px(100.0))
+                .height(px(32.0))
+                .align_center(),
+            Default::default(),
+        );
+        let bare_fill_sel = Select::new(opts, Some(0))
+            .size(ControlSize::Xs)
+            .fill_width(true)
+            .animate_enter(false)
+            .mount(&mut ctx, narrow_host);
+        (bar, right_sib, fill_sel, bare_fill_sel)
+    };
+    let _ = app.step_window(wid, 16.0).expect("wide init");
+
+    {
+        let w = app.window(wid).expect("w");
+        let sel_r = w.node_rect(fill_sel.root()).expect("sel wide");
+        let right_r = w.node_rect(right_sib).expect("right wide");
+        assert!((sel_r.size.width.0 - 324.0).abs() < 1.0);
+        assert!((right_r.origin.x.0 - (sel_r.right().0 + 8.0)).abs() < 1.0);
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(fill_sel.open(w, false));
+    }
+    let _ = app.step_window(wid, 16.0).expect("open wide");
+    {
+        let w = app.window_mut(wid).expect("w");
+        let panel = w.top_popup_root().expect("wide popup");
+        let popup_w = w.node_rect(panel).expect("popup rect").size.width.0;
+        assert!((popup_w - 324.0).abs() < 1.0);
+        assert!(fill_sel.close(w));
+        assert!(fill_sel.set_selected(w, Some(1), &theme));
+        let _ = w.set_layout_style(
+            bar,
+            LayoutStyle::default()
+                .row()
+                .width(px(240.0))
+                .height(px(32.0))
+                .align_center()
+                .gap(px(8.0), px(0.0)),
+        );
+    }
+    let _ = app.step_window(wid, 16.0).expect("narrow shrink");
+
+    {
+        let w = app.window(wid).expect("w");
+        let bar_r = w.node_rect(bar).expect("bar narrow");
+        let sel_r = w.node_rect(fill_sel.root()).expect("sel narrow");
+        let right_r = w.node_rect(right_sib).expect("right narrow");
+        assert!((sel_r.size.width.0 - 64.0).abs() < 1.0);
+        assert!((right_r.size.width.0 - 80.0).abs() < 0.5);
+        assert!(right_r.right().0 <= bar_r.right().0 + 0.5);
+
+        let kids = w.children(fill_sel.root());
+        let label_node = kids[0];
+        let chev_node = kids[1];
+        let lbl_r = w.node_rect(label_node).expect("lbl narrow");
+        let chev_r = w.node_rect(chev_node).expect("chev narrow");
+        assert!(lbl_r.right().0 <= chev_r.origin.x.0 + 0.5);
+        let ts = w
+            .text_content(label_node)
+            .and_then(|c| c.style_override.as_ref())
+            .expect("lbl ts");
+        assert_eq!(ts.overflow, ui::text::shaper::TextOverflow::Ellipsis);
+        assert_eq!(ts.max_lines, Some(1));
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(fill_sel.open(w, false));
+    }
+    let _ = app
+        .step_window(wid, 16.0)
+        .expect("open narrow with min width");
+    {
+        let w = app.window_mut(wid).expect("w");
+        let panel = w.top_popup_root().expect("narrow popup");
+        let popup_w = w.node_rect(panel).expect("popup rect").size.width.0;
+        assert!((popup_w - 160.0).abs() < 1.0);
+        assert!(fill_sel.close(w));
+        assert!(bare_fill_sel.open(w, false));
+    }
+    let _ = app.step_window(wid, 16.0).expect("open bare fill narrow");
+    {
+        let w = app.window_mut(wid).expect("w");
+        let panel = w.top_popup_root().expect("bare popup");
+        let popup_w = w.node_rect(panel).expect("bare popup rect").size.width.0;
+        assert!((popup_w - 100.0).abs() < 1.0);
+        assert!(bare_fill_sel.close(w));
+    }
+}

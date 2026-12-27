@@ -102,7 +102,7 @@ define_icons! {
         List => "list", Article => "article", Sparkle => "sparkle",
         ListDashes => "list-dashes", ArrowsOutLineVertical => "arrows-out-line-vertical",
         ArrowsInLineVertical => "arrows-in-line-vertical", LineChart => "chart-line",
-        UserCircleGear => "user-circle-gear",
+        UserCircleGear => "user-circle-gear", ArrowUUpLeft => "arrow-u-up-left",
     }
     phosphor_fill {
         PinFill => "push-pin-simple-fill",
@@ -117,6 +117,10 @@ define_icons! {
         NumberSquareEightFill => "number-square-eight-fill",
         NumberSquareNineFill => "number-square-nine-fill",
         BlueprintFill => "blueprint-fill",
+        SquareHalfFill => "square-half-fill",
+        SquareHalfBottomFill => "square-half-bottom-fill",
+        SquareSplitHorizontalFill => "square-split-horizontal-fill",
+        SquareSplitVerticalFill => "square-split-vertical-fill",
     }
     chart {
         ChartCandles => "candles",
