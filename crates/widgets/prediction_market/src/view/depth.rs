@@ -1,0 +1,693 @@
+use std::rc::Rc;
+
+use smol_str::{SmolStr, format_smolstr};
+use ui::{
+    animation::PropertyKind,
+    app::{LocalLayer, Window},
+    chart::ChartContent,
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    math::{LogicalEdges, clamp_f32, clamp_f64, px},
+    runtime::types::Dispatcher,
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    theme::{TextRole, Theme, blend_over},
+    tree::{FocusPolicy, NodeId},
+};
+use widget::services::LanguageState;
+
+use crate::{
+    config::OddsUnit,
+    math::{format_compact_usd, format_odds},
+    scene::{DepthScene, PredictionSceneScratch, build_depth_scene},
+    store::GroupedBookSnapshot,
+    view::{
+        actions::{ActionSink, ViewAction, push_action},
+        text_sync::FixedBoxText,
+    },
+    viewport::compute_safe_plot_rect,
+};
+
+const MAX_DEPTH_Y_TICKS: usize = 6;
+const MAX_DEPTH_X_TICKS: usize = 6;
+const DEPTH_Y_AXIS_W_PX: f32 = 52.0;
+const DEPTH_X_AXIS_H_PX: f32 = 20.0;
+const DEPTH_X_TICK_W_PX: f32 = 54.0;
+const DEPTH_Y_TICK_H_PX: f32 = 14.0;
+const DEPTH_HOVER_PILL_W_PX: f32 = 132.0;
+const DEPTH_HOVER_PILL_H_PX: f32 = 20.0;
+
+pub struct DepthView {
+    root: NodeId,
+    bid_2pp_label: FixedBoxText,
+    bid_2pp_val: FixedBoxText,
+    ask_2pp_label: FixedBoxText,
+    ask_2pp_val: FixedBoxText,
+    plot_host: NodeId,
+    chart_node: NodeId,
+    empty_slot: NodeId,
+    empty_visible: bool,
+    y_tick_slots: [FixedBoxText; MAX_DEPTH_Y_TICKS],
+    y_tick_shown: [bool; MAX_DEPTH_Y_TICKS],
+    x_tick_slots: [FixedBoxText; MAX_DEPTH_X_TICKS],
+    x_tick_shown: [bool; MAX_DEPTH_X_TICKS],
+    hover_line: NodeId,
+    hover_pill: NodeId,
+    hover_pill_text: FixedBoxText,
+    hover_shown: bool,
+    last_book_version: u64,
+    last_plot_w: f32,
+    last_plot_h: f32,
+    last_unit: OddsUnit,
+    min_px: f64,
+    max_px: f64,
+}
+
+impl DepthView {
+    pub(crate) fn mount(
+        parent: NodeId,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        actions: ActionSink,
+        dispatcher: Dispatcher,
+    ) -> Self {
+        let theme = ui.theme.clone();
+        let p = theme.palette;
+        let sp = theme.spacing;
+
+        let root = ui.mount_box(
+            parent,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let kpi_row = ui.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(24.0))
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(sp.sm, px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let left_chip = ui.mount_box(
+            kpi_row,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(sp.xs, px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let lbl_ts = depth_label_style(&theme, p.text_muted, TextAlign::Start);
+        let bid_lbl_txt = lang.text("widget.prediction_market.depth.bid_2pp");
+        let bid_lbl_node = ui.mount_text_styled(
+            left_chip,
+            bid_lbl_txt.clone(),
+            lbl_ts.clone(),
+            LayoutStyle::default().width(px(58.0)).flex_shrink(0.0),
+        );
+        let bid_val_ts = depth_value_style(&theme, p.market_up, TextAlign::Start);
+        let bid_val_node = ui.mount_text_styled(
+            left_chip,
+            SmolStr::new_static("--"),
+            bid_val_ts.clone(),
+            LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+        );
+
+        let right_chip = ui.mount_box(
+            kpi_row,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(sp.xs, px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let ask_lbl_txt = lang.text("widget.prediction_market.depth.ask_2pp");
+        let ask_lbl_node = ui.mount_text_styled(
+            right_chip,
+            ask_lbl_txt.clone(),
+            depth_label_style(&theme, p.text_muted, TextAlign::End),
+            LayoutStyle::default().width(px(58.0)).flex_shrink(0.0),
+        );
+        let ask_val_ts = depth_value_style(&theme, p.market_down, TextAlign::End);
+        let ask_val_node = ui.mount_text_styled(
+            right_chip,
+            SmolStr::new_static("--"),
+            ask_val_ts.clone(),
+            LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+        );
+
+        let body_row = ui.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .width_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let plot_host = ui.mount_box(
+            body_row,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ui.set_cursor(plot_host, Cursor::Crosshair);
+        ui.set_focusable(plot_host, FocusPolicy::None);
+
+        let chart_node = ui.mount_chart(
+            plot_host,
+            ChartContent::default(),
+            LayoutStyle::default().fill(),
+        );
+        ui.set_local_layer(chart_node, LocalLayer::Base);
+        ui.window.set_pointer_transparent(chart_node, true);
+
+        let hover_line = ui.mount_box(
+            plot_host,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .width(px(1.0))
+                .height_percent(1.0),
+            VisualStyle::default().with_background(p.text_muted.with_opacity(0.55)),
+        );
+        ui.set_local_layer(hover_line, LocalLayer::Overlay);
+        ui.window.set_pointer_transparent(hover_line, true);
+        ui.window
+            .set_motion_scalar(hover_line, PropertyKind::Opacity, 0.0);
+
+        let pill_vis = VisualStyle::default()
+            .with_background(blend_over(p.glass_floating, p.canvas))
+            .with_radius(theme.radius.base);
+        let hover_pill = ui.mount_box(
+            plot_host,
+            LayoutStyle::default()
+                .row()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .width(px(DEPTH_HOVER_PILL_W_PX))
+                .height(px(DEPTH_HOVER_PILL_H_PX))
+                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+                .align_center()
+                .overflow_hidden(),
+            pill_vis,
+        );
+        ui.set_local_layer(hover_pill, LocalLayer::Overlay);
+        ui.window.set_pointer_transparent(hover_pill, true);
+        ui.window
+            .set_motion_scalar(hover_pill, PropertyKind::Opacity, 0.0);
+        let pill_ts = depth_value_style(&theme, p.text_primary, TextAlign::Center);
+        let hover_pill_text_node = ui.mount_text_styled(
+            hover_pill,
+            SmolStr::new_static(""),
+            pill_ts.clone(),
+            LayoutStyle::default().width_percent(1.0),
+        );
+        ui.window
+            .set_pointer_transparent(hover_pill_text_node, true);
+
+        let empty_slot = ui.mount_box(
+            plot_host,
+            LayoutStyle::default()
+                .absolute()
+                .inset_all(px(0.0))
+                .column()
+                .align_center()
+                .justify_center(),
+            VisualStyle::default(),
+        );
+        ui.set_local_layer(empty_slot, LocalLayer::Hud);
+        EmptyState::new(lang.text("widget.prediction_market.depth.empty"))
+            .icon(Some(IconName::Empty))
+            .mount(ui, empty_slot);
+
+        let y_axis_col = ui.mount_box(
+            body_row,
+            LayoutStyle::default()
+                .column()
+                .width(px(DEPTH_Y_AXIS_W_PX))
+                .height_percent(1.0)
+                .flex_shrink(0.0)
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let y_tick_ts = depth_value_style(&theme, p.text_muted, TextAlign::Start);
+        let y_tick_slots = std::array::from_fn(|_| {
+            let n = ui.mount_text_styled(
+                y_axis_col,
+                SmolStr::new_static(""),
+                y_tick_ts.clone(),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(4.0), px(0.0))
+                    .width(px(DEPTH_Y_AXIS_W_PX - 6.0))
+                    .height(px(DEPTH_Y_TICK_H_PX)),
+            );
+            ui.window.set_pointer_transparent(n, true);
+            ui.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+            FixedBoxText::new(n, SmolStr::new_static(""), &y_tick_ts)
+        });
+
+        let x_axis_row = ui.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(DEPTH_X_AXIS_H_PX))
+                .flex_shrink(0.0)
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let x_tick_ts = depth_value_style(&theme, p.text_muted, TextAlign::Center);
+        let x_tick_slots = std::array::from_fn(|_| {
+            let n = ui.mount_text_styled(
+                x_axis_row,
+                SmolStr::new_static(""),
+                x_tick_ts.clone(),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(2.0))
+                    .width(px(DEPTH_X_TICK_W_PX))
+                    .height(px(DEPTH_Y_TICK_H_PX)),
+            );
+            ui.window.set_pointer_transparent(n, true);
+            ui.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+            FixedBoxText::new(n, SmolStr::new_static(""), &x_tick_ts)
+        });
+
+        let a_lay = Rc::clone(&actions);
+        let d_lay = dispatcher.clone();
+        ui.window.on_layout_change(plot_host, move |_, _| {
+            push_action(&a_lay, &d_lay, ViewAction::DepthPlotResized);
+        });
+
+        let a_ev = actions;
+        let d_ev = dispatcher;
+        ui.window
+            .on_event(plot_host, EventPhase::Target, move |ev, win| {
+                match ev.event {
+                    RoutedEvent::PointerMove { position, .. }
+                    | RoutedEvent::PointerEnter { position, .. } => {
+                        let r = win.node_screen_rect(plot_host);
+                        push_action(
+                            &a_ev,
+                            &d_ev,
+                            ViewAction::DepthHoverMove {
+                                x: position.x.0 - r.origin.x.0,
+                                y: position.y.0 - r.origin.y.0,
+                            },
+                        );
+                    }
+                    RoutedEvent::PointerLeave => {
+                        push_action(&a_ev, &d_ev, ViewAction::DepthHoverLeave);
+                    }
+                    _ => {}
+                }
+                Propagation::Continue
+            });
+
+        Self {
+            root,
+            bid_2pp_label: FixedBoxText::new(bid_lbl_node, bid_lbl_txt, &lbl_ts),
+            bid_2pp_val: FixedBoxText::new(bid_val_node, SmolStr::new_static("--"), &bid_val_ts),
+            ask_2pp_label: FixedBoxText::new(
+                ask_lbl_node,
+                ask_lbl_txt,
+                &depth_label_style(&theme, p.text_muted, TextAlign::End),
+            ),
+            ask_2pp_val: FixedBoxText::new(ask_val_node, SmolStr::new_static("--"), &ask_val_ts),
+            plot_host,
+            chart_node,
+            empty_slot,
+            empty_visible: true,
+            y_tick_slots,
+            y_tick_shown: [false; MAX_DEPTH_Y_TICKS],
+            x_tick_slots,
+            x_tick_shown: [false; MAX_DEPTH_X_TICKS],
+            hover_line,
+            hover_pill,
+            hover_pill_text: FixedBoxText::new(
+                hover_pill_text_node,
+                SmolStr::new_static(""),
+                &pill_ts,
+            ),
+            hover_shown: false,
+            last_book_version: u64::MAX,
+            last_plot_w: 0.0,
+            last_plot_h: 0.0,
+            last_unit: OddsUnit::Percent,
+            min_px: 0.0,
+            max_px: 1.0,
+        }
+    }
+
+    pub const fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub fn rect_changed(&self, window: &Window) -> bool {
+        let (pw, ph) = window
+            .node_geometry(self.plot_host)
+            .map_or((0.0, 0.0), |g| {
+                (
+                    g.local_rect.size.width.0.max(0.0),
+                    g.local_rect.size.height.0.max(0.0),
+                )
+            });
+        (pw - self.last_plot_w).abs() > 0.5 || (ph - self.last_plot_h).abs() > 0.5
+    }
+
+    pub const fn chart_node(&self) -> NodeId {
+        self.chart_node
+    }
+
+    pub const fn plot_host(&self) -> NodeId {
+        self.plot_host
+    }
+
+    pub fn apply_theme_or_locale(&mut self, ui: &mut UiContext<'_>, lang: &LanguageState) {
+        let theme = ui.theme.clone();
+        let p = theme.palette;
+        self.bid_2pp_label.invalidate_style();
+        self.bid_2pp_val.invalidate_style();
+        self.ask_2pp_label.invalidate_style();
+        self.ask_2pp_val.invalidate_style();
+        self.hover_pill_text.invalidate_style();
+        self.bid_2pp_label.sync_styled(
+            ui.window,
+            lang.text("widget.prediction_market.depth.bid_2pp"),
+            depth_label_style(&theme, p.text_muted, TextAlign::Start),
+        );
+        self.ask_2pp_label.sync_styled(
+            ui.window,
+            lang.text("widget.prediction_market.depth.ask_2pp"),
+            depth_label_style(&theme, p.text_muted, TextAlign::End),
+        );
+        let _ = ui.window.set_visual_style(
+            self.hover_line,
+            VisualStyle::default().with_background(p.text_muted.with_opacity(0.55)),
+        );
+        let _ = ui.window.set_visual_style(
+            self.hover_pill,
+            VisualStyle::default()
+                .with_background(blend_over(p.glass_floating, p.canvas))
+                .with_radius(theme.radius.base),
+        );
+        ui.clear_children(self.empty_slot);
+        EmptyState::new(lang.text("widget.prediction_market.depth.empty"))
+            .icon(Some(IconName::Empty))
+            .mount(ui, self.empty_slot);
+        self.last_book_version = u64::MAX;
+    }
+
+    pub fn sync(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        book: &GroupedBookSnapshot,
+        unit: OddsUnit,
+        scratch: &mut PredictionSceneScratch,
+    ) {
+        let (pw, ph) = window
+            .node_geometry(self.plot_host)
+            .map_or((0.0, 0.0), |g| {
+                (
+                    g.local_rect.size.width.0.max(0.0),
+                    g.local_rect.size.height.0.max(0.0),
+                )
+            });
+
+        let bid_2pp = if book.is_empty {
+            SmolStr::new_static("--")
+        } else {
+            format_compact_usd(book.slippage.bid_depth_2pp_usd)
+        };
+        let ask_2pp = if book.is_empty {
+            SmolStr::new_static("--")
+        } else {
+            format_compact_usd(book.slippage.ask_depth_2pp_usd)
+        };
+        self.bid_2pp_val.sync_styled(
+            window,
+            bid_2pp,
+            depth_value_style(theme, theme.palette.market_up, TextAlign::Start),
+        );
+        self.ask_2pp_val.sync_styled(
+            window,
+            ask_2pp,
+            depth_value_style(theme, theme.palette.market_down, TextAlign::End),
+        );
+
+        let dims_changed =
+            (pw - self.last_plot_w).abs() > 0.5 || (ph - self.last_plot_h).abs() > 0.5;
+        if !dims_changed && self.last_book_version == book.version && self.last_unit == unit {
+            return;
+        }
+        self.last_book_version = book.version;
+        self.last_plot_w = pw;
+        self.last_plot_h = ph;
+        self.last_unit = unit;
+
+        if book.is_empty || !(pw > 4.0 && ph > 4.0) {
+            window.set_chart(self.chart_node, ChartContent::default());
+            self.set_empty_visible(window, true);
+            self.hide_ticks(window);
+            self.clear_hover(window);
+            return;
+        }
+
+        let plot = compute_safe_plot_rect(pw, ph, 6.0, 6.0, 6.0, 4.0);
+        let scene: DepthScene = build_depth_scene(book, plot, unit, theme, scratch);
+        if scene.is_empty {
+            window.set_chart(self.chart_node, ChartContent::default());
+            self.set_empty_visible(window, true);
+            self.hide_ticks(window);
+            self.clear_hover(window);
+            return;
+        }
+
+        self.set_empty_visible(window, false);
+        window.set_chart(self.chart_node, scene.content);
+
+        let mut min_px = f64::INFINITY;
+        let mut max_px = f64::NEG_INFINITY;
+        for &p in book.bid_prices.iter().chain(book.ask_prices.iter()) {
+            if p.is_finite() {
+                min_px = min_px.min(p);
+                max_px = max_px.max(p);
+            }
+        }
+        if min_px.is_finite() && max_px.is_finite() {
+            if (max_px - min_px).abs() < 0.01 {
+                let mid = 0.5 * (min_px + max_px);
+                self.min_px = clamp_f64(mid - 0.05, 0.0, 1.0);
+                self.max_px = clamp_f64(mid + 0.05, self.min_px + 0.01, 1.0);
+            } else {
+                self.min_px = min_px;
+                self.max_px = max_px;
+            }
+        }
+
+        let y_ts = depth_value_style(theme, theme.palette.text_muted, TextAlign::Start);
+        let max_y = (ph - DEPTH_Y_TICK_H_PX).max(0.0);
+        for i in 0..MAX_DEPTH_Y_TICKS {
+            if let Some(tick) = scene.y_ticks.get(i) {
+                let ty = clamp_f32(tick.y - DEPTH_Y_TICK_H_PX * 0.5, 0.0, max_y).round();
+                self.y_tick_slots[i].sync_styled(window, tick.label.clone(), y_ts.clone());
+                window.set_motion_scalar(self.y_tick_slots[i].node(), PropertyKind::TranslateY, ty);
+                if !self.y_tick_shown[i] {
+                    self.y_tick_shown[i] = true;
+                    window.set_motion_scalar(
+                        self.y_tick_slots[i].node(),
+                        PropertyKind::Opacity,
+                        1.0,
+                    );
+                }
+            } else if self.y_tick_shown[i] {
+                self.y_tick_shown[i] = false;
+                window.set_motion_scalar(self.y_tick_slots[i].node(), PropertyKind::Opacity, 0.0);
+            }
+        }
+
+        let x_ts = depth_value_style(theme, theme.palette.text_muted, TextAlign::Center);
+        let max_x = (pw - DEPTH_X_TICK_W_PX).max(0.0);
+        let mut last_right = f32::NEG_INFINITY;
+        let mut used = 0usize;
+        for tick in &scene.x_ticks {
+            if used >= MAX_DEPTH_X_TICKS {
+                break;
+            }
+            let tx = clamp_f32(tick.x - DEPTH_X_TICK_W_PX * 0.5, 0.0, max_x).round();
+            if tx < last_right + 4.0 {
+                continue;
+            }
+            last_right = tx + DEPTH_X_TICK_W_PX;
+            self.x_tick_slots[used].sync_styled(window, tick.label.clone(), x_ts.clone());
+            window.set_motion_scalar(self.x_tick_slots[used].node(), PropertyKind::TranslateX, tx);
+            if !self.x_tick_shown[used] {
+                self.x_tick_shown[used] = true;
+                window.set_motion_scalar(
+                    self.x_tick_slots[used].node(),
+                    PropertyKind::Opacity,
+                    1.0,
+                );
+            }
+            used += 1;
+        }
+        for i in used..MAX_DEPTH_X_TICKS {
+            if self.x_tick_shown[i] {
+                self.x_tick_shown[i] = false;
+                window.set_motion_scalar(self.x_tick_slots[i].node(), PropertyKind::Opacity, 0.0);
+            }
+        }
+    }
+
+    pub fn sync_hover(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        book: &GroupedBookSnapshot,
+        unit: OddsUnit,
+        cursor_x: f32,
+        cursor_y: f32,
+    ) {
+        if self.empty_visible
+            || book.is_empty
+            || !(self.last_plot_w > 4.0 && self.last_plot_h > 4.0)
+        {
+            self.clear_hover(window);
+            return;
+        }
+        let cx = clamp_f32(cursor_x, 0.0, self.last_plot_w);
+        let norm = clamp_f64(f64::from(cx / self.last_plot_w), 0.0, 1.0);
+        let px_val = self.min_px + norm * (self.max_px - self.min_px);
+        let depth_usd = lookup_cumulative_depth(book, px_val);
+        let label = format_smolstr!(
+            "{} · {}",
+            format_odds(px_val, unit),
+            format_compact_usd(depth_usd)
+        );
+        self.hover_pill_text.sync_styled(
+            window,
+            label,
+            depth_value_style(theme, theme.palette.text_primary, TextAlign::Center),
+        );
+
+        let pill_x = clamp_f32(
+            cx - DEPTH_HOVER_PILL_W_PX * 0.5,
+            2.0,
+            (self.last_plot_w - DEPTH_HOVER_PILL_W_PX - 2.0).max(2.0),
+        );
+        let pill_y = clamp_f32(
+            cursor_y - DEPTH_HOVER_PILL_H_PX - 6.0,
+            4.0,
+            (self.last_plot_h - DEPTH_HOVER_PILL_H_PX - 4.0).max(4.0),
+        );
+        window.set_motion_scalar(self.hover_line, PropertyKind::TranslateX, cx.round());
+        window.set_motion_scalar(self.hover_pill, PropertyKind::TranslateX, pill_x.round());
+        window.set_motion_scalar(self.hover_pill, PropertyKind::TranslateY, pill_y.round());
+        if !self.hover_shown {
+            self.hover_shown = true;
+            window.set_motion_scalar(self.hover_line, PropertyKind::Opacity, 1.0);
+            window.set_motion_scalar(self.hover_pill, PropertyKind::Opacity, 1.0);
+        }
+    }
+
+    pub fn clear_hover(&mut self, window: &mut Window) {
+        if self.hover_shown {
+            self.hover_shown = false;
+            window.set_motion_scalar(self.hover_line, PropertyKind::Opacity, 0.0);
+            window.set_motion_scalar(self.hover_pill, PropertyKind::Opacity, 0.0);
+        }
+    }
+
+    fn set_empty_visible(&mut self, window: &mut Window, visible: bool) {
+        if self.empty_visible == visible {
+            return;
+        }
+        self.empty_visible = visible;
+        let lay = if visible {
+            LayoutStyle::default()
+                .absolute()
+                .inset_all(px(0.0))
+                .column()
+                .align_center()
+                .justify_center()
+        } else {
+            LayoutStyle::default().display_none()
+        };
+        let _ = window.set_layout_style(self.empty_slot, lay);
+    }
+
+    fn hide_ticks(&mut self, window: &mut Window) {
+        for i in 0..MAX_DEPTH_Y_TICKS {
+            if self.y_tick_shown[i] {
+                self.y_tick_shown[i] = false;
+                window.set_motion_scalar(self.y_tick_slots[i].node(), PropertyKind::Opacity, 0.0);
+            }
+        }
+        for i in 0..MAX_DEPTH_X_TICKS {
+            if self.x_tick_shown[i] {
+                self.x_tick_shown[i] = false;
+                window.set_motion_scalar(self.x_tick_slots[i].node(), PropertyKind::Opacity, 0.0);
+            }
+        }
+    }
+}
+
+fn lookup_cumulative_depth(book: &GroupedBookSnapshot, price: f64) -> f64 {
+    let mid = book.mid.unwrap_or(0.5);
+    if price <= mid {
+        for (&p, &cum) in book.bid_prices.iter().zip(book.bid_cum_notional.iter()) {
+            if p <= price {
+                return cum;
+            }
+        }
+        book.bid_cum_notional.last().copied().unwrap_or(0.0)
+    } else {
+        for (&p, &cum) in book.ask_prices.iter().zip(book.ask_cum_notional.iter()) {
+            if p >= price {
+                return cum;
+            }
+        }
+        book.ask_cum_notional.last().copied().unwrap_or(0.0)
+    }
+}
+
+fn depth_label_style(theme: &Theme, color: ui::color::Color, align: TextAlign) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, color);
+    ts.align = align;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
+
+fn depth_value_style(theme: &Theme, color: ui::color::Color, align: TextAlign) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::NumericCompact, color);
+    ts.align = align;
+    ts.wrap = TextWrap::NoWrap;
+    ts.overflow = TextOverflow::Clip;
+    ts
+}
