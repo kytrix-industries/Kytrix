@@ -51,7 +51,7 @@ use market_model::{
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     prediction::{
         PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
-        PredictionOptionSummary,
+        PredictionOptionSummary, PredictionOracleStatus,
     },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
@@ -303,15 +303,24 @@ fn build_prediction_page() -> PredictionEventsPage {
             },
             title: SmolStr::new_static(title),
             category: cat.clone(),
+            tags: vec![cat.label.clone()],
+            oracle_status: PredictionOracleStatus::Active,
             options: opts
                 .iter()
                 .map(|(l, p)| PredictionOptionSummary {
                     label: SmolStr::new_static(l),
                     probability: Some(dec(p)),
+                    change_24h: None,
                 })
                 .collect(),
             volume: Some(dec(vol)),
+            volume_24h: Some(dec(vol)),
+            change_24h: None,
+            best_bid: None,
+            best_ask: None,
+            spread: None,
             liquidity: Some(dec(liq)),
+            open_interest: None,
             end_time: Some(ts(1_795_000_000_000)),
         }
     };
