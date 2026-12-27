@@ -1577,7 +1577,6 @@ widget:
     ai_unavailable: 本地翻译不可用
     all_groups: 全部分类
     area_fill: 面积填充
-    back_to_compare: 返回对比
     back_to_latest: 回到最新
     binary_both: 是 + 否
     binary_no: 否
@@ -1612,9 +1611,11 @@ widget:
     book_total: 累计
     book_vwap: 均价
     chart:
+      area_disabled_tooltip: 面积填充仅在单结果折线图下可用
       ask_guide: 卖一
       bid_guide: 买一
       candles: K线
+      candles_disabled_tooltip: 当前市场或周期暂无 K 线数据
       dist_24h_ago: 24h 前
       dist_cdf: 累积分布
       dist_empty: 档位不足，无法生成隐含分布
@@ -1637,7 +1638,10 @@ widget:
       ruler_delta: '变动 %{delta}'
       ruler_duration: 跨度
       ruler_esc_hint: 按 Esc 退出
+      trend_only_disabled_tooltip: 仅在走势图模式下可用
+      vig_disabled_tooltip: 仅适用于互斥多选事件
       volume_bars: 成交量柱
+      volume_disabled_tooltip: 当前数据不含成交量，无法显示成交量柱
     chart_options: 图表选项
     condition_id: 条件 ID
     countdown_ended: 已截止
@@ -1661,9 +1665,9 @@ widget:
     depth_cumulative: 累计深度
     depth_shares: 份额
     depth_usdc: USDC
-    dock_bottom: 停靠底部
-    dock_right: 停靠右侧
-    drilldown: 查看明细
+    detail_close: 关闭详情面板
+    dock_bottom: 上下分栏
+    dock_right: 左右分栏
     event_id: 事件 ID
     event_load_failed: 加载预测事件失败
     liquidity: 流动性
@@ -1705,7 +1709,6 @@ widget:
       spread: 点差
     outcomes_bind: 在副面板查看
     outcomes_change: 24h 变化
-    outcomes_drilldown: 查看 Yes/No
     outcomes_liquidity: 流动性
     outcomes_max_curves_notice: 图表最多同时显示 6 条结果曲线
     outcomes_name: 结果
@@ -1719,10 +1722,7 @@ widget:
       implied_apy: 隐含年化
       implied_apy_short: 年化
       implied_apy_tooltip: 按到期结算为 100% 折算的零息债券隐含年化收益
-      implied_apy_value: '年化 %{apy}'
       open_interest: 未平仓持仓
-      open_interest_short: 持仓
-      overround_value: 'Σ %{sum}'
       vig_normalize: 去水归一 (100%)
       vig_normalized_badge: 已归一
       vig_tooltip: 剔除平台溢价，将互斥结果隐含概率归一化至 100%
@@ -1750,7 +1750,6 @@ widget:
       open_external: '在 %{venue} 打开'
       open_external_generic: 打开外部页面
       tick_size: 最小价差
-    rules_button: 规则
     rules_title: 市场规则与详情
     scale_auto: 自动
     scale_full: 0–100%
@@ -1762,6 +1761,7 @@ widget:
       all_disconnected_title: 暂无已连接的预测市场平台
       all_venues: 全部平台
       auto_refresh_countdown: '%{seconds} 秒后自动刷新'
+      back_to_event: 返回事件
       back_to_scanner: 市场扫描
       change_24h: 24h
       configure_credentials: 配置凭据
@@ -1779,7 +1779,6 @@ widget:
       more_options: '还有 %{count} 个'
       network_settings: 代理设置
       open_interest: 持仓
-      open_monitor: 查看详情
       refresh: 刷新
       refresh_tooltip: 立即刷新
       search_placeholder: 搜索预测事件…
@@ -1805,11 +1804,21 @@ widget:
     status_resolved: 已结算
     sub_panel_collapse: 收起副面板
     sub_panel_expand: 展开副面板
+    summary:
+      change_24h: '24h：'
+      implied_apy: '年化：'
+      lead: '领先概率：'
+      liquidity: '流动性：'
+      open_interest: '持仓：'
+      overround: '隐含总和：'
+      remaining: '剩余：'
+      volume: '总成交：'
     tab_book: 订单簿
     tab_depth: 深度图
     tab_outcomes: 全部结果
     tab_rules: 规则
     tab_trades: 成交
+    tab_yes_no_chart: Yes/No 图表
     timeframe: 预测市场时间范围
     trades:
       all: 全部
@@ -1839,7 +1848,6 @@ widget:
     unit_label: 赔率单位
     unit_percent: "%"
     unit_percent_name: 概率 (%)
-    volume: 总成交
     volume_24h: 24h 成交
   descriptions:
     candlestick: 多资产、跨市场覆盖的强大图表

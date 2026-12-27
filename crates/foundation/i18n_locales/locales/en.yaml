@@ -1577,7 +1577,6 @@ widget:
     ai_unavailable: Local translation unavailable
     all_groups: All categories
     area_fill: Area fill
-    back_to_compare: Back to Compare
     back_to_latest: Back to Latest
     binary_both: Yes + No
     binary_no: 'No'
@@ -1612,9 +1611,11 @@ widget:
     book_total: Total
     book_vwap: VWAP
     chart:
+      area_disabled_tooltip: Area fill is only available for single-outcome line charts
       ask_guide: Ask
       bid_guide: Bid
       candles: Candlesticks
+      candles_disabled_tooltip: Candlesticks are unavailable for this market or timeframe
       dist_24h_ago: 24h ago
       dist_cdf: CDF
       dist_empty: Not enough strikes for distribution
@@ -1637,7 +1638,10 @@ widget:
       ruler_delta: 'Δ %{delta}'
       ruler_duration: Duration
       ruler_esc_hint: Press Esc to clear
+      trend_only_disabled_tooltip: Only available in Trend chart mode
+      vig_disabled_tooltip: Only available for mutually exclusive multi-outcome events
       volume_bars: Volume bars
+      volume_disabled_tooltip: Volume bars are unavailable without OHLC candle volume
     chart_options: Chart options
     condition_id: Condition ID
     countdown_ended: Ended
@@ -1661,9 +1665,9 @@ widget:
     depth_cumulative: Cumulative
     depth_shares: Shares
     depth_usdc: USDC
-    dock_bottom: Dock bottom
-    dock_right: Dock right
-    drilldown: Drill Down
+    detail_close: Close detail panel
+    dock_bottom: Top-bottom split
+    dock_right: Side-by-side split
     event_id: Event ID
     event_load_failed: Failed to load prediction event
     liquidity: Liq
@@ -1705,7 +1709,6 @@ widget:
       spread: Spread
     outcomes_bind: Show in sub-panel
     outcomes_change: 24h Chg
-    outcomes_drilldown: Inspect Yes/No
     outcomes_liquidity: Liquidity
     outcomes_max_curves_notice: Chart displays at most 6 outcomes simultaneously
     outcomes_name: Outcome
@@ -1719,10 +1722,7 @@ widget:
       implied_apy: Implied APY
       implied_apy_short: APY
       implied_apy_tooltip: Zero-coupon annualized return if this outcome resolves to 100% at expiry
-      implied_apy_value: '%{apy} APY'
       open_interest: Open Interest
-      open_interest_short: OI
-      overround_value: 'Σ %{sum}'
       vig_normalize: Normalize (100%)
       vig_normalized_badge: 100% Norm
       vig_tooltip: Normalize mutually exclusive implied probabilities to sum to 100%
@@ -1750,7 +1750,6 @@ widget:
       open_external: 'Open on %{venue}'
       open_external_generic: Open External Page
       tick_size: Tick Size
-    rules_button: Rules
     rules_title: Market Rules & Details
     scale_auto: Auto
     scale_full: 0–100%
@@ -1762,6 +1761,7 @@ widget:
       all_disconnected_title: No Prediction Venues Connected
       all_venues: All Venues
       auto_refresh_countdown: 'Auto-refresh in %{seconds}s'
+      back_to_event: Back to Event
       back_to_scanner: Scanner
       change_24h: 24h
       configure_credentials: Configure Credentials
@@ -1779,7 +1779,6 @@ widget:
       more_options: '+%{count} more'
       network_settings: Network Settings
       open_interest: OI
-      open_monitor: Open Event
       refresh: Refresh
       refresh_tooltip: Refresh now
       search_placeholder: Search prediction events…
@@ -1805,11 +1804,21 @@ widget:
     status_resolved: Resolved
     sub_panel_collapse: Collapse sub-panel
     sub_panel_expand: Expand sub-panel
+    summary:
+      change_24h: '24h:'
+      implied_apy: 'APY:'
+      lead: 'Lead:'
+      liquidity: 'Liq:'
+      open_interest: 'OI:'
+      overround: 'Sum:'
+      remaining: 'Left:'
+      volume: 'Vol:'
     tab_book: Order Book
     tab_depth: Depth
     tab_outcomes: Outcomes
     tab_rules: Rules
     tab_trades: Trades
+    tab_yes_no_chart: Yes/No Chart
     timeframe: Prediction market timeframe
     trades:
       all: All
@@ -1839,7 +1848,6 @@ widget:
     unit_label: Odds Unit
     unit_percent: "%"
     unit_percent_name: Probability (%)
-    volume: Vol
     volume_24h: 24h Vol
   descriptions:
     candlestick: Powerful multi-asset charts with cross-market coverage

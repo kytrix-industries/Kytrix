@@ -292,13 +292,8 @@ pub trait InstrumentTabBehavior {
     ) {
     }
 
-    fn on_pick_requested(
-        &mut self,
-        _tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
-        _is_active: bool,
-        _ctx: &mut WidgetContext<'_>,
-    ) -> bool {
-        false
+    fn supports_tab_pick_action(&self) -> bool {
+        true
     }
 
     fn unmount(&mut self, _ctx: &mut WidgetContext<'_>) {}
@@ -1095,7 +1090,8 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         ctx: &mut WidgetContext<'_>,
         force_theme: bool,
     ) {
-        let pick_tip = ctx.text("window.pane.select_instrument");
+        let supports_pick = body.supports_tab_pick_action();
+        let pick_tip = supports_pick.then(|| ctx.text("window.pane.select_instrument"));
         self.items_scratch.clear();
         self.items_scratch.reserve(self.tabs.len());
         for (idx, tab) in self.tabs.iter().enumerate() {
@@ -1104,10 +1100,14 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
                 .selection
                 .as_ref()
                 .map(|sel| venue_brand_icon(sel.listing.route.venue));
-            let inline_action = active.then(|| TabInlineAction {
-                icon: IconName::Coins,
-                tooltip: pick_tip.clone(),
-            });
+            let inline_action = if active {
+                pick_tip.as_ref().map(|tooltip| TabInlineAction {
+                    icon: IconName::Coins,
+                    tooltip: tooltip.clone(),
+                })
+            } else {
+                None
+            };
             self.items_scratch.push(PaneTabItem {
                 id: tab.id.clone(),
                 label: body.tab_label(tab, ctx.host),
@@ -1162,17 +1162,8 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         body: &mut B,
         ctx: &mut WidgetContext<'_>,
     ) {
-        if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
-            let is_active = pos == self.active_tab;
-            if body.on_pick_requested(&mut self.tabs[pos], is_active, ctx) {
-                if !is_active {
-                    self.switch_to_index(pos, false, body, ctx);
-                } else {
-                    self.sync_active_surface(ctx);
-                    self.sync_strip(body, ctx, false);
-                }
-                return;
-            }
+        if !body.supports_tab_pick_action() {
+            return;
         }
         let current = self
             .selection_for_tab(&tab_id)
@@ -1245,7 +1236,13 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
                     anchor_rect,
                     pointer_pos,
                 } => {
-                    self.open_tab_context_menu(tab_id, anchor_rect, pointer_pos, ctx);
+                    self.open_tab_context_menu(
+                        tab_id,
+                        anchor_rect,
+                        pointer_pos,
+                        body.supports_tab_pick_action(),
+                        ctx,
+                    );
                 }
                 TabStripEvent::Reorder {
                     from_index,
@@ -1305,6 +1302,7 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         tab_id: TabId,
         _anchor_rect: ui::math::LogicalRect,
         pointer_pos: LogicalPoint,
+        supports_pick: bool,
         ctx: &mut WidgetContext<'_>,
     ) {
         self.close_context_menu_immediate(ctx.ui.window);
@@ -1316,9 +1314,12 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
         let has_multiple = self.tabs.len() > 1;
 
         let mut entries = Vec::with_capacity(4);
-        entries.push(MenuEntry::Item(
-            MenuItem::new("pick", ctx.text("window.pane.select_instrument")).icon(IconName::Coins),
-        ));
+        if supports_pick {
+            entries.push(MenuEntry::Item(
+                MenuItem::new("pick", ctx.text("window.pane.select_instrument"))
+                    .icon(IconName::Coins),
+            ));
+        }
         if is_unpinned {
             entries.push(MenuEntry::Item(
                 MenuItem::new("pin", ctx.text("window.pane.pin_tab")).icon(IconName::Pin),
@@ -1334,6 +1335,9 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
                 MenuItem::new("close_other", ctx.text("window.pane.close_other_tabs"))
                     .icon(IconName::XCircle),
             ));
+        }
+        if entries.is_empty() {
+            return;
         }
 
         let queue = Rc::clone(&self.pending_menu_actions);
