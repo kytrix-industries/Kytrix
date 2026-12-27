@@ -4,8 +4,8 @@ use market_model::{
     instrument::ListingKey,
     market::{Adjustment, CandleQuery, TimeFrame},
     prediction::{
-        PredictionEventDetail, PredictionEventRef, PredictionEventsQuery, PredictionLegRef,
-        PredictionRange,
+        PredictionEventDetail, PredictionEventRef, PredictionEventsQuery, PredictionEventsSort,
+        PredictionLegRef, PredictionRange,
     },
     venue::{HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, VenueId, VenueRoute},
 };
@@ -23,7 +23,8 @@ use crate::runner::{
     HEAVY_REST_TIMEOUT, LiveHarness, ProbeFailure, REST_TIMEOUT, VenueReport, WS_ACTIVE_TIMEOUT,
     WS_SPORADIC_CONNECT_TIMEOUT, check_all_tickers, check_candles, check_catalog_scope,
     check_no_unresolved_template_title, check_order_book, check_order_book_lenient_empty,
-    check_order_book_update, check_perp_snapshots, check_prediction_order_book,
+    check_order_book_update, check_perp_snapshots, check_prediction_event_card,
+    check_prediction_event_detail, check_prediction_order_book,
     check_prediction_order_book_updates, check_prediction_series, check_prediction_series_ws,
     check_prediction_trades, check_single_candle, check_single_trade, check_ticker, check_trades,
     check_trades_allow_empty, pick_preferred_listing,
@@ -511,6 +512,7 @@ async fn probe_prediction(
         venue: VenueId::Hyperliquid,
         category: None,
         search: None,
+        sort: PredictionEventsSort::Volume24h,
         cursor: None,
         page_size: 25,
     };
@@ -529,6 +531,7 @@ async fn probe_prediction(
                 }
                 for card in &p.events {
                     check_no_unresolved_template_title(card.title.as_str())?;
+                    check_prediction_event_card(card)?;
                 }
                 Ok(format!(
                     "events={} categories={}",
@@ -559,12 +562,9 @@ async fn probe_prediction(
             || pred.prediction_event(ctx, candidate_event.clone()),
             |d| {
                 check_no_unresolved_template_title(d.title.as_str())?;
-                if d.markets.is_empty() {
-                    return Err(ProbeFailure::assertion(
-                        "hyperliquid prediction_event has zero markets",
-                    ));
-                }
-                Ok(format!("title=\"{}\" markets={}", d.title, d.markets.len()))
+                let summary =
+                    check_prediction_event_detail(d, "https://app.hyperliquid.xyz/trade")?;
+                Ok(format!("title=\"{}\" {summary}", d.title))
             },
         )
         .await?;
@@ -612,7 +612,7 @@ async fn probe_prediction(
                     PredictionRange::Day1,
                 )
             },
-            |series| check_prediction_series(series, legs.len()),
+            |series| check_prediction_series(series, legs.len(), true),
         )
         .await;
 
@@ -629,7 +629,16 @@ async fn probe_prediction(
                     active_leg.clone(),
                 )
             },
-            |book| check_prediction_order_book(book, false),
+            |book| {
+                let summary = check_prediction_order_book(book, false)?;
+                if book.tick_size > Decimal::new(1, 4) {
+                    return Err(ProbeFailure::assertion(format!(
+                        "hyperliquid prediction book tick_size {} exceeds 0.0001",
+                        book.tick_size
+                    )));
+                }
+                Ok(summary)
+            },
         )
         .await;
 

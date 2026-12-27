@@ -598,6 +598,7 @@ pub fn decode_series_updates(
             out.push(PredictionSeries {
                 leg: legs[idx].clone(),
                 points,
+                candles: Vec::new(),
             });
         }
     }

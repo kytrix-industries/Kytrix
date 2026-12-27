@@ -32,8 +32,8 @@ use crate::{
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
-        PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
-        PredictionSeries, PredictionTrade,
+        PredictionLegRef, PredictionOracleStatus, PredictionOrderBook, PredictionOrderBookUpdate,
+        PredictionRange, PredictionSeries, PredictionTrade, sort_prediction_event_cards,
     },
     venue::{ScopeDescriptor, VenueId, VenueRoute},
 };
@@ -840,13 +840,34 @@ impl MarketDataSource for InMemoryMarketHub {
                 });
             res.map(|mut page| {
                 if let Some(ref cat) = query.category {
-                    page.events
-                        .retain(|ev| ev.category.key.eq_ignore_ascii_case(cat.as_str()));
+                    page.events.retain(|ev| {
+                        ev.category.key.eq_ignore_ascii_case(cat.as_str())
+                            || ev.category.label.eq_ignore_ascii_case(cat.as_str())
+                    });
                 }
                 if let Some(ref search) = query.search {
-                    page.events
-                        .retain(|ev| contains_ascii_case_insensitive(ev.title.as_str(), search));
+                    let needle = search.trim();
+                    if !needle.is_empty() {
+                        page.events.retain(|ev| {
+                            contains_ascii_case_insensitive(ev.title.as_str(), needle)
+                                || contains_ascii_case_insensitive(
+                                    ev.event.event_id.as_str(),
+                                    needle,
+                                )
+                                || ev.options.iter().any(|opt| {
+                                    contains_ascii_case_insensitive(opt.label.as_str(), needle)
+                                })
+                                || ev.tags.iter().any(|tag| {
+                                    contains_ascii_case_insensitive(tag.as_str(), needle)
+                                })
+                        });
+                    }
                 }
+                sort_prediction_event_cards(
+                    &mut page.events,
+                    query.sort,
+                    UnixMillis::now().as_i64(),
+                );
                 if query.page_size > 0 && page.events.len() > query.page_size {
                     page.events.truncate(query.page_size);
                 }
@@ -871,10 +892,15 @@ impl MarketDataSource for InMemoryMarketHub {
                         title: SmolStr::new_static(""),
                         description: None,
                         resolution_source: None,
+                        external_url: None,
+                        oracle_status: PredictionOracleStatus::Active,
+                        tags: Vec::new(),
                         mutually_exclusive: None,
                         volume: None,
                         volume_24h: None,
                         liquidity: None,
+                        open_interest: None,
+                        close_time: None,
                         end_time: None,
                         markets: Vec::new(),
                     })

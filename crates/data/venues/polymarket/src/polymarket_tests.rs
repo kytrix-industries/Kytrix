@@ -30,8 +30,9 @@ use market_model::{
     market::{OrderBookLevel, TradeSide},
     ports::{MarketDataSource, VenueDirectory},
     prediction::{
-        PredictionEventRef, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
-        PredictionMarketStatus, PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
+        PredictionEventRef, PredictionEventsQuery, PredictionEventsSort, PredictionLegRef,
+        PredictionMarketRef, PredictionMarketStatus, PredictionOracleStatus,
+        PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
     },
     venue::{CapabilityId, POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
@@ -1150,6 +1151,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                 venue: VenueId::Polymarket,
                 category: Some(SmolStr::new_static("crypto")),
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("c0")),
                 page_size: 0,
             },
@@ -1184,6 +1186,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                 venue: VenueId::Polymarket,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("allclosed")),
                 page_size: 500,
             },
@@ -1206,6 +1209,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                 venue: VenueId::Polymarket,
                 category: Some(SmolStr::new_static("finance")),
                 search: Some(SmolStr::new_static("bitcoin")),
+                sort: PredictionEventsSort::Volume24h,
                 cursor: None,
                 page_size: 25,
             },
@@ -1222,6 +1226,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                 venue: VenueId::Polymarket,
                 category: None,
                 search: Some(SmolStr::new_static("bitcoin")),
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("2")),
                 page_size: 25,
             },
@@ -1280,6 +1285,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                     venue: VenueId::Binance,
                     category: None,
                     search: None,
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: None,
                     page_size: 10,
                 }
@@ -1295,6 +1301,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                     venue: VenueId::Polymarket,
                     category: Some(SmolStr::new_static("bad-cat")),
                     search: None,
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: None,
                     page_size: 10,
                 }
@@ -1310,6 +1317,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                     venue: VenueId::Polymarket,
                     category: None,
                     search: Some(SmolStr::new_static("btc")),
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: Some(SmolStr::new_static("0")),
                     page_size: 10,
                 }
@@ -1325,6 +1333,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                     venue: VenueId::Polymarket,
                     category: None,
                     search: None,
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: Some(SmolStr::new_static("err429")),
                     page_size: 10,
                 }
@@ -1348,6 +1357,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                         venue: VenueId::Polymarket,
                         category: None,
                         search: None,
+                        sort: PredictionEventsSort::Volume24h,
                         cursor: Some(SmolStr::new(bad_cursor)),
                         page_size: 10,
                     }
@@ -1364,6 +1374,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                     venue: VenueId::Polymarket,
                     category: None,
                     search: Some(SmolStr::new_static("searcherr")),
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: None,
                     page_size: 10,
                 }
@@ -1427,6 +1438,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                     venue: VenueId::Polymarket,
                     category: None,
                     search: None,
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: None,
                     page_size: 10,
                 }
@@ -1442,6 +1454,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                     venue: VenueId::Polymarket,
                     category: None,
                     search: Some(SmolStr::new_static("btc")),
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: None,
                     page_size: 10,
                 }
@@ -1487,6 +1500,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                 venue: VenueId::Polymarket,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: None,
                 page_size: 12,
             },
@@ -1526,6 +1540,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
                 venue: VenueId::Polymarket,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: None,
                 page_size: 12,
             },
@@ -2014,6 +2029,7 @@ async fn ws_loopback_heartbeat_multiplex_reconnect_gap_and_hub_integration() {
             venue: VenueId::Polymarket,
             category: None,
             search: None,
+            sort: PredictionEventsSort::Volume24h,
             cursor: None,
             page_size: 10,
         })
@@ -2386,6 +2402,7 @@ async fn adapter_and_hub_disconnect_resets_tracker_closes_ws_and_allows_reconnec
             venue: VenueId::Polymarket,
             category: None,
             search: None,
+            sort: PredictionEventsSort::Volume24h,
             cursor: None,
             page_size: 10,
         })
@@ -3705,6 +3722,7 @@ async fn wave3_overflow_bounds_pagination_cap_and_backpressure_resync() {
                 venue: VenueId::Polymarket,
                 category: None,
                 search: Some(SmolStr::new_static("q")),
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("4294967295")),
                 page_size: 10,
             },
@@ -3720,6 +3738,7 @@ async fn wave3_overflow_bounds_pagination_cap_and_backpressure_resync() {
                 venue: VenueId::Polymarket,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("self-loop")),
                 page_size: 10,
             },
@@ -3735,6 +3754,7 @@ async fn wave3_overflow_bounds_pagination_cap_and_backpressure_resync() {
                 venue: VenueId::Polymarket,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("empty-page")),
                 page_size: 10,
             },
@@ -4043,4 +4063,292 @@ fn clob_v2_fast_path_and_streaming_edge_cases() {
     assert_eq!(trades_unsorted_and_edge[2].trade_id.as_str(), "0xmid");
     assert_eq!(trades_unsorted_and_edge[3].trade_id.as_str(), "0xquoted");
     assert_eq!(trades_unsorted_and_edge[3].notional, Decimal::ONE);
+}
+
+#[tokio::test]
+async fn gamma_v1_v2_oracle_status_keyset_sorts_and_enriched_fields_loopback() {
+    let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let queries_ref = Arc::clone(&seen_queries);
+    let handler: HttpHandler = Arc::new(move |path, query, _body| {
+        let q = query.unwrap_or_default();
+        queries_ref.lock().push(format!("{path}?{q}"));
+        match path.as_str() {
+            "/events/keyset" if q.contains("parent_event_id=") => {
+                (StatusCode::OK, r#"{"events":[]}"#.to_owned())
+            }
+            "/events/keyset" => (
+                StatusCode::OK,
+                r#"{"events":[
+                    {
+                        "id": "ev-v2-single",
+                        "slug": "nba-mem-lac-2026-12-26",
+                        "title": "Grizzlies vs Clippers",
+                        "volume": 3282885.5,
+                        "volume24hr": 3273019.25,
+                        "liquidity": 2571916.5,
+                        "openInterest": 2547113.75,
+                        "endDate": "2026-12-27T03:30:00Z",
+                        "tags": [
+                            {"id":"1","label":"Sports","slug":"sports"},
+                            {"id":"745","label":"NBA","slug":"nba"},
+                            {"id":"746","label":"nba","slug":"nba-dup"},
+                            {"id":"2","slug":"games"},
+                            {"id":"3","label":"T3"},
+                            {"id":"4","label":"T4"},
+                            {"id":"5","label":"T5"},
+                            {"id":"6","label":"T6"}
+                        ],
+                        "markets": [{
+                            "id": "m-v2-1",
+                            "version": "v2",
+                            "resolutionStatus": "active",
+                            "umaResolutionStatuses": "[]",
+                            "active": true,
+                            "closed": false,
+                            "bestBid": 0.61,
+                            "bestAsk": 0.63,
+                            "oneDayPriceChange": 0.125,
+                            "orderPriceMinTickSize": 0.001,
+                            "outcomes": "[\"Yes\",\"No\"]",
+                            "outcomePrices": "[\"0.62\",\"0.38\"]",
+                            "positionIds": "[\"p1\",\"p2\"]"
+                        }]
+                    },
+                    {
+                        "id": "ev-v1-disputed",
+                        "slug": "bad slug/with spaces",
+                        "title": "Disputed Event",
+                        "volume": 1000,
+                        "markets": [
+                            {
+                                "id": "m-d1",
+                                "version": "v1",
+                                "active": true,
+                                "closed": false,
+                                "openInterest": 400.5,
+                                "umaResolutionStatuses": "[\"proposed\",\"disputed\"]",
+                                "bestBid": 0.70,
+                                "bestAsk": 0.60,
+                                "spread": 0.02,
+                                "oneDayPriceChange": -0.05,
+                                "outcomes": ["Yes", "No"],
+                                "outcomePrices": ["0.55", "0.45"]
+                            },
+                            {
+                                "id": "m-d2",
+                                "version": "v2",
+                                "resolutionStatus": "resolved",
+                                "active": true,
+                                "closed": true,
+                                "openInterest": 100.5,
+                                "outcomes": ["Yes", "No"],
+                                "outcomePrices": ["1", "0"]
+                            }
+                        ]
+                    },
+                    {
+                        "id": "ev-3leg",
+                        "title": "Three Way",
+                        "markets": [{
+                            "id": "m-3",
+                            "version": "v2",
+                            "resolutionStatus": "proposed",
+                            "umaResolutionStatuses": "[broken",
+                            "oneDayPriceChange": 0.03,
+                            "outcomes": ["A", "B", "C"],
+                            "outcomePrices": ["0.5", "0.3", "0.2"]
+                        }]
+                    }
+                ],"next_cursor":null}"#
+                    .to_owned(),
+            ),
+            "/events/ev-v2-detail" => (
+                StatusCode::OK,
+                r#"{
+                    "id": "ev-v2-detail",
+                    "slug": "nba-phx-dal-2026-12-26",
+                    "title": "Suns vs Mavericks",
+                    "volume": 1763612.0,
+                    "volume24hr": 1737762.5,
+                    "liquidity": 16287.2,
+                    "tags": [{"id":"1","label":"Sports","slug":"sports"},{"id":"745","label":"NBA","slug":"nba"}],
+                    "markets": [
+                        {
+                            "id": "m-res-v2",
+                            "version": "v2",
+                            "resolutionStatus": "resolved",
+                            "active": true,
+                            "closed": true,
+                            "closedTime": "2026-12-27 03:56:41.122916+00",
+                            "endDate": "2026-12-27T01:00:00Z",
+                            "openInterest": 12000.5,
+                            "bestBid": 0.999,
+                            "bestAsk": 1.0,
+                            "spread": 0.001,
+                            "oneDayPriceChange": 0.2545,
+                            "orderPriceMinTickSize": 0.001,
+                            "outcomes": ["Suns", "Mavericks"],
+                            "outcomePrices": ["1", "0"],
+                            "positionIds": ["pos-suns", "pos-mavs"]
+                        },
+                        {
+                            "id": "m-disp-v1",
+                            "version": "v1",
+                            "umaResolutionStatus": "disputed",
+                            "active": false,
+                            "closed": true,
+                            "closedTime": "2026-02-03 07:51:36+00",
+                            "openInterest": 500.25,
+                            "outcomes": ["Yes", "No"],
+                            "outcomePrices": ["0.5", "0.5"],
+                            "clobTokenIds": ["tok-y", "tok-n"]
+                        }
+                    ]
+                }"#
+                .to_owned(),
+            ),
+            _ => (StatusCode::NOT_FOUND, String::new()),
+        }
+    });
+
+    let addr = spawn_http_server(handler).await;
+    let base = format_smolstr!("http://{addr}");
+    let adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: base.clone(),
+        clob_http: base.clone(),
+        data_http: base,
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
+    });
+    let (ctx, _tr) = make_ctx(ReconnectPolicy::default());
+
+    for (sort, expected_fragment) in [
+        (
+            PredictionEventsSort::Volume24h,
+            "order=volume24hr&ascending=false",
+        ),
+        (
+            PredictionEventsSort::Liquidity,
+            "order=liquidity&ascending=false",
+        ),
+        (
+            PredictionEventsSort::OpenInterest,
+            "order=openInterest&ascending=false",
+        ),
+        (
+            PredictionEventsSort::EndTime,
+            "order=endDate&ascending=true",
+        ),
+        (
+            PredictionEventsSort::Change24h,
+            "order=volume24hr&ascending=false",
+        ),
+        (
+            PredictionEventsSort::Spread,
+            "order=volume24hr&ascending=false",
+        ),
+        (
+            PredictionEventsSort::ImpliedApy,
+            "order=volume24hr&ascending=false",
+        ),
+    ] {
+        let page = adapter
+            .prediction_events(
+                &ctx,
+                PredictionEventsQuery {
+                    venue: VenueId::Polymarket,
+                    category: None,
+                    search: None,
+                    sort,
+                    cursor: None,
+                    page_size: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 3);
+        let last_q = seen_queries.lock().last().cloned().unwrap();
+        assert!(last_q.contains(expected_fragment), "query={last_q}");
+        if sort == PredictionEventsSort::EndTime {
+            assert!(last_q.contains("end_date_min="), "query={last_q}");
+        }
+    }
+
+    let page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Polymarket,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+
+    let c0 = &page.events[0];
+    assert_eq!(c0.oracle_status, PredictionOracleStatus::Active);
+    assert_eq!(c0.volume_24h, Some(Decimal::new(327301925, 2)));
+    assert_eq!(c0.open_interest, Some(Decimal::new(254711375, 2)));
+    assert_eq!(c0.best_bid, Some(Decimal::new(61, 2)));
+    assert_eq!(c0.best_ask, Some(Decimal::new(63, 2)));
+    assert_eq!(c0.spread, Some(Decimal::new(2, 2)));
+    assert_eq!(c0.change_24h, Some(Decimal::new(125, 3)));
+    assert_eq!(c0.options[0].change_24h, Some(Decimal::new(125, 3)));
+    assert_eq!(c0.options[1].change_24h, Some(Decimal::new(-125, 3)));
+    assert_eq!(c0.tags.len(), 6);
+    assert_eq!(c0.tags[0].as_str(), "Sports");
+    assert_eq!(c0.tags[1].as_str(), "NBA");
+    assert_eq!(c0.tags[2].as_str(), "games");
+
+    let c1 = &page.events[1];
+    assert_eq!(c1.oracle_status, PredictionOracleStatus::Disputed);
+    assert_eq!(c1.open_interest, Some(Decimal::new(501, 0)));
+    assert_eq!(c1.best_bid, None);
+    assert_eq!(c1.best_ask, None);
+    assert_eq!(c1.spread, Some(Decimal::new(2, 2)));
+    assert_eq!(c1.change_24h, Some(Decimal::new(-5, 2)));
+
+    let c2 = &page.events[2];
+    assert_eq!(c2.oracle_status, PredictionOracleStatus::Proposed);
+    assert_eq!(c2.options[0].change_24h, Some(Decimal::new(3, 2)));
+    assert_eq!(c2.options[1].change_24h, None);
+    assert_eq!(c2.options[2].change_24h, None);
+
+    let detail = adapter
+        .prediction_event(&ctx, event_ref("ev-v2-detail"))
+        .await
+        .unwrap();
+    assert_eq!(
+        detail.external_url.as_deref(),
+        Some("https://polymarket.com/event/nba-phx-dal-2026-12-26")
+    );
+    assert_eq!(detail.oracle_status, PredictionOracleStatus::Disputed);
+    assert_eq!(detail.open_interest, Some(Decimal::new(1250075, 2)));
+    assert!(detail.close_time.is_some());
+    assert_eq!(
+        detail.tags,
+        vec![SmolStr::new_static("Sports"), SmolStr::new_static("NBA")]
+    );
+
+    let dm0 = &detail.markets[0];
+    assert_eq!(dm0.status, PredictionMarketStatus::Resolved);
+    assert_eq!(dm0.oracle_status, PredictionOracleStatus::Resolved);
+    assert_eq!(dm0.resolved_outcome.as_deref(), Some("Suns"));
+    assert_eq!(dm0.tick_size, Some(Decimal::new(1, 3)));
+    assert_eq!(dm0.best_bid, Some(Decimal::new(999, 3)));
+    assert_eq!(dm0.best_ask, Some(Decimal::ONE));
+    assert_eq!(dm0.change_24h, Some(Decimal::new(2545, 4)));
+    assert!(dm0.close_time.is_some());
+
+    let dm1 = &detail.markets[1];
+    assert_eq!(dm1.status, PredictionMarketStatus::Closed);
+    assert_eq!(dm1.oracle_status, PredictionOracleStatus::Disputed);
+    assert!(dm1.close_time.is_some());
+
+    assert!(parse_iso_timestamp("2026-12-27 03:56:41.122916+00").is_some());
+    assert!(parse_iso_timestamp("2026-02-03 07:51:36+00").is_some());
+    assert!(parse_iso_timestamp("2026-02-03 07:51:36-05").is_some());
 }

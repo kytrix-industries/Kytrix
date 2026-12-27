@@ -40,8 +40,9 @@ use market_model::{
     error::MarketError,
     market::{OrderBookLevel, TradeSide},
     prediction::{
-        PredictionEventRef, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
-        PredictionMarketStatus, PredictionOrderBookUpdate, PredictionRange,
+        PredictionEventRef, PredictionEventsQuery, PredictionEventsSort, PredictionLegRef,
+        PredictionMarketRef, PredictionMarketStatus, PredictionOracleStatus,
+        PredictionOrderBookUpdate, PredictionRange,
     },
     venue::{CapabilityId, KALSHI_PREDICT, VenueId, VenueRoute},
 };
@@ -80,15 +81,16 @@ use crate::{
     dto::{
         KALSHI_DEFAULT_HTTP, KALSHI_DEFAULT_WS, KALSHI_ROUTE_KEY, KalshiCandleOhlcDto,
         KalshiCandlestickDto, KalshiEventDto, KalshiLegSide, KalshiMarketDto, KalshiOrderbookFpDto,
-        KalshiOrderbookResponse, KalshiTradeDto, WireScalar, WireTimestamp, WsOrderbookDeltaMsg,
-        WsOrderbookSnapshotMsg, WsTickerMsg, all_categories, classify_category,
-        compute_yes_probability, contains_ascii_ignore_case, decode_trade_for_leg,
+        KalshiOrderbookResponse, KalshiPriceRange, KalshiTradeDto, WireScalar, WireTimestamp,
+        WsOrderbookDeltaMsg, WsOrderbookSnapshotMsg, WsTickerMsg, all_categories,
+        build_kalshi_external_url, classify_category, compute_yes_probability,
+        contains_ascii_ignore_case, decode_trade_for_leg, invert_candle_for_no,
         kalshi_predict_route, map_event_card, map_event_detail, normalize_market_status,
         parse_dollars, parse_fp, parse_kalshi_timestamp_iso, parse_kalshi_ts_auto,
-        validate_kalshi_route,
+        resolve_tick_size, validate_kalshi_route,
     },
     http::{
-        SeriesTickerCache, build_url, map_http_status, map_transport_error, parse_base_url,
+        MarketMetaCache, build_url, map_http_status, map_transport_error, parse_base_url,
         range_params,
     },
     ws::{
@@ -768,21 +770,82 @@ fn dto_book_and_http_helper_edge_cases() {
 
     assert_eq!(
         normalize_market_status(Some("open"), None),
-        (true, PredictionMarketStatus::Open, None)
+        (
+            true,
+            PredictionMarketStatus::Open,
+            PredictionOracleStatus::Active,
+            None
+        )
     );
     assert_eq!(
         normalize_market_status(Some("active"), None),
-        (true, PredictionMarketStatus::Open, None)
+        (
+            true,
+            PredictionMarketStatus::Open,
+            PredictionOracleStatus::Active,
+            None
+        )
     );
     assert_eq!(
         normalize_market_status(Some("closed"), None),
-        (false, PredictionMarketStatus::Closed, None)
+        (
+            false,
+            PredictionMarketStatus::Closed,
+            PredictionOracleStatus::Active,
+            None
+        )
+    );
+    assert_eq!(
+        normalize_market_status(Some("inactive"), None),
+        (
+            false,
+            PredictionMarketStatus::Closed,
+            PredictionOracleStatus::Active,
+            None
+        )
+    );
+    assert_eq!(
+        normalize_market_status(Some("initialized"), None),
+        (
+            false,
+            PredictionMarketStatus::Closed,
+            PredictionOracleStatus::Active,
+            None
+        )
+    );
+    assert_eq!(
+        normalize_market_status(Some("determined"), Some("yes")),
+        (
+            false,
+            PredictionMarketStatus::Closed,
+            PredictionOracleStatus::Proposed,
+            Some(SmolStr::new_static("Yes"))
+        )
+    );
+    assert_eq!(
+        normalize_market_status(Some("amended"), Some("no")),
+        (
+            false,
+            PredictionMarketStatus::Closed,
+            PredictionOracleStatus::Proposed,
+            Some(SmolStr::new_static("No"))
+        )
+    );
+    assert_eq!(
+        normalize_market_status(Some("disputed"), Some("yes")),
+        (
+            false,
+            PredictionMarketStatus::Closed,
+            PredictionOracleStatus::Disputed,
+            Some(SmolStr::new_static("Yes"))
+        )
     );
     assert_eq!(
         normalize_market_status(Some("settled"), Some("yes")),
         (
             false,
             PredictionMarketStatus::Resolved,
+            PredictionOracleStatus::Resolved,
             Some(SmolStr::new_static("Yes"))
         )
     );
@@ -791,6 +854,7 @@ fn dto_book_and_http_helper_edge_cases() {
         (
             false,
             PredictionMarketStatus::Resolved,
+            PredictionOracleStatus::Resolved,
             Some(SmolStr::new_static("No"))
         )
     );
@@ -799,12 +863,18 @@ fn dto_book_and_http_helper_edge_cases() {
         (
             false,
             PredictionMarketStatus::Resolved,
+            PredictionOracleStatus::Resolved,
             Some(SmolStr::new_static("Tie"))
         )
     );
     assert_eq!(
         normalize_market_status(None, None),
-        (true, PredictionMarketStatus::Open, None)
+        (
+            true,
+            PredictionMarketStatus::Open,
+            PredictionOracleStatus::Active,
+            None
+        )
     );
 
     assert!(!all_categories().is_empty());
@@ -1000,11 +1070,10 @@ fn dto_book_and_http_helper_edge_cases() {
         price: None,
         yes_bid: Some(KalshiCandleOhlcDto {
             close: Some(42),
-            close_dollars: None,
-            mean: None,
-            mean_dollars: None,
+            ..KalshiCandleOhlcDto::default()
         }),
         yes_ask: None,
+        ..KalshiCandlestickDto::default()
     };
     assert_eq!(candle_bid_only.yes_probability(), Some(dec("0.42")));
     let candle_ask_only = KalshiCandlestickDto {
@@ -1013,34 +1082,28 @@ fn dto_book_and_http_helper_edge_cases() {
         yes_bid: None,
         yes_ask: Some(KalshiCandleOhlcDto {
             close: Some(58),
-            close_dollars: None,
-            mean: None,
-            mean_dollars: None,
+            ..KalshiCandleOhlcDto::default()
         }),
+        ..KalshiCandlestickDto::default()
     };
     assert_eq!(candle_ask_only.yes_probability(), Some(dec("0.58")));
     let candle_extreme = KalshiCandlestickDto {
         end_period_ts: 1_700_000_000,
         price: None,
         yes_bid: Some(KalshiCandleOhlcDto {
-            close: None,
             close_dollars: Some(SmolStr::new(Decimal::MAX.to_string())),
-            mean: None,
-            mean_dollars: None,
+            ..KalshiCandleOhlcDto::default()
         }),
         yes_ask: Some(KalshiCandleOhlcDto {
-            close: None,
             close_dollars: Some(SmolStr::new(Decimal::MAX.to_string())),
-            mean: None,
-            mean_dollars: None,
+            ..KalshiCandleOhlcDto::default()
         }),
+        ..KalshiCandlestickDto::default()
     };
     assert_eq!(candle_extreme.yes_probability(), Some(Decimal::ONE));
     let candle_empty = KalshiCandlestickDto {
         end_period_ts: 1_700_000_000,
-        price: None,
-        yes_bid: None,
-        yes_ask: None,
+        ..KalshiCandlestickDto::default()
     };
     assert!(candle_empty.yes_probability().is_none());
 
@@ -1327,7 +1390,7 @@ fn dto_book_and_http_helper_edge_cases() {
         }"#,
     )
     .unwrap();
-    assert_eq!(raw_market.tick_size_decimal(), dec("0.01"));
+    assert_eq!(raw_market.tick_size_decimal(None), dec("0.01"));
     assert_eq!(
         raw_market.combined_rules().as_deref(),
         Some("Rule A\nRule B")
@@ -1375,7 +1438,7 @@ fn dto_book_and_http_helper_edge_cases() {
     assert_eq!(detail.mutually_exclusive, Some(true));
     assert!(detail.end_time.is_some());
 
-    let bounded_cache = SeriesTickerCache::with_capacity(2);
+    let bounded_cache = MarketMetaCache::with_capacity(2);
     assert!(bounded_cache.is_empty());
     let ev_cache: KalshiEventDto = serde_json::from_str(
         r#"{"event_ticker":"E","series_ticker":"S1","markets":[{"ticker":"M1"},{"ticker":"M2"},{"ticker":"M3"}]}"#,
@@ -1383,15 +1446,15 @@ fn dto_book_and_http_helper_edge_cases() {
     .unwrap();
     bounded_cache.record_event(&ev_cache, &[]);
     assert_eq!(bounded_cache.len(), 2);
-    assert!(bounded_cache.get("M1").is_none());
-    assert_eq!(bounded_cache.get("M2").as_deref(), Some("S1"));
-    assert_eq!(bounded_cache.get("M3").as_deref(), Some("S1"));
+    assert!(bounded_cache.series_ticker("M1").is_none());
+    assert_eq!(bounded_cache.series_ticker("M2").as_deref(), Some("S1"));
+    assert_eq!(bounded_cache.series_ticker("M3").as_deref(), Some("S1"));
     let ev_cache_update: KalshiEventDto = serde_json::from_str(
         r#"{"event_ticker":"E","series_ticker":"S2","markets":[{"ticker":"M2"}]}"#,
     )
     .unwrap();
     bounded_cache.record_event(&ev_cache_update, &[]);
-    assert_eq!(bounded_cache.get("M2").as_deref(), Some("S2"));
+    assert_eq!(bounded_cache.series_ticker("M2").as_deref(), Some("S2"));
     bounded_cache.clear();
     assert!(bounded_cache.is_empty());
 }
@@ -1721,6 +1784,7 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                 venue: VenueId::Kalshi,
                 category: Some(SmolStr::new_static("economics")),
                 search: Some(SmolStr::new_static("fed")),
+                sort: PredictionEventsSort::Volume24h,
                 cursor: None,
                 page_size: 10,
             },
@@ -1738,6 +1802,7 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                 venue: VenueId::Kalshi,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("same-c")),
                 page_size: 10,
             },
@@ -1754,6 +1819,7 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                 venue: VenueId::Kalshi,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: None,
                 page_size: 10,
             },
@@ -1771,6 +1837,7 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                 venue: VenueId::Kalshi,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("c0")),
                 page_size: 0,
             },
@@ -1786,6 +1853,7 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                     venue: VenueId::Polymarket,
                     category: None,
                     search: None,
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: None,
                     page_size: 10,
                 },
@@ -1800,6 +1868,7 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                 venue: VenueId::Kalshi,
                 category: Some(SmolStr::new_static("economics")),
                 search: Some(SmolStr::new_static("nomatch")),
+                sort: PredictionEventsSort::Volume24h,
                 cursor: None,
                 page_size: 10,
             },
@@ -2099,8 +2168,8 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
     }));
     adapter.on_venue_config_changed(&ctx, StreamCloseReason::Authentication);
     adapter.disconnect();
-    let cache = SeriesTickerCache::default();
-    assert!(cache.get("KXFED-26-25BP").is_none());
+    let cache = MarketMetaCache::default();
+    assert!(cache.series_ticker("KXFED-26-25BP").is_none());
 }
 
 struct RotationSecretStore {
@@ -2202,6 +2271,7 @@ async fn ensure_signer_does_not_poison_cache_across_credential_rotation() {
                     venue: VenueId::Kalshi,
                     category: None,
                     search: None,
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: None,
                     page_size: 5,
                 },
@@ -3183,4 +3253,427 @@ async fn ws_multi_ticker_series_auth_close_and_backpressure_paths() {
 
     ctx.ws_pool.close_all();
     ctx.transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn kalshi_price_ranges_cached_tick_size_ohlcv_and_enriched_fields() {
+    let (_kp, _, pem) = generate_rsa_2048_pkcs8_pem();
+    let (ctx, secrets, _venues_tx) = make_ctx(ReconnectPolicy::default());
+    store_kalshi_creds(&secrets, "key-rich", &pem).await;
+
+    let ob_requests = Arc::new(AtomicU32::new(0));
+    let ob_requests_srv = Arc::clone(&ob_requests);
+    let addr = spawn_http_server(Arc::new(move |path, _query, _headers, _body| {
+        if path.ends_with("/events") {
+            return (
+                StatusCode::OK,
+                r#"{
+                    "events": [
+                        {
+                            "event_ticker": "KXPOPE-70",
+                            "series_ticker": "KXPOPE",
+                            "title": "Next Pope",
+                            "category": "World",
+                            "mutually_exclusive": true,
+                            "settlement_sources": [
+                                {"name": "Vatican Press", "url": "https://press.vatican.va"},
+                                {"name": "vatican press", "url": "https://dup.example"},
+                                {"name": "Reuters", "url": "https://reuters.com"},
+                                {"url": "https://apnews.com"}
+                            ],
+                            "markets": [
+                                {
+                                    "ticker": "KXPOPE-70-A",
+                                    "yes_sub_title": "Candidate A",
+                                    "status": "active",
+                                    "yes_bid_dollars": "0.0450",
+                                    "yes_ask_dollars": "0.0480",
+                                    "previous_yes_bid_dollars": "0.0300",
+                                    "previous_yes_ask_dollars": "0.0340",
+                                    "volume_fp": "50000.00",
+                                    "volume_24h_fp": "1200.50",
+                                    "open_interest_fp": "15000.25",
+                                    "close_time": "2030-01-01T00:00:00Z",
+                                    "expected_expiration_time": "2030-01-02T12:00:00Z",
+                                    "price_level_structure": "tapered_deci_cent",
+                                    "price_ranges": [
+                                        {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                                        {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                                        {"start": "0.9000", "end": "1.0000", "step": "0.0010"}
+                                    ]
+                                },
+                                {
+                                    "ticker": "KXPOPE-70-B",
+                                    "yes_sub_title": "Candidate B",
+                                    "status": "determined",
+                                    "result": "no",
+                                    "yes_bid_dollars": "0.5200",
+                                    "yes_ask_dollars": "0.5400",
+                                    "previous_price_dollars": "0.5000",
+                                    "volume_fp": "10000.00",
+                                    "volume_24h_fp": "300.00",
+                                    "open_interest_fp": "2500.00",
+                                    "close_time": "2030-01-01T00:00:00Z",
+                                    "latest_expiration_time": "2030-01-05T00:00:00Z",
+                                    "price_ranges": [
+                                        {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                                        {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                                        {"start": "0.9000", "end": "1.0000", "step": "0.0010"}
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "event_ticker": "KXSOLO-1",
+                            "series_ticker": "KXSOLO",
+                            "title": "Single Binary",
+                            "category": "Economics",
+                            "markets": [
+                                {
+                                    "ticker": "KXSOLO-1-M",
+                                    "status": "disputed",
+                                    "yes_bid_dollars": "0.6000",
+                                    "yes_ask_dollars": "0.6200",
+                                    "previous_price_dollars": "0.5500",
+                                    "volume_fp": "8000.00",
+                                    "volume_24h_fp": "900.00",
+                                    "open_interest_fp": "4000.00",
+                                    "price_ranges": [
+                                        {"start": "0.0000", "end": "1.0000", "step": "0.0500"}
+                                    ]
+                                }
+                            ]
+                        }
+                    ],
+                    "cursor": null
+                }"#
+                .to_owned(),
+            );
+        }
+        if path.ends_with("/events/KXPOPE-70") {
+            return (
+                StatusCode::OK,
+                r#"{
+                    "event": {
+                        "event_ticker": "KXPOPE-70",
+                        "series_ticker": "KXPOPE",
+                        "title": "Next Pope",
+                        "category": "World",
+                        "mutually_exclusive": true,
+                        "settlement_sources": [
+                            {"name": "Vatican Press", "url": "https://press.vatican.va"},
+                            {"name": "Reuters", "url": "https://reuters.com"}
+                        ]
+                    },
+                    "markets": [
+                        {
+                            "ticker": "KXPOPE-70-A",
+                            "yes_sub_title": "Candidate A",
+                            "status": "active",
+                            "yes_bid_dollars": "0.0450",
+                            "yes_ask_dollars": "0.0480",
+                            "previous_yes_bid_dollars": "0.0300",
+                            "previous_yes_ask_dollars": "0.0340",
+                            "volume_fp": "50000.00",
+                            "volume_24h_fp": "1200.50",
+                            "open_interest_fp": "15000.25",
+                            "close_time": "2030-01-01T00:00:00Z",
+                            "expected_expiration_time": "2030-01-02T12:00:00Z",
+                            "price_ranges": [
+                                {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                                {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                                {"start": "0.9000", "end": "1.0000", "step": "0.0010"}
+                            ]
+                        },
+                        {
+                            "ticker": "KXPOPE-70-B",
+                            "yes_sub_title": "Candidate B",
+                            "status": "determined",
+                            "result": "no",
+                            "yes_bid_dollars": "0.5200",
+                            "yes_ask_dollars": "0.5400",
+                            "previous_price_dollars": "0.5000",
+                            "volume_fp": "10000.00",
+                            "volume_24h_fp": "300.00",
+                            "open_interest_fp": "2500.00",
+                            "close_time": "2030-01-01T00:00:00Z",
+                            "latest_expiration_time": "2030-01-05T00:00:00Z",
+                            "price_ranges": [
+                                {"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                                {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                                {"start": "0.9000", "end": "1.0000", "step": "0.0010"}
+                            ]
+                        }
+                    ]
+                }"#
+                .to_owned(),
+            );
+        }
+        if path.ends_with("/markets/KXPOPE-70-A/orderbook") {
+            ob_requests_srv.fetch_add(1, Ordering::SeqCst);
+            return (
+                StatusCode::OK,
+                r#"{"orderbook_fp":{"yes_dollars":[["0.0400","100.00"]],"no_dollars":[["0.9500","80.00"]]}}"#
+                    .to_owned(),
+            );
+        }
+        if path.ends_with("/markets/KXPOPE-70-B/orderbook") {
+            ob_requests_srv.fetch_add(1, Ordering::SeqCst);
+            return (
+                StatusCode::OK,
+                r#"{"orderbook_fp":{"yes_dollars":[["0.5200","100.00"]],"no_dollars":[["0.4600","80.00"]]}}"#
+                    .to_owned(),
+            );
+        }
+        if path.ends_with("/markets/KXSOLO-1-M/orderbook") {
+            ob_requests_srv.fetch_add(1, Ordering::SeqCst);
+            return (
+                StatusCode::OK,
+                r#"{"orderbook_fp":{"yes_dollars":[["0.6000","100.00"]],"no_dollars":[["0.3500","80.00"]]}}"#
+                    .to_owned(),
+            );
+        }
+        if path.ends_with("/series/KXPOPE/markets/KXPOPE-70-A/candlesticks") {
+            return (
+                StatusCode::OK,
+                r#"{
+                    "ticker": "KXPOPE-70-A",
+                    "candlesticks": [
+                        {
+                            "end_period_ts": 1700003600,
+                            "price": {
+                                "open_dollars": "0.2000",
+                                "high_dollars": "0.3500",
+                                "low_dollars": "0.1500",
+                                "close_dollars": "0.3000"
+                            },
+                            "volume_fp": "42.50",
+                            "open_interest_fp": "1500.00"
+                        },
+                        {
+                            "end_period_ts": 1700007200,
+                            "price": {},
+                            "yes_bid": {
+                                "open_dollars": "0.2800",
+                                "high_dollars": "0.3400",
+                                "low_dollars": "0.2600",
+                                "close_dollars": "0.3200"
+                            },
+                            "yes_ask": {
+                                "open_dollars": "0.3200",
+                                "high_dollars": "0.3800",
+                                "low_dollars": "0.3000",
+                                "close_dollars": "0.3600"
+                            },
+                            "volume_fp": "0.00",
+                            "open_interest_fp": "1500.00"
+                        }
+                    ]
+                }"#
+                .to_owned(),
+            );
+        }
+        (StatusCode::NOT_FOUND, String::new())
+    }))
+    .await;
+
+    let adapter = KalshiAdapter::with_endpoints(KalshiEndpoints {
+        http: SmolStr::new(format!("http://{addr}/trade-api/v2")),
+        ws: SmolStr::new(format!("ws://{addr}/trade-api/ws/v2")),
+    });
+
+    let page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Kalshi,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::OpenInterest,
+                cursor: None,
+                page_size: 20,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 2);
+    assert_eq!(page.events[0].event.event_id.as_str(), "KXPOPE-70");
+    assert_eq!(
+        page.events[0].oracle_status,
+        PredictionOracleStatus::Proposed
+    );
+    assert_eq!(page.events[0].volume_24h, Some(dec("1500.50")));
+    assert_eq!(page.events[0].open_interest, Some(dec("17500.25")));
+    assert_eq!(page.events[0].best_bid, Some(dec("0.0450")));
+    assert_eq!(page.events[0].best_ask, Some(dec("0.0480")));
+    assert_eq!(page.events[0].spread, Some(dec("0.0030")));
+    assert_eq!(page.events[0].change_24h, Some(dec("0.0145")));
+
+    let solo = &page.events[1];
+    assert_eq!(solo.oracle_status, PredictionOracleStatus::Disputed);
+    assert_eq!(solo.options[0].change_24h, Some(dec("0.0600")));
+    assert_eq!(solo.options[1].change_24h, Some(dec("-0.0600")));
+
+    let book_low_band = adapter
+        .prediction_order_book(
+            &ctx,
+            event_ref("KXPOPE-70"),
+            Vec::new(),
+            leg_ref("KXPOPE-70", "KXPOPE-70-A", "yes"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(book_low_band.tick_size, dec("0.0010"));
+
+    let book_mid_band = adapter
+        .prediction_order_book(
+            &ctx,
+            event_ref("KXPOPE-70"),
+            Vec::new(),
+            leg_ref("KXPOPE-70", "KXPOPE-70-B", "yes"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(book_mid_band.tick_size, dec("0.0100"));
+
+    let book_nickel = adapter
+        .prediction_order_book(
+            &ctx,
+            event_ref("KXSOLO-1"),
+            Vec::new(),
+            leg_ref("KXSOLO-1", "KXSOLO-1-M", "yes"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(book_nickel.tick_size, dec("0.0500"));
+    assert_eq!(ob_requests.load(Ordering::SeqCst), 3);
+
+    let detail = adapter
+        .prediction_event(&ctx, event_ref("KXPOPE-70"))
+        .await
+        .unwrap();
+    assert_eq!(
+        detail.external_url.as_deref(),
+        Some("https://kalshi.com/events/KXPOPE-70")
+    );
+    assert_eq!(
+        detail.resolution_source.as_deref(),
+        Some("Vatican Press, Reuters")
+    );
+    assert_eq!(detail.oracle_status, PredictionOracleStatus::Proposed);
+    assert_eq!(detail.open_interest, Some(dec("17500.25")));
+    assert!(detail.close_time.is_some());
+    assert!(detail.end_time > detail.close_time);
+    assert_eq!(detail.markets[0].tick_size, Some(dec("0.0010")));
+    assert_eq!(detail.markets[1].tick_size, Some(dec("0.0100")));
+    assert_eq!(
+        detail.markets[1].oracle_status,
+        PredictionOracleStatus::Proposed
+    );
+    assert_eq!(detail.markets[1].resolved_outcome.as_deref(), Some("No"));
+
+    let yes_leg = leg_ref("KXPOPE-70", "KXPOPE-70-A", "yes");
+    let no_leg = leg_ref("KXPOPE-70", "KXPOPE-70-A", "no");
+    let series = adapter
+        .prediction_series(
+            &ctx,
+            event_ref("KXPOPE-70"),
+            vec![yes_leg, no_leg],
+            PredictionRange::Day1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(series.len(), 2);
+    assert_eq!(series[0].candles.len(), 2);
+    assert_eq!(series[0].points.len(), 2);
+    let yc0 = series[0].candles[0];
+    assert_eq!(yc0.open, dec("0.2000"));
+    assert_eq!(yc0.high, dec("0.3500"));
+    assert_eq!(yc0.low, dec("0.1500"));
+    assert_eq!(yc0.close, dec("0.3000"));
+    assert_eq!(yc0.volume, dec("42.50"));
+    assert_eq!(yc0.open_interest, Some(dec("1500.00")));
+
+    let yc1 = series[0].candles[1];
+    assert_eq!(yc1.open, dec("0.3000"));
+    assert_eq!(yc1.high, dec("0.3600"));
+    assert_eq!(yc1.low, dec("0.2800"));
+    assert_eq!(yc1.close, dec("0.3400"));
+
+    let nc0 = series[1].candles[0];
+    assert_eq!(nc0.open, dec("0.8000"));
+    assert_eq!(nc0.high, dec("0.8500"));
+    assert_eq!(nc0.low, dec("0.6500"));
+    assert_eq!(nc0.close, dec("0.7000"));
+    assert_eq!(nc0.volume, yc0.volume);
+    assert_eq!(nc0.open_interest, yc0.open_interest);
+
+    assert_eq!(build_kalshi_external_url("bad/ticker"), None);
+    assert_eq!(build_kalshi_external_url("   "), None);
+    let crossed_mkt: KalshiMarketDto = serde_json::from_str(
+        r#"{"ticker":"X","yes_bid_dollars":"0.70","yes_ask_dollars":"0.60","price_ranges":[{"start":"0.9","end":"0.1","step":"0.01"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(crossed_mkt.best_bid_ask_spread(), (None, None, None));
+    assert!(crossed_mkt.parsed_price_ranges().is_empty());
+}
+
+proptest! {
+    #[test]
+    fn prop_kalshi_resolve_tick_size_and_no_candle_inversion(
+        px_bps in 0i64..=10_000,
+        o_bps in 0i64..=10_000,
+        c_bps in 0i64..=10_000,
+        hi_pad in 0i64..=2_000,
+        lo_pad in 0i64..=2_000,
+    ) {
+        let tapered = [
+            KalshiPriceRange {
+                start: Decimal::ZERO,
+                end: Decimal::new(10, 2),
+                step: Decimal::new(1, 3),
+            },
+            KalshiPriceRange {
+                start: Decimal::new(10, 2),
+                end: Decimal::new(90, 2),
+                step: Decimal::new(1, 2),
+            },
+            KalshiPriceRange {
+                start: Decimal::new(90, 2),
+                end: Decimal::ONE,
+                step: Decimal::new(1, 3),
+            },
+        ];
+        let px = Decimal::new(px_bps, 4);
+        let tick = resolve_tick_size(&tapered, None, Some(px)).unwrap();
+        let expected = if px >= Decimal::new(10, 2) && px < Decimal::new(90, 2) {
+            Decimal::new(1, 2)
+        } else {
+            Decimal::new(1, 3)
+        };
+        prop_assert_eq!(tick, expected);
+        prop_assert_eq!(resolve_tick_size(&tapered, None, None), Some(Decimal::new(1, 3)));
+        prop_assert_eq!(resolve_tick_size(&[], Some(Decimal::new(5, 2)), Some(px)), Some(Decimal::new(5, 2)));
+
+        let open = Decimal::new(o_bps, 4);
+        let close = Decimal::new(c_bps, 4);
+        let high = (open.max(close) + Decimal::new(hi_pad, 4)).min(Decimal::ONE);
+        let low = (open.min(close) - Decimal::new(lo_pad, 4)).max(Decimal::ZERO);
+        let yes_candle = market_model::prediction::PredictionCandle {
+            timestamp: UnixMillis::new(1_700_000_000_000).unwrap(),
+            open,
+            high,
+            low,
+            close,
+            volume: Decimal::TEN,
+            open_interest: Some(Decimal::from(100)),
+        };
+        let no_candle = invert_candle_for_no(yes_candle);
+        prop_assert!(no_candle.low >= Decimal::ZERO && no_candle.high <= Decimal::ONE);
+        prop_assert!(no_candle.low <= no_candle.open && no_candle.open <= no_candle.high);
+        prop_assert!(no_candle.low <= no_candle.close && no_candle.close <= no_candle.high);
+        prop_assert_eq!(no_candle.high, Decimal::ONE - yes_candle.low);
+        prop_assert_eq!(no_candle.low, Decimal::ONE - yes_candle.high);
+        prop_assert_eq!(invert_candle_for_no(no_candle), yes_candle);
+    }
 }

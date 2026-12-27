@@ -125,7 +125,15 @@ pub(crate) async fn fetch_full_catalog(
     client: &HyperliquidClient,
     ctx: &VenueContext,
     cancel: &CancellationToken,
-) -> Result<(LoadedCatalog, CatalogIndex), MarketError> {
+) -> Result<
+    (
+        LoadedCatalog,
+        CatalogIndex,
+        WireOutcomeMeta,
+        WireOutcomeTemplates,
+    ),
+    MarketError,
+> {
     let (core_perp_meta, spot_meta, perp_dexs, outcome_meta, outcome_templates): (
         WirePerpMeta,
         WireSpotMeta,
@@ -181,21 +189,22 @@ pub(crate) async fn fetch_full_catalog(
     });
     let dex_metas = try_join_all(dex_futs).await?;
 
-    Ok(build_catalog_from_wire(
+    let (loaded, index) = build_catalog_from_wire(
         core_perp_meta,
         spot_meta,
         dex_metas,
-        outcome_meta,
-        outcome_templates,
-    ))
+        &outcome_meta,
+        &outcome_templates,
+    );
+    Ok((loaded, index, outcome_meta, outcome_templates))
 }
 
 pub(crate) fn build_catalog_from_wire(
     core_perp_meta: WirePerpMeta,
     spot_meta: WireSpotMeta,
     dex_metas: Vec<(SmolStr, WirePerpMeta)>,
-    outcome_meta: WireOutcomeMeta,
-    outcome_templates: WireOutcomeTemplates,
+    outcome_meta: &WireOutcomeMeta,
+    outcome_templates: &WireOutcomeTemplates,
 ) -> (LoadedCatalog, CatalogIndex) {
     let est_listings = spot_meta.universe.len()
         + core_perp_meta.universe.len()
@@ -252,7 +261,7 @@ pub(crate) fn build_catalog_from_wire(
         );
     }
 
-    let templates = build_template_map(&outcome_templates);
+    let templates = build_template_map(outcome_templates);
     let mut seen_outcome_scopes: AHashSet<VenueRoute> = AHashSet::new();
     let mut used_outcome_symbols: AHashMap<VenueRoute, AHashSet<SmolStr>> = AHashMap::new();
     for outcome in &outcome_meta.outcomes {

@@ -56,8 +56,9 @@ use market_model::{
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
-        PredictionLegRef, PredictionMarketRef, PredictionOrderBook, PredictionOrderBookUpdate,
-        PredictionRange, PredictionSeries, PredictionTrade,
+        PredictionEventsSort, PredictionLegRef, PredictionMarketRef, PredictionOracleStatus,
+        PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+        PredictionTrade,
     },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, LONGBRIDGE_US,
@@ -583,10 +584,15 @@ impl PredictionAdapter for FullStubAdapter {
                 title: SmolStr::new_static("t"),
                 description: None,
                 resolution_source: None,
+                external_url: None,
+                oracle_status: PredictionOracleStatus::Active,
+                tags: Vec::new(),
                 mutually_exclusive: None,
                 volume: None,
                 volume_24h: None,
                 liquidity: None,
+                open_interest: None,
+                close_time: None,
                 end_time: None,
                 markets: Vec::new(),
             })
@@ -2139,6 +2145,7 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
         venue: VenueId::Binance,
         category: None,
         search: None,
+        sort: PredictionEventsSort::Volume24h,
         cursor: None,
         page_size: 10,
     })
@@ -2282,6 +2289,7 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
             venue: VenueId::Okx,
             category: None,
             search: None,
+            sort: PredictionEventsSort::Volume24h,
             cursor: None,
             page_size: 10,
         })
@@ -3118,6 +3126,7 @@ async fn assert_all_data_endpoints_gated(
             venue: VenueId::Polymarket,
             category: None,
             search: None,
+            sort: PredictionEventsSort::Volume24h,
             cursor: None,
             page_size: 10,
         })
@@ -3341,6 +3350,7 @@ async fn market_hub_unloaded_and_disconnected_hard_gate_blocks_all_endpoints() {
         venue: VenueId::Polymarket,
         category: None,
         search: None,
+        sort: PredictionEventsSort::Volume24h,
         cursor: None,
         page_size: 10,
     })

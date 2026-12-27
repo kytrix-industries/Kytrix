@@ -25,7 +25,8 @@ use market_model::{
         OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot, TakerVolumePoint, Ticker,
     },
     prediction::{
-        PredictionOrderBook, PredictionOrderBookUpdate, PredictionSeries, PredictionTrade,
+        PredictionCandle, PredictionEventCard, PredictionEventDetail, PredictionOrderBook,
+        PredictionOrderBookUpdate, PredictionPricePoint, PredictionSeries, PredictionTrade,
     },
     venue::{VenueId, VenueRoute},
 };
@@ -1423,9 +1424,9 @@ pub fn check_prediction_order_book(
     book: &PredictionOrderBook,
     require_non_empty: bool,
 ) -> Result<String, ProbeFailure> {
-    if book.tick_size <= Decimal::ZERO {
+    if book.tick_size <= Decimal::ZERO || book.tick_size > Decimal::ONE {
         return Err(ProbeFailure::assertion(format!(
-            "prediction order book has non-positive tick_size {}",
+            "prediction order book has invalid tick_size {}",
             book.tick_size
         )));
     }
@@ -1497,9 +1498,242 @@ pub fn check_prediction_order_book_updates(
     Ok(format!("updates={}", updates.len()))
 }
 
+fn check_probability_bounds(val: Decimal, field: &str) -> Result<(), ProbeFailure> {
+    if val < Decimal::ZERO || val > Decimal::ONE {
+        return Err(ProbeFailure::assertion(format!(
+            "{field} value {val} outside [0, 1]"
+        )));
+    }
+    Ok(())
+}
+
+fn check_delta_bounds(val: Decimal, field: &str) -> Result<(), ProbeFailure> {
+    if val < -Decimal::ONE || val > Decimal::ONE {
+        return Err(ProbeFailure::assertion(format!(
+            "{field} value {val} outside [-1, 1]"
+        )));
+    }
+    Ok(())
+}
+
+fn check_non_negative(val: Decimal, field: &str) -> Result<(), ProbeFailure> {
+    if val.is_sign_negative() {
+        return Err(ProbeFailure::assertion(format!(
+            "{field} is negative: {val}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn check_prediction_event_card(card: &PredictionEventCard) -> Result<(), ProbeFailure> {
+    if card.title.trim().is_empty() {
+        return Err(ProbeFailure::assertion(
+            "prediction event card has empty title",
+        ));
+    }
+    if let Some(v) = card.volume {
+        check_non_negative(v, "card.volume")?;
+    }
+    if let Some(v) = card.volume_24h {
+        check_non_negative(v, "card.volume_24h")?;
+    }
+    if let Some(v) = card.liquidity {
+        check_non_negative(v, "card.liquidity")?;
+    }
+    if let Some(v) = card.open_interest {
+        check_non_negative(v, "card.open_interest")?;
+    }
+    if let Some(v) = card.spread {
+        check_non_negative(v, "card.spread")?;
+    }
+    if let Some(b) = card.best_bid {
+        check_probability_bounds(b, "card.best_bid")?;
+    }
+    if let Some(a) = card.best_ask {
+        check_probability_bounds(a, "card.best_ask")?;
+    }
+    if let (Some(b), Some(a)) = (card.best_bid, card.best_ask)
+        && b > a
+    {
+        return Err(ProbeFailure::assertion(format!(
+            "prediction event card crossed quotes: bid={b} > ask={a}"
+        )));
+    }
+    if let Some(d) = card.change_24h {
+        check_delta_bounds(d, "card.change_24h")?;
+    }
+    for opt in &card.options {
+        if let Some(p) = opt.probability {
+            check_probability_bounds(p, "option.probability")?;
+        }
+        if let Some(d) = opt.change_24h {
+            check_delta_bounds(d, "option.change_24h")?;
+        }
+    }
+    Ok(())
+}
+
+pub fn check_prediction_event_detail(
+    detail: &PredictionEventDetail,
+    expected_url_prefix: &str,
+) -> Result<String, ProbeFailure> {
+    if detail.title.trim().is_empty() {
+        return Err(ProbeFailure::assertion(
+            "prediction event detail has empty title",
+        ));
+    }
+    if detail.markets.is_empty() {
+        return Err(ProbeFailure::assertion(
+            "prediction event detail has zero markets",
+        ));
+    }
+    let Some(url) = detail.external_url.as_deref() else {
+        return Err(ProbeFailure::assertion(
+            "prediction event detail missing external_url",
+        ));
+    };
+    if !url.starts_with("https://") || !url.starts_with(expected_url_prefix) {
+        return Err(ProbeFailure::assertion(format!(
+            "prediction event detail unexpected external_url `{url}` (expected prefix `{expected_url_prefix}`)"
+        )));
+    }
+    if let Some(v) = detail.volume {
+        check_non_negative(v, "detail.volume")?;
+    }
+    if let Some(v) = detail.volume_24h {
+        check_non_negative(v, "detail.volume_24h")?;
+    }
+    if let Some(v) = detail.liquidity {
+        check_non_negative(v, "detail.liquidity")?;
+    }
+    if let Some(v) = detail.open_interest {
+        check_non_negative(v, "detail.open_interest")?;
+    }
+    for market in &detail.markets {
+        if let Some(v) = market.volume {
+            check_non_negative(v, "market.volume")?;
+        }
+        if let Some(v) = market.volume_24h {
+            check_non_negative(v, "market.volume_24h")?;
+        }
+        if let Some(v) = market.liquidity {
+            check_non_negative(v, "market.liquidity")?;
+        }
+        if let Some(v) = market.open_interest {
+            check_non_negative(v, "market.open_interest")?;
+        }
+        if let Some(b) = market.best_bid {
+            check_probability_bounds(b, "market.best_bid")?;
+        }
+        if let Some(a) = market.best_ask {
+            check_probability_bounds(a, "market.best_ask")?;
+        }
+        if let (Some(b), Some(a)) = (market.best_bid, market.best_ask)
+            && b > a
+        {
+            return Err(ProbeFailure::assertion(format!(
+                "prediction market crossed quotes: bid={b} > ask={a}"
+            )));
+        }
+        if let Some(d) = market.change_24h {
+            check_delta_bounds(d, "market.change_24h")?;
+        }
+        if let Some(t) = market.tick_size
+            && (t <= Decimal::ZERO || t > Decimal::ONE)
+        {
+            return Err(ProbeFailure::assertion(format!(
+                "prediction market invalid tick_size {t}"
+            )));
+        }
+        for leg in &market.legs {
+            if let Some(p) = leg.probability {
+                check_probability_bounds(p, "leg.probability")?;
+            }
+        }
+    }
+    Ok(format!(
+        "markets={} oracle={:?}",
+        detail.markets.len(),
+        detail.oracle_status
+    ))
+}
+
+pub fn check_prediction_candles(
+    candles: &[PredictionCandle],
+    points: &[PredictionPricePoint],
+    expect_candles: bool,
+) -> Result<(), ProbeFailure> {
+    if !expect_candles {
+        if !candles.is_empty() {
+            return Err(ProbeFailure::assertion(format!(
+                "unexpected {} prediction candles when OHLCV is not expected",
+                candles.len()
+            )));
+        }
+        return Ok(());
+    }
+    if candles.len() != points.len() {
+        return Err(ProbeFailure::assertion(format!(
+            "prediction candles len {} != points len {}",
+            candles.len(),
+            points.len()
+        )));
+    }
+    let mut prev: Option<UnixMillis> = None;
+    for (candle, pt) in candles.iter().zip(points.iter()) {
+        if candle.timestamp.as_i64() <= 0 {
+            return Err(ProbeFailure::assertion(
+                "prediction candle has non-positive timestamp",
+            ));
+        }
+        if candle.timestamp != pt.timestamp {
+            return Err(ProbeFailure::assertion(format!(
+                "prediction candle timestamp {} != point timestamp {}",
+                candle.timestamp.as_i64(),
+                pt.timestamp.as_i64()
+            )));
+        }
+        if candle.close != pt.probability {
+            return Err(ProbeFailure::assertion(format!(
+                "prediction candle close {} != point probability {}",
+                candle.close, pt.probability
+            )));
+        }
+        check_probability_bounds(candle.open, "candle.open")?;
+        check_probability_bounds(candle.high, "candle.high")?;
+        check_probability_bounds(candle.low, "candle.low")?;
+        check_probability_bounds(candle.close, "candle.close")?;
+        if candle.low > candle.high
+            || candle.open < candle.low
+            || candle.open > candle.high
+            || candle.close < candle.low
+            || candle.close > candle.high
+        {
+            return Err(ProbeFailure::assertion(format!(
+                "prediction candle OHLC invariant broken: o={} h={} l={} c={}",
+                candle.open, candle.high, candle.low, candle.close
+            )));
+        }
+        check_non_negative(candle.volume, "candle.volume")?;
+        if let Some(oi) = candle.open_interest {
+            check_non_negative(oi, "candle.open_interest")?;
+        }
+        if let Some(p) = prev
+            && candle.timestamp < p
+        {
+            return Err(ProbeFailure::assertion(
+                "prediction candles are not ascending",
+            ));
+        }
+        prev = Some(candle.timestamp);
+    }
+    Ok(())
+}
+
 pub fn check_prediction_series(
     series: &[PredictionSeries],
     expected_legs: usize,
+    expect_candles: bool,
 ) -> Result<String, ProbeFailure> {
     if series.len() != expected_legs {
         return Err(ProbeFailure::assertion(format!(
@@ -1508,6 +1742,7 @@ pub fn check_prediction_series(
         )));
     }
     let mut total_points = 0usize;
+    let mut total_candles = 0usize;
     for entry in series {
         let mut prev: Option<UnixMillis> = None;
         for pt in &entry.points {
@@ -1532,9 +1767,11 @@ pub fn check_prediction_series(
             prev = Some(pt.timestamp);
             total_points += 1;
         }
+        check_prediction_candles(&entry.candles, &entry.points, expect_candles)?;
+        total_candles += entry.candles.len();
     }
     Ok(format!(
-        "series={} total_points={total_points}",
+        "series={} total_points={total_points} total_candles={total_candles}",
         series.len()
     ))
 }

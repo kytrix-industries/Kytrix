@@ -36,8 +36,9 @@ use market_model::{
     instrument::{InstrumentKind, ListingKey, ListingStatus, QuantityKind},
     market::{Adjustment, CandleQuery, PositionSide, TimeFrame, TradeSide},
     prediction::{
-        PredictionEventRef, PredictionEventsQuery, PredictionLegRef, PredictionMarketRef,
-        PredictionMarketStatus, PredictionOrderBookUpdate, PredictionRange,
+        PredictionEventRef, PredictionEventsQuery, PredictionEventsSort, PredictionLegRef,
+        PredictionMarketRef, PredictionMarketStatus, PredictionOracleStatus,
+        PredictionOrderBookUpdate, PredictionRange,
     },
     venue::{CapabilityId, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, VenueId, VenueRoute},
 };
@@ -84,6 +85,7 @@ use crate::{
         BenchFastCtxRunner, bench_build_catalog, bench_decode_all_dexs_clearinghouse,
         bench_decode_l2_book, bench_decode_trades, bench_map_user_fills, bench_ws_demux_filter,
     },
+    prediction::infer_outcome_tick_size,
     rate_limit::RateLimiter,
     wallet::{
         advance_cursor, convert_all_dexs_clearinghouse_state, convert_clearinghouse_parts,
@@ -1624,16 +1626,26 @@ async fn catalog_stage_and_endpoint_error_propagation() {
             .is_err()
     );
 
+    let cold_adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://:::bad"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
     for stage in ["outcomeMeta", "outcomeTemplates", "spotMetaAndAssetCtxs"] {
         *fail_stage.lock() = SmolStr::new_static(stage);
+        cold_adapter.disconnect();
         assert!(
-            adapter
+            cold_adapter
                 .prediction_events(
                     &ctx,
                     PredictionEventsQuery {
                         venue: VenueId::Hyperliquid,
                         category: None,
                         search: None,
+                        sort: PredictionEventsSort::Volume24h,
                         cursor: None,
                         page_size: 5,
                     },
@@ -1644,8 +1656,9 @@ async fn catalog_stage_and_endpoint_error_propagation() {
     }
     for stage in ["outcomeMeta", "outcomeTemplates", "spotMetaAndAssetCtxs"] {
         *fail_stage.lock() = SmolStr::new_static(stage);
+        cold_adapter.disconnect();
         assert!(
-            adapter
+            cold_adapter
                 .prediction_event(&ctx, ok_event.clone())
                 .await
                 .is_err()
@@ -2238,6 +2251,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
                 venue: VenueId::Hyperliquid,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: None,
                 page_size: 2,
             },
@@ -2255,6 +2269,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
                 venue: VenueId::Hyperliquid,
                 category: None,
                 search: None,
+                sort: PredictionEventsSort::Volume24h,
                 cursor: page1.next_cursor.clone(),
                 page_size: 10,
             },
@@ -2271,6 +2286,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
                 venue: VenueId::Hyperliquid,
                 category: Some(SmolStr::new_static("crypto")),
                 search: Some(SmolStr::new_static("yes")),
+                sort: PredictionEventsSort::Volume24h,
                 cursor: Some(SmolStr::new_static("99")),
                 page_size: 5,
             },
@@ -2287,6 +2303,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
                     venue: VenueId::Polymarket,
                     category: None,
                     search: None,
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: None,
                     page_size: 5,
                 },
@@ -2302,6 +2319,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
                     venue: VenueId::Hyperliquid,
                     category: None,
                     search: None,
+                    sort: PredictionEventsSort::Volume24h,
                     cursor: Some(SmolStr::new_static("bad")),
                     page_size: 5,
                 },
@@ -2409,7 +2427,9 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
             .unwrap();
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].points.len(), 2);
+        assert_eq!(series[0].candles.len(), 2);
         assert_eq!(series[0].points[0].probability, Decimal::new(60, 2));
+        assert_eq!(series[0].candles[0].close, Decimal::new(60, 2));
     }
 
     let bad_leg = PredictionLegRef {
@@ -5620,6 +5640,7 @@ async fn prediction_volume_parity_overflow_and_dedup() {
                 venue: VenueId::Hyperliquid,
                 category: None,
                 search: Some(SmolStr::new_static("dup fallback")),
+                sort: PredictionEventsSort::Volume24h,
                 cursor: None,
                 page_size: 10,
             },
@@ -6297,4 +6318,703 @@ fn live_outcome_templates_nullable_wire_fields_and_decode_diagnostics() {
         }
         other => panic!("unexpected dex decode error: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn outcome_snapshot_cache_two_tier_singleflight_cancellation_and_epoch() {
+    let meta_hits = Arc::new(AtomicU32::new(0));
+    let tpl_hits = Arc::new(AtomicU32::new(0));
+    let spot_hits = Arc::new(AtomicU32::new(0));
+    let fail_spot = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let include_extra = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate_spot = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spot_entered = Arc::new(tokio::sync::Notify::new());
+    let spot_release = Arc::new(tokio::sync::Notify::new());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+
+    let meta_srv = Arc::clone(&meta_hits);
+    let tpl_srv = Arc::clone(&tpl_hits);
+    let spot_srv = Arc::clone(&spot_hits);
+    let fail_srv = Arc::clone(&fail_spot);
+    let extra_srv = Arc::clone(&include_extra);
+    let gate_srv = Arc::clone(&gate_spot);
+    let entered_srv = Arc::clone(&spot_entered);
+    let release_srv = Arc::clone(&spot_release);
+
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let meta_c = Arc::clone(&meta_srv);
+            let tpl_c = Arc::clone(&tpl_srv);
+            let spot_c = Arc::clone(&spot_srv);
+            let fail_c = Arc::clone(&fail_srv);
+            let extra_c = Arc::clone(&extra_srv);
+            let gate_c = Arc::clone(&gate_srv);
+            let entered_c = Arc::clone(&entered_srv);
+            let release_c = Arc::clone(&release_srv);
+            let inner_rt = tokio::runtime::Handle::try_current().unwrap();
+            inner_rt.spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let meta_c = Arc::clone(&meta_c);
+                            let tpl_c = Arc::clone(&tpl_c);
+                            let spot_c = Arc::clone(&spot_c);
+                            let fail_c = Arc::clone(&fail_c);
+                            let extra_c = Arc::clone(&extra_c);
+                            let gate_c = Arc::clone(&gate_c);
+                            let entered_c = Arc::clone(&entered_c);
+                            let release_c = Arc::clone(&release_c);
+                            async move {
+                                let bytes = read_incoming_body(req.into_body()).await;
+                                let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                                    .unwrap_or(serde_json::Value::Null);
+                                let kind = parsed
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let (status, body) = match kind {
+                                    "outcomeMeta" => {
+                                        meta_c.fetch_add(1, Ordering::SeqCst);
+                                        let mut outcomes = vec![serde_json::json!({
+                                            "outcome": 30011,
+                                            "name": "BTC Above 100k",
+                                            "description": "class:priceBinary|underlying:BTC|expiry:20261215-0000",
+                                            "sideSpecs": [{ "name": "Yes" }, { "name": "No" }],
+                                            "quoteToken": "USDC"
+                                        })];
+                                        if extra_c.load(Ordering::SeqCst) {
+                                            outcomes.push(serde_json::json!({
+                                                "outcome": 77777,
+                                                "name": "Freshly Launched Market",
+                                                "description": "class:priceBinary|underlying:ETH|expiry:20261220-0000",
+                                                "sideSpecs": [{ "name": "Yes" }, { "name": "No" }],
+                                                "quoteToken": "USDC"
+                                            }));
+                                        }
+                                        (
+                                            StatusCode::OK,
+                                            serde_json::json!({
+                                                "outcomes": outcomes,
+                                                "questions": []
+                                            })
+                                            .to_string(),
+                                        )
+                                    }
+                                    "outcomeTemplates" => {
+                                        tpl_c.fetch_add(1, Ordering::SeqCst);
+                                        (StatusCode::OK, "[]".to_owned())
+                                    }
+                                    "spotMetaAndAssetCtxs" => {
+                                        spot_c.fetch_add(1, Ordering::SeqCst);
+                                        if gate_c.load(Ordering::SeqCst) {
+                                            entered_c.notify_waiters();
+                                            release_c.notified().await;
+                                        }
+                                        if fail_c.load(Ordering::SeqCst) {
+                                            (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+                                        } else {
+                                            (
+                                                StatusCode::OK,
+                                                serde_json::json!([
+                                                    { "tokens": [], "universe": [] },
+                                                    [
+                                                        {
+                                                            "coin": "#300110",
+                                                            "prevDayPx": "0.50",
+                                                            "markPx": "0.60",
+                                                            "midPx": "0.62",
+                                                            "dayNtlVlm": "1200",
+                                                            "circulatingSupply": "500"
+                                                        },
+                                                        {
+                                                            "coin": "#300111",
+                                                            "prevDayPx": "0.50",
+                                                            "markPx": "0.38",
+                                                            "midPx": "0.38",
+                                                            "dayNtlVlm": "800",
+                                                            "circulatingSupply": "500"
+                                                        },
+                                                        {
+                                                            "coin": "#777770",
+                                                            "prevDayPx": "0.40",
+                                                            "markPx": "0.55",
+                                                            "midPx": "0.55",
+                                                            "dayNtlVlm": "300",
+                                                            "circulatingSupply": "200"
+                                                        }
+                                                    ]
+                                                ])
+                                                .to_string(),
+                                            )
+                                        }
+                                    }
+                                    _ => {
+                                        let fallback = mock_catalog_response(&parsed)
+                                            .unwrap_or_else(|| "[]".to_owned());
+                                        (StatusCode::OK, fallback)
+                                    }
+                                };
+                                Ok::<_, hyper::Error>(
+                                    Response::builder().status(status).body(body).unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let endpoints = HyperliquidEndpoints {
+        info_url: SmolStr::new(format!("http://{addr}/info")),
+        ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+        heartbeat_interval: Duration::from_secs(20),
+    };
+    let seeded_adapter = HyperliquidAdapter::with_config(endpoints.clone(), fast_rate_limit())
+        .with_outcome_cache_ttls(
+            Duration::from_millis(60),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+
+    let _ = seeded_adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(meta_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tpl_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(spot_hits.load(Ordering::SeqCst), 0);
+
+    let page = seeded_adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(meta_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tpl_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(spot_hits.load(Ordering::SeqCst), 1);
+
+    let out_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    for sort in PredictionEventsSort::ALL {
+        let p = seeded_adapter
+            .prediction_events(
+                &ctx,
+                PredictionEventsQuery {
+                    venue: VenueId::Hyperliquid,
+                    category: Some(SmolStr::new_static("Crypto")),
+                    search: Some(SmolStr::new_static("btc")),
+                    sort,
+                    cursor: None,
+                    page_size: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(p.events.len(), 1);
+    }
+    let _ = seeded_adapter
+        .prediction_event(
+            &ctx,
+            PredictionEventRef {
+                route: out_route.clone(),
+                event_id: SmolStr::new_static("o:30011"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tpl_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(spot_hits.load(Ordering::SeqCst), 1);
+
+    include_extra.store(true, Ordering::SeqCst);
+    let newly_discovered = seeded_adapter
+        .prediction_event(
+            &ctx,
+            PredictionEventRef {
+                route: out_route.clone(),
+                event_id: SmolStr::new_static("o:77777"),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(newly_discovered.title.as_str(), "Freshly Launched Market");
+    assert_eq!(meta_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(tpl_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(spot_hits.load(Ordering::SeqCst), 2);
+
+    let missing_q = seeded_adapter
+        .prediction_event(
+            &ctx,
+            PredictionEventRef {
+                route: out_route.clone(),
+                event_id: SmolStr::new_static("q:99999"),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_q, MarketError::InvalidRequest { .. }));
+    assert_eq!(meta_hits.load(Ordering::SeqCst), 2);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = seeded_adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(tpl_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(spot_hits.load(Ordering::SeqCst), 3);
+
+    let cold = Arc::new(HyperliquidAdapter::with_config(
+        endpoints.clone(),
+        fast_rate_limit(),
+    ));
+    meta_hits.store(0, Ordering::SeqCst);
+    tpl_hits.store(0, Ordering::SeqCst);
+    spot_hits.store(0, Ordering::SeqCst);
+    gate_spot.store(true, Ordering::SeqCst);
+
+    let c1 = Arc::clone(&cold);
+    let ctx1 = ctx.clone();
+    let leader = tokio::spawn(async move {
+        c1.prediction_events(
+            &ctx1,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+    });
+    spot_entered.notified().await;
+
+    let mut followers = Vec::new();
+    for _ in 0..3 {
+        let cf = Arc::clone(&cold);
+        let ctxf = ctx.clone();
+        let route_f = out_route.clone();
+        followers.push(tokio::spawn(async move {
+            cf.prediction_event(
+                &ctxf,
+                PredictionEventRef {
+                    route: route_f,
+                    event_id: SmolStr::new_static("o:30011"),
+                },
+            )
+            .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    leader.abort();
+    gate_spot.store(false, Ordering::SeqCst);
+    spot_release.notify_waiters();
+
+    for f in followers {
+        let detail = f.await.unwrap().unwrap();
+        assert_eq!(detail.title.as_str(), "BTC Above 100k");
+    }
+    assert_eq!(meta_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tpl_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(spot_hits.load(Ordering::SeqCst), 1);
+
+    cold.disconnect();
+    fail_spot.store(true, Ordering::SeqCst);
+    assert!(
+        cold.prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .is_err()
+    );
+    fail_spot.store(false, Ordering::SeqCst);
+    let recovered = cold
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.events.len(), 2);
+
+    cold.disconnect();
+    gate_spot.store(true, Ordering::SeqCst);
+    let inflight_before_disconnect = {
+        let cc = Arc::clone(&cold);
+        let ctxc = ctx.clone();
+        tokio::spawn(async move {
+            cc.prediction_events(
+                &ctxc,
+                PredictionEventsQuery {
+                    venue: VenueId::Hyperliquid,
+                    category: None,
+                    search: None,
+                    sort: PredictionEventsSort::Volume24h,
+                    cursor: None,
+                    page_size: 10,
+                },
+            )
+            .await
+        })
+    };
+    spot_entered.notified().await;
+    cold.disconnect();
+    gate_spot.store(false, Ordering::SeqCst);
+    spot_release.notify_waiters();
+    let _ = inflight_before_disconnect.await.unwrap().unwrap();
+    let hits_before_post_disconnect = spot_hits.load(Ordering::SeqCst);
+    let _ = cold
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        spot_hits.load(Ordering::SeqCst),
+        hits_before_post_disconnect + 1
+    );
+
+    let cancel_ctx = build_venue_ctx(ReconnectPolicy::default());
+    cancel_ctx.transport.lifecycle().token().cancel();
+    assert!(matches!(
+        cold.prediction_events(
+            &cancel_ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await,
+        Err(MarketError::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn prediction_enriched_fields_oi_anti_double_count_ohlcv_and_tick_size() {
+    let addr = spawn_http_server(|req| {
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let body = match kind {
+            "outcomeMeta" => serde_json::json!({
+                "outcomes": [
+                    {
+                        "outcome": 80001,
+                        "name": "BTC 100k",
+                        "description": "class:priceBinary|underlying:BTC|expiry:20261201-0000",
+                        "sideSpecs": [{ "name": "Yes" }, { "name": "No" }],
+                        "quoteToken": "USDC",
+                        "venue": "out"
+                    },
+                    {
+                        "outcome": 80002,
+                        "name": "Zero Prev Day",
+                        "description": "class:priceBinary|underlying:ETH|expiry:20261205-0000",
+                        "sideSpecs": [{ "name": "Yes" }, { "name": "No" }],
+                        "quoteToken": "USDC"
+                    },
+                    {
+                        "outcome": 80010,
+                        "name": "Candidate A",
+                        "description": "competition:Cup|sport:Football",
+                        "sideSpecs": [{ "name": "Yes" }, { "name": "No" }],
+                        "quoteToken": "USDC",
+                        "venue": "out"
+                    },
+                    {
+                        "outcome": 80011,
+                        "name": "Candidate B",
+                        "description": "competition:Cup|sport:Football",
+                        "sideSpecs": [{ "name": "Yes" }, { "name": "No" }],
+                        "quoteToken": "USDC",
+                        "venue": "out"
+                    }
+                ],
+                "questions": [
+                    {
+                        "question": 700,
+                        "name": "Cup Winner",
+                        "description": "competition:Cup|sport:Football|expiry:20261220-1800",
+                        "fallbackOutcome": null,
+                        "namedOutcomes": [80010, 80011],
+                        "settledNamedOutcomes": [80011]
+                    }
+                ]
+            })
+            .to_string(),
+            "outcomeTemplates" => "[]".to_owned(),
+            "spotMetaAndAssetCtxs" => serde_json::json!([
+                { "tokens": [], "universe": [] },
+                [
+                    {
+                        "coin": "#800010",
+                        "prevDayPx": "0.52",
+                        "markPx": "0.60",
+                        "midPx": "0.61",
+                        "dayNtlVlm": "500",
+                        "circulatingSupply": "1149.5"
+                    },
+                    {
+                        "coin": "#800011",
+                        "prevDayPx": "0.48",
+                        "markPx": "0.39",
+                        "midPx": "0.39",
+                        "dayNtlVlm": "500",
+                        "circulatingSupply": "1149.5"
+                    },
+                    {
+                        "coin": "#800020",
+                        "prevDayPx": "0",
+                        "markPx": "0.50",
+                        "midPx": "0.50",
+                        "dayNtlVlm": "100",
+                        "circulatingSupply": "250"
+                    },
+                    {
+                        "coin": "#800100",
+                        "prevDayPx": "0.30",
+                        "markPx": "0.45",
+                        "midPx": "0.45",
+                        "dayNtlVlm": "400",
+                        "circulatingSupply": "300"
+                    },
+                    {
+                        "coin": "#800101",
+                        "prevDayPx": "0.70",
+                        "markPx": "0.55",
+                        "midPx": "0.55",
+                        "dayNtlVlm": "300",
+                        "circulatingSupply": "350"
+                    },
+                    {
+                        "coin": "#800110",
+                        "prevDayPx": "0.90",
+                        "markPx": "1.0",
+                        "midPx": "1.0",
+                        "dayNtlVlm": "50",
+                        "circulatingSupply": "200"
+                    },
+                    {
+                        "coin": "#800111",
+                        "prevDayPx": "0.10",
+                        "markPx": "0.0",
+                        "midPx": "0.0",
+                        "dayNtlVlm": "50",
+                        "circulatingSupply": "200"
+                    }
+                ]
+            ])
+            .to_string(),
+            "candleSnapshot" => serde_json::json!([
+                { "t": 1700003600000u64, "T": 1700007199999u64, "s": "#800010", "i": "15m", "o": "0.55", "h": "1.20", "l": "0.50", "c": "0.62", "v": "15" },
+                { "t": 1700000000000u64, "T": 1700003599999u64, "s": "#800010", "i": "15m", "o": "0.48", "h": "0.60", "l": "-0.10", "c": "0.55", "v": "10" },
+                { "t": 1700000000000u64, "T": 1700003599999u64, "s": "#800010", "i": "15m", "o": "0.49", "h": "0.61", "l": "0.45", "c": "0.56", "v": "12" }
+            ])
+            .to_string(),
+            "l2Book" => serde_json::json!({
+                "coin": "#800010",
+                "time": 1700003600000u64,
+                "levels": [
+                    [{ "px": "0.11617", "sz": "100", "n": 1 }],
+                    [{ "px": "0.12000", "sz": "50", "n": 1 }]
+                ]
+            })
+            .to_string(),
+            _ => "[]".to_owned(),
+        };
+        (StatusCode::OK, None, body)
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+
+    let page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: None,
+                sort: PredictionEventsSort::OpenInterest,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 3);
+    assert_eq!(page.events[0].event.event_id.as_str(), "o:80001");
+    assert_eq!(page.events[0].open_interest, Some(Decimal::new(11495, 1)));
+    assert_eq!(page.events[0].change_24h, Some(Decimal::new(9, 2)));
+    assert_eq!(page.events[0].volume_24h, Some(Decimal::new(1000, 0)));
+    assert_eq!(page.events[0].oracle_status, PredictionOracleStatus::Active);
+    assert!(page.events[0].tags.iter().any(|t| t.as_str() == "BTC"));
+    assert!(page.events[0].tags.iter().any(|t| t.as_str() == "out"));
+
+    assert_eq!(page.events[1].event.event_id.as_str(), "q:700");
+    assert_eq!(page.events[1].open_interest, Some(Decimal::new(550, 0)));
+    assert_eq!(page.events[1].oracle_status, PredictionOracleStatus::Active);
+
+    assert_eq!(page.events[2].event.event_id.as_str(), "o:80002");
+    assert_eq!(page.events[2].change_24h, None);
+
+    let tag_page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: Some(SmolStr::new_static("football")),
+                sort: PredictionEventsSort::Volume24h,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tag_page.events.len(), 1);
+    assert_eq!(tag_page.events[0].event.event_id.as_str(), "q:700");
+
+    let q_detail = adapter
+        .prediction_event(&ctx, page.events[1].event.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        q_detail.external_url.as_deref(),
+        Some("https://app.hyperliquid.xyz/trade")
+    );
+    assert_eq!(q_detail.open_interest, Some(Decimal::new(550, 0)));
+    assert_eq!(q_detail.oracle_status, PredictionOracleStatus::Active);
+    assert_eq!(
+        q_detail.markets[0].open_interest,
+        Some(Decimal::new(350, 0))
+    );
+    assert_eq!(
+        q_detail.markets[1].oracle_status,
+        PredictionOracleStatus::Resolved
+    );
+    assert_eq!(q_detail.markets[1].resolved_outcome.as_deref(), Some("Yes"));
+
+    let o_detail = adapter
+        .prediction_event(&ctx, page.events[0].event.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        o_detail.external_url.as_deref(),
+        Some("https://app.hyperliquid.xyz/trade")
+    );
+    assert_eq!(o_detail.open_interest, Some(Decimal::new(11495, 1)));
+    assert_eq!(o_detail.markets[0].change_24h, Some(Decimal::new(9, 2)));
+    assert_eq!(o_detail.markets[0].tick_size, Some(Decimal::new(1, 4)));
+
+    let leg_ref = o_detail.markets[0].legs[0].leg.clone();
+    let series = adapter
+        .prediction_series(
+            &ctx,
+            o_detail.event.clone(),
+            vec![leg_ref.clone()],
+            PredictionRange::Day1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0].candles.len(), 2);
+    assert_eq!(series[0].points.len(), 2);
+    assert_eq!(series[0].candles[0].timestamp.as_i64(), 1700000000000);
+    assert_eq!(series[0].candles[0].low, Decimal::ZERO);
+    assert_eq!(series[0].candles[1].timestamp.as_i64(), 1700003600000);
+    assert_eq!(series[0].candles[1].high, Decimal::ONE);
+    assert_eq!(series[0].candles[1].close, series[0].points[1].probability);
+
+    let ob = adapter
+        .prediction_order_book(&ctx, o_detail.event.clone(), vec![leg_ref.clone()], leg_ref)
+        .await
+        .unwrap();
+    assert_eq!(ob.tick_size, Decimal::new(1, 5));
+
+    assert_eq!(infer_outcome_tick_size(&[], &[]), Decimal::new(1, 4));
+    assert_eq!(
+        infer_outcome_tick_size(
+            &[market_model::market::OrderBookLevel {
+                price: Decimal::new(123456, 6),
+                quantity: Decimal::ONE,
+            }],
+            &[]
+        ),
+        Decimal::new(1, 6)
+    );
+    assert_eq!(
+        infer_outcome_tick_size(
+            &[],
+            &[market_model::market::OrderBookLevel {
+                price: Decimal::new(12345678, 8),
+                quantity: Decimal::ONE,
+            }]
+        ),
+        Decimal::new(1, 6)
+    );
 }

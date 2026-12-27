@@ -364,6 +364,8 @@ pub(crate) struct WireAssetCtx {
     pub funding: Option<WireDecimal>,
     #[serde(default, rename = "openInterest")]
     pub open_interest: Option<WireDecimal>,
+    #[serde(default, rename = "circulatingSupply")]
+    pub circulating_supply: Option<WireDecimal>,
 }
 
 #[derive(Deserialize)]
@@ -1146,6 +1148,7 @@ impl<'de> Visitor<'de> for AllMidsMapSeed<'_> {
                                     timestamp: self.ts,
                                     probability,
                                 }],
+                                candles: Vec::new(),
                             });
                         }
                     }

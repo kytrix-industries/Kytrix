@@ -27,7 +27,7 @@ use crate::{
     credentials::{KalshiSigner, load_credentials},
     dto::{KALSHI_DEFAULT_HTTP, KALSHI_DEFAULT_WS, KALSHI_ROUTE_KEY},
     http::{
-        SeriesTickerCache, fetch_event_detail, fetch_events_page, fetch_prediction_order_book,
+        MarketMetaCache, fetch_event_detail, fetch_events_page, fetch_prediction_order_book,
         fetch_prediction_series, fetch_prediction_trades, parse_base_url, probe_auth,
     },
     ws::{
@@ -58,7 +58,7 @@ pub struct KalshiAdapter {
     base_http_url: Result<Url, MarketError>,
     signer: SignerCacheSlot,
     ws_tracker: Arc<ChannelRefTracker>,
-    series_cache: Arc<SeriesTickerCache>,
+    market_meta_cache: Arc<MarketMetaCache>,
 }
 
 impl Default for KalshiAdapter {
@@ -79,7 +79,7 @@ impl KalshiAdapter {
             base_http_url,
             signer: Arc::new(Mutex::new(None)),
             ws_tracker: Arc::new(ChannelRefTracker::default()),
-            series_cache: Arc::new(SeriesTickerCache::default()),
+            market_meta_cache: Arc::new(MarketMetaCache::default()),
         }
     }
 
@@ -196,7 +196,7 @@ impl VenueAdapter for KalshiAdapter {
     fn disconnect(&self) {
         self.clear_signer();
         self.ws_tracker.clear();
-        self.series_cache.clear();
+        self.market_meta_cache.clear();
     }
 
     fn on_venue_config_changed(&self, _ctx: &VenueContext, _reason: StreamCloseReason) {
@@ -251,7 +251,8 @@ impl PredictionAdapter for KalshiAdapter {
         Box::pin(async move {
             let base_url = self.base_url()?;
             let signer = self.ensure_signer(ctx).await?;
-            let res = fetch_events_page(ctx, base_url, &signer, &self.series_cache, query).await;
+            let res =
+                fetch_events_page(ctx, base_url, &signer, &self.market_meta_cache, query).await;
             self.clear_signer_if_unauthorized(res)
         })
     }
@@ -264,7 +265,8 @@ impl PredictionAdapter for KalshiAdapter {
         Box::pin(async move {
             let base_url = self.base_url()?;
             let signer = self.ensure_signer(ctx).await?;
-            let res = fetch_event_detail(ctx, base_url, &signer, &self.series_cache, event).await;
+            let res =
+                fetch_event_detail(ctx, base_url, &signer, &self.market_meta_cache, event).await;
             self.clear_signer_if_unauthorized(res)
         })
     }
@@ -283,7 +285,7 @@ impl PredictionAdapter for KalshiAdapter {
                 ctx,
                 base_url,
                 &signer,
-                &self.series_cache,
+                &self.market_meta_cache,
                 event,
                 legs,
                 range,
@@ -325,7 +327,15 @@ impl PredictionAdapter for KalshiAdapter {
         Box::pin(async move {
             let base_url = self.base_url()?;
             let signer = self.ensure_signer(ctx).await?;
-            let res = fetch_prediction_order_book(ctx, base_url, &signer, event, leg).await;
+            let res = fetch_prediction_order_book(
+                ctx,
+                base_url,
+                &signer,
+                &self.market_meta_cache,
+                event,
+                leg,
+            )
+            .await;
             self.clear_signer_if_unauthorized(res)
         })
     }

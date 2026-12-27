@@ -347,7 +347,18 @@ pub fn parse_iso_timestamp(raw: &str) -> Option<UnixMillis> {
     }
     let ts = trimmed
         .parse::<jiff::Timestamp>()
-        .or_else(|_| format_smolstr!("{trimmed}T00:00:00Z").parse::<jiff::Timestamp>())
+        .or_else(|_| {
+            let bytes = trimmed.as_bytes();
+            if bytes.len() >= 19
+                && matches!(bytes[bytes.len() - 3], b'+' | b'-')
+                && bytes[bytes.len() - 2].is_ascii_digit()
+                && bytes[bytes.len() - 1].is_ascii_digit()
+            {
+                format_smolstr!("{trimmed}:00").parse::<jiff::Timestamp>()
+            } else {
+                format_smolstr!("{trimmed}T00:00:00Z").parse::<jiff::Timestamp>()
+            }
+        })
         .ok()?;
     UnixMillis::new(ts.as_millisecond())
 }

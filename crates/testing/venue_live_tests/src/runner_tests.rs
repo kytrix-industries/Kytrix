@@ -11,8 +11,10 @@ use market_model::{
     instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
     market::{Candle, MarketTrade, OrderBookLevel, OrderBookSnapshot, Ticker, TradeSide},
     prediction::{
-        PredictionEventRef, PredictionLegRef, PredictionMarketRef, PredictionOrderBook,
-        PredictionPricePoint, PredictionSeries, PredictionTrade,
+        PredictionCandle, PredictionCategory, PredictionEventCard, PredictionEventDetail,
+        PredictionEventRef, PredictionLeg, PredictionLegRef, PredictionMarket, PredictionMarketRef,
+        PredictionMarketStatus, PredictionOptionSummary, PredictionOracleStatus,
+        PredictionOrderBook, PredictionPricePoint, PredictionSeries, PredictionTrade,
     },
     venue::{
         BINANCE_SPOT, CapabilitySet, POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueRoute,
@@ -26,7 +28,8 @@ use crate::runner::{
     ENV_KALSHI_API_KEY, ENV_KALSHI_PRIVATE_KEY, ENV_KALSHI_PRIVATE_KEY_PATH,
     ENV_LONGBRIDGE_ACCESS_TOKEN, ENV_LONGBRIDGE_APP_KEY, ENV_LONGBRIDGE_APP_SECRET,
     ENV_LONGBRIDGE_REGION, ProbeFailure, VenueReport, VenueStatus, backoff_delay, check_candles,
-    check_no_unresolved_template_title, check_order_book, check_prediction_order_book,
+    check_no_unresolved_template_title, check_order_book, check_prediction_candles,
+    check_prediction_event_card, check_prediction_event_detail, check_prediction_order_book,
     check_prediction_series, check_prediction_trades, check_ticker, check_trades,
     execute_with_retries, load_kalshi_env_credentials_with, load_longbridge_env_credentials_with,
     parse_cli_args, parse_longbridge_region, parse_venues_csv, pick_preferred_listing,
@@ -517,9 +520,127 @@ fn assertion_helpers_validate_market_and_prediction_invariants() {
             timestamp: UnixMillis::new(1_700_000_000_000).expect("ts"),
             probability: Decimal::new(52, 2),
         }],
+        candles: Vec::new(),
     }];
-    assert!(check_prediction_series(&series, 1).is_ok());
-    assert!(check_prediction_series(&series, 2).is_err());
+    assert!(check_prediction_series(&series, 1, false).is_ok());
+    assert!(check_prediction_series(&series, 2, false).is_err());
+    assert!(check_prediction_series(&series, 1, true).is_err());
+
+    let ohlcv_series = vec![PredictionSeries {
+        leg: leg.clone(),
+        points: vec![PredictionPricePoint {
+            timestamp: UnixMillis::new(1_700_000_000_000).expect("ts"),
+            probability: Decimal::new(52, 2),
+        }],
+        candles: vec![PredictionCandle {
+            timestamp: UnixMillis::new(1_700_000_000_000).expect("ts"),
+            open: Decimal::new(50, 2),
+            high: Decimal::new(55, 2),
+            low: Decimal::new(48, 2),
+            close: Decimal::new(52, 2),
+            volume: Decimal::new(100, 0),
+            open_interest: Some(Decimal::new(500, 0)),
+        }],
+    }];
+    assert!(check_prediction_series(&ohlcv_series, 1, true).is_ok());
+    assert!(check_prediction_series(&ohlcv_series, 1, false).is_err());
+
+    let mut bad_ohlcv = ohlcv_series[0].candles.clone();
+    bad_ohlcv[0].low = Decimal::new(60, 2);
+    assert!(check_prediction_candles(&bad_ohlcv, &ohlcv_series[0].points, true).is_err());
+    bad_ohlcv[0].low = Decimal::new(48, 2);
+    bad_ohlcv[0].close = Decimal::new(51, 2);
+    assert!(check_prediction_candles(&bad_ohlcv, &ohlcv_series[0].points, true).is_err());
+    bad_ohlcv[0].close = Decimal::new(52, 2);
+    bad_ohlcv[0].volume = Decimal::new(-1, 0);
+    assert!(check_prediction_candles(&bad_ohlcv, &ohlcv_series[0].points, true).is_err());
+
+    let card = PredictionEventCard {
+        event: leg.market.event.clone(),
+        title: SmolStr::new_static("Will BTC exceed 100k?"),
+        category: PredictionCategory {
+            key: SmolStr::new_static("crypto"),
+            label: SmolStr::new_static("Crypto"),
+        },
+        tags: vec![SmolStr::new_static("BTC")],
+        oracle_status: PredictionOracleStatus::Active,
+        options: vec![PredictionOptionSummary {
+            label: SmolStr::new_static("Yes"),
+            probability: Some(Decimal::new(52, 2)),
+            change_24h: Some(Decimal::new(4, 2)),
+        }],
+        volume: Some(Decimal::new(1000, 0)),
+        volume_24h: Some(Decimal::new(250, 0)),
+        change_24h: Some(Decimal::new(4, 2)),
+        best_bid: Some(Decimal::new(51, 2)),
+        best_ask: Some(Decimal::new(53, 2)),
+        spread: Some(Decimal::new(2, 2)),
+        liquidity: Some(Decimal::new(500, 0)),
+        open_interest: Some(Decimal::new(300, 0)),
+        end_time: None,
+    };
+    assert!(check_prediction_event_card(&card).is_ok());
+
+    let mut bad_card = card.clone();
+    bad_card.best_bid = Some(Decimal::new(60, 2));
+    assert!(check_prediction_event_card(&bad_card).is_err());
+    let mut bad_delta = card;
+    bad_delta.change_24h = Some(Decimal::new(15, 1));
+    assert!(check_prediction_event_card(&bad_delta).is_err());
+
+    let detail = PredictionEventDetail {
+        event: leg.market.event.clone(),
+        title: SmolStr::new_static("Will BTC exceed 100k?"),
+        description: None,
+        resolution_source: None,
+        external_url: Some(SmolStr::new_static("https://polymarket.com/event/btc-100k")),
+        oracle_status: PredictionOracleStatus::Active,
+        tags: vec![SmolStr::new_static("BTC")],
+        mutually_exclusive: Some(true),
+        volume: Some(Decimal::new(1000, 0)),
+        volume_24h: Some(Decimal::new(250, 0)),
+        liquidity: Some(Decimal::new(500, 0)),
+        open_interest: Some(Decimal::new(300, 0)),
+        close_time: None,
+        end_time: None,
+        markets: vec![PredictionMarket {
+            market: leg.market.clone(),
+            label: SmolStr::new_static("Yes"),
+            group_key: SmolStr::new_static("main"),
+            group_label: SmolStr::new_static("Main"),
+            status: PredictionMarketStatus::Open,
+            oracle_status: PredictionOracleStatus::Active,
+            resolved_outcome: None,
+            headline: true,
+            volume: Some(Decimal::new(1000, 0)),
+            volume_24h: Some(Decimal::new(250, 0)),
+            liquidity: Some(Decimal::new(500, 0)),
+            open_interest: Some(Decimal::new(300, 0)),
+            change_24h: Some(Decimal::new(4, 2)),
+            best_bid: Some(Decimal::new(51, 2)),
+            best_ask: Some(Decimal::new(53, 2)),
+            tick_size: Some(Decimal::new(1, 2)),
+            close_time: None,
+            end_time: None,
+            description: None,
+            condition_id: None,
+            legs: vec![PredictionLeg {
+                leg: leg.clone(),
+                label: SmolStr::new_static("Yes"),
+                probability: Some(Decimal::new(52, 2)),
+            }],
+            default_leg: Some(leg.clone()),
+        }],
+    };
+    assert!(check_prediction_event_detail(&detail, "https://polymarket.com/event/").is_ok());
+    assert!(check_prediction_event_detail(&detail, "https://kalshi.com/events/").is_err());
+
+    let mut bad_tick = detail.clone();
+    bad_tick.markets[0].tick_size = Some(Decimal::ZERO);
+    assert!(check_prediction_event_detail(&bad_tick, "https://polymarket.com/event/").is_err());
+    let mut missing_url = detail;
+    missing_url.external_url = None;
+    assert!(check_prediction_event_detail(&missing_url, "https://polymarket.com/event/").is_err());
 
     let pred_trade = PredictionTrade {
         trade_id: SmolStr::new_static("t1"),

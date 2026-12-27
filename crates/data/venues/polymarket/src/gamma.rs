@@ -6,8 +6,9 @@ use market_model::{
     error::MarketError,
     prediction::{
         PredictionEventCard, PredictionEventDetail, PredictionEventRef, PredictionEventsPage,
-        PredictionEventsQuery, PredictionLeg, PredictionLegRef, PredictionMarket,
-        PredictionMarketRef, PredictionMarketStatus, PredictionOptionSummary,
+        PredictionEventsQuery, PredictionEventsSort, PredictionLeg, PredictionLegRef,
+        PredictionMarket, PredictionMarketRef, PredictionMarketStatus, PredictionOptionSummary,
+        PredictionOracleStatus, aggregate_oracle_status,
     },
     venue::{POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
@@ -30,6 +31,7 @@ use crate::{
 
 const DEFAULT_PAGE_SIZE: usize = 20;
 const MAX_PAGE_SIZE: usize = 100;
+const MAX_CARD_TAGS: usize = 6;
 pub const MAX_CHILD_EVENT_PAGES: usize = 32;
 pub const MAX_EVENT_MARKETS: usize = 2_048;
 
@@ -39,6 +41,8 @@ pub struct GammaTagDto {
     pub id: Option<WireId>,
     #[serde(default, rename = "slug")]
     pub slug: Option<SmolStr>,
+    #[serde(default, rename = "label")]
+    pub label: Option<SmolStr>,
 }
 
 enum StringListField {
@@ -111,6 +115,18 @@ fn valid_unit_probability(value: Decimal) -> Option<Decimal> {
     (value >= Decimal::ZERO && value <= Decimal::ONE).then_some(value)
 }
 
+fn valid_delta(value: Decimal) -> Option<Decimal> {
+    (value >= -Decimal::ONE && value <= Decimal::ONE).then_some(value)
+}
+
+fn valid_tick_size(value: Decimal) -> Option<Decimal> {
+    (value > Decimal::ZERO && value <= Decimal::ONE).then_some(value)
+}
+
+fn valid_non_negative(value: Decimal) -> Option<Decimal> {
+    (!value.is_sign_negative()).then_some(value)
+}
+
 struct DecimalListFieldVisitor;
 
 impl<'de> Visitor<'de> for DecimalListFieldVisitor {
@@ -178,10 +194,28 @@ struct GammaMarketDto {
     volume24hr: Option<WireNumber>,
     #[serde(default, rename = "liquidity")]
     liquidity: Option<WireNumber>,
+    #[serde(default, rename = "openInterest")]
+    open_interest: Option<WireNumber>,
+    #[serde(default, rename = "oneDayPriceChange")]
+    one_day_price_change: Option<WireNumber>,
+    #[serde(default, rename = "bestBid")]
+    best_bid: Option<WireNumber>,
+    #[serde(default, rename = "bestAsk")]
+    best_ask: Option<WireNumber>,
+    #[serde(default, rename = "spread")]
+    spread: Option<WireNumber>,
+    #[serde(default, rename = "orderPriceMinTickSize")]
+    order_price_min_tick_size: Option<WireNumber>,
+    #[serde(default, rename = "closedTime")]
+    closed_time: Option<SmolStr>,
     #[serde(default, rename = "endDate")]
     end_date: Option<SmolStr>,
     #[serde(default, rename = "umaResolutionStatus")]
     uma_resolution_status: Option<SmolStr>,
+    #[serde(default, rename = "resolutionStatus")]
+    resolution_status: Option<SmolStr>,
+    #[serde(default, rename = "umaResolutionStatuses")]
+    uma_resolution_statuses: Option<StringListField>,
     #[serde(default, rename = "active")]
     active: Option<bool>,
     #[serde(default, rename = "closed")]
@@ -208,6 +242,8 @@ struct GammaEventDto {
     volume24hr: Option<WireNumber>,
     #[serde(default, rename = "liquidity")]
     liquidity: Option<WireNumber>,
+    #[serde(default, rename = "openInterest")]
+    open_interest: Option<WireNumber>,
     #[serde(default, rename = "endDate")]
     end_date: Option<SmolStr>,
     #[serde(default, rename = "tags")]
@@ -249,6 +285,24 @@ pub fn decode_events_page_json(bytes: &[u8]) -> Result<Vec<PredictionEventCard>,
         }
     }
     Ok(events)
+}
+
+fn keyset_order_params(sort: PredictionEventsSort) -> (&'static str, &'static str, bool) {
+    match sort {
+        PredictionEventsSort::Liquidity => ("liquidity", "false", false),
+        PredictionEventsSort::OpenInterest => ("openInterest", "false", false),
+        PredictionEventsSort::EndTime => ("endDate", "true", true),
+        PredictionEventsSort::Volume24h
+        | PredictionEventsSort::Change24h
+        | PredictionEventsSort::ImpliedApy
+        | PredictionEventsSort::Spread => ("volume24hr", "false", false),
+    }
+}
+
+fn now_utc_iso_seconds() -> SmolStr {
+    let secs = jiff::Timestamp::now().as_second();
+    let ts = jiff::Timestamp::from_second(secs).unwrap_or_else(|_| jiff::Timestamp::now());
+    format_smolstr!("{ts}")
 }
 
 pub(crate) async fn fetch_events_page(
@@ -300,11 +354,16 @@ pub(crate) async fn fetch_events_page(
             .as_deref()
             .map(str::trim)
             .filter(|c| !c.is_empty());
-        let mut params: Vec<(&str, &str)> = Vec::with_capacity(6);
+        let (order_field, ascending, need_end_date_min) = keyset_order_params(query.sort);
+        let end_date_min = need_end_date_min.then(now_utc_iso_seconds);
+        let mut params: Vec<(&str, &str)> = Vec::with_capacity(7);
         params.push(("closed", "false"));
-        params.push(("order", "volume24hr"));
-        params.push(("ascending", "false"));
+        params.push(("order", order_field));
+        params.push(("ascending", ascending));
         params.push(("limit", limit_str.as_str()));
+        if let Some(min_iso) = end_date_min.as_deref() {
+            params.push(("end_date_min", min_iso));
+        }
         if let Some(cat) = category_filter {
             params.push(("tag_id", cat.tag_id));
         }
@@ -371,6 +430,8 @@ pub(crate) async fn fetch_event_detail(
     let parent = parent_res?;
     let parent_id = parent.id.to_smol_str();
     let parent_title = event_display_title(&parent, &parent_id);
+    let external_url = build_external_url(parent.slug.as_deref());
+    let tags = extract_tags(&parent.tags);
 
     let mut seen_markets = AHashSet::with_capacity(parent.markets.len());
     let mut markets = Vec::with_capacity(parent.markets.len());
@@ -428,15 +489,32 @@ pub(crate) async fn fetch_event_detail(
         page_count += 1;
     }
 
+    let oracle_status = aggregate_oracle_status(markets.iter().map(|m| m.oracle_status));
+    let open_interest = parent
+        .open_interest
+        .and_then(WireNumber::to_decimal)
+        .and_then(valid_non_negative)
+        .or_else(|| sum_optional_decimals(markets.iter().filter_map(|m| m.open_interest)));
+    let close_time = if !markets.is_empty() && markets.iter().all(|m| m.close_time.is_some()) {
+        markets.iter().filter_map(|m| m.close_time).max()
+    } else {
+        None
+    };
+
     Ok(PredictionEventDetail {
         event,
         title: parent_title,
         description: trimmed_non_empty(parent.description.as_deref()),
         resolution_source: trimmed_non_empty(parent.resolution_source.as_deref()),
+        external_url,
+        oracle_status,
+        tags,
         mutually_exclusive: parent.neg_risk,
         volume: parent.volume.and_then(WireNumber::to_decimal),
         volume_24h: parent.volume24hr.and_then(WireNumber::to_decimal),
         liquidity: parent.liquidity.and_then(WireNumber::to_decimal),
+        open_interest,
+        close_time,
         end_time: parent.end_date.as_deref().and_then(parse_iso_timestamp),
         markets,
     })
@@ -454,6 +532,49 @@ fn parse_search_page(cursor: Option<&str>) -> Result<u32, MarketError> {
                 reason: format_smolstr!("invalid polymarket search page cursor `{raw}`"),
             })?;
     Ok(page)
+}
+
+fn build_external_url(slug: Option<&str>) -> Option<SmolStr> {
+    let trimmed = slug?.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'?' | b'#'))
+    {
+        return None;
+    }
+    Some(format_smolstr!("https://polymarket.com/event/{trimmed}"))
+}
+
+fn extract_tags(raw_tags: &[GammaTagDto]) -> Vec<SmolStr> {
+    let mut tags = Vec::with_capacity(raw_tags.len().min(MAX_CARD_TAGS));
+    for tag in raw_tags {
+        if tags.len() >= MAX_CARD_TAGS {
+            break;
+        }
+        let candidate = tag
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| tag.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(label) = candidate
+            && !tags.iter().any(|t: &SmolStr| t.eq_ignore_ascii_case(label))
+        {
+            tags.push(SmolStr::new(label));
+        }
+    }
+    tags
+}
+
+fn sum_optional_decimals(iter: impl Iterator<Item = Decimal>) -> Option<Decimal> {
+    let mut total = Decimal::ZERO;
+    let mut saw_any = false;
+    for value in iter {
+        total = total.saturating_add(value);
+        saw_any = true;
+    }
+    saw_any.then_some(total)
 }
 
 fn event_display_title(raw: &GammaEventDto, fallback_id: &SmolStr) -> SmolStr {
@@ -491,13 +612,53 @@ fn is_market_open(raw: &GammaMarketDto) -> bool {
     raw.active.unwrap_or(true) && !raw.closed.unwrap_or(false)
 }
 
-fn resolve_market_status(raw: &GammaMarketDto) -> PredictionMarketStatus {
-    if raw
+fn parse_oracle_status_str(raw: &str) -> Option<PredictionOracleStatus> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("disputed") {
+        Some(PredictionOracleStatus::Disputed)
+    } else if trimmed.eq_ignore_ascii_case("proposed") {
+        Some(PredictionOracleStatus::Proposed)
+    } else if trimmed.eq_ignore_ascii_case("resolved") {
+        Some(PredictionOracleStatus::Resolved)
+    } else {
+        None
+    }
+}
+
+fn resolve_oracle_status(raw: &mut GammaMarketDto) -> PredictionOracleStatus {
+    if let Some(status) = raw
         .uma_resolution_status
         .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| s.eq_ignore_ascii_case("resolved"))
+        .and_then(parse_oracle_status_str)
     {
+        return status;
+    }
+    if let Some(status) = raw
+        .resolution_status
+        .as_deref()
+        .and_then(parse_oracle_status_str)
+    {
+        return status;
+    }
+    if let Some(history) = raw.uma_resolution_statuses.take()
+        && let Ok(items) = history.into_vec()
+        && let Some(status) = items
+            .iter()
+            .rev()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .and_then(parse_oracle_status_str)
+    {
+        return status;
+    }
+    PredictionOracleStatus::Active
+}
+
+fn resolve_market_status(
+    raw: &GammaMarketDto,
+    oracle_status: PredictionOracleStatus,
+) -> PredictionMarketStatus {
+    if oracle_status == PredictionOracleStatus::Resolved {
         PredictionMarketStatus::Resolved
     } else if is_market_open(raw) {
         PredictionMarketStatus::Open
@@ -543,6 +704,53 @@ fn take_outcome_prices(
     }
 }
 
+struct MarketQuoteSummary {
+    best_bid: Option<Decimal>,
+    best_ask: Option<Decimal>,
+    spread: Option<Decimal>,
+    change_24h: Option<Decimal>,
+}
+
+fn extract_market_quote(raw: &GammaMarketDto) -> MarketQuoteSummary {
+    let raw_bid = raw
+        .best_bid
+        .and_then(WireNumber::to_decimal)
+        .and_then(valid_unit_probability);
+    let raw_ask = raw
+        .best_ask
+        .and_then(WireNumber::to_decimal)
+        .and_then(valid_unit_probability);
+    let (best_bid, best_ask) = match (raw_bid, raw_ask) {
+        (Some(b), Some(a)) if b > a => (None, None),
+        pair => pair,
+    };
+    let spread = raw
+        .spread
+        .and_then(WireNumber::to_decimal)
+        .and_then(valid_unit_probability)
+        .or_else(|| match (best_bid, best_ask) {
+            (Some(b), Some(a)) => Some(a - b),
+            _ => None,
+        });
+    let change_24h = raw
+        .one_day_price_change
+        .and_then(WireNumber::to_decimal)
+        .and_then(valid_delta);
+    MarketQuoteSummary {
+        best_bid,
+        best_ask,
+        spread,
+        change_24h,
+    }
+}
+
+struct CardMarketsSummary {
+    options: Vec<PredictionOptionSummary>,
+    oracle_status: PredictionOracleStatus,
+    quote: MarketQuoteSummary,
+    market_open_interest: Option<Decimal>,
+}
+
 fn map_event_card(
     route: &VenueRoute,
     raw: GammaEventDto,
@@ -553,13 +761,27 @@ fn map_event_card(
     }
     let title = event_display_title(&raw, &event_id);
     let category = classify_tags(&raw.tags);
+    let tags = extract_tags(&raw.tags);
+    let volume_24h = raw
+        .volume24hr
+        .and_then(WireNumber::to_decimal)
+        .and_then(valid_non_negative);
     let volume = raw
         .volume
         .and_then(WireNumber::to_decimal)
-        .or_else(|| raw.volume24hr.and_then(WireNumber::to_decimal));
-    let liquidity = raw.liquidity.and_then(WireNumber::to_decimal);
+        .and_then(valid_non_negative)
+        .or(volume_24h);
+    let liquidity = raw
+        .liquidity
+        .and_then(WireNumber::to_decimal)
+        .and_then(valid_non_negative);
+    let event_open_interest = raw
+        .open_interest
+        .and_then(WireNumber::to_decimal)
+        .and_then(valid_non_negative);
     let end_time = raw.end_date.as_deref().and_then(parse_iso_timestamp);
-    let options = extract_event_options(raw.markets)?;
+    let summary = extract_card_markets_summary(raw.markets)?;
+    let open_interest = event_open_interest.or(summary.market_open_interest);
     Ok(Some(PredictionEventCard {
         event: PredictionEventRef {
             route: route.clone(),
@@ -567,27 +789,53 @@ fn map_event_card(
         },
         title,
         category,
-        options,
+        tags,
+        oracle_status: summary.oracle_status,
+        options: summary.options,
         volume,
+        volume_24h,
+        change_24h: summary.quote.change_24h,
+        best_bid: summary.quote.best_bid,
+        best_ask: summary.quote.best_ask,
+        spread: summary.quote.spread,
         liquidity,
+        open_interest,
         end_time,
     }))
 }
 
-fn extract_event_options(
+fn extract_card_markets_summary(
     markets: Vec<GammaMarketDto>,
-) -> Result<Vec<PredictionOptionSummary>, MarketError> {
+) -> Result<CardMarketsSummary, MarketError> {
     let mut supported: Vec<GammaMarketDto> = markets
         .into_iter()
         .filter(|m| is_supported_version(m.version.as_deref()))
         .collect();
     if supported.is_empty() {
-        return Ok(Vec::new());
+        return Ok(CardMarketsSummary {
+            options: Vec::new(),
+            oracle_status: PredictionOracleStatus::Active,
+            quote: MarketQuoteSummary {
+                best_bid: None,
+                best_ask: None,
+                spread: None,
+                change_24h: None,
+            },
+            market_open_interest: None,
+        });
     }
+    let market_open_interest = sum_optional_decimals(supported.iter().filter_map(|m| {
+        m.open_interest
+            .and_then(WireNumber::to_decimal)
+            .and_then(valid_non_negative)
+    }));
     if supported.len() == 1 {
-        let single = supported.pop().expect("single supported market");
+        let mut single = supported.pop().expect("single supported market");
+        let oracle_status = resolve_oracle_status(&mut single);
+        let quote = extract_market_quote(&single);
         let outcomes = take_outcomes(single.outcomes)?;
         let prices = take_outcome_prices(single.outcome_prices)?;
+        let is_binary = outcomes.len() == 2;
         let options = outcomes
             .into_iter()
             .enumerate()
@@ -600,36 +848,74 @@ fn extract_event_options(
                 } else {
                     SmolStr::new(trimmed)
                 };
+                let opt_change = match idx {
+                    0 => quote.change_24h,
+                    1 if is_binary => quote.change_24h.map(|d| -d),
+                    _ => None,
+                };
                 PredictionOptionSummary {
                     label,
                     probability: prices.get(idx).copied().flatten(),
+                    change_24h: opt_change,
                 }
             })
             .collect();
-        return Ok(options);
+        return Ok(CardMarketsSummary {
+            options,
+            oracle_status,
+            quote,
+            market_open_interest,
+        });
     }
 
     let has_open = supported.iter().any(is_market_open);
-    let mut options = Vec::with_capacity(supported.len());
-    for market in supported {
+    let mut oracle_statuses = Vec::with_capacity(supported.len());
+    let mut entries = Vec::with_capacity(supported.len());
+    for mut market in supported {
+        oracle_statuses.push(resolve_oracle_status(&mut market));
         if has_open && !is_market_open(&market) {
             continue;
         }
         let market_id = market.id.to_smol_str();
         let label = market_display_label(&market, &market_id);
+        let quote = extract_market_quote(&market);
         let outcomes = take_outcomes(market.outcomes)?;
         let prices = take_outcome_prices(market.outcome_prices)?;
         let primary_idx = outcomes
             .iter()
             .position(|o| o.trim().eq_ignore_ascii_case("yes"))
             .unwrap_or(0);
-        options.push(PredictionOptionSummary {
-            label,
-            probability: prices.get(primary_idx).copied().flatten(),
-        });
+        entries.push((
+            PredictionOptionSummary {
+                label,
+                probability: prices.get(primary_idx).copied().flatten(),
+                change_24h: quote.change_24h,
+            },
+            quote,
+        ));
     }
-    options.sort_by_key(|opt| std::cmp::Reverse(opt.probability));
-    Ok(options)
+    entries.sort_by_key(|(opt, _)| std::cmp::Reverse(opt.probability));
+    let headline_quote = entries
+        .first()
+        .map(|(_, q)| MarketQuoteSummary {
+            best_bid: q.best_bid,
+            best_ask: q.best_ask,
+            spread: q.spread,
+            change_24h: q.change_24h,
+        })
+        .unwrap_or(MarketQuoteSummary {
+            best_bid: None,
+            best_ask: None,
+            spread: None,
+            change_24h: None,
+        });
+    let options = entries.into_iter().map(|(opt, _)| opt).collect();
+    Ok(CardMarketsSummary {
+        options,
+        oracle_status: aggregate_oracle_status(oracle_statuses),
+        quote: headline_quote,
+        market_open_interest,
+    })
 }
 
 fn append_event_markets(
@@ -653,11 +939,31 @@ fn append_event_markets(
         if market_id.trim().is_empty() || !seen_markets.insert(market_id.clone()) {
             continue;
         }
-        let status = resolve_market_status(&raw);
+        let oracle_status = resolve_oracle_status(&mut raw);
+        let status = resolve_market_status(&raw, oracle_status);
         let label = market_display_label(&raw, &market_id);
-        let volume = raw.volume.and_then(WireNumber::to_decimal);
-        let volume_24h = raw.volume24hr.and_then(WireNumber::to_decimal);
-        let liquidity = raw.liquidity.and_then(WireNumber::to_decimal);
+        let quote = extract_market_quote(&raw);
+        let volume = raw
+            .volume
+            .and_then(WireNumber::to_decimal)
+            .and_then(valid_non_negative);
+        let volume_24h = raw
+            .volume24hr
+            .and_then(WireNumber::to_decimal)
+            .and_then(valid_non_negative);
+        let liquidity = raw
+            .liquidity
+            .and_then(WireNumber::to_decimal)
+            .and_then(valid_non_negative);
+        let open_interest = raw
+            .open_interest
+            .and_then(WireNumber::to_decimal)
+            .and_then(valid_non_negative);
+        let tick_size = raw
+            .order_price_min_tick_size
+            .and_then(WireNumber::to_decimal)
+            .and_then(valid_tick_size);
+        let close_time = raw.closed_time.as_deref().and_then(parse_iso_timestamp);
         let end_time = raw.end_date.as_deref().and_then(parse_iso_timestamp);
         let description = trimmed_non_empty(raw.description.as_deref());
         let condition_id = trimmed_non_empty(raw.condition_id.as_deref());
@@ -712,11 +1018,18 @@ fn append_event_markets(
             group_key: group_key.clone(),
             group_label: group_label.clone(),
             status,
+            oracle_status,
             resolved_outcome,
             headline,
             volume,
             volume_24h,
             liquidity,
+            open_interest,
+            change_24h: quote.change_24h,
+            best_bid: quote.best_bid,
+            best_ask: quote.best_ask,
+            tick_size,
+            close_time,
             end_time,
             description,
             condition_id,

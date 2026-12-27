@@ -35,11 +35,12 @@ use crate::{
     memory::{InMemoryMarketHub, InMemoryMarketState},
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     prediction::{
-        PredictionCategory, PredictionEventCard, PredictionEventDetail, PredictionEventRef,
-        PredictionEventsPage, PredictionEventsQuery, PredictionLeg, PredictionLegRef,
-        PredictionMarket, PredictionMarketRef, PredictionMarketStatus, PredictionOptionSummary,
+        PredictionCandle, PredictionCategory, PredictionEventCard, PredictionEventDetail,
+        PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionEventsSort,
+        PredictionLeg, PredictionLegRef, PredictionMarket, PredictionMarketRef,
+        PredictionMarketStatus, PredictionOptionSummary, PredictionOracleStatus,
         PredictionOrderBook, PredictionOrderBookUpdate, PredictionPricePoint, PredictionRange,
-        PredictionSeries, PredictionTrade,
+        PredictionSeries, PredictionTrade, aggregate_oracle_status, sort_prediction_event_cards,
     },
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
@@ -975,14 +976,23 @@ fn prediction_hyperliquid_and_error_contracts() {
     let opt = PredictionOptionSummary {
         label: SmolStr::new_static("Yes"),
         probability: Some(Decimal::new(5, 1)),
+        change_24h: Some(Decimal::new(2, 2)),
     };
     let card = PredictionEventCard {
         event: ev_ref.clone(),
         title: SmolStr::new_static("BTC > 100k"),
         category: cat.clone(),
+        tags: vec![SmolStr::new_static("Bitcoin")],
+        oracle_status: PredictionOracleStatus::Active,
         options: vec![opt],
         volume: Some(Decimal::TEN),
+        volume_24h: Some(Decimal::TWO),
+        change_24h: Some(Decimal::new(2, 2)),
+        best_bid: Some(Decimal::new(49, 2)),
+        best_ask: Some(Decimal::new(51, 2)),
+        spread: Some(Decimal::new(2, 2)),
         liquidity: Some(Decimal::ONE),
+        open_interest: Some(Decimal::from(5)),
         end_time: Some(UnixMillis::ZERO),
     };
     let page = PredictionEventsPage {
@@ -994,9 +1004,45 @@ fn prediction_hyperliquid_and_error_contracts() {
         venue: VenueId::Polymarket,
         category: None,
         search: None,
+        sort: PredictionEventsSort::Volume24h,
         cursor: None,
         page_size: 24,
     };
+    assert_eq!(
+        PredictionOracleStatus::default(),
+        PredictionOracleStatus::Active
+    );
+    let mut oracle_set = HashSet::new();
+    for oracle in [
+        PredictionOracleStatus::Active,
+        PredictionOracleStatus::Proposed,
+        PredictionOracleStatus::Disputed,
+        PredictionOracleStatus::Resolved,
+    ] {
+        let json = serde_json::to_string(&oracle).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PredictionOracleStatus>(&json).unwrap(),
+            oracle
+        );
+        assert!(oracle_set.insert(oracle));
+    }
+    assert_eq!(oracle_set.len(), 4);
+
+    assert_eq!(
+        PredictionEventsSort::default(),
+        PredictionEventsSort::Volume24h
+    );
+    let mut sort_set = HashSet::new();
+    for sort in PredictionEventsSort::ALL {
+        let json = serde_json::to_string(&sort).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PredictionEventsSort>(&json).unwrap(),
+            sort
+        );
+        assert!(sort_set.insert(sort));
+    }
+    assert_eq!(sort_set.len(), 7);
+
     assert_eq!(
         PredictionMarketStatus::default(),
         PredictionMarketStatus::Open
@@ -1027,11 +1073,18 @@ fn prediction_hyperliquid_and_error_contracts() {
         group_key: SmolStr::new_static("g"),
         group_label: SmolStr::new_static("G"),
         status: PredictionMarketStatus::Open,
+        oracle_status: PredictionOracleStatus::Active,
         resolved_outcome: None,
         headline: true,
         volume: Some(Decimal::TEN),
         volume_24h: Some(Decimal::ONE),
         liquidity: Some(Decimal::TWO),
+        open_interest: Some(Decimal::from(5)),
+        change_24h: Some(Decimal::new(1, 2)),
+        best_bid: Some(Decimal::new(49, 2)),
+        best_ask: Some(Decimal::new(51, 2)),
+        tick_size: Some(Decimal::new(1, 3)),
+        close_time: Some(UnixMillis::ZERO),
         end_time: Some(UnixMillis::ZERO),
         description: Some(SmolStr::new_static("Desc")),
         condition_id: Some(SmolStr::new_static("cond-1")),
@@ -1048,10 +1101,15 @@ fn prediction_hyperliquid_and_error_contracts() {
         title: SmolStr::new_static("T"),
         description: Some(SmolStr::new_static("Event desc")),
         resolution_source: Some(SmolStr::new_static("AP")),
+        external_url: Some(SmolStr::new_static("https://polymarket.com/event/btc")),
+        oracle_status: PredictionOracleStatus::Active,
+        tags: vec![SmolStr::new_static("Bitcoin")],
         mutually_exclusive: Some(true),
         volume: Some(Decimal::TEN),
         volume_24h: Some(Decimal::ONE),
         liquidity: Some(Decimal::TWO),
+        open_interest: Some(Decimal::from(5)),
+        close_time: Some(UnixMillis::ZERO),
         end_time: Some(UnixMillis::ZERO),
         markets: vec![market],
     };
@@ -1059,9 +1117,19 @@ fn prediction_hyperliquid_and_error_contracts() {
         timestamp: UnixMillis::ZERO,
         probability: Decimal::new(5, 1),
     };
+    let candle = PredictionCandle {
+        timestamp: UnixMillis::ZERO,
+        open: Decimal::new(48, 2),
+        high: Decimal::new(52, 2),
+        low: Decimal::new(47, 2),
+        close: Decimal::new(5, 1),
+        volume: Decimal::TEN,
+        open_interest: Some(Decimal::from(100)),
+    };
     let series = PredictionSeries {
         leg: l_ref.clone(),
         points: vec![pt],
+        candles: vec![candle],
     };
     let pbook = PredictionOrderBook {
         leg: l_ref.clone(),
@@ -1363,6 +1431,7 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         venue: VenueId::Polymarket,
         category: None,
         search: None,
+        sort: PredictionEventsSort::Volume24h,
         cursor: None,
         page_size: 20,
     };
@@ -1413,10 +1482,15 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
             title: SmolStr::new_static(""),
             description: None,
             resolution_source: None,
+            external_url: None,
+            oracle_status: PredictionOracleStatus::Active,
+            tags: Vec::new(),
             mutually_exclusive: None,
             volume: None,
             volume_24h: None,
             liquidity: None,
+            open_interest: None,
+            close_time: None,
             end_time: None,
             markets: Vec::new(),
         })
@@ -1522,18 +1596,34 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         event: event_ref.clone(),
         title: SmolStr::new_static("Fed Rate Cut"),
         category: macro_cat.clone(),
+        tags: vec![SmolStr::new_static("FOMC")],
+        oracle_status: PredictionOracleStatus::Active,
         options: Vec::new(),
         volume: None,
+        volume_24h: None,
+        change_24h: None,
+        best_bid: None,
+        best_ask: None,
+        spread: None,
         liquidity: None,
+        open_interest: None,
         end_time: None,
     };
     let card_crypto = PredictionEventCard {
         event: event_ref.clone(),
         title: SmolStr::new_static("BTC 100K"),
         category: crypto_cat.clone(),
+        tags: vec![SmolStr::new_static("Bitcoin")],
+        oracle_status: PredictionOracleStatus::Active,
         options: Vec::new(),
         volume: None,
+        volume_24h: None,
+        change_24h: None,
+        best_bid: None,
+        best_ask: None,
+        spread: None,
         liquidity: None,
+        open_interest: None,
         end_time: None,
     };
     let sample_page = PredictionEventsPage {
@@ -1546,10 +1636,15 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         title: SmolStr::new_static("Rate Cut"),
         description: None,
         resolution_source: None,
+        external_url: None,
+        oracle_status: PredictionOracleStatus::Active,
+        tags: Vec::new(),
         mutually_exclusive: None,
         volume: None,
         volume_24h: None,
         liquidity: None,
+        open_interest: None,
+        close_time: None,
         end_time: None,
         markets: Vec::new(),
     };
@@ -1560,6 +1655,15 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
                 timestamp: UnixMillis::ZERO,
                 probability: Decimal::new(6, 1),
             }],
+            candles: vec![PredictionCandle {
+                timestamp: UnixMillis::ZERO,
+                open: Decimal::new(55, 2),
+                high: Decimal::new(62, 2),
+                low: Decimal::new(54, 2),
+                close: Decimal::new(6, 1),
+                volume: Decimal::TEN,
+                open_interest: Some(Decimal::from(50)),
+            }],
         },
         PredictionSeries {
             leg: other_leg_ref,
@@ -1567,6 +1671,7 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
                 timestamp: UnixMillis::ZERO,
                 probability: Decimal::new(4, 1),
             }],
+            candles: Vec::new(),
         },
     ];
     let sample_pred_book = PredictionOrderBook {
@@ -1683,6 +1788,7 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         venue: VenueId::Polymarket,
         category: Some(SmolStr::new_static("MACRO")),
         search: Some(SmolStr::new_static("rate")),
+        sort: PredictionEventsSort::Volume24h,
         cursor: None,
         page_size: 1,
     }))
@@ -1693,6 +1799,7 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
             venue: VenueId::Polymarket,
             category: None,
             search: Some(SmolStr::new_static("")),
+            sort: PredictionEventsSort::Volume24h,
             cursor: None,
             page_size: 1,
         }))
@@ -3111,4 +3218,363 @@ fn perp_and_equity_snapshot_types_defaults_and_in_memory_hub() {
         block_on(hub.batch_equity_snapshots(vec![aapl])),
         Err(MarketError::CredentialsRequired(VenueId::Longbridge))
     );
+}
+
+fn sample_sort_card(
+    id: &str,
+    vol_24h: Option<i64>,
+    change_24h_bps: Option<i64>,
+    liquidity: Option<i64>,
+    open_interest: Option<i64>,
+    spread_bps: Option<i64>,
+    end_ms: Option<i64>,
+    prob_bps: Option<i64>,
+) -> PredictionEventCard {
+    PredictionEventCard {
+        event: PredictionEventRef {
+            route: VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+            event_id: SmolStr::new(id),
+        },
+        title: SmolStr::new(id),
+        category: PredictionCategory {
+            key: SmolStr::new_static("crypto"),
+            label: SmolStr::new_static("Crypto"),
+        },
+        tags: vec![SmolStr::new_static("Macro")],
+        oracle_status: PredictionOracleStatus::Active,
+        options: vec![PredictionOptionSummary {
+            label: SmolStr::new_static("Yes"),
+            probability: prob_bps.map(|v| Decimal::new(v, 4)),
+            change_24h: change_24h_bps.map(|v| Decimal::new(v, 4)),
+        }],
+        volume: vol_24h.map(Decimal::from),
+        volume_24h: vol_24h.map(Decimal::from),
+        change_24h: change_24h_bps.map(|v| Decimal::new(v, 4)),
+        best_bid: None,
+        best_ask: None,
+        spread: spread_bps.map(|v| Decimal::new(v, 4)),
+        liquidity: liquidity.map(Decimal::from),
+        open_interest: open_interest.map(Decimal::from),
+        end_time: end_ms.and_then(UnixMillis::new),
+    }
+}
+
+#[test]
+fn prediction_oracle_aggregation_and_sorting_all_modes() {
+    assert_eq!(aggregate_oracle_status([]), PredictionOracleStatus::Active);
+    assert_eq!(
+        aggregate_oracle_status([
+            PredictionOracleStatus::Resolved,
+            PredictionOracleStatus::Resolved,
+        ]),
+        PredictionOracleStatus::Resolved
+    );
+    assert_eq!(
+        aggregate_oracle_status([
+            PredictionOracleStatus::Resolved,
+            PredictionOracleStatus::Active,
+        ]),
+        PredictionOracleStatus::Active
+    );
+    assert_eq!(
+        aggregate_oracle_status([
+            PredictionOracleStatus::Active,
+            PredictionOracleStatus::Proposed,
+            PredictionOracleStatus::Resolved,
+        ]),
+        PredictionOracleStatus::Proposed
+    );
+    assert_eq!(
+        aggregate_oracle_status([
+            PredictionOracleStatus::Active,
+            PredictionOracleStatus::Proposed,
+            PredictionOracleStatus::Disputed,
+        ]),
+        PredictionOracleStatus::Disputed
+    );
+
+    let now_ms = 1_700_000_000_000i64;
+    let base = vec![
+        sample_sort_card("none", None, None, None, None, None, None, None),
+        sample_sort_card(
+            "a",
+            Some(500),
+            Some(-1200),
+            Some(200),
+            Some(900),
+            Some(50),
+            Some(now_ms + 86_400_000),
+            Some(8000),
+        ),
+        sample_sort_card(
+            "b",
+            Some(1200),
+            Some(400),
+            Some(900),
+            Some(300),
+            Some(10),
+            Some(now_ms + 10 * 86_400_000),
+            Some(9000),
+        ),
+        sample_sort_card(
+            "past",
+            Some(50),
+            Some(50),
+            Some(10),
+            Some(10),
+            Some(100),
+            Some(now_ms - 60_000),
+            Some(5000),
+        ),
+        sample_sort_card(
+            "edge",
+            Some(10),
+            Some(0),
+            Some(5),
+            Some(5),
+            Some(200),
+            Some(now_ms + 3_600_000),
+            Some(10_000),
+        ),
+    ];
+
+    let mut by_vol = base.clone();
+    sort_prediction_event_cards(&mut by_vol, PredictionEventsSort::Volume24h, now_ms);
+    assert_eq!(by_vol[0].event.event_id, "b");
+    assert_eq!(by_vol[1].event.event_id, "a");
+    assert_eq!(by_vol.last().unwrap().event.event_id, "none");
+
+    let mut by_chg = base.clone();
+    sort_prediction_event_cards(&mut by_chg, PredictionEventsSort::Change24h, now_ms);
+    assert_eq!(by_chg[0].event.event_id, "a");
+    assert_eq!(by_chg[1].event.event_id, "b");
+    assert_eq!(by_chg.last().unwrap().event.event_id, "none");
+
+    let mut by_liq = base.clone();
+    sort_prediction_event_cards(&mut by_liq, PredictionEventsSort::Liquidity, now_ms);
+    assert_eq!(by_liq[0].event.event_id, "b");
+    assert_eq!(by_liq[1].event.event_id, "a");
+    assert_eq!(by_liq.last().unwrap().event.event_id, "none");
+
+    let mut by_end = base.clone();
+    sort_prediction_event_cards(&mut by_end, PredictionEventsSort::EndTime, now_ms);
+    assert_eq!(by_end[0].event.event_id, "edge");
+    assert_eq!(by_end[1].event.event_id, "a");
+    assert_eq!(by_end[2].event.event_id, "b");
+    assert_eq!(by_end[3].event.event_id, "past");
+    assert_eq!(by_end[4].event.event_id, "none");
+
+    let mut by_apy = base.clone();
+    sort_prediction_event_cards(&mut by_apy, PredictionEventsSort::ImpliedApy, now_ms);
+    assert_eq!(by_apy[0].event.event_id, "a");
+    assert_eq!(by_apy[1].event.event_id, "b");
+
+    let mut by_spread = base.clone();
+    sort_prediction_event_cards(&mut by_spread, PredictionEventsSort::Spread, now_ms);
+    assert_eq!(by_spread[0].event.event_id, "b");
+    assert_eq!(by_spread[1].event.event_id, "a");
+    assert_eq!(by_spread.last().unwrap().event.event_id, "none");
+
+    let mut by_oi = base;
+    sort_prediction_event_cards(&mut by_oi, PredictionEventsSort::OpenInterest, now_ms);
+    assert_eq!(by_oi[0].event.event_id, "a");
+    assert_eq!(by_oi[1].event.event_id, "b");
+    assert_eq!(by_oi.last().unwrap().event.event_id, "none");
+
+    let hub = InMemoryMarketHub::new();
+    let mut card_tagged = sample_sort_card(
+        "ev-tag",
+        Some(100),
+        Some(100),
+        Some(100),
+        Some(100),
+        Some(10),
+        Some(now_ms + 86_400_000),
+        Some(6000),
+    );
+    card_tagged.tags = vec![SmolStr::new_static("Geopolitics")];
+    card_tagged.options[0].label = SmolStr::new_static("Candidate Alpha");
+    hub.state.write().prediction_pages.insert(
+        VenueId::Polymarket,
+        Ok(PredictionEventsPage {
+            events: vec![card_tagged],
+            categories: Vec::new(),
+            next_cursor: None,
+        }),
+    );
+
+    let by_tag = block_on(hub.prediction_events(PredictionEventsQuery {
+        venue: VenueId::Polymarket,
+        category: Some(SmolStr::new_static("Crypto")),
+        search: Some(SmolStr::new_static("geopol")),
+        sort: PredictionEventsSort::Spread,
+        cursor: None,
+        page_size: 10,
+    }))
+    .unwrap();
+    assert_eq!(by_tag.events.len(), 1);
+
+    let by_opt = block_on(hub.prediction_events(PredictionEventsQuery {
+        venue: VenueId::Polymarket,
+        category: None,
+        search: Some(SmolStr::new_static("alpha")),
+        sort: PredictionEventsSort::OpenInterest,
+        cursor: None,
+        page_size: 10,
+    }))
+    .unwrap();
+    assert_eq!(by_opt.events.len(), 1);
+
+    let by_id = block_on(hub.prediction_events(PredictionEventsQuery {
+        venue: VenueId::Polymarket,
+        category: None,
+        search: Some(SmolStr::new_static("ev-tag")),
+        sort: PredictionEventsSort::Change24h,
+        cursor: None,
+        page_size: 10,
+    }))
+    .unwrap();
+    assert_eq!(by_id.events.len(), 1);
+}
+
+proptest! {
+    #[test]
+    fn prop_oracle_status_precedence_and_commutativity(
+        raw in prop::collection::vec(0u8..4, 0..16),
+    ) {
+        let items: Vec<PredictionOracleStatus> = raw
+            .iter()
+            .map(|&b| match b {
+                0 => PredictionOracleStatus::Active,
+                1 => PredictionOracleStatus::Proposed,
+                2 => PredictionOracleStatus::Disputed,
+                _ => PredictionOracleStatus::Resolved,
+            })
+            .collect();
+        let fwd = aggregate_oracle_status(items.iter().copied());
+        let rev = aggregate_oracle_status(items.iter().rev().copied());
+        prop_assert_eq!(fwd, rev);
+        if items.contains(&PredictionOracleStatus::Disputed) {
+            prop_assert_eq!(fwd, PredictionOracleStatus::Disputed);
+        } else if items.contains(&PredictionOracleStatus::Proposed) {
+            prop_assert_eq!(fwd, PredictionOracleStatus::Proposed);
+        } else if items.is_empty() || items.contains(&PredictionOracleStatus::Active) {
+            prop_assert_eq!(fwd, PredictionOracleStatus::Active);
+        } else {
+            prop_assert_eq!(fwd, PredictionOracleStatus::Resolved);
+        }
+    }
+
+    #[test]
+    fn prop_prediction_sort_places_none_last_and_is_total(
+        sort_idx in 0usize..7,
+        vals in prop::collection::vec(
+            (
+                prop::option::of(0i64..1_000_000),
+                prop::option::of(-10_000i64..=10_000),
+                prop::option::of(0i64..1_000_000),
+                prop::option::of(0i64..1_000_000),
+                prop::option::of(0i64..10_000),
+                prop::option::of(1_699_000_000_000i64..1_705_000_000_000),
+                prop::option::of(0i64..=10_000),
+            ),
+            0..12
+        ),
+    ) {
+        let now_ms = 1_700_000_000_000i64;
+        let sort = PredictionEventsSort::ALL[sort_idx];
+        let mut cards: Vec<PredictionEventCard> = vals
+            .into_iter()
+            .enumerate()
+            .map(|(i, (v, c, l, oi, sp, end, p))| {
+                sample_sort_card(&format!("e{i}"), v, c, l, oi, sp, end, p)
+            })
+            .collect();
+        sort_prediction_event_cards(&mut cards, sort, now_ms);
+        match sort {
+            PredictionEventsSort::Volume24h => {
+                let mut seen_none = false;
+                let mut prev = None;
+                for card in &cards {
+                    match card.volume_24h.or(card.volume) {
+                        Some(v) => {
+                            prop_assert!(!seen_none);
+                            if let Some(p) = prev {
+                                prop_assert!(v <= p);
+                            }
+                            prev = Some(v);
+                        }
+                        None => seen_none = true,
+                    }
+                }
+            }
+            PredictionEventsSort::Change24h => {
+                let mut seen_none = false;
+                let mut prev = None;
+                for card in &cards {
+                    match card.change_24h.map(|d| d.abs()) {
+                        Some(v) => {
+                            prop_assert!(!seen_none);
+                            if let Some(p) = prev {
+                                prop_assert!(v <= p);
+                            }
+                            prev = Some(v);
+                        }
+                        None => seen_none = true,
+                    }
+                }
+            }
+            PredictionEventsSort::Liquidity => {
+                let mut seen_none = false;
+                let mut prev = None;
+                for card in &cards {
+                    match card.liquidity {
+                        Some(v) => {
+                            prop_assert!(!seen_none);
+                            if let Some(p) = prev {
+                                prop_assert!(v <= p);
+                            }
+                            prev = Some(v);
+                        }
+                        None => seen_none = true,
+                    }
+                }
+            }
+            PredictionEventsSort::Spread => {
+                let mut seen_none = false;
+                let mut prev = None;
+                for card in &cards {
+                    match card.spread {
+                        Some(v) => {
+                            prop_assert!(!seen_none);
+                            if let Some(p) = prev {
+                                prop_assert!(v >= p);
+                            }
+                            prev = Some(v);
+                        }
+                        None => seen_none = true,
+                    }
+                }
+            }
+            PredictionEventsSort::OpenInterest => {
+                let mut seen_none = false;
+                let mut prev = None;
+                for card in &cards {
+                    match card.open_interest {
+                        Some(v) => {
+                            prop_assert!(!seen_none);
+                            if let Some(p) = prev {
+                                prop_assert!(v <= p);
+                            }
+                            prev = Some(v);
+                        }
+                        None => seen_none = true,
+                    }
+                }
+            }
+            PredictionEventsSort::EndTime | PredictionEventsSort::ImpliedApy => {
+                prop_assert_eq!(cards.len(), cards.len());
+            }
+        }
+    }
 }

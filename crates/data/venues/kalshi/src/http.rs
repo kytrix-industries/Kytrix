@@ -8,9 +8,9 @@ use http::{HeaderMap, Method, StatusCode};
 use market_model::{
     error::MarketError,
     prediction::{
-        PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
-        PredictionLegRef, PredictionOrderBook, PredictionPricePoint, PredictionRange,
-        PredictionSeries, PredictionTrade,
+        PredictionCandle, PredictionEventDetail, PredictionEventRef, PredictionEventsPage,
+        PredictionEventsQuery, PredictionLegRef, PredictionOrderBook, PredictionPricePoint,
+        PredictionRange, PredictionSeries, PredictionTrade, sort_prediction_event_cards,
     },
     venue::{KALSHI_PREDICT, VenueId, VenueRoute},
 };
@@ -32,9 +32,10 @@ use crate::{
         KALSHI_ROUTE_KEY, KalshiBatchCandlesticksResponse, KalshiCandlestickDto,
         KalshiCandlesticksResponse, KalshiEventDetailResponse, KalshiEventDto,
         KalshiEventsResponse, KalshiLegSide, KalshiMarketDto, KalshiMarketsResponse,
-        KalshiOrderbookResponse, KalshiPortfolioBalanceDto, KalshiTradesResponse, all_categories,
-        contains_ascii_ignore_case, decode_trade_for_leg, map_event_card, map_event_detail,
-        parse_kalshi_ts_auto, validate_kalshi_route,
+        KalshiOrderbookResponse, KalshiPortfolioBalanceDto, KalshiPriceRange, KalshiTradesResponse,
+        all_categories, compute_yes_probability, contains_ascii_ignore_case, decode_trade_for_leg,
+        invert_candle_for_no, map_event_card, map_event_detail, resolve_tick_size,
+        validate_kalshi_route,
     },
 };
 
@@ -44,7 +45,7 @@ const MAX_TRADES_LIMIT: usize = 1000;
 const MAX_MARKETS_PAGES: usize = 16;
 const MAX_CANDLESTICKS_BATCH_TICKERS: usize = 50;
 const MAX_KALSHI_BODY_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_SERIES_CACHE_ENTRIES: usize = 8_192;
+pub const MAX_MARKET_META_CACHE_ENTRIES: usize = 8_192;
 const SECS_HOUR_1: i64 = 3_600;
 const SECS_HOUR_6: i64 = 21_600;
 const SECS_DAY_1: i64 = 86_400;
@@ -52,27 +53,51 @@ const SECS_WEEK_1: i64 = 604_800;
 const SECS_MONTH_1: i64 = 2_592_000;
 const SECS_YEAR_1: i64 = 31_536_000;
 
-struct SeriesCacheInner {
-    map: AHashMap<SmolStr, SmolStr>,
+#[derive(Clone, Debug, Default)]
+struct CachedKalshiMarketMeta {
+    series_ticker: Option<SmolStr>,
+    price_ranges: Vec<KalshiPriceRange>,
+    legacy_tick_size: Option<Decimal>,
+}
+
+struct MarketMetaCacheInner {
+    map: AHashMap<SmolStr, CachedKalshiMarketMeta>,
     order: VecDeque<SmolStr>,
     max_entries: usize,
 }
 
-impl Default for SeriesCacheInner {
+impl Default for MarketMetaCacheInner {
     fn default() -> Self {
         Self {
             map: AHashMap::new(),
             order: VecDeque::new(),
-            max_entries: MAX_SERIES_CACHE_ENTRIES,
+            max_entries: MAX_MARKET_META_CACHE_ENTRIES,
         }
     }
 }
 
-impl SeriesCacheInner {
-    fn insert_pair(&mut self, market: &SmolStr, series: &str) {
-        if let Some(existing) = self.map.get_mut(market) {
-            if existing.as_str() != series {
-                *existing = SmolStr::new(series);
+impl MarketMetaCacheInner {
+    fn upsert_market(
+        &mut self,
+        market_ticker: &SmolStr,
+        series: Option<&str>,
+        price_ranges: Vec<KalshiPriceRange>,
+        legacy_tick_size: Option<Decimal>,
+    ) {
+        if series.is_none() && price_ranges.is_empty() && legacy_tick_size.is_none() {
+            return;
+        }
+        if let Some(existing) = self.map.get_mut(market_ticker) {
+            if let Some(s) = series
+                && existing.series_ticker.as_deref() != Some(s)
+            {
+                existing.series_ticker = Some(SmolStr::new(s));
+            }
+            if !price_ranges.is_empty() {
+                existing.price_ranges = price_ranges;
+            }
+            if legacy_tick_size.is_some() {
+                existing.legacy_tick_size = legacy_tick_size;
             }
             return;
         }
@@ -83,8 +108,15 @@ impl SeriesCacheInner {
                 break;
             }
         }
-        self.order.push_back(market.clone());
-        self.map.insert(market.clone(), SmolStr::new(series));
+        self.order.push_back(market_ticker.clone());
+        self.map.insert(
+            market_ticker.clone(),
+            CachedKalshiMarketMeta {
+                series_ticker: series.map(SmolStr::new),
+                price_ranges,
+                legacy_tick_size,
+            },
+        );
     }
 
     fn record_event_locked(&mut self, event: &KalshiEventDto, extra_markets: &[KalshiMarketDto]) {
@@ -100,23 +132,23 @@ impl SeriesCacheInner {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .or(event_series);
-            if let Some(series_ticker) = series {
-                self.insert_pair(&market.ticker, series_ticker);
-            }
+            let ranges = market.parsed_price_ranges();
+            let legacy_tick = market.legacy_tick_size();
+            self.upsert_market(&market.ticker, series, ranges, legacy_tick);
         }
     }
 }
 
 #[derive(Default)]
-pub struct SeriesTickerCache {
-    inner: RwLock<SeriesCacheInner>,
+pub struct MarketMetaCache {
+    inner: RwLock<MarketMetaCacheInner>,
 }
 
-impl SeriesTickerCache {
+impl MarketMetaCache {
     pub fn with_capacity(max_entries: usize) -> Self {
         let cap = max_entries.max(1);
         Self {
-            inner: RwLock::new(SeriesCacheInner {
+            inner: RwLock::new(MarketMetaCacheInner {
                 map: AHashMap::with_capacity(cap.min(256)),
                 order: VecDeque::with_capacity(cap.min(256)),
                 max_entries: cap,
@@ -139,8 +171,22 @@ impl SeriesTickerCache {
         }
     }
 
-    pub fn get(&self, market_ticker: &str) -> Option<SmolStr> {
-        self.inner.read().map.get(market_ticker).cloned()
+    pub fn series_ticker(&self, market_ticker: &str) -> Option<SmolStr> {
+        self.inner
+            .read()
+            .map
+            .get(market_ticker)
+            .and_then(|meta| meta.series_ticker.clone())
+    }
+
+    pub fn tick_size_for(
+        &self,
+        market_ticker: &str,
+        ref_yes_price: Option<Decimal>,
+    ) -> Option<Decimal> {
+        let guard = self.inner.read();
+        let meta = guard.map.get(market_ticker)?;
+        resolve_tick_size(&meta.price_ranges, meta.legacy_tick_size, ref_yes_price)
     }
 
     pub fn len(&self) -> usize {
@@ -303,7 +349,7 @@ pub async fn fetch_events_page(
     ctx: &VenueContext,
     base_url: &Url,
     signer: &KalshiSigner,
-    series_cache: &SeriesTickerCache,
+    meta_cache: &MarketMetaCache,
     query: PredictionEventsQuery,
 ) -> Result<PredictionEventsPage, MarketError> {
     if query.venue != VenueId::Kalshi {
@@ -335,7 +381,7 @@ pub async fn fetch_events_page(
     let cancel = ctx.transport.lifecycle().token();
     let resp: KalshiEventsResponse = send_signed_get(ctx, signer, url, false, &cancel).await?;
 
-    series_cache.record_events(&resp.events);
+    meta_cache.record_events(&resp.events);
 
     let route = VenueRoute::new_static(VenueId::Kalshi, KALSHI_PREDICT);
     let category_filter = query
@@ -374,6 +420,8 @@ pub async fn fetch_events_page(
         events.push(card);
     }
 
+    sort_prediction_event_cards(&mut events, query.sort, UnixMillis::now().as_i64());
+
     let next_cursor = if resp.events.is_empty() {
         None
     } else {
@@ -393,7 +441,7 @@ pub async fn fetch_event_detail(
     ctx: &VenueContext,
     base_url: &Url,
     signer: &KalshiSigner,
-    series_cache: &SeriesTickerCache,
+    meta_cache: &MarketMetaCache,
     event: PredictionEventRef,
 ) -> Result<PredictionEventDetail, MarketError> {
     validate_kalshi_route(&event.route)?;
@@ -421,7 +469,7 @@ pub async fn fetch_event_detail(
         fetch_all_event_markets(ctx, base_url, signer, event_ticker, &cancel).await?
     };
 
-    series_cache.record_event(&resp.event, &markets);
+    meta_cache.record_event(&resp.event, &markets);
     Ok(map_event_detail(event, &resp.event, &markets))
 }
 
@@ -470,30 +518,33 @@ pub fn range_params(range: PredictionRange, now_secs: i64) -> (&'static str, i64
     }
 }
 
-fn decode_candlestick_points(candles: &[KalshiCandlestickDto]) -> Vec<PredictionPricePoint> {
-    let mut points = Vec::with_capacity(candles.len());
-    for candle in candles {
-        let Some(timestamp) = parse_kalshi_ts_auto(candle.end_period_ts) else {
-            continue;
-        };
-        let Some(probability) = candle.yes_probability() else {
-            continue;
-        };
-        points.push(PredictionPricePoint {
-            timestamp,
-            probability,
-        });
+fn decode_yes_candles(raw: &[KalshiCandlestickDto]) -> Vec<PredictionCandle> {
+    let mut candles = Vec::with_capacity(raw.len());
+    for dto in raw {
+        if let Some(candle) = dto.yes_candle() {
+            candles.push(candle);
+        }
     }
-    points.sort_unstable_by_key(|p| p.timestamp);
-    points.dedup_by_key(|p| p.timestamp);
-    points
+    candles.sort_unstable_by_key(|c| c.timestamp);
+    candles.dedup_by_key(|c| c.timestamp);
+    candles
+}
+
+fn candles_to_points(candles: &[PredictionCandle]) -> Vec<PredictionPricePoint> {
+    candles
+        .iter()
+        .map(|c| PredictionPricePoint {
+            timestamp: c.timestamp,
+            probability: c.close,
+        })
+        .collect()
 }
 
 pub async fn fetch_prediction_series(
     ctx: &VenueContext,
     base_url: &Url,
     signer: &KalshiSigner,
-    series_cache: &SeriesTickerCache,
+    meta_cache: &MarketMetaCache,
     event: PredictionEventRef,
     legs: Vec<PredictionLegRef>,
     range: PredictionRange,
@@ -530,11 +581,11 @@ pub async fn fetch_prediction_series(
     let end_str = format_smolstr!("{end_ts}");
     let cancel = ctx.transport.lifecycle().token();
 
-    let mut yes_points_by_ticker: AHashMap<SmolStr, Vec<PredictionPricePoint>> =
+    let mut yes_candles_by_ticker: AHashMap<SmolStr, Vec<PredictionCandle>> =
         AHashMap::with_capacity(unique_tickers.len());
 
     if unique_tickers.len() == 1
-        && let Some(series) = series_cache.get(unique_tickers[0].as_str())
+        && let Some(series) = meta_cache.series_ticker(unique_tickers[0].as_str())
     {
         let ticker = unique_tickers.pop().expect("single unique ticker");
         let query = [
@@ -555,7 +606,7 @@ pub async fn fetch_prediction_series(
         );
         let resp: KalshiCandlesticksResponse =
             send_signed_get(ctx, signer, url, false, &cancel).await?;
-        yes_points_by_ticker.insert(ticker, decode_candlestick_points(&resp.candlesticks));
+        yes_candles_by_ticker.insert(ticker, decode_yes_candles(&resp.candlesticks));
     } else {
         let futs = unique_tickers
             .chunks(MAX_CANDLESTICKS_BATCH_TICKERS)
@@ -584,8 +635,7 @@ pub async fn fetch_prediction_series(
             for entry in resp.markets {
                 let key = SmolStr::new(entry.market_ticker.trim());
                 if !key.is_empty() {
-                    yes_points_by_ticker
-                        .insert(key, decode_candlestick_points(&entry.candlesticks));
+                    yes_candles_by_ticker.insert(key, decode_yes_candles(&entry.candlesticks));
                 }
             }
         }
@@ -598,25 +648,24 @@ pub async fn fetch_prediction_series(
             *c = c.saturating_sub(1);
             *c
         });
-        let yes_points = if remaining == Some(0) {
-            yes_points_by_ticker.remove(ticker).unwrap_or_default()
+        let yes_candles = if remaining == Some(0) {
+            yes_candles_by_ticker.remove(ticker).unwrap_or_default()
         } else {
-            yes_points_by_ticker
+            yes_candles_by_ticker
                 .get(ticker)
                 .cloned()
                 .unwrap_or_default()
         };
-        let points = match side {
-            KalshiLegSide::Yes => yes_points,
-            KalshiLegSide::No => yes_points
-                .into_iter()
-                .map(|pt| PredictionPricePoint {
-                    timestamp: pt.timestamp,
-                    probability: Decimal::ONE - pt.probability,
-                })
-                .collect(),
+        let candles = match side {
+            KalshiLegSide::Yes => yes_candles,
+            KalshiLegSide::No => yes_candles.into_iter().map(invert_candle_for_no).collect(),
         };
-        series_list.push(PredictionSeries { leg, points });
+        let points = candles_to_points(&candles);
+        series_list.push(PredictionSeries {
+            leg,
+            points,
+            candles,
+        });
     }
 
     Ok(series_list)
@@ -626,6 +675,7 @@ pub async fn fetch_prediction_order_book(
     ctx: &VenueContext,
     base_url: &Url,
     signer: &KalshiSigner,
+    meta_cache: &MarketMetaCache,
     event: PredictionEventRef,
     leg: PredictionLegRef,
 ) -> Result<PredictionOrderBook, MarketError> {
@@ -642,7 +692,12 @@ pub async fn fetch_prediction_order_book(
     let url = extend_url(base_url, &["markets", ticker, "orderbook"], &[]);
     let resp: KalshiOrderbookResponse = send_signed_get(ctx, signer, url, true, &cancel).await?;
     let book = book_from_rest_response(&resp);
-    let tick_size = book.inferred_tick_size();
+    let yes_bid = book.yes_bids().last().map(|lvl| lvl.price);
+    let yes_ask = book.no_bids().last().map(|lvl| Decimal::ONE - lvl.price);
+    let yes_ref_price = compute_yes_probability(yes_bid, yes_ask, None);
+    let tick_size = meta_cache
+        .tick_size_for(ticker, yes_ref_price)
+        .unwrap_or_else(|| book.inferred_tick_size());
     Ok(book.project_for_leg(side, leg, tick_size, None, UnixMillis::now()))
 }
 

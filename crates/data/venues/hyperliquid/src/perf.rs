@@ -129,8 +129,8 @@ pub fn bench_build_catalog(
         core_perp_meta,
         spot_meta,
         dex_metas,
-        outcome_meta,
-        outcome_templates,
+        &outcome_meta,
+        &outcome_templates,
     );
     Some((loaded.listings.len(), BenchCatalog { index }))
 }

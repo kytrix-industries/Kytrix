@@ -2,6 +2,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+#[cfg(test)]
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use data_core::{address::EvmAddress, download::BoxFuture, time::UnixMillis};
@@ -29,13 +31,15 @@ use crate::{
         SUPPORTED_TIMEFRAMES, parse_route,
     },
     market_feed::build_spot_coin_symbols,
+    prediction::OutcomeSnapshotCache,
     wallet::convert_user_fill,
     wire::{WireAssetCtx, WireSpotMeta, WireUserFill},
 };
 
 pub struct HyperliquidAdapter {
-    client: HyperliquidClient,
+    client: Arc<HyperliquidClient>,
     catalog: Arc<ArcSwap<CatalogIndex>>,
+    outcome_cache: Arc<OutcomeSnapshotCache>,
     epoch: AtomicU64,
 }
 
@@ -52,14 +56,40 @@ impl HyperliquidAdapter {
 
     pub fn with_config(endpoints: HyperliquidEndpoints, rate_limit: RateLimitConfig) -> Self {
         Self {
-            client: HyperliquidClient::new(endpoints, rate_limit),
+            client: Arc::new(HyperliquidClient::new(endpoints, rate_limit)),
             catalog: Arc::new(ArcSwap::from_pointee(CatalogIndex::default())),
+            outcome_cache: Arc::new(OutcomeSnapshotCache::new(1)),
             epoch: AtomicU64::new(1),
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_outcome_cache_ttls(
+        mut self,
+        bundle_ttl: Duration,
+        meta_ttl: Duration,
+        templates_ttl: Duration,
+    ) -> Self {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        self.outcome_cache = Arc::new(OutcomeSnapshotCache::with_ttls(
+            epoch,
+            bundle_ttl,
+            meta_ttl,
+            templates_ttl,
+        ));
+        self
+    }
+
     pub(crate) fn client(&self) -> &HyperliquidClient {
+        self.client.as_ref()
+    }
+
+    pub(crate) fn client_arc(&self) -> &Arc<HyperliquidClient> {
         &self.client
+    }
+
+    pub(crate) fn outcome_cache(&self) -> &Arc<OutcomeSnapshotCache> {
+        &self.outcome_cache
     }
 
     pub(crate) fn catalog(&self) -> &Arc<ArcSwap<CatalogIndex>> {
@@ -159,18 +189,22 @@ impl VenueAdapter for HyperliquidAdapter {
     ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
         Box::pin(async move {
             let epoch = self.epoch.load(Ordering::Acquire);
-            let (loaded, index) = fetch_full_catalog(&self.client, ctx, cancel).await?;
+            let (loaded, index, outcome_meta, outcome_templates) =
+                fetch_full_catalog(&self.client, ctx, cancel).await?;
             if self.epoch.load(Ordering::Acquire) != epoch || cancel.is_cancelled() {
                 return Err(MarketError::Cancelled);
             }
             self.catalog.store(Arc::new(index));
+            self.outcome_cache
+                .seed_metadata(epoch, outcome_meta, outcome_templates);
             Ok(loaded)
         })
     }
 
     fn disconnect(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let next_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.catalog.store(Arc::new(CatalogIndex::default()));
+        self.outcome_cache.clear(next_epoch);
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {

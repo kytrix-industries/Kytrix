@@ -1,8 +1,8 @@
 use data_core::decimal::Decimal;
 use market_model::{
     prediction::{
-        PredictionEventDetail, PredictionEventRef, PredictionEventsQuery, PredictionLegRef,
-        PredictionMarket, PredictionRange,
+        PredictionEventDetail, PredictionEventRef, PredictionEventsQuery, PredictionEventsSort,
+        PredictionLegRef, PredictionMarket, PredictionRange,
     },
     venue::{CapabilityId, KALSHI_PREDICT, VenueId, VenueRoute},
 };
@@ -11,8 +11,9 @@ use venue_kalshi::adapter::KalshiAdapter;
 
 use crate::runner::{
     LiveHarness, ProbeFailure, REST_TIMEOUT, VenueReport, WS_ACTIVE_TIMEOUT,
-    WS_SPORADIC_CONNECT_TIMEOUT, check_prediction_order_book, check_prediction_order_book_updates,
-    check_prediction_series, check_prediction_series_ws, check_prediction_trades,
+    WS_SPORADIC_CONNECT_TIMEOUT, check_prediction_event_card, check_prediction_event_detail,
+    check_prediction_order_book, check_prediction_order_book_updates, check_prediction_series,
+    check_prediction_series_ws, check_prediction_trades,
 };
 
 pub async fn run(harness: &LiveHarness, has_credentials: bool) -> VenueReport {
@@ -72,6 +73,7 @@ pub async fn run(harness: &LiveHarness, has_credentials: bool) -> VenueReport {
         venue: VenueId::Kalshi,
         category: None,
         search: None,
+        sort: PredictionEventsSort::Volume24h,
         cursor: None,
         page_size: 20,
     };
@@ -87,6 +89,9 @@ pub async fn run(harness: &LiveHarness, has_credentials: bool) -> VenueReport {
                     return Err(ProbeFailure::assertion(
                         "kalshi prediction_events returned empty list",
                     ));
+                }
+                for card in &p.events {
+                    check_prediction_event_card(card)?;
                 }
                 Ok(format!(
                     "events={} categories={}",
@@ -121,7 +126,7 @@ pub async fn run(harness: &LiveHarness, has_credentials: bool) -> VenueReport {
                     PredictionRange::Day1,
                 )
             },
-            |series| check_prediction_series(series, legs.len()),
+            |series| check_prediction_series(series, legs.len(), true),
         )
         .await;
 
@@ -247,17 +252,16 @@ async fn select_active_kalshi_target(
 }
 
 fn validate_event_detail(detail: &PredictionEventDetail) -> Result<String, ProbeFailure> {
-    if detail.title.trim().is_empty() {
-        return Err(ProbeFailure::assertion(
-            "kalshi prediction_event has empty title",
-        ));
+    let summary = check_prediction_event_detail(detail, "https://kalshi.com/events/")?;
+    for market in &detail.markets {
+        if market.is_open() && market.tick_size.is_none() {
+            return Err(ProbeFailure::assertion(format!(
+                "kalshi open market `{}` missing tick_size",
+                market.market.market_id
+            )));
+        }
     }
-    if detail.markets.is_empty() {
-        return Err(ProbeFailure::assertion(
-            "kalshi prediction_event has zero markets",
-        ));
-    }
-    Ok(format!("markets={}", detail.markets.len()))
+    Ok(summary)
 }
 
 fn pick_open_market_legs(

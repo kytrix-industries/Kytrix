@@ -8,9 +8,10 @@ use market_model::{
     error::MarketError,
     market::TradeSide,
     prediction::{
-        PredictionCategory, PredictionEventCard, PredictionEventDetail, PredictionEventRef,
-        PredictionLeg, PredictionLegRef, PredictionMarket, PredictionMarketRef,
-        PredictionMarketStatus, PredictionOptionSummary, PredictionTrade,
+        PredictionCandle, PredictionCategory, PredictionEventCard, PredictionEventDetail,
+        PredictionEventRef, PredictionLeg, PredictionLegRef, PredictionMarket, PredictionMarketRef,
+        PredictionMarketStatus, PredictionOptionSummary, PredictionOracleStatus, PredictionTrade,
+        aggregate_oracle_status,
     },
     venue::{KALSHI_PREDICT, VenueId, VenueRoute},
 };
@@ -25,6 +26,7 @@ use transport::proxy::router::RouteKey;
 pub const KALSHI_DEFAULT_HTTP: &str = "https://api.elections.kalshi.com/trade-api/v2";
 pub const KALSHI_DEFAULT_WS: &str = "wss://api.elections.kalshi.com/trade-api/ws/v2";
 pub const KALSHI_ROUTE_KEY: RouteKey = RouteKey::new_static("venue:kalshi");
+const MAX_SETTLEMENT_SOURCES: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KalshiLegSide {
@@ -253,10 +255,66 @@ impl<'de> Deserialize<'de> for WireTimestamp {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KalshiPriceRange {
+    pub start: Decimal,
+    pub end: Decimal,
+    pub step: Decimal,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct KalshiPriceRangeDto {
+    #[serde(default)]
+    pub start: WireScalar,
+    #[serde(default)]
+    pub end: WireScalar,
+    #[serde(default)]
+    pub step: WireScalar,
+}
+
+pub fn resolve_tick_size(
+    ranges: &[KalshiPriceRange],
+    legacy_tick_size: Option<Decimal>,
+    ref_yes_price: Option<Decimal>,
+) -> Option<Decimal> {
+    let mut min_step: Option<Decimal> = None;
+    let clamped_ref = ref_yes_price.map(|p| p.clamp(Decimal::ZERO, Decimal::ONE));
+    let mut matched_step: Option<Decimal> = None;
+    for range in ranges {
+        if range.step <= Decimal::ZERO
+            || range.step > Decimal::ONE
+            || range.start < Decimal::ZERO
+            || range.end > Decimal::ONE
+            || range.start > range.end
+        {
+            continue;
+        }
+        min_step = Some(match min_step {
+            Some(prev) => prev.min(range.step),
+            None => range.step,
+        });
+        if matched_step.is_none()
+            && let Some(px) = clamped_ref
+            && px >= range.start
+            && (px < range.end || (px == Decimal::ONE && range.end == Decimal::ONE))
+        {
+            matched_step = Some(range.step);
+        }
+    }
+    matched_step
+        .or(min_step)
+        .or_else(|| legacy_tick_size.filter(|t| *t > Decimal::ZERO && *t <= Decimal::ONE))
+}
+
 pub fn normalize_market_status(
     status: Option<&str>,
     result: Option<&str>,
-) -> (bool, PredictionMarketStatus, Option<SmolStr>) {
+) -> (
+    bool,
+    PredictionMarketStatus,
+    PredictionOracleStatus,
+    Option<SmolStr>,
+) {
     let normalized_result = result.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
         if s.eq_ignore_ascii_case("yes") {
             SmolStr::new_static("Yes")
@@ -269,22 +327,63 @@ pub fn normalize_market_status(
 
     if let Some(trimmed) = status.map(str::trim) {
         if trimmed.eq_ignore_ascii_case("open") || trimmed.eq_ignore_ascii_case("active") {
-            return (true, PredictionMarketStatus::Open, None);
+            return (
+                true,
+                PredictionMarketStatus::Open,
+                PredictionOracleStatus::Active,
+                None,
+            );
         }
-        if trimmed.eq_ignore_ascii_case("closed") {
-            return (false, PredictionMarketStatus::Closed, None);
-        }
-        if trimmed.eq_ignore_ascii_case("settled")
-            || trimmed.eq_ignore_ascii_case("finalized")
-            || trimmed.eq_ignore_ascii_case("determined")
+        if trimmed.eq_ignore_ascii_case("closed")
+            || trimmed.eq_ignore_ascii_case("inactive")
+            || trimmed.eq_ignore_ascii_case("initialized")
         {
-            return (false, PredictionMarketStatus::Resolved, normalized_result);
+            return (
+                false,
+                PredictionMarketStatus::Closed,
+                PredictionOracleStatus::Active,
+                None,
+            );
+        }
+        if trimmed.eq_ignore_ascii_case("disputed") {
+            return (
+                false,
+                PredictionMarketStatus::Closed,
+                PredictionOracleStatus::Disputed,
+                normalized_result,
+            );
+        }
+        if trimmed.eq_ignore_ascii_case("determined") || trimmed.eq_ignore_ascii_case("amended") {
+            return (
+                false,
+                PredictionMarketStatus::Closed,
+                PredictionOracleStatus::Proposed,
+                normalized_result,
+            );
+        }
+        if trimmed.eq_ignore_ascii_case("settled") || trimmed.eq_ignore_ascii_case("finalized") {
+            return (
+                false,
+                PredictionMarketStatus::Resolved,
+                PredictionOracleStatus::Resolved,
+                normalized_result,
+            );
         }
     }
     if normalized_result.is_some() {
-        (false, PredictionMarketStatus::Resolved, normalized_result)
+        (
+            false,
+            PredictionMarketStatus::Resolved,
+            PredictionOracleStatus::Resolved,
+            normalized_result,
+        )
     } else {
-        (true, PredictionMarketStatus::Open, None)
+        (
+            true,
+            PredictionMarketStatus::Open,
+            PredictionOracleStatus::Active,
+            None,
+        )
     }
 }
 
@@ -437,6 +536,47 @@ pub(crate) fn compute_yes_probability(
     }
 }
 
+pub fn build_kalshi_external_url(event_ticker: &str) -> Option<SmolStr> {
+    let trimmed = event_ticker.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'/' | b'?' | b'#'))
+    {
+        return None;
+    }
+    Some(format_smolstr!("https://kalshi.com/events/{trimmed}"))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct KalshiSettlementSourceDto {
+    #[serde(default)]
+    pub name: Option<SmolStr>,
+    #[serde(default)]
+    pub url: Option<SmolStr>,
+}
+
+fn format_settlement_sources(sources: &[KalshiSettlementSourceDto]) -> Option<SmolStr> {
+    let mut picked: Vec<&str> = Vec::with_capacity(MAX_SETTLEMENT_SOURCES);
+    for src in sources {
+        if picked.len() >= MAX_SETTLEMENT_SOURCES {
+            break;
+        }
+        let label = src
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| src.url.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(val) = label
+            && !picked.iter().any(|p| p.eq_ignore_ascii_case(val))
+        {
+            picked.push(val);
+        }
+    }
+    (!picked.is_empty()).then(|| SmolStr::new(picked.join(", ")))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct KalshiPortfolioBalanceDto {
     #[serde(default)]
@@ -489,6 +629,8 @@ pub struct KalshiEventDto {
     #[serde(default)]
     pub strike_date: Option<SmolStr>,
     #[serde(default)]
+    pub settlement_sources: Vec<KalshiSettlementSourceDto>,
+    #[serde(default)]
     pub markets: Vec<KalshiMarketDto>,
 }
 
@@ -532,6 +674,18 @@ pub struct KalshiMarketDto {
     #[serde(default)]
     pub last_price_dollars: Option<SmolStr>,
     #[serde(default)]
+    pub previous_price: Option<i64>,
+    #[serde(default)]
+    pub previous_price_dollars: Option<SmolStr>,
+    #[serde(default)]
+    pub previous_yes_bid: Option<i64>,
+    #[serde(default)]
+    pub previous_yes_bid_dollars: Option<SmolStr>,
+    #[serde(default)]
+    pub previous_yes_ask: Option<i64>,
+    #[serde(default)]
+    pub previous_yes_ask_dollars: Option<SmolStr>,
+    #[serde(default)]
     pub volume: Option<i64>,
     #[serde(default)]
     pub volume_fp: Option<SmolStr>,
@@ -544,15 +698,27 @@ pub struct KalshiMarketDto {
     #[serde(default)]
     pub liquidity_dollars: Option<SmolStr>,
     #[serde(default)]
+    pub open_interest: Option<i64>,
+    #[serde(default)]
+    pub open_interest_fp: Option<SmolStr>,
+    #[serde(default)]
     pub close_time: Option<SmolStr>,
     #[serde(default)]
     pub expiration_time: Option<SmolStr>,
+    #[serde(default)]
+    pub expected_expiration_time: Option<SmolStr>,
+    #[serde(default)]
+    pub latest_expiration_time: Option<SmolStr>,
     #[serde(default)]
     pub rules_primary: Option<SmolStr>,
     #[serde(default)]
     pub rules_secondary: Option<SmolStr>,
     #[serde(default)]
     pub tick_size: Option<i64>,
+    #[serde(default)]
+    pub price_level_structure: Option<SmolStr>,
+    #[serde(default)]
+    pub price_ranges: Vec<KalshiPriceRangeDto>,
 }
 
 impl KalshiMarketDto {
@@ -563,15 +729,81 @@ impl KalshiMarketDto {
         compute_yes_probability(bid, ask, last)
     }
 
-    pub fn tick_size_decimal(&self) -> Decimal {
-        match self.tick_size {
-            Some(cents) if cents > 0 => Decimal::new(cents, 2),
-            _ => Decimal::new(1, 2),
+    pub fn previous_yes_probability(&self) -> Option<Decimal> {
+        let bid = parse_dollars(
+            self.previous_yes_bid_dollars.as_deref(),
+            self.previous_yes_bid,
+        );
+        let ask = parse_dollars(
+            self.previous_yes_ask_dollars.as_deref(),
+            self.previous_yes_ask,
+        );
+        let last = parse_dollars(self.previous_price_dollars.as_deref(), self.previous_price);
+        compute_yes_probability(bid, ask, last)
+    }
+
+    pub fn change_24h(&self) -> Option<Decimal> {
+        let cur = self.yes_probability()?;
+        let prev = self.previous_yes_probability()?;
+        Some(cur - prev)
+    }
+
+    pub fn best_bid_ask_spread(&self) -> (Option<Decimal>, Option<Decimal>, Option<Decimal>) {
+        let raw_bid = parse_dollars(self.yes_bid_dollars.as_deref(), self.yes_bid)
+            .filter(|b| *b > Decimal::ZERO && *b <= Decimal::ONE);
+        let raw_ask = parse_dollars(self.yes_ask_dollars.as_deref(), self.yes_ask).filter(|a| {
+            *a > Decimal::ZERO && (*a < Decimal::ONE || (*a == Decimal::ONE && raw_bid.is_some()))
+        });
+        let (bid, ask) = match (raw_bid, raw_ask) {
+            (Some(b), Some(a)) if b > a => (None, None),
+            pair => pair,
+        };
+        let spread = match (bid, ask) {
+            (Some(b), Some(a)) => Some(a - b),
+            _ => None,
+        };
+        (bid, ask, spread)
+    }
+
+    pub fn parsed_price_ranges(&self) -> Vec<KalshiPriceRange> {
+        let mut out = Vec::with_capacity(self.price_ranges.len());
+        for entry in &self.price_ranges {
+            if let (Some(start), Some(end), Some(step)) = (
+                entry.start.to_decimal(),
+                entry.end.to_decimal(),
+                entry.step.to_decimal(),
+            ) && step > Decimal::ZERO
+                && step <= Decimal::ONE
+                && start >= Decimal::ZERO
+                && end <= Decimal::ONE
+                && start <= end
+            {
+                out.push(KalshiPriceRange { start, end, step });
+            }
         }
+        out
+    }
+
+    pub fn legacy_tick_size(&self) -> Option<Decimal> {
+        self.tick_size
+            .filter(|&cents| cents > 0 && cents <= 100)
+            .map(|cents| Decimal::new(cents, 2))
+    }
+
+    pub fn tick_size_decimal(&self, ref_yes_price: Option<Decimal>) -> Decimal {
+        let ranges = self.parsed_price_ranges();
+        resolve_tick_size(&ranges, self.legacy_tick_size(), ref_yes_price)
+            .unwrap_or_else(|| Decimal::new(1, 2))
+    }
+
+    pub fn close_time_ms(&self) -> Option<UnixMillis> {
+        self.close_time
+            .as_deref()
+            .and_then(parse_kalshi_timestamp_iso)
     }
 
     pub fn end_time(&self) -> Option<UnixMillis> {
-        self.close_time
+        self.expected_expiration_time
             .as_deref()
             .and_then(parse_kalshi_timestamp_iso)
             .or_else(|| {
@@ -579,6 +811,12 @@ impl KalshiMarketDto {
                     .as_deref()
                     .and_then(parse_kalshi_timestamp_iso)
             })
+            .or_else(|| {
+                self.latest_expiration_time
+                    .as_deref()
+                    .and_then(parse_kalshi_timestamp_iso)
+            })
+            .or_else(|| self.close_time_ms())
     }
 
     pub fn combined_rules(&self) -> Option<SmolStr> {
@@ -617,29 +855,48 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
 
     let mut total_vol = Decimal::ZERO;
     let mut has_vol = false;
+    let mut total_vol_24h = Decimal::ZERO;
+    let mut has_vol_24h = false;
     let mut total_liq = Decimal::ZERO;
     let mut has_liq = false;
+    let mut total_oi = Decimal::ZERO;
+    let mut has_oi = false;
     let mut end_time: Option<UnixMillis> = None;
 
-    let mut open_markets: Vec<&KalshiMarketDto> = raw
-        .markets
-        .iter()
-        .filter(|m| normalize_market_status(m.status.as_deref(), m.result.as_deref()).0)
-        .collect();
-    if open_markets.is_empty() {
-        open_markets = raw.markets.iter().collect();
-    }
+    let mut open_markets: Vec<&KalshiMarketDto> = Vec::with_capacity(raw.markets.len());
+    let mut oracle_statuses = Vec::with_capacity(raw.markets.len());
 
     for market in &raw.markets {
+        let (is_open, _, oracle_status, _) =
+            normalize_market_status(market.status.as_deref(), market.result.as_deref());
+        oracle_statuses.push(oracle_status);
+        if is_open {
+            open_markets.push(market);
+        }
+        let m_vol_24h = parse_fp(market.volume_24h_fp.as_deref(), market.volume_24h)
+            .filter(|v| !v.is_sign_negative());
+        if let Some(v24) = m_vol_24h {
+            total_vol_24h = total_vol_24h.saturating_add(v24);
+            has_vol_24h = true;
+        }
         if let Some(v) = parse_fp(market.volume_fp.as_deref(), market.volume)
-            .or_else(|| parse_fp(market.volume_24h_fp.as_deref(), market.volume_24h))
+            .filter(|v| !v.is_sign_negative())
+            .or(m_vol_24h)
         {
             total_vol = total_vol.saturating_add(v);
             has_vol = true;
         }
-        if let Some(l) = parse_dollars(market.liquidity_dollars.as_deref(), market.liquidity) {
+        if let Some(l) = parse_dollars(market.liquidity_dollars.as_deref(), market.liquidity)
+            .filter(|v| !v.is_sign_negative())
+        {
             total_liq = total_liq.saturating_add(l);
             has_liq = true;
+        }
+        if let Some(oi) = parse_fp(market.open_interest_fp.as_deref(), market.open_interest)
+            .filter(|v| !v.is_sign_negative())
+        {
+            total_oi = total_oi.saturating_add(oi);
+            has_oi = true;
         }
         if let Some(t) = market.end_time() {
             end_time = Some(match end_time {
@@ -648,6 +905,9 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
             });
         }
     }
+    if open_markets.is_empty() {
+        open_markets = raw.markets.iter().collect();
+    }
     if end_time.is_none() {
         end_time = raw
             .strike_date
@@ -655,10 +915,11 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
             .and_then(parse_kalshi_timestamp_iso);
     }
 
-    let options = if open_markets.len() == 1 {
+    let (options, headline_market) = if open_markets.len() == 1 {
         let single = open_markets[0];
         let yes_prob = single.yes_probability();
         let no_prob = yes_prob.map(|p| Decimal::ONE - p);
+        let delta = single.change_24h();
         let yes_label = single
             .yes_sub_title
             .as_deref()
@@ -673,20 +934,25 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
             .filter(|s| !s.is_empty())
             .map(SmolStr::new)
             .unwrap_or_else(|| SmolStr::new_static("No"));
-        vec![
-            PredictionOptionSummary {
-                label: yes_label,
-                probability: yes_prob,
-            },
-            PredictionOptionSummary {
-                label: no_label,
-                probability: no_prob,
-            },
-        ]
+        (
+            vec![
+                PredictionOptionSummary {
+                    label: yes_label,
+                    probability: yes_prob,
+                    change_24h: delta,
+                },
+                PredictionOptionSummary {
+                    label: no_label,
+                    probability: no_prob,
+                    change_24h: delta.map(|d| -d),
+                },
+            ],
+            Some(single),
+        )
     } else {
-        let mut list: Vec<PredictionOptionSummary> = open_markets
+        let mut list: Vec<(PredictionOptionSummary, &KalshiMarketDto)> = open_markets
             .iter()
-            .map(|market| {
+            .map(|&market| {
                 let label = market
                     .yes_sub_title
                     .as_deref()
@@ -708,15 +974,26 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
                     })
                     .map(SmolStr::new)
                     .unwrap_or_else(|| market.ticker.clone());
-                PredictionOptionSummary {
-                    label,
-                    probability: market.yes_probability(),
-                }
+                (
+                    PredictionOptionSummary {
+                        label,
+                        probability: market.yes_probability(),
+                        change_24h: market.change_24h(),
+                    },
+                    market,
+                )
             })
             .collect();
-        list.sort_by_key(|opt| std::cmp::Reverse(opt.probability));
-        list
+        list.sort_by_key(|(opt, _)| std::cmp::Reverse(opt.probability));
+        let headline = list.first().map(|(_, m)| *m);
+        let opts = list.into_iter().map(|(opt, _)| opt).collect();
+        (opts, headline)
     };
+
+    let (best_bid, best_ask, spread) = headline_market
+        .map(KalshiMarketDto::best_bid_ask_spread)
+        .unwrap_or((None, None, None));
+    let change_24h = headline_market.and_then(KalshiMarketDto::change_24h);
 
     Some(PredictionEventCard {
         event: PredictionEventRef {
@@ -725,9 +1002,17 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
         },
         title,
         category,
+        tags: Vec::new(),
+        oracle_status: aggregate_oracle_status(oracle_statuses),
         options,
         volume: has_vol.then_some(total_vol),
+        volume_24h: has_vol_24h.then_some(total_vol_24h),
+        change_24h,
+        best_bid,
+        best_ask,
+        spread,
         liquidity: has_liq.then_some(total_liq),
+        open_interest: has_oi.then_some(total_oi),
         end_time,
     })
 }
@@ -754,6 +1039,8 @@ pub fn map_event_detail(
         }
     };
     let group_label = title.clone();
+    let external_url = build_kalshi_external_url(group_key.as_str());
+    let resolution_source = format_settlement_sources(&raw_event.settlement_sources);
 
     let mut total_vol = Decimal::ZERO;
     let mut has_vol = false;
@@ -761,6 +1048,9 @@ pub fn map_event_detail(
     let mut has_vol_24h = false;
     let mut total_liq = Decimal::ZERO;
     let mut has_liq = false;
+    let mut total_oi = Decimal::ZERO;
+    let mut has_oi = false;
+    let mut max_close: Option<UnixMillis> = None;
     let mut max_end: Option<UnixMillis> = None;
 
     let mut markets = Vec::with_capacity(raw_markets.len());
@@ -810,11 +1100,19 @@ pub fn map_event_detail(
             },
         ];
 
-        let (_, status, resolved_outcome) =
+        let (_, status, oracle_status, resolved_outcome) =
             normalize_market_status(m.status.as_deref(), m.result.as_deref());
-        let volume = parse_fp(m.volume_fp.as_deref(), m.volume);
-        let volume_24h = parse_fp(m.volume_24h_fp.as_deref(), m.volume_24h);
-        let liquidity = parse_dollars(m.liquidity_dollars.as_deref(), m.liquidity);
+        let volume = parse_fp(m.volume_fp.as_deref(), m.volume).filter(|v| !v.is_sign_negative());
+        let volume_24h =
+            parse_fp(m.volume_24h_fp.as_deref(), m.volume_24h).filter(|v| !v.is_sign_negative());
+        let liquidity = parse_dollars(m.liquidity_dollars.as_deref(), m.liquidity)
+            .filter(|v| !v.is_sign_negative());
+        let open_interest = parse_fp(m.open_interest_fp.as_deref(), m.open_interest)
+            .filter(|v| !v.is_sign_negative());
+        let (best_bid, best_ask, _) = m.best_bid_ask_spread();
+        let change_24h = m.change_24h();
+        let tick_size = Some(m.tick_size_decimal(yes_prob));
+        let close_time = m.close_time_ms();
         let end_time = m.end_time();
 
         if let Some(v) = volume {
@@ -828,6 +1126,16 @@ pub fn map_event_detail(
         if let Some(l) = liquidity {
             total_liq = total_liq.saturating_add(l);
             has_liq = true;
+        }
+        if let Some(oi) = open_interest {
+            total_oi = total_oi.saturating_add(oi);
+            has_oi = true;
+        }
+        if let Some(t) = close_time {
+            max_close = Some(match max_close {
+                Some(prev) => prev.max(t),
+                None => t,
+            });
         }
         if let Some(t) = end_time {
             max_end = Some(match max_end {
@@ -858,11 +1166,18 @@ pub fn map_event_detail(
             group_key: group_key.clone(),
             group_label: group_label.clone(),
             status,
+            oracle_status,
             resolved_outcome,
             headline: is_headline,
             volume,
             volume_24h,
             liquidity,
+            open_interest,
+            change_24h,
+            best_bid,
+            best_ask,
+            tick_size,
+            close_time,
             end_time,
             description: m.combined_rules(),
             condition_id: Some(SmolStr::new(ticker)),
@@ -879,15 +1194,22 @@ pub fn map_event_detail(
         .map(SmolStr::new)
         .or_else(|| markets.first().and_then(|m| m.description.clone()));
 
+    let oracle_status = aggregate_oracle_status(markets.iter().map(|m| m.oracle_status));
+
     PredictionEventDetail {
         event: event_ref,
         title,
         description,
-        resolution_source: None,
+        resolution_source,
+        external_url,
+        oracle_status,
+        tags: Vec::new(),
         mutually_exclusive: raw_event.mutually_exclusive,
         volume: has_vol.then_some(total_vol),
         volume_24h: has_vol_24h.then_some(total_vol_24h),
         liquidity: has_liq.then_some(total_liq),
+        open_interest: has_oi.then_some(total_oi),
+        close_time: max_close,
         end_time: max_end.or_else(|| {
             raw_event
                 .strike_date
@@ -898,8 +1220,20 @@ pub fn map_event_detail(
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct KalshiCandleOhlcDto {
+    #[serde(default)]
+    pub open: Option<i64>,
+    #[serde(default)]
+    pub open_dollars: Option<SmolStr>,
+    #[serde(default)]
+    pub high: Option<i64>,
+    #[serde(default)]
+    pub high_dollars: Option<SmolStr>,
+    #[serde(default)]
+    pub low: Option<i64>,
+    #[serde(default)]
+    pub low_dollars: Option<SmolStr>,
     #[serde(default)]
     pub close: Option<i64>,
     #[serde(default)]
@@ -908,9 +1242,33 @@ pub struct KalshiCandleOhlcDto {
     pub mean: Option<i64>,
     #[serde(default)]
     pub mean_dollars: Option<SmolStr>,
+    #[serde(default)]
+    pub previous: Option<i64>,
+    #[serde(default)]
+    pub previous_dollars: Option<SmolStr>,
 }
 
-#[derive(Debug, Deserialize)]
+impl KalshiCandleOhlcDto {
+    pub fn extract_ohlc(&self) -> Option<(Decimal, Decimal, Decimal, Decimal)> {
+        let close = parse_dollars(self.close_dollars.as_deref(), self.close)
+            .or_else(|| parse_dollars(self.mean_dollars.as_deref(), self.mean))?
+            .clamp(Decimal::ZERO, Decimal::ONE);
+        let open = parse_dollars(self.open_dollars.as_deref(), self.open)
+            .map(|v| v.clamp(Decimal::ZERO, Decimal::ONE))
+            .unwrap_or(close);
+        let body_hi = open.max(close);
+        let body_lo = open.min(close);
+        let high = parse_dollars(self.high_dollars.as_deref(), self.high)
+            .map(|v| v.clamp(Decimal::ZERO, Decimal::ONE).max(body_hi))
+            .unwrap_or(body_hi);
+        let low = parse_dollars(self.low_dollars.as_deref(), self.low)
+            .map(|v| v.clamp(Decimal::ZERO, Decimal::ONE).min(body_lo))
+            .unwrap_or(body_lo);
+        Some((open, high, low, close))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct KalshiCandlestickDto {
     pub end_period_ts: i64,
     #[serde(default)]
@@ -919,33 +1277,77 @@ pub struct KalshiCandlestickDto {
     pub yes_bid: Option<KalshiCandleOhlcDto>,
     #[serde(default)]
     pub yes_ask: Option<KalshiCandleOhlcDto>,
+    #[serde(default)]
+    pub volume: Option<i64>,
+    #[serde(default)]
+    pub volume_fp: Option<SmolStr>,
+    #[serde(default)]
+    pub open_interest: Option<i64>,
+    #[serde(default)]
+    pub open_interest_fp: Option<SmolStr>,
 }
 
 impl KalshiCandlestickDto {
     pub fn yes_probability(&self) -> Option<Decimal> {
-        let price_prob = self.price.as_ref().and_then(|p| {
-            parse_dollars(p.close_dollars.as_deref(), p.close)
-                .or_else(|| parse_dollars(p.mean_dollars.as_deref(), p.mean))
-        });
-        if let Some(prob) = price_prob {
-            return Some(prob.clamp(Decimal::ZERO, Decimal::ONE));
-        }
-        let bid = self
-            .yes_bid
+        self.yes_candle().map(|c| c.close)
+    }
+
+    pub fn yes_candle(&self) -> Option<PredictionCandle> {
+        let timestamp = parse_kalshi_ts_auto(self.end_period_ts)?;
+        let (open, high, low, close) = if let Some(ohlc) = self
+            .price
             .as_ref()
-            .and_then(|b| parse_dollars(b.close_dollars.as_deref(), b.close))
-            .map(|d| d.clamp(Decimal::ZERO, Decimal::ONE));
-        let ask = self
-            .yes_ask
-            .as_ref()
-            .and_then(|a| parse_dollars(a.close_dollars.as_deref(), a.close))
-            .map(|d| d.clamp(Decimal::ZERO, Decimal::ONE));
-        match (bid, ask) {
-            (Some(b), Some(a)) => Some((b + a) / Decimal::TWO),
-            (Some(b), None) => Some(b),
-            (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+            .and_then(KalshiCandleOhlcDto::extract_ohlc)
+        {
+            ohlc
+        } else {
+            let bid = self
+                .yes_bid
+                .as_ref()
+                .and_then(KalshiCandleOhlcDto::extract_ohlc);
+            let ask = self
+                .yes_ask
+                .as_ref()
+                .and_then(KalshiCandleOhlcDto::extract_ohlc);
+            match (bid, ask) {
+                (Some((bo, bh, bl, bc)), Some((ao, ah, al, ac))) => {
+                    let o = (bo + ao) / Decimal::TWO;
+                    let c = (bc + ac) / Decimal::TWO;
+                    let h = ((bh + ah) / Decimal::TWO).max(o).max(c);
+                    let l = ((bl + al) / Decimal::TWO).min(o).min(c);
+                    (o, h, l, c)
+                }
+                (Some(b), None) => b,
+                (None, Some(a)) => a,
+                (None, None) => return None,
+            }
+        };
+        let volume = parse_fp(self.volume_fp.as_deref(), self.volume)
+            .filter(|v| !v.is_sign_negative())
+            .unwrap_or(Decimal::ZERO);
+        let open_interest = parse_fp(self.open_interest_fp.as_deref(), self.open_interest)
+            .filter(|v| !v.is_sign_negative());
+        Some(PredictionCandle {
+            timestamp,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            open_interest,
+        })
+    }
+}
+
+pub fn invert_candle_for_no(candle: PredictionCandle) -> PredictionCandle {
+    PredictionCandle {
+        timestamp: candle.timestamp,
+        open: Decimal::ONE - candle.open,
+        high: Decimal::ONE - candle.low,
+        low: Decimal::ONE - candle.high,
+        close: Decimal::ONE - candle.close,
+        volume: candle.volume,
+        open_interest: candle.open_interest,
     }
 }
 

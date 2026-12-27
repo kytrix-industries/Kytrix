@@ -402,6 +402,7 @@ impl WsStreamSink {
                             timestamp,
                             probability,
                         }],
+                        candles: Vec::new(),
                     });
                 }
                 if !batch.is_empty() && producer.try_push(batch) == PushOutcome::Closed {

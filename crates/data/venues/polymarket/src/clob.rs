@@ -1039,7 +1039,11 @@ pub(crate) async fn fetch_prediction_series(
             } else {
                 points_by_token.get(token).cloned().unwrap_or_default()
             };
-            PredictionSeries { leg, points }
+            PredictionSeries {
+                leg,
+                points,
+                candles: Vec::new(),
+            }
         })
         .collect();
     Ok(series)

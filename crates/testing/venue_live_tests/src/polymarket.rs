@@ -1,8 +1,8 @@
 use data_core::decimal::Decimal;
 use market_model::{
     prediction::{
-        PredictionEventDetail, PredictionEventRef, PredictionEventsQuery, PredictionLegRef,
-        PredictionMarket, PredictionRange,
+        PredictionEventDetail, PredictionEventRef, PredictionEventsQuery, PredictionEventsSort,
+        PredictionLegRef, PredictionMarket, PredictionRange,
     },
     venue::{CapabilityId, POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
@@ -11,8 +11,9 @@ use venue_polymarket::adapter::PolymarketAdapter;
 
 use crate::runner::{
     LiveHarness, ProbeFailure, REST_TIMEOUT, VenueReport, WS_ACTIVE_TIMEOUT,
-    WS_SPORADIC_CONNECT_TIMEOUT, check_prediction_order_book, check_prediction_order_book_updates,
-    check_prediction_series, check_prediction_series_ws, check_prediction_trades,
+    WS_SPORADIC_CONNECT_TIMEOUT, check_prediction_event_card, check_prediction_event_detail,
+    check_prediction_order_book, check_prediction_order_book_updates, check_prediction_series,
+    check_prediction_series_ws, check_prediction_trades,
 };
 
 pub async fn run(harness: &LiveHarness) -> VenueReport {
@@ -68,6 +69,7 @@ pub async fn run(harness: &LiveHarness) -> VenueReport {
         venue: VenueId::Polymarket,
         category: None,
         search: None,
+        sort: PredictionEventsSort::Volume24h,
         cursor: None,
         page_size: 12,
     };
@@ -89,12 +91,17 @@ pub async fn run(harness: &LiveHarness) -> VenueReport {
                         "polymarket prediction_events returned zero categories",
                     ));
                 }
+                let mut has_v24_or_oi = false;
                 for card in &p.events {
-                    if card.title.trim().is_empty() {
-                        return Err(ProbeFailure::assertion(
-                            "polymarket event card has empty title",
-                        ));
+                    check_prediction_event_card(card)?;
+                    if card.volume_24h.is_some() || card.open_interest.is_some() {
+                        has_v24_or_oi = true;
                     }
+                }
+                if !has_v24_or_oi {
+                    return Err(ProbeFailure::assertion(
+                        "polymarket top events missing volume_24h and open_interest",
+                    ));
                 }
                 Ok(format!(
                     "events={} categories={}",
@@ -129,7 +136,7 @@ pub async fn run(harness: &LiveHarness) -> VenueReport {
                     PredictionRange::Day1,
                 )
             },
-            |series| check_prediction_series(series, legs.len()),
+            |series| check_prediction_series(series, legs.len(), false),
         )
         .await;
 
@@ -260,17 +267,7 @@ async fn select_active_polymarket_target(
 }
 
 fn validate_event_detail(detail: &PredictionEventDetail) -> Result<String, ProbeFailure> {
-    if detail.title.trim().is_empty() {
-        return Err(ProbeFailure::assertion(
-            "polymarket prediction_event has empty title",
-        ));
-    }
-    if detail.markets.is_empty() {
-        return Err(ProbeFailure::assertion(
-            "polymarket prediction_event has zero markets",
-        ));
-    }
-    Ok(format!("markets={}", detail.markets.len()))
+    check_prediction_event_detail(detail, "https://polymarket.com/event/")
 }
 
 fn pick_open_market_legs(
