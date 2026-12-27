@@ -13,9 +13,7 @@ use data_core::{
 };
 use market_model::{
     error::MarketError,
-    instrument::{
-        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
         OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PositionSide, StatsQuery,
@@ -88,18 +86,15 @@ fn make_catalog_pair() -> (
             settle: SmolStr::new_static("USDT"),
         };
         let bin_key = bin_inst.listing_key(bin_route.clone());
-        infos.push(ListingInfo {
-            key: bin_key.clone(),
-            instrument: bin_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: bin_sym,
-            price_tick: dec("0.01"),
-            qty_step: dec("0.001"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+        infos.push(ListingInfo::new(
+            bin_key.clone(),
+            bin_inst,
+            bin_sym,
+            dec("0.01"),
+            dec("0.001"),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
         bin_keys.push(bin_key);
 
         let okx_sym = format_smolstr!("{coin}-USDT-SWAP");
@@ -109,18 +104,18 @@ fn make_catalog_pair() -> (
             settle: SmolStr::new_static("USDT"),
         };
         let okx_key = okx_inst.listing_key(okx_route.clone());
-        infos.push(ListingInfo {
-            key: okx_key.clone(),
-            instrument: okx_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: okx_sym,
-            price_tick: dec("0.01"),
-            qty_step: dec("1"),
-            contract_size: Some(dec("0.01")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: caps,
-        });
+        infos.push(
+            ListingInfo::new(
+                okx_key.clone(),
+                okx_inst,
+                okx_sym,
+                dec("0.01"),
+                dec("1"),
+                QuantityKind::Contracts,
+                caps,
+            )
+            .with_contract_size(Some(dec("0.01"))),
+        );
         okx_keys.push(okx_key);
     }
     (bin_route, okx_route, infos, bin_keys, okx_keys)
@@ -148,18 +143,15 @@ fn make_2k_catalog_pair() -> (
             settle: SmolStr::new(quote),
         };
         let bin_key = bin_inst.listing_key(bin_route.clone());
-        infos.push(ListingInfo {
-            key: bin_key.clone(),
-            instrument: bin_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: format_smolstr!("{base}{quote}"),
-            price_tick: dec("0.01"),
-            qty_step: dec("0.001"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+        infos.push(ListingInfo::new(
+            bin_key.clone(),
+            bin_inst,
+            format_smolstr!("{base}{quote}"),
+            dec("0.01"),
+            dec("0.001"),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
         bin_keys.push(bin_key);
     }
     for i in 0..1_000usize {
@@ -170,18 +162,18 @@ fn make_2k_catalog_pair() -> (
             settle: SmolStr::new_static("USDT"),
         };
         let okx_key = okx_inst.listing_key(okx_route.clone());
-        infos.push(ListingInfo {
-            key: okx_key.clone(),
-            instrument: okx_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: format_smolstr!("{base}-USDT-SWAP"),
-            price_tick: dec("0.01"),
-            qty_step: dec("1"),
-            contract_size: Some(dec("0.01")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: caps,
-        });
+        infos.push(
+            ListingInfo::new(
+                okx_key.clone(),
+                okx_inst,
+                format_smolstr!("{base}-USDT-SWAP"),
+                dec("0.01"),
+                dec("1"),
+                QuantityKind::Contracts,
+                caps,
+            )
+            .with_contract_size(Some(dec("0.01"))),
+        );
         okx_keys.push(okx_key);
     }
     (bin_route, okx_route, infos, bin_keys, okx_keys)

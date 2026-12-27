@@ -156,10 +156,10 @@ pub trait MarketFeedAdapter: Send + Sync {
         route: VenueRoute,
     ) -> BoxFuture<'a, Result<Vec<PerpMarketSnapshot>, MarketError>> {
         Box::pin(async move {
-            Err(MarketError::UnsupportedCapability {
+            Err(MarketError::unsupported_capability(
                 route,
-                capability: CapabilityId::PerpSnapshots,
-            })
+                CapabilityId::PerpSnapshots,
+            ))
         })
     }
 
@@ -173,10 +173,10 @@ pub trait MarketFeedAdapter: Send + Sync {
                 .first()
                 .map(|key| key.route.clone())
                 .unwrap_or_else(|| VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US));
-            Err(MarketError::UnsupportedCapability {
+            Err(MarketError::unsupported_capability(
                 route,
-                capability: CapabilityId::BatchEquitySnapshots,
-            })
+                CapabilityId::BatchEquitySnapshots,
+            ))
         })
     }
 

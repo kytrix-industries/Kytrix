@@ -7,7 +7,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, header::LOCATION};
+use http::{
+    HeaderValue, StatusCode,
+    header::{CONTENT_TYPE, LOCATION},
+};
 use kytrix_model::{error::KytrixError, ports::MediaStore};
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -29,7 +32,7 @@ use crate::{
         MAX_AVATAR_URL_BYTES, check_avatar_status, default_avatar_cache_dir, is_allowed_avatar_url,
     },
     fake_server_tests::{FakeHttpReply, FakeKytrixServer},
-    media::cache_path_for,
+    media_cache::cache_path_for,
 };
 
 fn test_rt() -> &'static Runtime {
@@ -287,22 +290,36 @@ fn avatar_fetch_cache_hit_bypass_errors_redirects_and_eviction() {
                     status: StatusCode::OK,
                     headers: Vec::new(),
                     body: Bytes::from_static(b"late"),
-                    delay: Duration::from_millis(250),
+                    delay: Duration::from_millis(1500),
                 },
             );
         }
 
         let tmp = TempDir::new().unwrap();
+        let allowlist: Arc<dyn Fn(&Url) -> bool + Send + Sync> =
+            Arc::new(move |u: &Url| u.host_str() == Some(base_host.as_str()));
         let store = AvatarMediaStore::with_config(
             plaintext_transport(),
             tmp.path().join("avatars"),
             AvatarStoreConfig {
-                overall_deadline: Duration::from_millis(120),
+                overall_deadline: Duration::from_secs(5),
                 max_body_bytes: 128,
                 max_redirects: 3,
                 max_cache_files: 2,
                 max_cache_bytes: 1024,
-                url_allowlist: Arc::new(move |u: &Url| u.host_str() == Some(base_host.as_str())),
+                url_allowlist: Arc::clone(&allowlist),
+            },
+        );
+        let slow_store = AvatarMediaStore::with_config(
+            plaintext_transport(),
+            tmp.path().join("avatars_slow"),
+            AvatarStoreConfig {
+                overall_deadline: Duration::from_millis(200),
+                max_body_bytes: 128,
+                max_redirects: 3,
+                max_cache_files: 2,
+                max_cache_bytes: 1024,
+                url_allowlist: allowlist,
             },
         );
         let cancel = CancellationToken::new();
@@ -429,7 +446,9 @@ fn avatar_fetch_cache_hit_bypass_errors_redirects_and_eviction() {
             Err(KytrixError::Protocol { .. })
         ));
         assert_eq!(
-            store.fetch(&format!("{base}/slow"), false, &cancel).await,
+            slow_store
+                .fetch(&format!("{base}/slow"), false, &cancel)
+                .await,
             Err(KytrixError::Timeout)
         );
 
@@ -685,5 +704,75 @@ fn avatar_chunked_oversized_and_redirect_host_or_userinfo_rejected() {
         assert_eq!(ok_hits.load(Ordering::SeqCst), 0);
 
         server_task.abort();
+    });
+}
+
+#[test]
+fn avatar_rejects_html_content_type_raw_whitespace_and_recovers_corrupt_cache() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let base = server.http_base_url();
+        let base_host = Url::parse(base.as_str())
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned();
+        {
+            let mut st = server.state().lock();
+            st.media_routes.insert(
+                SmolStr::new_static("/html.png"),
+                FakeHttpReply {
+                    status: StatusCode::OK,
+                    headers: vec![(CONTENT_TYPE, HeaderValue::from_static("text/html"))],
+                    body: Bytes::from_static(b"<html>bad</html>"),
+                    delay: Duration::ZERO,
+                },
+            );
+            st.media_routes.insert(
+                SmolStr::new_static("/good.png"),
+                FakeHttpReply {
+                    status: StatusCode::OK,
+                    headers: vec![(CONTENT_TYPE, HeaderValue::from_static("image/png"))],
+                    body: Bytes::from_static(b"real-png"),
+                    delay: Duration::ZERO,
+                },
+            );
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let store = AvatarMediaStore::with_config(
+            plaintext_transport(),
+            tmp.path().join("avatars_ct"),
+            AvatarStoreConfig {
+                overall_deadline: Duration::from_secs(2),
+                max_body_bytes: 64,
+                url_allowlist: Arc::new(move |u: &Url| u.host_str() == Some(base_host.as_str())),
+                ..AvatarStoreConfig::default()
+            },
+        );
+        let cancel = CancellationToken::new();
+
+        for bad in [format!(" {base}/good.png"), format!("{base}/good.png\r")] {
+            assert!(matches!(
+                store.fetch(&bad, false, &cancel).await,
+                Err(KytrixError::InvalidArgument { .. })
+            ));
+        }
+
+        assert!(matches!(
+            store
+                .fetch(&format!("{base}/html.png"), false, &cancel)
+                .await,
+            Err(KytrixError::Protocol { .. })
+        ));
+
+        let good_url = format!("{base}/good.png");
+        let got = store.fetch(&good_url, false, &cancel).await.unwrap();
+        assert_eq!(got.as_ref(), b"real-png");
+
+        let path = cache_path_for(store.cache_dir(), Url::parse(&good_url).unwrap().as_str());
+        tokio::fs::write(&path, vec![b'X'; 128]).await.unwrap();
+        let recovered = store.fetch(&good_url, false, &cancel).await.unwrap();
+        assert_eq!(recovered.as_ref(), b"real-png");
     });
 }

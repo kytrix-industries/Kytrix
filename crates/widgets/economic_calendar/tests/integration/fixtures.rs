@@ -8,9 +8,10 @@ use audio::{
 use data_core::time::UnixMillis;
 use kytrix_model::{
     domains::{
-        CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
-        CalendarMetricValue, CalendarPolarity, EconomicCalendarDetail, EconomicCalendarRange,
-        EconomicCalendarSnapshot,
+        AsciiCode8, AsciiCode16, CalendarCategory, CalendarDate, CalendarEvent,
+        CalendarEventMetrics, CalendarHistoryPoint, CalendarImportance, CalendarMetricValue,
+        CalendarPolarity, EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot,
+        OptFiniteF64, SecondOfDay,
     },
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
@@ -49,9 +50,13 @@ pub fn ts(ms: i64) -> UnixMillis {
 pub fn metric(display: &str, numeric: Option<f64>, unit: Option<&str>) -> CalendarMetricValue {
     CalendarMetricValue {
         display: SmolStr::new(display),
-        numeric,
+        numeric: OptFiniteF64::from_option(numeric).expect("finite metric"),
         unit: unit.map(SmolStr::new),
     }
+}
+
+pub fn set_event_actual(ev: &mut CalendarEvent, val: Option<CalendarMetricValue>) {
+    ev.metrics.actual = val;
 }
 
 pub fn make_test_audio_hub() -> Arc<AudioHub> {
@@ -107,17 +112,19 @@ impl EventBuilder {
                 event_id: SmolStr::new(id),
                 series_id: Some(format_smolstr!("ser_{id}")),
                 date: day,
-                seconds_of_day,
-                country_code: SmolStr::new_static("US"),
-                currency: Some(SmolStr::new_static("USD")),
+                seconds_of_day: seconds_of_day.and_then(SecondOfDay::new),
+                country_code: AsciiCode16::new_static("US"),
+                currency: Some(AsciiCode8::new_static("USD")),
                 category: CalendarCategory::Inflation,
                 name: SmolStr::new(name),
                 importance: CalendarImportance::High,
                 reference: Some(SmolStr::new_static("May")),
-                actual: None,
-                forecast: Some(metric("3.1%", Some(3.1), Some("%"))),
-                previous: Some(metric("3.0%", Some(3.0), Some("%"))),
-                revised_previous: None,
+                metrics: CalendarEventMetrics {
+                    actual: None,
+                    forecast: Some(metric("3.1%", Some(3.1), Some("%"))),
+                    previous: Some(metric("3.0%", Some(3.0), Some("%"))),
+                    revised_previous: None,
+                },
                 polarity: CalendarPolarity::HigherIsStronger,
             },
         }
@@ -129,8 +136,8 @@ impl EventBuilder {
     }
 
     pub fn country(mut self, cc: &str, cur: Option<&str>) -> Self {
-        self.event.country_code = SmolStr::new(cc);
-        self.event.currency = cur.map(SmolStr::new);
+        self.event.country_code = AsciiCode16::new(cc).expect("country code");
+        self.event.currency = cur.map(|c| AsciiCode8::new(c).expect("currency code"));
         self
     }
 
@@ -150,22 +157,22 @@ impl EventBuilder {
     }
 
     pub fn actual(mut self, val: Option<CalendarMetricValue>) -> Self {
-        self.event.actual = val;
+        self.event.metrics.actual = val;
         self
     }
 
     pub fn forecast(mut self, val: Option<CalendarMetricValue>) -> Self {
-        self.event.forecast = val;
+        self.event.metrics.forecast = val;
         self
     }
 
     pub fn previous(mut self, val: Option<CalendarMetricValue>) -> Self {
-        self.event.previous = val;
+        self.event.metrics.previous = val;
         self
     }
 
     pub fn revised_previous(mut self, val: Option<CalendarMetricValue>) -> Self {
-        self.event.revised_previous = val;
+        self.event.metrics.revised_previous = val;
         self
     }
 
@@ -252,24 +259,26 @@ pub fn make_4k_events(today: CalendarDate) -> Vec<CalendarEvent> {
             event_id: format_smolstr!("ev_{i:04}"),
             series_id: Some(format_smolstr!("ser_{:03}", i % 256)),
             date: ev_day,
-            seconds_of_day: secs,
-            country_code: SmolStr::new_static(cc),
-            currency: Some(SmolStr::new_static(cur)),
+            seconds_of_day: secs.and_then(SecondOfDay::new),
+            country_code: AsciiCode16::new_static(cc),
+            currency: Some(AsciiCode8::new_static(cur)),
             category: cat,
             name: format_smolstr!("{base_name} #{i:04}"),
             importance: imp,
             reference: Some(SmolStr::new_static("May")),
-            actual,
-            forecast: Some(metric(&format!("{fc_val:.1}%"), Some(fc_val), Some("%"))),
-            previous: Some(metric(
-                &format!("{prev_val:.1}%"),
-                Some(prev_val),
-                Some("%"),
-            )),
-            revised_previous: (i % 19 == 0).then(|| {
-                let rv = prev_val - 0.1;
-                metric(&format!("{rv:.1}%"), Some(rv), Some("%"))
-            }),
+            metrics: CalendarEventMetrics {
+                actual,
+                forecast: Some(metric(&format!("{fc_val:.1}%"), Some(fc_val), Some("%"))),
+                previous: Some(metric(
+                    &format!("{prev_val:.1}%"),
+                    Some(prev_val),
+                    Some("%"),
+                )),
+                revised_previous: (i % 19 == 0).then(|| {
+                    let rv = prev_val - 0.1;
+                    metric(&format!("{rv:.1}%"), Some(rv), Some("%"))
+                }),
+            },
             polarity: match i % 3 {
                 0 => CalendarPolarity::HigherIsStronger,
                 1 => CalendarPolarity::LowerIsStronger,

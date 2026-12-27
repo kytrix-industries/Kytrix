@@ -1258,9 +1258,9 @@ impl InspectorBodyDom {
         window.set_tooltip(self.pin_btn.root(), Some(pin_tip.clone()));
         window.set_a11y_label(self.pin_btn.root(), pin_tip);
 
-        let local_str =
-            format_local_datetime(event.raw.date, event.raw.seconds_of_day, zone, translate);
-        let utc_str = format_utc_datetime(event.raw.date, event.raw.seconds_of_day, translate);
+        let secs = event.raw.seconds_of_day.map(|s| s.as_u32());
+        let local_str = format_local_datetime(event.raw.date, secs, zone, translate);
+        let utc_str = format_utc_datetime(event.raw.date, secs, translate);
         let _ = window.set_text(
             self.local_time_node,
             t!(
@@ -1281,8 +1281,7 @@ impl InspectorBodyDom {
 
         let act_str = event
             .raw
-            .actual
-            .as_ref()
+            .actual()
             .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
         let act_col = outcome_color(event.beat_outcome, theme, p.text_primary);
         let _ = window.set_text(self.actual_val, act_str);
@@ -1298,25 +1297,20 @@ impl InspectorBodyDom {
 
         let fc_str = event
             .raw
-            .forecast
-            .as_ref()
+            .forecast()
             .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
         let _ = window.set_text(self.forecast_val, fc_str);
 
         let prev_str = event
             .raw
-            .previous
-            .as_ref()
+            .previous()
             .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
         let _ = window.set_text(self.previous_val, prev_str);
 
-        if let (Some(initial), Some(rev)) = (
-            event.raw.revised_previous.as_ref(),
-            event.raw.previous.as_ref(),
-        ) {
+        if let (Some(initial), Some(rev)) = (event.raw.revised_previous(), event.raw.previous()) {
             let _ = window.set_layout_style(self.revised_val, ls());
             let _ = window.set_text(self.revised_val, format_revision_diff(initial, rev));
-        } else if let Some(initial) = event.raw.revised_previous.as_ref() {
+        } else if let Some(initial) = event.raw.revised_previous() {
             let _ = window.set_layout_style(self.revised_val, ls());
             let _ = window.set_text(self.revised_val, format_revised_from(initial, translate));
         } else {

@@ -13,7 +13,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::{Bytes, BytesMut};
 use config::{hub::VenuesSnapshot, schema::VenueSettings, secret::InMemorySecretStore};
 use data_core::{
-    address::EvmAddress,
+    address::{EvmAddress, EvmTxHash},
     decimal::Decimal,
     stream::{StreamCloseReason, StreamEvent, StreamState},
     time::UnixMillis,
@@ -68,9 +68,9 @@ use yawc::frame::{Frame, OpCode};
 use crate::{
     adapter::HyperliquidAdapter,
     catalog::{
-        CatalogIndex, derive_outcome_category, next_utc_hour_boundary, normalize_perp_coin,
-        parse_compact_utc, parse_kv_description, resolve_outcome_title, resolve_side_label,
-        substitute_template,
+        CatalogIndex, derive_outcome_category, encode_outcome_leg_id, next_utc_hour_boundary,
+        normalize_perp_coin, parse_compact_utc, parse_kv_description, resolve_outcome_title,
+        resolve_side_label, substitute_template,
     },
     client::{map_transport_error, register_ws_sub},
     config::{
@@ -80,13 +80,35 @@ use crate::{
         is_valid_outcome_venue_name, is_valid_perp_dex_name, parse_route, timeframe_step_ms,
         timeframe_to_hl,
     },
+    perf::{
+        BenchFastCtxRunner, bench_build_catalog, bench_decode_all_dexs_clearinghouse,
+        bench_decode_l2_book, bench_decode_trades, bench_map_user_fills, bench_ws_demux_filter,
+    },
     rate_limit::RateLimiter,
-    wallet::{advance_cursor, parse_fill_direction, resolve_dex_coin},
+    wallet::{
+        advance_cursor, convert_all_dexs_clearinghouse_state, convert_clearinghouse_parts,
+        derive_transfer_direction, parse_fill_direction, resolve_dex_coin,
+    },
     wire::{
-        InfoTypeReq, WireDecimal, WireTradeSide, WsChannelHeader, decode_fast_asset_ctxs,
-        decode_ws_channel, extract_ws_channel, matches_ws_channel,
+        FastAssetCtxDecoder, InfoTypeReq, WireClearinghouseState, WireDecimal,
+        WireFastAssetCtxPatch, WireLedgerDelta, WireTradeSide, WsChannelHeader,
+        decode_ws_all_mids_for_targets, decode_ws_channel, decode_ws_channel_borrowed_str,
+        extract_ws_channel, extract_ws_data_str_field, matches_ws_channel, parse_opt_tx_hash,
+        ws_filter_channel_and_coin, ws_filter_channel_and_user, ws_filter_open_orders,
     },
 };
+
+fn decode_fast_asset_ctxs(
+    encoded: &str,
+    max_bytes: usize,
+) -> Result<ahash::AHashMap<SmolStr, WireFastAssetCtxPatch>, MarketError> {
+    let mut decoder = FastAssetCtxDecoder::default();
+    let mut out = ahash::AHashMap::new();
+    decoder.decode_each(encoded, max_bytes, |coin, patch| {
+        out.insert(SmolStr::new(coin), patch);
+    })?;
+    Ok(out)
+}
 
 fn build_venue_ctx(reconnect: ReconnectPolicy) -> VenueContext {
     let runtime = tokio::runtime::Handle::try_current().unwrap();
@@ -946,7 +968,13 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
     });
     assert_eq!(
         slow_retry_adapter
-            .load_catalog(&ctx, &cancel_retry)
+            .client()
+            .post_info::<_, serde_json::Value>(
+                &ctx,
+                &InfoTypeReq { kind: "meta" },
+                2,
+                &cancel_retry,
+            )
             .await
             .unwrap_err(),
         MarketError::Cancelled
@@ -954,7 +982,13 @@ async fn rate_limiter_refill_cancel_and_http_retries() {
 
     assert_eq!(
         adapter
-            .load_catalog(&ctx, &CancellationToken::new())
+            .client()
+            .post_info::<_, serde_json::Value>(
+                &ctx,
+                &InfoTypeReq { kind: "meta" },
+                2,
+                &CancellationToken::new(),
+            )
             .await
             .unwrap_err(),
         MarketError::RateLimited
@@ -2000,10 +2034,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
         .unwrap();
     assert!(matches!(
         fo_err,
-        MarketError::UnsupportedCapability {
-            capability: CapabilityId::ForceOrder,
-            ..
-        }
+        MarketError::UnsupportedCapability(ref err) if err.capability == CapabilityId::ForceOrder
     ));
 
     let t_btc = adapter.ticker(&ctx, btc.clone()).await.unwrap();
@@ -2154,7 +2185,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
     };
     let q_detail = adapter.prediction_event(&ctx, q_ref).await.unwrap();
     assert_eq!(q_detail.markets.len(), 3);
-    assert!(q_detail.markets[0].open);
+    assert!(q_detail.markets[0].is_open());
     assert_eq!(q_detail.markets[0].status, PredictionMarketStatus::Open);
     assert_eq!(q_detail.markets[0].resolved_outcome, None);
     assert_eq!(
@@ -2171,7 +2202,7 @@ async fn catalog_market_feed_and_prediction_rest_end_to_end() {
         q_detail.markets[0].end_time,
         parse_compact_utc("20261120-1830")
     );
-    assert!(!q_detail.markets[1].open);
+    assert!(!q_detail.markets[1].is_open());
     assert_eq!(q_detail.markets[1].status, PredictionMarketStatus::Resolved);
     assert_eq!(q_detail.markets[1].resolved_outcome, None);
     assert_eq!(
@@ -3260,7 +3291,7 @@ async fn websocket_streams_heartbeat_fast_ctxs_tristate_and_gap_clear() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     ctx.ws_pool.close_all();
-    assert!(register_ws_sub(&session, "{}".to_owned(), "{}".to_owned()).is_err());
+    assert!(register_ws_sub(&session, "{}".to_owned(), "{}".to_owned(), None).is_err());
 
     let mut saw_closed = false;
     let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -3300,6 +3331,8 @@ async fn disconnect_clears_catalog_caches_and_allows_reload() {
 
     assert!(
         adapter
+            .catalog()
+            .load()
             .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
             .is_none()
     );
@@ -3315,6 +3348,8 @@ async fn disconnect_clears_catalog_caches_and_allows_reload() {
     assert!(!loaded.listings.is_empty());
     assert!(
         adapter
+            .catalog()
+            .load()
             .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
             .is_some()
     );
@@ -3331,6 +3366,8 @@ async fn disconnect_clears_catalog_caches_and_allows_reload() {
 
     assert!(
         adapter
+            .catalog()
+            .load()
             .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
             .is_none()
     );
@@ -3346,6 +3383,8 @@ async fn disconnect_clears_catalog_caches_and_allows_reload() {
     assert!(!reloaded.listings.is_empty());
     assert!(
         adapter
+            .catalog()
+            .load()
             .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
             .is_some()
     );
@@ -3442,7 +3481,7 @@ async fn wallet_extended_rest_endpoints_and_2k_pagination() {
                     "fill": {
                         "coin": "BTC", "px": "67000.0", "sz": "0.1", "side": "B",
                         "time": 1_700_000_100_000i64, "startPosition": "0.0", "dir": "Open Long",
-                        "closedPnl": "0.0", "hash": "0xtwap", "oid": 88, "crossed": true,
+                        "closedPnl": "0.0", "hash": "0x0000000000000000000000000000000000000000000000000000000000000077", "oid": 88, "crossed": true,
                         "fee": "0.5", "feeToken": "USDC", "tid": 700
                     }
                 },
@@ -3619,7 +3658,13 @@ async fn wallet_extended_rest_endpoints_and_2k_pagination() {
     assert_eq!(twap.len(), 1);
     assert_eq!(twap[0].twap_id, 77);
     assert_eq!(twap[0].fill.oid, 88);
-    assert_eq!(twap[0].fill.hash.as_str(), "0xtwap");
+    assert_eq!(
+        twap[0].fill.hash,
+        Some(
+            EvmTxHash::parse("0x0000000000000000000000000000000000000000000000000000000000000077")
+                .unwrap()
+        )
+    );
     assert!(twap[0].fill.crossed);
 
     let paginated_fills = adapter
@@ -3940,6 +3985,8 @@ async fn wallet_extended_ws_channels_all_dexs_spot_orders_fundings_twap() {
         other => panic!("unexpected update: {other:?}"),
     }
 
+    let flat_hash_hex = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    let nest_hash_hex = "0x2222222222222222222222222222222222222222222222222222222222222222";
     let _ = ws.tx.send(MockWsCmd::Text(
         serde_json::json!({
             "channel": "userFundings",
@@ -3949,7 +3996,7 @@ async fn wallet_extended_ws_channels_all_dexs_spot_orders_fundings_twap() {
                 "fundings": [
                     {
                         "time": 1_700_000_000_000i64,
-                        "hash": "0xflat",
+                        "hash": flat_hash_hex,
                         "coin": "BTC",
                         "usdc": "-1.25",
                         "szi": "0.5",
@@ -3957,8 +4004,16 @@ async fn wallet_extended_ws_channels_all_dexs_spot_orders_fundings_twap() {
                     },
                     {
                         "time": 1_700_000_001_000i64,
-                        "hash": "0xnest",
+                        "hash": nest_hash_hex,
                         "delta": { "type": "funding", "coin": "BTC", "usdc": "0.75", "szi": "0.5", "fundingRate": "-0.0001" }
+                    },
+                    {
+                        "time": 1_700_000_002_000i64,
+                        "hash": "0xshort",
+                        "coin": "BTC",
+                        "usdc": "0.25",
+                        "szi": "0.5",
+                        "fundingRate": "0.0001"
                     }
                 ]
             }
@@ -3971,9 +4026,16 @@ async fn wallet_extended_ws_channels_all_dexs_spot_orders_fundings_twap() {
             events,
         } => {
             assert!(!is_snapshot);
-            assert_eq!(events.len(), 2);
-            assert_eq!(events[0].hash.as_str(), "0xflat");
-            assert_eq!(events[1].hash.as_str(), "0xnest");
+            assert_eq!(events.len(), 3);
+            assert_eq!(
+                events[0].hash,
+                Some(EvmTxHash::parse(flat_hash_hex).unwrap())
+            );
+            assert_eq!(
+                events[1].hash,
+                Some(EvmTxHash::parse(nest_hash_hex).unwrap())
+            );
+            assert_eq!(events[2].hash, None);
         }
         other => panic!("unexpected update: {other:?}"),
     }
@@ -4129,7 +4191,7 @@ async fn prediction_event_resolved_outcome_and_trades_fault_matrix() {
     assert_eq!(detail.markets.len(), 2);
 
     assert_eq!(detail.markets[0].status, PredictionMarketStatus::Resolved);
-    assert!(!detail.markets[0].open);
+    assert!(!detail.markets[0].is_open());
     assert_eq!(detail.markets[0].resolved_outcome.as_deref(), Some("No"));
     assert_eq!(detail.markets[0].description, None);
     assert_eq!(detail.markets[0].legs[0].probability, Some(Decimal::ZERO));
@@ -4558,10 +4620,7 @@ async fn all_perp_snapshots_core_perp_dex_delisted_and_rejections() {
             .unwrap_err();
         assert_eq!(
             err,
-            MarketError::UnsupportedCapability {
-                route: rejected,
-                capability: CapabilityId::PerpSnapshots,
-            }
+            MarketError::unsupported_capability(rejected, CapabilityId::PerpSnapshots)
         );
     }
 
@@ -4682,4 +4741,1276 @@ async fn gate2_probe_multi_outcome_vs_standalone_trades_and_overflow() {
         .unwrap();
     assert_eq!(o_trades.len(), 1);
     assert_eq!(o_trades[0].side, TradeSide::Buy);
+}
+
+#[tokio::test]
+async fn ws_topic_refcounting_unsub_and_active_stream_keepalive() {
+    let http_addr = spawn_http_server(|req| {
+        if let Some(body) = mock_catalog_response(&req) {
+            return (StatusCode::OK, None, body);
+        }
+        (StatusCode::OK, None, "[]".to_owned())
+    })
+    .await;
+    let ws = spawn_mock_ws_server().await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy {
+        initial_delay: Duration::from_millis(15),
+        max_delay: Duration::from_millis(30),
+        max_attempts: Some(3),
+    });
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{http_addr}/info")),
+            ws_url: SmolStr::new(format!("ws://{}/ws", ws.addr)),
+            heartbeat_interval: Duration::from_millis(45),
+        },
+        fast_rate_limit(),
+    );
+    adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let btc = ListingKey::new(perp_route.clone(), "BTC/USDC:USDC");
+
+    let mut fast1 = adapter
+        .subscribe_fast_contexts(&ctx, vec![perp_route.clone()])
+        .await
+        .unwrap();
+    let mut fast2 = adapter
+        .subscribe_fast_contexts(&ctx, vec![perp_route])
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let sub_count = ws
+        .received
+        .lock()
+        .iter()
+        .filter(|m| m.contains(r#""method":"subscribe""#) && m.contains(r#""fastAssetCtxs""#))
+        .count();
+    assert_eq!(sub_count, 1);
+
+    let b64_1 = deflate_b64(r#"{"BTC":{"markPx":"68000.0"}}"#);
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({ "channel": "fastAssetCtxs", "data": b64_1 }).to_string(),
+    ));
+    let _ = next_item(&mut fast1).await;
+    let _ = next_item(&mut fast2).await;
+
+    drop(fast1);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let unsub_after_first_drop = ws
+        .received
+        .lock()
+        .iter()
+        .filter(|m| m.contains(r#""method":"unsubscribe""#) && m.contains(r#""fastAssetCtxs""#))
+        .count();
+    assert_eq!(unsub_after_first_drop, 0);
+
+    let b64_2 = deflate_b64(r#"{"BTC":{"markPx":"68050.0"}}"#);
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({ "channel": "fastAssetCtxs", "data": b64_2 }).to_string(),
+    ));
+    match next_item(&mut fast2).await {
+        HyperliquidWalletUpdate::FastAssetContexts { contexts } => {
+            assert_eq!(contexts[0].mark_price, Some(Decimal::new(680500, 1)));
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    drop(fast2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_unsub = false;
+    while tokio::time::Instant::now() < deadline {
+        if ws
+            .received
+            .lock()
+            .iter()
+            .any(|m| m.contains(r#""method":"unsubscribe""#) && m.contains(r#""fastAssetCtxs""#))
+        {
+            saw_unsub = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(saw_unsub);
+
+    ws.received.lock().clear();
+    let mut ob_s = adapter.subscribe_order_book(&ctx, btc, 5).await.unwrap();
+    for i in 0..14u64 {
+        let _ = ws.tx.send(MockWsCmd::Text(
+            serde_json::json!({
+                "channel": "l2Book",
+                "data": {
+                    "coin": "BTC",
+                    "time": 1_700_000_000_000i64 + (i as i64) * 10,
+                    "levels": [
+                        [{ "px": "68000.0", "sz": "1.0" }],
+                        [{ "px": "68001.0", "sz": "1.0" }]
+                    ]
+                }
+            })
+            .to_string(),
+        ));
+        tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+    let _ = next_item(&mut ob_s).await;
+    assert!(
+        ws.received
+            .lock()
+            .iter()
+            .any(|m| m.contains(r#""method":"ping""#))
+    );
+    drop(ob_s);
+    ctx.ws_pool.close_all();
+}
+
+#[tokio::test]
+async fn rate_limiter_gcra_fairness_cancel_refund_penalize_and_max_interval() {
+    let extreme = RateLimiter::new(RateLimitConfig {
+        capacity: 0,
+        refill_interval: Duration::MAX,
+        max_retries: 1,
+        base_retry_delay: Duration::from_millis(5),
+        max_retry_delay: Duration::from_millis(20),
+    });
+    let cancel = CancellationToken::new();
+    extreme.acquire(0, &cancel).await.unwrap();
+    extreme.acquire(1, &cancel).await.unwrap();
+
+    let refund_limiter = Arc::new(RateLimiter::new(RateLimitConfig {
+        capacity: 10,
+        refill_interval: Duration::from_millis(1000),
+        max_retries: 1,
+        base_retry_delay: Duration::from_millis(5),
+        max_retry_delay: Duration::from_millis(50),
+    }));
+    refund_limiter.acquire(10, &cancel).await.unwrap();
+    let cancel_heavy = CancellationToken::new();
+    let lim_bg = Arc::clone(&refund_limiter);
+    let cancel_bg = cancel_heavy.clone();
+    let handle = tokio::spawn(async move { lim_bg.acquire(10, &cancel_bg).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    cancel_heavy.cancel();
+    assert_eq!(handle.await.unwrap(), Err(MarketError::Cancelled));
+
+    let t0 = tokio::time::Instant::now();
+    refund_limiter.acquire(1, &cancel).await.unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(500));
+
+    let fair_limiter = Arc::new(RateLimiter::new(RateLimitConfig {
+        capacity: 20,
+        refill_interval: Duration::from_millis(120),
+        max_retries: 1,
+        base_retry_delay: Duration::from_millis(5),
+        max_retry_delay: Duration::from_millis(50),
+    }));
+    fair_limiter.acquire(20, &cancel).await.unwrap();
+    let heavy_lim = Arc::clone(&fair_limiter);
+    let heavy_cancel = cancel.clone();
+    let heavy_task = tokio::spawn(async move { heavy_lim.acquire(20, &heavy_cancel).await });
+    let mut light_tasks = Vec::new();
+    for _ in 0..5 {
+        let lim = Arc::clone(&fair_limiter);
+        let c = cancel.clone();
+        light_tasks.push(tokio::spawn(async move { lim.acquire(2, &c).await }));
+    }
+    tokio::time::timeout(Duration::from_secs(2), heavy_task)
+        .await
+        .expect("heavy request must not starve")
+        .unwrap()
+        .unwrap();
+    for t in light_tasks {
+        t.await.unwrap().unwrap();
+    }
+
+    let pen_limiter = RateLimiter::new(RateLimitConfig {
+        capacity: 100,
+        refill_interval: Duration::from_millis(100),
+        max_retries: 1,
+        base_retry_delay: Duration::from_millis(5),
+        max_retry_delay: Duration::from_millis(50),
+    });
+    pen_limiter.penalize_for(Duration::from_millis(60));
+    let t_pen = tokio::time::Instant::now();
+    pen_limiter.acquire(1, &cancel).await.unwrap();
+    assert!(t_pen.elapsed() >= Duration::from_millis(40));
+}
+
+#[tokio::test]
+async fn wallet_edge_cases_dex_unprefixed_self_trade_ledger_multiplicity_and_transfers() {
+    let user = EvmAddress::parse("0x1111111111111111111111111111111111111111").unwrap();
+    let user_hex = user.to_hex();
+    let fills_page = Arc::new(AtomicU32::new(0));
+    let ledger_page = Arc::new(AtomicU32::new(0));
+    let fp_srv = Arc::clone(&fills_page);
+    let lp_srv = Arc::clone(&ledger_page);
+
+    let addr = spawn_http_server(move |req| {
+        if let Some(body) = mock_catalog_response(&req) {
+            return (StatusCode::OK, None, body);
+        }
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let dex = req.get("dex").and_then(|v| v.as_str());
+        let body = match kind {
+            "clearinghouseState" if dex == Some("xyz") => serde_json::json!({
+                "assetPositions": [
+                    {
+                        "position": {
+                            "coin": "NVDA",
+                            "szi": "-5.0",
+                            "entryPx": "150.0",
+                            "positionValue": "-725.0",
+                            "unrealizedPnl": "25.0"
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+            "userFillsByTime" => {
+                let n = fp_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let mut batch: Vec<serde_json::Value> = (0..1_998)
+                        .map(|i| {
+                            serde_json::json!({
+                                "coin": "BTC", "px": "67000.0", "sz": "0.01", "side": "B",
+                                "time": 1_700_000_000_000i64 + i as i64, "startPosition": "0.0",
+                                "closedPnl": "0.0", "hash": "", "oid": i as u64, "crossed": false,
+                                "fee": "0.01", "feeToken": "USDC", "tid": i as u64
+                            })
+                        })
+                        .collect();
+                    batch.push(serde_json::json!({
+                        "coin": "BTC", "px": "67000.0", "sz": "0.1", "side": "B",
+                        "time": 1_700_000_002_000i64, "startPosition": "0.0",
+                        "closedPnl": "0.0", "hash": "", "oid": 9001, "crossed": true,
+                        "fee": "0.01", "feeToken": "USDC", "tid": 777_777
+                    }));
+                    batch.push(serde_json::json!({
+                        "coin": "BTC", "px": "67000.0", "sz": "0.1", "side": "A",
+                        "time": 1_700_000_002_000i64, "startPosition": "0.1",
+                        "closedPnl": "0.0", "hash": "", "oid": 9002, "crossed": false,
+                        "fee": "0.01", "feeToken": "USDC", "tid": 777_777
+                    }));
+                    serde_json::to_string(&batch).unwrap()
+                } else {
+                    serde_json::json!([
+                        {
+                            "coin": "BTC", "px": "67000.0", "sz": "0.1", "side": "A",
+                            "time": 1_700_000_002_000i64, "startPosition": "0.1",
+                            "closedPnl": "0.0", "hash": "", "oid": 9002, "crossed": false,
+                            "fee": "0.01", "feeToken": "USDC", "tid": 777_777
+                        },
+                        {
+                            "coin": "BTC", "px": "67100.0", "sz": "0.2", "side": "B",
+                            "time": 1_700_000_002_500i64, "startPosition": "0.0",
+                            "closedPnl": "0.0", "hash": "", "oid": 9003, "crossed": true,
+                            "fee": "0.01", "feeToken": "USDC", "tid": 777_778
+                        }
+                    ])
+                    .to_string()
+                }
+            }
+            "userNonFundingLedgerUpdates" => {
+                let n = lp_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let mut batch: Vec<serde_json::Value> = (0..1_998)
+                        .map(|i| {
+                            serde_json::json!({
+                                "time": 1_700_000_000_000i64 + i as i64,
+                                "hash": "",
+                                "delta": { "type": "deposit", "usdc": "1.0" }
+                            })
+                        })
+                        .collect();
+                    batch.push(serde_json::json!({
+                        "time": 1_700_000_005_000i64,
+                        "hash": "",
+                        "delta": { "type": "deposit", "usdc": "10.0" }
+                    }));
+                    batch.push(serde_json::json!({
+                        "time": 1_700_000_005_000i64,
+                        "hash": "",
+                        "delta": { "type": "deposit", "usdc": "10.0" }
+                    }));
+                    serde_json::to_string(&batch).unwrap()
+                } else {
+                    serde_json::json!([
+                        {
+                            "time": 1_700_000_005_000i64,
+                            "hash": "",
+                            "delta": { "type": "deposit", "usdc": "10.0" }
+                        },
+                        {
+                            "time": 1_700_000_005_000i64,
+                            "hash": "",
+                            "delta": { "type": "deposit", "usdc": "10.0" }
+                        },
+                        {
+                            "time": 1_700_000_005_000i64,
+                            "hash": "",
+                            "delta": { "type": "deposit", "usdc": "10.0" }
+                        }
+                    ])
+                    .to_string()
+                }
+            }
+            _ => "[]".to_owned(),
+        };
+        (StatusCode::OK, None, body)
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+    adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let dex_route = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz");
+
+    let dex_st = adapter
+        .perpetual_state(&ctx, dex_route.clone(), user)
+        .await
+        .unwrap();
+    assert_eq!(dex_st.positions.len(), 1);
+    assert_eq!(
+        dex_st.positions[0].listing,
+        ListingKey::new(dex_route.clone(), "NVDA/USDC:USDC")
+    );
+    assert_eq!(dex_st.positions[0].mark_price, Some(Decimal::new(145, 0)));
+
+    let fills = adapter
+        .user_fills_by_time(
+            &ctx,
+            vec![perp_route.clone()],
+            user,
+            UnixMillis::new(1_700_000_000_000).unwrap(),
+            UnixMillis::new(1_700_000_010_000).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fills.len(), 2_001);
+    let self_trades: Vec<_> = fills.iter().filter(|f| f.tid == 777_777).collect();
+    assert_eq!(self_trades.len(), 2);
+
+    let ledger = adapter
+        .user_ledger(
+            &ctx,
+            vec![perp_route],
+            user,
+            UnixMillis::new(1_700_000_000_000).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ledger.len(), 2_001);
+    let at_boundary = ledger
+        .iter()
+        .filter(|e| e.timestamp == UnixMillis::new(1_700_000_005_000).unwrap())
+        .count();
+    assert_eq!(at_boundary, 3);
+
+    let core_raw: WireClearinghouseState = serde_json::from_str(
+        r#"{"marginSummary":{"accountValue":"9999.0"},"assetPositions":[{"position":{"coin":"BTC","szi":"1.0","unrealizedPnl":"5.0"}}]}"#,
+    )
+    .unwrap();
+    let dex_raw: WireClearinghouseState = serde_json::from_str(
+        r#"{"marginSummary":{"accountValue":"200.0"},"assetPositions":[{"position":{"coin":"NVDA","szi":"2.0","unrealizedPnl":"1.0"}}]}"#,
+    )
+    .unwrap();
+    let idx = CatalogIndex::default();
+    let dex_only = convert_all_dexs_clearinghouse_state(
+        &idx,
+        std::slice::from_ref(&dex_route),
+        &[
+            (SmolStr::new_static(""), core_raw),
+            (SmolStr::new_static("xyz"), dex_raw),
+        ],
+    );
+    assert_eq!(dex_only.margin_summary.account_value, Decimal::ZERO);
+    assert_eq!(dex_only.positions.len(), 1);
+    assert_eq!(dex_only.positions[0].listing.route, dex_route);
+
+    let self_xfer: WireLedgerDelta = serde_json::from_value(serde_json::json!({
+        "type": "spotTransfer",
+        "user": user_hex.as_str(),
+        "destination": user_hex.as_str()
+    }))
+    .unwrap();
+    assert_eq!(derive_transfer_direction(user, &self_xfer), None);
+
+    let usd_to_perp: WireLedgerDelta = serde_json::from_value(serde_json::json!({
+        "type": "usdClassTransfer",
+        "toPerp": true
+    }))
+    .unwrap();
+    assert_eq!(
+        derive_transfer_direction(user, &usd_to_perp),
+        Some(HyperliquidTransferDirection::Incoming)
+    );
+
+    let usd_to_spot: WireLedgerDelta = serde_json::from_value(serde_json::json!({
+        "type": "usdClassTransfer",
+        "toPerp": false
+    }))
+    .unwrap();
+    assert_eq!(
+        derive_transfer_direction(user, &usd_to_spot),
+        Some(HyperliquidTransferDirection::Outgoing)
+    );
+
+    let vault_dep: WireLedgerDelta = serde_json::from_value(serde_json::json!({
+        "type": "vaultDeposit"
+    }))
+    .unwrap();
+    assert_eq!(
+        derive_transfer_direction(user, &vault_dep),
+        Some(HyperliquidTransferDirection::Outgoing)
+    );
+
+    let rewards: WireLedgerDelta = serde_json::from_value(serde_json::json!({
+        "type": "rewardsClaim"
+    }))
+    .unwrap();
+    assert_eq!(
+        derive_transfer_direction(user, &rewards),
+        Some(HyperliquidTransferDirection::Incoming)
+    );
+
+    assert_eq!(parse_opt_tx_hash(""), None);
+    assert_eq!(parse_opt_tx_hash("0x1234"), None);
+    assert!(
+        parse_opt_tx_hash("0xABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn load_catalog_vs_disconnect_race_and_market_feed_edge_cases() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate_srv = Arc::clone(&gate);
+    let started_srv = Arc::clone(&started);
+    let block_meta = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let block_srv = Arc::clone(&block_meta);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let g = Arc::clone(&gate_srv);
+            let s = Arc::clone(&started_srv);
+            let b = Arc::clone(&block_srv);
+            let inner_rt = tokio::runtime::Handle::try_current().unwrap();
+            inner_rt.spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let g = Arc::clone(&g);
+                            let s = Arc::clone(&s);
+                            let b = Arc::clone(&b);
+                            async move {
+                                let bytes = read_incoming_body(req.into_body()).await;
+                                let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                                    .unwrap_or(serde_json::Value::Null);
+                                let kind =
+                                    parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                let dex = parsed.get("dex").and_then(|v| v.as_str());
+                                if kind == "meta"
+                                    && dex.is_none()
+                                    && b.swap(false, Ordering::SeqCst)
+                                {
+                                    s.notify_one();
+                                    g.notified().await;
+                                }
+                                let body = if let Some(cat) = mock_catalog_response(&parsed) {
+                                    cat
+                                } else {
+                                    match kind {
+                                        "candleSnapshot" => serde_json::json!([
+                                            { "t": 1_700_000_060_000i64, "T": 1_700_000_119_999i64, "s": "BTC", "i": "1m", "o": "100", "h": "101", "l": "99", "c": "100.5", "v": "1" },
+                                            { "t": 1_700_000_060_000i64, "T": 1_700_000_119_999i64, "s": "BTC", "i": "1m", "o": "100", "h": "102", "l": "99", "c": "101.5", "v": "2" },
+                                            { "t": 1_700_000_000_000i64, "T": 1_700_000_059_999i64, "s": "BTC", "i": "1m", "o": "98", "h": "100", "l": "97", "c": "100", "v": "1" }
+                                        ])
+                                        .to_string(),
+                                        "l2Book" => serde_json::json!({
+                                            "coin": "BTC",
+                                            "time": 1_700_000_500_000i64,
+                                            "levels": [
+                                                [
+                                                    { "px": "0.0", "sz": "5.0" },
+                                                    { "px": "99.5", "sz": "0.0" },
+                                                    { "px": "-1.0", "sz": "2.0" },
+                                                    { "px": "99.0", "sz": "10.0" }
+                                                ],
+                                                [
+                                                    { "px": "100.5", "sz": "-3.0" },
+                                                    { "px": "101.0", "sz": "4.0" }
+                                                ]
+                                            ]
+                                        })
+                                        .to_string(),
+                                        "metaAndAssetCtxs" if dex == Some("xyz") => {
+                                            serde_json::json!([
+                                                { "universe": [{ "name": "xyz:NVDA", "szDecimals": 2 }] },
+                                                [{ "prevDayPx": "140.0", "markPx": "145.0", "midPx": "145.2" }]
+                                            ])
+                                            .to_string()
+                                        }
+                                        "metaAndAssetCtxs" => serde_json::json!([
+                                            { "universe": [{ "name": "BTC", "szDecimals": 5 }] },
+                                            [{ "prevDayPx": "65000.0", "markPx": "68000.0", "midPx": "68001.0" }]
+                                        ])
+                                        .to_string(),
+                                        "spotMetaAndAssetCtxs" => serde_json::json!([
+                                            {
+                                                "tokens": [
+                                                    { "name": "USDC", "szDecimals": 8, "index": 0 },
+                                                    { "name": "HYPE", "szDecimals": 2, "index": 150 }
+                                                ],
+                                                "universe": [
+                                                    { "tokens": [150, 0], "name": "@107", "index": 107 }
+                                                ]
+                                            },
+                                            [
+                                                { "coin": "@107", "prevDayPx": "20.0", "markPx": "22.5", "midPx": "22.6" },
+                                                { "coin": "#300110", "prevDayPx": "0.50", "markPx": "0.61", "midPx": "0.62" }
+                                            ]
+                                        ])
+                                        .to_string(),
+                                        _ => "[]".to_owned(),
+                                    }
+                                };
+                                Ok::<_, hyper::Error>(
+                                    Response::builder().status(StatusCode::OK).body(body).unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = Arc::new(HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    ));
+
+    let adapter_load = Arc::clone(&adapter);
+    let ctx_load = ctx.clone();
+    let load_task = tokio::spawn(async move {
+        adapter_load
+            .load_catalog(&ctx_load, &CancellationToken::new())
+            .await
+    });
+    started.notified().await;
+    adapter.disconnect();
+    gate.notify_one();
+    assert_eq!(
+        load_task.await.unwrap().unwrap_err(),
+        MarketError::Cancelled
+    );
+
+    let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+    assert!(
+        adapter
+            .catalog()
+            .load()
+            .resolve_listing_for_coin("@107", std::slice::from_ref(&spot_route))
+            .is_none()
+    );
+
+    let hype = ListingKey::new(spot_route.clone(), "HYPE/USDC");
+    let cold_hype_ticker = adapter.ticker(&ctx, hype.clone()).await.unwrap();
+    assert_eq!(cold_hype_ticker.last, Decimal::new(226, 1));
+
+    adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let dex_route = VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz");
+    let out_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+
+    let btc = ListingKey::new(perp_route, "BTC/USDC:USDC");
+    let nvda = ListingKey::new(dex_route.clone(), "NVDA/USDC:USDC");
+    let outcome = ListingKey::new(out_route.clone(), "BTC > 74456 (Yes)");
+
+    let dedup_candles = adapter
+        .candles(
+            &ctx,
+            CandleQuery {
+                listing: btc.clone(),
+                timeframe: TimeFrame::Minute1,
+                adjustment: Adjustment::None,
+                start: None,
+                end: UnixMillis::new(1_700_000_200_000),
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dedup_candles.len(), 2);
+
+    let book_full = adapter.order_book(&ctx, btc, 0).await.unwrap();
+    assert_eq!(book_full.bids.len(), 1);
+    assert_eq!(book_full.bids[0].price, Decimal::new(990, 1));
+    assert_eq!(book_full.asks.len(), 1);
+    assert_eq!(book_full.asks[0].price, Decimal::new(1010, 1));
+
+    assert_eq!(
+        adapter.ticker(&ctx, nvda).await.unwrap().last,
+        Decimal::new(1452, 1)
+    );
+    assert_eq!(
+        adapter.ticker(&ctx, hype).await.unwrap().last,
+        Decimal::new(226, 1)
+    );
+    assert_eq!(
+        adapter.ticker(&ctx, outcome).await.unwrap().last,
+        Decimal::new(62, 2)
+    );
+    assert!(matches!(
+        adapter
+            .ticker(&ctx, ListingKey::new(dex_route, "MISSING/USDC:USDC"))
+            .await
+            .unwrap_err(),
+        MarketError::ListingNotFound(_)
+    ));
+    assert!(matches!(
+        adapter
+            .ticker(&ctx, ListingKey::new(spot_route, "MISSING/USDC"))
+            .await
+            .unwrap_err(),
+        MarketError::ListingNotFound(_)
+    ));
+    assert!(matches!(
+        adapter
+            .ticker(&ctx, ListingKey::new(out_route, "Missing Outcome (Yes)"))
+            .await
+            .unwrap_err(),
+        MarketError::ListingNotFound(_)
+    ));
+}
+
+#[tokio::test]
+async fn prediction_volume_parity_overflow_and_dedup() {
+    assert_eq!(encode_outcome_leg_id(30011, 0), Some(300110));
+    assert_eq!(encode_outcome_leg_id(u64::MAX, 0), None);
+    assert_eq!(encode_outcome_leg_id(u64::MAX / 10, 9), None);
+
+    let addr = spawn_http_server(|req| {
+        let kind = req.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let body = match kind {
+            "outcomeMeta" => serde_json::json!({
+                "outcomes": [
+                    {
+                        "outcome": 90001,
+                        "name": "Market A",
+                        "description": "",
+                        "sideSpecs": [{ "name": "Yes" }, { "name": "No" }]
+                    },
+                    {
+                        "outcome": 90002,
+                        "name": "Overflow Market",
+                        "description": "",
+                        "sideSpecs": [{ "name": "Yes" }, { "name": "No" }]
+                    },
+                    {
+                        "outcome": u64::MAX,
+                        "name": "Huge ID Market",
+                        "description": "",
+                        "sideSpecs": [{ "name": "Yes" }, { "name": "No" }]
+                    }
+                ],
+                "questions": [
+                    {
+                        "question": 901,
+                        "name": "Dup Fallback Question",
+                        "description": "",
+                        "fallbackOutcome": 90001,
+                        "namedOutcomes": [90001, 90002],
+                        "settledNamedOutcomes": []
+                    }
+                ]
+            })
+            .to_string(),
+            "outcomeTemplates" => r#"{"templates":[]}"#.to_owned(),
+            "spotMetaAndAssetCtxs" => serde_json::json!([
+                { "tokens": [], "universe": [] },
+                [
+                    { "coin": "#900010", "prevDayPx": "0.5", "markPx": "0.6", "dayNtlVlm": "400" },
+                    { "coin": "#900011", "prevDayPx": "0.5", "markPx": "0.4", "dayNtlVlm": "600" },
+                    { "coin": "#900020", "prevDayPx": "0.5", "markPx": "0.5", "dayNtlVlm": "79228162514264337593543950335" },
+                    { "coin": "#900021", "prevDayPx": "0.5", "markPx": "0.5", "dayNtlVlm": "100" }
+                ]
+            ])
+            .to_string(),
+            _ => "[]".to_owned(),
+        };
+        (StatusCode::OK, None, body)
+    })
+    .await;
+
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{addr}/info")),
+            ws_url: SmolStr::new_static("ws://127.0.0.1:1/ws"),
+            heartbeat_interval: Duration::from_secs(20),
+        },
+        fast_rate_limit(),
+    );
+
+    let page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Hyperliquid,
+                category: None,
+                search: Some(SmolStr::new_static("dup fallback")),
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].options.len(), 2);
+    assert_eq!(page.events[0].volume, Some(Decimal::MAX));
+
+    let detail = adapter
+        .prediction_event(&ctx, page.events[0].event.clone())
+        .await
+        .unwrap();
+    assert_eq!(detail.markets.len(), 2);
+    assert_eq!(detail.markets[0].volume, Some(Decimal::new(1000, 0)));
+    assert_eq!(detail.volume, page.events[0].volume);
+}
+
+#[tokio::test]
+async fn ws_single_pass_filters_fast_ctx_decode_gap_and_single_dex_open_orders() {
+    assert_eq!(
+        decode_ws_channel::<u64>(r#"{"data":42,"channel":"num"}"#, &["num"]),
+        Some(42)
+    );
+    assert_eq!(
+        decode_ws_channel::<u64>(r#"{"data":42,"channel":"other"}"#, &["num"]),
+        None
+    );
+    assert_eq!(
+        decode_ws_channel_borrowed_str(
+            r#"{"data":"abc","channel":"fastAssetCtxs"}"#,
+            &["fastAssetCtxs"]
+        )
+        .as_deref(),
+        Some("abc")
+    );
+    assert_eq!(
+        decode_ws_channel_borrowed_str(r#"{"data":"abc","channel":"other"}"#, &["fastAssetCtxs"]),
+        None
+    );
+
+    let out_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let leg = PredictionLegRef {
+        market: PredictionMarketRef {
+            event: PredictionEventRef {
+                route: out_route,
+                event_id: SmolStr::new_static("o:30011"),
+            },
+            market_id: SmolStr::new_static("30011"),
+        },
+        leg_id: SmolStr::new_static("300110"),
+    };
+    let targets = vec![(SmolStr::new_static("#300110"), leg)];
+    let non_first_mids = decode_ws_all_mids_for_targets(
+        r##"{"data":{"mids":{"#300110":"0.42","OTHER":"1.0"}},"channel":"allMids"}"##,
+        &targets,
+        UnixMillis::ZERO,
+    )
+    .unwrap();
+    assert_eq!(non_first_mids.len(), 1);
+    assert_eq!(non_first_mids[0].points[0].probability, Decimal::new(42, 2));
+    assert!(
+        decode_ws_all_mids_for_targets(
+            r#"{"data":{"mids":{}},"channel":"wrong"}"#,
+            &targets,
+            UnixMillis::ZERO,
+        )
+        .is_none()
+    );
+
+    assert_eq!(
+        extract_ws_data_str_field(
+            r#"{"channel":"l2Book","data":{"coin":"BTC","time":1}}"#,
+            "coin"
+        ),
+        Some("BTC")
+    );
+    assert_eq!(
+        extract_ws_data_str_field(
+            r#"{"channel":"l2Book","data":{"time":1,"coin":"BTC"}}"#,
+            "coin"
+        ),
+        Some("BTC")
+    );
+    assert_eq!(
+        extract_ws_data_str_field(
+            r#"{"channel":"l2Book","data":{"levels":[],"coin":"BTC"}}"#,
+            "coin"
+        ),
+        None
+    );
+    assert!(ws_filter_channel_and_coin(
+        r#"{"channel":"l2Book","data":{"coin":"BTC"}}"#,
+        &["l2Book"],
+        "coin",
+        "BTC"
+    ));
+    assert!(!ws_filter_channel_and_coin(
+        r#"{"channel":"l2Book","data":{"coin":"ETH"}}"#,
+        &["l2Book"],
+        "coin",
+        "BTC"
+    ));
+    assert!(ws_filter_channel_and_coin(
+        r#"{"channel":"l2Book","data":{"coin":"\u0042TC"}}"#,
+        &["l2Book"],
+        "coin",
+        "BTC"
+    ));
+
+    let u_hex = "0x1111111111111111111111111111111111111111";
+    assert!(ws_filter_channel_and_user(
+        &format!(r#"{{"channel":"userFills","data":{{"fills":[],"user":"{u_hex}"}}}}"#),
+        &["userFills"],
+        u_hex,
+        false
+    ));
+    assert!(!ws_filter_channel_and_user(
+        r#"{"channel":"userFills","data":{"fills":[],"user":"0x2222222222222222222222222222222222222222"}}"#,
+        &["userFills"],
+        u_hex,
+        false
+    ));
+    assert!(ws_filter_channel_and_user(
+        r#"{"channel":"spotState","data":{"balances":[]}}"#,
+        &["spotState"],
+        u_hex,
+        true
+    ));
+    assert!(ws_filter_open_orders(
+        &format!(
+            r#"{{"channel":"openOrders","data":{{"user":"{u_hex}","dex":"xyz","orders":[]}}}}"#
+        ),
+        u_hex,
+        Some("xyz")
+    ));
+    assert!(!ws_filter_open_orders(
+        &format!(
+            r#"{{"channel":"openOrders","data":{{"user":"{u_hex}","dex":"xyz","orders":[]}}}}"#
+        ),
+        u_hex,
+        None
+    ));
+    assert!(!ws_filter_open_orders(
+        &format!(r#"{{"channel":"openOrders","data":{{"user":"{u_hex}","orders":[]}}}}"#),
+        u_hex,
+        Some("xyz")
+    ));
+
+    let http_addr = spawn_http_server(|req| {
+        if let Some(body) = mock_catalog_response(&req) {
+            return (StatusCode::OK, None, body);
+        }
+        (StatusCode::OK, None, "[]".to_owned())
+    })
+    .await;
+    let ws = spawn_mock_ws_server().await;
+    let ctx = build_venue_ctx(ReconnectPolicy::default());
+    let adapter = HyperliquidAdapter::with_config(
+        HyperliquidEndpoints {
+            info_url: SmolStr::new(format!("http://{http_addr}/info")),
+            ws_url: SmolStr::new(format!("ws://{}/ws", ws.addr)),
+            heartbeat_interval: Duration::from_secs(10),
+        },
+        fast_rate_limit(),
+    );
+    adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let user = EvmAddress::parse(u_hex).unwrap();
+    let mut single_orders = adapter
+        .subscribe_open_orders(&ctx, vec![perp_route.clone()], user)
+        .await
+        .unwrap();
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({
+            "channel": "openOrders",
+            "data": { "user": u_hex, "isSnapshot": true, "orders": [] }
+        })
+        .to_string(),
+    ));
+    match next_item(&mut single_orders).await {
+        HyperliquidWalletUpdate::OpenOrders { dex, orders, .. } => {
+            assert!(dex.is_none());
+            assert!(orders.is_empty());
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    let mut fast_s = adapter
+        .subscribe_fast_contexts(&ctx, vec![perp_route])
+        .await
+        .unwrap();
+    let b64_ok = deflate_b64(r#"{"BTC":{"markPx":"68000.0","midPx":"68001.0"}}"#);
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({ "channel": "fastAssetCtxs", "data": b64_ok }).to_string(),
+    ));
+    let _ = next_item(&mut fast_s).await;
+
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({ "channel": "fastAssetCtxs", "data": "!!!corrupt!!!" }).to_string(),
+    ));
+    let mut saw_decode_gap = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(StreamEvent::GapDetected)) =
+            tokio::time::timeout(Duration::from_millis(300), fast_s.recv()).await
+        {
+            saw_decode_gap = true;
+            break;
+        }
+    }
+    assert!(saw_decode_gap);
+
+    let b64_after = deflate_b64(r#"{"BTC":{"midPx":"68050.0"}}"#);
+    let _ = ws.tx.send(MockWsCmd::Text(
+        serde_json::json!({ "channel": "fastAssetCtxs", "data": b64_after }).to_string(),
+    ));
+    match next_item(&mut fast_s).await {
+        HyperliquidWalletUpdate::FastAssetContexts { contexts } => {
+            assert_eq!(contexts[0].mark_price, None);
+            assert_eq!(contexts[0].mid_price, Some(Decimal::new(680500, 1)));
+        }
+        other => panic!("unexpected update: {other:?}"),
+    }
+
+    drop(single_orders);
+    drop(fast_s);
+    ctx.ws_pool.close_all();
+}
+
+#[test]
+fn perf_module_helpers_exercise() {
+    let mut runner = BenchFastCtxRunner::default();
+    assert_eq!(runner.apply_ws_frame(r#"{"channel":"pong"}"#), 0);
+    let b64_1 = deflate_b64(r#"{"BTC":{"markPx":"68000.0","midPx":"68001.0"}}"#);
+    let f1 = serde_json::json!({ "channel": "fastAssetCtxs", "data": b64_1 }).to_string();
+    assert_eq!(runner.apply_ws_frame(&f1), 1);
+    let b64_2 = deflate_b64(r#"{"BTC":{"markPx":null,"midPx":"bad"}}"#);
+    let f2 = serde_json::json!({ "channel": "fastAssetCtxs", "data": b64_2 }).to_string();
+    assert_eq!(runner.apply_ws_frame(&f2), 1);
+    let b64_3 = deflate_b64(r#"{"BTC":{"midPx":null}}"#);
+    let f3 = serde_json::json!({ "channel": "fastAssetCtxs", "data": b64_3 }).to_string();
+    assert_eq!(runner.apply_ws_frame(&f3), 1);
+
+    let frames = [
+        r#"{"channel":"l2Book","data":{"coin":"BTC"}}"#,
+        r#"{"channel":"trades","data":[{"coin":"BTC"}]}"#,
+        r#"{"channel":"activeAssetCtx","data":{"coin":"BTC"}}"#,
+        r#"{"channel":"candle","data":{"s":"BTC"}}"#,
+        r#"{"channel":"pong"}"#,
+    ];
+    assert_eq!(bench_ws_demux_filter(&frames, "BTC"), 4);
+
+    assert!(bench_decode_l2_book(r#"{"channel":"pong"}"#, 5).is_none());
+    let l2 = r#"{"channel":"l2Book","data":{"coin":"BTC","time":1700000000000,"levels":[[{"px":"100","sz":"1"}],[{"px":"101","sz":"2"}]]}}"#;
+    let (bids, asks) = bench_decode_l2_book(l2, 5).unwrap();
+    assert_eq!(bids.len(), 1);
+    assert_eq!(asks.len(), 1);
+
+    assert!(bench_decode_trades(r#"{"channel":"pong"}"#).is_empty());
+    let tr = r#"{"channel":"trades","data":[{"coin":"BTC","side":"B","px":"100","sz":"1","time":1700000000000,"tid":1}]}"#;
+    assert_eq!(bench_decode_trades(tr).len(), 1);
+
+    assert!(bench_build_catalog("bad", "{}", &[], "{}", "{}").is_none());
+    let (count, catalog) = bench_build_catalog(
+        r#"{"universe":[{"name":"BTC","szDecimals":5}]}"#,
+        r#"{"tokens":[{"name":"USDC","szDecimals":8,"index":0}],"universe":[]}"#,
+        &[(
+            "xyz",
+            r#"{"universe":[{"name":"xyz:NVDA","szDecimals":2}]}"#,
+        )],
+        r#"{"outcomes":[],"questions":[]}"#,
+        r#"{"templates":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(count, 2);
+
+    let user = EvmAddress::parse("0x1111111111111111111111111111111111111111").unwrap();
+    let routes = vec![
+        VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
+        VenueRoute::new_static(VenueId::Hyperliquid, "perp-dex/xyz"),
+    ];
+    assert!(bench_map_user_fills(&catalog, user, &routes, "bad").is_none());
+    let fills_json = r#"[{"coin":"BTC","px":"100","sz":"1","side":"B","time":1700000000000,"startPosition":"0","closedPnl":"0","fee":"0","tid":1},{"coin":"@999","px":"1","sz":"1","side":"B","time":1700000000000,"startPosition":"0","closedPnl":"0","fee":"0","tid":2}]"#;
+    assert_eq!(
+        bench_map_user_fills(&catalog, user, &routes, fills_json)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert!(
+        bench_decode_all_dexs_clearinghouse(&catalog, &routes, r#"{"channel":"pong"}"#).is_none()
+    );
+    let ch = r#"{"channel":"allDexsClearinghouseState","data":{"user":"0x1111111111111111111111111111111111111111","clearinghouseStates":[["",{"assetPositions":[{"position":{"coin":"BTC","szi":"1.0","unrealizedPnl":"0"}}]}]]}}"#;
+    let st = bench_decode_all_dexs_clearinghouse(&catalog, &routes, ch).unwrap();
+    assert_eq!(st.positions.len(), 1);
+}
+
+proptest! {
+    #[test]
+    fn prop_advance_cursor_invariants(
+        cursor_start in -1_000_000i64..=1_000_000i64,
+        max_ts in proptest::option::of(-1_000_000i64..=1_000_000i64),
+    ) {
+        let next = advance_cursor(cursor_start, max_ts);
+        match max_ts {
+            None => prop_assert_eq!(next, None),
+            Some(ts) => {
+                let n = next.unwrap();
+                prop_assert!(n > cursor_start);
+                if ts > cursor_start {
+                    prop_assert_eq!(n, ts);
+                } else {
+                    prop_assert_eq!(n, cursor_start + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_fast_asset_ctxs_roundtrip_and_fuzz(
+        coin in "[A-Z]{2,6}",
+        mark_m in 1i64..=1_000_000i64,
+        mid_m in 1i64..=1_000_000i64,
+        garbage in proptest::collection::vec(any::<u8>(), 0..128),
+    ) {
+        let mark = Decimal::new(mark_m, 2);
+        let mid = Decimal::new(mid_m, 2);
+        let json = format!(r#"{{"{coin}":{{"markPx":"{mark}","midPx":"{mid}"}}}}"#);
+        let encoded = deflate_b64(&json);
+        let decoded = decode_fast_asset_ctxs(&encoded, 4096).unwrap();
+        prop_assert!(decoded.contains_key(coin.as_str()));
+
+        let bomb_json = " ".repeat(4096);
+        let bomb_b64 = deflate_b64(&bomb_json);
+        prop_assert!(decode_fast_asset_ctxs(&bomb_b64, 256).is_err());
+
+        let fuzz_b64 = STANDARD.encode(&garbage);
+        let _ = decode_fast_asset_ctxs(&fuzz_b64, 1024);
+    }
+
+    #[test]
+    fn prop_compact_utc_gregorian_calendar(
+        year in 1970u32..=2100u32,
+        month in 1u32..=12u32,
+        day in 1u32..=31u32,
+    ) {
+        let compact = format!("{year:04}{month:02}{day:02}-0000");
+        let parsed = parse_compact_utc(&compact);
+        let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let max_day = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if is_leap => 29,
+            2 => 28,
+            _ => 0,
+        };
+        prop_assert_eq!(parsed.is_some(), day <= max_day);
+        let signed = format!("+{:03}{month:02}{day:02}-0000", year % 1000);
+        prop_assert_eq!(parse_compact_utc(&signed), None);
+    }
+
+    #[test]
+    fn prop_clearinghouse_mark_price_and_transfer_direction(
+        szi_m in -100_000i64..=100_000i64,
+        pv_m in -100_000_000i64..=100_000_000i64,
+    ) {
+        prop_assume!(szi_m != 0);
+        let szi = Decimal::new(szi_m, 2);
+        let pv = Decimal::new(pv_m, 2);
+        let raw: WireClearinghouseState = serde_json::from_str(&format!(
+            r#"{{"assetPositions":[{{"position":{{"coin":"BTC","szi":"{szi}","positionValue":"{pv}","unrealizedPnl":"0"}}}}]}}"#
+        ))
+        .unwrap();
+        let route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+        let (_, _, _, _, positions) = convert_clearinghouse_parts(&raw, None, |_| {
+            Some(ListingKey::new(route.clone(), "BTC/USDC:USDC"))
+        });
+        prop_assert_eq!(positions.len(), 1);
+        prop_assert!(positions[0].size > Decimal::ZERO);
+        prop_assert!(positions[0].mark_price.unwrap() >= Decimal::ZERO);
+    }
+}
+
+#[test]
+fn wire_malformed_edge_cases_and_visitors() {
+    for bad in [
+        "",
+        "not-obj",
+        "{}",
+        r#"{"other":"x"}"#,
+        r#"{"channel":1}"#,
+        r#"{"channel":"a"}"#,
+        r#"{"channel":"a","other":1}"#,
+        r#"{"channel":"a","data":[]}"#,
+        r#"{"channel":"a","data":{}}"#,
+        r#"{"channel":"a","data":{"k":"v"}}"#,
+        r#"{"channel":"a","data":{"k":"unterminated"#,
+        r#"{"channel":"a","data":{"k":"a\nb","target":"ok"}}"#,
+        r#"{"channel":"a","data":{"n":123"#,
+        r#"{"channel":"a","data":{"n":123}}"#,
+        r#"{"channel":"a","data":{"k":1,"target":2}}"#,
+        r#"{"channel":"a","data":{1:2}}"#,
+        r#"{"channel":"a","data":{"k" 1}}"#,
+        r#"{"channel":"a" "data":{"k":"v"}}"#,
+        r#"{"channel" 1}"#,
+        r#"{"channel":"a","data" 1}"#,
+    ] {
+        assert_eq!(extract_ws_data_str_field(bad, "target"), None);
+    }
+
+    assert!(!ws_filter_open_orders(
+        r#"{"channel":"pong"}"#,
+        "0x1111111111111111111111111111111111111111",
+        None
+    ));
+    assert!(!ws_filter_open_orders(
+        r#"{"channel":"openOrders","data":{"user":"0x2222222222222222222222222222222222222222","orders":[]}}"#,
+        "0x1111111111111111111111111111111111111111",
+        None
+    ));
+
+    let out_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_OUTCOME_CORE);
+    let leg = PredictionLegRef {
+        market: PredictionMarketRef {
+            event: PredictionEventRef {
+                route: out_route,
+                event_id: SmolStr::new_static("o:30011"),
+            },
+            market_id: SmolStr::new_static("30011"),
+        },
+        leg_id: SmolStr::new_static("300110"),
+    };
+    let targets = vec![(SmolStr::new_static("#300110"), leg)];
+    assert!(
+        decode_ws_all_mids_for_targets(
+            r#"{"channel":"pong","data":{}}"#,
+            &targets,
+            UnixMillis::ZERO
+        )
+        .is_none()
+    );
+    assert!(
+        decode_ws_all_mids_for_targets(
+            r#"{"channel":"allMids","data":123}"#,
+            &targets,
+            UnixMillis::ZERO
+        )
+        .is_none()
+    );
+    assert!(
+        decode_ws_all_mids_for_targets(
+            r#"{"channel":"allMids","data":{"mids":123}}"#,
+            &targets,
+            UnixMillis::ZERO
+        )
+        .is_none()
+    );
+    let extra_mids = decode_ws_all_mids_for_targets(
+        r##"{"channel":"allMids","data":{"extra":1,"mids":{"#300110":"0.51"}}}"##,
+        &targets,
+        UnixMillis::ZERO,
+    )
+    .unwrap();
+    assert_eq!(extra_mids.len(), 1);
+    assert!(
+        decode_ws_all_mids_for_targets(
+            r#"{"data":{"mids":[]},"channel":"allMids"}"#,
+            &targets,
+            UnixMillis::ZERO
+        )
+        .is_none()
+    );
+
+    for bad_funding in [
+        "123",
+        r#"{}"#,
+        r#"{"time":1}"#,
+        r#"{"time":1,"coin":"BTC"}"#,
+        r#"{"time":1,"coin":"BTC","usdc":"1"}"#,
+        r#"{"time":1,"coin":"BTC","usdc":"1","szi":"1"}"#,
+    ] {
+        assert!(serde_json::from_str::<crate::wire::WireWsFundingItem>(bad_funding).is_err());
+    }
+    let with_extra: crate::wire::WireWsFundingItem = serde_json::from_str(
+        r#"{"time":1,"coin":"BTC","usdc":"1","szi":"1","fundingRate":"0.01","unknownField":[1,2]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        with_extra,
+        crate::wire::WireWsFundingItem::Flat { .. }
+    ));
+
+    let bad_patch_type = deflate_b64(r#"{"BTC":{"markPx":123}}"#);
+    assert!(decode_fast_asset_ctxs(&bad_patch_type, 1024).is_err());
+    let non_map_fast = deflate_b64("[1,2,3]");
+    assert!(decode_fast_asset_ctxs(&non_map_fast, 1024).is_err());
+
+    let mut huge_json = String::with_capacity(2_300_000);
+    huge_json.push_str(r#"{"BTC":{"markPx":"1.0"}}"#);
+    huge_json.extend(std::iter::repeat_n(' ', 2_200_000));
+    let huge_b64 = deflate_b64(&huge_json);
+    let mut decoder = FastAssetCtxDecoder::default();
+    let mut count = 0usize;
+    decoder
+        .decode_each(&huge_b64, 3_000_000, |_, _| {
+            count += 1;
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+
+    let huge_bad = STANDARD.encode(vec![0u8; 2_200_000]);
+    assert!(decoder.decode_each(&huge_bad, 1024, |_, _| {}).is_err());
 }

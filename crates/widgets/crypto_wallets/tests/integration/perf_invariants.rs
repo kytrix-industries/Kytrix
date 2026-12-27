@@ -5,7 +5,11 @@ use audio::{
     hub::AudioHub,
     types::{AudioPolicyConfig, CueRoute},
 };
-use data_core::time::UnixMillis;
+use data_core::{
+    address::WalletAddress,
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::{
     domains::{WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind},
@@ -61,6 +65,21 @@ fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms.max(0)).expect("ts")
 }
 
+fn eth_addr(raw: &str) -> WalletAddress {
+    WalletAddress::parse_evm_case_insensitive(raw).expect("eth addr")
+}
+
+fn sol_addr(raw: &str) -> WalletAddress {
+    WalletAddress::parse_solana(raw).expect("sol addr")
+}
+
+fn chain_addr(chain: WalletChain, raw: &str) -> WalletAddress {
+    match chain {
+        WalletChain::Ethereum => eth_addr(raw),
+        WalletChain::Solana => sol_addr(raw),
+    }
+}
+
 fn make_transfer(
     chain: WalletChain,
     event_id: &str,
@@ -75,16 +94,16 @@ fn make_transfer(
         chain,
         event_id: SmolStr::new(event_id),
         tx_hash: SmolStr::new(format!("tx_{event_id}")),
-        from_address: from.map(SmolStr::new),
-        to_address: to.map(SmolStr::new),
+        from_address: from.map(|a| chain_addr(chain, a)),
+        to_address: to.map(|a| chain_addr(chain, a)),
         token_symbol: SmolStr::new(symbol),
-        token_address: Some(SmolStr::new(match chain {
-            WalletChain::Ethereum => "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
-            WalletChain::Solana => SOL_OTHER,
-        })),
+        token_address: Some(match chain {
+            WalletChain::Ethereum => eth_addr("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+            WalletChain::Solana => sol_addr(SOL_OTHER),
+        }),
         token_decimals: Some(6),
-        amount: SmolStr::new(amount),
-        usd_value,
+        amount: parse_decimal(amount).expect("amount"),
+        usd_value: usd_value.map(|v| Decimal::try_from(v).expect("usd")),
         asset_kind: match chain {
             WalletChain::Ethereum => WalletAssetKind::Erc20,
             WalletChain::Solana => WalletAssetKind::Spl,
@@ -244,14 +263,14 @@ fn setup_seeded_hub(count: usize) -> Arc<InMemoryKytrixHub> {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
         st.sol_selections
             .as_mut()
             .expect("sol_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(SOL_WATCHED),
+                address: sol_addr(SOL_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }

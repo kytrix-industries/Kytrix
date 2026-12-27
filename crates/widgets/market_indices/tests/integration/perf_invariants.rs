@@ -163,12 +163,12 @@ fn push_small_tick(hub: &InMemoryKytrixHub, code: &str, base: f64, seq: i64) {
     let last = base * (1.0 + pct * 0.01);
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new(code),
-        last_price: last,
-        open_price: base,
-        high_price: last + 5.0,
-        low_price: base - 5.0,
-        prev_close_price: base,
-        change_pct: pct,
+        last_price: crate::fixtures::fin(last),
+        open_price: crate::fixtures::fin(base),
+        high_price: crate::fixtures::fin(last + 5.0),
+        low_price: crate::fixtures::fin(base - 5.0),
+        prev_close_price: crate::fixtures::fin(base),
+        change_pct: crate::fixtures::fin(pct),
         is_trading: true,
         timestamp_ms: crate::fixtures::ts(DEFAULT_NOW_MS + seq * 16),
     });
@@ -1224,12 +1224,12 @@ fn inv_36_inspector_live_quote_tick_preserves_hover_zero_base_rebuild() {
         push_small_tick(&hub, other_code, 1020.0, seq);
         hub.publish_market_index_quote(MarketIndexQuote {
             code: inspected_code.clone(),
-            last_price: inspected_quote.last_price,
-            open_price: inspected_quote.open_price,
-            high_price: inspected_quote.high_price,
-            low_price: inspected_quote.low_price,
-            prev_close_price: inspected_quote.prev_close_price,
-            change_pct: inspected_quote.change_pct,
+            last_price: crate::fixtures::fin(inspected_quote.last_price),
+            open_price: crate::fixtures::fin(inspected_quote.open_price),
+            high_price: crate::fixtures::fin(inspected_quote.high_price),
+            low_price: crate::fixtures::fin(inspected_quote.low_price),
+            prev_close_price: crate::fixtures::fin(inspected_quote.prev_close_price),
+            change_pct: crate::fixtures::fin(inspected_quote.change_pct),
             is_trading: true,
             timestamp_ms: ts(DEFAULT_NOW_MS + seq * 1_000),
         });
@@ -1262,7 +1262,7 @@ fn inv_36_inspector_live_quote_tick_preserves_hover_zero_base_rebuild() {
         ));
         hub.publish_market_index_intraday(MarketIndexIntradaySeries {
             code: inspected_code.clone(),
-            prev_close_price: inspected_quote.prev_close_price,
+            prev_close_price: crate::fixtures::fin(inspected_quote.prev_close_price),
             is_previous_session: false,
             points: {
                 let mut pts = make_intraday(
@@ -1277,7 +1277,7 @@ fn inv_36_inspector_live_quote_tick_preserves_hover_zero_base_rebuild() {
                 .points;
                 pts.push(MarketIndexIntradayPoint {
                     timestamp_ms: ts(ts_ms),
-                    price,
+                    price: crate::fixtures::fin(price),
                 });
                 pts
             },
@@ -1481,12 +1481,12 @@ fn inv_40_table_dom_range_bar_live_quote_tick_zero_layout() {
         let last = if seq % 2 == 1 { 1000.0 } else { 1065.0 };
         hub.publish_market_index_quote(MarketIndexQuote {
             code: SmolStr::new_static("IDX0000"),
-            last_price: last,
-            open_price: 1000.0,
-            high_price: 1065.0,
-            low_price: 1000.0,
-            prev_close_price: 1000.0,
-            change_pct: (last - 1000.0) / 10.0,
+            last_price: crate::fixtures::fin(last),
+            open_price: crate::fixtures::fin(1000.0),
+            high_price: crate::fixtures::fin(1065.0),
+            low_price: crate::fixtures::fin(1000.0),
+            prev_close_price: crate::fixtures::fin(1000.0),
+            change_pct: crate::fixtures::fin((last - 1000.0) / 10.0),
             is_trading: true,
             timestamp_ms: ts(DEFAULT_NOW_MS + seq * 16),
         });

@@ -385,10 +385,7 @@ impl EtfSnapshot {
                 let mut computed_sum = 0.0f64;
                 let mut any_ticker_present = false;
                 for (ti, &val) in row.values.iter().enumerate() {
-                    if let Some(v) = val {
-                        if !v.is_finite() {
-                            return Err(EtfParseError::NonFiniteTotal { asset, date });
-                        }
+                    if let Some(v) = val.get() {
                         raw_present_mask |= 1u64 << ti;
                         any_ticker_present = true;
                         computed_sum += v;
@@ -397,15 +394,7 @@ impl EtfSnapshot {
                         }
                     }
                 }
-                let total_flow = match row.total {
-                    Some(total) => {
-                        if !total.is_finite() {
-                            return Err(EtfParseError::NonFiniteTotal { asset, date });
-                        }
-                        total
-                    }
-                    None => computed_sum,
-                };
+                let total_flow = row.total.get().unwrap_or(computed_sum);
                 row_totals.push(total_flow);
                 row_total_present.push(row.total.is_some() || any_ticker_present);
             }
@@ -478,7 +467,7 @@ impl EtfSnapshot {
                 let row_offset = out_d * f;
                 if dense_no_ghosts {
                     for (active_f, &val) in row.values.iter().enumerate() {
-                        if let Some(v) = val {
+                        if let Some(v) = val.get() {
                             flows_row_major[row_offset + active_f] = v;
                             day_mask |= 1u64 << active_f;
                             ticker_abs_flow_sum[active_f] += v.abs();
@@ -491,7 +480,7 @@ impl EtfSnapshot {
                     }
                 } else {
                     for (active_f, &raw_ti) in active_indices.iter().enumerate() {
-                        if let Some(v) = row.values[raw_ti] {
+                        if let Some(v) = row.values[raw_ti].get() {
                             flows_row_major[row_offset + active_f] = v;
                             day_mask |= 1u64 << active_f;
                             ticker_abs_flow_sum[active_f] += v.abs();

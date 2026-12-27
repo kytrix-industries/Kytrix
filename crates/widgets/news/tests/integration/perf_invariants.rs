@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use audio::hub::AudioHub;
-use data_core::download::LocalTranslationStatus;
+use data_core::translation::LocalTranslationStatus;
 use i18n::locale::Locale;
 use kytrix_model::memory::InMemoryKytrixHub;
 use smol_str::SmolStr;

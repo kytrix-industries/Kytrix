@@ -5,6 +5,7 @@ use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EtfAsset as ModelEtfAsset, EtfAssetTable, EtfFlowRow,
+        OptFiniteF64,
     },
     error::KytrixError,
 };
@@ -52,6 +53,14 @@ fn cal(year: i16, month: u8, day: u8) -> CalendarDate {
     CalendarDate { year, month, day }
 }
 
+fn opt_f(v: f64) -> OptFiniteF64 {
+    OptFiniteF64::some(v).expect("finite f64")
+}
+
+fn opt_o(v: Option<f64>) -> OptFiniteF64 {
+    OptFiniteF64::from_option(v).expect("optional finite f64")
+}
+
 fn calendar_date(date: Date) -> CalendarDate {
     CalendarDate {
         year: date.year() as i16,
@@ -77,26 +86,26 @@ fn build_sample_snapshot() -> CryptoEtfSnapshot {
         let row = if offset == 39 {
             EtfFlowRow {
                 date,
-                values: vec![Some(120.5), Some(-45.2)],
-                total: Some(75.3),
+                values: vec![opt_f(120.5), opt_f(-45.2)],
+                total: opt_f(75.3),
             }
         } else if offset == 0 {
             EtfFlowRow {
                 date,
-                values: vec![Some(1_000.0), None],
-                total: Some(1_000.0),
+                values: vec![opt_f(1_000.0), OptFiniteF64::NONE],
+                total: opt_f(1_000.0),
             }
         } else if offset % 3 == 0 {
             EtfFlowRow {
                 date,
-                values: vec![Some(50.0), Some(-80.0)],
-                total: Some(-30.0),
+                values: vec![opt_f(50.0), opt_f(-80.0)],
+                total: opt_f(-30.0),
             }
         } else {
             EtfFlowRow {
                 date,
-                values: vec![Some(40.0), Some(10.0)],
-                total: Some(50.0),
+                values: vec![opt_f(40.0), opt_f(10.0)],
+                total: opt_f(50.0),
             }
         };
         btc_rows.push(row);
@@ -105,20 +114,20 @@ fn build_sample_snapshot() -> CryptoEtfSnapshot {
     let eth_rows = vec![
         EtfFlowRow {
             date: cal(2026, 3, 11),
-            values: vec![Some(210.0), Some(40.0)],
-            total: Some(250.0),
+            values: vec![opt_f(210.0), opt_f(40.0)],
+            total: opt_f(250.0),
         },
         EtfFlowRow {
             date: cal(2026, 3, 15),
-            values: vec![Some(-80.5), Some(20.0)],
-            total: Some(-60.5),
+            values: vec![opt_f(-80.5), opt_f(20.0)],
+            total: opt_f(-60.5),
         },
     ];
 
     let hype_rows = vec![EtfFlowRow {
         date: cal(2026, 3, 15),
-        values: vec![Some(12.5)],
-        total: Some(12.5),
+        values: vec![opt_f(12.5)],
+        total: opt_f(12.5),
     }];
 
     CryptoEtfSnapshot {
@@ -264,8 +273,8 @@ fn parsing_rejects_boundary_violations() {
             tickers: tickers_65,
             rows: vec![EtfFlowRow {
                 date: calendar_date(base_day),
-                values: vec![Some(1.0); 65],
-                total: Some(65.0),
+                values: vec![opt_f(1.0); 65],
+                total: opt_f(65.0),
             }],
         }],
         updated_at_ms: UnixMillis::ZERO,
@@ -285,8 +294,8 @@ fn parsing_rejects_boundary_violations() {
             tickers: tickers_64,
             rows: vec![EtfFlowRow {
                 date: calendar_date(base_day),
-                values: vec![Some(1.0); 64],
-                total: Some(64.0),
+                values: vec![opt_f(1.0); 64],
+                total: opt_f(64.0),
             }],
         }],
         updated_at_ms: UnixMillis::ZERO,
@@ -299,8 +308,8 @@ fn parsing_rejects_boundary_violations() {
     let too_many_rows_vec: Vec<EtfFlowRow> = (0..=MAX_ETF_DAYS_PER_ASSET)
         .map(|i| EtfFlowRow {
             date: calendar_date(base_day + Duration::days(i as i64)),
-            values: vec![Some(1.0)],
-            total: Some(1.0),
+            values: vec![opt_f(1.0)],
+            total: opt_f(1.0),
         })
         .collect();
     let too_many_rows = CryptoEtfSnapshot {
@@ -326,18 +335,18 @@ fn parsing_rejects_boundary_violations() {
             rows: vec![
                 EtfFlowRow {
                     date: cal(2026, 3, 2),
-                    values: vec![Some(10.0)],
-                    total: Some(10.0),
+                    values: vec![opt_f(10.0)],
+                    total: opt_f(10.0),
                 },
                 EtfFlowRow {
                     date: cal(2026, 3, 1),
-                    values: vec![Some(20.0)],
-                    total: Some(20.0),
+                    values: vec![opt_f(20.0)],
+                    total: opt_f(20.0),
                 },
                 EtfFlowRow {
                     date: cal(2026, 3, 2),
-                    values: vec![Some(30.0)],
-                    total: Some(30.0),
+                    values: vec![opt_f(30.0)],
+                    total: opt_f(30.0),
                 },
             ],
         }],
@@ -357,8 +366,8 @@ fn parsing_rejects_boundary_violations() {
             tickers: vec![SmolStr::new_static("IBIT")],
             rows: vec![EtfFlowRow {
                 date: cal(2026, 2, 30),
-                values: vec![Some(10.0)],
-                total: Some(10.0),
+                values: vec![opt_f(10.0)],
+                total: opt_f(10.0),
             }],
         }],
         updated_at_ms: UnixMillis::ZERO,
@@ -377,8 +386,8 @@ fn parsing_rejects_boundary_violations() {
             tickers: vec![SmolStr::new_static("BSOL"), SmolStr::new_static("FSOL")],
             rows: vec![EtfFlowRow {
                 date: cal(2026, 3, 15),
-                values: vec![Some(5.0)],
-                total: Some(5.0),
+                values: vec![opt_f(5.0)],
+                total: opt_f(5.0),
             }],
         }],
         updated_at_ms: UnixMillis::ZERO,
@@ -391,25 +400,8 @@ fn parsing_rejects_boundary_violations() {
         })
     ));
 
-    let nan_val = CryptoEtfSnapshot {
-        assets: vec![EtfAssetTable {
-            asset: ModelEtfAsset::Eth,
-            tickers: vec![SmolStr::new_static("ETHA")],
-            rows: vec![EtfFlowRow {
-                date: cal(2026, 3, 15),
-                values: vec![Some(f64::NAN)],
-                total: None,
-            }],
-        }],
-        updated_at_ms: UnixMillis::ZERO,
-    };
-    assert!(matches!(
-        EtfSnapshot::from_model(nan_val),
-        Err(EtfParseError::NonFiniteTotal {
-            asset: EtfAsset::Eth,
-            ..
-        })
-    ));
+    assert_eq!(OptFiniteF64::some(f64::NAN), None);
+    assert_eq!(OptFiniteF64::some(f64::INFINITY), None);
 
     let sum_overflow = CryptoEtfSnapshot {
         assets: vec![EtfAssetTable {
@@ -417,34 +409,14 @@ fn parsing_rejects_boundary_violations() {
             tickers: vec![SmolStr::new_static("IBIT"), SmolStr::new_static("FBTC")],
             rows: vec![EtfFlowRow {
                 date: cal(2026, 3, 15),
-                values: vec![Some(1e308), Some(1e308)],
-                total: None,
+                values: vec![opt_f(1e308), opt_f(1e308)],
+                total: OptFiniteF64::NONE,
             }],
         }],
         updated_at_ms: UnixMillis::ZERO,
     };
     assert!(matches!(
         EtfSnapshot::from_model(sum_overflow),
-        Err(EtfParseError::NonFiniteTotal {
-            asset: EtfAsset::Btc,
-            ..
-        })
-    ));
-
-    let non_finite_explicit_total = CryptoEtfSnapshot {
-        assets: vec![EtfAssetTable {
-            asset: ModelEtfAsset::Btc,
-            tickers: vec![SmolStr::new_static("IBIT")],
-            rows: vec![EtfFlowRow {
-                date: cal(2026, 3, 15),
-                values: vec![Some(10.0)],
-                total: Some(f64::INFINITY),
-            }],
-        }],
-        updated_at_ms: UnixMillis::ZERO,
-    };
-    assert!(matches!(
-        EtfSnapshot::from_model(non_finite_explicit_total),
         Err(EtfParseError::NonFiniteTotal {
             asset: EtfAsset::Btc,
             ..
@@ -458,13 +430,13 @@ fn parsing_rejects_boundary_violations() {
             rows: vec![
                 EtfFlowRow {
                     date: cal(2026, 3, 14),
-                    values: vec![Some(1e308)],
-                    total: Some(1e308),
+                    values: vec![opt_f(1e308)],
+                    total: opt_f(1e308),
                 },
                 EtfFlowRow {
                     date: cal(2026, 3, 15),
-                    values: vec![Some(1e308)],
-                    total: Some(1e308),
+                    values: vec![opt_f(1e308)],
+                    total: opt_f(1e308),
                 },
             ],
         }],
@@ -524,18 +496,33 @@ fn parsing_out_of_order_equivalence_ghost_pruning_total_only_and_single_day() {
                 rows: vec![
                     EtfFlowRow {
                         date: cal(2026, 3, 10),
-                        values: vec![None, Some(10.0), None, None],
-                        total: Some(10.0),
+                        values: vec![
+                            OptFiniteF64::NONE,
+                            opt_f(10.0),
+                            OptFiniteF64::NONE,
+                            OptFiniteF64::NONE,
+                        ],
+                        total: opt_f(10.0),
                     },
                     EtfFlowRow {
                         date: cal(2026, 3, 11),
-                        values: vec![None, None, None, Some(25.0)],
-                        total: Some(25.0),
+                        values: vec![
+                            OptFiniteF64::NONE,
+                            OptFiniteF64::NONE,
+                            OptFiniteF64::NONE,
+                            opt_f(25.0),
+                        ],
+                        total: opt_f(25.0),
                     },
                     EtfFlowRow {
                         date: cal(2026, 3, 12),
-                        values: vec![None, None, None, None],
-                        total: Some(42.5),
+                        values: vec![
+                            OptFiniteF64::NONE,
+                            OptFiniteF64::NONE,
+                            OptFiniteF64::NONE,
+                            OptFiniteF64::NONE,
+                        ],
+                        total: opt_f(42.5),
                     },
                 ],
             },
@@ -547,8 +534,8 @@ fn parsing_out_of_order_equivalence_ghost_pruning_total_only_and_single_day() {
                 ],
                 rows: vec![EtfFlowRow {
                     date: cal(2026, 3, 12),
-                    values: vec![None, None],
-                    total: None,
+                    values: vec![OptFiniteF64::NONE, OptFiniteF64::NONE],
+                    total: OptFiniteF64::NONE,
                 }],
             },
         ],
@@ -609,8 +596,8 @@ fn oracle_check_projection(
         .iter()
         .map(|(d, vals, tot)| EtfFlowRow {
             date: calendar_date(*d),
-            values: vals.clone(),
-            total: *tot,
+            values: vals.iter().copied().map(opt_o).collect(),
+            total: opt_o(*tot),
         })
         .collect();
     let snap = CryptoEtfSnapshot {
@@ -1217,8 +1204,8 @@ proptest! {
             raw_values.push(vals.clone());
             model_rows.push(EtfFlowRow {
                 date: calendar_date(start + Duration::days(day as i64)),
-                values: vals,
-                total: None,
+                values: vals.into_iter().map(opt_o).collect(),
+                total: OptFiniteF64::NONE,
             });
         }
         let snap = CryptoEtfSnapshot {
@@ -1467,12 +1454,12 @@ fn protocol_max_64x16384_stack_limit_and_scene_bar_bound() {
                 -((f as f64) + 0.5)
             };
             total += v;
-            vals.push(Some(v));
+            vals.push(opt_f(v));
         }
         rows.push(EtfFlowRow {
             date: calendar_date(base_day + Duration::days(d as i64)),
             values: vals,
-            total: Some(total),
+            total: opt_f(total),
         });
     }
     let snap = CryptoEtfSnapshot {
@@ -1602,8 +1589,8 @@ fn single_day_total_only_and_negative_zero_scene_edge_cases() {
                 tickers: vec![SmolStr::new_static("BHYP")],
                 rows: vec![EtfFlowRow {
                     date: cal(2026, 3, 15),
-                    values: vec![Some(12.5)],
-                    total: Some(12.5),
+                    values: vec![opt_f(12.5)],
+                    total: opt_f(12.5),
                 }],
             },
             EtfAssetTable {
@@ -1611,8 +1598,8 @@ fn single_day_total_only_and_negative_zero_scene_edge_cases() {
                 tickers: vec![SmolStr::new_static("BSOL"), SmolStr::new_static("FSOL")],
                 rows: vec![EtfFlowRow {
                     date: cal(2026, 3, 15),
-                    values: vec![None, None],
-                    total: Some(55.5),
+                    values: vec![OptFiniteF64::NONE, OptFiniteF64::NONE],
+                    total: opt_f(55.5),
                 }],
             },
         ],
@@ -1952,22 +1939,22 @@ fn static_legends_and_hover_card_data_invariants() {
             rows: vec![
                 EtfFlowRow {
                     date: cal(2026, 3, 14),
-                    values: (0..8).map(|i| Some((8 - i) as f64 * 10.0)).collect(),
-                    total: Some(360.0),
+                    values: (0..8).map(|i| opt_f((8 - i) as f64 * 10.0)).collect(),
+                    total: opt_f(360.0),
                 },
                 EtfFlowRow {
                     date: cal(2026, 3, 15),
                     values: vec![
-                        Some(50.0),
-                        None,
-                        Some(-10.0),
-                        Some(20.0),
-                        Some(5.0),
-                        Some(1.0),
-                        Some(1.0),
-                        Some(1.0),
+                        opt_f(50.0),
+                        OptFiniteF64::NONE,
+                        opt_f(-10.0),
+                        opt_f(20.0),
+                        opt_f(5.0),
+                        opt_f(1.0),
+                        opt_f(1.0),
+                        opt_f(1.0),
                     ],
-                    total: Some(68.0),
+                    total: opt_f(68.0),
                 },
             ],
         }],
@@ -2090,16 +2077,21 @@ fn partial_disclosure_strictly_respects_effective_mask() {
     let mut rows = Vec::with_capacity(8);
     for d in 0..8_i64 {
         let vals = if d == 0 {
-            vec![Some(10.0), Some(10.0), Some(10.0), Some(10.0)]
+            vec![opt_f(10.0), opt_f(10.0), opt_f(10.0), opt_f(10.0)]
         } else if d < 7 {
-            vec![Some(20.0), Some(15.0), Some(-5.0), None]
+            vec![opt_f(20.0), opt_f(15.0), opt_f(-5.0), OptFiniteF64::NONE]
         } else {
-            vec![Some(30.0), Some(25.0), None, None]
+            vec![
+                opt_f(30.0),
+                opt_f(25.0),
+                OptFiniteF64::NONE,
+                OptFiniteF64::NONE,
+            ]
         };
         rows.push(EtfFlowRow {
             date: calendar_date(start + Duration::days(d)),
             values: vals,
-            total: None,
+            total: OptFiniteF64::NONE,
         });
     }
     let snap = CryptoEtfSnapshot {
@@ -2146,39 +2138,39 @@ fn issuers_rebased_curves_compose_content_hover_and_counts_edge_cases() {
     for d in 0..10_i64 {
         let vals = if d < 5 {
             vec![
-                Some(500.0),
-                Some(400.0),
-                Some(300.0),
-                Some(200.0),
-                Some(100.0),
-                Some(50.0),
-                Some(10.0),
+                opt_f(500.0),
+                opt_f(400.0),
+                opt_f(300.0),
+                opt_f(200.0),
+                opt_f(100.0),
+                opt_f(50.0),
+                opt_f(10.0),
             ]
         } else if d == 5 {
             vec![
-                Some(10.0),
-                Some(0.0),
-                Some(-0.0),
-                None,
-                Some(-30.0),
-                Some(80.0),
-                Some(2.0),
+                opt_f(10.0),
+                opt_f(0.0),
+                opt_f(-0.0),
+                OptFiniteF64::NONE,
+                opt_f(-30.0),
+                opt_f(80.0),
+                opt_f(2.0),
             ]
         } else {
             vec![
-                Some(20.0),
-                Some(15.0),
-                Some(5.0),
-                Some(-10.0),
-                Some(4.0),
-                Some(40.0),
-                Some(1.0),
+                opt_f(20.0),
+                opt_f(15.0),
+                opt_f(5.0),
+                opt_f(-10.0),
+                opt_f(4.0),
+                opt_f(40.0),
+                opt_f(1.0),
             ]
         };
         rows.push(EtfFlowRow {
             date: calendar_date(start + Duration::days(d)),
             values: vals,
-            total: None,
+            total: OptFiniteF64::NONE,
         });
     }
     let snap = CryptoEtfSnapshot {

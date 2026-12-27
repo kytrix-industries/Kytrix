@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use data_core::download::LocalTranslationStatus;
+use data_core::translation::LocalTranslationStatus;
 use i18n::{locale::Locale, translate::Translate};
 use smol_str::SmolStr;
 use ui::{

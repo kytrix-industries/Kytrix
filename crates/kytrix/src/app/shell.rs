@@ -12,7 +12,10 @@ use config::{
     hub::VenuesSnapshot,
     schema::{AppConfig, MAX_PINNED_MARKETS},
 };
-use data_core::download::{DownloadTask, LocalTranslator};
+use data_core::{
+    download::DownloadTask,
+    translation::{LocalTranslationService, LocalTranslator},
+};
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::session::{AuthSessionState, SessionEntitlements};
 use market_model::{
@@ -209,11 +212,9 @@ impl ShellApp {
             .insert::<dyn kytrix_model::ports::MarketCalendarSource>(Arc::clone(
                 &services.market_calendar,
             ));
-        host.services
-            .insert::<dyn data_core::download::LocalTranslationService>(Arc::clone(
-                &services.ai_translator,
-            )
-                as Arc<dyn data_core::download::LocalTranslationService>);
+        host.services.insert::<dyn LocalTranslationService>(
+            Arc::clone(&services.ai_translator) as Arc<dyn LocalTranslationService>
+        );
         host.services.insert::<dyn LocalTranslator>(
             Arc::clone(&services.ai_translator) as Arc<dyn LocalTranslator>
         );
@@ -419,7 +420,7 @@ impl ShellApp {
         let mut ai_state_rx = services.ai_translator.subscribe();
 
         let cached_auth_state = auth_rx.borrow_and_update().clone();
-        let cached_entitlements = entitlements_rx.borrow_and_update().clone();
+        let cached_entitlements = *entitlements_rx.borrow_and_update();
         let cached_downloads = downloads_rx.borrow_and_update().clone();
         let cached_updater_phase = updater_rx.borrow_and_update().clone();
         let cached_ai_state = ai_state_rx.borrow_and_update().clone();
@@ -1164,7 +1165,7 @@ impl ShellApp {
             self.updater_gen = self.updater_gen.wrapping_add(1).max(1);
         }
         if self.entitlements_rx.has_changed().unwrap_or(false) {
-            self.cached_entitlements = self.entitlements_rx.borrow_and_update().clone();
+            self.cached_entitlements = *self.entitlements_rx.borrow_and_update();
             self.entitlements_gen = self.entitlements_gen.wrapping_add(1).max(1);
         }
         if self.downloads_rx.has_changed().unwrap_or(false) {

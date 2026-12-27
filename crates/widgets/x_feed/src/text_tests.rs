@@ -71,10 +71,10 @@ fn display_parts_effective_media_and_rich_spans_work_cleanly() {
         is_self_thread: false,
         is_backfill: false,
         stage: 0,
-        reference: Some(XPostReference::Repost(XRepostedPost {
+        reference: Some(Box::new(XPostReference::Repost(XRepostedPost {
             content: make_content(15, 3, "Original body", vec![]),
             quote: Some(quoted),
-        })),
+        }))),
     };
     let parts = post_display_parts(&repost);
     assert!(parts.is_repost);

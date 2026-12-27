@@ -8,12 +8,13 @@ use smol_str::SmolStr;
 use crate::{
     calendar::{
         CalendarCompileError, CalendarCoverage, CalendarSourceTier, CompiledMarketCalendar,
-        DayOverride, DayOverrideKind, LocalizedLabel, MAX_COMPILED_WINDOWS, MAX_LOOKAHEAD_DAYS,
-        MAX_MARKETS, MarketCalendarDocument, MarketCalendarEntry, MarketCalendarState, MarketGroup,
+        DayOverride, DayOverrideKind, MAX_COMPILED_WINDOWS, MAX_LOOKAHEAD_DAYS, MAX_MARKETS,
+        MarketCalendarDocument, MarketCalendarEntry, MarketCalendarState, MarketGroup,
         MarketSessionKind, PINNED_EVAL_INLINE_CAP, PinnedMarketEvalVec, SessionWindow,
         WeeklySchedule, fallback_default_calendar, format_countdown_seconds, format_local_hhmm,
         format_utc_clock, market_name_i18n_key, test_default_calendar,
     },
+    domains::LocalizedLabel,
     memory::InMemoryKytrixHub,
     ports::MarketCalendarSource,
 };
@@ -148,8 +149,13 @@ fn formatting_helpers_match_contract() {
         format_utc_clock(ts("2026-07-15T14:05:09Z")).as_str(),
         "UTC 14:05:09"
     );
+    assert_eq!(
+        format_utc_clock(ts("1969-12-31T23:59:59Z")).as_str(),
+        "UTC 23:59:59"
+    );
     assert_eq!(format_local_hhmm(9, 30).as_str(), "09:30");
     assert_eq!(format_local_hhmm(23, 59).as_str(), "23:59");
+    assert_eq!(format_local_hhmm(99, 99).as_str(), "23:59");
     assert_eq!(format_countdown_seconds(0).as_str(), "< 1m");
     assert_eq!(format_countdown_seconds(59).as_str(), "< 1m");
     assert_eq!(format_countdown_seconds(60).as_str(), "1m");
@@ -162,9 +168,14 @@ fn formatting_helpers_match_contract() {
 }
 
 #[test]
-fn fallback_and_test_calendars_cover_13_markets_and_coverage_bounds() {
+fn fallback_and_test_calendars_cover_13_markets_and_cache_arc_instances() {
     let fallback = fallback_default_calendar();
+    let fallback_2 = fallback_default_calendar();
+    assert!(Arc::ptr_eq(&fallback, &fallback_2));
+
     let test_cal = test_default_calendar();
+    let test_cal_2 = test_default_calendar();
+    assert!(Arc::ptr_eq(&test_cal, &test_cal_2));
 
     assert_eq!(fallback.revision(), 0);
     assert_eq!(fallback.generated_at_ms(), 0);
@@ -183,10 +194,15 @@ fn fallback_and_test_calendars_cover_13_markets_and_coverage_bounds() {
         assert_eq!(fallback.market_index(mic), Some(idx));
     }
     assert_eq!(test_cal.market_index("UNKNOWN"), None);
+    assert_eq!(test_cal.market_index("TOO_LONG_MARKET_MIC_CODE"), None);
     assert_eq!(test_cal.markets()[1].mic.as_str(), "XNAS");
     assert_eq!(test_cal.markets()[1].group, MarketGroup::Americas);
 
     let now_summer = ts("2026-07-15T14:30:00Z");
+    assert!(test_cal.try_evaluate_market(0, now_summer).is_some());
+    assert!(test_cal.try_evaluate_market(13, now_summer).is_none());
+    assert!(test_cal.override_reason(u16::MAX).is_none());
+
     let mut snaps = Vec::new();
     fallback.evaluate_all_into(now_summer, &mut snaps);
     assert_eq!(snaps.len(), 13);
@@ -212,14 +228,38 @@ fn fallback_and_test_calendars_cover_13_markets_and_coverage_bounds() {
         assert_eq!(xnas_snap.next_status, xnys_snap.next_status);
         assert_eq!(xnas_snap.next_transition_ts, xnys_snap.next_transition_ts);
         assert_eq!(xnas_snap.override_kind, xnys_snap.override_kind);
-        assert_eq!(xnas_snap.override_reason, xnys_snap.override_reason);
+        assert_eq!(
+            xnas_snap
+                .override_idx
+                .and_then(|idx| test_cal.override_reason(idx)),
+            xnys_snap
+                .override_idx
+                .and_then(|idx| test_cal.override_reason(idx))
+        );
     }
+
+    let mlk = test_cal.evaluate_market(0, ts("2026-01-19T15:00:00Z"));
+    let mlk_reason = mlk
+        .override_idx
+        .and_then(|idx| test_cal.override_reason(idx))
+        .expect("MLK day must resolve override reason");
+    assert_eq!(mlk_reason.pick(false), "Martin Luther King Jr. Day");
+    assert_eq!(mlk_reason.pick(true), "马丁路德金纪念日");
 
     test_cal.evaluate_all_into(ts("2024-12-30T12:00:00Z"), &mut snaps);
     assert!(snaps.iter().all(|s| s.is_estimated));
 
     test_cal.evaluate_all_into(ts("2029-01-02T12:00:00Z"), &mut snaps);
     assert!(snaps.iter().all(|s| s.is_estimated));
+
+    let leap_day = test_cal.evaluate_market(0, ts("2028-02-29T15:00:00Z"));
+    assert_eq!(leap_day.status, MarketSessionKind::Open);
+    assert_eq!(leap_day.local_hour, 10);
+    assert!(!leap_day.is_estimated);
+
+    let pre_epoch = test_cal.evaluate_market(0, ts("1969-12-31T15:00:00Z"));
+    assert_eq!(pre_epoch.status, MarketSessionKind::Open);
+    assert!(pre_epoch.is_estimated);
 }
 
 #[test]
@@ -469,7 +509,7 @@ fn europe_asia_cme_and_fx_schedules() {
 }
 
 #[test]
-fn dst_spring_forward_and_fall_back_transitions() {
+fn dst_spring_forward_and_fall_back_transitions_are_exact_and_minimal() {
     let cal = test_default_calendar();
     let xnys = cal.market_index("XNYS").unwrap();
 
@@ -516,6 +556,29 @@ fn dst_spring_forward_and_fall_back_transitions() {
         Some(ts("2026-11-01T05:30:00Z").as_second())
     );
 
+    let edt_pre_before_fold_revert = dst_cal.evaluate_market(0, ts("2026-11-01T05:45:00Z"));
+    assert_eq!(edt_pre_before_fold_revert.status, MarketSessionKind::Pre);
+    assert_eq!(
+        edt_pre_before_fold_revert.next_status,
+        Some(MarketSessionKind::Overnight)
+    );
+    assert_eq!(
+        edt_pre_before_fold_revert.next_transition_ts,
+        Some(ts("2026-11-01T06:00:00Z").as_second())
+    );
+    assert_eq!(
+        dst_cal
+            .evaluate_market(0, ts("2026-11-01T05:59:59Z"))
+            .status,
+        MarketSessionKind::Pre
+    );
+    assert_eq!(
+        dst_cal
+            .evaluate_market(0, ts("2026-11-01T06:00:00Z"))
+            .status,
+        MarketSessionKind::Overnight
+    );
+
     let est_fold = dst_cal.evaluate_market(0, ts("2026-11-01T06:15:00Z"));
     assert_eq!(est_fold.status, MarketSessionKind::Overnight);
     assert_eq!(
@@ -558,10 +621,136 @@ fn dst_spring_forward_and_fall_back_transitions() {
         before_gap.next_transition_ts,
         Some(ts("2026-03-08T08:00:00Z").as_second())
     );
+
+    let spring_gap_change_entry = MarketCalendarEntry {
+        mic: SmolStr::new_static("GAPCHG"),
+        group: MarketGroup::Americas,
+        timezone: SmolStr::new_static("America/New_York"),
+        schedule: WeeklySchedule {
+            sun: vec![
+                SessionWindow {
+                    kind: MarketSessionKind::Overnight,
+                    start_min: 60,
+                    end_min: 135,
+                },
+                SessionWindow {
+                    kind: MarketSessionKind::Pre,
+                    start_min: 135,
+                    end_min: 240,
+                },
+            ],
+            ..empty_schedule()
+        },
+        overrides: Vec::new(),
+    };
+    let gap_chg_cal =
+        CompiledMarketCalendar::compile(1, sample_doc(vec![spring_gap_change_entry])).unwrap();
+    let gap_chg = gap_chg_cal.evaluate_market(0, ts("2026-03-08T06:30:00Z"));
+    assert_eq!(gap_chg.status, MarketSessionKind::Overnight);
+    assert_eq!(gap_chg.next_status, Some(MarketSessionKind::Pre));
+    assert_eq!(
+        gap_chg.next_transition_ts,
+        Some(ts("2026-03-08T07:00:00Z").as_second())
+    );
+    assert_eq!(
+        gap_chg_cal
+            .evaluate_market(0, ts("2026-03-08T06:59:59Z"))
+            .status,
+        MarketSessionKind::Overnight
+    );
+    assert_eq!(
+        gap_chg_cal
+            .evaluate_market(0, ts("2026-03-08T07:00:00Z"))
+            .status,
+        MarketSessionKind::Pre
+    );
+
+    let spring_open_at_gap = MarketCalendarEntry {
+        mic: SmolStr::new_static("GAPOPEN"),
+        group: MarketGroup::Americas,
+        timezone: SmolStr::new_static("America/New_York"),
+        schedule: WeeklySchedule {
+            sun: vec![SessionWindow {
+                kind: MarketSessionKind::Open,
+                start_min: 135,
+                end_min: 240,
+            }],
+            ..empty_schedule()
+        },
+        overrides: Vec::new(),
+    };
+    let gap_open_cal =
+        CompiledMarketCalendar::compile(1, sample_doc(vec![spring_open_at_gap])).unwrap();
+    let closed_before_gap = gap_open_cal.evaluate_market(0, ts("2026-03-08T06:30:00Z"));
+    assert_eq!(closed_before_gap.status, MarketSessionKind::Closed);
+    assert_eq!(closed_before_gap.next_status, Some(MarketSessionKind::Open));
+    assert_eq!(
+        closed_before_gap.next_transition_ts,
+        Some(ts("2026-03-08T07:00:00Z").as_second())
+    );
+
+    let lord_howe_entry = MarketCalendarEntry {
+        mic: SmolStr::new_static("LHITEST"),
+        group: MarketGroup::AsiaPacific,
+        timezone: SmolStr::new_static("Australia/Lord_Howe"),
+        schedule: WeeklySchedule {
+            sun: vec![
+                SessionWindow {
+                    kind: MarketSessionKind::Pre,
+                    start_min: 60,
+                    end_min: 105,
+                },
+                SessionWindow {
+                    kind: MarketSessionKind::Open,
+                    start_min: 105,
+                    end_min: 240,
+                },
+            ],
+            ..empty_schedule()
+        },
+        overrides: Vec::new(),
+    };
+    let lhi_cal = CompiledMarketCalendar::compile(1, sample_doc(vec![lord_howe_entry])).unwrap();
+    let lhi_before_fold = lhi_cal.evaluate_market(0, ts("2026-04-04T14:50:00Z"));
+    assert_eq!(lhi_before_fold.status, MarketSessionKind::Open);
+    assert_eq!(
+        lhi_before_fold.next_transition_ts,
+        Some(ts("2026-04-04T15:00:00Z").as_second())
+    );
+    assert_eq!(lhi_before_fold.next_status, Some(MarketSessionKind::Pre));
+
+    let havana_midnight_dst = MarketCalendarEntry {
+        mic: SmolStr::new_static("HAVANA"),
+        group: MarketGroup::Americas,
+        timezone: SmolStr::new_static("America/Havana"),
+        schedule: WeeklySchedule {
+            sat: vec![SessionWindow {
+                kind: MarketSessionKind::Open,
+                start_min: 1380,
+                end_min: 1440,
+            }],
+            sun: vec![SessionWindow {
+                kind: MarketSessionKind::Pre,
+                start_min: 30,
+                end_min: 120,
+            }],
+            ..empty_schedule()
+        },
+        overrides: Vec::new(),
+    };
+    let hav_cal =
+        CompiledMarketCalendar::compile(1, sample_doc(vec![havana_midnight_dst])).unwrap();
+    let hav_snap = hav_cal.evaluate_market(0, ts("2026-03-08T04:30:00Z"));
+    assert_eq!(hav_snap.status, MarketSessionKind::Open);
+    assert_eq!(hav_snap.next_status, Some(MarketSessionKind::Pre));
+    assert_eq!(
+        hav_snap.next_transition_ts,
+        Some(ts("2026-03-08T05:00:00Z").as_second())
+    );
 }
 
 #[test]
-fn pinned_evaluation_and_lookahead_edge_cases() {
+fn pinned_evaluation_indices_and_lookahead_edge_cases() {
     assert_eq!(PINNED_EVAL_INLINE_CAP, 5);
     let cal = test_default_calendar();
     let mut out: PinnedMarketEvalVec = PinnedMarketEvalVec::new();
@@ -591,6 +780,15 @@ fn pinned_evaluation_and_lookahead_edge_cases() {
     assert_eq!(out[3].status, MarketSessionKind::Open);
     assert_eq!(min_ts, Some(ts("2026-07-15T15:30:00Z").as_second()));
 
+    let mut idx_out = PinnedMarketEvalVec::new();
+    let idx_min_ts = cal.evaluate_pinned_indices_into(
+        &[999, 0, 2, 7, 12],
+        ts("2026-07-15T14:30:00Z"),
+        &mut idx_out,
+    );
+    assert_eq!(idx_min_ts, min_ts);
+    assert_eq!(idx_out, out);
+
     let pinned_5 = vec![
         SmolStr::new_static("XNYS"),
         SmolStr::new_static("XLON"),
@@ -608,7 +806,7 @@ fn pinned_evaluation_and_lookahead_edge_cases() {
     let full_24_7 = MarketCalendarEntry {
         mic: SmolStr::new_static("ALLOPEN"),
         group: MarketGroup::DerivativesFx,
-        timezone: SmolStr::new_static("UTC"),
+        timezone: SmolStr::new_static("America/New_York"),
         schedule: WeeklySchedule {
             mon: vec![SessionWindow {
                 kind: MarketSessionKind::Open,
@@ -651,19 +849,19 @@ fn pinned_evaluation_and_lookahead_edge_cases() {
     let all_closed = MarketCalendarEntry {
         mic: SmolStr::new_static("ALLCLOSED"),
         schedule: empty_schedule(),
-        ..sample_entry("ALLCLOSED", "UTC")
+        ..sample_entry("ALLCLOSED", "America/New_York")
     };
     let edge_cal =
         CompiledMarketCalendar::compile(1, sample_doc(vec![full_24_7, all_closed])).unwrap();
     assert_eq!(
         edge_cal
-            .evaluate_market(0, ts("2026-07-15T12:00:00Z"))
+            .evaluate_market(0, ts("2026-03-01T12:00:00Z"))
             .next_transition_ts,
         None
     );
     assert_eq!(
         edge_cal
-            .evaluate_market(1, ts("2026-07-15T12:00:00Z"))
+            .evaluate_market(1, ts("2026-03-01T12:00:00Z"))
             .next_transition_ts,
         None
     );
@@ -674,6 +872,10 @@ fn pinned_evaluation_and_lookahead_edge_cases() {
             ts("2026-07-15T12:00:00Z"),
             &mut edge_out,
         ),
+        None
+    );
+    assert_eq!(
+        edge_cal.evaluate_pinned_indices_into(&[0], ts("2026-07-15T12:00:00Z"), &mut edge_out),
         None
     );
 
@@ -725,6 +927,15 @@ fn compile_rejects_all_invalid_document_variants() {
         CompiledMarketCalendar::compile(1, bad_cov_fmt).unwrap_err(),
         CalendarCompileError::InvalidCoverageDate {
             value: SmolStr::new_static("2026/12/31"),
+        }
+    );
+
+    let mut bad_cov_non_digit = sample_doc(vec![sample_entry("XNYS", "UTC")]);
+    bad_cov_non_digit.coverage.from = SmolStr::new_static("202a-01-01");
+    assert_eq!(
+        CompiledMarketCalendar::compile(1, bad_cov_non_digit).unwrap_err(),
+        CalendarCompileError::InvalidCoverageDate {
+            value: SmolStr::new_static("202a-01-01"),
         }
     );
 
@@ -957,6 +1168,38 @@ fn in_memory_kytrix_hub_market_calendar_source_contract() {
     assert_eq!(hub.current().generation, 10);
 }
 
+#[test]
+fn in_memory_kytrix_hub_concurrent_set_market_calendar_is_strictly_monotonic() {
+    let hub = Arc::new(InMemoryKytrixHub::new());
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let h = Arc::clone(&hub);
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..25usize {
+                let cal = Arc::new(
+                    CompiledMarketCalendar::compile(
+                        (worker * 25 + iter + 2) as u64,
+                        sample_doc(vec![sample_entry("XNYS", "UTC")]),
+                    )
+                    .unwrap(),
+                );
+                h.set_market_calendar(MarketCalendarState {
+                    calendar: cal,
+                    generation: 0,
+                    source_tier: CalendarSourceTier::RemoteFresh,
+                    syncing: false,
+                    last_synced_at_ms: None,
+                    last_error: None,
+                });
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(hub.current().generation, 101);
+}
+
 fn arb_day_windows() -> impl Strategy<Value = Vec<SessionWindow>> {
     prop::collection::vec((0u8..5, 0u16..24, 1u16..6), 0..5).prop_map(|raw| {
         let mut out: Vec<SessionWindow> = Vec::new();
@@ -985,9 +1228,37 @@ fn arb_day_windows() -> impl Strategy<Value = Vec<SessionWindow>> {
     })
 }
 
+fn arb_fine_dst_windows() -> impl Strategy<Value = Vec<SessionWindow>> {
+    prop::collection::vec((0u8..5, 0u16..18, 1u16..10), 1..6).prop_map(|raw| {
+        let mut out: Vec<SessionWindow> = Vec::new();
+        let mut cursor = 0u16;
+        for (kind_idx, gap_steps, dur_steps) in raw {
+            let start = cursor.saturating_add(gap_steps * 15);
+            if start >= 1440 {
+                break;
+            }
+            let end = (start + dur_steps * 15).min(1440);
+            let kind = match kind_idx {
+                0 => MarketSessionKind::Pre,
+                1 => MarketSessionKind::Open,
+                2 => MarketSessionKind::Lunch,
+                3 => MarketSessionKind::Post,
+                _ => MarketSessionKind::Overnight,
+            };
+            out.push(SessionWindow {
+                kind,
+                start_min: start,
+                end_min: end,
+            });
+            cursor = end;
+        }
+        out
+    })
+}
+
 proptest! {
     #[test]
-    fn canonical_calendar_transition_boundary_invariant(
+    fn canonical_calendar_transition_boundary_and_minimality_invariant(
         market_idx in 0usize..13,
         ts_sec in 1_735_689_600i64..1_861_920_000i64,
     ) {
@@ -996,6 +1267,9 @@ proptest! {
         let snap = cal.evaluate_market(market_idx, now);
         if let Some(next_ts) = snap.next_transition_ts {
             prop_assert!(next_ts > ts_sec);
+            let before_next =
+                cal.evaluate_market(market_idx, Timestamp::from_second(next_ts - 1).unwrap());
+            prop_assert_eq!(before_next.status, snap.status);
             let at_next = cal.evaluate_market(market_idx, Timestamp::from_second(next_ts).unwrap());
             prop_assert_ne!(at_next.status, snap.status);
             prop_assert_eq!(snap.next_status, Some(at_next.status));
@@ -1004,8 +1278,8 @@ proptest! {
     }
 
     #[test]
-    fn arbitrary_schedule_and_dst_transition_boundary_invariant(
-        tz_idx in 0usize..4,
+    fn arbitrary_schedule_and_dst_transition_boundary_and_minimality_invariant(
+        tz_idx in 0usize..5,
         mon in arb_day_windows(),
         tue in arb_day_windows(),
         wed in arb_day_windows(),
@@ -1018,7 +1292,8 @@ proptest! {
         let tz = match tz_idx {
             0 => "America/New_York",
             1 => "Europe/London",
-            2 => "Asia/Tokyo",
+            2 => "Australia/Sydney",
+            3 => "Australia/Lord_Howe",
             _ => "UTC",
         };
         let mut entry = sample_entry("SYNTH", tz);
@@ -1037,10 +1312,58 @@ proptest! {
         if let Some(next_ts) = snap.next_transition_ts {
             prop_assert!(next_ts > ts_sec);
             prop_assert!(next_ts - ts_sec <= i64::from(MAX_LOOKAHEAD_DAYS + 1) * 86_400);
+            let before_next =
+                cal.evaluate_market(0, Timestamp::from_second(next_ts - 1).unwrap());
+            prop_assert_eq!(before_next.status, snap.status);
             let at_next = cal.evaluate_market(0, Timestamp::from_second(next_ts).unwrap());
             prop_assert_ne!(at_next.status, snap.status);
             prop_assert_eq!(snap.next_status, Some(at_next.status));
             prop_assert_eq!(snap.seconds_until_next, Some((next_ts - ts_sec) as u64));
+        }
+    }
+
+    #[test]
+    fn dst_window_fine_schedule_minimality_invariant(
+        case_idx in 0usize..7,
+        day_wins in arb_fine_dst_windows(),
+        offset_min in -240i64..240i64,
+    ) {
+        let (tz, anchor_iso) = match case_idx {
+            0 => ("America/New_York", "2026-03-08T07:00:00Z"),
+            1 => ("America/New_York", "2026-11-01T06:00:00Z"),
+            2 => ("Australia/Sydney", "2026-04-04T16:00:00Z"),
+            3 => ("Australia/Sydney", "2026-10-03T16:00:00Z"),
+            4 => ("Australia/Lord_Howe", "2026-04-04T15:00:00Z"),
+            5 => ("America/Havana", "2026-03-08T05:00:00Z"),
+            _ => ("America/Santiago", "2026-04-05T03:00:00Z"),
+        };
+        let mut entry = sample_entry("DSTPRO", tz);
+        entry.schedule = WeeklySchedule {
+            mon: day_wins.clone(),
+            tue: day_wins.clone(),
+            wed: day_wins.clone(),
+            thu: day_wins.clone(),
+            fri: day_wins.clone(),
+            sat: day_wins.clone(),
+            sun: day_wins,
+        };
+        let cal = CompiledMarketCalendar::compile(1, sample_doc(vec![entry])).unwrap();
+        let ts_sec = ts(anchor_iso).as_second() + offset_min * 60;
+        let now = Timestamp::from_second(ts_sec).unwrap();
+        let snap = cal.evaluate_market(0, now);
+        if let Some(next_ts) = snap.next_transition_ts {
+            prop_assert!(next_ts > ts_sec);
+            let at_next = cal.evaluate_market(0, Timestamp::from_second(next_ts).unwrap());
+            prop_assert_ne!(at_next.status, snap.status);
+            prop_assert_eq!(snap.next_status, Some(at_next.status));
+            let mut probe = ts_sec + 60;
+            while probe < next_ts {
+                let st = cal.evaluate_market(0, Timestamp::from_second(probe).unwrap()).status;
+                prop_assert_eq!(st, snap.status, "missed earlier transition at {} (reported {})", probe, next_ts);
+                probe += 60;
+            }
+            let just_before = cal.evaluate_market(0, Timestamp::from_second(next_ts - 1).unwrap());
+            prop_assert_eq!(just_before.status, snap.status);
         }
     }
 }

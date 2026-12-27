@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 use ahash::AHashMap;
 use config::schema::{DataTimeZone, NetworkSettings};
 use data_core::{
-    decimal::Decimal, download::LocalTranslator, error::LocalizedError, time::UnixMillis,
+    decimal::Decimal, error::LocalizedError, time::UnixMillis, translation::LocalTranslator,
 };
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
@@ -13,7 +13,7 @@ use market_model::{
         PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
         PredictionEventsQuery,
     },
-    venue::{CapabilityId, VenueId, venues_supporting},
+    venue::{CapabilityId, VenueId, venues_supporting_mask},
 };
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
@@ -2324,14 +2324,14 @@ fn snapshot_venue_states(
 }
 
 pub fn prediction_venues(capability: InstrumentCapabilitySpec) -> Vec<VenueId> {
-    let supported = venues_supporting(CapabilityId::PredictionEvents);
+    let supported = venues_supporting_mask(CapabilityId::PredictionEvents);
     let mut venues = Vec::with_capacity(supported.len());
     for venue in [VenueId::Polymarket, VenueId::Kalshi, VenueId::Hyperliquid] {
-        if supported.contains(&venue) && capability.accepts_venue(venue) {
+        if supported.contains(venue) && capability.accepts_venue(venue) {
             venues.push(venue);
         }
     }
-    for venue in supported {
+    for venue in supported.iter() {
         if !venues.contains(&venue) && capability.accepts_venue(venue) {
             venues.push(venue);
         }

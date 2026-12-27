@@ -11,10 +11,9 @@ bytes.workspace = true
 config.workspace = true
 data_core.workspace = true
 http.workspace = true
-log.workspace = true
 market_model.workspace = true
 parking_lot.workspace = true
-smol_str = { workspace = true, features = ["serde"] }
+smol_str.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 transport.workspace = true
@@ -26,6 +25,10 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 proptest.workspace = true
 yawc = { workspace = true, features = ["reqwest"] }
+
+[[bench]]
+name = "perf_gate"
+harness = false
 
 [lints]
 workspace = true

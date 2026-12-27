@@ -4,8 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahash::AHashSet;
+use data_core::time::UnixMillis;
 use jiff::Timestamp;
 use kytrix_client::{
+    auth::{dpop::DpopKey, loopback::parse_callback_request},
     publish::{
         envelope::{CALENDAR_ARTIFACT_PATH, open_signed_envelope},
         keyring::PublishKeyring,
@@ -14,12 +17,16 @@ use kytrix_client::{
         codec::{decode_server_frame_with, encode_client_frame_into, encode_server_frame_into},
         schema as wire,
     },
-    ws::codec::{
-        decode_economic_calendar, decode_economic_calendar_detail, decode_fear_and_greed,
-        decode_session_state, decode_wallet_transfer, decode_x_selections, decode_x_user_profile,
+    ws::{
+        codec::{DecodedPushEvent, decode_server_frame_model},
+        protocol::SubscriptionTopic,
+        replay_cache::ReplayCache,
     },
 };
-use kytrix_model::calendar::{CompiledMarketCalendar, MarketCalendarDocument, PinnedMarketEvalVec};
+use kytrix_model::{
+    calendar::{CompiledMarketCalendar, MarketCalendarDocument, PinnedMarketEvalVec},
+    domains::{FiniteF64, MarketIndexQuote, NewsEvent, NewsItem, NewsKind},
+};
 use smol_str::SmolStr;
 
 struct PerfMetric {
@@ -120,7 +127,7 @@ impl PerfSuite {
     }
 
     fn to_json(&self) -> String {
-        let mut out = String::with_capacity(2048);
+        let mut out = String::with_capacity(4096);
         out.push_str("{\"os\":\"");
         push_json_escaped(&mut out, self.os);
         out.push_str("\",\"arch\":\"");
@@ -666,9 +673,85 @@ fn make_wire_session_state_6_identities() -> wire::SessionState {
     }
 }
 
+fn make_wire_news_snapshot_50() -> wire::NewsEvent {
+    let kinds = [
+        wire::NewsKind::General,
+        wire::NewsKind::Crypto,
+        wire::NewsKind::Political,
+    ];
+    let items = (0..50usize)
+        .map(|i| wire::NewsItem {
+            id: format!("tg-news-{i:04}"),
+            kind: kinds[i % kinds.len()],
+            channel: Some("macro_wire".to_owned()),
+            title: Some(format!("Breaking Macro Update #{i}")),
+            content: format!(
+                "Central bank liquidity update #{i}: treasury yields adjusted following release."
+            ),
+            url: Some(format!("https://t.me/macro_wire/{}", 10_000 + i)),
+            published_at_ms: 1_750_000_000_000 + (i as i64) * 1_000,
+        })
+        .collect();
+    wire::NewsEvent::Snapshot(items)
+}
+
+fn make_wire_x_feed_repost_quote() -> wire::XFeedEvent {
+    let make_content = |post_id: u64, user_id: u64| wire::XPostContent {
+        post_id,
+        timestamp_ms: 1_750_000_000_000,
+        x_user_id: user_id,
+        text_segments: vec![
+            wire::XTextSegment {
+                text: "Liquidity flow commentary with chart ".to_owned(),
+                url: None,
+            },
+            wire::XTextSegment {
+                text: "example.com/chart".to_owned(),
+                url: Some("https://example.com/chart".to_owned()),
+            },
+        ],
+        media: vec![wire::XMedia::Image {
+            image_url: format!("https://pbs.twimg.com/media/{post_id}.jpg"),
+            width: 1920,
+            height: 1080,
+        }],
+    };
+    let make_profile = |id: u64, handle: &str| wire::XUserProfile {
+        x_user_id: id,
+        username: handle.to_owned(),
+        display_name: format!("{handle} display"),
+        avatar_url: format!("https://pbs.twimg.com/profile_images/{id}/avatar.jpg"),
+        verified: true,
+        revision: 4,
+        description: "Macro & crypto commentary".to_owned(),
+        followers_count: 250_000,
+        following_count: 300,
+        protected: false,
+    };
+    wire::XFeedEvent::Post {
+        post: wire::XPost {
+            content: make_content(300, 1001),
+            edit_root_id: 300,
+            is_self_thread: true,
+            is_backfill: false,
+            stage: 2,
+            reference: Some(wire::XPostReference::Repost(wire::XRepostedPost {
+                content: make_content(200, 1002),
+                quote: Some(make_content(100, 1003)),
+            })),
+        },
+        profiles: vec![
+            make_profile(1001, "macro_desk"),
+            make_profile(1002, "rates_watch"),
+            make_profile(1003, "fx_flows"),
+        ],
+    }
+}
+
 fn main() {
     PerfSuite::spin_warmup_cpu();
     let mut suite = PerfSuite::new();
+    let now_secs = 1_750_000_000i64;
 
     let client_frame = wire::ClientFrame {
         id: 42,
@@ -711,6 +794,18 @@ fn main() {
             black_box(decoded);
         },
     );
+    suite.measure_batched_us(
+        "kytrix_wire_decode_x_posts_batch_50_model_us",
+        32,
+        32,
+        200.0,
+        || {
+            let decoded =
+                decode_server_frame_model(black_box(&x_posts_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
+        },
+    );
 
     let etf_frame =
         wire::ServerFrame::Push(wire::PushEvent::CryptoEtf(make_wire_crypto_etf_full()));
@@ -725,6 +820,17 @@ fn main() {
             black_box(decoded);
         },
     );
+    suite.measure_batched_us(
+        "kytrix_wire_decode_crypto_etf_full_model_us",
+        32,
+        32,
+        500.0,
+        || {
+            let decoded =
+                decode_server_frame_model(black_box(&etf_bytes), &mut dec_buf, now_secs).unwrap();
+            black_box(decoded);
+        },
+    );
 
     let cal_4k_frame =
         wire::ServerFrame::Push(wire::PushEvent::EconomicCalendar(make_wire_calendar_4k()));
@@ -735,12 +841,10 @@ fn main() {
         24,
         7_000.0,
         || {
-            let decoded = decode_server_frame_with(black_box(&cal_4k_bytes), &mut dec_buf).unwrap();
-            let wire::ServerFrame::Push(wire::PushEvent::EconomicCalendar(snap)) = decoded else {
-                panic!("expected calendar snapshot");
-            };
-            let model = decode_economic_calendar(snap).unwrap();
-            black_box(model);
+            let decoded =
+                decode_server_frame_model(black_box(&cal_4k_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
         },
     );
 
@@ -758,16 +862,9 @@ fn main() {
         50.0,
         || {
             let decoded =
-                decode_server_frame_with(black_box(&cal_detail_bytes), &mut dec_buf).unwrap();
-            let wire::ServerFrame::Response {
-                result: Ok(wire::ResponsePayload::EconomicCalendarDetail(detail)),
-                ..
-            } = decoded
-            else {
-                panic!("expected calendar detail");
-            };
-            let model = decode_economic_calendar_detail(detail).unwrap();
-            black_box(model);
+                decode_server_frame_model(black_box(&cal_detail_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
         },
     );
 
@@ -787,12 +884,9 @@ fn main() {
         2_000.0,
         || {
             let decoded =
-                decode_server_frame_with(black_box(&fng_dual_bytes), &mut dec_buf).unwrap();
-            let wire::ServerFrame::Push(wire::PushEvent::FearAndGreed(snap)) = decoded else {
-                panic!("expected fear and greed snapshot");
-            };
-            let model = decode_fear_and_greed(snap).unwrap();
-            black_box(model);
+                decode_server_frame_model(black_box(&fng_dual_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
         },
     );
 
@@ -807,7 +901,8 @@ fn main() {
         350.0,
         || {
             let decoded =
-                decode_server_frame_with(black_box(&catalog_256_bytes), &mut dec_buf).unwrap();
+                decode_server_frame_model(black_box(&catalog_256_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
             black_box(decoded);
         },
     );
@@ -824,6 +919,18 @@ fn main() {
         || {
             let decoded =
                 decode_server_frame_with(black_box(&intraday_240_bytes), &mut dec_buf).unwrap();
+            black_box(decoded);
+        },
+    );
+    suite.measure_batched_us(
+        "kytrix_wire_decode_market_index_intraday_240_model_us",
+        64,
+        48,
+        60.0,
+        || {
+            let decoded =
+                decode_server_frame_model(black_box(&intraday_240_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
             black_box(decoded);
         },
     );
@@ -854,6 +961,8 @@ fn main() {
         &keyring,
     )
     .unwrap();
+    let baseline_doc = opened_cal.payload.clone();
+    let baseline_rev = opened_cal.revision;
     let compiled_cal = CompiledMarketCalendar::compile(opened_cal.revision, opened_cal.payload)
         .expect("baseline calendar compiles");
     let eval_now = Timestamp::from_second(1_797_782_400).unwrap();
@@ -935,12 +1044,9 @@ fn main() {
         8.0,
         || {
             let decoded =
-                decode_server_frame_with(black_box(&wallet_eth_bytes), &mut dec_buf).unwrap();
-            let wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(wt)) = decoded else {
-                panic!("expected eth wallet transfer");
-            };
-            let model = decode_wallet_transfer(wt).unwrap();
-            black_box(model);
+                decode_server_frame_model(black_box(&wallet_eth_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
         },
     );
 
@@ -968,12 +1074,9 @@ fn main() {
         8.0,
         || {
             let decoded =
-                decode_server_frame_with(black_box(&wallet_sol_bytes), &mut dec_buf).unwrap();
-            let wire::ServerFrame::Push(wire::PushEvent::WalletTransfer(wt)) = decoded else {
-                panic!("expected sol wallet transfer");
-            };
-            let model = decode_wallet_transfer(wt).unwrap();
-            black_box(model);
+                decode_server_frame_model(black_box(&wallet_sol_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
         },
     );
 
@@ -986,12 +1089,9 @@ fn main() {
         15.0,
         || {
             let decoded =
-                decode_server_frame_with(black_box(&session_6_bytes), &mut dec_buf).unwrap();
-            let wire::ServerFrame::SessionState(ss) = decoded else {
-                panic!("expected session state");
-            };
-            let model = decode_session_state(ss).unwrap();
-            black_box(model);
+                decode_server_frame_model(black_box(&session_6_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
         },
     );
 
@@ -1036,17 +1136,13 @@ fn main() {
         48,
         25.0,
         || {
-            let decoded =
-                decode_server_frame_with(black_box(&resolved_profile_bytes), &mut dec_buf).unwrap();
-            let wire::ServerFrame::Response {
-                result: Ok(wire::ResponsePayload::XResolvedProfile(profile)),
-                ..
-            } = decoded
-            else {
-                panic!("expected resolved x profile");
-            };
-            let model = decode_x_user_profile(profile).unwrap();
-            black_box(model);
+            let decoded = decode_server_frame_model(
+                black_box(&resolved_profile_bytes),
+                &mut dec_buf,
+                now_secs,
+            )
+            .unwrap();
+            black_box(decoded);
         },
     );
 
@@ -1087,17 +1183,177 @@ fn main() {
         32,
         250.0,
         || {
+            let decoded = decode_server_frame_model(
+                black_box(&x_selections_200_bytes),
+                &mut dec_buf,
+                now_secs,
+            )
+            .unwrap();
+            black_box(decoded);
+        },
+    );
+
+    let quote_frame =
+        wire::ServerFrame::Push(wire::PushEvent::MarketIndexQuote(wire::MarketIndexQuote {
+            code: "SPX".to_owned(),
+            last_price: 5_980.25,
+            open_price: 5_960.0,
+            high_price: 5_992.5,
+            low_price: 5_951.75,
+            prev_close_price: 5_958.5,
+            change_pct: 0.365,
+            is_trading: true,
+            timestamp_ms: 1_750_000_002_000,
+        }));
+    let quote_bytes = encode_server_frame_into(&quote_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_market_index_quote_us",
+        128,
+        64,
+        5.0,
+        || {
             let decoded =
-                decode_server_frame_with(black_box(&x_selections_200_bytes), &mut dec_buf).unwrap();
-            let wire::ServerFrame::Response {
-                result: Ok(wire::ResponsePayload::XSelections(sels)),
-                ..
-            } = decoded
-            else {
-                panic!("expected x selections");
-            };
-            let model = decode_x_selections(sels).unwrap();
-            black_box(model);
+                decode_server_frame_model(black_box(&quote_bytes), &mut dec_buf, now_secs).unwrap();
+            black_box(decoded);
+        },
+    );
+
+    let news_50_frame =
+        wire::ServerFrame::Push(wire::PushEvent::News(make_wire_news_snapshot_50()));
+    let news_50_bytes = encode_server_frame_into(&news_50_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_news_snapshot_50_us",
+        32,
+        32,
+        120.0,
+        || {
+            let decoded =
+                decode_server_frame_model(black_box(&news_50_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
+        },
+    );
+
+    let x_feed_repost_frame =
+        wire::ServerFrame::Push(wire::PushEvent::XFeed(make_wire_x_feed_repost_quote()));
+    let x_feed_repost_bytes = encode_server_frame_into(&x_feed_repost_frame, &mut prep_buf);
+    suite.measure_batched_us(
+        "kytrix_wire_decode_x_feed_post_repost_quote_us",
+        64,
+        48,
+        40.0,
+        || {
+            let decoded =
+                decode_server_frame_model(black_box(&x_feed_repost_bytes), &mut dec_buf, now_secs)
+                    .unwrap();
+            black_box(decoded);
+        },
+    );
+
+    let model_news_50 = NewsEvent::Snapshot(
+        (0..50usize)
+            .map(|i| NewsItem {
+                id: SmolStr::new(format!("news-{i:04}")),
+                kind: NewsKind::Crypto,
+                channel: Some(SmolStr::new_static("macro_wire")),
+                title: Some(SmolStr::new(format!("Headline #{i}"))),
+                content: SmolStr::new(format!("Detailed news payload body for entry #{i}")),
+                url: Some(SmolStr::new(format!("https://t.me/macro_wire/{i}"))),
+                published_at_ms: UnixMillis::new(1_750_000_000_000 + (i as i64) * 1_000).unwrap(),
+            })
+            .collect(),
+    );
+    let mut news_cache = ReplayCache::new();
+    suite.measure_batched_us(
+        "kytrix_replay_cache_news_snapshot_50_us",
+        64,
+        48,
+        15.0,
+        || {
+            news_cache.apply_news(black_box(&model_news_50));
+            black_box(news_cache.replay_news());
+        },
+    );
+
+    let quote_burst_256: Vec<DecodedPushEvent> = (0..256usize)
+        .map(|i| {
+            DecodedPushEvent::MarketIndexQuote(MarketIndexQuote {
+                code: SmolStr::new(format!("IDX{i:03}")),
+                last_price: FiniteF64::new(1000.0 + i as f64).unwrap(),
+                open_price: FiniteF64::new(995.0 + i as f64).unwrap(),
+                high_price: FiniteF64::new(1010.0 + i as f64).unwrap(),
+                low_price: FiniteF64::new(990.0 + i as f64).unwrap(),
+                prev_close_price: FiniteF64::new(998.0 + i as f64).unwrap(),
+                change_pct: FiniteF64::new(0.2).unwrap(),
+                is_trading: true,
+                timestamp_ms: UnixMillis::new(1_750_000_000_000 + i as i64).unwrap(),
+            })
+        })
+        .collect();
+    let active_128: AHashSet<SubscriptionTopic> = (0..128usize)
+        .map(|i| SubscriptionTopic::MarketIndex(SmolStr::new(format!("IDX{i:03}"))))
+        .collect();
+    let mut quote_cache = ReplayCache::new();
+    suite.measure_batched_us(
+        "kytrix_replay_cache_quote_burst_256_us",
+        32,
+        32,
+        80.0,
+        || {
+            for ev in &quote_burst_256 {
+                quote_cache.apply_push(black_box(ev));
+            }
+            quote_cache.retain_topics(black_box(&active_128));
+            black_box(quote_cache.market_index_quotes_len());
+        },
+    );
+
+    let dpop_key = DpopKey::generate();
+    suite.measure_batched_us("kytrix_auth_dpop_sign_proof_us", 32, 32, 200.0, || {
+        let proof = dpop_key.sign_proof(
+            black_box("POST"),
+            black_box("https://api.kytrix.xyz/v1/account/dashboard-handoff?foo=1#bar"),
+            black_box(Some("access_token_sample_for_dpop_ath_benchmark")),
+            black_box(Some("server_nonce_0123456789abcdef")),
+            black_box(now_secs),
+        );
+        black_box(proof);
+    });
+
+    let cb_code = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk01234A";
+    let cb_state = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFQ";
+    let cb_host = "127.0.0.1:45678";
+    let cb_request = format!(
+        "GET /oauth/callback?code={cb_code}&state={cb_state} HTTP/1.1\r\nHost: {cb_host}\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+    );
+    suite.measure_batched_us(
+        "kytrix_auth_parse_loopback_callback_us",
+        128,
+        64,
+        5.0,
+        || {
+            let parsed = parse_callback_request(
+                black_box(cb_request.as_bytes()),
+                black_box(cb_host),
+                black_box(cb_state),
+            )
+            .unwrap();
+            black_box(parsed);
+        },
+    );
+
+    suite.measure_batched_us(
+        "kytrix_publish_compile_calendar_baseline_us",
+        16,
+        32,
+        500.0,
+        || {
+            let compiled = CompiledMarketCalendar::compile(
+                black_box(baseline_rev),
+                black_box(baseline_doc.clone()),
+            )
+            .unwrap();
+            black_box(compiled);
         },
     );
 

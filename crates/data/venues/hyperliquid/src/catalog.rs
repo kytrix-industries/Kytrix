@@ -1,7 +1,9 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use ahash::{AHashMap, AHashSet};
-use data_core::{decimal::Decimal, time::UnixMillis};
+use data_core::{
+    decimal::Decimal,
+    time::{UnixMillis, ymd_to_epoch_days},
+};
+use futures::future::try_join_all;
 use market_model::{
     error::MarketError,
     instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
@@ -34,11 +36,15 @@ pub(crate) struct CatalogIndex {
 }
 
 impl CatalogIndex {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.coin_to_listing.is_empty()
+    }
+
     pub(crate) fn resolve_wire_coin(&self, listing: &ListingKey) -> Result<SmolStr, MarketError> {
         if let Some(coin) = self.listing_to_coin.get(listing) {
             return Ok(coin.clone());
         }
-        fallback_wire_coin(listing).ok_or_else(|| MarketError::ListingNotFound(listing.clone()))
+        fallback_wire_coin(listing).ok_or_else(|| MarketError::listing_not_found(listing.clone()))
     }
 
     pub(crate) fn resolve_listing_for_coin(
@@ -119,35 +125,33 @@ pub(crate) async fn fetch_full_catalog(
     ctx: &VenueContext,
     cancel: &CancellationToken,
 ) -> Result<(LoadedCatalog, CatalogIndex), MarketError> {
-    let core_perp_meta: WirePerpMeta = client
-        .post_info(ctx, &InfoTypeReq { kind: "meta" }, WEIGHT_HEAVY, cancel)
-        .await?;
-    let spot_meta: WireSpotMeta = client
-        .post_info(ctx, &InfoTypeReq { kind: "spotMeta" }, WEIGHT_HEAVY, cancel)
-        .await?;
-    let perp_dexs: Vec<Option<WirePerpDex>> = client
-        .post_info(ctx, &InfoTypeReq { kind: "perpDexs" }, WEIGHT_HEAVY, cancel)
-        .await?;
-    let outcome_meta: WireOutcomeMeta = client
-        .post_info(
+    let (core_perp_meta, spot_meta, perp_dexs, outcome_meta, outcome_templates): (
+        WirePerpMeta,
+        WireSpotMeta,
+        Vec<Option<WirePerpDex>>,
+        WireOutcomeMeta,
+        WireOutcomeTemplates,
+    ) = tokio::try_join!(
+        client.post_info(ctx, &InfoTypeReq { kind: "meta" }, WEIGHT_HEAVY, cancel),
+        client.post_info(ctx, &InfoTypeReq { kind: "spotMeta" }, WEIGHT_HEAVY, cancel),
+        client.post_info(ctx, &InfoTypeReq { kind: "perpDexs" }, WEIGHT_HEAVY, cancel),
+        client.post_info(
             ctx,
             &InfoTypeReq {
                 kind: "outcomeMeta",
             },
             WEIGHT_HEAVY,
             cancel,
-        )
-        .await?;
-    let outcome_templates: WireOutcomeTemplates = client
-        .post_info(
+        ),
+        client.post_info(
             ctx,
             &InfoTypeReq {
                 kind: "outcomeTemplates",
             },
             WEIGHT_HEAVY,
             cancel,
-        )
-        .await?;
+        ),
+    )?;
 
     let mut dex_names: Vec<SmolStr> = Vec::with_capacity(HYPERLIQUID_MAX_PERP_DEXS);
     let mut seen_dexes: AHashSet<SmolStr> = AHashSet::with_capacity(HYPERLIQUID_MAX_PERP_DEXS);
@@ -160,8 +164,7 @@ pub(crate) async fn fetch_full_catalog(
         }
     }
 
-    let mut dex_metas: Vec<(SmolStr, WirePerpMeta)> = Vec::with_capacity(dex_names.len());
-    for dex in dex_names {
+    let dex_futs = dex_names.into_iter().map(|dex| async move {
         let meta: WirePerpMeta = client
             .post_info(
                 ctx,
@@ -173,8 +176,9 @@ pub(crate) async fn fetch_full_catalog(
                 cancel,
             )
             .await?;
-        dex_metas.push((dex, meta));
-    }
+        Ok::<_, MarketError>((dex, meta))
+    });
+    let dex_metas = try_join_all(dex_futs).await?;
 
     Ok(build_catalog_from_wire(
         core_perp_meta,
@@ -185,16 +189,26 @@ pub(crate) async fn fetch_full_catalog(
     ))
 }
 
-fn build_catalog_from_wire(
+pub(crate) fn build_catalog_from_wire(
     core_perp_meta: WirePerpMeta,
     spot_meta: WireSpotMeta,
     dex_metas: Vec<(SmolStr, WirePerpMeta)>,
     outcome_meta: WireOutcomeMeta,
     outcome_templates: WireOutcomeTemplates,
 ) -> (LoadedCatalog, CatalogIndex) {
+    let est_listings = spot_meta.universe.len()
+        + core_perp_meta.universe.len()
+        + dex_metas
+            .iter()
+            .map(|(_, m)| m.universe.len())
+            .sum::<usize>()
+        + outcome_meta.outcomes.len().saturating_mul(2);
     let mut scopes = Vec::with_capacity(2 + dex_metas.len());
-    let mut listings = Vec::new();
-    let mut index = CatalogIndex::default();
+    let mut listings = Vec::with_capacity(est_listings);
+    let mut index = CatalogIndex {
+        listing_to_coin: AHashMap::with_capacity(est_listings),
+        coin_to_listing: AHashMap::with_capacity(est_listings.saturating_mul(2)),
+    };
 
     let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
     scopes.push(ScopeDescriptor {
@@ -321,18 +335,15 @@ fn populate_spot_catalog(
         let at_coin = format_smolstr!("@{}", pair.index);
         index.coin_to_listing.entry(at_coin).or_insert(key.clone());
 
-        listings.push(ListingInfo {
+        listings.push(ListingInfo::new(
             key,
             instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: pair.name.clone(),
-            price_tick: decimal_step(8u32.saturating_sub(base.sz_decimals)),
-            qty_step: decimal_step(base.sz_decimals),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: HL_SPOT_CAPS,
-        });
+            pair.name.clone(),
+            decimal_step(8u32.saturating_sub(base.sz_decimals)),
+            decimal_step(base.sz_decimals),
+            QuantityKind::BaseUnits,
+            HL_SPOT_CAPS,
+        ));
     }
 }
 
@@ -355,26 +366,25 @@ fn populate_perp_catalog(
         } else {
             ListingStatus::Trading
         };
-        listings.push(ListingInfo {
-            key,
-            instrument,
-            status,
-            description: None,
-            native_symbol: wire_coin,
-            price_tick: decimal_step(6u32.saturating_sub(asset.sz_decimals)),
-            qty_step: decimal_step(asset.sz_decimals),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities,
-        });
+        listings.push(
+            ListingInfo::new(
+                key,
+                instrument,
+                wire_coin,
+                decimal_step(6u32.saturating_sub(asset.sz_decimals)),
+                decimal_step(asset.sz_decimals),
+                QuantityKind::BaseUnits,
+                capabilities,
+            )
+            .with_status(status),
+        );
     }
 }
 
 pub(crate) fn normalize_perp_coin(raw_name: &str, dex: Option<&str>) -> (SmolStr, SmolStr) {
     match dex {
         Some(d) => {
-            let prefix = format_smolstr!("{d}:");
-            if let Some(stripped) = raw_name.strip_prefix(prefix.as_str()) {
+            if let Some(stripped) = raw_name.strip_prefix(d).and_then(|s| s.strip_prefix(':')) {
                 (SmolStr::new(stripped), SmolStr::new(raw_name))
             } else {
                 (SmolStr::new(raw_name), format_smolstr!("{d}:{raw_name}"))
@@ -518,28 +528,41 @@ pub(crate) fn extract_end_time(kv: &AHashMap<&str, &str>) -> Option<UnixMillis> 
         .and_then(|raw| parse_compact_utc(raw))
 }
 
+fn parse_two_digits(b0: u8, b1: u8) -> u8 {
+    (b0 - b'0') * 10 + (b1 - b'0')
+}
+
 pub(crate) fn parse_compact_utc(raw: &str) -> Option<UnixMillis> {
     let bytes = raw.as_bytes();
-    if bytes.len() != 13 || bytes[8] != b'-' {
+    if bytes.len() != 13
+        || bytes[8] != b'-'
+        || !bytes[0..8].iter().all(u8::is_ascii_digit)
+        || !bytes[9..13].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
-    let y: i64 = raw[0..4].parse().ok()?;
-    let m: u32 = raw[4..6].parse().ok()?;
-    let d: u32 = raw[6..8].parse().ok()?;
-    let hh: u32 = raw[9..11].parse().ok()?;
-    let mm: u32 = raw[11..13].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh >= 24 || mm >= 60 {
+    let y = i32::from(bytes[0] - b'0') * 1000
+        + i32::from(bytes[1] - b'0') * 100
+        + i32::from(bytes[2] - b'0') * 10
+        + i32::from(bytes[3] - b'0');
+    let m = parse_two_digits(bytes[4], bytes[5]);
+    let d = parse_two_digits(bytes[6], bytes[7]);
+    let hh = parse_two_digits(bytes[9], bytes[10]);
+    let mm = parse_two_digits(bytes[11], bytes[12]);
+    if hh >= 24 || mm >= 60 {
         return None;
     }
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = y_adj.div_euclid(400);
-    let yoe = y_adj - era * 400;
-    let m_adj = if m > 2 { m - 3 } else { m + 9 } as i64;
-    let doy = (153 * m_adj + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hh as i64 * 3_600 + mm as i64 * 60;
+    let days = ymd_to_epoch_days(y, m, d)?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hh) * 3_600 + i64::from(mm) * 60)?;
     UnixMillis::from_secs(secs)
+}
+
+pub(crate) fn encode_outcome_leg_id(outcome_id: u64, side_idx: usize) -> Option<u64> {
+    outcome_id
+        .checked_mul(10)
+        .and_then(|v| v.checked_add(side_idx as u64))
 }
 
 fn populate_outcome_listings(
@@ -558,7 +581,9 @@ fn populate_outcome_listings(
         .unwrap_or_else(|| SmolStr::new_static("USDC"));
     let labels = outcome_side_labels(outcome, &kv);
     for (side_idx, side_label) in labels.into_iter().enumerate() {
-        let encoding = outcome.outcome * 10 + side_idx as u64;
+        let Some(encoding) = encode_outcome_leg_id(outcome.outcome, side_idx) else {
+            continue;
+        };
         let wire_coin = format_smolstr!("#{encoding}");
         let primary = format_smolstr!("{title} ({side_label})");
         let disambiguator =
@@ -572,26 +597,20 @@ fn populate_outcome_listings(
         let key = instrument.listing_key(route.clone());
         index.listing_to_coin.insert(key.clone(), wire_coin.clone());
         index.coin_to_listing.insert(wire_coin.clone(), key.clone());
-        listings.push(ListingInfo {
+        listings.push(ListingInfo::new(
             key,
             instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: wire_coin,
-            price_tick: Decimal::new(1, 4),
-            qty_step: Decimal::new(1, 2),
-            contract_size: None,
-            quantity_kind: QuantityKind::OutcomeShares,
-            capabilities: HL_OUTCOME_CAPS,
-        });
+            wire_coin,
+            Decimal::new(1, 4),
+            Decimal::new(1, 2),
+            QuantityKind::OutcomeShares,
+            HL_OUTCOME_CAPS,
+        ));
     }
 }
 
 pub(crate) fn now_millis() -> UnixMillis {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock after unix epoch");
-    UnixMillis::new(dur.as_millis() as i64).expect("unix millis fits i64")
+    UnixMillis::now()
 }
 
 pub(crate) fn decimal_step(decimals: u32) -> Decimal {
@@ -600,6 +619,7 @@ pub(crate) fn decimal_step(decimals: u32) -> Decimal {
 
 pub(crate) fn convert_l2_levels(raw: &[WireL2Level], limit: usize) -> Vec<OrderBookLevel> {
     raw.iter()
+        .filter(|lvl| lvl.px.0 > Decimal::ZERO && lvl.sz.0 > Decimal::ZERO)
         .take(limit)
         .map(|lvl| OrderBookLevel {
             price: lvl.px.0,

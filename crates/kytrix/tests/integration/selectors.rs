@@ -6,7 +6,7 @@ use aws_lc_rs::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use config::schema::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute};
-use data_core::{decimal::parse_decimal, download::LocalTranslator, time::UnixMillis};
+use data_core::{decimal::parse_decimal, time::UnixMillis, translation::LocalTranslator};
 use i18n::locale::Locale;
 use jiff::Timestamp;
 use kytrix::{
@@ -18,7 +18,7 @@ use market_model::{
     error::VenueLoadState,
     instrument::{
         ContractDate, Instrument, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
-        ListingStatus, OptionKind, QuantityKind,
+        OptionKind, QuantityKind,
     },
     prediction::{
         PredictionCategory, PredictionEventCard, PredictionEventRef, PredictionEventsPage,
@@ -487,90 +487,73 @@ fn normalized_instrument_selector_and_tab_header_end_to_end_all_venues() {
             InstrumentKind::Perpetual,
         ),
         make_listing(okx_spot.clone(), "ETH-USDT", "ETH", InstrumentKind::Spot),
-        ListingInfo {
-            key: okx_inverse_inst.listing_key(okx_swap.clone()),
-            instrument: okx_inverse_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC-USD-SWAP"),
-            price_tick: parse_decimal("0.1").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: Some(parse_decimal("100").expect("dec")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: perp_caps(),
-        },
-        ListingInfo {
-            key: okx_future_inst.listing_key(okx_swap.clone()),
-            instrument: okx_future_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC-USDT-261225"),
-            price_tick: parse_decimal("0.1").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: Some(parse_decimal("1").expect("dec")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: perp_caps(),
-        },
-        ListingInfo {
-            key: okx_option_inst.listing_key(okx_swap.clone()),
-            instrument: okx_option_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC-USD-261225-100000-C"),
-            price_tick: parse_decimal("0.1").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: Some(parse_decimal("1").expect("dec")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: spot_caps(),
-        },
-        ListingInfo {
-            key: hl_spot_inst.listing_key(hl_spot.clone()),
-            instrument: hl_spot_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("@107"),
-            price_tick: parse_decimal("0.01").expect("dec"),
-            qty_step: parse_decimal("0.01").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: spot_caps(),
-        },
-        ListingInfo {
-            key: hl_perp_inst.listing_key(hl_perp.clone()),
-            instrument: hl_perp_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC"),
-            price_tick: parse_decimal("0.1").expect("dec"),
-            qty_step: parse_decimal("0.001").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: perp_caps(),
-        },
-        ListingInfo {
-            key: hl_out_inst.listing_key(hl_out.clone()),
-            instrument: hl_out_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("#291030"),
-            price_tick: parse_decimal("0.0001").expect("dec"),
-            qty_step: parse_decimal("0.01").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::OutcomeShares,
-            capabilities: spot_caps(),
-        },
-        ListingInfo {
-            key: lb_us_inst.listing_key(lb_us.clone()),
-            instrument: lb_us_inst,
-            status: ListingStatus::Trading,
-            description: Some(SmolStr::new_static("Apple Inc. - Common Stock")),
-            native_symbol: SmolStr::new_static("AAPL.US"),
-            price_tick: parse_decimal("0.01").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: spot_caps(),
-        },
+        ListingInfo::new(
+            okx_inverse_inst.listing_key(okx_swap.clone()),
+            okx_inverse_inst,
+            SmolStr::new_static("BTC-USD-SWAP"),
+            parse_decimal("0.1").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::Contracts,
+            perp_caps(),
+        )
+        .with_contract_size(Some(parse_decimal("100").expect("dec"))),
+        ListingInfo::new(
+            okx_future_inst.listing_key(okx_swap.clone()),
+            okx_future_inst,
+            SmolStr::new_static("BTC-USDT-261225"),
+            parse_decimal("0.1").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::Contracts,
+            perp_caps(),
+        )
+        .with_contract_size(Some(parse_decimal("1").expect("dec"))),
+        ListingInfo::new(
+            okx_option_inst.listing_key(okx_swap.clone()),
+            okx_option_inst,
+            SmolStr::new_static("BTC-USD-261225-100000-C"),
+            parse_decimal("0.1").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::Contracts,
+            spot_caps(),
+        )
+        .with_contract_size(Some(parse_decimal("1").expect("dec"))),
+        ListingInfo::new(
+            hl_spot_inst.listing_key(hl_spot.clone()),
+            hl_spot_inst,
+            SmolStr::new_static("@107"),
+            parse_decimal("0.01").expect("dec"),
+            parse_decimal("0.01").expect("dec"),
+            QuantityKind::BaseUnits,
+            spot_caps(),
+        ),
+        ListingInfo::new(
+            hl_perp_inst.listing_key(hl_perp.clone()),
+            hl_perp_inst,
+            SmolStr::new_static("BTC"),
+            parse_decimal("0.1").expect("dec"),
+            parse_decimal("0.001").expect("dec"),
+            QuantityKind::BaseUnits,
+            perp_caps(),
+        ),
+        ListingInfo::new(
+            hl_out_inst.listing_key(hl_out.clone()),
+            hl_out_inst,
+            SmolStr::new_static("#291030"),
+            parse_decimal("0.0001").expect("dec"),
+            parse_decimal("0.01").expect("dec"),
+            QuantityKind::OutcomeShares,
+            spot_caps(),
+        ),
+        ListingInfo::new(
+            lb_us_inst.listing_key(lb_us.clone()),
+            lb_us_inst,
+            SmolStr::new_static("AAPL.US"),
+            parse_decimal("0.01").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::BaseUnits,
+            spot_caps(),
+        )
+        .with_description(Some(SmolStr::new_static("Apple Inc. - Common Stock"))),
     ];
     for listing in &listings {
         assert_eq!(listing.key.symbol, listing.unified_symbol());
@@ -1146,114 +1129,92 @@ fn trading_selector_search_all_fields_five_badges_long_description_and_preload_p
     ];
 
     let listings = vec![
-        ListingInfo {
-            key: binance_perp_inst.listing_key(binance_perp.clone()),
-            instrument: binance_perp_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTCUSDT"),
-            price_tick: parse_decimal("0.1").expect("dec"),
-            qty_step: parse_decimal("0.001").expect("dec"),
-            contract_size: Some(parse_decimal("1").expect("dec")),
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: perp_caps(),
-        },
-        ListingInfo {
-            key: okx_spot_inst.listing_key(okx_spot.clone()),
-            instrument: okx_spot_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("ETH-USDT"),
-            price_tick: parse_decimal("0.01").expect("dec"),
-            qty_step: parse_decimal("0.001").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: spot_caps(),
-        },
-        ListingInfo {
-            key: okx_fut_inst.listing_key(okx_swap.clone()),
-            instrument: okx_fut_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC-USDT-261225"),
-            price_tick: parse_decimal("0.1").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: Some(parse_decimal("1").expect("dec")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: perp_caps(),
-        },
-        ListingInfo {
-            key: okx_opt_inst.listing_key(okx_swap.clone()),
-            instrument: okx_opt_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC-USD-261225-100000-C"),
-            price_tick: parse_decimal("0.1").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: Some(parse_decimal("1").expect("dec")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: spot_caps(),
-        },
-        ListingInfo {
-            key: hl_spot_disambig_inst.listing_key(hl_spot.clone()),
-            instrument: hl_spot_disambig_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("@107"),
-            price_tick: parse_decimal("0.01").expect("dec"),
-            qty_step: parse_decimal("0.01").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: spot_caps(),
-        },
-        ListingInfo {
-            key: hl_perp_kpepe_inst.listing_key(hl_perp.clone()),
-            instrument: hl_perp_kpepe_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("kPEPE"),
-            price_tick: parse_decimal("0.00001").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: perp_caps(),
-        },
-        ListingInfo {
-            key: hl_out_inst.listing_key(hl_out.clone()),
-            instrument: hl_out_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("#291030"),
-            price_tick: parse_decimal("0.0001").expect("dec"),
-            qty_step: parse_decimal("0.01").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::OutcomeShares,
-            capabilities: spot_caps(),
-        },
-        ListingInfo {
-            key: lb_aapl_inst.listing_key(lb_us.clone()),
-            instrument: lb_aapl_inst,
-            status: ListingStatus::Trading,
-            description: Some(SmolStr::new_static("Apple Inc. - Common Stock")),
-            native_symbol: SmolStr::new_static("AAPL.US"),
-            price_tick: parse_decimal("0.01").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: spot_caps(),
-        },
-        ListingInfo {
-            key: lb_brk_inst.listing_key(lb_us.clone()),
-            instrument: lb_brk_inst,
-            status: ListingStatus::Trading,
-            description: Some(SmolStr::new_static(long_company_desc)),
-            native_symbol: SmolStr::new_static("BRK.B.US"),
-            price_tick: parse_decimal("0.01").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: spot_caps(),
-        },
+        ListingInfo::new(
+            binance_perp_inst.listing_key(binance_perp.clone()),
+            binance_perp_inst,
+            SmolStr::new_static("BTCUSDT"),
+            parse_decimal("0.1").expect("dec"),
+            parse_decimal("0.001").expect("dec"),
+            QuantityKind::BaseUnits,
+            perp_caps(),
+        )
+        .with_contract_size(Some(parse_decimal("1").expect("dec"))),
+        ListingInfo::new(
+            okx_spot_inst.listing_key(okx_spot.clone()),
+            okx_spot_inst,
+            SmolStr::new_static("ETH-USDT"),
+            parse_decimal("0.01").expect("dec"),
+            parse_decimal("0.001").expect("dec"),
+            QuantityKind::BaseUnits,
+            spot_caps(),
+        ),
+        ListingInfo::new(
+            okx_fut_inst.listing_key(okx_swap.clone()),
+            okx_fut_inst,
+            SmolStr::new_static("BTC-USDT-261225"),
+            parse_decimal("0.1").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::Contracts,
+            perp_caps(),
+        )
+        .with_contract_size(Some(parse_decimal("1").expect("dec"))),
+        ListingInfo::new(
+            okx_opt_inst.listing_key(okx_swap.clone()),
+            okx_opt_inst,
+            SmolStr::new_static("BTC-USD-261225-100000-C"),
+            parse_decimal("0.1").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::Contracts,
+            spot_caps(),
+        )
+        .with_contract_size(Some(parse_decimal("1").expect("dec"))),
+        ListingInfo::new(
+            hl_spot_disambig_inst.listing_key(hl_spot.clone()),
+            hl_spot_disambig_inst,
+            SmolStr::new_static("@107"),
+            parse_decimal("0.01").expect("dec"),
+            parse_decimal("0.01").expect("dec"),
+            QuantityKind::BaseUnits,
+            spot_caps(),
+        ),
+        ListingInfo::new(
+            hl_perp_kpepe_inst.listing_key(hl_perp.clone()),
+            hl_perp_kpepe_inst,
+            SmolStr::new_static("kPEPE"),
+            parse_decimal("0.00001").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::BaseUnits,
+            perp_caps(),
+        ),
+        ListingInfo::new(
+            hl_out_inst.listing_key(hl_out.clone()),
+            hl_out_inst,
+            SmolStr::new_static("#291030"),
+            parse_decimal("0.0001").expect("dec"),
+            parse_decimal("0.01").expect("dec"),
+            QuantityKind::OutcomeShares,
+            spot_caps(),
+        ),
+        ListingInfo::new(
+            lb_aapl_inst.listing_key(lb_us.clone()),
+            lb_aapl_inst,
+            SmolStr::new_static("AAPL.US"),
+            parse_decimal("0.01").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::BaseUnits,
+            spot_caps(),
+        )
+        .with_description(Some(SmolStr::new_static("Apple Inc. - Common Stock"))),
+        ListingInfo::new(
+            lb_brk_inst.listing_key(lb_us.clone()),
+            lb_brk_inst,
+            SmolStr::new_static("BRK.B.US"),
+            parse_decimal("0.01").expect("dec"),
+            parse_decimal("1").expect("dec"),
+            QuantityKind::BaseUnits,
+            spot_caps(),
+        )
+        .with_description(Some(SmolStr::new_static(long_company_desc))),
     ];
     let scopes = vec![
         ScopeDescriptor {
@@ -1849,7 +1810,7 @@ fn prediction_selector_overlay_scrollbar_and_symmetric_gutter() {
         h.shell
             .selector_modal()
             .prediction()
-            .is_some_and(|p| p.cards().len() == 16)
+            .is_some_and(|p| p.cards().len() == 12)
     });
     for _ in 0..4 {
         h.step_ms(16.0);
@@ -2228,18 +2189,18 @@ fn trading_selector_stacked_longbridge_credentials_save_autoconnect_and_escape_l
             capabilities: spot_caps(),
             has_catalog: true,
         }],
-        vec![ListingInfo {
-            key: lb_aapl.listing_key(lb_us),
-            instrument: lb_aapl,
-            status: ListingStatus::Trading,
-            description: Some(SmolStr::new_static("Apple Inc.")),
-            native_symbol: SmolStr::new_static("AAPL.US"),
-            price_tick: parse_decimal("0.01").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: spot_caps(),
-        }],
+        vec![
+            ListingInfo::new(
+                lb_aapl.listing_key(lb_us),
+                lb_aapl,
+                SmolStr::new_static("AAPL.US"),
+                parse_decimal("0.01").expect("dec"),
+                parse_decimal("1").expect("dec"),
+                QuantityKind::BaseUnits,
+                spot_caps(),
+            )
+            .with_description(Some(SmolStr::new_static("Apple Inc."))),
+        ],
     );
 
     let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
@@ -2591,18 +2552,18 @@ fn stacked_longbridge_modal_blocks_escape_while_saving_restores_picker_focus_and
             capabilities: spot_caps(),
             has_catalog: true,
         }],
-        vec![ListingInfo {
-            key: lb_aapl.listing_key(lb_us),
-            instrument: lb_aapl,
-            status: ListingStatus::Trading,
-            description: Some(SmolStr::new_static("Apple Inc.")),
-            native_symbol: SmolStr::new_static("AAPL.US"),
-            price_tick: parse_decimal("0.01").expect("dec"),
-            qty_step: parse_decimal("1").expect("dec"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: spot_caps(),
-        }],
+        vec![
+            ListingInfo::new(
+                lb_aapl.listing_key(lb_us),
+                lb_aapl,
+                SmolStr::new_static("AAPL.US"),
+                parse_decimal("0.01").expect("dec"),
+                parse_decimal("1").expect("dec"),
+                QuantityKind::BaseUnits,
+                spot_caps(),
+            )
+            .with_description(Some(SmolStr::new_static("Apple Inc."))),
+        ],
     );
 
     let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));

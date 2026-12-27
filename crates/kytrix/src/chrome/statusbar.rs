@@ -20,6 +20,7 @@ use kytrix_model::{
         MarketCalendarState, MarketEvalSnapshot, MarketSessionKind, PinnedMarketEval,
         PinnedMarketEvalVec, format_utc_clock,
     },
+    domains::AsciiCode16,
     ports::MarketCalendarSource,
 };
 use market_model::{
@@ -78,12 +79,12 @@ struct LeftSlotStructureKey {
     theme: ThemeConfig,
     locale: Locale,
     calendar_gen: u64,
-    pinned_key: SmallVec<[usize; MAX_PINNED_MARKETS]>,
+    pinned_key: SmallVec<[u16; MAX_PINNED_MARKETS]>,
 }
 
 struct PinnedMarketItemNodes {
     item_node: NodeId,
-    mic: SmolStr,
+    mic: AsciiCode16,
     mic_node: NodeId,
     status_node: NodeId,
     last_status: MarketSessionKind,
@@ -750,7 +751,7 @@ impl StatusBar {
                 && n.dividers.iter().all(|&div| window.is_alive(div))
         });
 
-        let pinned_key: SmallVec<[usize; MAX_PINNED_MARKETS]> =
+        let pinned_key: SmallVec<[u16; MAX_PINNED_MARKETS]> =
             self.pinned_scratch.iter().map(|e| e.market_idx).collect();
         let structure = LeftSlotStructureKey {
             theme: theme.config,
@@ -826,8 +827,8 @@ impl StatusBar {
             }
             for (eval, item) in self.pinned_scratch.iter().zip(nodes.items.iter_mut()) {
                 if item.mic != eval.mic {
-                    let _ = window.set_text(item.mic_node, eval.mic.clone());
-                    item.mic = eval.mic.clone();
+                    let _ = window.set_text(item.mic_node, eval.mic.as_str());
+                    item.mic = eval.mic;
                 }
                 if eval.status != item.last_status {
                     let status_color = session_status_color(eval.status, theme);
@@ -1202,7 +1203,7 @@ impl StatusBar {
         self.left_nodes.as_ref().map_or_else(Vec::new, |n| {
             n.items
                 .iter()
-                .map(|i| (i.mic.clone(), i.item_node))
+                .map(|i| (SmolStr::new(i.mic.as_str()), i.item_node))
                 .collect()
         })
     }
@@ -1541,7 +1542,7 @@ fn mount_pinned_market_item(
         .with_wrap(TextWrap::NoWrap);
     let mic_node = ctx.mount_text_styled(
         item_node,
-        eval.mic.clone(),
+        SmolStr::new(eval.mic.as_str()),
         mic_style,
         LayoutStyle::default().flex_shrink(0.0),
     );
@@ -1561,7 +1562,7 @@ fn mount_pinned_market_item(
 
     PinnedMarketItemNodes {
         item_node,
-        mic: eval.mic.clone(),
+        mic: eval.mic,
         mic_node,
         status_node,
         last_status: eval.status,

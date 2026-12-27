@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 
-use data_core::time::UnixMillis;
+use data_core::{
+    address::WalletAddress,
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
 use kytrix_model::domains::{
     WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind,
 };
@@ -22,6 +26,21 @@ fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms).expect("ts")
 }
 
+fn eth_addr(raw: &str) -> WalletAddress {
+    WalletAddress::parse_evm_case_insensitive(raw).expect("eth addr")
+}
+
+fn sol_addr(raw: &str) -> WalletAddress {
+    WalletAddress::parse_solana(raw).expect("sol addr")
+}
+
+fn chain_addr(chain: WalletChain, raw: &str) -> WalletAddress {
+    match chain {
+        WalletChain::Ethereum => eth_addr(raw),
+        WalletChain::Solana => sol_addr(raw),
+    }
+}
+
 fn make_transfer(
     chain: WalletChain,
     event_id: &str,
@@ -36,9 +55,9 @@ fn make_transfer(
         chain,
         event_id: SmolStr::new(event_id),
         tx_hash: format_smolstr!("tx_{event_id}"),
-        from_address: from.map(SmolStr::new),
-        to_address: to.map(SmolStr::new),
-        amount: SmolStr::new(amount),
+        from_address: from.map(|a| chain_addr(chain, a)),
+        to_address: to.map(|a| chain_addr(chain, a)),
+        amount: parse_decimal(amount).expect("amount"),
         token_symbol: SmolStr::new(symbol),
         token_address: None,
         token_decimals: Some(6),
@@ -47,7 +66,7 @@ fn make_transfer(
             WalletChain::Solana => WalletAssetKind::Spl,
         },
         tx_kind: WalletTxKind::Transfer,
-        usd_value,
+        usd_value: usd_value.map(|v| Decimal::try_from(v).expect("usd")),
         timestamp_ms: ts(ts_ms),
     }
 }
@@ -107,7 +126,7 @@ fn incremental_window_summary_matches_clean_rebuild_and_evicts_tail() {
     let mut engine = WalletEngine::new();
     let watched_eth = "0x1111111111111111111111111111111111111111";
     let eth_sel = vec![WalletSelection {
-        address: SmolStr::new_static(watched_eth),
+        address: eth_addr(watched_eth),
         created_at_ms: ts(1_000),
     }];
     let cfg = CryptoWalletsConfig::default();
@@ -161,7 +180,7 @@ fn filters_direction_chain_dust_masks_and_alias_search() {
     let mut aliases = BTreeMap::new();
     aliases.insert(key, SmolStr::new_static("VaultAlpha"));
     let eth_sel = vec![WalletSelection {
-        address: SmolStr::new_static(watched),
+        address: eth_addr(watched),
         created_at_ms: ts(1_000),
     }];
     let mut cfg = CryptoWalletsConfig {
@@ -244,7 +263,7 @@ fn address_and_token_tables_stay_bounded_over_10k_unique_transfers_with_pinned_a
     let mut aliases = BTreeMap::new();
     aliases.insert(aliased_key.clone(), SmolStr::new_static("TreasuryPinned"));
     let eth_sel = vec![WalletSelection {
-        address: SmolStr::new_static(watched),
+        address: eth_addr(watched),
         created_at_ms: ts(1_000),
     }];
     let cfg = CryptoWalletsConfig {
@@ -333,7 +352,7 @@ fn address_and_token_tables_stay_bounded_over_10k_unique_transfers_with_pinned_a
 fn hydrate_transfers_matches_push_transfer_parity_and_truncates_to_cap() {
     let watched_eth = "0x1111111111111111111111111111111111111111";
     let eth_sel = vec![WalletSelection {
-        address: SmolStr::new_static(watched_eth),
+        address: eth_addr(watched_eth),
         created_at_ms: ts(1_000),
     }];
     let cfg = CryptoWalletsConfig::default();
@@ -389,11 +408,11 @@ fn localized_out_of_order_push_avoids_projection_rebuild_and_tracks_scale_max() 
     let watched_eth = "0x1111111111111111111111111111111111111111";
     let watched_sol = "So11111111111111111111111111111111111111112";
     let eth_sel = vec![WalletSelection {
-        address: SmolStr::new_static(watched_eth),
+        address: eth_addr(watched_eth),
         created_at_ms: ts(1_000),
     }];
     let sol_sel = vec![WalletSelection {
-        address: SmolStr::new_static(watched_sol),
+        address: sol_addr(watched_sol),
         created_at_ms: ts(1_000),
     }];
     let cfg = CryptoWalletsConfig::default();
@@ -480,9 +499,7 @@ fn raw_transfers_snapshot_round_trips_and_distinct_symbols_rev_tracks_changes() 
         Some(123.45),
         1_760_000_000_000,
     );
-    tx1.token_address = Some(SmolStr::new_static(
-        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
-    ));
+    tx1.token_address = Some(eth_addr("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"));
     engine.push_transfer(tx1.clone());
     let rev1 = engine.tokens().distinct_symbols_rev();
     assert_ne!(rev1, rev0);

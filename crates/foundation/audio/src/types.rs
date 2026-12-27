@@ -6,6 +6,7 @@ use smol_str::SmolStr;
 use crate::error::AudioError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum AudioPriority {
     Low = 0,
     Normal = 1,
@@ -78,10 +79,13 @@ impl Default for AudioPolicyConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayRequest {
+    pub stop_generation: u64,
+    pub gain: f32,
     pub preset_idx: u16,
     pub priority: AudioPriority,
-    pub gain: f32,
 }
+
+const _: () = assert!(std::mem::size_of::<PlayRequest>() == 16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioTelemetry {

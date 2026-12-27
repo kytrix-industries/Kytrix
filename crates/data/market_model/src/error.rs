@@ -7,19 +7,24 @@ use crate::{
     venue::{CapabilityId, VenueId, VenueRoute},
 };
 
+const _: () = assert!(std::mem::size_of::<MarketError>() <= 32);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnsupportedCapability {
+    pub route: VenueRoute,
+    pub capability: CapabilityId,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 pub enum MarketError {
     #[error("venue {0:?} is not loaded")]
     VenueNotLoaded(VenueId),
     #[error("credentials are required for venue {0:?}")]
     CredentialsRequired(VenueId),
-    #[error("capability {capability:?} is unsupported on route {route:?}")]
-    UnsupportedCapability {
-        route: VenueRoute,
-        capability: CapabilityId,
-    },
+    #[error("capability {:?} is unsupported on route {:?}", .0.capability, .0.route)]
+    UnsupportedCapability(Box<UnsupportedCapability>),
     #[error("listing not found: {0:?}")]
-    ListingNotFound(ListingKey),
+    ListingNotFound(Box<ListingKey>),
     #[error("no orderbook exists for this market")]
     NoOrderBook,
     #[error("rate limited by venue")]
@@ -39,6 +44,14 @@ pub enum MarketError {
 }
 
 impl MarketError {
+    pub fn unsupported_capability(route: VenueRoute, capability: CapabilityId) -> Self {
+        Self::UnsupportedCapability(Box::new(UnsupportedCapability { route, capability }))
+    }
+
+    pub fn listing_not_found(listing: ListingKey) -> Self {
+        Self::ListingNotFound(Box::new(listing))
+    }
+
     pub const fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -59,7 +72,7 @@ impl LocalizedError for MarketError {
             Self::CredentialsRequired(_) => {
                 "window.market_participants.credentials_required_message"
             }
-            Self::UnsupportedCapability { .. } => "error.market.unsupported_capability",
+            Self::UnsupportedCapability(_) => "error.market.unsupported_capability",
             Self::ListingNotFound(_) => "error.market.listing_not_found",
             Self::NoOrderBook => "error.market.no_order_book",
             Self::RateLimited => "error.market.rate_limited",

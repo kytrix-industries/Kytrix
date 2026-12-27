@@ -5,8 +5,8 @@ use i18n::{locale::Locale, translate::Translate};
 use i18n_locales::catalog::embedded;
 use kytrix_model::{
     domains::{
-        LocalizedLabel, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexQuote, MarketIndicesCatalog,
+        AsciiCode8, AsciiCode16, FiniteF64, LocalizedLabel, MarketIndexAssetClass,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog,
     },
     error::KytrixError,
     memory::InMemoryKytrixHub,
@@ -37,8 +37,8 @@ fn sample_catalog() -> MarketIndicesCatalog {
             },
             asset_class: MarketIndexAssetClass::EquityIndex,
             price_decimals: 2,
-            market_id: Some(SmolStr::new_static("XNYS")),
-            currency: Some(SmolStr::new_static("USD")),
+            market_id: Some(AsciiCode16::new_static("XNYS")),
+            currency: Some(AsciiCode8::new_static("USD")),
             featured: true,
         }],
     }
@@ -72,12 +72,12 @@ fn service_streams_catalog_quotes_gap_and_on_demand_countdown() {
     hub.state.write().market_indices_catalog = Ok(Some(sample_catalog()));
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("SPX"),
-        last_price: 5500.0,
-        open_price: 5490.0,
-        high_price: 5510.0,
-        low_price: 5480.0,
-        prev_close_price: 5485.0,
-        change_pct: 0.27,
+        last_price: FiniteF64::new(5500.0).expect("finite"),
+        open_price: FiniteF64::new(5490.0).expect("finite"),
+        high_price: FiniteF64::new(5510.0).expect("finite"),
+        low_price: FiniteF64::new(5480.0).expect("finite"),
+        prev_close_price: FiniteF64::new(5485.0).expect("finite"),
+        change_pct: FiniteF64::new(0.27).expect("finite"),
         is_trading: true,
         timestamp_ms: UnixMillis::new(1_700_000_000_000).expect("ts"),
     });
@@ -112,8 +112,8 @@ fn service_streams_catalog_quotes_gap_and_on_demand_countdown() {
             .any(|e| matches!(e, ServiceEvent::CalendarUpdated(_)))
     );
 
-    for prod in &hub.state.read().index_producers {
-        prod.mark_gap();
+    for sub in &hub.state.read().index_producers {
+        sub.producer.mark_gap();
     }
     rt.block_on(async {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -131,12 +131,12 @@ fn service_streams_catalog_quotes_gap_and_on_demand_countdown() {
     });
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("SPX"),
-        last_price: 5525.0,
-        open_price: 5490.0,
-        high_price: 5525.0,
-        low_price: 5480.0,
-        prev_close_price: 5485.0,
-        change_pct: 0.73,
+        last_price: FiniteF64::new(5525.0).expect("finite"),
+        open_price: FiniteF64::new(5490.0).expect("finite"),
+        high_price: FiniteF64::new(5525.0).expect("finite"),
+        low_price: FiniteF64::new(5480.0).expect("finite"),
+        prev_close_price: FiniteF64::new(5485.0).expect("finite"),
+        change_pct: FiniteF64::new(0.73).expect("finite"),
         is_trading: true,
         timestamp_ms: UnixMillis::new(1_700_000_010_000).expect("ts"),
     });
@@ -145,7 +145,7 @@ fn service_streams_catalog_quotes_gap_and_on_demand_countdown() {
     });
     service.drain_events(64, &mut events);
     assert!(events.iter().any(
-        |e| matches!(e, ServiceEvent::QuoteUpdate(q) if (q.last_price - 5525.0).abs() < 1e-6)
+        |e| matches!(e, ServiceEvent::QuoteUpdate(q) if (q.last_price.get() - 5525.0).abs() < 1e-6)
     ));
 
     assert!(!service.is_countdown_active());

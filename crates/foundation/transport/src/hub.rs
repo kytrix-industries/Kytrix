@@ -14,10 +14,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error::TransportError,
     http::{HttpClientPool, HttpExecutor},
+    pool::build_tls_config,
     probe::EndpointProber,
     proxy::router::{DefaultSystemProxy, ProxyRouter, ProxyTable, SystemProxyProvider},
     ws::WsClientPool,
 };
+
+const CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransportPolicy {
@@ -57,46 +60,44 @@ impl LifecycleBarrier {
         }
     }
 
-    pub fn child(self: &Arc<Self>) -> Arc<Self> {
-        Arc::new(Self {
-            cancel: self.cancel.child_token(),
-            active: AtomicUsize::new(0),
-            idle: Notify::new(),
-        })
-    }
-
     pub fn token(&self) -> CancellationToken {
         self.cancel.clone()
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+        (self.active.load(Ordering::Acquire) & CLOSED_BIT) != 0 || self.cancel.is_cancelled()
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.load(Ordering::Acquire)
+        self.active.load(Ordering::Acquire) & !CLOSED_BIT
     }
 
     pub fn begin(self: &Arc<Self>) -> Result<TransportPermit, TransportError> {
-        if self.cancel.is_cancelled() {
-            return Err(TransportError::Closed);
-        }
-        self.active.fetch_add(1, Ordering::AcqRel);
+        self.active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur & CLOSED_BIT != 0 {
+                    None
+                } else {
+                    Some(cur + 1)
+                }
+            })
+            .map_err(|_| TransportError::Closed)?;
         Ok(TransportPermit {
             barrier: Arc::clone(self),
         })
     }
 
     pub fn cancel(&self) {
+        self.active.fetch_or(CLOSED_BIT, Ordering::AcqRel);
         self.cancel.cancel();
     }
 
     pub async fn shutdown_and_wait(&self, timeout: Duration) -> bool {
-        self.cancel.cancel();
+        self.cancel();
         let wait_fut = async {
             loop {
                 let notified = self.idle.notified();
-                if self.active.load(Ordering::Acquire) == 0 {
+                if (self.active.load(Ordering::Acquire) & !CLOSED_BIT) == 0 {
                     return;
                 }
                 notified.await;
@@ -110,9 +111,15 @@ pub struct TransportPermit {
     barrier: Arc<LifecycleBarrier>,
 }
 
+impl TransportPermit {
+    pub(crate) fn cancel_token(&self) -> &CancellationToken {
+        &self.barrier.cancel
+    }
+}
+
 impl Drop for TransportPermit {
     fn drop(&mut self) {
-        if self.barrier.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if (self.barrier.active.fetch_sub(1, Ordering::AcqRel) & !CLOSED_BIT) == 1 {
             self.barrier.idle.notify_waiters();
         }
     }
@@ -147,13 +154,15 @@ impl TransportHub {
     }
 
     pub fn with_proxy_router(policy: TransportPolicy, router: Arc<ProxyRouter>) -> Self {
-        let http_pool = Arc::new(HttpClientPool::new(policy.clone()));
+        let h2_tls = build_tls_config(&policy, &[b"h2", b"http/1.1"]);
+        let http_pool = Arc::new(HttpClientPool::with_tls(policy.clone(), h2_tls.clone()));
         let ws_pool = Arc::new(WsClientPool::new(policy.clone()));
         let lifecycle = Arc::new(LifecycleBarrier::new());
-        let prober = Arc::new(EndpointProber::new(
+        let prober = Arc::new(EndpointProber::with_tls(
             policy.clone(),
             Arc::clone(&router),
             Arc::clone(&lifecycle),
+            h2_tls,
         ));
         Self {
             policy,
@@ -190,9 +199,10 @@ impl TransportHub {
     }
 
     pub fn evict_stale(&self) {
-        self.http_pool.evict_stale(&self.router);
-        self.ws_pool.evict_stale(&self.router);
-        self.prober.evict_stale(&self.router);
+        let current = self.router.snapshot();
+        self.http_pool.evict_stale_with_state(&current);
+        self.ws_pool.evict_stale_with_state(&current);
+        self.prober.evict_stale_with_state(&self.router, &current);
     }
 
     pub fn http(&self) -> HttpExecutor {

@@ -4,13 +4,14 @@ use std::sync::{
 };
 
 use ahash::{AHashMap, AHashSet};
+use arc_swap::ArcSwap;
 use data_core::{
     address::EvmAddress,
     download::BoxFuture,
     stream::{DataStream, StreamProducer, data_stream_channel},
     time::UnixMillis,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
 use tokio::sync::watch;
 
@@ -55,9 +56,27 @@ pub struct HyperliquidSubCounts {
     pub user_twap_slice_fills: HyperliquidChannelCount,
 }
 
-fn count_producers(list: &[StreamProducer<HyperliquidWalletUpdate>]) -> HyperliquidChannelCount {
+fn push_live_producer<T>(list: &mut Vec<StreamProducer<T>>, prod: StreamProducer<T>) {
+    list.retain(|p| !p.is_closed());
+    list.push(prod);
+}
+
+fn push_hl_producer(
+    list: &mut Vec<StreamProducer<HyperliquidWalletUpdate>>,
+    created: &mut usize,
+    prod: StreamProducer<HyperliquidWalletUpdate>,
+) {
+    list.retain(|p| !p.is_closed());
+    list.push(prod);
+    *created += 1;
+}
+
+fn count_producers(
+    list: &[StreamProducer<HyperliquidWalletUpdate>],
+    created: usize,
+) -> HyperliquidChannelCount {
     HyperliquidChannelCount {
-        created: list.len(),
+        created,
         active: list.iter().filter(|p| !p.is_closed()).count(),
     }
 }
@@ -123,19 +142,42 @@ pub struct InMemoryMarketState {
     pub hl_user_ledger_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
     pub hl_user_fundings_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
     pub hl_user_twap_slice_fills_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
+    hl_fast_ctx_created: usize,
+    hl_clearinghouse_created: usize,
+    hl_spot_created: usize,
+    hl_open_orders_created: usize,
+    hl_user_fills_created: usize,
+    hl_user_ledger_created: usize,
+    hl_user_fundings_created: usize,
+    hl_user_twap_slice_fills_created: usize,
 }
 
 impl InMemoryMarketState {
     pub fn hl_sub_counts(&self) -> HyperliquidSubCounts {
         HyperliquidSubCounts {
-            fast_ctx: count_producers(&self.hl_fast_ctx_producers),
-            clearinghouse: count_producers(&self.hl_clearinghouse_producers),
-            spot: count_producers(&self.hl_spot_producers),
-            open_orders: count_producers(&self.hl_open_orders_producers),
-            user_fills: count_producers(&self.hl_user_fills_producers),
-            user_ledger: count_producers(&self.hl_user_ledger_producers),
-            user_fundings: count_producers(&self.hl_user_fundings_producers),
-            user_twap_slice_fills: count_producers(&self.hl_user_twap_slice_fills_producers),
+            fast_ctx: count_producers(&self.hl_fast_ctx_producers, self.hl_fast_ctx_created),
+            clearinghouse: count_producers(
+                &self.hl_clearinghouse_producers,
+                self.hl_clearinghouse_created,
+            ),
+            spot: count_producers(&self.hl_spot_producers, self.hl_spot_created),
+            open_orders: count_producers(
+                &self.hl_open_orders_producers,
+                self.hl_open_orders_created,
+            ),
+            user_fills: count_producers(&self.hl_user_fills_producers, self.hl_user_fills_created),
+            user_ledger: count_producers(
+                &self.hl_user_ledger_producers,
+                self.hl_user_ledger_created,
+            ),
+            user_fundings: count_producers(
+                &self.hl_user_fundings_producers,
+                self.hl_user_fundings_created,
+            ),
+            user_twap_slice_fills: count_producers(
+                &self.hl_user_twap_slice_fills_producers,
+                self.hl_user_twap_slice_fills_created,
+            ),
         }
     }
 }
@@ -198,12 +240,21 @@ impl Default for InMemoryMarketState {
             hl_user_ledger_producers: Vec::new(),
             hl_user_fundings_producers: Vec::new(),
             hl_user_twap_slice_fills_producers: Vec::new(),
+            hl_fast_ctx_created: 0,
+            hl_clearinghouse_created: 0,
+            hl_spot_created: 0,
+            hl_open_orders_created: 0,
+            hl_user_fills_created: 0,
+            hl_user_ledger_created: 0,
+            hl_user_fundings_created: 0,
+            hl_user_twap_slice_fills_created: 0,
         }
     }
 }
 
 pub struct InMemoryMarketHub {
-    catalog: RwLock<Arc<CatalogSnapshot>>,
+    lifecycle_lock: Mutex<()>,
+    catalog: ArcSwap<CatalogSnapshot>,
     gen_tx: watch::Sender<u64>,
     states_tx: watch::Sender<Arc<[(VenueId, VenueLoadState)]>>,
     probe_idle_requests: AtomicUsize,
@@ -225,7 +276,8 @@ impl InMemoryMarketHub {
         let (gen_tx, _) = watch::channel(1u64);
         let (states_tx, _) = watch::channel(initial_states);
         Self {
-            catalog: RwLock::new(Arc::new(CatalogSnapshot::new(1, Vec::new(), Vec::new()))),
+            lifecycle_lock: Mutex::new(()),
+            catalog: ArcSwap::from_pointee(CatalogSnapshot::new(1, Vec::new(), Vec::new())),
             gen_tx,
             states_tx,
             probe_idle_requests: AtomicUsize::new(0),
@@ -234,14 +286,16 @@ impl InMemoryMarketHub {
     }
 
     pub fn set_catalog(&self, scopes: Vec<ScopeDescriptor>, listings: Vec<ListingInfo>) -> u64 {
-        let mut guard = self.catalog.write();
-        let next_gen = guard.generation() + 1;
-        *guard = Arc::new(CatalogSnapshot::new(next_gen, scopes, listings));
+        let _guard = self.lifecycle_lock.lock();
+        let cur = self.catalog.load();
+        let next_gen = cur.generation() + 1;
+        self.catalog
+            .store(Arc::new(CatalogSnapshot::new(next_gen, scopes, listings)));
         let _ = self.gen_tx.send_replace(next_gen);
         next_gen
     }
 
-    pub fn set_venue_state(&self, venue: VenueId, load_state: VenueLoadState) {
+    fn update_venue_state_locked(&self, venue: VenueId, load_state: VenueLoadState) {
         let mut st = self.state.write();
         st.venue_states.insert(venue, load_state);
         let snap: Arc<[(VenueId, VenueLoadState)]> = VenueId::ALL
@@ -257,6 +311,11 @@ impl InMemoryMarketHub {
             })
             .collect();
         let _ = self.states_tx.send_replace(snap);
+    }
+
+    pub fn set_venue_state(&self, venue: VenueId, load_state: VenueLoadState) {
+        let _guard = self.lifecycle_lock.lock();
+        self.update_venue_state_locked(venue, load_state);
     }
 
     pub fn set_venue_load_result(&self, venue: VenueId, result: Result<(), MarketError>) {
@@ -321,86 +380,88 @@ impl VenueDirectory for InMemoryMarketHub {
 
     fn load(&self, venue: VenueId) -> BoxFuture<'_, Result<(), MarketError>> {
         Box::pin(async move {
-            let (outcome, fixture) = {
+            let _guard = self.lifecycle_lock.lock();
+            let (outcome, fixture, needs_creds) = {
                 let mut st = self.state.write();
                 st.load_calls.push(venue);
                 (
                     st.load_outcomes.get(&venue).cloned(),
                     st.load_catalog_fixtures.get(&venue).cloned(),
+                    st.credentials_needed.get(&venue).copied().unwrap_or(false),
                 )
             };
-            match outcome {
-                Some(Err(err)) => {
-                    self.set_venue_state(venue, VenueLoadState::Failed(err.clone()));
-                    return Err(err);
-                }
-                None if self.needs_credentials(venue) => {
-                    return Err(MarketError::CredentialsRequired(venue));
-                }
-                _ => {}
+            if outcome.is_none() && needs_creds {
+                return Err(MarketError::CredentialsRequired(venue));
             }
-            {
-                let mut guard = self.catalog.write();
-                let next_gen = guard.generation() + 1;
-                let (scopes, listings) = match fixture {
-                    Some((fixture_scopes, fixture_listings)) => {
-                        let mut scopes: Vec<ScopeDescriptor> = guard
-                            .scopes()
-                            .iter()
-                            .filter(|s| s.route.venue != venue)
-                            .cloned()
-                            .collect();
-                        scopes.extend(fixture_scopes);
-                        let mut listings: Vec<ListingInfo> = guard
-                            .listings()
-                            .iter()
-                            .filter(|l| l.key.route.venue != venue)
-                            .cloned()
-                            .collect();
-                        listings.extend(fixture_listings);
-                        (scopes, listings)
-                    }
-                    None => (guard.scopes().to_vec(), guard.listings().to_vec()),
-                };
-                *guard = Arc::new(CatalogSnapshot::new(next_gen, scopes, listings));
-                let _ = self.gen_tx.send_replace(next_gen);
+            self.update_venue_state_locked(venue, VenueLoadState::Loading);
+            if let Some(Err(err)) = outcome {
+                self.update_venue_state_locked(venue, VenueLoadState::Failed(err.clone()));
+                return Err(err);
             }
-            self.set_venue_state(venue, VenueLoadState::Loaded);
+            let cur = self.catalog.load();
+            let next_gen = cur.generation() + 1;
+            let (scopes, listings) = match fixture {
+                Some((fixture_scopes, fixture_listings)) => {
+                    let mut scopes: Vec<ScopeDescriptor> = cur
+                        .scopes()
+                        .iter()
+                        .filter(|s| s.route.venue != venue)
+                        .cloned()
+                        .collect();
+                    scopes.extend(fixture_scopes);
+                    let mut listings: Vec<ListingInfo> = cur
+                        .listings()
+                        .iter()
+                        .filter(|l| l.key.route.venue != venue)
+                        .cloned()
+                        .collect();
+                    listings.extend(fixture_listings);
+                    (scopes, listings)
+                }
+                None => (cur.scopes().to_vec(), cur.listings().to_vec()),
+            };
+            self.catalog
+                .store(Arc::new(CatalogSnapshot::new(next_gen, scopes, listings)));
+            let _ = self.gen_tx.send_replace(next_gen);
+            self.update_venue_state_locked(venue, VenueLoadState::Loaded);
             Ok(())
         })
     }
 
     fn cancel_load(&self, venue: VenueId) {
+        let _guard = self.lifecycle_lock.lock();
         self.state.write().cancel_load_calls.push(venue);
-        self.set_venue_state(venue, VenueLoadState::Unloaded);
+        self.update_venue_state_locked(venue, VenueLoadState::Unloaded);
     }
 
     fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            let _guard = self.lifecycle_lock.lock();
             let clears_catalog = {
                 let mut st = self.state.write();
                 st.disconnect_calls.push(venue);
                 st.disconnect_clears_catalog
             };
             if clears_catalog {
-                let mut guard = self.catalog.write();
-                let scopes = guard
+                let cur = self.catalog.load();
+                let scopes = cur
                     .scopes()
                     .iter()
                     .filter(|s| s.route.venue != venue)
                     .cloned()
                     .collect();
-                let listings = guard
+                let listings = cur
                     .listings()
                     .iter()
                     .filter(|l| l.key.route.venue != venue)
                     .cloned()
                     .collect();
-                let next_gen = guard.generation() + 1;
-                *guard = Arc::new(CatalogSnapshot::new(next_gen, scopes, listings));
+                let next_gen = cur.generation() + 1;
+                self.catalog
+                    .store(Arc::new(CatalogSnapshot::new(next_gen, scopes, listings)));
                 let _ = self.gen_tx.send_replace(next_gen);
             }
-            self.set_venue_state(venue, VenueLoadState::Unloaded);
+            self.update_venue_state_locked(venue, VenueLoadState::Unloaded);
         })
     }
 
@@ -411,7 +472,7 @@ impl VenueDirectory for InMemoryMarketHub {
 
 impl CatalogReader for InMemoryMarketHub {
     fn snapshot(&self) -> Arc<CatalogSnapshot> {
-        Arc::clone(&self.catalog.read())
+        self.catalog.load_full()
     }
 
     fn subscribe_generation(&self) -> watch::Receiver<u64> {
@@ -449,16 +510,38 @@ impl CatalogReader for InMemoryMarketHub {
     }
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 impl MarketDataSource for InMemoryMarketHub {
     fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .candles
-            .get(&query.listing)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .candles
+                .get(&query.listing)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if let Some(start) = query.start {
+                    items.retain(|c| c.open_time >= start);
+                }
+                if let Some(end) = query.end {
+                    items.retain(|c| c.open_time <= end);
+                }
+                if query.limit > 0 && items.len() > query.limit {
+                    items.truncate(query.limit);
+                }
+                items
+            })
+        })
     }
 
     fn subscribe_candles(
@@ -467,24 +550,35 @@ impl MarketDataSource for InMemoryMarketHub {
         _timeframe: TimeFrame,
         _adjustment: Adjustment,
     ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().candle_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().candle_producers, prod);
+            Ok(stream)
+        })
     }
 
     fn order_book(
         &self,
         listing: ListingKey,
-        _depth: u16,
+        depth: u16,
     ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .order_books
-            .get(&listing)
-            .cloned()
-            .unwrap_or(Err(MarketError::ListingNotFound(listing)));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .order_books
+                .get(&listing)
+                .cloned()
+                .unwrap_or_else(|| Err(MarketError::listing_not_found(listing)));
+            res.map(|mut book| {
+                if depth > 0 {
+                    let cap = usize::from(depth);
+                    book.bids.truncate(cap);
+                    book.asks.truncate(cap);
+                }
+                book
+            })
+        })
     }
 
     fn subscribe_order_book(
@@ -492,99 +586,110 @@ impl MarketDataSource for InMemoryMarketHub {
         _listing: ListingKey,
         _depth: u16,
     ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().book_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().book_producers, prod);
+            Ok(stream)
+        })
     }
 
     fn trades(
         &self,
         listing: ListingKey,
-        _limit: usize,
+        limit: usize,
     ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .trades
-            .get(&listing)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .trades
+                .get(&listing)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if limit > 0 && items.len() > limit {
+                    items.truncate(limit);
+                }
+                items
+            })
+        })
     }
 
     fn subscribe_trades(
         &self,
         _listing: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().trade_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().trade_producers, prod);
+            Ok(stream)
+        })
     }
 
     fn subscribe_force_orders(
         &self,
         _route: VenueRoute,
     ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().force_order_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().force_order_producers, prod);
+            Ok(stream)
+        })
     }
 
     fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .tickers
-            .get(&listing)
-            .cloned()
-            .unwrap_or(Err(MarketError::ListingNotFound(listing)));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .tickers
+                .get(&listing)
+                .cloned()
+                .unwrap_or_else(|| Err(MarketError::listing_not_found(listing)))
+        })
     }
 
     fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .all_tickers
-            .get(&route)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .all_tickers
+                .get(&route)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
     }
 
     fn all_perp_snapshots(
         &self,
         route: VenueRoute,
     ) -> BoxFuture<'_, Result<Vec<PerpMarketSnapshot>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .all_perp_snapshots
-            .get(&route)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .all_perp_snapshots
+                .get(&route)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
     }
 
     fn batch_equity_snapshots(
         &self,
         listings: Vec<ListingKey>,
     ) -> BoxFuture<'_, Result<Vec<EquitySnapshot>, MarketError>> {
-        let Some(first) = listings.first() else {
-            return Box::pin(async { Ok(Vec::new()) });
-        };
-        let route = first.route.clone();
-        if listings.iter().skip(1).any(|key| key.route != route) {
-            return Box::pin(async {
-                Err(MarketError::InvalidRequest {
+        Box::pin(async move {
+            let Some(first) = listings.first() else {
+                return Ok(Vec::new());
+            };
+            let route = first.route.clone();
+            if listings.iter().skip(1).any(|key| key.route != route) {
+                return Err(MarketError::InvalidRequest {
                     reason: SmolStr::new_static(
                         "batch equity snapshots require listings from a single route",
                     ),
-                })
-            });
-        }
-        let stored = self.state.read().equity_snapshots.get(&route).cloned();
-        Box::pin(async move {
+                });
+            }
+            let stored = self.state.read().equity_snapshots.get(&route).cloned();
             match stored {
                 Some(Ok(items)) => {
                     let wanted: AHashSet<ListingKey> = listings.into_iter().collect();
@@ -603,142 +708,201 @@ impl MarketDataSource for InMemoryMarketHub {
         &self,
         _listing: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().ticker_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().ticker_producers, prod);
+            Ok(stream)
+        })
     }
 
     fn open_interest(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .open_interest
-            .get(&query.listing)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .open_interest
+                .get(&query.listing)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if query.limit > 0 && items.len() > query.limit {
+                    items.truncate(query.limit);
+                }
+                items
+            })
+        })
     }
 
     fn top_trader_account_ratio(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .top_trader_account_ratio
-            .get(&query.listing)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .top_trader_account_ratio
+                .get(&query.listing)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if query.limit > 0 && items.len() > query.limit {
+                    items.truncate(query.limit);
+                }
+                items
+            })
+        })
     }
 
     fn top_trader_position_ratio(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .top_trader_position_ratio
-            .get(&query.listing)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .top_trader_position_ratio
+                .get(&query.listing)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if query.limit > 0 && items.len() > query.limit {
+                    items.truncate(query.limit);
+                }
+                items
+            })
+        })
     }
 
     fn long_short_account_ratio(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .long_short_account_ratio
-            .get(&query.listing)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .long_short_account_ratio
+                .get(&query.listing)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if query.limit > 0 && items.len() > query.limit {
+                    items.truncate(query.limit);
+                }
+                items
+            })
+        })
     }
 
     fn taker_volume(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .taker_volume
-            .get(&query.listing)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .taker_volume
+                .get(&query.listing)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if query.limit > 0 && items.len() > query.limit {
+                    items.truncate(query.limit);
+                }
+                items
+            })
+        })
     }
 
     fn prediction_events(
         &self,
         query: PredictionEventsQuery,
     ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .prediction_pages
-            .get(&query.venue)
-            .cloned()
-            .unwrap_or_else(|| {
-                Ok(PredictionEventsPage {
-                    events: Vec::new(),
-                    categories: Vec::new(),
-                    next_cursor: None,
-                })
-            });
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .prediction_pages
+                .get(&query.venue)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Ok(PredictionEventsPage {
+                        events: Vec::new(),
+                        categories: Vec::new(),
+                        next_cursor: None,
+                    })
+                });
+            res.map(|mut page| {
+                if let Some(ref cat) = query.category {
+                    page.events
+                        .retain(|ev| ev.category.key.eq_ignore_ascii_case(cat.as_str()));
+                }
+                if let Some(ref search) = query.search {
+                    page.events
+                        .retain(|ev| contains_ascii_case_insensitive(ev.title.as_str(), search));
+                }
+                if query.page_size > 0 && page.events.len() > query.page_size {
+                    page.events.truncate(query.page_size);
+                }
+                page
+            })
+        })
     }
 
     fn prediction_event(
         &self,
         event: PredictionEventRef,
     ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .prediction_details
-            .get(&event)
-            .cloned()
-            .unwrap_or_else(|| {
-                Ok(PredictionEventDetail {
-                    event,
-                    title: smol_str::SmolStr::new_static(""),
-                    description: None,
-                    resolution_source: None,
-                    mutually_exclusive: None,
-                    volume: None,
-                    volume_24h: None,
-                    liquidity: None,
-                    end_time: None,
-                    markets: Vec::new(),
+        Box::pin(async move {
+            self.state
+                .read()
+                .prediction_details
+                .get(&event)
+                .cloned()
+                .unwrap_or_else(|| {
+                    Ok(PredictionEventDetail {
+                        event,
+                        title: SmolStr::new_static(""),
+                        description: None,
+                        resolution_source: None,
+                        mutually_exclusive: None,
+                        volume: None,
+                        volume_24h: None,
+                        liquidity: None,
+                        end_time: None,
+                        markets: Vec::new(),
+                    })
                 })
-            });
-        Box::pin(async move { res })
+        })
     }
 
     fn prediction_series(
         &self,
         event: PredictionEventRef,
-        _legs: Vec<PredictionLegRef>,
+        legs: Vec<PredictionLegRef>,
         _range: PredictionRange,
     ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .prediction_series
-            .get(&event)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .prediction_series
+                .get(&event)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if !legs.is_empty() {
+                    items.retain(|s| legs.contains(&s.leg));
+                }
+                items
+            })
+        })
     }
 
     fn subscribe_prediction_series(
@@ -746,9 +910,11 @@ impl MarketDataSource for InMemoryMarketHub {
         _event: PredictionEventRef,
         _legs: Vec<PredictionLegRef>,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().pred_series_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().pred_series_producers, prod);
+            Ok(stream)
+        })
     }
 
     fn prediction_order_book(
@@ -757,14 +923,14 @@ impl MarketDataSource for InMemoryMarketHub {
         _legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .prediction_books
-            .get(&leg)
-            .cloned()
-            .unwrap_or(Err(MarketError::NoOrderBook));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .prediction_books
+                .get(&leg)
+                .cloned()
+                .unwrap_or(Err(MarketError::NoOrderBook))
+        })
     }
 
     fn subscribe_prediction_order_book(
@@ -773,9 +939,11 @@ impl MarketDataSource for InMemoryMarketHub {
         _legs: Vec<PredictionLegRef>,
         _leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().pred_book_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().pred_book_producers, prod);
+            Ok(stream)
+        })
     }
 
     fn prediction_trades(
@@ -783,16 +951,23 @@ impl MarketDataSource for InMemoryMarketHub {
         _event: PredictionEventRef,
         _legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
-        _limit: usize,
+        limit: usize,
     ) -> BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .prediction_trades
-            .get(&leg)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .prediction_trades
+                .get(&leg)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                if limit > 0 && items.len() > limit {
+                    items.truncate(limit);
+                }
+                items
+            })
+        })
     }
 
     fn subscribe_prediction_trades(
@@ -801,9 +976,11 @@ impl MarketDataSource for InMemoryMarketHub {
         _legs: Vec<PredictionLegRef>,
         _leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().pred_trade_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().pred_trade_producers, prod);
+            Ok(stream)
+        })
     }
 }
 
@@ -813,14 +990,14 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _route: VenueRoute,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<HyperliquidSpotState, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_spot_states
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(HyperliquidSpotState::default()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_spot_states
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(HyperliquidSpotState::default()))
+        })
     }
 
     fn perpetual_state(
@@ -828,22 +1005,21 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _route: VenueRoute,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<HyperliquidPerpetualState, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_perp_states
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(HyperliquidPerpetualState::default()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_perp_states
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(HyperliquidPerpetualState::default()))
+        })
     }
 
     fn spot_pairs(
         &self,
         _route: VenueRoute,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidSpotPair>, MarketError>> {
-        let res = self.state.read().hl_spot_pairs.clone();
-        Box::pin(async move { Ok(res) })
+        Box::pin(async move { Ok(self.state.read().hl_spot_pairs.clone()) })
     }
 
     fn open_orders(
@@ -851,14 +1027,14 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidOpenOrder>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_open_orders
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_open_orders
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
     }
 
     fn historical_orders(
@@ -866,14 +1042,14 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidHistoricalOrder>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_historical_orders
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_historical_orders
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
     }
 
     fn user_fills(
@@ -882,47 +1058,57 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         address: EvmAddress,
         _aggregate_by_time: bool,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidUserFill>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_user_fills
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_user_fills
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
     }
 
     fn user_fills_by_time(
         &self,
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
-        _start: UnixMillis,
-        _end: UnixMillis,
+        start: UnixMillis,
+        end: UnixMillis,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidUserFill>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_user_fills
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .hl_user_fills
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                items.retain(|f| f.timestamp >= start && f.timestamp <= end);
+                items
+            })
+        })
     }
 
     fn user_ledger(
         &self,
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
-        _start: UnixMillis,
+        start: UnixMillis,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidLedgerEvent>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_user_ledger
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .hl_user_ledger
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                items.retain(|e| e.timestamp >= start);
+                items
+            })
+        })
     }
 
     fn user_portfolio(
@@ -930,31 +1116,36 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<HyperliquidPortfolio, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_portfolios
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(HyperliquidPortfolio::default()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_portfolios
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(HyperliquidPortfolio::default()))
+        })
     }
 
     fn user_funding(
         &self,
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
-        _start: UnixMillis,
-        _end: UnixMillis,
+        start: UnixMillis,
+        end: UnixMillis,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidFundingEvent>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_fundings
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let res = self
+                .state
+                .read()
+                .hl_fundings
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            res.map(|mut items| {
+                items.retain(|e| e.timestamp >= start && e.timestamp <= end);
+                items
+            })
+        })
     }
 
     fn user_vault_equities(
@@ -962,14 +1153,14 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidVaultEquity>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_vault_equities
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_vault_equities
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
     }
 
     fn user_twap_slice_fills(
@@ -977,14 +1168,14 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidTwapSliceFill>, MarketError>> {
-        let res = self
-            .state
-            .read()
-            .hl_twap_fills
-            .get(&address)
-            .cloned()
-            .unwrap_or_else(|| Ok(Vec::new()));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_twap_fills
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
     }
 
     fn subscribe_clearinghouse_state(
@@ -992,9 +1183,17 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().hl_clearinghouse_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_clearinghouse_producers,
+                hl_clearinghouse_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(hl_clearinghouse_producers, hl_clearinghouse_created, prod);
+            Ok(stream)
+        })
     }
 
     fn subscribe_spot_state(
@@ -1002,9 +1201,17 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().hl_spot_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_spot_producers,
+                hl_spot_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(hl_spot_producers, hl_spot_created, prod);
+            Ok(stream)
+        })
     }
 
     fn subscribe_open_orders(
@@ -1012,9 +1219,17 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().hl_open_orders_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_open_orders_producers,
+                hl_open_orders_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(hl_open_orders_producers, hl_open_orders_created, prod);
+            Ok(stream)
+        })
     }
 
     fn subscribe_user_fills(
@@ -1022,9 +1237,17 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().hl_user_fills_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_user_fills_producers,
+                hl_user_fills_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(hl_user_fills_producers, hl_user_fills_created, prod);
+            Ok(stream)
+        })
     }
 
     fn subscribe_user_ledger(
@@ -1032,9 +1255,17 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().hl_user_ledger_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_user_ledger_producers,
+                hl_user_ledger_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(hl_user_ledger_producers, hl_user_ledger_created, prod);
+            Ok(stream)
+        })
     }
 
     fn subscribe_user_fundings(
@@ -1042,9 +1273,17 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().hl_user_fundings_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_user_fundings_producers,
+                hl_user_fundings_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(hl_user_fundings_producers, hl_user_fundings_created, prod);
+            Ok(stream)
+        })
     }
 
     fn subscribe_user_twap_slice_fills(
@@ -1052,20 +1291,37 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state
-            .write()
-            .hl_user_twap_slice_fills_producers
-            .push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_user_twap_slice_fills_producers,
+                hl_user_twap_slice_fills_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(
+                hl_user_twap_slice_fills_producers,
+                hl_user_twap_slice_fills_created,
+                prod,
+            );
+            Ok(stream)
+        })
     }
 
     fn subscribe_fast_contexts(
         &self,
         _routes: Vec<VenueRoute>,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().hl_fast_ctx_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_fast_ctx_producers,
+                hl_fast_ctx_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(hl_fast_ctx_producers, hl_fast_ctx_created, prod);
+            Ok(stream)
+        })
     }
 }

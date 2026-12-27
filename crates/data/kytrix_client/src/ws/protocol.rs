@@ -15,10 +15,8 @@ use zeroize::Zeroizing;
 use crate::{
     wire::{codec::encode_client_frame_into, schema as wire},
     ws::codec::{
-        decode_economic_calendar_detail, decode_economic_calendar_range, decode_error_code,
-        decode_topic, decode_topic_error, decode_wallet_selections, decode_x_posts_batch,
-        decode_x_selections, decode_x_user_profile, encode_calendar_date, encode_topic,
-        encode_wallet_chain, protocol_err,
+        DecodedResponsePayload, decode_error_code, decode_raw_wallet_selections,
+        encode_calendar_date, encode_topic, encode_wallet_chain, protocol_err,
     },
 };
 
@@ -185,7 +183,7 @@ impl ExternalRpc {
         self,
         id: u32,
         buf: &mut bitcode::Buffer,
-    ) -> Result<(Bytes, ExternalWaiter), KytrixError> {
+    ) -> Result<(Bytes, ExternalWaiter), (ExternalWaiter, KytrixError)> {
         let (req, waiter) = match self {
             Self::GetWalletSelections(chain, tx) => (
                 wire::ClientRequest::ListWalletSelections {
@@ -250,8 +248,10 @@ impl ExternalRpc {
                 ExternalWaiter::GetEconomicCalendarDetail(reply),
             ),
         };
-        let bytes = encode_client_request(id, req, buf)?;
-        Ok((bytes, waiter))
+        match encode_client_request(id, req, buf) {
+            Ok(bytes) => Ok((bytes, waiter)),
+            Err(err) => Err((waiter, err)),
+        }
     }
 
     pub(crate) fn fail(self, failure: RpcFailure) {
@@ -277,6 +277,7 @@ impl ExternalRpc {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum ExternalWaiter {
     GetWalletSelections(
         WalletChain,
@@ -335,7 +336,7 @@ impl ExternalWaiter {
         }
     }
 
-    pub(crate) fn resolve(self, result: Result<wire::ResponsePayload, wire::ErrorCode>) {
+    pub(crate) fn resolve(self, result: Result<DecodedResponsePayload, wire::ErrorCode>) {
         let payload = match result {
             Ok(payload) => payload,
             Err(code) => {
@@ -346,15 +347,15 @@ impl ExternalWaiter {
         match (self, payload) {
             (
                 Self::GetWalletSelections(expected_chain, tx),
-                wire::ResponsePayload::WalletSelections(items),
+                DecodedResponsePayload::WalletSelections(items),
             ) => {
-                let _ = tx.send(decode_wallet_selections(expected_chain, items));
+                let _ = tx.send(decode_raw_wallet_selections(expected_chain, items));
             }
             (
                 Self::AddWalletSelection(expected_chain, tx),
-                wire::ResponsePayload::WalletSelections(items),
+                DecodedResponsePayload::WalletSelections(items),
             ) => {
-                let out = match decode_wallet_selections(expected_chain, items) {
+                let out = match decode_raw_wallet_selections(expected_chain, items) {
                     Ok(sels) => MutationOutcome::Confirmed(sels),
                     Err(_) => MutationOutcome::Unknown(MutationUnknown::Protocol),
                 };
@@ -362,48 +363,40 @@ impl ExternalWaiter {
             }
             (
                 Self::RemoveWalletSelection(expected_chain, tx),
-                wire::ResponsePayload::WalletSelections(items),
+                DecodedResponsePayload::WalletSelections(items),
             ) => {
-                let out = match decode_wallet_selections(expected_chain, items) {
+                let out = match decode_raw_wallet_selections(expected_chain, items) {
                     Ok(sels) => MutationOutcome::Confirmed(sels),
                     Err(_) => MutationOutcome::Unknown(MutationUnknown::Protocol),
                 };
                 let _ = tx.send(out);
             }
-            (Self::ResolveXHandle(tx), wire::ResponsePayload::XResolvedProfile(profile)) => {
-                let _ = tx.send(decode_x_user_profile(profile));
+            (Self::ResolveXHandle(tx), DecodedResponsePayload::XResolvedProfile(profile)) => {
+                let _ = tx.send(Ok(profile));
             }
-            (Self::GetXSelections(tx), wire::ResponsePayload::XSelections(selections)) => {
-                let _ = tx.send(decode_x_selections(selections));
+            (Self::GetXSelections(tx), DecodedResponsePayload::XSelections(selections)) => {
+                let _ = tx.send(Ok(selections));
             }
-            (Self::AddXSelection(tx), wire::ResponsePayload::XSelections(selections)) => {
-                let out = match decode_x_selections(selections) {
-                    Ok(sels) => MutationOutcome::Confirmed(sels),
-                    Err(_) => MutationOutcome::Unknown(MutationUnknown::Protocol),
-                };
-                let _ = tx.send(out);
+            (Self::AddXSelection(tx), DecodedResponsePayload::XSelections(selections)) => {
+                let _ = tx.send(MutationOutcome::Confirmed(selections));
             }
-            (Self::RemoveXSelection(tx), wire::ResponsePayload::XSelections(selections)) => {
-                let out = match decode_x_selections(selections) {
-                    Ok(sels) => MutationOutcome::Confirmed(sels),
-                    Err(_) => MutationOutcome::Unknown(MutationUnknown::Protocol),
-                };
-                let _ = tx.send(out);
+            (Self::RemoveXSelection(tx), DecodedResponsePayload::XSelections(selections)) => {
+                let _ = tx.send(MutationOutcome::Confirmed(selections));
             }
-            (Self::GetXPosts(tx), wire::ResponsePayload::XPosts(batch)) => {
-                let _ = tx.send(decode_x_posts_batch(batch));
+            (Self::GetXPosts(tx), DecodedResponsePayload::XPosts(batch)) => {
+                let _ = tx.send(Ok(batch));
             }
             (
                 Self::GetEconomicCalendarRange(tx),
-                wire::ResponsePayload::EconomicCalendarRange(range),
+                DecodedResponsePayload::EconomicCalendarRange(range),
             ) => {
-                let _ = tx.send(decode_economic_calendar_range(range));
+                let _ = tx.send(Ok(range));
             }
             (
                 Self::GetEconomicCalendarDetail(tx),
-                wire::ResponsePayload::EconomicCalendarDetail(detail),
+                DecodedResponsePayload::EconomicCalendarDetail(detail),
             ) => {
-                let _ = tx.send(decode_economic_calendar_detail(detail));
+                let _ = tx.send(Ok(detail));
             }
             (waiter, _) => {
                 waiter.fail(RpcFailure::Unknown(MutationUnknown::Protocol));
@@ -430,47 +423,36 @@ pub(crate) fn encode_reauthenticate(
     id: u32,
     access_token: &Zeroizing<String>,
     dpop_proof: String,
-    buf: &mut bitcode::Buffer,
 ) -> Result<Bytes, KytrixError> {
+    let mut local_buf = bitcode::Buffer::new();
     encode_client_request(
         id,
         wire::ClientRequest::Reauthenticate {
             access_token: access_token.as_str().to_owned(),
             dpop_proof,
         },
-        buf,
+        &mut local_buf,
     )
 }
 
 pub(crate) fn decode_set_subscriptions_response(
-    result: Result<wire::ResponsePayload, wire::ErrorCode>,
+    result: Result<DecodedResponsePayload, wire::ErrorCode>,
 ) -> Result<DecodedSubscriptionsAck, KytrixError> {
     match result {
         Err(code) => Err(decode_error_code(code).into_kytrix_error()),
-        Ok(wire::ResponsePayload::SubscriptionsAck { accepted, rejected }) => {
-            let mut decoded_accepted = Vec::with_capacity(accepted.len());
-            for topic in accepted {
-                decoded_accepted.push(decode_topic(topic)?);
-            }
-            let mut decoded_rejected = Vec::with_capacity(rejected.len());
-            for item in rejected {
-                decoded_rejected.push((decode_topic(item.topic)?, decode_topic_error(item.error)));
-            }
-            Ok(DecodedSubscriptionsAck {
-                accepted: decoded_accepted,
-                rejected: decoded_rejected,
-            })
+        Ok(DecodedResponsePayload::SubscriptionsAck { accepted, rejected }) => {
+            Ok(DecodedSubscriptionsAck { accepted, rejected })
         }
         Ok(_) => Err(protocol_err("unexpected set subscriptions response")),
     }
 }
 
 pub(crate) fn decode_reauthenticate_response(
-    result: Result<wire::ResponsePayload, wire::ErrorCode>,
+    result: Result<DecodedResponsePayload, wire::ErrorCode>,
 ) -> Result<(), KytrixError> {
     match result {
         Err(code) => Err(decode_error_code(code).into_kytrix_error()),
-        Ok(wire::ResponsePayload::Ack) => Ok(()),
+        Ok(DecodedResponsePayload::Ack) => Ok(()),
         Ok(_) => Err(protocol_err("unexpected reauthenticate response")),
     }
 }

@@ -215,15 +215,11 @@ impl CachedChartGeometry {
             Vec::with_capacity(sliced.len());
 
         for pt in &sliced {
-            if let Some(a) = pt.actual.as_ref().and_then(|v| v.numeric)
-                && a.is_finite()
-            {
+            if let Some(a) = pt.actual.as_ref().and_then(|v| v.numeric.get()) {
                 main_min = main_min.min(a);
                 main_max = main_max.max(a);
             }
-            if let Some(f) = pt.forecast.as_ref().and_then(|v| v.numeric)
-                && f.is_finite()
-            {
+            if let Some(f) = pt.forecast.as_ref().and_then(|v| v.numeric.get()) {
                 main_min = main_min.min(f);
                 main_max = main_max.max(f);
             }
@@ -314,14 +310,12 @@ impl CachedChartGeometry {
             let actual_y = pt
                 .actual
                 .as_ref()
-                .and_then(|v| v.numeric)
-                .filter(|v| v.is_finite())
+                .and_then(|v| v.numeric.get())
                 .map(|v| main_plot.value_to_y(v, main_scale.min, main_scale.max));
             let forecast_y = pt
                 .forecast
                 .as_ref()
-                .and_then(|v| v.numeric)
-                .filter(|v| v.is_finite())
+                .and_then(|v| v.numeric.get())
                 .map(|v| main_plot.value_to_y(v, main_scale.min, main_scale.max));
             let surprise_y = sup_delta
                 .filter(|v| v.is_finite())
@@ -554,7 +548,7 @@ fn hash_metric(val: Option<&kytrix_model::domains::CalendarMetricValue>, hasher:
         Some(m) => {
             1u8.hash(hasher);
             m.display.hash(hasher);
-            m.numeric.map(f64::to_bits).hash(hasher);
+            m.numeric.hash(hasher);
             m.unit.hash(hasher);
         }
     }

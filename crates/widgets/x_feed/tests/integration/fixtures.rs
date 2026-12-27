@@ -18,9 +18,10 @@ use audio::{
 use bytes::Bytes;
 use data_core::{
     decimal::Decimal,
-    download::{BoxFuture, LocalTranslationService, LocalTranslationStatus, LocalTranslator},
+    download::BoxFuture,
     stream::{DataStream, PushOutcome},
     time::UnixMillis,
+    translation::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
 };
 use image::{ImageFormat, Rgba, RgbaImage};
 use kytrix_model::{
@@ -38,9 +39,7 @@ use kytrix_model::{
 };
 use market_model::{
     error::VenueLoadState,
-    instrument::{
-        Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind},
     market::{Candle, EquitySnapshot, EquityTradeStatus, Ticker},
     memory::InMemoryMarketHub,
     ports::{CatalogReader, MarketDataSource, VenueDirectory},
@@ -626,22 +625,19 @@ fn spot_listing(
         disambiguator: None,
     };
     let key = instrument.listing_key(route);
-    ListingInfo {
+    ListingInfo::new(
         key,
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(format!("{base}{quote}")),
+        SmolStr::new(format!("{base}{quote}")),
         price_tick,
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY
             .with(CapabilityId::Tickers)
             .with(CapabilityId::AllTickers)
             .with(CapabilityId::Candlesticks)
             .with(CapabilityId::BatchEquitySnapshots),
-    }
+    )
 }
 
 fn perp_listing(venue: VenueId, scope: &'static str, base: &str, quote: &str) -> ListingInfo {
@@ -652,21 +648,18 @@ fn perp_listing(venue: VenueId, scope: &'static str, base: &str, quote: &str) ->
         settle: SmolStr::new(quote),
     };
     let key = instrument.listing_key(route);
-    ListingInfo {
+    ListingInfo::new(
         key,
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(format!("{base}{quote}")),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY
+        SmolStr::new(format!("{base}{quote}")),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY
             .with(CapabilityId::Tickers)
             .with(CapabilityId::AllTickers)
             .with(CapabilityId::Candlesticks),
-    }
+    )
 }
 
 fn make_24h_candles(now_ms: i64, start_cents: i64, delta_cents_per_bar: i64) -> Vec<Candle> {
@@ -1017,15 +1010,15 @@ impl XPostBuilder {
     }
 
     pub fn quote(mut self, quote: XPostContent) -> Self {
-        self.post.reference = Some(XPostReference::Quote(quote));
+        self.post.reference = Some(Box::new(XPostReference::Quote(quote)));
         self
     }
 
     pub fn repost_of(mut self, original: XPostContent, quote: Option<XPostContent>) -> Self {
-        self.post.reference = Some(XPostReference::Repost(XRepostedPost {
+        self.post.reference = Some(Box::new(XPostReference::Repost(XRepostedPost {
             content: original,
             quote,
-        }));
+        })));
         self
     }
 

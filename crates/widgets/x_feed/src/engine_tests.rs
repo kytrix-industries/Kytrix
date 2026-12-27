@@ -5,7 +5,7 @@ use kytrix_model::domains::{
     XTextSegment, XUserProfile,
 };
 use market_model::{
-    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingStatus, QuantityKind},
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, QuantityKind},
     venue::{BINANCE_SPOT, CapabilityId, CapabilitySet, VenueId, VenueMask, VenueRoute},
 };
 use smallvec::SmallVec;
@@ -87,18 +87,15 @@ fn btc_index(generation: u64) -> SpotCatalogIndex {
         quote: SmolStr::new_static("USDT"),
         disambiguator: None,
     };
-    let info = ListingInfo {
-        key: inst.listing_key(route),
-        instrument: inst,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static("BTCUSDT"),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY.with(CapabilityId::Tickers),
-    };
+    let info = ListingInfo::new(
+        inst.listing_key(route),
+        inst,
+        SmolStr::new_static("BTCUSDT"),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY.with(CapabilityId::Tickers),
+    );
     let snap = CatalogSnapshot::new(generation, vec![], vec![info]);
     SpotCatalogIndex::build(
         &snap,
@@ -214,7 +211,7 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
         is_self_thread: false,
         is_backfill: false,
         stage: 0,
-        reference: Some(XPostReference::Repost(XRepostedPost {
+        reference: Some(Box::new(XPostReference::Repost(XRepostedPost {
             content: XPostContent {
                 post_id: 99,
                 timestamp_ms: ts(day2_ts + 2_000),
@@ -226,7 +223,7 @@ fn engine_filters_groups_by_day_tracks_sticky_anchor_unseen_and_exact_heights() 
                 media: vec![],
             },
             quote: None,
-        })),
+        }))),
     };
     let muted_post = make_post(3, 0, 4, day1_ts + 1_000, "Spam giveaway");
     let older_post = make_post(4, 0, 1, day1_ts, "Yesterday macro note");
@@ -385,7 +382,7 @@ fn engine_enforces_monitored_only_ownership_and_splits_starred_from_keywords() {
         is_self_thread: false,
         is_backfill: false,
         stage: 0,
-        reference: Some(XPostReference::Repost(XRepostedPost {
+        reference: Some(Box::new(XPostReference::Repost(XRepostedPost {
             content: XPostContent {
                 post_id: 900,
                 timestamp_ms: ts(base_ts + 4_000),
@@ -397,7 +394,7 @@ fn engine_enforces_monitored_only_ownership_and_splits_starred_from_keywords() {
                 media: vec![],
             },
             quote: None,
-        })),
+        }))),
     };
     let unmonitored_post = make_post(201, 0, 99, base_ts + 3_000, "Unmonitored direct post");
     let keyword_only_post = make_post(

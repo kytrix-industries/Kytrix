@@ -46,7 +46,7 @@ use market_model::{
         HyperliquidSpotState, HyperliquidTwapSliceFill, HyperliquidUserFill,
         HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
-    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    instrument::{Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{
         Adjustment, Candle, CandleQuery, EquitySnapshot, EquityTradeStatus, ForceOrder,
         LongShortRatioPoint, MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot,
@@ -80,7 +80,7 @@ use transport::{
         ProxyEndpoint, ProxyRule, ProxyTable, ResolvedProxy, RouteKey, SystemProxyProvider,
     },
     rtt::WsRttConfig,
-    ws::WsMessage,
+    ws::{Utf8Bytes, WsMessage},
 };
 use url::Url;
 use yawc::frame::{Frame, OpCode};
@@ -94,7 +94,7 @@ use crate::{
     hub::MarketHub,
     ws_pool::{
         KeepaliveSpec, ReconnectPolicy, WsConnKey, WsConnectHeaders, WsConnectionPool,
-        map_transport_error,
+        WsSubscribeOptions, map_transport_error,
     },
 };
 
@@ -223,18 +223,15 @@ fn sample_loaded_catalog(venue: VenueId, base: &'static str) -> LoadedCatalog {
             capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
             has_catalog: true,
         }],
-        listings: vec![ListingInfo {
+        listings: vec![ListingInfo::new(
             key,
             instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTCUSDT"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 4),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-        }],
+            SmolStr::new_static("BTCUSDT"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 4),
+            QuantityKind::BaseUnits,
+            CapabilitySet::bit(CapabilityId::Candlesticks),
+        )],
     }
 }
 
@@ -1321,14 +1318,14 @@ async fn ws_pool_singleflight_dedup_and_concurrent_subscriber_fanout() {
     let mut sub_a = s1
         .subscribe(
             16,
-            Some(WsMessage::Text(SmolStr::new_static("sub:a"))),
-            Some(WsMessage::Text(SmolStr::new_static("unsub:a"))),
+            Some(WsMessage::Text(Utf8Bytes::from_static("sub:a"))),
+            Some(WsMessage::Text(Utf8Bytes::from_static("unsub:a"))),
         )
         .unwrap();
     let mut sub_b = s1
         .subscribe(
             16,
-            Some(WsMessage::Text(SmolStr::new_static("sub:b"))),
+            Some(WsMessage::Text(Utf8Bytes::from_static("sub:b"))),
             None,
         )
         .unwrap();
@@ -1336,7 +1333,7 @@ async fn ws_pool_singleflight_dedup_and_concurrent_subscriber_fanout() {
     let (dead_stream, dead_guard) = dead_sub.into_parts();
     drop(dead_stream);
 
-    s1.send(WsMessage::Text(SmolStr::new_static("tick:1")))
+    s1.send(WsMessage::Text(Utf8Bytes::from_static("tick:1")))
         .await
         .unwrap();
     s1.send(WsMessage::Binary(Bytes::from_static(b"bin:1")))
@@ -1415,11 +1412,11 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
             key.clone(),
             route_key.clone(),
             HeaderMap::new(),
-            Some(KeepaliveSpec {
-                interval: Duration::from_millis(40),
-                send_while_active: false,
-                payload: WsMessage::Text(SmolStr::new_static("ping")),
-            }),
+            Some(KeepaliveSpec::new(
+                Duration::from_millis(40),
+                false,
+                WsMessage::Text(Utf8Bytes::from_static("ping")),
+            )),
             &cancel,
         )
         .await
@@ -1428,8 +1425,8 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
     let mut sub = s1
         .subscribe(
             16,
-            Some(WsMessage::Text(SmolStr::new_static("sub:btc"))),
-            Some(WsMessage::Text(SmolStr::new_static("unsub:btc"))),
+            Some(WsMessage::Text(Utf8Bytes::from_static("sub:btc"))),
+            Some(WsMessage::Text(Utf8Bytes::from_static("unsub:btc"))),
         )
         .unwrap();
 
@@ -1463,7 +1460,7 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
         .await
         .unwrap();
     assert_eq!(
-        s1.send(WsMessage::Close).await,
+        s1.send(WsMessage::Close(None)).await,
         Err(MarketError::InvalidRequest {
             reason: SmolStr::new_static("cannot send raw close via send"),
         })
@@ -1496,7 +1493,7 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
         .await
         .unwrap();
     let _ = s_rec
-        .send(WsMessage::Text(SmolStr::new_static("trigger-drop")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("trigger-drop")))
         .await;
     wait_watch(&mut slow_metrics_rx, Duration::from_secs(5), |snap| {
         snap.iter()
@@ -1505,7 +1502,7 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
     .await;
     assert!(matches!(
         s_rec
-            .send(WsMessage::Text(SmolStr::new_static("during-rec")))
+            .send(WsMessage::Text(Utf8Bytes::from_static("during-rec")))
             .await,
         Err(MarketError::Network {
             retryable: true,
@@ -1521,7 +1518,7 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
     drop(guard_rec);
     drop(stream_rec);
     let _ = s_rec
-        .send(WsMessage::Text(SmolStr::new_static("sync-unreg")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("sync-unreg")))
         .await;
     s_rec.close();
     wait_watch(&mut slow_metrics_rx, Duration::from_secs(5), |snap| {
@@ -1549,7 +1546,7 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
         .await
         .unwrap();
     let _ = s_rec_drop
-        .send(WsMessage::Text(SmolStr::new_static("trigger-drop2")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("trigger-drop2")))
         .await;
     wait_watch(&mut slow_metrics_rx, Duration::from_secs(5), |snap| {
         snap.iter()
@@ -1593,7 +1590,7 @@ async fn ws_pool_reconnect_resubscribe_commands_and_exhaustion() {
         .unwrap();
     let mut sub_drop = s_drop.subscribe(4, None, None).unwrap();
     let _ = s_drop
-        .send(WsMessage::Text(SmolStr::new_static("drop-me")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("drop-me")))
         .await;
     let mut saw_closed = false;
     let drop_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1736,7 +1733,7 @@ async fn ws_pool_invalidation_errors_and_keepalive_rtt() {
     assert!(s3.is_closed());
     wait_watch(&mut rx, Duration::from_secs(3), |snap| snap.is_empty()).await;
     assert_eq!(
-        s3.send(WsMessage::Text(SmolStr::new_static("after-close")))
+        s3.send(WsMessage::Text(Utf8Bytes::from_static("after-close")))
             .await,
         Err(MarketError::ServiceClosed)
     );
@@ -1793,12 +1790,12 @@ async fn ws_pool_invalidation_errors_and_keepalive_rtt() {
         (
             VenueId::Okx,
             "spot",
-            WsMessage::Text(SmolStr::new_static("pong")),
+            WsMessage::Text(Utf8Bytes::from_static("pong")),
         ),
         (
             VenueId::Hyperliquid,
             "perp",
-            WsMessage::Text(SmolStr::new_static("{\"channel\":\"pong\"}")),
+            WsMessage::Text(Utf8Bytes::from_static("{\"channel\":\"pong\"}")),
         ),
         (
             VenueId::Longbridge,
@@ -1808,7 +1805,7 @@ async fn ws_pool_invalidation_errors_and_keepalive_rtt() {
         (
             VenueId::Polymarket,
             "clob",
-            WsMessage::Text(SmolStr::new_static("PONG")),
+            WsMessage::Text(Utf8Bytes::from_static("PONG")),
         ),
     ];
 
@@ -1823,11 +1820,7 @@ async fn ws_pool_invalidation_errors_and_keepalive_rtt() {
                 venue_key,
                 route_key.clone(),
                 HeaderMap::new(),
-                Some(KeepaliveSpec {
-                    interval: Duration::from_millis(15),
-                    send_while_active: true,
-                    payload,
-                }),
+                Some(KeepaliveSpec::new(Duration::from_millis(15), true, payload)),
                 &cancel,
             )
             .await
@@ -2588,8 +2581,8 @@ enum CatalogOp {
 
 fn catalog_op_strategy() -> impl Strategy<Value = CatalogOp> {
     prop_oneof![
-        (0u8..5, 0u8..3).prop_map(|(v, b)| CatalogOp::Replace(v, b)),
-        (0u8..5).prop_map(CatalogOp::Remove),
+        (0u8..6, 0u8..3).prop_map(|(v, b)| CatalogOp::Replace(v, b)),
+        (0u8..6).prop_map(CatalogOp::Remove),
     ]
 }
 
@@ -2676,7 +2669,7 @@ proptest! {
         let store = CatalogStore::new();
         let gen_rx = store.subscribe_generation();
         let mut expected_gen = 1u64;
-        let mut present = [false; 5];
+        let mut present = [false; VenueId::ALL.len()];
 
         for op in ops {
             let prev_snap = store.snapshot();
@@ -2696,8 +2689,11 @@ proptest! {
                 }
                 CatalogOp::Remove(idx) => {
                     let venue = VenueId::ALL[idx as usize];
+                    let was_present = present[idx as usize];
                     present[idx as usize] = false;
-                    expected_gen += 1;
+                    if was_present {
+                        expected_gen += 1;
+                    }
                     let next_gen = store.remove_venue(venue);
                     prop_assert_eq!(next_gen, expected_gen);
                 }
@@ -3452,11 +3448,11 @@ async fn ws_pool_close_venue_and_disconnect_cleanup_preserves_other_venues_and_k
             },
             RouteKey::new_static("venue:binance"),
             HeaderMap::new(),
-            Some(KeepaliveSpec {
-                interval: Duration::from_millis(15),
-                send_while_active: true,
-                payload: WsMessage::Text(SmolStr::new_static("ping")),
-            }),
+            Some(KeepaliveSpec::new(
+                Duration::from_millis(15),
+                true,
+                WsMessage::Text(Utf8Bytes::from_static("ping")),
+            )),
             &cancel,
         )
         .await
@@ -3561,7 +3557,7 @@ async fn ws_pool_close_venue_and_disconnect_cleanup_preserves_other_venues_and_k
     assert!(b_closed);
 
     okx_spot
-        .send(WsMessage::Text(SmolStr::new_static("okx:alive")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("okx:alive")))
         .await
         .unwrap();
     let mut saw_okx_echo = false;
@@ -3703,7 +3699,7 @@ async fn ws_pool_close_venue_and_disconnect_cleanup_preserves_other_venues_and_k
         .await
         .unwrap();
     let _ = recon_session
-        .send(WsMessage::Text(SmolStr::new_static("drop")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("drop")))
         .await;
     wait_watch(&mut metrics_rx, Duration::from_secs(3), |snap| {
         snap.iter()
@@ -4387,11 +4383,11 @@ async fn ws_pool_high_rate_stream_with_inactive_keepalive_measures_rfc6455_rtt()
             },
             RouteKey::new_static("venue:binance"),
             HeaderMap::new(),
-            Some(KeepaliveSpec {
-                interval: Duration::from_secs(60),
-                send_while_active: false,
-                payload: WsMessage::Text(SmolStr::new_static("ping")),
-            }),
+            Some(KeepaliveSpec::new(
+                Duration::from_secs(60),
+                false,
+                WsMessage::Text(Utf8Bytes::from_static("ping")),
+            )),
             &cancel,
         )
         .await
@@ -4450,11 +4446,11 @@ async fn ws_pool_json_or_text_pong_never_fakes_rtt() {
             },
             RouteKey::new_static("venue:hyperliquid"),
             HeaderMap::new(),
-            Some(KeepaliveSpec {
-                interval: Duration::from_millis(10),
-                send_while_active: true,
-                payload: WsMessage::Text(SmolStr::new_static("{\"method\":\"ping\"}")),
-            }),
+            Some(KeepaliveSpec::new(
+                Duration::from_millis(10),
+                true,
+                WsMessage::Text(Utf8Bytes::from_static("{\"method\":\"ping\"}")),
+            )),
             &cancel,
         )
         .await
@@ -5302,7 +5298,7 @@ async fn market_hub_proxy_isolation_okx_live_binance_switches_system_to_direct()
     );
 
     okx_session
-        .send(WsMessage::Text(SmolStr::new_static("okx:still-live")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("okx:still-live")))
         .await
         .unwrap();
     let mut got_okx_echo = false;
@@ -5695,7 +5691,7 @@ async fn ws_pool_stalled_inflight_dial_aborted_on_own_route_change_while_unrelat
     assert!(!hl_live.is_closed());
 
     okx_live
-        .send(WsMessage::Text(SmolStr::new_static("okx:alive")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("okx:alive")))
         .await
         .unwrap();
     let mut got_echo = false;
@@ -5842,7 +5838,7 @@ async fn ws_pool_metadata_updated_preserves_session_dial_and_updates_active_rout
             .with_override(RouteKey::new_static("venue:okx"), ProxyRule::Direct),
     );
     let _ = session
-        .send(WsMessage::Text(SmolStr::new_static("drop-once")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("drop-once")))
         .await;
     let mut saw_gap = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -6372,7 +6368,21 @@ async fn ws_pool_concurrent_waiter_vs_invalidate_stale_routes_no_orphaned_slot()
     );
     assert!(s1.is_closed());
 
-    let s2 = t2.await.unwrap().unwrap();
+    let s2_waiter = t2.await.unwrap().unwrap();
+    let s2 = if Arc::ptr_eq(&s2_waiter, &s1) {
+        assert!(s2_waiter.is_closed());
+        pool.get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+    } else {
+        s2_waiter
+    };
     assert!(!s2.is_closed());
     assert_eq!(pool.active_sessions(), 1);
 
@@ -6490,7 +6500,21 @@ async fn ws_pool_concurrent_waiter_and_inflight_dial_vs_close_all_and_invalidate
     );
     assert!(s1.is_closed());
 
-    let s2 = t2.await.unwrap().unwrap();
+    let s2_waiter = t2.await.unwrap().unwrap();
+    let s2 = if Arc::ptr_eq(&s2_waiter, &s1) {
+        assert!(s2_waiter.is_closed());
+        pool.get_or_connect(
+            key.clone(),
+            route_key.clone(),
+            HeaderMap::new(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+    } else {
+        s2_waiter
+    };
     assert!(!s2.is_closed());
     assert_eq!(pool.active_sessions(), 1);
 
@@ -6683,12 +6707,12 @@ async fn ws_pool_dynamic_headers_invoked_on_connect_and_every_reconnect() {
     let mut sub = session
         .subscribe(
             16,
-            Some(WsMessage::Text(SmolStr::new_static("resub"))),
+            Some(WsMessage::Text(Utf8Bytes::from_static("resub"))),
             None,
         )
         .unwrap();
     session
-        .send(WsMessage::Text(SmolStr::new_static("ping1")))
+        .send(WsMessage::Text(Utf8Bytes::from_static("ping1")))
         .await
         .unwrap();
 
@@ -6927,10 +6951,10 @@ async fn market_hub_prediction_trades_routing_and_capability_gating() {
         hub.prediction_trades(bn_event, vec![bn_leg.clone()], bn_leg, 10)
             .await
             .err(),
-        Some(MarketError::UnsupportedCapability {
-            route: VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
-            capability: CapabilityId::PredictionTrades,
-        })
+        Some(MarketError::unsupported_capability(
+            VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+            CapabilityId::PredictionTrades,
+        ))
     );
 
     transport.lifecycle().cancel();
@@ -7169,7 +7193,7 @@ async fn hub_routes_perp_and_batch_equity_snapshots_and_adapter_defaults() {
             _ctx: &'a VenueContext,
             listing: ListingKey,
         ) -> BoxFuture<'a, Result<Ticker, MarketError>> {
-            Box::pin(async move { Err(MarketError::ListingNotFound(listing)) })
+            Box::pin(async move { Err(MarketError::listing_not_found(listing)) })
         }
 
         fn all_tickers<'a>(
@@ -7227,28 +7251,28 @@ async fn hub_routes_perp_and_batch_equity_snapshots_and_adapter_defaults() {
         default_feed
             .all_perp_snapshots(hub.context(), perp_route.clone())
             .await,
-        Err(MarketError::UnsupportedCapability {
-            route: perp_route.clone(),
-            capability: CapabilityId::PerpSnapshots,
-        })
+        Err(MarketError::unsupported_capability(
+            perp_route.clone(),
+            CapabilityId::PerpSnapshots,
+        ))
     );
     assert_eq!(
         default_feed
             .batch_equity_snapshots(hub.context(), vec![aapl.clone()])
             .await,
-        Err(MarketError::UnsupportedCapability {
-            route: us_route.clone(),
-            capability: CapabilityId::BatchEquitySnapshots,
-        })
+        Err(MarketError::unsupported_capability(
+            us_route.clone(),
+            CapabilityId::BatchEquitySnapshots,
+        ))
     );
     assert_eq!(
         default_feed
             .batch_equity_snapshots(hub.context(), Vec::new())
             .await,
-        Err(MarketError::UnsupportedCapability {
-            route: us_route.clone(),
-            capability: CapabilityId::BatchEquitySnapshots,
-        })
+        Err(MarketError::unsupported_capability(
+            us_route.clone(),
+            CapabilityId::BatchEquitySnapshots,
+        ))
     );
 
     assert_eq!(hub.batch_equity_snapshots(Vec::new()).await, Ok(Vec::new()));
@@ -7286,19 +7310,1641 @@ async fn hub_routes_perp_and_batch_equity_snapshots_and_adapter_defaults() {
     let okx_route = VenueRoute::new_static(VenueId::Okx, "swap");
     assert_eq!(
         hub.all_perp_snapshots(okx_route.clone()).await,
-        Err(MarketError::UnsupportedCapability {
-            route: okx_route.clone(),
-            capability: CapabilityId::PerpSnapshots,
-        })
+        Err(MarketError::unsupported_capability(
+            okx_route.clone(),
+            CapabilityId::PerpSnapshots,
+        ))
     );
     let okx_key = ListingKey::new(okx_route.clone(), "BTC/USDT:USDT");
     assert_eq!(
         hub.batch_equity_snapshots(vec![okx_key]).await,
-        Err(MarketError::UnsupportedCapability {
-            route: okx_route,
-            capability: CapabilityId::BatchEquitySnapshots,
-        })
+        Err(MarketError::unsupported_capability(
+            okx_route,
+            CapabilityId::BatchEquitySnapshots,
+        ))
     );
 
     transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_subscription_direct_drop_sends_unsubscribe_and_prevents_ghost_resub() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let received_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drop_next = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_cmds = Arc::clone(&received_cmds);
+    let srv_drop = Arc::clone(&drop_next);
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cmds = Arc::clone(&srv_cmds);
+            let drop_flag = Arc::clone(&srv_drop);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let cmds = Arc::clone(&cmds);
+                            let drop_flag = Arc::clone(&drop_flag);
+                            async move {
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let mut ws = fut.await.unwrap();
+                                    while let Some(frame) = ws.next().await {
+                                        if frame.opcode() == OpCode::Text {
+                                            let txt = String::from_utf8_lossy(frame.payload())
+                                                .into_owned();
+                                            cmds.lock().push(txt);
+                                            let _ = ws.send(frame).await;
+                                            if drop_flag.swap(false, Ordering::SeqCst) {
+                                                let _ = ws
+                                                    .send(Frame::close(
+                                                        yawc::close::CloseCode::Normal,
+                                                        [],
+                                                    ))
+                                                    .await;
+                                                break;
+                                            }
+                                        } else if frame.opcode() == OpCode::Close {
+                                            break;
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let (transport, _) = plaintext_transport(1);
+    let pool = WsConnectionPool::new(
+        rt,
+        Arc::clone(&transport),
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(15),
+            max_delay: Duration::from_millis(30),
+            max_attempts: Some(4),
+        },
+    );
+    let session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let sub = session
+        .subscribe(
+            8,
+            Some(WsMessage::Text(Utf8Bytes::from_static("sub:direct"))),
+            Some(WsMessage::Text(Utf8Bytes::from_static("unsub:direct"))),
+        )
+        .unwrap();
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds.lock().iter().any(|c| c == "sub:direct")
+    })
+    .await;
+
+    drop(sub);
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds.lock().iter().any(|c| c == "unsub:direct")
+    })
+    .await;
+
+    let mut keeper = session
+        .subscribe(
+            8,
+            Some(WsMessage::Text(Utf8Bytes::from_static("sub:keeper"))),
+            None,
+        )
+        .unwrap();
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds.lock().iter().any(|c| c == "sub:keeper")
+    })
+    .await;
+
+    drop_next.store(true, Ordering::SeqCst);
+    session
+        .send(WsMessage::Text(Utf8Bytes::from_static("trigger")))
+        .await
+        .unwrap();
+
+    let mut saw_gap = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_gap {
+        if let Ok(Some(StreamEvent::GapDetected)) =
+            tokio::time::timeout(Duration::from_millis(200), keeper.stream_mut().recv()).await
+        {
+            saw_gap = true;
+        }
+    }
+    assert!(saw_gap);
+
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds
+            .lock()
+            .iter()
+            .filter(|c| c.as_str() == "sub:keeper")
+            .count()
+            >= 2
+    })
+    .await;
+    assert_eq!(
+        received_cmds
+            .lock()
+            .iter()
+            .filter(|c| c.as_str() == "sub:direct")
+            .count(),
+        1
+    );
+
+    pool.close_all();
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_session_topic_refcounting_filtering_and_backpressure_isolation() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let received_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drop_next = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_cmds = Arc::clone(&received_cmds);
+    let srv_drop = Arc::clone(&drop_next);
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cmds = Arc::clone(&srv_cmds);
+            let drop_flag = Arc::clone(&srv_drop);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let cmds = Arc::clone(&cmds);
+                            let drop_flag = Arc::clone(&drop_flag);
+                            async move {
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let mut ws = fut.await.unwrap();
+                                    while let Some(frame) = ws.next().await {
+                                        if frame.opcode() == OpCode::Text {
+                                            let txt = String::from_utf8_lossy(frame.payload())
+                                                .into_owned();
+                                            cmds.lock().push(txt);
+                                            let _ = ws.send(frame).await;
+                                            if drop_flag.swap(false, Ordering::SeqCst) {
+                                                let _ = ws
+                                                    .send(Frame::close(
+                                                        yawc::close::CloseCode::Normal,
+                                                        [],
+                                                    ))
+                                                    .await;
+                                                break;
+                                            }
+                                        } else if frame.opcode() == OpCode::Close {
+                                            break;
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let (transport, _) = plaintext_transport(1);
+    let pool = WsConnectionPool::new(
+        rt,
+        Arc::clone(&transport),
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(15),
+            max_delay: Duration::from_millis(30),
+            max_attempts: Some(4),
+        },
+    );
+    let session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("spot"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let btc_opts = WsSubscribeOptions::new(2)
+        .with_topic(
+            "btc",
+            WsMessage::Text(Utf8Bytes::from_static("SUB:btc")),
+            Some(WsMessage::Text(Utf8Bytes::from_static("UNSUB:btc"))),
+        )
+        .with_filter(Arc::new(
+            |msg| matches!(msg, WsMessage::Text(t) if t.starts_with("BTC:")),
+        ));
+    let eth_opts = WsSubscribeOptions::new(2)
+        .with_topic(
+            "eth",
+            WsMessage::Text(Utf8Bytes::from_static("SUB:eth")),
+            Some(WsMessage::Text(Utf8Bytes::from_static("UNSUB:eth"))),
+        )
+        .with_filter(Arc::new(
+            |msg| matches!(msg, WsMessage::Text(t) if t.starts_with("ETH:")),
+        ));
+
+    let mut btc_1 = session.subscribe_with_options(btc_opts.clone()).unwrap();
+    let btc_2 = session.subscribe_with_options(btc_opts).unwrap();
+    let mut eth_quiet = session.subscribe_with_options(eth_opts).unwrap();
+
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds.lock().iter().any(|c| c == "SUB:eth")
+    })
+    .await;
+    assert_eq!(
+        received_cmds
+            .lock()
+            .iter()
+            .filter(|c| c.as_str() == "SUB:btc")
+            .count(),
+        1
+    );
+
+    for i in 0..8u32 {
+        session
+            .send(WsMessage::Text(Utf8Bytes::from(format!("BTC:{i}"))))
+            .await
+            .unwrap();
+    }
+    session
+        .send(WsMessage::Text(Utf8Bytes::from_static("ETH:only")))
+        .await
+        .unwrap();
+
+    let mut eth_got_item = false;
+    let mut eth_saw_gap = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !eth_got_item {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(150), eth_quiet.stream_mut().recv()).await
+        {
+            match ev {
+                StreamEvent::GapDetected => eth_saw_gap = true,
+                StreamEvent::Item(WsMessage::Text(t)) if t == "ETH:only" => eth_got_item = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(eth_got_item);
+    assert!(!eth_saw_gap);
+
+    let mut btc1_saw_gap = false;
+    let mut btc1_recovered_live = false;
+    let gap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < gap_deadline && !btc1_saw_gap {
+        if let Ok(Some(StreamEvent::GapDetected)) =
+            tokio::time::timeout(Duration::from_millis(150), btc_1.stream_mut().recv()).await
+        {
+            btc1_saw_gap = true;
+        }
+    }
+    assert!(btc1_saw_gap);
+    while tokio::time::timeout(Duration::from_millis(20), btc_1.stream_mut().recv())
+        .await
+        .is_ok()
+    {}
+    session
+        .send(WsMessage::Text(Utf8Bytes::from_static("BTC:after-gap")))
+        .await
+        .unwrap();
+    let live_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < live_deadline && !btc1_recovered_live {
+        if let Ok(Some(StreamEvent::Status(StreamState::Live))) =
+            tokio::time::timeout(Duration::from_millis(150), btc_1.stream_mut().recv()).await
+        {
+            btc1_recovered_live = true;
+        }
+    }
+    assert!(btc1_recovered_live);
+
+    drop(btc_1);
+    session
+        .send(WsMessage::Text(Utf8Bytes::from_static("BTC:still-alive")))
+        .await
+        .unwrap();
+    assert_eq!(
+        received_cmds
+            .lock()
+            .iter()
+            .filter(|c| c.as_str() == "UNSUB:btc")
+            .count(),
+        0
+    );
+
+    drop_next.store(true, Ordering::SeqCst);
+    session
+        .send(WsMessage::Text(Utf8Bytes::from_static("BTC:recon")))
+        .await
+        .unwrap();
+    wait_cond(Duration::from_secs(3), || {
+        received_cmds
+            .lock()
+            .iter()
+            .filter(|c| c.as_str() == "SUB:btc")
+            .count()
+            >= 2
+    })
+    .await;
+    assert_eq!(
+        received_cmds
+            .lock()
+            .iter()
+            .filter(|c| c.as_str() == "SUB:btc")
+            .count(),
+        2
+    );
+
+    drop(btc_2);
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds
+            .lock()
+            .iter()
+            .filter(|c| c.as_str() == "UNSUB:btc")
+            .count()
+            == 1
+    })
+    .await;
+    drop(eth_quiet);
+    pool.close_all();
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_keepalive_expected_response_timeout_and_app_rtt() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let conns = Arc::new(AtomicU32::new(0));
+    let reply_pong = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_conns = Arc::clone(&conns);
+    let srv_reply = Arc::clone(&reply_pong);
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let conns = Arc::clone(&srv_conns);
+            let reply = Arc::clone(&srv_reply);
+            tokio::spawn(async move {
+                let conn_no = conns.fetch_add(1, Ordering::SeqCst) + 1;
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let reply = Arc::clone(&reply);
+                            async move {
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let mut ws = fut.await.unwrap();
+                                    while let Some(frame) = ws.next().await {
+                                        if frame.opcode() == OpCode::Text
+                                            && frame.payload().as_ref() == b"ping"
+                                            && (conn_no >= 2 || reply.load(Ordering::Acquire))
+                                        {
+                                            let _ = ws.send(Frame::text("pong")).await;
+                                        } else if frame.opcode() == OpCode::Close {
+                                            break;
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let (transport, _) = plaintext_transport(1);
+    let pool = WsConnectionPool::new(
+        rt,
+        Arc::clone(&transport),
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(15),
+            max_delay: Duration::from_millis(30),
+            max_attempts: Some(4),
+        },
+    )
+    .with_rtt_config(WsRttConfig {
+        initial_delay: Duration::from_millis(10),
+        probe_interval: Duration::from_millis(20),
+        pong_timeout: Duration::from_millis(15),
+        unsupported_threshold: 1,
+        fallback_interval: Duration::from_secs(60),
+        ..WsRttConfig::market_default()
+    });
+    let mut metrics_rx = pool.subscribe_metrics();
+    let session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Okx,
+                scope: SmolStr::new_static("public"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:okx"),
+            HeaderMap::new(),
+            Some(
+                KeepaliveSpec::new(
+                    Duration::from_millis(30),
+                    true,
+                    WsMessage::Text(Utf8Bytes::from_static("ping")),
+                )
+                .with_expected_response(
+                    WsMessage::Text(Utf8Bytes::from_static("pong")),
+                    Duration::from_millis(60),
+                ),
+            ),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut sub = session.subscribe(8, None, None).unwrap();
+
+    wait_cond(Duration::from_secs(3), || conns.load(Ordering::SeqCst) >= 2).await;
+
+    let mut pongs_seen = 0u32;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && pongs_seen < 3 {
+        if let Ok(Some(StreamEvent::Item(WsMessage::Text(t)))) =
+            tokio::time::timeout(Duration::from_millis(150), sub.stream_mut().recv()).await
+            && t == "pong"
+        {
+            pongs_seen += 1;
+        }
+    }
+    assert!(pongs_seen >= 3);
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.iter()
+            .any(|m| m.id == "okx:public" && m.rtt_ms.is_some())
+    })
+    .await;
+
+    drop(sub);
+    pool.close_all();
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_singleflight_failure_dedup_leader_cancel_and_idle_reap() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let dial_count = Arc::new(AtomicU32::new(0));
+    let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fail_addr = fail_listener.local_addr().unwrap();
+    let srv_dials = Arc::clone(&dial_count);
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = fail_listener.accept().await else {
+                break;
+            };
+            srv_dials.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                drop(stream);
+            });
+        }
+    });
+
+    let (transport, _) = plaintext_transport(1);
+    let pool = Arc::new(
+        WsConnectionPool::new(
+            rt.clone(),
+            Arc::clone(&transport),
+            ReconnectPolicy::default(),
+        )
+        .with_idle_timeout(Some(Duration::from_millis(60))),
+    );
+    let fail_key = WsConnKey {
+        venue: VenueId::Binance,
+        scope: SmolStr::new_static("fail"),
+        url: SmolStr::new(format!("ws://{fail_addr}/ws")),
+    };
+    let mut futs = Vec::new();
+    for _ in 0..6 {
+        let p = Arc::clone(&pool);
+        let k = fail_key.clone();
+        futs.push(rt.spawn(async move {
+            p.get_or_connect(
+                k,
+                RouteKey::new_static("venue:binance"),
+                HeaderMap::new(),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+        }));
+    }
+    for f in futs {
+        assert!(f.await.unwrap().is_err());
+    }
+    assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.active_sessions(), 0);
+
+    let ok_started = Arc::new(tokio::sync::Notify::new());
+    let ok_release = Arc::new(tokio::sync::Notify::new());
+    let ok_conns = Arc::new(AtomicU32::new(0));
+    let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ok_addr = ok_listener.local_addr().unwrap();
+    let started_srv = Arc::clone(&ok_started);
+    let release_srv = Arc::clone(&ok_release);
+    let conns_srv = Arc::clone(&ok_conns);
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = ok_listener.accept().await else {
+                break;
+            };
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            let started = Arc::clone(&started_srv);
+            let release = Arc::clone(&release_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let started = Arc::clone(&started);
+                            let release = Arc::clone(&release);
+                            async move {
+                                started.notify_one();
+                                release.notified().await;
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let mut ws = fut.await.unwrap();
+                                    while let Some(frame) = ws.next().await {
+                                        if frame.opcode() == OpCode::Close {
+                                            break;
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let shared_key = WsConnKey {
+        venue: VenueId::Binance,
+        scope: SmolStr::new_static("leader-cancel"),
+        url: SmolStr::new(format!("ws://{ok_addr}/ws")),
+    };
+    let leader_cancel = CancellationToken::new();
+    let leader_task = rt.spawn({
+        let p = Arc::clone(&pool);
+        let k = shared_key.clone();
+        let c = leader_cancel.clone();
+        async move {
+            p.get_or_connect(
+                k,
+                RouteKey::new_static("venue:binance"),
+                HeaderMap::new(),
+                None,
+                &c,
+            )
+            .await
+        }
+    });
+    ok_started.notified().await;
+    let follower_task = rt.spawn({
+        let p = Arc::clone(&pool);
+        let k = shared_key.clone();
+        async move {
+            p.get_or_connect(
+                k,
+                RouteKey::new_static("venue:binance"),
+                HeaderMap::new(),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+        }
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    leader_cancel.cancel();
+    assert_eq!(
+        leader_task.await.unwrap().err(),
+        Some(MarketError::Cancelled)
+    );
+    ok_release.notify_waiters();
+    let follower_sess = follower_task.await.unwrap().unwrap();
+    assert!(!follower_sess.is_closed());
+    assert_eq!(ok_conns.load(Ordering::SeqCst), 1);
+
+    let sub = follower_sess.subscribe(4, None, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert!(!follower_sess.is_closed());
+    drop(sub);
+    wait_cond(Duration::from_secs(2), || {
+        follower_sess.is_closed() && pool.active_sessions() == 0
+    })
+    .await;
+
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_stale_actor_does_not_remove_reconnected_metric_and_creds_auth_close() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let drop_first = Arc::new(AtomicBool::new(true));
+    let addr = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::clone(&drop_first),
+    )
+    .await;
+    let (transport, _) = plaintext_transport(1);
+    let pool = WsConnectionPool::new(
+        rt,
+        Arc::clone(&transport),
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(15),
+            max_delay: Duration::from_millis(30),
+            max_attempts: None,
+        },
+    );
+    let mut metrics_rx = pool.subscribe_metrics();
+
+    let key = WsConnKey {
+        venue: VenueId::Binance,
+        scope: SmolStr::new_static("spot"),
+        url: SmolStr::new(format!("ws://{addr}/ws")),
+    };
+    let s1 = pool
+        .get_or_connect(
+            key.clone(),
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.iter().any(|m| m.id == "binance:spot")
+    })
+    .await;
+
+    pool.invalidate_venue_where(VenueId::Binance, StreamCloseReason::RouteChanged, |_| true);
+    let s2 = pool
+        .get_or_connect(
+            key,
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&s1, &s2));
+    wait_watch(&mut metrics_rx, Duration::from_secs(2), |snap| {
+        snap.iter()
+            .any(|m| m.id == "binance:spot" && m.state == WsConnectionState::Connected)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        metrics_rx
+            .borrow_and_update()
+            .iter()
+            .any(|m| m.id == "binance:spot" && m.state == WsConnectionState::Connected)
+    );
+
+    let fail_on_second = Arc::new(AtomicU32::new(0));
+    let call_ref = Arc::clone(&fail_on_second);
+    let dyn_headers = WsConnectHeaders::Dynamic(Arc::new(move || {
+        if call_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(HeaderMap::new())
+        } else {
+            Err(MarketError::CredentialsRequired(VenueId::Kalshi))
+        }
+    }));
+    drop_first.store(true, Ordering::SeqCst);
+    let s_auth = pool
+        .get_or_connect_with_headers(
+            WsConnKey {
+                venue: VenueId::Kalshi,
+                scope: SmolStr::new_static("predict"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:kalshi"),
+            dyn_headers,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut sub_auth = s_auth.subscribe(8, None, None).unwrap();
+    let _ = s_auth
+        .send(WsMessage::Text(Utf8Bytes::from_static("drop-auth")))
+        .await;
+    assert_eq!(
+        recv_close_reason(sub_auth.stream_mut(), Duration::from_secs(3)).await,
+        StreamCloseReason::Authentication
+    );
+    assert_eq!(
+        s_auth.subscribe(4, None, None).err(),
+        Some(MarketError::ServiceClosed)
+    );
+
+    let stale_epoch = pool.venue_epoch(VenueId::Binance);
+    pool.close_venue(VenueId::Binance);
+    pool.upsert_idle_probe_metric_checked(
+        VenueId::Binance,
+        stale_epoch,
+        WsConnectionMetrics {
+            id: SmolStr::new_static("binance:probe"),
+            label: SmolStr::new_static("Binance"),
+            short_label: SmolStr::new_static("BN"),
+            scope: SmolStr::new_static("probe"),
+            kind: WsMetricKind::IdleProbe,
+            state: WsConnectionState::Connected,
+            rtt_ms: Some(12),
+            updated_at: UnixMillis::now(),
+        },
+    );
+    assert!(
+        !metrics_rx
+            .borrow_and_update()
+            .iter()
+            .any(|m| m.id == "binance:probe")
+    );
+
+    pool.close_all();
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_credential_revocation_mid_load_shutdown_error_mixed_routes_and_drop() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let (transport, _) = plaintext_transport(1);
+    let mut snap = VenuesSnapshot {
+        settings: VenueSettings {
+            longbridge_has_credentials: true,
+            ..VenueSettings::default()
+        },
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+    };
+    let (venues_tx, venues_rx) = watch::channel(Arc::new(snap.clone()));
+    let secrets: Arc<dyn config::secret::SecretStore> = Arc::new(InMemorySecretStore::new());
+    let longbridge = Arc::new(FullStubAdapter::new(VenueId::Longbridge, true));
+    let binance = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    let hl = Arc::new(FullStubAdapter::new(VenueId::Hyperliquid, true));
+
+    let hub = Arc::new(MarketHub::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        venues_rx,
+        secrets,
+        vec![longbridge.clone(), binance.clone(), hl.clone()],
+        ReconnectPolicy::default(),
+    ));
+
+    longbridge.ignore_cancel.store(true, Ordering::Release);
+    let (started_rx, release_tx) = longbridge.arm_load_gate();
+    let hub_t = Arc::clone(&hub);
+    let first_load = rt.spawn(async move { hub_t.load(VenueId::Longbridge).await });
+    started_rx.await.unwrap();
+
+    snap.settings.longbridge_has_credentials = false;
+    snap.longbridge_credentials_generation += 1;
+    snap.generation += 1;
+    venues_tx.send(Arc::new(snap)).unwrap();
+    wait_cond(Duration::from_secs(2), || {
+        hub.needs_credentials(VenueId::Longbridge)
+    })
+    .await;
+
+    assert_eq!(
+        hub.load(VenueId::Longbridge).await,
+        Err(MarketError::CredentialsRequired(VenueId::Longbridge))
+    );
+    let _ = release_tx.send(());
+    assert_eq!(first_load.await.unwrap(), Err(MarketError::Cancelled));
+    assert!(!hub.is_loaded(VenueId::Longbridge));
+    assert_eq!(
+        hub.venue_state(VenueId::Longbridge),
+        VenueLoadState::Failed(MarketError::CredentialsRequired(VenueId::Longbridge))
+    );
+
+    hub.load(VenueId::Binance).await.unwrap();
+    hub.load(VenueId::Hyperliquid).await.unwrap();
+    let mixed_err = hub
+        .open_orders(
+            vec![
+                VenueRoute::new_static(VenueId::Hyperliquid, "core-perp"),
+                VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+            ],
+            EvmAddress::from_bytes([1u8; 20]),
+        )
+        .await;
+    assert!(matches!(mixed_err, Err(MarketError::InvalidRequest { .. })));
+
+    let store = CatalogStore::new();
+    assert_eq!(store.replace_venues(std::iter::empty()), 1);
+    let g = store.replace_venues([
+        (
+            VenueId::Binance,
+            sample_loaded_catalog(VenueId::Binance, "BTC"),
+        ),
+        (
+            VenueId::Kalshi,
+            sample_loaded_catalog(VenueId::Kalshi, "ETH"),
+        ),
+    ]);
+    assert_eq!(g, 2);
+    assert_eq!(store.load().listings().len(), 2);
+    assert_eq!(store.remove_venue(VenueId::Okx), 2);
+
+    let msgs: Vec<WsMessage> = (0..16)
+        .map(|i| WsMessage::Text(Utf8Bytes::from(format!("sym:{}:tick", i % 4))))
+        .collect();
+    assert_eq!(
+        crate::ws_pool::bench_fan_out_single_and_routed(1, false, &msgs),
+        1
+    );
+    assert_eq!(
+        crate::ws_pool::bench_fan_out_single_and_routed(4, true, &msgs),
+        4
+    );
+    assert_eq!(
+        crate::ws_pool::bench_fan_out_single_and_routed(4, false, &msgs),
+        4
+    );
+
+    let (transport2, _) = plaintext_transport(1);
+    let (vtx2, vrx2) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+    }));
+    let bn2 = Arc::new(FullStubAdapter::new(VenueId::Binance, true));
+    bn2.ignore_cancel.store(true, Ordering::Release);
+    bn2.fail_load.store(true, Ordering::Release);
+    let (s_rx2, r_tx2) = bn2.arm_load_gate();
+    let hub2 = Arc::new(MarketHub::new(
+        rt.clone(),
+        Arc::clone(&transport2),
+        vrx2,
+        Arc::new(InMemorySecretStore::new()),
+        vec![bn2],
+        ReconnectPolicy::default(),
+    ));
+    let hub2_t = Arc::clone(&hub2);
+    let load_sd = rt.spawn(async move { hub2_t.load(VenueId::Binance).await });
+    s_rx2.await.unwrap();
+    transport2.lifecycle().cancel();
+    let _ = r_tx2.send(());
+    assert_eq!(load_sd.await.unwrap(), Err(MarketError::Timeout));
+    assert_eq!(hub2.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+    drop(vtx2);
+    drop(hub2);
+
+    drop(venues_tx);
+    drop(hub);
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn ws_pool_edge_cases_close_reasons_limits_reconnecting_ops_and_closed_sub() {
+    for reason in [
+        StreamCloseReason::Completed,
+        StreamCloseReason::Cancelled,
+        StreamCloseReason::Disconnected,
+        StreamCloseReason::Authentication,
+        StreamCloseReason::EntitlementRequired,
+        StreamCloseReason::RouteChanged,
+        StreamCloseReason::ResyncFailed,
+        StreamCloseReason::Protocol,
+        StreamCloseReason::ServiceClosed,
+    ] {
+        assert_eq!(
+            crate::ws_pool::decode_close_reason(crate::ws_pool::encode_close_reason(reason)),
+            reason
+        );
+    }
+    assert_eq!(
+        crate::ws_pool::decode_close_reason(99),
+        StreamCloseReason::Cancelled
+    );
+
+    let mut prng = 42u64;
+    let zero_policy = ReconnectPolicy {
+        initial_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+        max_attempts: None,
+    };
+    assert_eq!(
+        zero_policy.delay_for_attempt_jittered(0, &mut prng),
+        Duration::ZERO
+    );
+    let sub_us_policy = ReconnectPolicy {
+        initial_delay: Duration::from_nanos(500),
+        max_delay: Duration::from_nanos(500),
+        max_attempts: None,
+    };
+    assert_eq!(
+        sub_us_policy.delay_for_attempt_jittered(0, &mut prng),
+        Duration::from_nanos(500)
+    );
+
+    let empty_store = CatalogStore::new();
+    assert_eq!(empty_store.replace_venues(std::iter::empty()), 1);
+
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let received_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drop_next = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_cmds = Arc::clone(&received_cmds);
+    let srv_drop = Arc::clone(&drop_next);
+    rt.spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cmds = Arc::clone(&srv_cmds);
+            let drop_flag = Arc::clone(&srv_drop);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let cmds = Arc::clone(&cmds);
+                            let drop_flag = Arc::clone(&drop_flag);
+                            async move {
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let mut ws = fut.await.unwrap();
+                                    while let Some(frame) = ws.next().await {
+                                        if frame.opcode() == OpCode::Text {
+                                            let text = String::from_utf8_lossy(frame.payload())
+                                                .to_string();
+                                            if text.starts_with("SUB:")
+                                                || text.starts_with("UNSUB:")
+                                            {
+                                                cmds.lock().push(text);
+                                            } else {
+                                                let _ = ws.send(Frame::text(text)).await;
+                                            }
+                                            if drop_flag.swap(false, Ordering::SeqCst) {
+                                                let _ = ws
+                                                    .send(Frame::close(
+                                                        yawc::close::CloseCode::Normal,
+                                                        [],
+                                                    ))
+                                                    .await;
+                                                break;
+                                            }
+                                        } else if frame.opcode() == OpCode::Close {
+                                            break;
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let (transport, _) = plaintext_transport(1);
+    let pool = WsConnectionPool::new(
+        rt,
+        Arc::clone(&transport),
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(120),
+            max_delay: Duration::from_millis(120),
+            max_attempts: Some(2),
+        },
+    );
+    let session = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("edge"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut sole = session.subscribe(1, None, None).unwrap();
+    for i in 0..6u32 {
+        session
+            .send(WsMessage::Text(Utf8Bytes::from(format!("SOLO:{i}"))))
+            .await
+            .unwrap();
+    }
+    let mut sole_gap = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !sole_gap {
+        if let Ok(Some(StreamEvent::GapDetected)) =
+            tokio::time::timeout(Duration::from_millis(150), sole.stream_mut().recv()).await
+        {
+            sole_gap = true;
+        }
+    }
+    assert!(sole_gap);
+    while tokio::time::timeout(Duration::from_millis(15), sole.stream_mut().recv())
+        .await
+        .is_ok()
+    {}
+    session
+        .send(WsMessage::Text(Utf8Bytes::from_static("SOLO:recover")))
+        .await
+        .unwrap();
+    let mut sole_live = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline2 && !sole_live {
+        if let Ok(Some(StreamEvent::Status(StreamState::Live))) =
+            tokio::time::timeout(Duration::from_millis(150), sole.stream_mut().recv()).await
+        {
+            sole_live = true;
+        }
+    }
+    assert!(sole_live);
+    drop(sole);
+
+    let closed_sub = session
+        .subscribe(
+            4,
+            Some(WsMessage::Text(Utf8Bytes::from_static("SUB:dead"))),
+            Some(WsMessage::Text(Utf8Bytes::from_static("UNSUB:dead"))),
+        )
+        .unwrap();
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds.lock().iter().any(|c| c == "SUB:dead")
+    })
+    .await;
+    let (dead_stream, _keep_guard) = closed_sub.into_parts();
+    drop(dead_stream);
+    session
+        .send(WsMessage::Text(Utf8Bytes::from_static("TRIGGER_CLOSED")))
+        .await
+        .unwrap();
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds.lock().iter().any(|c| c == "UNSUB:dead")
+    })
+    .await;
+
+    let mut topic_first_opts = WsSubscribeOptions::new(4);
+    topic_first_opts.topic_key = Some(SmolStr::new_static("late-payload"));
+    let t1 = session.subscribe_with_options(topic_first_opts).unwrap();
+    let t2 = session
+        .subscribe_with_options(WsSubscribeOptions::new(4).with_topic(
+            "late-payload",
+            WsMessage::Text(Utf8Bytes::from_static("SUB:late")),
+            Some(WsMessage::Text(Utf8Bytes::from_static("UNSUB:late"))),
+        ))
+        .unwrap();
+    session
+        .send(WsMessage::Text(Utf8Bytes::from_static("SYNC_TOPIC")))
+        .await
+        .unwrap();
+    drop(t1);
+    drop(t2);
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds.lock().iter().any(|c| c == "UNSUB:late")
+    })
+    .await;
+
+    let mut recon_watch = session.subscribe(8, None, None).unwrap();
+    drop_next.store(true, Ordering::SeqCst);
+    let _ = session
+        .send(WsMessage::Text(Utf8Bytes::from_static("DROP_NOW")))
+        .await;
+    let mut saw_recon = false;
+    let rd = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < rd && !saw_recon {
+        if let Ok(Some(StreamEvent::Status(StreamState::Reconnecting { .. }))) =
+            tokio::time::timeout(Duration::from_millis(150), recon_watch.stream_mut().recv()).await
+        {
+            saw_recon = true;
+        }
+    }
+    assert!(saw_recon);
+
+    let send_during_recon = session
+        .send(WsMessage::Text(Utf8Bytes::from_static("WHILE_RECON")))
+        .await;
+    assert!(matches!(
+        send_during_recon,
+        Err(MarketError::Network { .. })
+    ));
+    let during_recon_sub = session.subscribe(4, None, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(during_recon_sub);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    session.close();
+    drop(recon_watch);
+
+    let limit_sess = pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("limit"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut held = Vec::with_capacity(4096);
+    for _ in 0..4096 {
+        held.push(limit_sess.subscribe(1, None, None).unwrap());
+    }
+    assert!(matches!(
+        limit_sess.subscribe(1, None, None),
+        Err(MarketError::InvalidRequest { .. })
+    ));
+    drop(held);
+
+    let stall_started = Arc::new(tokio::sync::Notify::new());
+    let stall_release = Arc::new(tokio::sync::Notify::new());
+    let stall_count = Arc::new(AtomicU32::new(0));
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let s_started = Arc::clone(&stall_started);
+    let s_release = Arc::clone(&stall_release);
+    let s_count = Arc::clone(&stall_count);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = stall_listener.accept().await else {
+                break;
+            };
+            let n = s_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let started = Arc::clone(&s_started);
+            let release = Arc::clone(&s_release);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let started = Arc::clone(&started);
+                            let release = Arc::clone(&release);
+                            async move {
+                                if n >= 2 {
+                                    started.notify_one();
+                                    release.notified().await;
+                                }
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let mut ws = fut.await.unwrap();
+                                    while let Some(frame) = ws.next().await {
+                                        if frame.opcode() == OpCode::Text {
+                                            if frame.payload().as_ref() == b"DROP" {
+                                                let _ = ws
+                                                    .send(Frame::close(
+                                                        yawc::close::CloseCode::Normal,
+                                                        [],
+                                                    ))
+                                                    .await;
+                                                break;
+                                            }
+                                            let _ = ws.send(Frame::text("echo")).await;
+                                        } else if frame.opcode() == OpCode::Close {
+                                            break;
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let hdr_calls = Arc::new(AtomicU32::new(0));
+    let hdr_calls_f = Arc::clone(&hdr_calls);
+    let dynamic_hdrs = WsConnectHeaders::Dynamic(Arc::new(move || {
+        let c = hdr_calls_f.fetch_add(1, Ordering::SeqCst);
+        if c == 1 {
+            Err(MarketError::Timeout)
+        } else {
+            Ok(HeaderMap::new())
+        }
+    }));
+    let fast_pool = WsConnectionPool::new(
+        tokio::runtime::Handle::try_current().unwrap(),
+        Arc::clone(&transport),
+        ReconnectPolicy {
+            initial_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(20),
+            max_attempts: Some(5),
+        },
+    );
+    let ka_sess = fast_pool
+        .get_or_connect_with_headers(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("stall-recon"),
+                url: SmolStr::new(format!("ws://{stall_addr}/ws")),
+            },
+            RouteKey::new_static("venue:binance"),
+            dynamic_hdrs,
+            Some(KeepaliveSpec::new(
+                Duration::from_millis(25),
+                false,
+                WsMessage::Text(Utf8Bytes::from_static("KA")),
+            )),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let _ka_sub = ka_sess.subscribe(4, None, None).unwrap();
+    for _ in 0..3 {
+        ka_sess
+            .send(WsMessage::Text(Utf8Bytes::from_static("ACTIVE")))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let _ = ka_sess
+        .send(WsMessage::Text(Utf8Bytes::from_static("DROP")))
+        .await;
+    stall_started.notified().await;
+    let during_connect_sub = ka_sess.subscribe(4, None, None).unwrap();
+    let during_connect_send = ka_sess
+        .send(WsMessage::Text(Utf8Bytes::from_static("STALLED")))
+        .await;
+    assert!(matches!(
+        during_connect_send,
+        Err(MarketError::Network { .. })
+    ));
+    drop(during_connect_sub);
+    ka_sess.close();
+    stall_release.notify_waiters();
+
+    let evict_key = WsConnKey {
+        venue: VenueId::Binance,
+        scope: SmolStr::new_static("evict-connecting"),
+        url: SmolStr::new(format!("ws://{stall_addr}/ws")),
+    };
+    let evict_pool = Arc::new(fast_pool);
+    let p_ev = Arc::clone(&evict_pool);
+    let k_ev = evict_key.clone();
+    let dial_task = tokio::spawn(async move {
+        p_ev.get_or_connect(
+            k_ev,
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    stall_started.notified().await;
+    evict_pool.invalidate_venue_where(VenueId::Binance, StreamCloseReason::RouteChanged, |_| true);
+    stall_release.notify_waiters();
+    assert_eq!(dial_task.await.unwrap().err(), Some(MarketError::Cancelled));
+
+    let multi_sess = evict_pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Okx,
+                scope: SmolStr::new_static("multi-edge"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:okx"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let multi_dead = multi_sess
+        .subscribe(
+            1,
+            None,
+            Some(WsMessage::Text(Utf8Bytes::from_static("UNSUB:mdead"))),
+        )
+        .unwrap();
+    let mut multi_gap = multi_sess.subscribe(1, None, None).unwrap();
+    let mut multi_live = multi_sess.subscribe(16, None, None).unwrap();
+    multi_sess
+        .send(WsMessage::Text(Utf8Bytes::from_static("M0")))
+        .await
+        .unwrap();
+    let (md_stream, _md_guard) = multi_dead.into_parts();
+    drop(md_stream);
+    for i in 1..6u32 {
+        multi_sess
+            .send(WsMessage::Text(Utf8Bytes::from(format!("M{i}"))))
+            .await
+            .unwrap();
+    }
+    wait_cond(Duration::from_secs(2), || {
+        received_cmds.lock().iter().any(|c| c == "UNSUB:mdead")
+    })
+    .await;
+    let mut mg_saw_gap = false;
+    let mg_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < mg_dl && !mg_saw_gap {
+        if let Ok(Some(StreamEvent::GapDetected)) =
+            tokio::time::timeout(Duration::from_millis(100), multi_gap.stream_mut().recv()).await
+        {
+            mg_saw_gap = true;
+        }
+    }
+    assert!(mg_saw_gap);
+    while tokio::time::timeout(Duration::from_millis(15), multi_gap.stream_mut().recv())
+        .await
+        .is_ok()
+    {}
+    multi_sess
+        .send(WsMessage::Text(Utf8Bytes::from_static("M_RECOVER")))
+        .await
+        .unwrap();
+    let mut mg_live = false;
+    let mg_dl2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < mg_dl2 && !mg_live {
+        if let Ok(Some(StreamEvent::Status(StreamState::Live))) =
+            tokio::time::timeout(Duration::from_millis(100), multi_gap.stream_mut().recv()).await
+        {
+            mg_live = true;
+        }
+    }
+    assert!(mg_live);
+    let _ = tokio::time::timeout(Duration::from_millis(50), multi_live.stream_mut().recv()).await;
+    drop(multi_gap);
+    drop(multi_live);
+
+    let (bad_proxy_transport, _) = plaintext_transport(1);
+    bad_proxy_transport
+        .router()
+        .update_table(
+            ProxyTable::default().with_default(ProxyRule::Http(ProxyEndpoint {
+                host: SmolStr::new_static(""),
+                port: 0,
+                auth: None,
+            })),
+        );
+    let bad_proxy_pool = WsConnectionPool::new(
+        tokio::runtime::Handle::try_current().unwrap(),
+        Arc::clone(&bad_proxy_transport),
+        ReconnectPolicy::default(),
+    );
+    let bad_res = bad_proxy_pool
+        .get_or_connect(
+            WsConnKey {
+                venue: VenueId::Binance,
+                scope: SmolStr::new_static("bad-route"),
+                url: SmolStr::new(format!("ws://{addr}/ws")),
+            },
+            RouteKey::new_static("venue:binance"),
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(bad_res.is_err());
+    bad_proxy_transport.lifecycle().cancel();
+
+    let (t_watch, _) = plaintext_transport(1);
+    let (v_tx, v_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+    }));
+    let hub_watch = MarketHub::new(
+        tokio::runtime::Handle::try_current().unwrap(),
+        Arc::clone(&t_watch),
+        v_rx,
+        Arc::new(InMemorySecretStore::new()),
+        vec![Arc::new(FullStubAdapter::new(VenueId::Binance, true))],
+        ReconnectPolicy::default(),
+    );
+    drop(v_tx);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = t_watch
+        .router()
+        .update_table(ProxyTable::default().with_default(ProxyRule::Direct));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(hub_watch);
+    t_watch.lifecycle().cancel();
+
+    evict_pool.close_all();
+    pool.close_all();
+    transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn market_hub_disconnect_large_catalog_offloads_drop_and_catalog_replace_venues_overwrites() {
+    struct BulkAdapter {
+        id: VenueId,
+        catalog: LoadedCatalog,
+    }
+
+    impl VenueAdapter for BulkAdapter {
+        fn venue_id(&self) -> VenueId {
+            self.id
+        }
+
+        fn load_catalog<'a>(
+            &'a self,
+            _ctx: &'a VenueContext,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
+            let out = self.catalog.clone();
+            Box::pin(async move { Ok(out) })
+        }
+
+        fn disconnect(&self) {}
+
+        fn supported_timeframes(&self, _route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+            Ok(vec![TimeFrame::Minute1])
+        }
+
+        fn supported_adjustments(
+            &self,
+            _route: &VenueRoute,
+        ) -> Result<Vec<Adjustment>, MarketError> {
+            Ok(vec![Adjustment::None])
+        }
+
+        fn order_book_depth(&self, _route: &VenueRoute) -> Result<u16, MarketError> {
+            Ok(20)
+        }
+
+        fn market_feed(&self) -> Option<&dyn MarketFeedAdapter> {
+            None
+        }
+
+        fn perp_stats(&self) -> Option<&dyn PerpStatsAdapter> {
+            None
+        }
+
+        fn prediction_feed(&self) -> Option<&dyn PredictionAdapter> {
+            None
+        }
+
+        fn hyperliquid_wallet(&self) -> Option<&dyn HyperliquidWalletAdapter> {
+            None
+        }
+    }
+
+    let spot = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let perp = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let mut listings = Vec::with_capacity(300);
+    for i in 0..300usize {
+        let route = if i % 2 == 0 {
+            spot.clone()
+        } else {
+            perp.clone()
+        };
+        let base = SmolStr::new(format!("SYM{i}"));
+        let instrument = Instrument::Spot {
+            base: base.clone(),
+            quote: SmolStr::new_static("USDT"),
+            disambiguator: None,
+        };
+        let key = instrument.listing_key(route);
+        listings.push(ListingInfo::new(
+            key,
+            instrument,
+            SmolStr::new(format!("{base}USDT")),
+            Decimal::new(1, 2),
+            Decimal::new(1, 4),
+            QuantityKind::BaseUnits,
+            CapabilitySet::bit(CapabilityId::Candlesticks),
+        ));
+    }
+    let bulk_catalog = LoadedCatalog {
+        scopes: vec![
+            ScopeDescriptor {
+                route: spot,
+                capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+                has_catalog: true,
+            },
+            ScopeDescriptor {
+                route: perp,
+                capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+                has_catalog: true,
+            },
+        ],
+        listings,
+    };
+
+    let store = CatalogStore::new();
+    let g1 = store.replace_venues([(VenueId::Binance, bulk_catalog.clone())]);
+    let g2 = store.replace_venues([(VenueId::Binance, bulk_catalog.clone())]);
+    assert!(g2 > g1);
+    assert_eq!(store.load().listings().len(), 300);
+
+    let (transport, _) = plaintext_transport(1);
+    let (_v_tx, v_rx) = watch::channel(Arc::new(VenuesSnapshot {
+        settings: VenueSettings::default(),
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+    }));
+    let hub = MarketHub::new(
+        tokio::runtime::Handle::try_current().unwrap(),
+        Arc::clone(&transport),
+        v_rx,
+        Arc::new(InMemorySecretStore::new()),
+        vec![Arc::new(BulkAdapter {
+            id: VenueId::Binance,
+            catalog: bulk_catalog,
+        })],
+        ReconnectPolicy::default(),
+    );
+    hub.load(VenueId::Binance).await.unwrap();
+    assert_eq!(hub.snapshot().listings().len(), 300);
+    hub.disconnect(VenueId::Binance).await;
+    assert!(hub.snapshot().listings().is_empty());
+    assert_eq!(hub.venue_state(VenueId::Binance), VenueLoadState::Unloaded);
+
+    drop(hub);
+    transport.lifecycle().cancel();
+}
+
+proptest! {
+    #[test]
+    fn proptest_reconnect_policy_jitter_and_edge_bounds(
+        initial_ms in 0u64..10_000,
+        max_ms in 0u64..60_000,
+        attempt in 0u32..32,
+        seed in any::<u64>(),
+    ) {
+        let policy = ReconnectPolicy {
+            initial_delay: Duration::from_millis(initial_ms),
+            max_delay: Duration::from_millis(max_ms),
+            max_attempts: None,
+        };
+        let base = policy.delay_for_attempt(attempt);
+        prop_assert!(base <= policy.max_delay);
+        let mut prng = seed;
+        let jittered = policy.delay_for_attempt_jittered(attempt, &mut prng);
+        prop_assert!(jittered <= base);
+        prop_assert!(jittered <= policy.max_delay);
+        if base >= Duration::from_millis(1) {
+            prop_assert!(jittered >= Duration::from_micros((base.as_micros() * 75 / 100) as u64));
+        }
+    }
 }

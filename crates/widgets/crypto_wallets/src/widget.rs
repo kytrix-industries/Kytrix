@@ -3,7 +3,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use data_core::error::LocalizedError as _;
+use data_core::{address::WalletAddress, error::LocalizedError as _};
 use i18n::t;
 use kytrix_model::{
     domains::{WalletChain, WalletSelection, compare_wallet_selections},
@@ -1388,8 +1388,20 @@ impl CryptoWalletsWidget {
             WalletChain::Ethereum => self.eth_selections.as_deref().unwrap_or(&[]),
             WalletChain::Solana => self.sol_selections.as_deref().unwrap_or(&[]),
         };
-        list.iter()
-            .any(|s| s.address.eq_ignore_ascii_case(key.address.as_str()))
+        let parsed = match key.chain {
+            WalletChain::Ethereum => {
+                WalletAddress::parse_evm_case_insensitive(key.address.as_str()).ok()
+            }
+            WalletChain::Solana => WalletAddress::parse_solana(key.address.as_str()).ok(),
+        };
+        if let Some(target) = parsed {
+            return list.iter().any(|s| s.address == target);
+        }
+        list.iter().any(|s| {
+            s.address
+                .to_smol_str()
+                .eq_ignore_ascii_case(key.address.as_str())
+        })
     }
 
     fn set_chain_selections(&mut self, chain: WalletChain, list: Option<Vec<WalletSelection>>) {
@@ -1800,7 +1812,7 @@ impl CryptoWalletsWidget {
         );
         let amount_text = payload.map_or_else(
             || SmolStr::new_static("--"),
-            |p| smol_str::format_smolstr!("{} {}", p.amount_str, symbol),
+            |p| smol_str::format_smolstr!("{} {}", p.amount, symbol),
         );
         let format_hover_addr = |id: u32| -> SmolStr {
             let Some(entry) = self.engine.addresses().get(id) else {
@@ -1911,7 +1923,7 @@ impl CryptoWalletsWidget {
             to_address: to_entry.map(|e| e.key.address.clone()),
             tx_hash,
             token_symbol: tok.map_or_else(|| SmolStr::new_static(""), |t| t.symbol.clone()),
-            token_address: tok.and_then(|t| t.address.clone()),
+            token_address: tok.and_then(|t| t.address.map(|a| a.to_smol_str())),
             counterparty,
             filter_address,
             alias_target: monitored_key,

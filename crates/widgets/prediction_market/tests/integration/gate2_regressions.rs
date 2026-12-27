@@ -44,7 +44,7 @@ fn regression_overround_excludes_closed_and_resolved_markets() {
         route,
         event_id: SmolStr::new_static("ev-ov-reg"),
     };
-    let make_mkt = |id: &str, open: bool, status: PredictionMarketStatus, yes_p: f64| {
+    let make_mkt = |id: &str, status: PredictionMarketStatus, yes_p: f64| {
         let m_ref = PredictionMarketRef {
             event: ev_ref.clone(),
             market_id: SmolStr::new(id),
@@ -62,7 +62,6 @@ fn regression_overround_excludes_closed_and_resolved_markets() {
             label: SmolStr::new(id),
             group_key: SmolStr::new_static("g"),
             group_label: SmolStr::new_static("G"),
-            open,
             status,
             resolved_outcome: None,
             headline: false,
@@ -99,8 +98,8 @@ fn regression_overround_excludes_closed_and_resolved_markets() {
         liquidity: None,
         end_time: None,
         markets: vec![
-            make_mkt("m0", false, PredictionMarketStatus::Resolved, 1.0),
-            make_mkt("m1", false, PredictionMarketStatus::Closed, 0.0),
+            make_mkt("m0", PredictionMarketStatus::Resolved, 1.0),
+            make_mkt("m1", PredictionMarketStatus::Closed, 0.0),
         ],
     };
     let mut idx = OutcomesIndex::default();
@@ -122,8 +121,8 @@ fn regression_overround_excludes_closed_and_resolved_markets() {
         liquidity: None,
         end_time: None,
         markets: vec![
-            make_mkt("m0", false, PredictionMarketStatus::Resolved, 1.0),
-            make_mkt("m1", true, PredictionMarketStatus::Open, 0.45),
+            make_mkt("m0", PredictionMarketStatus::Resolved, 1.0),
+            make_mkt("m1", PredictionMarketStatus::Open, 0.45),
         ],
     };
     idx.rebuild_from_event(&one_open_rest_resolved);

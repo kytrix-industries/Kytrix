@@ -7,10 +7,7 @@ use std::{
 };
 
 use ahash::AHashSet;
-use data_core::{
-    download::{BoxFuture, LocalTranslator},
-    error::LocalizedError,
-};
+use data_core::{download::BoxFuture, error::LocalizedError, translation::LocalTranslator};
 use parking_lot::Mutex;
 use proptest::prelude::*;
 use smol_str::{SmolStr, format_smolstr};

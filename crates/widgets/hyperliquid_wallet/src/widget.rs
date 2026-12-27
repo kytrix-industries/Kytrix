@@ -1564,7 +1564,7 @@ impl HyperliquidWalletWidget {
                 let row_data = TableRowContextData {
                     coin: Some(entry.coin.clone()),
                     address: Some(entry.wallet),
-                    tx_hash: (!entry.tx_hash.is_empty()).then(|| entry.tx_hash.clone()),
+                    tx_hash: entry.tx_hash,
                 };
                 self.live_feed_view.table_mut().open_row_context_menu(
                     &mut ctx.ui,
@@ -2326,17 +2326,17 @@ fn build_wallet_row_context(
                 .get(rec_idx)
                 .map(|f| f.fill.listing.symbol.clone()),
             address: Some(address),
-            tx_hash: wallet.twap_fills.get(rec_idx).map(|f| f.fill.hash.clone()),
+            tx_hash: wallet.twap_fills.get(rec_idx).and_then(|f| f.fill.hash),
         },
         TableKind::Fills => TableRowContextData {
             coin: wallet.fills.get(rec_idx).map(|f| f.listing.symbol.clone()),
             address: Some(address),
-            tx_hash: wallet.fills.get(rec_idx).map(|f| f.hash.clone()),
+            tx_hash: wallet.fills.get(rec_idx).and_then(|f| f.hash),
         },
         TableKind::LedgerTransfers => TableRowContextData {
             coin: wallet.ledger.get(rec_idx).and_then(|e| e.asset.clone()),
             address: Some(address),
-            tx_hash: wallet.ledger.get(rec_idx).map(|e| e.hash.clone()),
+            tx_hash: wallet.ledger.get(rec_idx).and_then(|e| e.hash),
         },
         TableKind::FundingHistory => TableRowContextData {
             coin: wallet
@@ -2344,7 +2344,7 @@ fn build_wallet_row_context(
                 .get(rec_idx)
                 .map(|f| f.listing.symbol.clone()),
             address: Some(address),
-            tx_hash: wallet.fundings.get(rec_idx).map(|f| f.hash.clone()),
+            tx_hash: wallet.fundings.get(rec_idx).and_then(|f| f.hash),
         },
         TableKind::LiveFeed => TableRowContextData {
             coin: None,

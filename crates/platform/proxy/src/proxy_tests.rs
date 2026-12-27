@@ -50,15 +50,12 @@ fn native_source_exposes_expected_fingerprint_env_keys() {
     assert!(keys.contains(&"HTTPS_PROXY"));
     assert!(keys.contains(&"ALL_PROXY"));
     assert!(keys.contains(&"NO_PROXY"));
-    if cfg!(target_os = "macos") {
-        assert_eq!(keys.len(), 4);
-    } else {
-        assert!(keys.contains(&"http_proxy"));
-        assert!(keys.contains(&"https_proxy"));
-        assert!(keys.contains(&"all_proxy"));
-        assert!(keys.contains(&"no_proxy"));
-        assert!(keys.contains(&"SOCKS_SERVER"));
-    }
+    assert!(keys.contains(&"http_proxy"));
+    assert!(keys.contains(&"https_proxy"));
+    assert!(keys.contains(&"all_proxy"));
+    assert!(keys.contains(&"no_proxy"));
+    assert!(keys.contains(&"SOCKS_SERVER"));
+    assert_eq!(keys.len(), 9);
     let _ = source.query_winhttp_ie_config();
     assert_eq!(
         source.env_var("KYTRIX_NONEXISTENT_PROXY_TEST_ENV_KEY_0001"),

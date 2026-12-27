@@ -4,8 +4,13 @@ use serde::{Deserialize, Serialize};
 use crate::instrument::ListingKey;
 
 const _: () = assert!(std::mem::size_of::<OrderBookLevel>() == 32);
-const _: () = assert!(std::mem::size_of::<Candle>() <= 120);
-const _: () = assert!(std::mem::size_of::<MarketTrade>() <= 56);
+const _: () = assert!(std::mem::size_of::<Candle>() == 112);
+const _: () = assert!(std::mem::size_of::<MarketTrade>() == 56);
+const _: () = assert!(std::mem::size_of::<OrderBookUpdate>() <= 152);
+const _: () = assert!(std::mem::size_of::<Ticker>() <= 232);
+const _: () = assert!(std::mem::size_of::<PerpMarketSnapshot>() <= 304);
+const _: () = assert!(std::mem::size_of::<ExtendedHoursQuote>() <= 120);
+const _: () = assert!(std::mem::size_of::<EquitySnapshot>() <= 352);
 
 #[derive(
     Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
@@ -65,6 +70,34 @@ pub enum TimeFrame {
 }
 
 impl TimeFrame {
+    pub const ALL: [Self; 25] = [
+        Self::Second1,
+        Self::Minute1,
+        Self::Minute2,
+        Self::Minute3,
+        Self::Minute5,
+        Self::Minute10,
+        Self::Minute15,
+        Self::Minute20,
+        Self::Minute30,
+        Self::Minute45,
+        Self::Hour1,
+        Self::Hour2,
+        Self::Hour3,
+        Self::Hour4,
+        Self::Hour6,
+        Self::Hour8,
+        Self::Hour12,
+        Self::Day1,
+        Self::Day2,
+        Self::Day3,
+        Self::Week1,
+        Self::Month1,
+        Self::Month3,
+        Self::Quarter1,
+        Self::Year1,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Second1 => "1s",
@@ -190,6 +223,20 @@ impl StatisticsTimeFrame {
             Self::Hour6 => "6h",
             Self::Hour12 => "12h",
             Self::Day1 => "1d",
+        }
+    }
+
+    pub const fn duration_ms(self) -> i64 {
+        match self {
+            Self::Minute5 => 300_000,
+            Self::Minute15 => 900_000,
+            Self::Minute30 => 1_800_000,
+            Self::Hour1 => 3_600_000,
+            Self::Hour2 => 7_200_000,
+            Self::Hour4 => 14_400_000,
+            Self::Hour6 => 21_600_000,
+            Self::Hour12 => 43_200_000,
+            Self::Day1 => 86_400_000,
         }
     }
 }
@@ -339,9 +386,9 @@ pub struct EquitySnapshot {
     pub volume_ratio: Option<Decimal>,
     pub turnover_rate: Option<Decimal>,
     pub trade_status: EquityTradeStatus,
-    pub pre_market: Option<ExtendedHoursQuote>,
-    pub post_market: Option<ExtendedHoursQuote>,
-    pub overnight: Option<ExtendedHoursQuote>,
+    pub pre_market: Option<Box<ExtendedHoursQuote>>,
+    pub post_market: Option<Box<ExtendedHoursQuote>>,
+    pub overnight: Option<Box<ExtendedHoursQuote>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

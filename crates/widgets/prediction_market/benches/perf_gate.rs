@@ -85,7 +85,6 @@ fn make_event(event_id: &str, count: usize) -> PredictionEventDetail {
             label: SmolStr::from(format!("Outcome {i}")),
             group_key: SmolStr::new_static("g"),
             group_label: SmolStr::new_static("G"),
-            open: true,
             status: PredictionMarketStatus::Open,
             resolved_outcome: None,
             headline: i == 0,

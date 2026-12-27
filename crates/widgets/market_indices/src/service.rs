@@ -158,7 +158,7 @@ impl MarketIndicesService {
         self.scope
             .start_or_replace(StreamKey::Entitlements, move |_epoch, cancel| async move {
                 let mut rx = source.subscribe_entitlements();
-                let initial = rx.borrow_and_update().clone();
+                let initial = *rx.borrow_and_update();
                 if sender
                     .send_event(TaggedEvent {
                         quotes_gen: None,
@@ -178,7 +178,7 @@ impl MarketIndicesService {
                             if changed.is_err() {
                                 break;
                             }
-                            let next = rx.borrow_and_update().clone();
+                            let next = *rx.borrow_and_update();
                             if sender.send_event(TaggedEvent {
                                 quotes_gen: None,
                                 catalog_gen: None,
@@ -420,6 +420,9 @@ impl MarketIndicesService {
 
     pub fn drain_events(&mut self, max_batch: usize, out: &mut Vec<ServiceEvent>) -> usize {
         out.clear();
+        if !self.channel.has_pending() {
+            return 0;
+        }
         self.drain_scratch.clear();
         let _ = self
             .channel

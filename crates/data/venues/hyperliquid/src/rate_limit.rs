@@ -12,30 +12,54 @@ use crate::config::RateLimitConfig;
 pub(crate) const WEIGHT_LIGHT: u32 = 2;
 pub(crate) const WEIGHT_HEAVY: u32 = 20;
 
-struct BucketState {
-    available: f64,
-    last_refill: Instant,
+const MIN_INTERVAL_NS: u128 = 1_000_000;
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+struct GcraState {
+    tat_ns: u128,
+    penalty_until_ns: u128,
+}
+
+struct GcraRefundGuard<'a> {
+    state: &'a Mutex<GcraState>,
+    origin: Instant,
+    cost_ns: u128,
+    armed: bool,
+}
+
+impl Drop for GcraRefundGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.cost_ns > 0 {
+            let now_ns = Instant::now()
+                .saturating_duration_since(self.origin)
+                .as_nanos();
+            let mut guard = self.state.lock();
+            guard.tat_ns = guard.tat_ns.saturating_sub(self.cost_ns).max(now_ns);
+        }
+    }
 }
 
 pub(crate) struct RateLimiter {
     config: RateLimitConfig,
-    capacity: f64,
-    refill_per_sec: f64,
-    state: Mutex<BucketState>,
+    capacity: u32,
+    interval_ns: u128,
+    origin: Instant,
+    state: Mutex<GcraState>,
     jitter_seq: AtomicU64,
 }
 
 impl RateLimiter {
     pub(crate) fn new(config: RateLimitConfig) -> Self {
-        let capacity = config.capacity.max(1) as f64;
-        let interval_secs = config.refill_interval.as_secs_f64().max(0.001);
+        let capacity = config.capacity.max(1);
+        let interval_ns = config.refill_interval.as_nanos().max(MIN_INTERVAL_NS);
         Self {
             config,
             capacity,
-            refill_per_sec: capacity / interval_secs,
-            state: Mutex::new(BucketState {
-                available: capacity,
-                last_refill: Instant::now(),
+            interval_ns,
+            origin: Instant::now(),
+            state: Mutex::new(GcraState {
+                tat_ns: 0,
+                penalty_until_ns: 0,
             }),
             jitter_seq: AtomicU64::new(0),
         }
@@ -56,35 +80,75 @@ impl RateLimiter {
         base.saturating_add(jitter).min(self.config.max_retry_delay)
     }
 
+    pub(crate) fn penalize_for(&self, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let now_ns = Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_nanos();
+        let until_ns = now_ns.saturating_add(delay.as_nanos());
+        let mut guard = self.state.lock();
+        guard.penalty_until_ns = guard.penalty_until_ns.max(until_ns);
+        guard.tat_ns = guard.tat_ns.max(until_ns);
+    }
+
+    fn cost_ns(&self, weight: u32) -> u128 {
+        let clamped = weight.min(self.capacity);
+        if clamped == 0 {
+            return 0;
+        }
+        u128::from(clamped)
+            .saturating_mul(self.interval_ns)
+            .div_ceil(u128::from(self.capacity))
+    }
+
     pub(crate) async fn acquire(
         &self,
         weight: u32,
         cancel: &CancellationToken,
     ) -> Result<(), MarketError> {
-        let needed = (weight as f64).min(self.capacity);
-        loop {
-            if cancel.is_cancelled() {
-                return Err(MarketError::Cancelled);
-            }
-            let wait = {
-                let mut guard = self.state.lock();
-                let now = Instant::now();
-                let elapsed = now.duration_since(guard.last_refill).as_secs_f64();
-                guard.available =
-                    (guard.available + elapsed * self.refill_per_sec).min(self.capacity);
-                guard.last_refill = now;
-                if guard.available >= needed {
-                    guard.available -= needed;
-                    return Ok(());
-                }
-                let deficit = needed - guard.available;
-                Duration::from_secs_f64((deficit / self.refill_per_sec).max(0.001))
-            };
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(MarketError::Cancelled),
-                _ = tokio::time::sleep(wait) => {}
-            }
+        if cancel.is_cancelled() {
+            return Err(MarketError::Cancelled);
         }
+        let cost = self.cost_ns(weight);
+        let wait_ns = {
+            let now_ns = Instant::now()
+                .saturating_duration_since(self.origin)
+                .as_nanos();
+            let mut guard = self.state.lock();
+            let base = guard.tat_ns.max(now_ns);
+            let new_tat = base.saturating_add(cost);
+            let allow_at = new_tat.saturating_sub(self.interval_ns);
+            let ready_at = allow_at.max(guard.penalty_until_ns);
+            guard.tat_ns = new_tat;
+            ready_at.saturating_sub(now_ns)
+        };
+        if wait_ns == 0 {
+            return Ok(());
+        }
+        let mut refund = GcraRefundGuard {
+            state: &self.state,
+            origin: self.origin,
+            cost_ns: cost,
+            armed: true,
+        };
+        let wait = duration_from_nanos_clamped(wait_ns);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(MarketError::Cancelled),
+            _ = tokio::time::sleep(wait) => {}
+        }
+        refund.armed = false;
+        Ok(())
     }
+}
+
+pub(crate) fn duration_from_nanos_clamped(ns: u128) -> Duration {
+    let secs = ns / NANOS_PER_SEC;
+    if secs >= u128::from(u64::MAX) {
+        return Duration::MAX;
+    }
+    let sub_ns = (ns % NANOS_PER_SEC) as u32;
+    Duration::new(secs as u64, sub_ns)
 }

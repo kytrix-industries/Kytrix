@@ -3732,9 +3732,13 @@ fn localize_market_error(err: &MarketError, lang: &LanguageState) -> SmolStr {
             let market = lang.text(venue.display_name_key());
             tr.format(key, &[("market", &market)])
         }
-        MarketError::UnsupportedCapability { route, capability } => {
-            let route_s = format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
-            let cap_s = format_smolstr!("{capability:?}");
+        MarketError::UnsupportedCapability(details) => {
+            let route_s = format_smolstr!(
+                "{}:{}",
+                details.route.venue.as_str(),
+                details.route.scope.as_str()
+            );
+            let cap_s = format_smolstr!("{:?}", details.capability);
             tr.format(key, &[("capability", &cap_s), ("route", &route_s)])
         }
         MarketError::Network { reason, .. } => tr.format(key, &[("cause", reason)]),

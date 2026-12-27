@@ -1,12 +1,22 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use ahash::{AHashMap, AHashSet};
-use data_core::time::UnixMillis;
-use jiff::{Timestamp, Zoned, civil::Date, tz::TimeZone};
+use ahash::AHashMap;
+use data_core::time::{UnixMillis, is_valid_ymd, ymd_to_epoch_days_unchecked};
+use jiff::{
+    Timestamp,
+    civil::Date,
+    tz::{AmbiguousOffset, Offset, TimeZone},
+};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use thiserror::Error;
+
+use crate::domains::{AsciiCode8, AsciiCode16, LocalizedLabel};
+
+const _: () = assert!(std::mem::size_of::<SessionWindow>() == 6);
+const _: () = assert!(std::mem::size_of::<MarketEvalSnapshot>() <= 96);
+const _: () = assert!(std::mem::size_of::<PinnedMarketEval>() <= 40);
 
 pub const MARKET_CALENDAR_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MARKETS: usize = 64;
@@ -15,6 +25,9 @@ pub const MAX_COMPILED_WINDOWS: usize = u16::MAX as usize;
 pub const PINNED_EVAL_INLINE_CAP: usize = 5;
 
 pub type PinnedMarketEvalVec = SmallVec<[PinnedMarketEval; PINNED_EVAL_INLINE_CAP]>;
+
+static FALLBACK_CALENDAR: OnceLock<Arc<CompiledMarketCalendar>> = OnceLock::new();
+static TEST_CALENDAR: OnceLock<Arc<CompiledMarketCalendar>> = OnceLock::new();
 
 pub const fn market_name_i18n_key(mic: &str) -> Option<&'static str> {
     match mic.as_bytes() {
@@ -119,22 +132,6 @@ impl DayOverrideKind {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct LocalizedLabel {
-    pub en: SmolStr,
-    pub zh: SmolStr,
-}
-
-impl LocalizedLabel {
-    pub fn pick(&self, is_zh: bool) -> &str {
-        if is_zh && !self.zh.is_empty() {
-            self.zh.as_str()
-        } else {
-            self.en.as_str()
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SessionWindow {
     pub kind: MarketSessionKind,
@@ -233,45 +230,48 @@ struct CompiledOverride {
 
 #[derive(Clone, Debug)]
 pub struct CompiledMarket {
-    pub mic: SmolStr,
+    pub mic: AsciiCode16,
     pub group: MarketGroup,
     timezone: TimeZone,
     weekday_ranges: [WindowRange; 7],
     override_range: WindowRange,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MarketEvalSnapshot {
-    pub market_idx: usize,
-    pub mic: SmolStr,
+    pub market_idx: u16,
+    pub mic: AsciiCode16,
     pub group: MarketGroup,
     pub status: MarketSessionKind,
     pub local_hour: u8,
     pub local_minute: u8,
-    pub tz_abbr: SmolStr,
+    pub tz_abbr: AsciiCode8,
     pub next_status: Option<MarketSessionKind>,
     pub next_transition_ts: Option<i64>,
     pub seconds_until_next: Option<u64>,
     pub override_kind: Option<DayOverrideKind>,
-    pub override_reason: Option<LocalizedLabel>,
+    pub override_idx: Option<u16>,
     pub is_estimated: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PinnedMarketEval {
-    pub market_idx: usize,
-    pub mic: SmolStr,
+    pub market_idx: u16,
+    pub mic: AsciiCode16,
     pub status: MarketSessionKind,
     pub next_transition_ts: Option<i64>,
     pub override_kind: Option<DayOverrideKind>,
 }
 
-struct CoreEval<'a> {
-    zoned: Zoned,
+struct CoreEval {
+    local_hour: u8,
+    local_minute: u8,
+    tz_abbr: AsciiCode8,
     status: MarketSessionKind,
     next_transition_ts: Option<i64>,
     next_status: Option<MarketSessionKind>,
-    day_override: Option<&'a CompiledOverride>,
+    override_kind: Option<DayOverrideKind>,
+    override_idx: Option<u16>,
     is_estimated: bool,
 }
 
@@ -285,7 +285,7 @@ pub struct CompiledMarketCalendar {
     override_days: Box<[i32]>,
     overrides: Box<[CompiledOverride]>,
     markets: Box<[CompiledMarket]>,
-    mic_index: AHashMap<SmolStr, u16>,
+    mic_index: AHashMap<AsciiCode16, u16>,
 }
 
 impl CompiledMarketCalendar {
@@ -305,18 +305,18 @@ impl CompiledMarketCalendar {
             });
         }
 
-        let from_date = parse_iso_date(&doc.coverage.from).ok_or_else(|| {
-            CalendarCompileError::InvalidCoverageDate {
-                value: doc.coverage.from.clone(),
-            }
-        })?;
-        let to_date = parse_iso_date(&doc.coverage.to).ok_or_else(|| {
-            CalendarCompileError::InvalidCoverageDate {
-                value: doc.coverage.to.clone(),
-            }
-        })?;
-        let coverage_from_epoch_day = date_to_epoch_day(from_date);
-        let coverage_to_epoch_day = date_to_epoch_day(to_date);
+        let coverage_from_epoch_day =
+            parse_iso_date_epoch_day(&doc.coverage.from).ok_or_else(|| {
+                CalendarCompileError::InvalidCoverageDate {
+                    value: doc.coverage.from.clone(),
+                }
+            })?;
+        let coverage_to_epoch_day =
+            parse_iso_date_epoch_day(&doc.coverage.to).ok_or_else(|| {
+                CalendarCompileError::InvalidCoverageDate {
+                    value: doc.coverage.to.clone(),
+                }
+            })?;
         if coverage_from_epoch_day > coverage_to_epoch_day {
             return Err(CalendarCompileError::InvalidCoverageOrder {
                 from: doc.coverage.from,
@@ -329,13 +329,12 @@ impl CompiledMarketCalendar {
         let mut overrides = Vec::new();
         let mut markets = Vec::with_capacity(doc.markets.len());
         let mut mic_index = AHashMap::with_capacity(doc.markets.len());
-        let mut seen_mics = AHashSet::with_capacity(doc.markets.len());
 
         for (idx, entry) in doc.markets.into_iter().enumerate() {
-            if !is_valid_mic(&entry.mic) {
+            let Some(mic_code) = parse_valid_mic(&entry.mic) else {
                 return Err(CalendarCompileError::InvalidMarketMic { mic: entry.mic });
-            }
-            if !seen_mics.insert(entry.mic.clone()) {
+            };
+            if mic_index.contains_key(&mic_code) {
                 return Err(CalendarCompileError::DuplicateMarketMic { mic: entry.mic });
             }
             let timezone = TimeZone::get(&entry.timezone).map_err(|_| {
@@ -368,13 +367,12 @@ impl CompiledMarketCalendar {
             }
             let mut prev_ov_day: Option<i32> = None;
             for ov in entry.overrides {
-                let ov_date = parse_iso_date(&ov.date).ok_or_else(|| {
+                let ov_day = parse_iso_date_epoch_day(&ov.date).ok_or_else(|| {
                     CalendarCompileError::InvalidOverrideDate {
                         mic: entry.mic.clone(),
                         date: ov.date.clone(),
                     }
                 })?;
-                let ov_day = date_to_epoch_day(ov_date);
                 if let Some(prev) = prev_ov_day
                     && ov_day <= prev
                 {
@@ -397,9 +395,9 @@ impl CompiledMarketCalendar {
                 len: (override_days.len() - ov_start) as u16,
             };
 
-            mic_index.insert(entry.mic.clone(), idx as u16);
+            mic_index.insert(mic_code, idx as u16);
             markets.push(CompiledMarket {
-                mic: entry.mic,
+                mic: mic_code,
                 group: entry.group,
                 timezone,
                 weekday_ranges,
@@ -437,41 +435,58 @@ impl CompiledMarketCalendar {
     }
 
     pub fn market_index(&self, mic: &str) -> Option<usize> {
-        self.mic_index.get(mic).map(|&idx| usize::from(idx))
+        let code = AsciiCode16::new(mic)?;
+        self.mic_index.get(&code).map(|&idx| usize::from(idx))
+    }
+
+    pub fn override_reason(&self, override_idx: u16) -> Option<&LocalizedLabel> {
+        self.overrides
+            .get(usize::from(override_idx))
+            .map(|ov| &ov.reason)
     }
 
     pub fn coverage_bounds(&self) -> (i32, i32) {
         (self.coverage_from_epoch_day, self.coverage_to_epoch_day)
     }
 
+    pub fn try_evaluate_market(
+        &self,
+        market_idx: usize,
+        now: Timestamp,
+    ) -> Option<MarketEvalSnapshot> {
+        let market = self.markets.get(market_idx)?;
+        Some(self.build_snapshot(market_idx as u16, market, now))
+    }
+
     pub fn evaluate_market(&self, market_idx: usize, now: Timestamp) -> MarketEvalSnapshot {
         let market = &self.markets[market_idx];
+        self.build_snapshot(market_idx as u16, market, now)
+    }
+
+    fn build_snapshot(
+        &self,
+        market_idx: u16,
+        market: &CompiledMarket,
+        now: Timestamp,
+    ) -> MarketEvalSnapshot {
         let core = self.evaluate_core(market, now);
-        let local_hour = core.zoned.hour() as u8;
-        let local_minute = core.zoned.minute() as u8;
-        let tz_abbr = SmolStr::new(
-            market
-                .timezone
-                .to_offset_info(core.zoned.timestamp())
-                .abbreviation(),
-        );
         let seconds_until_next = core
             .next_transition_ts
             .and_then(|ts| u64::try_from(ts - now.as_second()).ok());
 
         MarketEvalSnapshot {
             market_idx,
-            mic: market.mic.clone(),
+            mic: market.mic,
             group: market.group,
             status: core.status,
-            local_hour,
-            local_minute,
-            tz_abbr,
+            local_hour: core.local_hour,
+            local_minute: core.local_minute,
+            tz_abbr: core.tz_abbr,
             next_status: core.next_status,
             next_transition_ts: core.next_transition_ts,
             seconds_until_next,
-            override_kind: core.day_override.map(|o| o.kind),
-            override_reason: core.day_override.map(|o| o.reason.clone()),
+            override_kind: core.override_kind,
+            override_idx: core.override_idx,
             is_estimated: core.is_estimated,
         }
     }
@@ -479,8 +494,8 @@ impl CompiledMarketCalendar {
     pub fn evaluate_all_into(&self, now: Timestamp, out: &mut Vec<MarketEvalSnapshot>) {
         out.clear();
         out.reserve(self.markets.len());
-        for idx in 0..self.markets.len() {
-            out.push(self.evaluate_market(idx, now));
+        for (idx, market) in self.markets.iter().enumerate() {
+            out.push(self.build_snapshot(idx as u16, market, now));
         }
     }
 
@@ -505,11 +520,41 @@ impl CompiledMarketCalendar {
                 });
             }
             out.push(PinnedMarketEval {
-                market_idx,
-                mic: market.mic.clone(),
+                market_idx: market_idx as u16,
+                mic: market.mic,
                 status: core.status,
                 next_transition_ts: core.next_transition_ts,
-                override_kind: core.day_override.map(|o| o.kind),
+                override_kind: core.override_kind,
+            });
+        }
+        min_next
+    }
+
+    pub fn evaluate_pinned_indices_into(
+        &self,
+        indices: &[u16],
+        now: Timestamp,
+        out: &mut PinnedMarketEvalVec,
+    ) -> Option<i64> {
+        out.clear();
+        let mut min_next: Option<i64> = None;
+        for &market_idx in indices {
+            let Some(market) = self.markets.get(usize::from(market_idx)) else {
+                continue;
+            };
+            let core = self.evaluate_core(market, now);
+            if let Some(ts) = core.next_transition_ts {
+                min_next = Some(match min_next {
+                    Some(cur) => cur.min(ts),
+                    None => ts,
+                });
+            }
+            out.push(PinnedMarketEval {
+                market_idx,
+                mic: market.mic,
+                status: core.status,
+                next_transition_ts: core.next_transition_ts,
+                override_kind: core.override_kind,
             });
         }
         min_next
@@ -518,44 +563,63 @@ impl CompiledMarketCalendar {
     fn day_windows<'a>(
         &'a self,
         market: &CompiledMarket,
-        date: Date,
         epoch_day: i32,
-    ) -> (&'a [SessionWindow], Option<&'a CompiledOverride>) {
+        weekday_idx: usize,
+    ) -> (&'a [SessionWindow], Option<(u16, &'a CompiledOverride)>) {
         let ov_days = market.override_range.slice(&self.override_days);
         if let Ok(rel_idx) = ov_days.binary_search(&epoch_day) {
-            let ov = &self.overrides[usize::from(market.override_range.start) + rel_idx];
-            (ov.windows.slice(&self.windows), Some(ov))
+            let abs_idx = usize::from(market.override_range.start) + rel_idx;
+            let ov = &self.overrides[abs_idx];
+            (ov.windows.slice(&self.windows), Some((abs_idx as u16, ov)))
         } else {
-            let wd = usize::from(date.weekday().to_monday_zero_offset() as u8);
-            (market.weekday_ranges[wd].slice(&self.windows), None)
+            (
+                market.weekday_ranges[weekday_idx].slice(&self.windows),
+                None,
+            )
         }
     }
 
-    fn evaluate_core<'a>(&'a self, market: &CompiledMarket, now: Timestamp) -> CoreEval<'a> {
-        let zoned = now.to_zoned(market.timezone.clone());
-        let local_date = zoned.date();
-        let epoch_day = date_to_epoch_day(local_date);
+    fn status_at_timestamp(
+        &self,
+        market: &CompiledMarket,
+        ts: Timestamp,
+        offset: Offset,
+    ) -> (i32, usize, u16, MarketSessionKind) {
+        let dt = offset.to_datetime(ts);
+        let epoch_day = date_to_epoch_day(dt.date());
+        let wd = epoch_day_to_weekday(epoch_day);
+        let mins = u16::from(dt.hour() as u8) * 60 + u16::from(dt.minute() as u8);
+        let (wins, _) = self.day_windows(market, epoch_day, wd);
+        (epoch_day, wd, mins, status_at_minute(wins, mins))
+    }
+
+    fn evaluate_core(&self, market: &CompiledMarket, now: Timestamp) -> CoreEval {
+        let info = market.timezone.to_offset_info(now);
+        let cur_offset = info.offset();
+        let tz_abbr = AsciiCode8::new(info.abbreviation()).unwrap_or(AsciiCode8::new_static("UTC"));
+        let dt = cur_offset.to_datetime(now);
+        let local_hour = dt.hour() as u8;
+        let local_minute = dt.minute() as u8;
+        let epoch_day = date_to_epoch_day(dt.date());
+        let wd = epoch_day_to_weekday(epoch_day);
         let is_estimated =
             epoch_day < self.coverage_from_epoch_day || epoch_day > self.coverage_to_epoch_day;
-        let mins = u16::from(zoned.hour() as u8) * 60 + u16::from(zoned.minute() as u8);
+        let mins = u16::from(local_hour) * 60 + u16::from(local_minute);
 
-        let (today_windows, day_override) = self.day_windows(market, local_date, epoch_day);
+        let (today_windows, day_override) = self.day_windows(market, epoch_day, wd);
         let status = status_at_minute(today_windows, mins);
-        let (next_status, next_transition_ts) = self.resolve_next_transition(
-            market,
-            local_date,
-            epoch_day,
-            mins,
-            status,
-            now.as_second(),
-        );
+        let (next_status, next_transition_ts) =
+            self.resolve_next_transition(market, now, cur_offset, epoch_day, wd, mins, status);
 
         CoreEval {
-            zoned,
+            local_hour,
+            local_minute,
+            tz_abbr,
             status,
             next_status,
             next_transition_ts,
-            day_override,
+            override_kind: day_override.map(|(_, o)| o.kind),
+            override_idx: day_override.map(|(idx, _)| idx),
             is_estimated,
         }
     }
@@ -563,54 +627,111 @@ impl CompiledMarketCalendar {
     fn resolve_next_transition(
         &self,
         market: &CompiledMarket,
-        start_date: Date,
+        start_ts: Timestamp,
+        start_offset: Offset,
         start_epoch_day: i32,
+        start_wd: usize,
         start_mins: u16,
         current_status: MarketSessionKind,
-        now_sec: i64,
     ) -> (Option<MarketSessionKind>, Option<i64>) {
-        let mut scan_date = start_date;
+        let mut cur_ts = start_ts;
+        let mut cur_offset = start_offset;
         let mut scan_epoch_day = start_epoch_day;
+        let mut scan_wd = start_wd;
         let mut scan_mins = start_mins;
         let max_epoch_day = start_epoch_day + MAX_LOOKAHEAD_DAYS;
 
         loop {
             let remaining_days = max_epoch_day - scan_epoch_day;
-            let Some((target_date, target_min, _)) = self.find_transition_candidate(
+            let cur_sec = cur_ts.as_second();
+            let civil = self.find_transition_candidate(
                 market,
-                scan_date,
                 scan_epoch_day,
+                scan_wd,
                 scan_mins,
                 current_status,
                 remaining_days,
-            ) else {
+            );
+
+            let resolved_civil = civil.and_then(|(target_ed, target_min, expected_status)| {
+                let date = epoch_day_to_date(target_ed)?;
+                let dt = date.at((target_min / 60) as i8, (target_min % 60) as i8, 0, 0);
+                let amb = market.timezone.to_ambiguous_timestamp(dt);
+                match amb.offset() {
+                    AmbiguousOffset::Unambiguous { offset } => {
+                        let ts = offset.to_timestamp(dt).ok()?;
+                        let fast = offset == cur_offset && ts.as_second() > cur_sec;
+                        Some((ts, expected_status, fast))
+                    }
+                    AmbiguousOffset::Fold { before, after } => {
+                        let t1 = before.to_timestamp(dt).ok()?;
+                        let ts = if t1.as_second() > cur_sec {
+                            t1
+                        } else {
+                            after.to_timestamp(dt).ok()?
+                        };
+                        Some((ts, expected_status, false))
+                    }
+                    AmbiguousOffset::Gap { .. } => {
+                        let ts = amb.compatible().ok()?;
+                        Some((ts, expected_status, false))
+                    }
+                }
+            });
+
+            if let Some((cand_ts, expected_status, true)) = resolved_civil {
+                return (Some(expected_status), Some(cand_ts.as_second()));
+            }
+
+            let next_dst = market.timezone.following(cur_ts).next();
+            let dst_within_window = next_dst.filter(|tr| {
+                let dst_sec = tr.timestamp().as_second();
+                match resolved_civil {
+                    Some((cand_ts, _, _)) => dst_sec <= cand_ts.as_second(),
+                    None => {
+                        let dst_ed =
+                            date_to_epoch_day(tr.offset().to_datetime(tr.timestamp()).date());
+                        dst_ed <= max_epoch_day
+                    }
+                }
+            });
+
+            if let Some(dst) = dst_within_window {
+                let dst_ts = dst.timestamp();
+                let dst_offset = dst.offset();
+                let (dst_ed, dst_wd, dst_mins, dst_status) =
+                    self.status_at_timestamp(market, dst_ts, dst_offset);
+                if dst_status != current_status {
+                    return (Some(dst_status), Some(dst_ts.as_second()));
+                }
+                if dst_ed > max_epoch_day {
+                    return (None, None);
+                }
+                cur_ts = dst_ts;
+                cur_offset = dst_offset;
+                scan_epoch_day = dst_ed;
+                scan_wd = dst_wd;
+                scan_mins = dst_mins;
+                continue;
+            }
+
+            let Some((cand_ts, _, _)) = resolved_civil else {
                 return (None, None);
             };
-
-            let Some(candidate_ts) =
-                resolve_local_transition_ts(&market.timezone, target_date, target_min, now_sec)
-            else {
-                return (None, None);
-            };
-
-            let landed = Timestamp::from_second(candidate_ts)
-                .expect("resolved transition timestamp is in valid Timestamp range")
-                .to_zoned(market.timezone.clone());
-            let landed_date = landed.date();
-            let landed_epoch_day = date_to_epoch_day(landed_date);
-            let landed_mins =
-                u16::from(landed.hour() as u8) * 60 + u16::from(landed.minute() as u8);
-            let (landed_windows, _) = self.day_windows(market, landed_date, landed_epoch_day);
-            let landed_status = status_at_minute(landed_windows, landed_mins);
+            let cand_offset = market.timezone.to_offset(cand_ts);
+            let (landed_ed, landed_wd, landed_mins, landed_status) =
+                self.status_at_timestamp(market, cand_ts, cand_offset);
 
             if landed_status != current_status {
-                return (Some(landed_status), Some(candidate_ts));
+                return (Some(landed_status), Some(cand_ts.as_second()));
             }
-            if landed_epoch_day >= max_epoch_day {
+            if landed_ed > max_epoch_day {
                 return (None, None);
             }
-            scan_date = landed_date;
-            scan_epoch_day = landed_epoch_day;
+            cur_ts = cand_ts;
+            cur_offset = cand_offset;
+            scan_epoch_day = landed_ed;
+            scan_wd = landed_wd;
             scan_mins = landed_mins;
         }
     }
@@ -618,26 +739,26 @@ impl CompiledMarketCalendar {
     fn find_transition_candidate(
         &self,
         market: &CompiledMarket,
-        scan_date: Date,
         scan_epoch_day: i32,
+        scan_wd: usize,
         scan_mins: u16,
         current_status: MarketSessionKind,
         remaining_days: i32,
-    ) -> Option<(Date, u16, MarketSessionKind)> {
-        let (today_windows, _) = self.day_windows(market, scan_date, scan_epoch_day);
+    ) -> Option<(i32, u16, MarketSessionKind)> {
+        let (today_windows, _) = self.day_windows(market, scan_epoch_day, scan_wd);
 
         if current_status == MarketSessionKind::Closed {
             if let Some(w) = today_windows.iter().find(|w| w.start_min > scan_mins) {
-                return Some((scan_date, w.start_min, w.kind));
+                return Some((scan_epoch_day, w.start_min, w.kind));
             }
-            let mut d = scan_date;
             let mut ed = scan_epoch_day;
+            let mut wd = scan_wd;
             for _ in 0..remaining_days {
-                d = d.tomorrow().ok()?;
                 ed += 1;
-                let (wins, _) = self.day_windows(market, d, ed);
+                wd = next_weekday(wd);
+                let (wins, _) = self.day_windows(market, ed, wd);
                 if let Some(w) = wins.first() {
-                    return Some((d, w.start_min, w.kind));
+                    return Some((ed, w.start_min, w.kind));
                 }
             }
             return None;
@@ -651,44 +772,44 @@ impl CompiledMarketCalendar {
         let mut end_min = today_windows[cur_idx].end_min;
         for w in &today_windows[cur_idx + 1..] {
             if w.start_min > end_min {
-                return Some((scan_date, end_min, MarketSessionKind::Closed));
+                return Some((scan_epoch_day, end_min, MarketSessionKind::Closed));
             }
             if w.kind != current_status {
-                return Some((scan_date, end_min, w.kind));
+                return Some((scan_epoch_day, end_min, w.kind));
             }
             end_min = w.end_min;
         }
         if end_min < 1440 {
-            return Some((scan_date, end_min, MarketSessionKind::Closed));
+            return Some((scan_epoch_day, end_min, MarketSessionKind::Closed));
         }
 
-        let mut d = scan_date;
         let mut ed = scan_epoch_day;
+        let mut wd = scan_wd;
         for _ in 0..remaining_days {
-            d = d.tomorrow().ok()?;
             ed += 1;
-            let (wins, _) = self.day_windows(market, d, ed);
+            wd = next_weekday(wd);
+            let (wins, _) = self.day_windows(market, ed, wd);
             let Some(first) = wins.first() else {
-                return Some((d, 0, MarketSessionKind::Closed));
+                return Some((ed, 0, MarketSessionKind::Closed));
             };
             if first.start_min > 0 {
-                return Some((d, 0, MarketSessionKind::Closed));
+                return Some((ed, 0, MarketSessionKind::Closed));
             }
             if first.kind != current_status {
-                return Some((d, 0, first.kind));
+                return Some((ed, 0, first.kind));
             }
             let mut day_end = first.end_min;
             for w in &wins[1..] {
                 if w.start_min > day_end {
-                    return Some((d, day_end, MarketSessionKind::Closed));
+                    return Some((ed, day_end, MarketSessionKind::Closed));
                 }
                 if w.kind != current_status {
-                    return Some((d, day_end, w.kind));
+                    return Some((ed, day_end, w.kind));
                 }
                 day_end = w.end_min;
             }
             if day_end < 1440 {
-                return Some((d, day_end, MarketSessionKind::Closed));
+                return Some((ed, day_end, MarketSessionKind::Closed));
             }
         }
 
@@ -714,10 +835,10 @@ pub struct MarketCalendarState {
 }
 
 pub fn format_utc_clock(now: Timestamp) -> SmolStr {
-    let utc = now.to_zoned(TimeZone::UTC);
-    let h = utc.hour() as u8;
-    let m = utc.minute() as u8;
-    let s = utc.second() as u8;
+    let day_secs = now.as_second().rem_euclid(86_400) as u32;
+    let h = (day_secs / 3600) as u8;
+    let m = ((day_secs % 3600) / 60) as u8;
+    let s = (day_secs % 60) as u8;
     let buf = [
         b'U',
         b'T',
@@ -732,7 +853,7 @@ pub fn format_utc_clock(now: Timestamp) -> SmolStr {
         b'0' + (s / 10),
         b'0' + (s % 10),
     ];
-    SmolStr::new(std::str::from_utf8(&buf).expect("ascii clock"))
+    SmolStr::new_inline(std::str::from_utf8(&buf).unwrap_or(""))
 }
 
 pub fn format_local_hhmm(hour: u8, minute: u8) -> SmolStr {
@@ -745,7 +866,25 @@ pub fn format_local_hhmm(hour: u8, minute: u8) -> SmolStr {
         b'0' + (m / 10),
         b'0' + (m % 10),
     ];
-    SmolStr::new(std::str::from_utf8(&buf).expect("ascii hhmm"))
+    SmolStr::new_inline(std::str::from_utf8(&buf).unwrap_or(""))
+}
+
+fn push_u64_ascii(buf: &mut [u8], pos: &mut usize, mut val: u64) {
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    loop {
+        digits[len] = b'0' + (val % 10) as u8;
+        len += 1;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    while len > 0 {
+        len -= 1;
+        buf[*pos] = digits[len];
+        *pos += 1;
+    }
 }
 
 pub fn format_countdown_seconds(secs: u64) -> SmolStr {
@@ -753,76 +892,129 @@ pub fn format_countdown_seconds(secs: u64) -> SmolStr {
         return SmolStr::new_static("< 1m");
     }
     let total_mins = secs / 60;
+    let mut buf = [0u8; 23];
+    let mut pos = 0usize;
     if total_mins < 60 {
-        return format_smolstr!("{total_mins}m");
-    }
-    if total_mins < 24 * 60 {
+        push_u64_ascii(&mut buf, &mut pos, total_mins);
+        buf[pos] = b'm';
+        pos += 1;
+    } else if total_mins < 24 * 60 {
         let h = total_mins / 60;
-        let m = total_mins % 60;
-        return format_smolstr!("{h}h {m:02}m");
+        let m = (total_mins % 60) as u8;
+        push_u64_ascii(&mut buf, &mut pos, h);
+        buf[pos] = b'h';
+        buf[pos + 1] = b' ';
+        buf[pos + 2] = b'0' + (m / 10);
+        buf[pos + 3] = b'0' + (m % 10);
+        buf[pos + 4] = b'm';
+        pos += 5;
+    } else {
+        let d = total_mins / (24 * 60);
+        let h = (total_mins % (24 * 60)) / 60;
+        push_u64_ascii(&mut buf, &mut pos, d);
+        buf[pos] = b'd';
+        buf[pos + 1] = b' ';
+        pos += 2;
+        push_u64_ascii(&mut buf, &mut pos, h);
+        buf[pos] = b'h';
+        pos += 1;
     }
-    let d = total_mins / (24 * 60);
-    let h = (total_mins % (24 * 60)) / 60;
-    format_smolstr!("{d}d {h}h")
+    SmolStr::new_inline(std::str::from_utf8(&buf[..pos]).unwrap_or(""))
 }
 
 pub fn fallback_default_calendar() -> Arc<CompiledMarketCalendar> {
-    let doc = build_canonical_document(
-        0,
-        CalendarCoverage {
-            from: SmolStr::new_static("1970-01-01"),
-            to: SmolStr::new_static("1970-01-01"),
-        },
-        false,
-    );
-    Arc::new(
-        CompiledMarketCalendar::compile(0, doc)
-            .expect("static fallback default calendar must compile"),
-    )
+    Arc::clone(FALLBACK_CALENDAR.get_or_init(|| {
+        let doc = build_canonical_document(
+            0,
+            CalendarCoverage {
+                from: SmolStr::new_static("1970-01-01"),
+                to: SmolStr::new_static("1970-01-01"),
+            },
+            false,
+        );
+        Arc::new(
+            CompiledMarketCalendar::compile(0, doc)
+                .expect("static fallback default calendar must compile"),
+        )
+    }))
 }
 
 pub fn test_default_calendar() -> Arc<CompiledMarketCalendar> {
-    let doc = build_canonical_document(
-        1_735_689_600_000,
-        CalendarCoverage {
-            from: SmolStr::new_static("2025-01-01"),
-            to: SmolStr::new_static("2028-12-31"),
-        },
-        true,
-    );
-    Arc::new(
-        CompiledMarketCalendar::compile(1, doc).expect("static test default calendar must compile"),
-    )
+    Arc::clone(TEST_CALENDAR.get_or_init(|| {
+        let doc = build_canonical_document(
+            1_735_689_600_000,
+            CalendarCoverage {
+                from: SmolStr::new_static("2025-01-01"),
+                to: SmolStr::new_static("2028-12-31"),
+            },
+            true,
+        );
+        Arc::new(
+            CompiledMarketCalendar::compile(1, doc)
+                .expect("static test default calendar must compile"),
+        )
+    }))
 }
 
-fn is_valid_mic(mic: &str) -> bool {
-    !mic.is_empty()
-        && mic.len() <= 16
-        && mic
+fn parse_valid_mic(mic: &str) -> Option<AsciiCode16> {
+    if mic.is_empty()
+        || mic.len() > 16
+        || !mic
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+    AsciiCode16::new(mic)
 }
 
-fn parse_iso_date(raw: &str) -> Option<Date> {
+fn parse_iso_date_epoch_day(raw: &str) -> Option<i32> {
     let b = raw.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    raw.parse::<Date>().ok()
+    for idx in [0, 1, 2, 3, 5, 6, 8, 9] {
+        if !b[idx].is_ascii_digit() {
+            return None;
+        }
+    }
+    let year = i32::from(b[0] - b'0') * 1000
+        + i32::from(b[1] - b'0') * 100
+        + i32::from(b[2] - b'0') * 10
+        + i32::from(b[3] - b'0');
+    let month = (b[5] - b'0') * 10 + (b[6] - b'0');
+    let day = (b[8] - b'0') * 10 + (b[9] - b'0');
+    if !is_valid_ymd(year, month, day) {
+        return None;
+    }
+    Some(ymd_to_epoch_days_unchecked(year, month, day) as i32)
 }
 
 fn date_to_epoch_day(date: Date) -> i32 {
-    let mut y = date.year() as i32;
-    let m = date.month() as i32;
-    let d = date.day() as i32;
-    if m <= 2 {
-        y -= 1;
-    }
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    ymd_to_epoch_days_unchecked(date.year() as i32, date.month() as u8, date.day() as u8) as i32
+}
+
+const fn epoch_day_to_weekday(epoch_day: i32) -> usize {
+    (epoch_day + 3).rem_euclid(7) as usize
+}
+
+const fn next_weekday(wd: usize) -> usize {
+    if wd == 6 { 0 } else { wd + 1 }
+}
+
+fn epoch_day_to_date(epoch_day: i32) -> Option<Date> {
+    let z = i64::from(epoch_day) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    let year = i16::try_from(year).ok()?;
+    Date::new(year, m as i8, d as i8).ok()
 }
 
 fn push_validated_windows(
@@ -878,27 +1070,6 @@ fn status_at_minute(windows: &[SessionWindow], mins: u16) -> MarketSessionKind {
         }
     }
     MarketSessionKind::Closed
-}
-
-fn resolve_local_transition_ts(
-    tz: &TimeZone,
-    target_date: Date,
-    target_min: u16,
-    now_sec: i64,
-) -> Option<i64> {
-    let (d, m) = if target_min == 1440 {
-        (target_date.tomorrow().ok()?, 0)
-    } else {
-        (target_date, target_min)
-    };
-    let dt = d.at((m / 60) as i8, (m % 60) as i8, 0, 0);
-    let amb = tz.to_ambiguous_zoned(dt);
-    let compat = amb.clone().compatible().ok()?.timestamp().as_second();
-    if compat > now_sec {
-        return Some(compat);
-    }
-    let later = amb.later().ok()?.timestamp().as_second();
-    Some(later)
 }
 
 const fn win(kind: MarketSessionKind, start_min: u16, end_min: u16) -> SessionWindow {

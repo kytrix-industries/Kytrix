@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use data_core::{download::LocalTranslationStatus, time::UnixMillis};
+use data_core::{time::UnixMillis, translation::LocalTranslationStatus};
 use i18n::{locale::Locale, t, translate::Translate};
 use kytrix_model::domains::NewsKind;
 use smol_str::SmolStr;

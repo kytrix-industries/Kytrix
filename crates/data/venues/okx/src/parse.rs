@@ -6,9 +6,8 @@ use market_model::{
     error::MarketError,
     instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
     market::{
-        Candle, ForceOrder, LongShortRatioPoint, MarketTrade, OpenInterestPoint, OrderBookLevel,
-        OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot, PositionSide, TakerVolumePoint,
-        Ticker, TradeSide,
+        Candle, ForceOrder, OrderBookSnapshot, OrderBookUpdate, PerpMarketSnapshot, PositionSide,
+        Ticker,
     },
     venue::VenueRoute,
 };
@@ -16,15 +15,17 @@ use smol_str::SmolStr;
 
 use crate::{
     dto::{
-        OkxBookLevelRow, OkxCandleRow, OkxFundingRateDto, OkxInstrumentDto, OkxLiquidationDto,
-        OkxMarkPriceDto, OkxOpenInterestRow, OkxPublicOpenInterestDto, OkxRatioRow, OkxRestBookDto,
-        OkxTakerVolumeRow, OkxTickerDto, OkxTradeDto, OkxWsBookDto,
+        OkxFundingRateDto, OkxInstrumentDto, OkxLiquidationDto, OkxMarkPriceDto,
+        OkxPublicOpenInterestDto, OkxRestBookWire, OkxTickerDto, OkxWsBookWire,
     },
     endpoints::{OkxScope, scope_capabilities},
 };
 
 pub(crate) fn parse_opt_unix_millis(raw: &str) -> Option<UnixMillis> {
-    raw.trim().parse::<i64>().ok().and_then(UnixMillis::new)
+    raw.trim_ascii()
+        .parse::<i64>()
+        .ok()
+        .and_then(UnixMillis::new)
 }
 
 pub(crate) fn parse_unix_millis(raw: &str) -> Result<UnixMillis, MarketError> {
@@ -34,47 +35,47 @@ pub(crate) fn parse_unix_millis(raw: &str) -> Result<UnixMillis, MarketError> {
 }
 
 pub(crate) fn parse_pos_dec(raw: &str) -> Result<Decimal, MarketError> {
-    let Some(val) = parse_positive_decimal(raw) else {
-        return Err(MarketError::Protocol {
-            reason: SmolStr::new_static("expected positive okx decimal"),
-        });
-    };
-    Ok(val)
+    parse_positive_decimal(raw).ok_or(MarketError::Protocol {
+        reason: SmolStr::new_static("expected positive okx decimal"),
+    })
 }
 
 pub(crate) fn parse_non_neg_dec(raw: &str) -> Result<Decimal, MarketError> {
-    let Some(val) = parse_non_negative_decimal(raw) else {
-        return Err(MarketError::Protocol {
-            reason: SmolStr::new_static("expected non-negative okx decimal"),
-        });
-    };
-    Ok(val)
+    parse_non_negative_decimal(raw).ok_or(MarketError::Protocol {
+        reason: SmolStr::new_static("expected non-negative okx decimal"),
+    })
 }
 
 pub(crate) fn parse_opt_pos_dec(raw: &str) -> Result<Option<Decimal>, MarketError> {
-    if raw.trim().is_empty() {
+    if raw.trim_ascii().is_empty() {
         return Ok(None);
     }
     parse_pos_dec(raw).map(Some)
 }
 
 pub(crate) fn parse_opt_non_neg_dec(raw: &str) -> Result<Option<Decimal>, MarketError> {
-    if raw.trim().is_empty() {
+    if raw.trim_ascii().is_empty() {
         return Ok(None);
     }
     parse_non_neg_dec(raw).map(Some)
 }
 
-pub(crate) fn parse_instrument(
+pub fn parse_instrument(
     scope: OkxScope,
     route: &VenueRoute,
-    raw: OkxInstrumentDto,
+    raw: &OkxInstrumentDto<'_>,
 ) -> Option<ListingInfo> {
-    if raw.state != "live" || raw.inst_id.is_empty() {
+    let status = match raw.state.as_ref() {
+        "live" => ListingStatus::Trading,
+        "preopen" => ListingStatus::Scheduled,
+        "suspend" => ListingStatus::Halted,
+        _ => return None,
+    };
+    if raw.inst_id.is_empty() {
         return None;
     }
-    let price_tick = parse_positive_decimal(&raw.tick_sz)?;
-    let qty_step = parse_positive_decimal(&raw.lot_sz)?;
+    let price_tick = parse_positive_decimal(raw.tick_sz.as_ref())?;
+    let qty_step = parse_positive_decimal(raw.lot_sz.as_ref())?;
 
     let (instrument, contract_size, quantity_kind) = match scope {
         OkxScope::Spot => {
@@ -83,8 +84,8 @@ pub(crate) fn parse_instrument(
             }
             (
                 Instrument::Spot {
-                    base: raw.base_ccy,
-                    quote: raw.quote_ccy,
+                    base: SmolStr::new(raw.base_ccy.as_ref()),
+                    quote: SmolStr::new(raw.quote_ccy.as_ref()),
                     disambiguator: None,
                 },
                 None,
@@ -92,17 +93,16 @@ pub(crate) fn parse_instrument(
             )
         }
         OkxScope::Swap => {
-            if !matches!(raw.ct_type.as_str(), "linear" | "inverse")
-                || parse_positive_decimal(&raw.ct_mult) != Some(Decimal::ONE)
-                || raw.settle_ccy.is_empty()
-            {
+            if !matches!(raw.ct_type.as_ref(), "linear" | "inverse") || raw.settle_ccy.is_empty() {
                 return None;
             }
-            let ct_val = parse_positive_decimal(&raw.ct_val)?;
+            let ct_val = parse_positive_decimal(raw.ct_val.as_ref())?;
+            let ct_mult = parse_positive_decimal(raw.ct_mult.as_ref())?;
+            let contract_size = ct_val.checked_mul(ct_mult)?;
             let pair_src = if !raw.inst_family.is_empty() {
-                raw.inst_family.as_str()
+                raw.inst_family.as_ref()
             } else {
-                raw.uly.as_str()
+                raw.uly.as_ref()
             };
             let (base_raw, quote_raw) = pair_src.split_once('-')?;
             if base_raw.is_empty() || quote_raw.is_empty() {
@@ -112,40 +112,49 @@ pub(crate) fn parse_instrument(
                 Instrument::Perpetual {
                     base: SmolStr::new(base_raw),
                     quote: SmolStr::new(quote_raw),
-                    settle: raw.settle_ccy,
+                    settle: SmolStr::new(raw.settle_ccy.as_ref()),
                 },
-                Some(ct_val),
+                Some(contract_size),
                 QuantityKind::Contracts,
             )
         }
     };
 
-    Some(ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    let mut info = ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: raw.inst_id,
+        SmolStr::new(raw.inst_id.as_ref()),
         price_tick,
         qty_step,
-        contract_size,
         quantity_kind,
-        capabilities: scope_capabilities(scope),
-    })
+        scope_capabilities(scope),
+    );
+    info.status = status;
+    info.contract_size = contract_size;
+    Some(info)
 }
 
-pub(crate) fn parse_candle(row: &OkxCandleRow) -> Result<Candle, MarketError> {
-    let open_time = parse_unix_millis(&row[0])?;
-    let mut ohlc = [Decimal::ZERO; 4];
-    for (slot, raw) in ohlc.iter_mut().zip(&row[1..5]) {
-        *slot = parse_pos_dec(raw)?;
+pub fn parse_candle_slice(scope: OkxScope, row: &[&str]) -> Result<Candle, MarketError> {
+    if row.len() < 9 {
+        return Err(MarketError::Protocol {
+            reason: SmolStr::new_static("truncated okx candle row"),
+        });
     }
-    let volume = parse_non_neg_dec(&row[5])?;
-    let quote_volume = match parse_opt_non_neg_dec(&row[7])? {
+    let open_time = parse_unix_millis(row[0])?;
+    let open = parse_pos_dec(row[1])?;
+    let high = parse_pos_dec(row[2])?;
+    let low = parse_pos_dec(row[3])?;
+    let close = parse_pos_dec(row[4])?;
+    let volume = parse_non_neg_dec(row[5])?;
+    let vol_ccy = parse_non_neg_dec(row[6])?;
+    let quote_volume = match parse_opt_non_neg_dec(row[7])? {
         Some(val) => val,
-        None => parse_non_neg_dec(&row[6])?,
+        None => match scope {
+            OkxScope::Spot => vol_ccy,
+            OkxScope::Swap => vol_ccy.checked_mul(close).unwrap_or(Decimal::ZERO),
+        },
     };
-    let is_closed = match row[8].as_str() {
+    let is_closed = match row[8] {
         "1" => true,
         "0" => false,
         _ => {
@@ -156,90 +165,42 @@ pub(crate) fn parse_candle(row: &OkxCandleRow) -> Result<Candle, MarketError> {
     };
     Ok(Candle {
         open_time,
-        open: ohlc[0],
-        high: ohlc[1],
-        low: ohlc[2],
-        close: ohlc[3],
+        open,
+        high,
+        low,
+        close,
         volume,
         quote_volume,
         is_closed,
     })
 }
 
-pub(crate) fn parse_book_levels(
-    rows: &[OkxBookLevelRow],
-) -> Result<Vec<OrderBookLevel>, MarketError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let price = parse_pos_dec(&row[0])?;
-        let quantity = parse_non_neg_dec(&row[1])?;
-        out.push(OrderBookLevel { price, quantity });
-    }
-    Ok(out)
-}
-
-pub(crate) fn parse_rest_book(
-    listing: ListingKey,
-    dto: &OkxRestBookDto,
-) -> Result<OrderBookSnapshot, MarketError> {
-    let timestamp = parse_unix_millis(&dto.ts)?;
-    let bids = parse_book_levels(&dto.bids)?;
-    let asks = parse_book_levels(&dto.asks)?;
-    Ok(OrderBookSnapshot {
+pub fn parse_rest_book(listing: ListingKey, wire: OkxRestBookWire) -> OrderBookSnapshot {
+    OrderBookSnapshot {
         listing,
-        sequence: dto.seq_id,
-        timestamp,
-        bids,
-        asks,
-    })
+        sequence: wire.seq_id,
+        timestamp: wire.ts.0,
+        bids: wire.bids.0,
+        asks: wire.asks.0,
+    }
 }
 
-pub(crate) fn parse_ws_book(
+pub fn parse_ws_book(
     listing: ListingKey,
     is_snapshot: bool,
-    dto: &OkxWsBookDto,
-) -> Result<OrderBookUpdate, MarketError> {
-    let timestamp = parse_unix_millis(&dto.ts)?;
-    let bids = parse_book_levels(&dto.bids)?;
-    let asks = parse_book_levels(&dto.asks)?;
-    let previous_sequence = dto.prev_seq_id.and_then(|v| u64::try_from(v).ok());
-    Ok(OrderBookUpdate {
+    wire: OkxWsBookWire,
+) -> OrderBookUpdate {
+    let previous_sequence = wire.prev_seq_id.and_then(|v| u64::try_from(v).ok());
+    OrderBookUpdate {
         listing,
         is_snapshot,
-        first_sequence: dto.seq_id,
-        last_sequence: dto.seq_id,
+        first_sequence: wire.seq_id,
+        last_sequence: wire.seq_id,
         previous_sequence,
-        timestamp,
-        bids,
-        asks,
-    })
-}
-
-pub(crate) fn parse_trade(dto: &OkxTradeDto) -> Result<MarketTrade, MarketError> {
-    let Ok(id) = dto.trade_id.trim().parse::<u64>() else {
-        return Err(MarketError::Protocol {
-            reason: SmolStr::new_static("invalid okx trade id"),
-        });
-    };
-    let timestamp = parse_unix_millis(&dto.ts)?;
-    let side = match dto.side.as_str() {
-        "buy" => TradeSide::Buy,
-        "sell" => TradeSide::Sell,
-        _ => {
-            return Err(MarketError::Protocol {
-                reason: SmolStr::new_static("invalid okx trade side"),
-            });
-        }
-    };
-    let price = parse_pos_dec(&dto.px)?;
-    let quantity = parse_pos_dec(&dto.sz)?;
-    Ok(MarketTrade {
-        id,
-        timestamp,
-        side,
-        price,
-        quantity,
-    })
+        timestamp: wire.ts.0,
+        bids: wire.bids.0,
+        asks: wire.asks.0,
+    }
 }
 
 struct ParsedTickerFields {
@@ -252,32 +213,36 @@ struct ParsedTickerFields {
     vol_ccy_24h: Decimal,
 }
 
-fn parse_ticker_fields(dto: &OkxTickerDto) -> Result<ParsedTickerFields, MarketError> {
+fn parse_ticker_fields(dto: &OkxTickerDto<'_>) -> Result<ParsedTickerFields, MarketError> {
     if dto.inst_id.is_empty() {
         return Err(MarketError::Protocol {
             reason: SmolStr::new_static("missing okx ticker instId"),
         });
     }
     Ok(ParsedTickerFields {
-        timestamp: parse_unix_millis(&dto.ts)?,
-        open: parse_pos_dec(&dto.open_24h)?,
-        high: parse_opt_pos_dec(&dto.high_24h)?,
-        low: parse_opt_pos_dec(&dto.low_24h)?,
-        last: parse_pos_dec(&dto.last)?,
-        vol_24h: parse_non_neg_dec(&dto.vol_24h)?,
-        vol_ccy_24h: parse_non_neg_dec(&dto.vol_ccy_24h)?,
+        timestamp: parse_unix_millis(dto.ts.as_ref())?,
+        open: parse_pos_dec(dto.open_24h.as_ref())?,
+        high: parse_opt_pos_dec(dto.high_24h.as_ref())?,
+        low: parse_opt_pos_dec(dto.low_24h.as_ref())?,
+        last: parse_pos_dec(dto.last.as_ref())?,
+        vol_24h: parse_non_neg_dec(dto.vol_24h.as_ref())?,
+        vol_ccy_24h: parse_non_neg_dec(dto.vol_ccy_24h.as_ref())?,
     })
 }
 
-pub(crate) fn parse_ticker(
+pub fn parse_ticker(
     scope: OkxScope,
     listing: ListingKey,
-    dto: OkxTickerDto,
+    inverse_contract_size: Option<Decimal>,
+    dto: &OkxTickerDto<'_>,
 ) -> Result<Ticker, MarketError> {
-    let fields = parse_ticker_fields(&dto)?;
+    let fields = parse_ticker_fields(dto)?;
     let quote_volume = match scope {
         OkxScope::Spot => Some(fields.vol_ccy_24h),
-        OkxScope::Swap => fields.last.checked_mul(fields.vol_ccy_24h),
+        OkxScope::Swap => match inverse_contract_size {
+            Some(contract_size) => fields.vol_24h.checked_mul(contract_size),
+            None => fields.last.checked_mul(fields.vol_ccy_24h),
+        },
     };
     Ok(Ticker {
         listing,
@@ -294,55 +259,59 @@ pub(crate) fn parse_ticker(
     })
 }
 
-pub(crate) struct ParsedOpenInterest {
+pub struct ParsedOpenInterest {
     pub quantity: Option<Decimal>,
     pub notional: Option<Decimal>,
 }
 
-pub(crate) struct ParsedFundingRate {
+pub struct ParsedFundingRate {
     pub rate: Option<Decimal>,
     pub interval_hours: u8,
     pub next_funding_time: Option<UnixMillis>,
 }
 
-pub(crate) fn parse_public_open_interest(dto: &OkxPublicOpenInterestDto) -> ParsedOpenInterest {
+pub fn parse_public_open_interest(dto: &OkxPublicOpenInterestDto<'_>) -> ParsedOpenInterest {
     ParsedOpenInterest {
-        quantity: parse_non_negative_decimal(&dto.oi_ccy),
-        notional: parse_non_negative_decimal(&dto.oi_usd),
+        quantity: parse_non_negative_decimal(dto.oi_ccy.as_ref()),
+        notional: parse_non_negative_decimal(dto.oi_usd.as_ref()),
     }
 }
 
-pub(crate) fn compute_funding_interval_hours(
+pub fn compute_funding_interval_hours(
     funding_time: Option<UnixMillis>,
     next_funding_time: Option<UnixMillis>,
 ) -> u8 {
     const MILLIS_PER_HOUR: i64 = 3_600_000;
+    const HALF_HOUR: i64 = MILLIS_PER_HOUR / 2;
     if let (Some(current), Some(next)) = (funding_time, next_funding_time) {
-        let hours = (next.as_i64() - current.as_i64()) / MILLIS_PER_HOUR;
-        if (1..=24).contains(&hours) {
-            return hours as u8;
+        let delta = next.as_i64().saturating_sub(current.as_i64());
+        if delta >= HALF_HOUR {
+            let hours = delta.saturating_add(HALF_HOUR) / MILLIS_PER_HOUR;
+            if (1..=24).contains(&hours) {
+                return hours as u8;
+            }
         }
     }
     8
 }
 
-pub(crate) fn parse_funding_rate(dto: &OkxFundingRateDto) -> ParsedFundingRate {
-    let funding_time = parse_opt_unix_millis(&dto.funding_time);
-    let next_funding_time = parse_opt_unix_millis(&dto.next_funding_time);
+pub fn parse_funding_rate(dto: &OkxFundingRateDto<'_>) -> ParsedFundingRate {
+    let funding_time = parse_opt_unix_millis(dto.funding_time.as_ref());
+    let next_funding_time = parse_opt_unix_millis(dto.next_funding_time.as_ref());
     ParsedFundingRate {
-        rate: parse_decimal(&dto.funding_rate),
+        rate: parse_decimal(dto.funding_rate.as_ref()),
         interval_hours: compute_funding_interval_hours(funding_time, next_funding_time),
         next_funding_time: funding_time.or(next_funding_time),
     }
 }
 
-pub(crate) fn parse_mark_price(dto: &OkxMarkPriceDto) -> Option<Decimal> {
-    parse_positive_decimal(&dto.mark_px)
+pub fn parse_mark_price(dto: &OkxMarkPriceDto<'_>) -> Option<Decimal> {
+    parse_positive_decimal(dto.mark_px.as_ref())
 }
 
-pub(crate) fn parse_perp_snapshot(
+pub fn parse_perp_snapshot(
     listing: ListingKey,
-    dto: &OkxTickerDto,
+    dto: &OkxTickerDto<'_>,
     open_interest: Option<&ParsedOpenInterest>,
     funding: Option<&ParsedFundingRate>,
     mark_price: Option<Decimal>,
@@ -370,21 +339,21 @@ pub(crate) fn parse_perp_snapshot(
     })
 }
 
-pub(crate) fn parse_liquidation(listing: &ListingKey, dto: &OkxLiquidationDto) -> Vec<ForceOrder> {
+pub fn parse_liquidation(listing: &ListingKey, dto: &OkxLiquidationDto<'_>) -> Vec<ForceOrder> {
     let mut out = Vec::with_capacity(dto.details.len());
     for detail in &dto.details {
-        let position_side = match (detail.pos_side.as_str(), detail.side.as_str()) {
+        let position_side = match (detail.pos_side.as_ref(), detail.side.as_ref()) {
             ("long", _) | ("net", "sell") => PositionSide::Long,
             ("short", _) | ("net", "buy") => PositionSide::Short,
             _ => continue,
         };
-        let Some(price) = parse_positive_decimal(&detail.bk_px) else {
+        let Some(price) = parse_positive_decimal(detail.bk_px.as_ref()) else {
             continue;
         };
-        let Some(quantity) = parse_positive_decimal(&detail.sz) else {
+        let Some(quantity) = parse_positive_decimal(detail.sz.as_ref()) else {
             continue;
         };
-        let Some(timestamp) = parse_opt_unix_millis(&detail.ts) else {
+        let Some(timestamp) = parse_opt_unix_millis(detail.ts.as_ref()) else {
             continue;
         };
         out.push(ForceOrder {
@@ -398,34 +367,32 @@ pub(crate) fn parse_liquidation(listing: &ListingKey, dto: &OkxLiquidationDto) -
     out
 }
 
-pub(crate) fn parse_open_interest_row(
-    row: &OkxOpenInterestRow,
-) -> Result<OpenInterestPoint, MarketError> {
-    let timestamp = parse_unix_millis(&row[0])?;
-    let quantity = parse_non_neg_dec(&row[2])?;
-    let notional = parse_opt_non_neg_dec(&row[3])?;
-    Ok(OpenInterestPoint {
-        timestamp,
-        quantity,
-        notional,
-    })
-}
-
-pub(crate) fn parse_ratio_row(row: &OkxRatioRow) -> Result<LongShortRatioPoint, MarketError> {
-    let timestamp = parse_unix_millis(&row[0])?;
-    let ratio = parse_non_neg_dec(&row[1])?;
-    Ok(LongShortRatioPoint { timestamp, ratio })
-}
-
-pub(crate) fn parse_taker_volume_row(
-    row: &OkxTakerVolumeRow,
-) -> Result<TakerVolumePoint, MarketError> {
-    let timestamp = parse_unix_millis(&row[0])?;
-    let sell_volume = parse_non_neg_dec(&row[1])?;
-    let buy_volume = parse_non_neg_dec(&row[2])?;
-    Ok(TakerVolumePoint {
-        timestamp,
-        buy_volume,
-        sell_volume,
-    })
+pub fn ensure_ascending_by_key<T, K: Ord>(items: &mut [T], mut key: impl FnMut(&T) -> K) {
+    if items.len() <= 1 {
+        return;
+    }
+    let mut ascending = true;
+    let mut descending = true;
+    let mut prev = key(&items[0]);
+    for item in &items[1..] {
+        let cur = key(item);
+        if cur < prev {
+            ascending = false;
+        }
+        if cur > prev {
+            descending = false;
+        }
+        if !ascending && !descending {
+            break;
+        }
+        prev = cur;
+    }
+    if ascending {
+        return;
+    }
+    if descending {
+        items.reverse();
+        return;
+    }
+    items.sort_by_key(key);
 }

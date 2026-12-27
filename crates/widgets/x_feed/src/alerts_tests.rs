@@ -81,7 +81,7 @@ fn indexed_repost(id: u64, reposter_id: u64, author_id: u64, text: &str) -> Inde
         is_self_thread: false,
         is_backfill: false,
         stage: 0,
-        reference: Some(XPostReference::Repost(XRepostedPost {
+        reference: Some(Box::new(XPostReference::Repost(XRepostedPost {
             content: XPostContent {
                 post_id: id + 10_000,
                 timestamp_ms: ts(1_766_137_267_000),
@@ -93,7 +93,7 @@ fn indexed_repost(id: u64, reposter_id: u64, author_id: u64, text: &str) -> Inde
                 media: vec![],
             },
             quote: None,
-        })),
+        }))),
     };
     IndexedPost::from_raw(raw, id, UtcOffset::UTC, &SpotCatalogIndex::empty(1))
 }

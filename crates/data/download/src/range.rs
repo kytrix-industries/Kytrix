@@ -1,6 +1,8 @@
+use std::time::Duration;
+
 use http::{
     HeaderMap,
-    header::{ETAG, HeaderName, LAST_MODIFIED},
+    header::{ETAG, HeaderName, LAST_MODIFIED, RETRY_AFTER},
 };
 use smol_str::SmolStr;
 
@@ -37,12 +39,27 @@ pub fn parse_content_range(header: &str) -> Option<ContentRange> {
 
 pub fn extract_validator(headers: &HeaderMap) -> Option<SmolStr> {
     if let Some(etag) = header_str(headers, ETAG)
-        && !etag.starts_with("W/")
-        && !etag.starts_with("w/")
+        && is_strong_quoted_etag(etag)
     {
         return Some(SmolStr::new(etag));
     }
     header_str(headers, LAST_MODIFIED).map(SmolStr::new)
+}
+
+pub fn parse_retry_after(headers: &HeaderMap, max_delay: Duration) -> Option<Duration> {
+    let raw = header_str(headers, RETRY_AFTER)?;
+    let secs = parse_digits_u64(raw)?;
+    Some(Duration::from_secs(secs).min(max_delay))
+}
+
+fn is_strong_quoted_etag(etag: &str) -> bool {
+    let bytes = etag.as_bytes();
+    bytes.len() >= 2
+        && bytes[0] == b'"'
+        && bytes[bytes.len() - 1] == b'"'
+        && !bytes[1..bytes.len() - 1]
+            .iter()
+            .any(|&b| b == b'"' || b == b'\r' || b == b'\n')
 }
 
 fn parse_digits_u64(value: &str) -> Option<u64> {

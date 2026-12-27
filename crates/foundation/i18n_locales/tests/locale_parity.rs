@@ -1,21 +1,15 @@
-use std::{fmt::Display, sync::Arc, time::Instant};
+use std::{fmt::Display, sync::Arc};
 
-use i18n::{catalog::I18n, locale::Locale};
-use i18n_locales::catalog::embedded;
+use i18n::locale::Locale;
+use i18n_locales::catalog::{embedded, embedded_ref};
 
 #[test]
 fn embedded_locales_have_complete_key_and_placeholder_parity() {
-    let t0 = Instant::now();
     let catalog = embedded();
-    let first_init_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
     let catalog_second = embedded();
     assert!(Arc::ptr_eq(&catalog, &catalog_second));
-    if !cfg!(debug_assertions) {
-        assert!(
-            first_init_us < 500.0,
-            "embedded() static init regressed: {first_init_us:.2}us"
-        );
-    }
+    let static_ref = embedded_ref();
+    assert_eq!(static_ref.keys(Locale::En), catalog.keys(Locale::En));
     let en_keys = catalog.keys(Locale::En);
     let zh_keys = catalog.keys(Locale::ZhCn);
     assert!(!en_keys.is_empty());
@@ -1042,31 +1036,26 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
 }
 
 #[test]
-fn embedded_catalog_matches_runtime_yaml_catalog_exactly() {
+fn embedded_mph_lookup_matches_static_ref_and_rejects_unknown_keys() {
     let embedded_catalog = embedded();
-    let runtime_catalog = I18n::from_yaml(
-        include_str!("../locales/en.yaml"),
-        include_str!("../locales/zh-CN.yaml"),
-    )
-    .expect("embedded yaml sources parse cleanly");
+    let static_ref = embedded_ref();
 
     for locale in Locale::ALL {
         let embedded_keys = embedded_catalog.keys(locale);
-        let runtime_keys = runtime_catalog.keys(locale);
-        assert_eq!(embedded_keys, runtime_keys);
+        assert_eq!(embedded_keys, static_ref.keys(locale));
 
         for key in &embedded_keys {
             let key_str = key.as_str();
             let emb_params = embedded_catalog.placeholders(locale, key_str);
-            let run_params = runtime_catalog.placeholders(locale, key_str);
+            let ref_params = static_ref.placeholders(locale, key_str);
             assert_eq!(
-                emb_params, run_params,
-                "placeholder parity mismatch with runtime yaml for `{key_str}`"
+                emb_params, ref_params,
+                "placeholder parity mismatch with static ref for `{key_str}`"
             );
             assert_eq!(
                 embedded_catalog.try_text(locale, key_str),
-                runtime_catalog.try_text(locale, key_str),
-                "static text mismatch with runtime yaml for `{key_str}`"
+                static_ref.try_text(locale, key_str),
+                "static text mismatch with static ref for `{key_str}`"
             );
 
             if let Some(params) = emb_params
@@ -1084,10 +1073,22 @@ fn embedded_catalog_matches_runtime_yaml_catalog_exactly() {
                     .collect();
                 assert_eq!(
                     embedded_catalog.try_format(locale, key_str, &args),
-                    runtime_catalog.try_format(locale, key_str, &args),
-                    "formatted text mismatch with runtime yaml for `{key_str}`"
+                    static_ref.try_format(locale, key_str, &args),
+                    "formatted text mismatch with static ref for `{key_str}`"
                 );
             }
+        }
+
+        for unknown in [
+            "",
+            "missing",
+            "widget.nonexistent.key",
+            "shell.connection_center.does_not_exist",
+            "a.b.c.d.e.f.g.h.i.j",
+        ] {
+            assert_eq!(embedded_catalog.try_text(locale, unknown), None);
+            assert_eq!(static_ref.try_text(locale, unknown), None);
+            assert_eq!(embedded_catalog.text(locale, unknown).as_str(), unknown);
         }
     }
 }

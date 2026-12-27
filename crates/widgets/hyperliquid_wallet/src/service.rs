@@ -634,7 +634,7 @@ async fn run_wallet_core_inner(args: &WalletCoreArgs) -> Result<(), WalletError>
                     if sender.send_event(WalletServiceEvent::ClearinghouseUpdate {
                         address,
                         generation,
-                        state,
+                        state: *state,
                         is_backfill: false,
                     }).await.is_err() {
                         return Ok(());

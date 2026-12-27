@@ -53,7 +53,7 @@ use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
     proxy::router::RouteKey,
-    ws::WsMessage,
+    ws::{Utf8Bytes, WsMessage},
 };
 use url::Url;
 use yawc::frame::{Frame, OpCode};
@@ -64,8 +64,11 @@ use crate::{
         DEFAULT_GAMMA_HTTP_ORIGIN, PolymarketAdapter, PolymarketEndpoints, validate_predict_route,
     },
     categories::{all_categories, classify_tags, other_category, resolve_category_filter},
-    clob::{ClobBookLevelDto, history_window, parse_snapshot_levels, parse_trade_side},
-    gamma::GammaTagDto,
+    clob::{
+        ClobBookLevelDto, decode_batch_history_json, decode_trades_json, history_window,
+        parse_snapshot_levels, parse_trade_side,
+    },
+    gamma::{GammaTagDto, MAX_CHILD_EVENT_PAGES, decode_events_page_json},
     http_client::{
         WireId, WireNumber, WireTimestamp, build_url, f64_to_decimal, map_http_status,
         map_transport_error, parse_iso_timestamp,
@@ -73,7 +76,7 @@ use crate::{
     ws::{
         AssetRefTracker, WsStreamSink, attach_ws_session, decode_order_book_updates,
         decode_series_updates, decode_trade_updates, drive_ws_bridge, encode_subscribe,
-        encode_unsubscribe, midpoint_probability, parse_ws_events,
+        encode_unsubscribe, midpoint_probability,
     },
 };
 
@@ -317,7 +320,12 @@ fn endpoints_adapter_capabilities_and_categories() {
     let hb = adapter.keepalive_spec();
     assert_eq!(hb.interval, Duration::from_secs(10));
     assert!(hb.send_while_active);
-    assert_eq!(hb.payload, WsMessage::Text(SmolStr::new_static("PING")));
+    assert_eq!(hb.payload, WsMessage::Text(Utf8Bytes::from_static("PING")));
+    assert_eq!(
+        hb.expect_response,
+        Some(WsMessage::Text(Utf8Bytes::from_static("PONG")))
+    );
+    assert_eq!(hb.response_timeout, Some(Duration::from_secs(10)));
 
     let route = poly_route();
     assert!(validate_predict_route(&route).is_ok());
@@ -335,24 +343,24 @@ fn endpoints_adapter_capabilities_and_categories() {
 
     assert_eq!(
         adapter.supported_timeframes(&route),
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
-            capability: CapabilityId::Candlesticks,
-        })
+        Err(MarketError::unsupported_capability(
+            route.clone(),
+            CapabilityId::Candlesticks,
+        ))
     );
     assert_eq!(
         adapter.supported_adjustments(&route),
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
-            capability: CapabilityId::Candlesticks,
-        })
+        Err(MarketError::unsupported_capability(
+            route.clone(),
+            CapabilityId::Candlesticks,
+        ))
     );
     assert_eq!(
         adapter.order_book_depth(&route),
-        Err(MarketError::UnsupportedCapability {
+        Err(MarketError::unsupported_capability(
             route,
-            capability: CapabilityId::OrderBook,
-        })
+            CapabilityId::OrderBook,
+        ))
     );
 
     let cats = all_categories();
@@ -598,27 +606,23 @@ fn ws_decoders_and_ref_tracker_cover_all_event_variants() {
     let sub = encode_subscribe(&[SmolStr::new_static("t1"), SmolStr::new_static("t2")]);
     assert_eq!(
         sub,
-        WsMessage::Text(SmolStr::new_static(
+        WsMessage::Text(Utf8Bytes::from_static(
             r#"{"assets_ids":["t1","t2"],"type":"market","operation":"subscribe","custom_feature_enabled":true}"#
         ))
     );
     let unsub = encode_unsubscribe(&[SmolStr::new_static("t1")]);
     assert_eq!(
         unsub,
-        WsMessage::Text(SmolStr::new_static(
+        WsMessage::Text(Utf8Bytes::from_static(
             r#"{"assets_ids":["t1"],"operation":"unsubscribe"}"#
         ))
     );
 
-    assert!(parse_ws_events("PONG").is_empty());
-    assert!(parse_ws_events("   ").is_empty());
-    assert!(parse_ws_events("{invalid").is_empty());
-    assert!(parse_ws_events("[invalid").is_empty());
-    assert_eq!(parse_ws_events(r#"{"event_type":"book"}"#).len(), 1);
-    assert_eq!(
-        parse_ws_events(r#"[{"event_type":"book"},{"event_type":"last_trade_price"}]"#).len(),
-        2
-    );
+    assert!(decode_order_book_updates("PONG", "tok1").is_empty());
+    assert!(decode_order_book_updates("   ", "tok1").is_empty());
+    assert!(decode_order_book_updates("{invalid", "tok1").is_empty());
+    assert!(decode_order_book_updates("[invalid", "tok1").is_empty());
+    assert!(decode_order_book_updates(r#"{"event_type":"book"}"#, "tok1").is_empty());
 
     assert_eq!(
         midpoint_probability(Some(Decimal::new(40, 2)), Some(Decimal::new(60, 2))),
@@ -834,6 +838,7 @@ async fn ws_bridge_direct_lifecycle_and_edge_cases() {
             leg_index: leg_index.clone(),
             producer: out_tx,
         },
+        None,
     ));
 
     raw_tx.set_state(StreamState::Live);
@@ -843,8 +848,8 @@ async fn ws_bridge_direct_lifecycle_and_edge_cases() {
     );
 
     let _ = raw_tx.try_push(WsMessage::Binary(Bytes::from_static(b"bin")));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static("PONG")));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static("PONG")));
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"event_type":"last_trade_price","asset_id":"tok1","timestamp":"1713398400000","price":"0.55"}"#,
     )));
     assert!(matches!(out_rx.recv().await, Some(StreamEvent::Item(v)) if v.len() == 1));
@@ -869,14 +874,15 @@ async fn ws_bridge_direct_lifecycle_and_edge_cases() {
             target_asset: SmolStr::new_static("tok1"),
             producer: out_tx2,
         },
+        None,
     ));
     raw_tx2.set_state(StreamState::Live);
     assert_eq!(
         out_rx2.recv().await,
         Some(StreamEvent::Status(StreamState::Live))
     );
-    let _ = raw_tx2.try_push(WsMessage::Text(SmolStr::new_static("PONG")));
-    let _ = raw_tx2.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx2.try_push(WsMessage::Text(Utf8Bytes::from_static("PONG")));
+    let _ = raw_tx2.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"event_type":"last_trade_price","asset_id":"tok1","timestamp":"1713398400000","price":"0.55"}"#,
     )));
     assert!(matches!(out_rx2.recv().await, Some(StreamEvent::Item(v)) if v.len() == 1));
@@ -900,6 +906,7 @@ async fn ws_bridge_direct_lifecycle_and_edge_cases() {
             leg_index,
             producer: out_tx3,
         },
+        None,
     ));
     out_rx3.cancel();
     handle3.await.unwrap();
@@ -1146,7 +1153,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
     assert_eq!(detail.title.as_str(), "Parent Event");
     assert_eq!(detail.markets.len(), 4);
     assert!(detail.markets[0].headline);
-    assert!(detail.markets[0].open);
+    assert!(detail.markets[0].is_open());
     assert_eq!(detail.markets[0].legs.len(), 2);
     assert_eq!(
         detail.markets[0]
@@ -1158,7 +1165,7 @@ async fn load_catalog_and_gamma_events_search_and_detail_loopback() {
         "tok-yes"
     );
     assert!(detail.markets[1].headline);
-    assert!(!detail.markets[1].open);
+    assert!(!detail.markets[1].is_open());
     assert_eq!(
         detail.markets[1]
             .default_leg
@@ -2222,8 +2229,8 @@ proptest! {
         let dtos: Vec<ClobBookLevelDto> = raw
             .iter()
             .map(|&(p, s)| ClobBookLevelDto {
-                price: WireNumber::Str(SmolStr::new(Decimal::new(p, 4).to_string())),
-                size: WireNumber::Str(SmolStr::new(Decimal::new(s, 2).to_string())),
+                price: WireNumber::from_str_raw(&Decimal::new(p, 4).to_string()),
+                size: WireNumber::from_str_raw(&Decimal::new(s, 2).to_string()),
             })
             .collect();
 
@@ -2255,7 +2262,10 @@ proptest! {
         arbitrary in ".*",
     ) {
         let _ = decode_order_book_updates(&arbitrary, "tok1");
-        let _ = parse_ws_events(&arbitrary);
+        let legs = [leg_ref("e", "m", "tok1")];
+        let mut idx = AHashMap::new();
+        idx.insert(SmolStr::new_static("tok1"), 0);
+        let _ = decode_series_updates(&arbitrary, &legs, &idx);
 
         let tick = Decimal::new(tick_bps, 4);
         let tick_payload = format!(
@@ -2525,7 +2535,7 @@ async fn gamma_event_detail_enriched_metadata_and_resolution_status_loopback() {
     assert_eq!(detail.markets.len(), 4);
 
     let m0 = &detail.markets[0];
-    assert!(m0.open);
+    assert!(m0.is_open());
     assert_eq!(m0.status, PredictionMarketStatus::Open);
     assert_eq!(m0.resolved_outcome, None);
     assert_eq!(m0.condition_id.as_deref(), Some("0xcond_open"));
@@ -2538,7 +2548,7 @@ async fn gamma_event_detail_enriched_metadata_and_resolution_status_loopback() {
     assert_eq!(m0.legs[1].probability, Some(Decimal::new(37, 2)));
 
     let m1 = &detail.markets[1];
-    assert!(!m1.open);
+    assert!(!m1.is_open());
     assert_eq!(m1.status, PredictionMarketStatus::Closed);
     assert_eq!(m1.resolved_outcome, None);
     assert_eq!(m1.description, None);
@@ -2547,14 +2557,14 @@ async fn gamma_event_detail_enriched_metadata_and_resolution_status_loopback() {
     assert_eq!(m1.legs[1].probability, Some(Decimal::new(75, 2)));
 
     let m2 = &detail.markets[2];
-    assert!(!m2.open);
+    assert!(!m2.is_open());
     assert_eq!(m2.status, PredictionMarketStatus::Resolved);
     assert_eq!(m2.resolved_outcome.as_deref(), Some("No"));
     assert_eq!(m2.legs[0].probability, Some(Decimal::ZERO));
     assert_eq!(m2.legs[1].probability, Some(Decimal::ONE));
 
     let m3 = &detail.markets[3];
-    assert!(!m3.open);
+    assert!(!m3.is_open());
     assert_eq!(m3.status, PredictionMarketStatus::Resolved);
     assert_eq!(m3.resolved_outcome, None);
 
@@ -2870,6 +2880,7 @@ async fn ws_trades_decoder_bridge_loopback_and_connection_reuse() {
             leg: leg.clone(),
             producer: out_tx,
         },
+        None,
     ));
     raw_tx.set_state(StreamState::Live);
     assert_eq!(
@@ -2877,8 +2888,8 @@ async fn ws_trades_decoder_bridge_loopback_and_connection_reuse() {
         Some(StreamEvent::Status(StreamState::Live))
     );
     let _ = raw_tx.try_push(WsMessage::Binary(Bytes::from_static(b"bin")));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static("PONG")));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static("PONG")));
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"event_type":"last_trade_price","asset_id":"tok-t","timestamp":"1713398403000","price":"0.62","size":"50","side":"BUY","transaction_hash":"0xbridge"}"#,
     )));
     match out_rx.recv().await {
@@ -2909,6 +2920,7 @@ async fn ws_trades_decoder_bridge_loopback_and_connection_reuse() {
             leg: leg.clone(),
             producer: out_tx_cancel,
         },
+        None,
     ));
     out_rx_cancel.cancel();
     bridge_cancel.await.unwrap();
@@ -3148,4 +3160,337 @@ async fn gate2_probe_trades_timestamp_boundaries_uppercase_cid_and_ws_zero_price
     assert_eq!(decoded[0].trade_id.as_str(), "0xcamel");
     assert_eq!(decoded[0].notional, Decimal::ZERO);
     transport.lifecycle().cancel();
+}
+
+#[tokio::test]
+async fn wave3_overflow_bounds_pagination_cap_and_backpressure_resync() {
+    assert_eq!(
+        midpoint_probability(Some(Decimal::MAX), Some(Decimal::MAX)),
+        Some(Decimal::MAX)
+    );
+    assert_eq!(
+        midpoint_probability(Some(Decimal::MIN), Some(Decimal::MIN)),
+        Some(Decimal::MIN)
+    );
+    assert_eq!(
+        midpoint_probability(Some(Decimal::MAX), Some(Decimal::ONE)),
+        Some(Decimal::ONE + (Decimal::MAX - Decimal::ONE) / Decimal::TWO)
+    );
+
+    let wn_null: WireNumber = serde_json::from_str("null").unwrap();
+    assert_eq!(wn_null.to_decimal(), None);
+    let wn_i64: WireNumber = serde_json::from_str("-5").unwrap();
+    assert_eq!(wn_i64.to_decimal(), Some(Decimal::from(-5)));
+    let wn_u64: WireNumber = serde_json::from_str("5").unwrap();
+    assert_eq!(wn_u64.to_decimal(), Some(Decimal::from(5)));
+    assert_eq!(
+        WireNumber::from_decimal(Some(Decimal::ONE)).to_decimal(),
+        Some(Decimal::ONE)
+    );
+    let wt_null: WireTimestamp = serde_json::from_str("null").unwrap();
+    assert_eq!(wt_null.to_unix_millis(), None);
+    let wid_neg: WireId = serde_json::from_str("-7").unwrap();
+    assert_eq!(wid_neg.to_smol_str().as_str(), "-7");
+
+    let cards = decode_events_page_json(
+        br#"{"events":[{"id":"e1","title":"Ev1","tags":[{"id":" 2 "}],"markets":[{"id":"m1","outcomes":"[\" Yes \",\" \"]","outcomePrices":"[\"0.5\",\"1.5\"]"}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].category.key.as_str(), "politics");
+    assert_eq!(cards[0].options[0].label.as_str(), "Yes");
+    assert_eq!(cards[0].options[1].label.as_str(), "Outcome 2");
+    assert_eq!(cards[0].options[1].probability, None);
+    assert!(decode_events_page_json(b"{broken").is_err());
+
+    let hist = decode_batch_history_json(
+        br#"{"extra":true,"history":{"tok1":[{"t":1700000060,"p":"0.6"},{"t":1700000000,"p":0.4},{"t":1700000000,"p":"0.4\u0030"},{"t":1700000120,"p":null},{"t":1700000180,"p":0.1234567890123456789012345678901},{"t":1700000240,"p":1.8}]}}"#,
+    )
+    .unwrap();
+    let tok1_hist = hist.get("tok1").unwrap();
+    assert_eq!(tok1_hist.len(), 3);
+    assert_eq!(tok1_hist[0].probability, Decimal::new(4, 1));
+    assert_eq!(tok1_hist[1].probability, Decimal::new(6, 1));
+    assert!(decode_batch_history_json(b"{broken").is_err());
+    assert!(decode_batch_history_json(br#"{"history":{}} trailing"#).is_err());
+
+    let leg = leg_ref("e1", "m1", "tok1");
+    let trs = decode_trades_json(
+        br#"[{"asset":"tok1","price":"0.5","size":"2","side":"BUY","timestamp":1700000000}]"#,
+        &leg,
+        10,
+    )
+    .unwrap();
+    assert_eq!(trs.len(), 1);
+    assert!(decode_trades_json(b"{broken", &leg, 10).is_err());
+
+    let empty_series = decode_series_updates("{}", &[], &AHashMap::new());
+    assert!(empty_series.is_empty());
+
+    let child_pages_hit = Arc::new(AtomicU32::new(0));
+    let child_pages_srv = Arc::clone(&child_pages_hit);
+    let handler: HttpHandler = Arc::new(move |path, query, _body| {
+        let q = query.as_deref().unwrap_or("");
+        match path.as_str() {
+            "/public-search" if q.contains("page=4294967295") => (
+                StatusCode::OK,
+                r#"{"events":[{"id":"e-max","title":"Max Page","tags":[],"markets":[]}],"pagination":{"hasMore":true}}"#.to_owned(),
+            ),
+            "/events/keyset" if q.contains("after_cursor=self-loop") => (
+                StatusCode::OK,
+                r#"{"events":[{"id":"e-loop","title":"Loop","tags":[],"markets":[]}],"next_cursor":"self-loop"}"#.to_owned(),
+            ),
+            "/events/keyset" if q.contains("after_cursor=empty-page") => (
+                StatusCode::OK,
+                r#"{"events":[],"next_cursor":"should-drop"}"#.to_owned(),
+            ),
+            "/events/ev-inf-children" => (
+                StatusCode::OK,
+                r#"{"id":"ev-inf-children","title":"Infinite Children","markets":[]}"#.to_owned(),
+            ),
+            "/events/keyset" if q.contains("parent_event_id=ev-inf-children") => {
+                let n = child_pages_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    StatusCode::OK,
+                    format!(
+                        r#"{{"events":[{{"id":"ch-{n}","title":"C{n}","markets":[{{"id":"m-{n}","clobTokenIds":["t-{n}"],"outcomes":["Yes"]}}]}}],"next_cursor":"cur-{n}"}}"#
+                    ),
+                )
+            }
+            _ => (StatusCode::NOT_FOUND, String::new()),
+        }
+    });
+
+    let addr = spawn_http_server(handler).await;
+    let base = format_smolstr!("http://{addr}");
+    let adapter = PolymarketAdapter::with_endpoints(PolymarketEndpoints {
+        gamma_http: base.clone(),
+        clob_http: base.clone(),
+        data_http: base,
+        clob_ws: SmolStr::new_static("ws://127.0.0.1:1/ws/market"),
+    });
+    let (ctx, _tr) = make_ctx(ReconnectPolicy::default());
+
+    let max_page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Polymarket,
+                category: None,
+                search: Some(SmolStr::new_static("q")),
+                cursor: Some(SmolStr::new_static("4294967295")),
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(max_page.next_cursor, None);
+
+    let loop_page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Polymarket,
+                category: None,
+                search: None,
+                cursor: Some(SmolStr::new_static("self-loop")),
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(loop_page.next_cursor, None);
+
+    let empty_page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Polymarket,
+                category: None,
+                search: None,
+                cursor: Some(SmolStr::new_static("empty-page")),
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_page.next_cursor, None);
+
+    let bounded = adapter
+        .prediction_event(&ctx, event_ref("ev-inf-children"))
+        .await
+        .unwrap();
+    assert_eq!(
+        child_pages_hit.load(Ordering::SeqCst) as usize,
+        MAX_CHILD_EVENT_PAGES
+    );
+    assert_eq!(bounded.markets.len(), MAX_CHILD_EVENT_PAGES);
+
+    let ws_state = Arc::new(WsServerState {
+        received_texts: Mutex::new(Vec::new()),
+        connections: AtomicU32::new(0),
+        drop_after_script: 0,
+        scripts_per_conn: vec![vec![]],
+    });
+    let ws_addr = spawn_ws_server(Arc::clone(&ws_state)).await;
+    let session = ctx
+        .ws_pool
+        .get_or_connect(
+            market_runtime::ws_pool::WsConnKey {
+                venue: VenueId::Polymarket,
+                scope: SmolStr::new_static(POLYMARKET_PREDICT),
+                url: format_smolstr!("ws://{ws_addr}/ws/market"),
+            },
+            RouteKey::new_static("venue:polymarket"),
+            http::HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (raw_tx, raw_rx) = data_stream_channel::<WsMessage>(8);
+    let (out_tx, mut out_rx) = data_stream_channel::<Vec<PredictionOrderBookUpdate>>(1);
+    let sess_clone = Arc::clone(&session);
+    let bridge = tokio::spawn(async move {
+        drive_ws_bridge(
+            raw_rx,
+            WsStreamSink::OrderBook {
+                target_asset: SmolStr::new_static("tok-bp"),
+                producer: out_tx,
+            },
+            Some(sess_clone.as_ref()),
+        )
+        .await;
+    });
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
+        r#"{"event_type":"last_trade_price","asset_id":"tok-bp","timestamp":"1713398400000","price":"0.50"}"#,
+    )));
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
+        r#"{"event_type":"last_trade_price","asset_id":"tok-bp","timestamp":"1713398401000","price":"0.51"}"#,
+    )));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if ws_state
+            .received_texts
+            .lock()
+            .iter()
+            .any(|m| m.contains("tok-bp") && m.contains("\"subscribe\""))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        ws_state
+            .received_texts
+            .lock()
+            .iter()
+            .any(|m| m.contains("tok-bp") && m.contains("\"subscribe\""))
+    );
+    let _ = out_rx.recv().await;
+    drop(out_rx);
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
+        r#"{"event_type":"last_trade_price","asset_id":"tok-bp","timestamp":"1713398402000","price":"0.52"}"#,
+    )));
+    let _ = bridge.await;
+    ctx.ws_pool.close_all();
+}
+
+proptest! {
+    #[test]
+    fn prop_gamma_mismatched_stringified_arrays_and_bounds(
+        n_outcomes in 0usize..=5,
+        n_prices in 0usize..=5,
+        price_bps in prop::collection::vec(-500i64..=15_000i64, 0..=5),
+        encoded in any::<bool>(),
+    ) {
+        let outcomes: Vec<String> = (0..n_outcomes).map(|i| format!("Out{i}")).collect();
+        let prices: Vec<String> = price_bps
+            .iter()
+            .take(n_prices)
+            .map(|&b| Decimal::new(b, 4).to_string())
+            .collect();
+        let payload = if encoded {
+            let o_str = serde_json::to_string(&outcomes).unwrap();
+            let p_str = serde_json::to_string(&prices).unwrap();
+            serde_json::json!({
+                "events": [{
+                    "id": "ev-prop",
+                    "title": "Prop Event",
+                    "markets": [{
+                        "id": "m-prop",
+                        "outcomes": o_str,
+                        "outcomePrices": p_str
+                    }]
+                }]
+            })
+        } else {
+            serde_json::json!({
+                "events": [{
+                    "id": "ev-prop",
+                    "title": "Prop Event",
+                    "markets": [{
+                        "id": "m-prop",
+                        "outcomes": outcomes,
+                        "outcomePrices": prices
+                    }]
+                }]
+            })
+        };
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let cards = decode_events_page_json(&bytes).unwrap();
+        prop_assert_eq!(cards.len(), 1);
+        for opt in &cards[0].options {
+            if let Some(p) = opt.probability {
+                prop_assert!(p >= Decimal::ZERO && p <= Decimal::ONE);
+            }
+        }
+    }
+
+    #[test]
+    fn prop_series_book_streaming_matches_best_bid_ask(
+        bids in prop::collection::vec((-100i64..=12_000i64, -10i64..=500i64), 0..16),
+        asks in prop::collection::vec((-100i64..=12_000i64, -10i64..=500i64), 0..16),
+    ) {
+        let bid_json: Vec<serde_json::Value> = bids
+            .iter()
+            .map(|&(p, s)| serde_json::json!({"price": Decimal::new(p, 4).to_string(), "size": s.to_string()}))
+            .collect();
+        let ask_json: Vec<serde_json::Value> = asks
+            .iter()
+            .map(|&(p, s)| serde_json::json!({"price": Decimal::new(p, 4).to_string(), "size": s.to_string()}))
+            .collect();
+        let frame = serde_json::json!({
+            "event_type": "book",
+            "asset_id": "tok-p",
+            "timestamp": "1713398400000",
+            "bids": bid_json,
+            "asks": ask_json,
+        })
+        .to_string();
+
+        let legs = [leg_ref("e", "m", "tok-p")];
+        let mut leg_index = AHashMap::new();
+        leg_index.insert(SmolStr::new_static("tok-p"), 0);
+        let res = decode_series_updates(&frame, &legs, &leg_index);
+
+        let expected_bid = bids
+            .iter()
+            .filter(|&&(p, s)| (0..=10_000).contains(&p) && s > 0)
+            .map(|&(p, _)| Decimal::new(p, 4))
+            .max();
+        let expected_ask = asks
+            .iter()
+            .filter(|&&(p, s)| (0..=10_000).contains(&p) && s > 0)
+            .map(|&(p, _)| Decimal::new(p, 4))
+            .min();
+        let expected = midpoint_probability(expected_bid, expected_ask);
+        match expected {
+            Some(prob) => {
+                prop_assert_eq!(res.len(), 1);
+                prop_assert_eq!(res[0].points[0].probability, prob);
+            }
+            None => prop_assert!(res.is_empty()),
+        }
+    }
 }

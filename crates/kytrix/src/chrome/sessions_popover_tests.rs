@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
 use i18n::{locale::Locale, translate::Translate};
-use kytrix_model::calendar::{
-    CalendarSourceTier, DayOverrideKind, LocalizedLabel, MarketCalendarState, MarketEvalSnapshot,
-    MarketGroup, MarketSessionKind, fallback_default_calendar,
+use kytrix_model::{
+    calendar::{
+        CalendarCoverage, CalendarSourceTier, CompiledMarketCalendar, DayOverride, DayOverrideKind,
+        MARKET_CALENDAR_SCHEMA_VERSION, MarketCalendarDocument, MarketCalendarEntry,
+        MarketCalendarState, MarketEvalSnapshot, MarketGroup, MarketSessionKind, WeeklySchedule,
+    },
+    domains::{AsciiCode8, AsciiCode16, LocalizedLabel},
 };
 use smol_str::SmolStr;
 use ui::{
@@ -27,29 +31,94 @@ fn label(en: &str, zh: &str) -> LocalizedLabel {
 }
 
 fn make_snapshot(
-    market_idx: usize,
-    mic: &str,
+    market_idx: u16,
+    mic: &'static str,
     status: MarketSessionKind,
     override_kind: Option<DayOverrideKind>,
-    override_reason: Option<LocalizedLabel>,
+    override_idx: Option<u16>,
     next_status: Option<MarketSessionKind>,
     seconds_until_next: Option<u64>,
 ) -> MarketEvalSnapshot {
     MarketEvalSnapshot {
         market_idx,
-        mic: SmolStr::new(mic),
+        mic: AsciiCode16::new_static(mic),
         group: MarketGroup::Americas,
         status,
         local_hour: 20,
         local_minute: 57,
-        tz_abbr: SmolStr::new_static("EST"),
+        tz_abbr: AsciiCode8::new_static("EST"),
         next_status,
         next_transition_ts: seconds_until_next.map(|s| s as i64),
         seconds_until_next,
         override_kind,
-        override_reason,
+        override_idx,
         is_estimated: false,
     }
+}
+
+fn test_calendar_with_overrides() -> Arc<CompiledMarketCalendar> {
+    let empty_schedule = WeeklySchedule {
+        mon: Vec::new(),
+        tue: Vec::new(),
+        wed: Vec::new(),
+        thu: Vec::new(),
+        fri: Vec::new(),
+        sat: Vec::new(),
+        sun: Vec::new(),
+    };
+    let doc = MarketCalendarDocument {
+        schema_version: MARKET_CALENDAR_SCHEMA_VERSION,
+        generated_at_ms: 0,
+        coverage: CalendarCoverage {
+            from: SmolStr::new_static("2026-01-01"),
+            to: SmolStr::new_static("2026-12-31"),
+        },
+        markets: vec![
+            MarketCalendarEntry {
+                mic: SmolStr::new_static("XNYS"),
+                group: MarketGroup::Americas,
+                timezone: SmolStr::new_static("America/New_York"),
+                schedule: empty_schedule.clone(),
+                overrides: vec![DayOverride {
+                    date: SmolStr::new_static("2026-01-02"),
+                    kind: DayOverrideKind::SpecialHours,
+                    reason: label("Pre-Holiday Overnight Closed", "节假日前夜盘休市"),
+                    sessions: Vec::new(),
+                }],
+            },
+            MarketCalendarEntry {
+                mic: SmolStr::new_static("XNAS"),
+                group: MarketGroup::Americas,
+                timezone: SmolStr::new_static("America/New_York"),
+                schedule: empty_schedule.clone(),
+                overrides: vec![
+                    DayOverride {
+                        date: SmolStr::new_static("2026-01-03"),
+                        kind: DayOverrideKind::Holiday,
+                        reason: label("Exchange Holiday", "圣诞节休市"),
+                        sessions: Vec::new(),
+                    },
+                    DayOverride {
+                        date: SmolStr::new_static("2026-01-04"),
+                        kind: DayOverrideKind::AdHocHalt,
+                        reason: label(
+                            "Emergency Exchange Connectivity Outage Recovery",
+                            "交易所突发故障临时停盘恢复中",
+                        ),
+                        sessions: Vec::new(),
+                    },
+                ],
+            },
+            MarketCalendarEntry {
+                mic: SmolStr::new_static("XLON"),
+                group: MarketGroup::Europe,
+                timezone: SmolStr::new_static("Europe/London"),
+                schedule: empty_schedule,
+                overrides: Vec::new(),
+            },
+        ],
+    };
+    Arc::new(CompiledMarketCalendar::compile(1, doc).expect("compile test calendar"))
 }
 
 #[test]
@@ -250,7 +319,7 @@ fn sessions_popover_override_badge_truncates_with_conditional_tooltip_and_patche
     headless.step_window(win_id, 16.0).expect("initial layout");
 
     let calendar_state = MarketCalendarState {
-        calendar: fallback_default_calendar(),
+        calendar: test_calendar_with_overrides(),
         generation: 1,
         source_tier: CalendarSourceTier::EmbeddedBaseline,
         syncing: false,
@@ -264,7 +333,7 @@ fn sessions_popover_override_badge_truncates_with_conditional_tooltip_and_patche
             "XNYS",
             MarketSessionKind::Closed,
             Some(DayOverrideKind::SpecialHours),
-            Some(label("Pre-Holiday Overnight Closed", "节假日前夜盘休市")),
+            Some(0),
             Some(MarketSessionKind::Overnight),
             Some(2 * 86_400 + 15 * 3_600),
         ),
@@ -273,7 +342,7 @@ fn sessions_popover_override_badge_truncates_with_conditional_tooltip_and_patche
             "XNAS",
             MarketSessionKind::Closed,
             Some(DayOverrideKind::Holiday),
-            Some(label("Exchange Holiday", "圣诞节休市")),
+            Some(1),
             Some(MarketSessionKind::Open),
             Some(12 * 3_600),
         ),
@@ -422,7 +491,7 @@ fn sessions_popover_override_badge_truncates_with_conditional_tooltip_and_patche
             "XNYS",
             MarketSessionKind::Closed,
             Some(DayOverrideKind::Holiday),
-            Some(label("Exchange Holiday", "圣诞节休市")),
+            Some(1),
             Some(MarketSessionKind::Open),
             Some(12 * 3_600),
         ),
@@ -478,20 +547,17 @@ fn sessions_popover_override_badge_truncates_with_conditional_tooltip_and_patche
     }
 
     let snapshots_remount = vec![
-        snapshots_patched[0].clone(),
+        snapshots_patched[0],
         make_snapshot(
             1,
             "XNAS",
             MarketSessionKind::Closed,
             Some(DayOverrideKind::AdHocHalt),
-            Some(label(
-                "Emergency Exchange Connectivity Outage Recovery",
-                "交易所突发故障临时停盘恢复中",
-            )),
+            Some(2),
             Some(MarketSessionKind::Open),
             Some(12 * 3_600),
         ),
-        snapshots_patched[2].clone(),
+        snapshots_patched[2],
     ];
     {
         let win = headless.window_mut(win_id).expect("win");

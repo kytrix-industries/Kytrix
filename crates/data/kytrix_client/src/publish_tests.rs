@@ -31,7 +31,7 @@ use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
 use transport::{
     hub::{TransportHub, TransportPolicy},
-    proxy::router::{ProxyEndpoint, ProxyRule, ProxyTable},
+    proxy::router::{ProxyEndpoint, ProxyRule, ProxyTable, RouteKey},
 };
 
 use crate::{
@@ -239,6 +239,14 @@ fn keyring_construction_validation_and_env_override_parsing() {
         verifying_key: *sk.verifying_key(),
     }]);
     assert!(custom.lookup("custom-1").is_some());
+
+    assert!(matches!(
+        PublishKeyring::from_hex_entries(&[
+            ("dup-key", PRODUCTION_PUBLISH_PUBKEY_HEX),
+            ("dup-key", GOLDEN_PUBKEY_HEX),
+        ]),
+        Err(PublishOpenError::InvalidPublicKey)
+    ));
 }
 
 #[test]
@@ -418,6 +426,20 @@ fn open_signed_envelope_rejects_all_error_classes() {
     let compile_err =
         PublishOpenError::from(CalendarCompileError::UnsupportedSchemaVersion { actual: 99 });
     assert!(compile_err.to_string().contains("99"));
+
+    let unknown_field_env = format!(
+        r#"{{"envelope_version":1,"artifact":"calendar/v1/calendar.json","key_id":"k1","revision":10,"extra_field":true,"payload":{{"note":"ok","schema_version":1}},"signature":"{}"}}"#,
+        URL_SAFE_NO_PAD.encode([1u8; 64]),
+    );
+    assert!(matches!(
+        open_signed_envelope::<TestPayload>(
+            unknown_field_env.as_bytes(),
+            CALENDAR_ARTIFACT_PATH,
+            0,
+            &keyring
+        ),
+        Err(PublishOpenError::Json(_))
+    ));
 }
 
 proptest! {
@@ -516,10 +538,12 @@ fn store_l1_cache_remote_fresh_same_revision_304_and_generation_invariant() {
             .unwrap();
         tokio::fs::write(
             cache_dir.join("meta.json"),
-            br#"{"etag":"\"v5\"","synced_at_ms":1797800000000}"#,
+            br#"{"etag":"\"v5\"","synced_at_ms":1797800000000,"revision":2026122005}"#,
         )
         .await
         .unwrap();
+        let orphan_tmp = cache_dir.join("calendar.json.orphan.tmp");
+        tokio::fs::write(&orphan_tmp, b"partial").await.unwrap();
 
         let server = FakeKytrixServer::start(test_handle()).await;
         let rev_remote = 2026122009u64;
@@ -612,6 +636,7 @@ fn store_l1_cache_remote_fresh_same_revision_304_and_generation_invariant() {
         assert!(saw_disk);
         assert!(saw_syncing_without_bump);
         assert!(saw_remote);
+        assert!(!orphan_tmp.exists());
 
         assert_eq!(
             server
@@ -677,6 +702,82 @@ fn store_l1_cache_remote_fresh_same_revision_304_and_generation_invariant() {
         let meta_val: Value = serde_json::from_str(&meta_raw).unwrap();
         assert_eq!(meta_val["etag"], "\"v9-same\"");
         assert_eq!(meta_val["synced_at_ms"], 1_797_970_000_000i64);
+        assert_eq!(meta_val["revision"], rev_remote);
+
+        let fetches_before_unrelated_route = server.state().lock().calendar_if_none_match.len();
+        transport
+            .router()
+            .update_table(ProxyTable::default().with_override(
+                RouteKey::new_static("venue:binance"),
+                ProxyRule::Http(ProxyEndpoint {
+                    host: SmolStr::new_static("127.0.0.1"),
+                    port: 1,
+                    auth: None,
+                }),
+            ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            server.state().lock().calendar_if_none_match.len(),
+            fetches_before_unrelated_route
+        );
+
+        transport
+            .router()
+            .update_table(ProxyTable::default().with_override(ROUTE_KEY_KYTRIX, ProxyRule::Direct));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            server.state().lock().calendar_if_none_match.len(),
+            fetches_before_unrelated_route
+        );
+
+        let stale_dir = tmp.path().join("stale_meta_rev");
+        tokio::fs::create_dir_all(&stale_dir).await.unwrap();
+        tokio::fs::write(stale_dir.join("calendar.json"), &l1_env)
+            .await
+            .unwrap();
+        tokio::fs::write(
+            stale_dir.join("meta.json"),
+            br#"{"etag":"\"stale-etag\"","synced_at_ms":1797800000000,"revision":999}"#,
+        )
+        .await
+        .unwrap();
+        let stale_server = FakeKytrixServer::start(test_handle()).await;
+        stale_server
+            .state()
+            .lock()
+            .calendar_responses
+            .push_back(FakeHttpReply::status_body(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Bytes::new(),
+            ));
+        let stale_store = MarketCalendarStore::with_options(
+            stale_server.endpoints(),
+            plaintext_transport(),
+            test_handle(),
+            stale_dir,
+            keyring,
+        );
+        let stale_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while stale_server
+            .state()
+            .lock()
+            .calendar_if_none_match
+            .is_empty()
+            && tokio::time::Instant::now() < stale_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            stale_server
+                .state()
+                .lock()
+                .calendar_if_none_match
+                .first()
+                .cloned()
+                .flatten(),
+            None
+        );
+        stale_store.shutdown();
 
         store.shutdown();
     });

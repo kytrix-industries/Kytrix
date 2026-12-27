@@ -4408,10 +4408,13 @@ fn build_wallets_pool(
 ) -> Vec<WalletKey> {
     let mut out = Vec::with_capacity(eth.len() + sol.len() + selected.len());
     for s in eth {
-        out.push(WalletKey::new(WalletChain::Ethereum, s.address.clone()));
+        out.push(WalletKey::new(
+            WalletChain::Ethereum,
+            s.address.to_smol_str(),
+        ));
     }
     for s in sol {
-        out.push(WalletKey::new(WalletChain::Solana, s.address.clone()));
+        out.push(WalletKey::new(WalletChain::Solana, s.address.to_smol_str()));
     }
     for k in selected {
         if !out.contains(k) {

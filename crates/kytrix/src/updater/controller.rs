@@ -1,8 +1,9 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use data_core::download::{
-    DownloadId, DownloadManager, DownloadRequest, DownloadStatus, ReleaseFetcher, ReleaseManifest,
+    DownloadId, DownloadManager, DownloadStatus, ReleaseFetcher, ReleaseManifest,
 };
+use download::release::download_request_for_asset;
 use parking_lot::Mutex;
 use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
@@ -19,7 +20,7 @@ const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(300),
     Duration::from_secs(900),
 ];
-const MAX_UPDATE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 const SPEED_EMA_ALPHA: f64 = 0.35;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -237,15 +238,13 @@ impl UpdaterController {
             "kytrix-update-{}.bin",
             task_id.as_uuid().as_simple()
         ));
-        let req = DownloadRequest {
-            id: task_id,
-            url: asset.url,
-            destination: staged_path.clone(),
-            route_key: SmolStr::new_static(ROUTE_UPDATER),
-            expected_size: None,
-            expected_sha256: None,
-            max_bytes: MAX_UPDATE_BYTES,
-        };
+        let req = download_request_for_asset(
+            task_id,
+            &asset,
+            staged_path.clone(),
+            SmolStr::new_static(ROUTE_UPDATER),
+            MAX_UPDATE_BYTES,
+        );
         self.publish_phase(UpdaterPhase::Downloading {
             manifest: Arc::clone(&manifest),
             task_id,
@@ -278,7 +277,7 @@ impl UpdaterController {
                         .map(|tot| ((t.downloaded_bytes.saturating_mul(100)) / tot).min(100) as u8);
                     match t.status {
                         DownloadStatus::Downloading => {
-                            let raw = f64::from(t.mb_per_second);
+                            let raw = t.mb_per_second();
                             let clean_raw = if raw.is_finite() && raw > 0.0 {
                                 raw
                             } else {

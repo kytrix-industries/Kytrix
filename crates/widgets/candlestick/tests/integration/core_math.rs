@@ -5,7 +5,7 @@ use data_core::{
 use fearless_simd::Level;
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
-    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    instrument::{Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{Adjustment, Candle, Ticker, TimeFrame},
     venue::{
         BINANCE_SPOT, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP, LONGBRIDGE_US, OKX_SWAP,
@@ -1842,17 +1842,16 @@ fn toolbar_unit_resolution_and_rich_tooltip_spans_zh_and_en() {
         .with(CapabilityId::Tickers);
 
     let make_info =
-        |route: VenueRoute, native: &str, instrument: Instrument, kind: QuantityKind| ListingInfo {
-            key: instrument.listing_key(route),
-            instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new(native),
-            price_tick: parse_decimal("0.01").unwrap(),
-            qty_step: parse_decimal("0.001").unwrap(),
-            contract_size: None,
-            quantity_kind: kind,
-            capabilities: caps,
+        |route: VenueRoute, native: &str, instrument: Instrument, kind: QuantityKind| {
+            ListingInfo::new(
+                instrument.listing_key(route),
+                instrument,
+                SmolStr::new(native),
+                parse_decimal("0.01").unwrap(),
+                parse_decimal("0.001").unwrap(),
+                kind,
+                caps,
+            )
         };
 
     let btc_spot = make_info(

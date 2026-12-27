@@ -1,8 +1,8 @@
 use i18n::{locale::Locale, translate::Translate};
 use i18n_locales::catalog::embedded;
 use kytrix_model::domains::{
-    CalendarCategory, CalendarDate, CalendarEvent, CalendarImportance, CalendarMetricValue,
-    CalendarPolarity,
+    AsciiCode8, AsciiCode16, CalendarCategory, CalendarDate, CalendarEvent, CalendarEventMetrics,
+    CalendarImportance, CalendarMetricValue, CalendarPolarity, OptFiniteF64, SecondOfDay,
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -87,12 +87,12 @@ fn surprise_revision_time_and_clipboard_formatting() {
 
     let initial = CalendarMetricValue {
         display: SmolStr::new_static("180K"),
-        numeric: Some(180.0),
+        numeric: OptFiniteF64::some(180.0).expect("finite"),
         unit: Some(SmolStr::new_static("K")),
     };
     let revised = CalendarMetricValue {
         display: SmolStr::new_static("195K"),
-        numeric: Some(195.0),
+        numeric: OptFiniteF64::some(195.0).expect("finite"),
         unit: Some(SmolStr::new_static("K")),
     };
     assert_eq!(format_revision_diff(&initial, &revised), "180K -> 195K");
@@ -106,25 +106,27 @@ fn surprise_revision_time_and_clipboard_formatting() {
             month: 5,
             day: 1,
         },
-        seconds_of_day: Some(12 * 3_600 + 30 * 60),
-        country_code: SmolStr::new_static("US"),
-        currency: Some(SmolStr::new_static("USD")),
+        seconds_of_day: SecondOfDay::new(12 * 3_600 + 30 * 60),
+        country_code: AsciiCode16::new_static("US"),
+        currency: Some(AsciiCode8::new_static("USD")),
         category: CalendarCategory::Employment,
         name: SmolStr::new_static("Non-Farm Payrolls"),
         importance: CalendarImportance::High,
         reference: Some(SmolStr::new_static("Apr")),
-        actual: Some(CalendarMetricValue {
-            display: SmolStr::new_static("210K"),
-            numeric: Some(210.0),
-            unit: Some(SmolStr::new_static("K")),
-        }),
-        forecast: Some(CalendarMetricValue {
-            display: SmolStr::new_static("190K"),
-            numeric: Some(190.0),
-            unit: Some(SmolStr::new_static("K")),
-        }),
-        previous: Some(revised),
-        revised_previous: Some(initial),
+        metrics: CalendarEventMetrics {
+            actual: Some(CalendarMetricValue {
+                display: SmolStr::new_static("210K"),
+                numeric: OptFiniteF64::some(210.0).expect("finite"),
+                unit: Some(SmolStr::new_static("K")),
+            }),
+            forecast: Some(CalendarMetricValue {
+                display: SmolStr::new_static("190K"),
+                numeric: OptFiniteF64::some(190.0).expect("finite"),
+                unit: Some(SmolStr::new_static("K")),
+            }),
+            previous: Some(revised),
+            revised_previous: Some(initial),
+        },
         polarity: CalendarPolarity::HigherIsStronger,
     };
     let summary = format_clipboard_summary(&event, UtcOffset::UTC, Some("+20K"), &tr);

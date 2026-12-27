@@ -359,7 +359,8 @@ impl UniverseEntry {
         self.instrument_label = self.key.symbol.clone();
         if let Some(info) = snapshot.get(&self.key) {
             self.kind = Some(info.kind());
-            self.price_tick = (info.price_tick > Decimal::ZERO).then_some(info.price_tick);
+            let tick = info.price_tick();
+            self.price_tick = (tick > Decimal::ZERO).then_some(tick);
             self.tick_decimals = tick_decimals_from_opt(self.price_tick);
             self.quote_code = SmolStr::new(info.quote());
             self.quantity_unit_label = format_quantity_unit(info, &host.language);

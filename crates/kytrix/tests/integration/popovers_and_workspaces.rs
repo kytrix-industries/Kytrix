@@ -1835,6 +1835,7 @@ fn kytrix_popover_signed_out_login_flow_bottom_bar_and_mutual_exclusion() {
         ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.0-setup.exe").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let manifest = ReleaseManifest {

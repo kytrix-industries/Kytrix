@@ -1,4 +1,5 @@
 use std::{
+    future::ready,
     sync::{
         Arc, Weak,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -6,7 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahash::AHashMap;
 use config::{hub::VenuesSnapshot, secret::SecretStore};
 use data_core::{
     address::EvmAddress,
@@ -59,6 +59,7 @@ use crate::{
 };
 
 const IDLE_PROBE_COOLDOWN: Duration = Duration::from_secs(5);
+const RETIRED_CATALOG_OFFLOAD_THRESHOLD: usize = 256;
 
 struct IdleProbeSlot {
     cancel: Option<CancellationToken>,
@@ -120,7 +121,7 @@ impl IdleProbeController {
 }
 
 struct MarketHubRuntime {
-    adapters: AHashMap<VenueId, Arc<dyn VenueAdapter>>,
+    adapters: [Option<Arc<dyn VenueAdapter>>; VenueId::ALL.len()],
     ctx: VenueContext,
     loaded_mask: AtomicU8,
     venue_epochs: [AtomicU64; VenueId::ALL.len()],
@@ -128,6 +129,10 @@ struct MarketHubRuntime {
 }
 
 impl MarketHubRuntime {
+    fn adapter(&self, venue: VenueId) -> Option<&Arc<dyn VenueAdapter>> {
+        self.adapters[venue as usize].as_ref()
+    }
+
     fn is_loaded(&self, venue: VenueId) -> bool {
         (self.loaded_mask.load(Ordering::Acquire) & VenueMask::single(venue).bits()) != 0
     }
@@ -142,9 +147,23 @@ impl MarketHubRuntime {
             }
             return;
         }
-        let Some(adapter) = self.adapters.get(&venue) else {
+        let Some(adapter) = self.adapter(venue) else {
             return;
         };
+
+        let now = Instant::now();
+        if !force {
+            let slots = self.idle_probes.slots.lock();
+            let slot = &slots[venue as usize];
+            if slot.inflight
+                || slot
+                    .last_probed_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < IDLE_PROBE_COOLDOWN)
+            {
+                return;
+            }
+        }
+
         let Some(target) = adapter.probe_target(&self.ctx) else {
             if force {
                 self.idle_probes.cancel_slot(venue);
@@ -152,14 +171,8 @@ impl MarketHubRuntime {
             return;
         };
 
-        let now = Instant::now();
         let probe_cancel = self.ctx.ws_pool.venue_token(venue).child_token();
-        let resolved_route = self
-            .ctx
-            .transport
-            .router()
-            .resolve(&target.route_key, &target.url)
-            .ok();
+        let expected_ws_epoch = self.ctx.ws_pool.venue_epoch(venue);
         let my_id;
         let expected_epoch;
         {
@@ -189,12 +202,25 @@ impl MarketHubRuntime {
             slot.inflight = true;
             slot.last_probed_at = Some(now);
             slot.last_target_url = Some(target.url.clone());
-            slot.last_route = resolved_route;
+            slot.last_route = None;
             expected_epoch = self.venue_epochs[venue as usize].load(Ordering::Acquire);
         }
 
         let runtime_ref = Arc::clone(self);
         self.ctx.runtime.spawn(async move {
+            let resolved_route = runtime_ref
+                .ctx
+                .transport
+                .router()
+                .resolve(&target.route_key, &target.url)
+                .ok();
+            {
+                let mut slots = runtime_ref.idle_probes.slots.lock();
+                let slot = &mut slots[venue as usize];
+                if slot.probe_id == my_id {
+                    slot.last_route = resolved_route;
+                }
+            }
             let res = runtime_ref
                 .ctx
                 .transport
@@ -216,8 +242,9 @@ impl MarketHubRuntime {
                 && runtime_ref.is_loaded(venue)
                 && !runtime_ref.ctx.ws_pool.has_active_venue_ws(venue)
             {
-                runtime_ref.ctx.ws_pool.upsert_idle_probe_metric(
+                runtime_ref.ctx.ws_pool.upsert_idle_probe_metric_checked(
                     venue,
+                    expected_ws_epoch,
                     WsConnectionMetrics {
                         id: format_smolstr!("{}:probe", venue.as_str()),
                         label: target.label,
@@ -237,40 +264,54 @@ impl MarketHubRuntime {
         if !self.is_loaded(venue) || self.ctx.ws_pool.has_active_venue_ws(venue) {
             return false;
         }
-        let Some(adapter) = self.adapters.get(&venue) else {
+        let Some(adapter) = self.adapter(venue) else {
             return false;
         };
         let Some(target) = adapter.probe_target(&self.ctx) else {
             return false;
         };
-        let mut slots = self.idle_probes.slots.lock();
-        let slot = &mut slots[venue as usize];
-        if slot.last_target_url.as_ref() != Some(&target.url) {
-            return true;
-        }
-        match slot.last_route.as_mut() {
-            None => slot.inflight || slot.last_probed_at.is_some(),
-            Some(active) => match router.check_route(&target.route_key, &target.url, active) {
-                RouteCheck::Unchanged => false,
-                RouteCheck::MetadataUpdated(next) => {
-                    *active = next;
-                    false
+        let (probe_id, active_route) = {
+            let slots = self.idle_probes.slots.lock();
+            let slot = &slots[venue as usize];
+            if slot.last_target_url.as_ref() != Some(&target.url) {
+                return true;
+            }
+            match &slot.last_route {
+                None => return slot.inflight || slot.last_probed_at.is_some(),
+                Some(active) => (slot.probe_id, active.clone()),
+            }
+        };
+        match router.check_route(&target.route_key, &target.url, &active_route) {
+            RouteCheck::Unchanged => false,
+            RouteCheck::MetadataUpdated(next) => {
+                let mut slots = self.idle_probes.slots.lock();
+                let slot = &mut slots[venue as usize];
+                if slot.probe_id == probe_id && slot.last_target_url.as_ref() == Some(&target.url) {
+                    slot.last_route = Some(next);
                 }
-                RouteCheck::Changed => true,
-            },
+                false
+            }
+            RouteCheck::Changed => true,
         }
     }
 }
 
 pub struct MarketHub {
     shared: Arc<MarketHubRuntime>,
+    hub_cancel: CancellationToken,
     catalog: Arc<CatalogStore>,
-    states: Mutex<AHashMap<VenueId, VenueLoadState>>,
+    states: Mutex<[VenueLoadState; VenueId::ALL.len()]>,
     states_tx: watch::Sender<Arc<[(VenueId, VenueLoadState)]>>,
-    load_cancels: Mutex<AHashMap<VenueId, (u64, CancellationToken)>>,
+    load_cancels: Mutex<[Option<(u64, CancellationToken)>; VenueId::ALL.len()]>,
     next_load_id: AtomicU64,
     active_load_ids: [AtomicU64; VenueId::ALL.len()],
     venue_commits: [Mutex<()>; VenueId::ALL.len()],
+}
+
+impl Drop for MarketHub {
+    fn drop(&mut self) {
+        self.hub_cancel.cancel();
+    }
 }
 
 impl MarketHub {
@@ -287,17 +328,15 @@ impl MarketHub {
             Arc::clone(&transport),
             reconnect,
         ));
-        let mut adapter_map = AHashMap::with_capacity(adapters.len());
+        let mut adapter_slots: [Option<Arc<dyn VenueAdapter>>; VenueId::ALL.len()] =
+            std::array::from_fn(|_| None);
         for adapter in adapters {
-            adapter_map.insert(adapter.venue_id(), adapter);
+            let idx = adapter.venue_id() as usize;
+            adapter_slots[idx] = Some(adapter);
         }
-        let mut states_map = AHashMap::with_capacity(VenueId::ALL.len());
         let initial_slice: Arc<[(VenueId, VenueLoadState)]> = VenueId::ALL
             .iter()
-            .map(|&v| {
-                states_map.insert(v, VenueLoadState::Unloaded);
-                (v, VenueLoadState::Unloaded)
-            })
+            .map(|&v| (v, VenueLoadState::Unloaded))
             .collect();
         let (states_tx, _) = watch::channel(initial_slice);
 
@@ -305,7 +344,8 @@ impl MarketHub {
         let venues_rx = venues_config.clone();
         let initial_venues = venues_rx.borrow().clone();
         let router_watch = Arc::clone(transport.router());
-        let life_cancel = transport.lifecycle().token();
+        let hub_cancel = transport.lifecycle().token().child_token();
+        let watch_cancel = hub_cancel.clone();
         let watch_handle = runtime.clone();
 
         let ctx = VenueContext {
@@ -316,7 +356,7 @@ impl MarketHub {
             secrets,
         };
         let shared = Arc::new(MarketHubRuntime {
-            adapters: adapter_map,
+            adapters: adapter_slots,
             ctx,
             loaded_mask: AtomicU8::new(0),
             venue_epochs: std::array::from_fn(|_| AtomicU64::new(1)),
@@ -331,17 +371,18 @@ impl MarketHub {
                 proxy_rx,
                 venues_rx,
                 initial_venues,
-                life_cancel,
+                watch_cancel,
             )
             .await;
         });
 
         Self {
             shared,
+            hub_cancel,
             catalog: Arc::new(CatalogStore::new()),
-            states: Mutex::new(states_map),
+            states: Mutex::new(std::array::from_fn(|_| VenueLoadState::Unloaded)),
             states_tx,
-            load_cancels: Mutex::new(AHashMap::with_capacity(VenueId::ALL.len())),
+            load_cancels: Mutex::new(std::array::from_fn(|_| None)),
             next_load_id: AtomicU64::new(0),
             active_load_ids: std::array::from_fn(|_| AtomicU64::new(0)),
             venue_commits: std::array::from_fn(|_| Mutex::new(())),
@@ -362,8 +403,7 @@ impl MarketHub {
 
     fn adapter(&self, venue: VenueId) -> Result<&Arc<dyn VenueAdapter>, MarketError> {
         self.shared
-            .adapters
-            .get(&venue)
+            .adapter(venue)
             .ok_or(MarketError::VenueNotLoaded(venue))
     }
 
@@ -383,10 +423,7 @@ impl MarketHub {
         self.ensure_loaded(route.venue)?;
         self.adapter(route.venue)?
             .market_feed()
-            .ok_or_else(|| MarketError::UnsupportedCapability {
-                route: route.clone(),
-                capability: cap,
-            })
+            .ok_or_else(|| MarketError::unsupported_capability(route.clone(), cap))
     }
 
     fn perp_stats_for(
@@ -397,10 +434,7 @@ impl MarketHub {
         self.ensure_loaded(route.venue)?;
         self.adapter(route.venue)?
             .perp_stats()
-            .ok_or_else(|| MarketError::UnsupportedCapability {
-                route: route.clone(),
-                capability: cap,
-            })
+            .ok_or_else(|| MarketError::unsupported_capability(route.clone(), cap))
     }
 
     fn prediction_for(
@@ -409,12 +443,9 @@ impl MarketHub {
         cap: CapabilityId,
     ) -> Result<&dyn PredictionAdapter, MarketError> {
         self.ensure_loaded(route.venue)?;
-        self.adapter(route.venue)?.prediction_feed().ok_or_else(|| {
-            MarketError::UnsupportedCapability {
-                route: route.clone(),
-                capability: cap,
-            }
-        })
+        self.adapter(route.venue)?
+            .prediction_feed()
+            .ok_or_else(|| MarketError::unsupported_capability(route.clone(), cap))
     }
 
     fn hl_wallet_for(
@@ -424,10 +455,7 @@ impl MarketHub {
         self.ensure_loaded(route.venue)?;
         self.adapter(route.venue)?
             .hyperliquid_wallet()
-            .ok_or_else(|| MarketError::UnsupportedCapability {
-                route: route.clone(),
-                capability: CapabilityId::Wallet,
-            })
+            .ok_or_else(|| MarketError::unsupported_capability(route.clone(), CapabilityId::Wallet))
     }
 
     fn hl_wallet_for_routes(
@@ -438,6 +466,13 @@ impl MarketHub {
             for route in routes {
                 self.ensure_loaded(route.venue)?;
             }
+            if routes.iter().skip(1).any(|r| r.venue != first.venue) {
+                return Err(MarketError::InvalidRequest {
+                    reason: SmolStr::new_static(
+                        "hyperliquid wallet request requires routes from a single venue",
+                    ),
+                });
+            }
             self.hl_wallet_for(first)
         } else {
             let route = VenueRoute::new_static(VenueId::Hyperliquid, "core-perp");
@@ -447,15 +482,10 @@ impl MarketHub {
 
     fn set_state(&self, venue: VenueId, next: VenueLoadState) {
         let mut guard = self.states.lock();
-        guard.insert(venue, next);
+        guard[venue as usize] = next;
         let snap: Arc<[(VenueId, VenueLoadState)]> = VenueId::ALL
             .iter()
-            .map(|&v| {
-                (
-                    v,
-                    guard.get(&v).cloned().unwrap_or(VenueLoadState::Unloaded),
-                )
-            })
+            .map(|&v| (v, guard[v as usize].clone()))
             .collect();
         self.states_tx.send_replace(snap);
     }
@@ -469,18 +499,27 @@ async fn watch_config_changes(
     mut prev_venues: Arc<VenuesSnapshot>,
     cancel: CancellationToken,
 ) {
+    let mut proxy_closed = false;
+    let mut venues_closed = false;
     loop {
+        if proxy_closed && venues_closed {
+            return;
+        }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            Ok(()) = proxy_rx.changed() => {
+            res = proxy_rx.changed(), if !proxy_closed => {
+                if res.is_err() {
+                    proxy_closed = true;
+                    continue;
+                }
                 let Some(hub) = shared.upgrade() else {
                     return;
                 };
                 let _ = proxy_rx.borrow_and_update();
                 hub.ctx.transport.evict_stale();
                 let mut invalidated = hub.ctx.ws_pool.invalidate_stale_routes(&router);
-                for adapter in hub.adapters.values() {
+                for adapter in hub.adapters.iter().flatten() {
                     if adapter.on_proxy_changed(&hub.ctx) {
                         invalidated.insert(adapter.venue_id());
                     }
@@ -492,7 +531,11 @@ async fn watch_config_changes(
                     }
                 }
             }
-            Ok(()) = venues_rx.changed() => {
+            res = venues_rx.changed(), if !venues_closed => {
+                if res.is_err() {
+                    venues_closed = true;
+                    continue;
+                }
                 let Some(hub) = shared.upgrade() else {
                     return;
                 };
@@ -527,7 +570,7 @@ async fn watch_config_changes(
                     } else {
                         StreamCloseReason::RouteChanged
                     };
-                    if let Some(adapter) = hub.adapters.get(&VenueId::Longbridge) {
+                    if let Some(adapter) = hub.adapter(VenueId::Longbridge) {
                         adapter.on_venue_config_changed(&hub.ctx, reason);
                     }
                     hub.ctx.ws_pool.invalidate_venue_where(
@@ -545,7 +588,7 @@ async fn watch_config_changes(
                     || prev_venues.kalshi_credentials_generation
                         != next.kalshi_credentials_generation;
                 if kalshi_creds_changed {
-                    if let Some(adapter) = hub.adapters.get(&VenueId::Kalshi) {
+                    if let Some(adapter) = hub.adapter(VenueId::Kalshi) {
                         adapter.on_venue_config_changed(&hub.ctx, StreamCloseReason::Authentication);
                     }
                     hub.ctx.ws_pool.invalidate_venue_where(
@@ -567,16 +610,12 @@ impl VenueDirectory for MarketHub {
         VenueId::ALL
             .iter()
             .copied()
-            .filter(|v| self.shared.adapters.contains_key(v))
+            .filter(|&v| self.shared.adapter(v).is_some())
             .collect()
     }
 
     fn venue_state(&self, venue: VenueId) -> VenueLoadState {
-        self.states
-            .lock()
-            .get(&venue)
-            .cloned()
-            .unwrap_or(VenueLoadState::Unloaded)
+        self.states.lock()[venue as usize].clone()
     }
 
     fn is_loaded(&self, venue: VenueId) -> bool {
@@ -614,6 +653,11 @@ impl VenueDirectory for MarketHub {
 
                 if self.needs_credentials(venue) {
                     let err = MarketError::CredentialsRequired(venue);
+                    let superseded_id = self.next_load_id.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.active_load_ids[venue as usize].store(superseded_id, Ordering::Release);
+                    if let Some((_, prev)) = self.load_cancels.lock()[venue as usize].take() {
+                        prev.cancel();
+                    }
                     if !was_loaded {
                         self.set_state(venue, VenueLoadState::Failed(err.clone()));
                     }
@@ -623,7 +667,7 @@ impl VenueDirectory for MarketHub {
                 load_id = self.next_load_id.fetch_add(1, Ordering::Relaxed) + 1;
                 self.active_load_ids[venue as usize].store(load_id, Ordering::Release);
                 let mut cancels = self.load_cancels.lock();
-                if let Some((_, prev)) = cancels.insert(venue, (load_id, token.clone())) {
+                if let Some((_, prev)) = cancels[venue as usize].replace((load_id, token.clone())) {
                     prev.cancel();
                 }
                 drop(cancels);
@@ -632,64 +676,85 @@ impl VenueDirectory for MarketHub {
 
             let res = adapter.load_catalog(&self.shared.ctx, &token).await;
 
-            let _commit = self.venue_commits[venue as usize].lock();
-            {
-                let mut cancels = self.load_cancels.lock();
-                if cancels.get(&venue).is_some_and(|(id, _)| *id == load_id) {
-                    cancels.remove(&venue);
+            let should_probe;
+            let outcome = {
+                let _commit = self.venue_commits[venue as usize].lock();
+                {
+                    let mut cancels = self.load_cancels.lock();
+                    if cancels[venue as usize]
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == load_id)
+                    {
+                        cancels[venue as usize] = None;
+                    }
                 }
-            }
-            let is_current_load =
-                self.active_load_ids[venue as usize].load(Ordering::Acquire) == load_id;
-            let epoch_changed =
-                self.shared.venue_epochs[venue as usize].load(Ordering::Acquire) != load_epoch;
+                let is_current_load =
+                    self.active_load_ids[venue as usize].load(Ordering::Acquire) == load_id;
+                let epoch_changed =
+                    self.shared.venue_epochs[venue as usize].load(Ordering::Acquire) != load_epoch;
 
-            match res {
-                Ok(loaded) => {
-                    if epoch_changed || token.is_cancelled() || !is_current_load {
-                        return Err(MarketError::Cancelled);
-                    }
-                    self.shared
-                        .loaded_mask
-                        .fetch_or(VenueMask::single(venue).bits(), Ordering::AcqRel);
-                    self.catalog.replace_venue(venue, loaded);
-                    self.set_state(venue, VenueLoadState::Loaded);
-                    self.shared.spawn_idle_probe(venue, true);
-                    Ok(())
-                }
-                Err(MarketError::Cancelled) => {
-                    if epoch_changed {
-                        return Err(MarketError::Cancelled);
-                    }
-                    if is_current_load {
-                        if was_loaded && self.is_loaded(venue) {
-                            self.set_state(venue, VenueLoadState::Loaded);
+                match res {
+                    Ok(loaded) => {
+                        if epoch_changed || token.is_cancelled() || !is_current_load {
+                            should_probe = false;
+                            Err(MarketError::Cancelled)
                         } else {
-                            self.set_state(venue, VenueLoadState::Unloaded);
-                        }
-                    }
-                    Err(MarketError::Cancelled)
-                }
-                Err(err) => {
-                    if epoch_changed {
-                        return Err(MarketError::Cancelled);
-                    }
-                    if is_current_load {
-                        if was_loaded && self.is_loaded(venue) {
+                            self.shared
+                                .loaded_mask
+                                .fetch_or(VenueMask::single(venue).bits(), Ordering::AcqRel);
+                            self.catalog.replace_venue(venue, loaded);
                             self.set_state(venue, VenueLoadState::Loaded);
-                        } else if !token.is_cancelled() {
-                            self.set_state(venue, VenueLoadState::Failed(err.clone()));
+                            should_probe = true;
+                            Ok(())
                         }
                     }
-                    Err(err)
+                    Err(MarketError::Cancelled) => {
+                        should_probe = false;
+                        if epoch_changed {
+                            Err(MarketError::Cancelled)
+                        } else {
+                            if is_current_load {
+                                if was_loaded && self.is_loaded(venue) {
+                                    self.set_state(venue, VenueLoadState::Loaded);
+                                } else {
+                                    self.set_state(venue, VenueLoadState::Unloaded);
+                                }
+                            }
+                            Err(MarketError::Cancelled)
+                        }
+                    }
+                    Err(err) => {
+                        should_probe = false;
+                        if epoch_changed {
+                            Err(MarketError::Cancelled)
+                        } else {
+                            if is_current_load {
+                                if was_loaded && self.is_loaded(venue) {
+                                    self.set_state(venue, VenueLoadState::Loaded);
+                                } else if !token.is_cancelled() {
+                                    self.set_state(venue, VenueLoadState::Failed(err.clone()));
+                                } else {
+                                    self.set_state(venue, VenueLoadState::Unloaded);
+                                }
+                            }
+                            Err(err)
+                        }
+                    }
                 }
+            };
+
+            if should_probe {
+                self.shared.spawn_idle_probe(venue, true);
             }
+            outcome
         })
     }
 
     fn cancel_load(&self, venue: VenueId) {
         let _commit = self.venue_commits[venue as usize].lock();
-        if let Some((_, token)) = self.load_cancels.lock().remove(&venue) {
+        if let Some((_, token)) = self.load_cancels.lock()[venue as usize].take() {
+            let next_id = self.next_load_id.fetch_add(1, Ordering::Relaxed) + 1;
+            self.active_load_ids[venue as usize].store(next_id, Ordering::Release);
             token.cancel();
             let next = if self.is_loaded(venue) {
                 VenueLoadState::Loaded
@@ -702,21 +767,33 @@ impl VenueDirectory for MarketHub {
 
     fn disconnect(&self, venue: VenueId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let _commit = self.venue_commits[venue as usize].lock();
-            self.shared
-                .loaded_mask
-                .fetch_and(!VenueMask::single(venue).bits(), Ordering::AcqRel);
-            self.shared.venue_epochs[venue as usize].fetch_add(1, Ordering::AcqRel);
-            self.shared.idle_probes.reset_slot(venue);
-            if let Some((_, token)) = self.load_cancels.lock().remove(&venue) {
-                token.cancel();
+            let retired = {
+                let _commit = self.venue_commits[venue as usize].lock();
+                self.shared
+                    .loaded_mask
+                    .fetch_and(!VenueMask::single(venue).bits(), Ordering::AcqRel);
+                self.shared.venue_epochs[venue as usize].fetch_add(1, Ordering::AcqRel);
+                self.shared.idle_probes.reset_slot(venue);
+                if let Some((_, token)) = self.load_cancels.lock()[venue as usize].take() {
+                    token.cancel();
+                }
+                let (_, retired) = self.catalog.remove_venue_retiring(venue);
+                if let Ok(adapter) = self.adapter(venue) {
+                    adapter.disconnect();
+                }
+                self.shared.ctx.ws_pool.close_venue(venue);
+                self.set_state(venue, VenueLoadState::Unloaded);
+                retired
+            };
+            if let Some((old_venue, old_snapshot)) = retired
+                && old_venue.listings.len() + old_snapshot.listings().len()
+                    >= RETIRED_CATALOG_OFFLOAD_THRESHOLD
+            {
+                self.shared.ctx.runtime.spawn(async move {
+                    drop(old_venue);
+                    drop(old_snapshot);
+                });
             }
-            self.catalog.remove_venue(venue);
-            if let Ok(adapter) = self.adapter(venue) {
-                adapter.disconnect();
-            }
-            self.shared.ctx.ws_pool.close_venue(venue);
-            self.set_state(venue, VenueLoadState::Unloaded);
         })
     }
 
@@ -751,10 +828,10 @@ impl CatalogReader for MarketHub {
 
 impl MarketDataSource for MarketHub {
     fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&query.listing.route, CapabilityId::Candlesticks)?;
-            feed.candles(&self.shared.ctx, query).await
-        })
+        match self.market_feed_for(&query.listing.route, CapabilityId::Candlesticks) {
+            Ok(feed) => feed.candles(&self.shared.ctx, query),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_candles(
@@ -763,11 +840,10 @@ impl MarketDataSource for MarketHub {
         timeframe: TimeFrame,
         adjustment: Adjustment,
     ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&listing.route, CapabilityId::Candlesticks)?;
-            feed.subscribe_candles(&self.shared.ctx, listing, timeframe, adjustment)
-                .await
-        })
+        match self.market_feed_for(&listing.route, CapabilityId::Candlesticks) {
+            Ok(feed) => feed.subscribe_candles(&self.shared.ctx, listing, timeframe, adjustment),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn order_book(
@@ -775,10 +851,10 @@ impl MarketDataSource for MarketHub {
         listing: ListingKey,
         depth: u16,
     ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&listing.route, CapabilityId::OrderBook)?;
-            feed.order_book(&self.shared.ctx, listing, depth).await
-        })
+        match self.market_feed_for(&listing.route, CapabilityId::OrderBook) {
+            Ok(feed) => feed.order_book(&self.shared.ctx, listing, depth),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_order_book(
@@ -786,11 +862,10 @@ impl MarketDataSource for MarketHub {
         listing: ListingKey,
         depth: u16,
     ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&listing.route, CapabilityId::OrderBook)?;
-            feed.subscribe_order_book(&self.shared.ctx, listing, depth)
-                .await
-        })
+        match self.market_feed_for(&listing.route, CapabilityId::OrderBook) {
+            Ok(feed) => feed.subscribe_order_book(&self.shared.ctx, listing, depth),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn trades(
@@ -798,166 +873,156 @@ impl MarketDataSource for MarketHub {
         listing: ListingKey,
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&listing.route, CapabilityId::MarketTrade)?;
-            feed.trades(&self.shared.ctx, listing, limit).await
-        })
+        match self.market_feed_for(&listing.route, CapabilityId::MarketTrade) {
+            Ok(feed) => feed.trades(&self.shared.ctx, listing, limit),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_trades(
         &self,
         listing: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&listing.route, CapabilityId::MarketTrade)?;
-            feed.subscribe_trades(&self.shared.ctx, listing).await
-        })
+        match self.market_feed_for(&listing.route, CapabilityId::MarketTrade) {
+            Ok(feed) => feed.subscribe_trades(&self.shared.ctx, listing),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_force_orders(
         &self,
         route: VenueRoute,
     ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&route, CapabilityId::ForceOrder)?;
-            feed.subscribe_force_orders(&self.shared.ctx, route).await
-        })
+        match self.market_feed_for(&route, CapabilityId::ForceOrder) {
+            Ok(feed) => feed.subscribe_force_orders(&self.shared.ctx, route),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&listing.route, CapabilityId::Tickers)?;
-            feed.ticker(&self.shared.ctx, listing).await
-        })
+        match self.market_feed_for(&listing.route, CapabilityId::Tickers) {
+            Ok(feed) => feed.ticker(&self.shared.ctx, listing),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&route, CapabilityId::AllTickers)?;
-            feed.all_tickers(&self.shared.ctx, route).await
-        })
+        match self.market_feed_for(&route, CapabilityId::AllTickers) {
+            Ok(feed) => feed.all_tickers(&self.shared.ctx, route),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn all_perp_snapshots(
         &self,
         route: VenueRoute,
     ) -> BoxFuture<'_, Result<Vec<PerpMarketSnapshot>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&route, CapabilityId::PerpSnapshots)?;
-            feed.all_perp_snapshots(&self.shared.ctx, route).await
-        })
+        match self.market_feed_for(&route, CapabilityId::PerpSnapshots) {
+            Ok(feed) => feed.all_perp_snapshots(&self.shared.ctx, route),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn batch_equity_snapshots(
         &self,
         listings: Vec<ListingKey>,
     ) -> BoxFuture<'_, Result<Vec<EquitySnapshot>, MarketError>> {
-        Box::pin(async move {
-            let Some(first) = listings.first() else {
-                return Ok(Vec::new());
-            };
-            let route = first.route.clone();
-            if listings.iter().skip(1).any(|key| key.route != route) {
-                return Err(MarketError::InvalidRequest {
-                    reason: SmolStr::new_static(
-                        "batch equity snapshots require listings from a single route",
-                    ),
-                });
-            }
-            let feed = self.market_feed_for(&route, CapabilityId::BatchEquitySnapshots)?;
-            feed.batch_equity_snapshots(&self.shared.ctx, listings)
-                .await
-        })
+        let Some(first) = listings.first() else {
+            return Box::pin(ready(Ok(Vec::new())));
+        };
+        let route = first.route.clone();
+        if listings.iter().skip(1).any(|key| key.route != route) {
+            return Box::pin(ready(Err(MarketError::InvalidRequest {
+                reason: SmolStr::new_static(
+                    "batch equity snapshots require listings from a single route",
+                ),
+            })));
+        }
+        match self.market_feed_for(&route, CapabilityId::BatchEquitySnapshots) {
+            Ok(feed) => feed.batch_equity_snapshots(&self.shared.ctx, listings),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_ticker(
         &self,
         listing: ListingKey,
     ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
-        Box::pin(async move {
-            let feed = self.market_feed_for(&listing.route, CapabilityId::Tickers)?;
-            feed.subscribe_ticker(&self.shared.ctx, listing).await
-        })
+        match self.market_feed_for(&listing.route, CapabilityId::Tickers) {
+            Ok(feed) => feed.subscribe_ticker(&self.shared.ctx, listing),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn open_interest(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
-        Box::pin(async move {
-            let stats = self.perp_stats_for(&query.listing.route, CapabilityId::OpenInterest)?;
-            stats.open_interest(&self.shared.ctx, query).await
-        })
+        match self.perp_stats_for(&query.listing.route, CapabilityId::OpenInterest) {
+            Ok(stats) => stats.open_interest(&self.shared.ctx, query),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn top_trader_account_ratio(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        Box::pin(async move {
-            let stats =
-                self.perp_stats_for(&query.listing.route, CapabilityId::TopTraderAccountRatio)?;
-            stats
-                .top_trader_account_ratio(&self.shared.ctx, query)
-                .await
-        })
+        match self.perp_stats_for(&query.listing.route, CapabilityId::TopTraderAccountRatio) {
+            Ok(stats) => stats.top_trader_account_ratio(&self.shared.ctx, query),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn top_trader_position_ratio(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        Box::pin(async move {
-            let stats =
-                self.perp_stats_for(&query.listing.route, CapabilityId::TopTraderPositionRatio)?;
-            stats
-                .top_trader_position_ratio(&self.shared.ctx, query)
-                .await
-        })
+        match self.perp_stats_for(&query.listing.route, CapabilityId::TopTraderPositionRatio) {
+            Ok(stats) => stats.top_trader_position_ratio(&self.shared.ctx, query),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn long_short_account_ratio(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
-        Box::pin(async move {
-            let stats =
-                self.perp_stats_for(&query.listing.route, CapabilityId::LongShortAccountRatio)?;
-            stats
-                .long_short_account_ratio(&self.shared.ctx, query)
-                .await
-        })
+        match self.perp_stats_for(&query.listing.route, CapabilityId::LongShortAccountRatio) {
+            Ok(stats) => stats.long_short_account_ratio(&self.shared.ctx, query),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn taker_volume(
         &self,
         query: StatsQuery,
     ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
-        Box::pin(async move {
-            let stats = self.perp_stats_for(&query.listing.route, CapabilityId::TakerVolume)?;
-            stats.taker_volume(&self.shared.ctx, query).await
-        })
+        match self.perp_stats_for(&query.listing.route, CapabilityId::TakerVolume) {
+            Ok(stats) => stats.taker_volume(&self.shared.ctx, query),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn prediction_events(
         &self,
         query: PredictionEventsQuery,
     ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
-        Box::pin(async move {
-            let route = VenueRoute::new_static(query.venue, "predict");
-            let pred = self.prediction_for(&route, CapabilityId::PredictionEvents)?;
-            pred.prediction_events(&self.shared.ctx, query).await
-        })
+        let route = VenueRoute::new_static(query.venue, "predict");
+        match self.prediction_for(&route, CapabilityId::PredictionEvents) {
+            Ok(pred) => pred.prediction_events(&self.shared.ctx, query),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn prediction_event(
         &self,
         event: PredictionEventRef,
     ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
-        Box::pin(async move {
-            let pred = self.prediction_for(&event.route, CapabilityId::PredictionEvents)?;
-            pred.prediction_event(&self.shared.ctx, event).await
-        })
+        match self.prediction_for(&event.route, CapabilityId::PredictionEvents) {
+            Ok(pred) => pred.prediction_event(&self.shared.ctx, event),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn prediction_series(
@@ -966,11 +1031,10 @@ impl MarketDataSource for MarketHub {
         legs: Vec<PredictionLegRef>,
         range: PredictionRange,
     ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
-        Box::pin(async move {
-            let pred = self.prediction_for(&event.route, CapabilityId::PredictionEvents)?;
-            pred.prediction_series(&self.shared.ctx, event, legs, range)
-                .await
-        })
+        match self.prediction_for(&event.route, CapabilityId::PredictionEvents) {
+            Ok(pred) => pred.prediction_series(&self.shared.ctx, event, legs, range),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_prediction_series(
@@ -978,11 +1042,10 @@ impl MarketDataSource for MarketHub {
         event: PredictionEventRef,
         legs: Vec<PredictionLegRef>,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
-        Box::pin(async move {
-            let pred = self.prediction_for(&event.route, CapabilityId::PredictionEvents)?;
-            pred.subscribe_prediction_series(&self.shared.ctx, event, legs)
-                .await
-        })
+        match self.prediction_for(&event.route, CapabilityId::PredictionEvents) {
+            Ok(pred) => pred.subscribe_prediction_series(&self.shared.ctx, event, legs),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn prediction_order_book(
@@ -991,11 +1054,10 @@ impl MarketDataSource for MarketHub {
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
-        Box::pin(async move {
-            let pred = self.prediction_for(&event.route, CapabilityId::PredictionOrderBook)?;
-            pred.prediction_order_book(&self.shared.ctx, event, legs, leg)
-                .await
-        })
+        match self.prediction_for(&event.route, CapabilityId::PredictionOrderBook) {
+            Ok(pred) => pred.prediction_order_book(&self.shared.ctx, event, legs, leg),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_prediction_order_book(
@@ -1004,11 +1066,10 @@ impl MarketDataSource for MarketHub {
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
-        Box::pin(async move {
-            let pred = self.prediction_for(&event.route, CapabilityId::PredictionOrderBook)?;
-            pred.subscribe_prediction_order_book(&self.shared.ctx, event, legs, leg)
-                .await
-        })
+        match self.prediction_for(&event.route, CapabilityId::PredictionOrderBook) {
+            Ok(pred) => pred.subscribe_prediction_order_book(&self.shared.ctx, event, legs, leg),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn prediction_trades(
@@ -1018,11 +1079,10 @@ impl MarketDataSource for MarketHub {
         leg: PredictionLegRef,
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
-        Box::pin(async move {
-            let pred = self.prediction_for(&event.route, CapabilityId::PredictionTrades)?;
-            pred.prediction_trades(&self.shared.ctx, event, legs, leg, limit)
-                .await
-        })
+        match self.prediction_for(&event.route, CapabilityId::PredictionTrades) {
+            Ok(pred) => pred.prediction_trades(&self.shared.ctx, event, legs, leg, limit),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_prediction_trades(
@@ -1031,11 +1091,10 @@ impl MarketDataSource for MarketHub {
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionTrade>>, MarketError>> {
-        Box::pin(async move {
-            let pred = self.prediction_for(&event.route, CapabilityId::PredictionTrades)?;
-            pred.subscribe_prediction_trades(&self.shared.ctx, event, legs, leg)
-                .await
-        })
+        match self.prediction_for(&event.route, CapabilityId::PredictionTrades) {
+            Ok(pred) => pred.subscribe_prediction_trades(&self.shared.ctx, event, legs, leg),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 }
 
@@ -1045,10 +1104,10 @@ impl HyperliquidWalletSource for MarketHub {
         route: VenueRoute,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<HyperliquidSpotState, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for(&route)?;
-            hl.spot_state(&self.shared.ctx, route, address).await
-        })
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.spot_state(&self.shared.ctx, route, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn perpetual_state(
@@ -1056,20 +1115,20 @@ impl HyperliquidWalletSource for MarketHub {
         route: VenueRoute,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<HyperliquidPerpetualState, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for(&route)?;
-            hl.perpetual_state(&self.shared.ctx, route, address).await
-        })
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.perpetual_state(&self.shared.ctx, route, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn spot_pairs(
         &self,
         route: VenueRoute,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidSpotPair>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for(&route)?;
-            hl.spot_pairs(&self.shared.ctx, route).await
-        })
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.spot_pairs(&self.shared.ctx, route),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn open_orders(
@@ -1077,10 +1136,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidOpenOrder>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.open_orders(&self.shared.ctx, routes, address).await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.open_orders(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn historical_orders(
@@ -1088,11 +1147,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidHistoricalOrder>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.historical_orders(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.historical_orders(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn user_fills(
@@ -1101,11 +1159,10 @@ impl HyperliquidWalletSource for MarketHub {
         address: EvmAddress,
         aggregate_by_time: bool,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidUserFill>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.user_fills(&self.shared.ctx, routes, address, aggregate_by_time)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.user_fills(&self.shared.ctx, routes, address, aggregate_by_time),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn user_fills_by_time(
@@ -1115,11 +1172,10 @@ impl HyperliquidWalletSource for MarketHub {
         start: UnixMillis,
         end: UnixMillis,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidUserFill>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.user_fills_by_time(&self.shared.ctx, routes, address, start, end)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.user_fills_by_time(&self.shared.ctx, routes, address, start, end),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn user_ledger(
@@ -1128,11 +1184,10 @@ impl HyperliquidWalletSource for MarketHub {
         address: EvmAddress,
         start: UnixMillis,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidLedgerEvent>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.user_ledger(&self.shared.ctx, routes, address, start)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.user_ledger(&self.shared.ctx, routes, address, start),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn user_portfolio(
@@ -1140,10 +1195,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<HyperliquidPortfolio, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.user_portfolio(&self.shared.ctx, routes, address).await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.user_portfolio(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn user_funding(
@@ -1153,11 +1208,10 @@ impl HyperliquidWalletSource for MarketHub {
         start: UnixMillis,
         end: UnixMillis,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidFundingEvent>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.user_funding(&self.shared.ctx, routes, address, start, end)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.user_funding(&self.shared.ctx, routes, address, start, end),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn user_vault_equities(
@@ -1165,11 +1219,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidVaultEquity>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.user_vault_equities(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.user_vault_equities(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn user_twap_slice_fills(
@@ -1177,11 +1230,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<Vec<HyperliquidTwapSliceFill>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.user_twap_slice_fills(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.user_twap_slice_fills(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_clearinghouse_state(
@@ -1189,11 +1241,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.subscribe_clearinghouse_state(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_clearinghouse_state(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_spot_state(
@@ -1201,11 +1252,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.subscribe_spot_state(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_spot_state(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_open_orders(
@@ -1213,11 +1263,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.subscribe_open_orders(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_open_orders(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_user_fills(
@@ -1225,11 +1274,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.subscribe_user_fills(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_user_fills(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_user_ledger(
@@ -1237,11 +1285,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.subscribe_user_ledger(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_user_ledger(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_user_fundings(
@@ -1249,11 +1296,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.subscribe_user_fundings(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_user_fundings(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_user_twap_slice_fills(
@@ -1261,20 +1307,19 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.subscribe_user_twap_slice_fills(&self.shared.ctx, routes, address)
-                .await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_user_twap_slice_fills(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 
     fn subscribe_fast_contexts(
         &self,
         routes: Vec<VenueRoute>,
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
-        Box::pin(async move {
-            let hl = self.hl_wallet_for_routes(&routes)?;
-            hl.subscribe_fast_contexts(&self.shared.ctx, routes).await
-        })
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_fast_contexts(&self.shared.ctx, routes),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
     }
 }

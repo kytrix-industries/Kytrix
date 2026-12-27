@@ -1,10 +1,16 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    borrow::Borrow,
+    hash::{Hash, Hasher},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, Method, StatusCode, header::LOCATION};
-use parking_lot::RwLock;
-use reqwest::{Certificate, Client, Proxy, redirect::Policy as RedirectPolicy};
+use http::{
+    HeaderMap, HeaderName, Method, StatusCode,
+    header::{AUTHORIZATION, COOKIE, HOST, LOCATION, PROXY_AUTHORIZATION},
+};
+use reqwest::{Client, Proxy, redirect::Policy as RedirectPolicy};
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -13,12 +19,19 @@ use crate::{
     dns::LocalhostDnsResolver,
     error::TransportError,
     hub::{LifecycleBarrier, TransportPermit, TransportPolicy},
-    proxy::router::{
-        ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey, RoutePoolStatus, RouterState,
+    pool::{
+        RouteClientPool, RoutePoolKey, build_tls_config, format_proxy_build_error,
+        format_reqwest_error, validate_user_agent,
     },
+    proxy::router::{ProxyRouter, ResolvedProxy, ResolvedRoute, RouteKey, RouterState},
 };
 
 const MAX_POOLED_CLIENTS: usize = 64;
+const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 16;
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const HEADER_DPOP: HeaderName = HeaderName::from_static("dpop");
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct HttpProfile {
@@ -71,114 +84,75 @@ impl HttpProfile {
     }
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct PoolKey {
     route_key: RouteKey,
     proxy: ResolvedProxy,
-    profile: HttpProfile,
+    connect_timeout: Duration,
 }
 
-struct PooledHttpClient {
-    client: Client,
-    route_generation: u64,
-    rule_is_system: bool,
-    system_generation: u64,
+trait PoolKeyView {
+    fn parts(&self) -> (&RouteKey, &ResolvedProxy, Duration);
 }
 
-struct LruPool {
-    entries: AHashMap<PoolKey, PooledHttpClient>,
-    order: VecDeque<PoolKey>,
-    capacity: usize,
-    watermark: Option<Arc<RouterState>>,
+impl PoolKeyView for PoolKey {
+    fn parts(&self) -> (&RouteKey, &ResolvedProxy, Duration) {
+        (&self.route_key, &self.proxy, self.connect_timeout)
+    }
 }
 
-impl LruPool {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: AHashMap::with_capacity(capacity),
-            order: VecDeque::with_capacity(capacity),
-            capacity,
-            watermark: None,
-        }
+struct PoolKeyRef<'a> {
+    route_key: &'a RouteKey,
+    proxy: &'a ResolvedProxy,
+    connect_timeout: Duration,
+}
+
+impl PoolKeyView for PoolKeyRef<'_> {
+    fn parts(&self) -> (&RouteKey, &ResolvedProxy, Duration) {
+        (self.route_key, self.proxy, self.connect_timeout)
+    }
+}
+
+impl PartialEq for dyn PoolKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn PoolKeyView + '_ {}
+
+impl Hash for dyn PoolKeyView + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl Hash for PoolKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn PoolKeyView + 'a> for PoolKey {
+    fn borrow(&self) -> &(dyn PoolKeyView + 'a) {
+        self
+    }
+}
+
+impl RoutePoolKey for PoolKey {
+    fn route_key(&self) -> &RouteKey {
+        &self.route_key
     }
 
-    fn get(&self, key: &PoolKey) -> Option<Client> {
-        self.entries.get(key).map(|entry| entry.client.clone())
-    }
-
-    fn insert(&mut self, key: PoolKey, client: Client, route: &ResolvedRoute) {
-        if let Some(wm) = &self.watermark {
-            let min_gen = wm.route_generation_for(&key.route_key);
-            if route.route_generation < min_gen
-                || (route.rule_is_system && route.system_generation < wm.system_generation())
-            {
-                return;
-            }
-        }
-        if self.entries.contains_key(&key) {
-            self.order.retain(|existing| existing != &key);
-        } else if self.entries.len() >= self.capacity
-            && let Some(evicted) = self.order.pop_front()
-        {
-            self.entries.remove(&evicted);
-        }
-        self.order.push_back(key.clone());
-        self.entries.insert(
-            key,
-            PooledHttpClient {
-                client,
-                route_generation: route.route_generation,
-                rule_is_system: route.rule_is_system,
-                system_generation: route.system_generation,
-            },
-        );
-    }
-
-    fn evict_stale(&mut self, router: &ProxyRouter) {
-        let current = router.snapshot();
-        if self.watermark.as_ref().is_some_and(|prev| {
-            (prev.table_generation(), prev.system_generation())
-                >= (current.table_generation(), current.system_generation())
-        }) {
-            return;
-        }
-        self.watermark = Some(Arc::clone(&current));
-
-        let mut removed = false;
-        self.entries.retain(|key, entry| {
-            match current.check_pool_entry(
-                &key.route_key,
-                &key.proxy,
-                entry.route_generation,
-                entry.rule_is_system,
-                entry.system_generation,
-            ) {
-                RoutePoolStatus::Keep => true,
-                RoutePoolStatus::UpdateMetadata {
-                    route_generation,
-                    rule_is_system,
-                    system_generation,
-                } => {
-                    entry.route_generation = route_generation;
-                    entry.rule_is_system = rule_is_system;
-                    entry.system_generation = system_generation;
-                    true
-                }
-                RoutePoolStatus::Evict => {
-                    removed = true;
-                    false
-                }
-            }
-        });
-        if removed {
-            self.order.retain(|k| self.entries.contains_key(k));
-        }
+    fn proxy(&self) -> &ResolvedProxy {
+        &self.proxy
     }
 }
 
 pub struct HttpClientPool {
     policy: TransportPolicy,
-    pool: RwLock<LruPool>,
+    tls_config: Result<Arc<rustls::ClientConfig>, TransportError>,
+    pool: RouteClientPool<PoolKey, Client>,
 }
 
 impl HttpClientPool {
@@ -187,22 +161,39 @@ impl HttpClientPool {
     }
 
     pub fn with_capacity(policy: TransportPolicy, capacity: usize) -> Self {
+        let tls_config = build_tls_config(&policy, &[b"h2", b"http/1.1"]);
         Self {
             policy,
-            pool: RwLock::new(LruPool::new(capacity.max(1))),
+            tls_config,
+            pool: RouteClientPool::new(capacity),
+        }
+    }
+
+    pub(crate) fn with_tls(
+        policy: TransportPolicy,
+        tls_config: Result<Arc<rustls::ClientConfig>, TransportError>,
+    ) -> Self {
+        Self {
+            policy,
+            tls_config,
+            pool: RouteClientPool::new(MAX_POOLED_CLIENTS),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.pool.read().entries.len()
+        self.pool.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pool.read().entries.is_empty()
+        self.pool.is_empty()
     }
 
     pub fn evict_stale(&self, router: &ProxyRouter) {
-        self.pool.write().evict_stale(router);
+        self.pool.evict_stale(router);
+    }
+
+    pub(crate) fn evict_stale_with_state(&self, current: &Arc<RouterState>) {
+        self.pool.evict_stale_with_state(current);
     }
 
     pub fn client(
@@ -211,56 +202,69 @@ impl HttpClientPool {
         route: &ResolvedRoute,
         profile: HttpProfile,
     ) -> Result<Client, TransportError> {
+        let lookup = PoolKeyRef {
+            route_key,
+            proxy: &route.proxy,
+            connect_timeout: profile.connect_timeout,
+        };
+        if let Some(existing) = self.pool.get(&lookup as &dyn PoolKeyView) {
+            return Ok(existing);
+        }
+        let tls = self.tls_config.as_ref().map_err(Clone::clone)?;
+        let built =
+            build_http_client_with_tls(&self.policy, &route.proxy, profile.connect_timeout, tls)?;
         let key = PoolKey {
             route_key: route_key.clone(),
             proxy: route.proxy.clone(),
-            profile,
+            connect_timeout: profile.connect_timeout,
         };
-        if let Some(existing) = self.pool.read().get(&key) {
-            return Ok(existing);
-        }
-        let built = build_http_client(&self.policy, &route.proxy, profile)?;
-        self.pool.write().insert(key, built.clone(), route);
-        Ok(built)
+        Ok(self.pool.insert_or_get(key, built, route))
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_http_client(
     policy: &TransportPolicy,
     proxy: &ResolvedProxy,
     profile: HttpProfile,
 ) -> Result<Client, TransportError> {
+    let tls = build_tls_config(policy, &[b"h2", b"http/1.1"])?;
+    build_http_client_with_tls(policy, proxy, profile.connect_timeout, &tls)
+}
+
+fn build_http_client_with_tls(
+    policy: &TransportPolicy,
+    proxy: &ResolvedProxy,
+    connect_timeout: Duration,
+    tls_config: &Arc<rustls::ClientConfig>,
+) -> Result<Client, TransportError> {
+    validate_user_agent(policy.user_agent.as_str())?;
     let mut builder = Client::builder()
-        .connect_timeout(profile.connect_timeout)
+        .tls_backend_preconfigured((**tls_config).clone())
+        .connect_timeout(connect_timeout)
         .https_only(!policy.allow_plaintext)
         .tcp_nodelay(true)
+        .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(Some(HTTP_POOL_IDLE_TIMEOUT))
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
         .redirect(RedirectPolicy::none())
         .retry(reqwest::retry::never())
         .no_proxy()
         .dns_resolver(LocalhostDnsResolver)
         .user_agent(policy.user_agent.as_str());
 
-    if let Some(timeout) = profile.request_timeout {
-        builder = builder.timeout(timeout);
-    }
-
     if let Some(proxy_url) = proxy.endpoint_url() {
-        let parsed = Proxy::all(&proxy_url).map_err(|err| TransportError::InvalidProxy {
-            reason: SmolStr::new(err.to_string()),
-        })?;
+        let parsed =
+            Proxy::all(proxy_url.as_str()).map_err(|err| TransportError::InvalidProxy {
+                reason: format_proxy_build_error(err),
+            })?;
         builder = builder.proxy(parsed);
     }
 
-    for cert in policy
-        .extra_root_certificates
-        .iter()
-        .filter_map(|der| Certificate::from_der(der).ok())
-    {
-        builder = builder.add_root_certificate(cert);
-    }
-
     builder.build().map_err(|err| TransportError::ClientBuild {
-        reason: SmolStr::new(err.to_string()),
+        reason: format_reqwest_error(err),
     })
 }
 
@@ -291,14 +295,17 @@ impl HttpRequest {
 
 pub struct HttpResponse {
     pub status: StatusCode,
-    pub headers: HeaderMap,
     pub final_url: Url,
     pub route: ResolvedRoute,
     raw: reqwest::Response,
-    _permit: TransportPermit,
+    permit: TransportPermit,
 }
 
 impl HttpResponse {
+    pub fn headers(&self) -> &HeaderMap {
+        self.raw.headers()
+    }
+
     pub fn content_length(&self) -> Option<u64> {
         self.raw.content_length()
     }
@@ -307,7 +314,7 @@ impl HttpResponse {
         &mut self,
         cancel: &CancellationToken,
     ) -> Result<Option<Bytes>, TransportError> {
-        next_chunk_cancellable(&mut self.raw, cancel).await
+        next_chunk_cancellable(&mut self.raw, cancel, self.permit.cancel_token()).await
     }
 
     pub async fn read_bytes_limited(
@@ -323,17 +330,46 @@ impl HttpResponse {
                 actual: Some(len),
             });
         }
+        let hub_token = self.permit.cancel_token();
+        let Some(first) = next_chunk_cancellable(&mut self.raw, cancel, hub_token).await? else {
+            return Ok(Bytes::new());
+        };
+        if first.len() > limit {
+            return Err(TransportError::ResponseBodyTooLarge {
+                limit,
+                actual: Some(first.len() as u64),
+            });
+        }
+        let Some(second) = next_chunk_cancellable(&mut self.raw, cancel, hub_token).await? else {
+            return Ok(first);
+        };
+        let combined_len = (first.len() as u64).saturating_add(second.len() as u64);
+        if combined_len > limit as u64 {
+            return Err(TransportError::ResponseBodyTooLarge {
+                limit,
+                actual: Some(combined_len),
+            });
+        }
         let initial_cap = self
             .raw
             .content_length()
-            .map(|n| (n as usize).min(limit).min(256 * 1024))
-            .unwrap_or(0);
+            .map(|n| {
+                usize::try_from(n)
+                    .unwrap_or(usize::MAX)
+                    .min(limit)
+                    .min(256 * 1024)
+            })
+            .unwrap_or(0)
+            .max(first.len() + second.len());
         let mut buf = BytesMut::with_capacity(initial_cap);
-        while let Some(chunk) = next_chunk_cancellable(&mut self.raw, cancel).await? {
-            if buf.len().saturating_add(chunk.len()) > limit {
+        buf.extend_from_slice(&first);
+        buf.extend_from_slice(&second);
+        while let Some(chunk) = next_chunk_cancellable(&mut self.raw, cancel, hub_token).await? {
+            let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+            if next_len > limit as u64 {
                 return Err(TransportError::ResponseBodyTooLarge {
                     limit,
-                    actual: Some((buf.len() + chunk.len()) as u64),
+                    actual: Some(next_len),
                 });
             }
             buf.extend_from_slice(&chunk);
@@ -345,7 +381,7 @@ impl HttpResponse {
         mut self,
         limit: usize,
         cancel: &CancellationToken,
-        on_chunk: &mut dyn FnMut(Bytes) -> Result<(), TransportError>,
+        on_chunk: &mut (dyn FnMut(Bytes) -> Result<(), TransportError> + Send),
     ) -> Result<u64, TransportError> {
         if let Some(len) = self.raw.content_length()
             && len > limit as u64
@@ -355,8 +391,9 @@ impl HttpResponse {
                 actual: Some(len),
             });
         }
+        let hub_token = self.permit.cancel_token();
         let mut total = 0u64;
-        while let Some(chunk) = next_chunk_cancellable(&mut self.raw, cancel).await? {
+        while let Some(chunk) = next_chunk_cancellable(&mut self.raw, cancel, hub_token).await? {
             total = total.saturating_add(chunk.len() as u64);
             if total > limit as u64 {
                 return Err(TransportError::ResponseBodyTooLarge {
@@ -373,12 +410,14 @@ impl HttpResponse {
 async fn next_chunk_cancellable(
     response: &mut reqwest::Response,
     cancel: &CancellationToken,
+    hub_token: &CancellationToken,
 ) -> Result<Option<Bytes>, TransportError> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(TransportError::Cancelled),
+        _ = hub_token.cancelled() => Err(TransportError::Closed),
         chunk = response.chunk() => chunk.map_err(|err| TransportError::ResponseRead {
-            reason: SmolStr::new(err.to_string()),
+            reason: format_reqwest_error(err),
         }),
     }
 }
@@ -409,8 +448,6 @@ impl HttpExecutor {
         cancel: &CancellationToken,
     ) -> Result<HttpResponse, TransportError> {
         let permit = self.lifecycle.begin()?;
-        let combined = cancel.child_token();
-        let hub_token = self.lifecycle.token();
         let route = self.router.resolve(&request.route_key, &request.url)?;
         let client = self
             .pool
@@ -419,24 +456,26 @@ impl HttpExecutor {
         let mut req = client
             .request(request.method, request.url.clone())
             .headers(request.headers);
+        if let Some(timeout) = request.profile.request_timeout {
+            req = req.timeout(timeout);
+        }
         if let Some(payload) = request.body {
             req = req.body(payload);
         }
 
         let raw = tokio::select! {
             biased;
-            _ = combined.cancelled() => return Err(TransportError::Cancelled),
-            _ = hub_token.cancelled() => return Err(TransportError::Closed),
+            _ = cancel.cancelled() => return Err(TransportError::Cancelled),
+            _ = permit.cancel_token().cancelled() => return Err(TransportError::Closed),
             res = req.send() => res.map_err(map_reqwest_error)?,
         };
 
         Ok(HttpResponse {
             status: raw.status(),
-            headers: raw.headers().clone(),
             final_url: request.url,
             route,
             raw,
-            _permit: permit,
+            permit,
         })
     }
 
@@ -458,16 +497,38 @@ impl HttpExecutor {
             });
         }
 
+        let deadline = profile
+            .request_timeout
+            .and_then(|t| Instant::now().checked_add(t));
+        let mut hop_headers = headers;
         let mut hops = 0usize;
         loop {
+            let hop_timeout = match deadline {
+                Some(end) => {
+                    let rem = end.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(TransportError::Request {
+                            reason: SmolStr::new_static("redirect request timed out"),
+                            is_connect: false,
+                            is_timeout: true,
+                        });
+                    }
+                    Some(rem)
+                }
+                None => None,
+            };
+            let hop_profile = HttpProfile {
+                request_timeout: hop_timeout,
+                ..profile
+            };
             let response = self
                 .send(
                     HttpRequest {
                         route_key: route_key.clone(),
                         method: Method::GET,
                         url: current_url.clone(),
-                        profile,
-                        headers: headers.clone(),
+                        profile: hop_profile,
+                        headers: hop_headers.clone(),
                         body: None,
                     },
                     cancel,
@@ -485,7 +546,7 @@ impl HttpExecutor {
             }
 
             let location_raw = response
-                .headers
+                .headers()
                 .get(LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
@@ -499,14 +560,46 @@ impl HttpExecutor {
             })?;
 
             validate_redirect_target(&current_url, &next_url, allow_host)?;
+            if !same_origin(&current_url, &next_url) {
+                strip_cross_origin_headers(&mut hop_headers);
+            }
             current_url = next_url;
             hops += 1;
         }
     }
 }
 
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn strip_cross_origin_headers(headers: &mut HeaderMap) {
+    headers.remove(AUTHORIZATION);
+    headers.remove(PROXY_AUTHORIZATION);
+    headers.remove(COOKIE);
+    headers.remove(HOST);
+    headers.remove(&HEADER_DPOP);
+    let sensitive_names: Vec<HeaderName> = headers
+        .iter()
+        .filter(|(_, value)| value.is_sensitive())
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in sensitive_names {
+        headers.remove(&name);
+    }
+}
+
 pub(crate) fn is_followable_redirect(status: StatusCode) -> bool {
-    status.is_redirection() && status != StatusCode::NOT_MODIFIED
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
 }
 
 pub(crate) fn validate_redirect_target(
@@ -533,9 +626,11 @@ pub(crate) fn validate_redirect_target(
 }
 
 fn map_reqwest_error(err: reqwest::Error) -> TransportError {
+    let is_connect = err.is_connect();
+    let is_timeout = err.is_timeout();
     TransportError::Request {
-        reason: SmolStr::new(err.to_string()),
-        is_connect: err.is_connect(),
-        is_timeout: err.is_timeout(),
+        reason: format_reqwest_error(err),
+        is_connect,
+        is_timeout,
     }
 }

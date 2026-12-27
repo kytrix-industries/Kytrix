@@ -7,11 +7,14 @@ use kytrix_model::domains::{
 };
 use smol_str::SmolStr;
 
-use crate::ws::{codec::DecodedPushEvent, protocol::SubscriptionTopic};
+use crate::{
+    wire::schema::MAX_SUBSCRIPTION_TOPICS,
+    ws::{codec::DecodedPushEvent, protocol::SubscriptionTopic},
+};
 
 pub const NEWS_REPLAY_LIMIT: usize = 20;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ReplayCache {
     news: Option<VecDeque<NewsItem>>,
     market_indices_catalog: Option<MarketIndicesCatalog>,
@@ -34,12 +37,20 @@ impl ReplayCache {
                 self.market_indices_catalog = Some(cat.clone());
             }
             DecodedPushEvent::MarketIndexQuote(quote) => {
-                self.market_index_quotes
-                    .insert(quote.code.clone(), quote.clone());
+                if let Some(slot) = self.market_index_quotes.get_mut(&quote.code) {
+                    *slot = quote.clone();
+                } else if self.market_index_quotes.len() < MAX_SUBSCRIPTION_TOPICS {
+                    self.market_index_quotes
+                        .insert(quote.code.clone(), quote.clone());
+                }
             }
             DecodedPushEvent::MarketIndexIntraday(series) => {
-                self.market_index_intraday
-                    .insert(series.code.clone(), series.clone());
+                if let Some(slot) = self.market_index_intraday.get_mut(&series.code) {
+                    *slot = series.clone();
+                } else if self.market_index_intraday.len() < MAX_SUBSCRIPTION_TOPICS {
+                    self.market_index_intraday
+                        .insert(series.code.clone(), series.clone());
+                }
             }
             DecodedPushEvent::CryptoEtf(snapshot) => {
                 self.crypto_etf = Some(snapshot.clone());
@@ -57,18 +68,20 @@ impl ReplayCache {
     pub fn apply_news(&mut self, event: &NewsEvent) {
         match event {
             NewsEvent::Snapshot(items) => {
-                let mut ring = VecDeque::with_capacity(items.len().min(NEWS_REPLAY_LIMIT));
-                for item in items {
-                    if let Some(pos) = ring
-                        .iter()
-                        .position(|existing: &NewsItem| existing.id == item.id)
-                    {
-                        ring.remove(pos);
+                let cap = items.len().min(NEWS_REPLAY_LIMIT);
+                let mut seen: AHashSet<&str> = AHashSet::with_capacity(cap);
+                let mut kept: Vec<&NewsItem> = Vec::with_capacity(cap);
+                for item in items.iter().rev() {
+                    if seen.insert(item.id.as_str()) {
+                        kept.push(item);
+                        if kept.len() == NEWS_REPLAY_LIMIT {
+                            break;
+                        }
                     }
+                }
+                let mut ring = VecDeque::with_capacity(kept.len());
+                for item in kept.into_iter().rev() {
                     ring.push_back(item.clone());
-                    while ring.len() > NEWS_REPLAY_LIMIT {
-                        ring.pop_front();
-                    }
                 }
                 self.news = Some(ring);
             }
@@ -105,6 +118,14 @@ impl ReplayCache {
         self.market_index_intraday.get(code)
     }
 
+    pub fn market_index_quotes_len(&self) -> usize {
+        self.market_index_quotes.len()
+    }
+
+    pub fn market_index_intraday_len(&self) -> usize {
+        self.market_index_intraday.len()
+    }
+
     pub fn crypto_etf(&self) -> Option<&CryptoEtfSnapshot> {
         self.crypto_etf.as_ref()
     }
@@ -133,10 +154,20 @@ impl ReplayCache {
         if !active.contains(&SubscriptionTopic::FearAndGreed) {
             self.fear_and_greed = None;
         }
+        if self.market_index_intraday.is_empty() && self.market_index_quotes.is_empty() {
+            return;
+        }
+        let active_codes: AHashSet<&str> = active
+            .iter()
+            .filter_map(|topic| match topic {
+                SubscriptionTopic::MarketIndex(code) => Some(code.as_str()),
+                _ => None,
+            })
+            .collect();
         self.market_index_intraday
-            .retain(|code, _| active.contains(&SubscriptionTopic::MarketIndex(code.clone())));
+            .retain(|code, _| active_codes.contains(code.as_str()));
         self.market_index_quotes
-            .retain(|code, _| active.contains(&SubscriptionTopic::MarketIndex(code.clone())));
+            .retain(|code, _| active_codes.contains(code.as_str()));
     }
 
     pub fn clear(&mut self) {

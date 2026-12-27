@@ -73,6 +73,12 @@ const HOVER_ROW_OPACITY: f32 = 0.045;
 const HOVER_EDGE_OPACITY: f32 = 0.42;
 const ROW_OVERSCAN: usize = 2;
 
+const QUOTE_COL_CORE: u8 = 1 << 0;
+const QUOTE_COL_CHANGE: u8 = 1 << 1;
+const QUOTE_COL_HL: u8 = 1 << 2;
+const QUOTE_COL_RANGE: u8 = 1 << 3;
+const QUOTE_COL_UPDATED: u8 = 1 << 4;
+
 const TIER1_BREAKPOINT_PX: f32 = 440.0;
 const TIER2_BREAKPOINT_PX: f32 = 620.0;
 const TIER3_BREAKPOINT_PX: f32 = 820.0;
@@ -239,7 +245,7 @@ pub struct TableRowSlot {
     slot_kind: SlotKind,
     bound_topic: Option<TopicIdx>,
     last_tier: Option<TableWidthTier>,
-    last_tier_quote: Option<TableWidthTier>,
+    quote_synced_cols: u8,
     last_cat_collapsed: Option<bool>,
     last_cat_title: SmolStr,
     last_cat_count: usize,
@@ -269,7 +275,6 @@ pub struct TableRowSlot {
     last_scheme: Option<MarketColorScheme>,
     last_offset_secs: i32,
     last_is_zh: bool,
-    last_source_dimmed: bool,
     last_eff_h: f32,
     last_flash_y: f32,
     last_span_local_y: f32,
@@ -320,9 +325,12 @@ impl TableRowSlot {
 struct TableLiveLayout {
     visible: bool,
     width_tier: TableWidthTier,
+    tier_applied: bool,
+    applied_row_count: usize,
     header_col_nodes: [NodeId; 10],
     chart_col_nodes: [NodeId; 10],
     row_cell_nodes: Vec<[NodeId; 10]>,
+    row_item_visible: Vec<bool>,
     last_geom: (f32, f32, f32, f32),
 }
 
@@ -332,11 +340,25 @@ struct PendingTableClick {
     in_pin_col: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActiveTableDrag {
+    source_vis_pos: usize,
+    band_start: usize,
+    band_end: usize,
+    slot_origin_x: f32,
+    slot_origin_y: f32,
+    last_target: usize,
+    last_rect: [f32; 4],
+}
+
 struct TableSharedInteraction {
     layout_rows: Vec<TableLayoutRow>,
+    item_y_positions: Vec<f32>,
     can_drag_bands: Vec<bool>,
     eff_row_h: f32,
     eff_cat_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
     scroll_px: f32,
     max_scroll_px: f32,
     hovered_row_idx: Option<usize>,
@@ -344,6 +366,7 @@ struct TableSharedInteraction {
     hover_dirty: bool,
     pending_click: Option<PendingTableClick>,
     active_drag: bool,
+    drag_info: Option<ActiveTableDrag>,
     dragging_flag: Rc<Cell<bool>>,
 }
 
@@ -351,9 +374,12 @@ impl Default for TableSharedInteraction {
     fn default() -> Self {
         Self {
             layout_rows: Vec::new(),
+            item_y_positions: Vec::with_capacity(64),
             can_drag_bands: Vec::new(),
             eff_row_h: ROW_H_PX,
             eff_cat_h: CAT_HEADER_H_PX,
+            viewport_w: 0.0,
+            viewport_h: 0.0,
             scroll_px: 0.0,
             max_scroll_px: 0.0,
             hovered_row_idx: None,
@@ -361,6 +387,7 @@ impl Default for TableSharedInteraction {
             hover_dirty: false,
             pending_click: None,
             active_drag: false,
+            drag_info: None,
             dragging_flag: Rc::new(Cell::new(false)),
         }
     }
@@ -386,6 +413,7 @@ pub struct TableViewDom {
     chart_columns_layer: NodeId,
     hover_veil: NodeId,
     hover_edge: NodeId,
+    drag_source_scrim: NodeId,
     drag_indicator: NodeId,
     table_chart_canvas: NodeId,
     rows_layer: NodeId,
@@ -395,7 +423,6 @@ pub struct TableViewDom {
     empty_title_node: NodeId,
     scrollbar: OverlayScrollbarHandle,
     row_slots: Vec<TableRowSlot>,
-    item_y_positions: Vec<f32>,
     visible_topics_scratch: Vec<Option<TopicIdx>>,
     prev_topics_scratch: Vec<Option<TopicIdx>>,
     rows_snapshot_scratch: Vec<TableLayoutRow>,
@@ -406,6 +433,14 @@ pub struct TableViewDom {
     chart_version: u64,
     last_chart_sig: u64,
     last_proj_ver: u64,
+    last_data_ver: u64,
+    last_sync_locale: Option<Locale>,
+    last_sync_scheme: Option<MarketColorScheme>,
+    last_sync_offset: Option<i32>,
+    last_sync_vp_h: f32,
+    last_sync_scroll_px: f32,
+    all_slots_wide_synced: bool,
+    any_row_flash: bool,
     last_header_sort: Option<TableSort>,
     last_header_locale: Option<Locale>,
     last_hover_scroll_px: f32,
@@ -422,7 +457,10 @@ pub struct TableViewDom {
     last_hover_edge_y: f32,
     drag_handle_visible: bool,
     last_drag_handle_y: f32,
+    drag_scrim_visible: bool,
+    last_drag_scrim_y: f32,
     drag_indicator_visible: bool,
+    last_drag_rect: Option<[f32; 4]>,
     empty_visible: bool,
     last_empty_text: SmolStr,
     shared: Rc<RefCell<TableSharedInteraction>>,
@@ -534,6 +572,19 @@ impl TableViewDom {
             eff_edge_h,
             VisualStyle::default().with_background(p.accent.with_opacity(HOVER_EDGE_OPACITY)),
         );
+
+        let drag_source_scrim = ctx.mount_box(
+            table_slot,
+            overlay_bar_layout(eff_row_h),
+            VisualStyle::default().with_background(p.scrim),
+        );
+        ctx.set_local_layer(drag_source_scrim, LocalLayer::Overlay);
+        ctx.window.set_pointer_transparent(drag_source_scrim, true);
+        ctx.set_a11y_hidden(drag_source_scrim, true);
+        ctx.window
+            .set_motion_scalar(drag_source_scrim, PropertyKind::Opacity, 0.0);
+        ctx.window
+            .set_motion_scalar(drag_source_scrim, PropertyKind::TranslateY, 0.0);
 
         let drag_indicator = ctx.mount_box(
             backdrop_layer,
@@ -651,6 +702,7 @@ impl TableViewDom {
             ctx,
             table_slot,
             hover_drag_handle,
+            drag_indicator,
             Rc::clone(&shared),
             actions,
             dispatcher,
@@ -659,9 +711,12 @@ impl TableViewDom {
         let live = Rc::new(RefCell::new(TableLiveLayout {
             visible: true,
             width_tier: initial_tier,
+            tier_applied: false,
+            applied_row_count: 0,
             header_col_nodes,
             chart_col_nodes,
             row_cell_nodes: Vec::with_capacity(28),
+            row_item_visible: Vec::with_capacity(28),
             last_geom: (0.0, 0.0, 0.0, 0.0),
         }));
         let live_cb = Rc::clone(&live);
@@ -688,23 +743,28 @@ impl TableViewDom {
                 st.last_geom = (w, h, pw, ph);
                 let next_tier = TableWidthTier::from_width(w);
                 if next_tier != st.width_tier {
+                    let prev_tier = st.width_tier;
                     st.width_tier = next_tier;
-                    for (i, &hnode) in st.header_col_nodes.iter().enumerate() {
-                        let col = TableColumn::ALL[i];
+                    st.tier_applied = true;
+                    st.applied_row_count = st.row_cell_nodes.len();
+                    for col in TableColumn::ALL {
+                        if prev_tier.shows_column(col) == next_tier.shows_column(col) {
+                            continue;
+                        }
+                        let i = col.index();
+                        let hnode = st.header_col_nodes[i];
                         let _ = win.set_layout_style(hnode, header_col_layout(col, next_tier));
                         win.set_a11y_hidden(
                             hnode,
                             col == TableColumn::Pin || !next_tier.shows_column(col),
                         );
-                    }
-                    for (i, &cnode) in st.chart_col_nodes.iter().enumerate() {
-                        let col = TableColumn::ALL[i];
-                        let _ = win.set_layout_style(cnode, row_col_layout(col, next_tier));
-                    }
-                    for cells in &st.row_cell_nodes {
-                        for (i, &cell) in cells.iter().enumerate() {
-                            let col = TableColumn::ALL[i];
-                            let _ = win.set_layout_style(cell, row_col_layout(col, next_tier));
+                        let cnode = st.chart_col_nodes[i];
+                        let row_lay = row_col_layout(col, next_tier);
+                        let _ = win.set_layout_style(cnode, row_lay.clone());
+                        for (row_idx, cells) in st.row_cell_nodes.iter().enumerate() {
+                            if st.row_item_visible.get(row_idx).copied().unwrap_or(true) {
+                                let _ = win.set_layout_style(cells[i], row_lay.clone());
+                            }
                         }
                     }
                 }
@@ -723,6 +783,7 @@ impl TableViewDom {
             chart_columns_layer,
             hover_veil,
             hover_edge,
+            drag_source_scrim,
             drag_indicator,
             table_chart_canvas,
             rows_layer,
@@ -732,7 +793,6 @@ impl TableViewDom {
             empty_title_node,
             scrollbar,
             row_slots: Vec::with_capacity(28),
-            item_y_positions: Vec::with_capacity(64),
             visible_topics_scratch: Vec::with_capacity(28),
             prev_topics_scratch: Vec::with_capacity(28),
             rows_snapshot_scratch: Vec::with_capacity(28),
@@ -743,6 +803,14 @@ impl TableViewDom {
             chart_version: 0,
             last_chart_sig: 0,
             last_proj_ver: 0,
+            last_data_ver: 0,
+            last_sync_locale: None,
+            last_sync_scheme: None,
+            last_sync_offset: None,
+            last_sync_vp_h: -1.0,
+            last_sync_scroll_px: -1.0,
+            all_slots_wide_synced: false,
+            any_row_flash: false,
             last_header_sort: None,
             last_header_locale: Some(lang.current()),
             last_hover_scroll_px: -1.0,
@@ -759,7 +827,10 @@ impl TableViewDom {
             last_hover_edge_y: -1.0,
             drag_handle_visible: false,
             last_drag_handle_y: -1.0,
+            drag_scrim_visible: false,
+            last_drag_scrim_y: -1.0e9,
             drag_indicator_visible: false,
+            last_drag_rect: None,
             empty_visible: false,
             last_empty_text: empty_title,
             shared,
@@ -864,6 +935,7 @@ impl TableViewDom {
         let actions = Rc::clone(&self.actions);
         let dispatcher = self.dispatcher.clone();
         let table_slot = self.table_slot;
+        let drag_scrim = self.drag_source_scrim;
         let drag_ind = self.drag_indicator;
         window.on_event(body_root, EventPhase::Capture, move |ev, win| {
             if let RoutedEvent::KeyDown {
@@ -875,9 +947,11 @@ impl TableViewDom {
                 let mut st = shared.borrow_mut();
                 st.pending_click = None;
                 st.active_drag = false;
+                st.drag_info = None;
                 st.dragging_flag.set(false);
                 drop(st);
                 win.release_pointer(table_slot);
+                win.set_motion_scalar(drag_scrim, PropertyKind::Opacity, 0.0);
                 win.set_motion_rect(drag_ind, [0.0; 4]);
                 win.set_motion_scalar(drag_ind, PropertyKind::Opacity, 0.0);
                 push_action(&actions, &dispatcher, ViewAction::CancelDrag);
@@ -892,6 +966,7 @@ impl TableViewDom {
             let mut st = self.shared.borrow_mut();
             st.pending_click = None;
             st.active_drag = false;
+            st.drag_info = None;
             st.dragging_flag.set(false);
         }
         window.release_pointer(self.table_slot);
@@ -906,27 +981,58 @@ impl TableViewDom {
         scroll_px: f32,
         point: LogicalPoint,
     ) -> Option<usize> {
-        let band = engine.projection().bands.get(band_idx)?;
-        if band.start >= band.end {
-            return None;
-        }
         let slot_rect = window.node_screen_rect(self.table_slot);
-        let rel_y = point.y.0 - slot_rect.origin.y.0 + scroll_px;
-        let eff_row_h = self.shared.borrow().eff_row_h;
-        let mut best_pos = band.start;
-        let mut best_dist = f32::INFINITY;
-        for pos in band.start..band.end {
-            let Some(&row_y) = self.item_y_positions.get(pos) else {
-                continue;
-            };
-            let cy = row_y + eff_row_h * 0.5;
-            let dist = (rel_y - cy).abs();
-            if dist < best_dist {
-                best_dist = dist;
-                best_pos = pos;
-            }
-        }
-        Some(best_pos.clamp(band.start, band.end - 1))
+        let st = self.shared.borrow();
+        target_vis_pos_in_band(
+            &st.item_y_positions,
+            engine,
+            band_idx,
+            scroll_px,
+            point,
+            slot_rect,
+            st.eff_row_h,
+        )
+    }
+
+    pub fn move_drag_indicator(
+        &mut self,
+        window: &mut Window,
+        engine: &MarketIndicesEngine,
+        source_topic: TopicIdx,
+        band_idx: usize,
+        source_vis_pos: usize,
+        current_target_vis_pos: usize,
+        scroll_px: f32,
+        point: LogicalPoint,
+    ) -> usize {
+        let slot_rect = window.node_screen_rect(self.table_slot);
+        let (eff_row_h, target_vis_pos) = {
+            let st = self.shared.borrow();
+            let tgt = target_vis_pos_in_band(
+                &st.item_y_positions,
+                engine,
+                band_idx,
+                scroll_px,
+                point,
+                slot_rect,
+                st.eff_row_h,
+            )
+            .unwrap_or(current_target_vis_pos);
+            (st.eff_row_h, tgt)
+        };
+        self.sync_drag_indicator_with_geom(
+            window,
+            Some(engine),
+            Some((
+                source_topic,
+                band_idx,
+                source_vis_pos,
+                target_vis_pos,
+                scroll_px,
+            )),
+            Some((slot_rect, eff_row_h)),
+        );
+        target_vis_pos
     }
 
     pub fn sync_drag_indicator(
@@ -935,47 +1041,93 @@ impl TableViewDom {
         engine: Option<&MarketIndicesEngine>,
         drag: Option<(TopicIdx, usize, usize, usize, f32)>,
     ) {
-        let Some((source_topic, band_idx, source_vis_pos, target_vis_pos, scroll_px)) = drag else {
+        self.sync_drag_indicator_with_geom(window, engine, drag, None);
+    }
+
+    fn sync_drag_indicator_with_geom(
+        &mut self,
+        window: &mut Window,
+        engine: Option<&MarketIndicesEngine>,
+        drag: Option<(TopicIdx, usize, usize, usize, f32)>,
+        precomputed_geom: Option<(LogicalRect, f32)>,
+    ) {
+        let Some((_source_topic, band_idx, source_vis_pos, target_vis_pos, scroll_px)) = drag
+        else {
+            {
+                let mut st = self.shared.borrow_mut();
+                st.drag_info = None;
+                if st.hovered_row_idx.is_some() {
+                    st.hover_dirty = true;
+                }
+            }
             if self.drag_indicator_visible {
                 self.drag_indicator_visible = false;
+                self.last_drag_rect = None;
                 window.set_motion_rect(self.drag_indicator, [0.0; 4]);
                 window.set_motion_scalar(self.drag_indicator, PropertyKind::Opacity, 0.0);
             }
-            for slot in &mut self.row_slots {
-                if slot.last_source_dimmed {
-                    slot.last_source_dimmed = false;
-                    window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 1.0);
-                }
+            if self.drag_scrim_visible {
+                self.drag_scrim_visible = false;
+                self.last_drag_scrim_y = -1.0e9;
+                window.set_motion_scalar(self.drag_source_scrim, PropertyKind::Opacity, 0.0);
             }
             return;
         };
 
-        for slot in &mut self.row_slots {
-            let should_dim =
-                slot.slot_kind == SlotKind::Item && slot.bound_topic == Some(source_topic);
-            if slot.last_source_dimmed != should_dim {
-                slot.last_source_dimmed = should_dim;
-                window.set_motion_scalar(
-                    slot.row_node,
-                    PropertyKind::Opacity,
-                    if should_dim { 0.45 } else { 1.0 },
-                );
-            }
+        if self.hover_visible {
+            self.hover_visible = false;
+            window.set_motion_scalar(self.hover_veil, PropertyKind::Opacity, 0.0);
+            window.set_motion_scalar(self.hover_edge, PropertyKind::Opacity, 0.0);
         }
 
-        let clamped_target = if let Some(eng) = engine
-            && let Some(band) = eng.projection().bands.get(band_idx)
-            && band.start < band.end
-        {
-            target_vis_pos.clamp(band.start, band.end - 1)
+        let band_bounds = engine
+            .and_then(|eng| eng.projection().bands.get(band_idx))
+            .filter(|b| b.start < b.end)
+            .map(|b| (b.start, b.end));
+        let clamped_target = if let Some((b_start, b_end)) = band_bounds {
+            target_vis_pos.clamp(b_start, b_end - 1)
         } else {
             target_vis_pos
         };
 
-        let Some(&target_y) = self.item_y_positions.get(clamped_target) else {
-            return;
+        let (source_y_opt, target_y, eff_row_h) = {
+            let st = self.shared.borrow();
+            let Some(&ty) = st.item_y_positions.get(clamped_target) else {
+                return;
+            };
+            (
+                st.item_y_positions.get(source_vis_pos).copied(),
+                ty,
+                precomputed_geom.map_or(st.eff_row_h, |g| g.1),
+            )
         };
-        let eff_row_h = self.shared.borrow().eff_row_h;
+        let slot_rect =
+            precomputed_geom.map_or_else(|| window.node_screen_rect(self.table_slot), |g| g.0);
+        let ind_w = self.viewport_size.width.0.max(1.0);
+        if let Some(source_y) = source_y_opt {
+            let scrim_y = source_y - scroll_px;
+            let visible = scrim_y.is_finite()
+                && scrim_y + eff_row_h > 0.5
+                && scrim_y < self.viewport_size.height.0 - 0.5;
+            if visible {
+                if !self.drag_scrim_visible || (self.last_drag_scrim_y - scrim_y).abs() > 0.05 {
+                    self.last_drag_scrim_y = scrim_y;
+                    window.set_motion_scalar(
+                        self.drag_source_scrim,
+                        PropertyKind::TranslateY,
+                        scrim_y,
+                    );
+                }
+                if !self.drag_scrim_visible {
+                    window.set_motion_scalar(self.drag_source_scrim, PropertyKind::Opacity, 1.0);
+                    self.drag_scrim_visible = true;
+                }
+            } else if self.drag_scrim_visible {
+                self.drag_scrim_visible = false;
+                self.last_drag_scrim_y = -1.0e9;
+                window.set_motion_scalar(self.drag_source_scrim, PropertyKind::Opacity, 0.0);
+            }
+        }
         let insert_after = clamped_target > source_vis_pos;
         let line_y = if insert_after {
             target_y + eff_row_h - scroll_px - DRAG_INDICATOR_H_PX * 0.5
@@ -987,19 +1139,34 @@ impl TableViewDom {
             0.0,
             (self.viewport_size.height.0 - DRAG_INDICATOR_H_PX).max(0.0),
         );
-        let slot_rect = window.node_screen_rect(self.table_slot);
-        let ind_w = self.viewport_size.width.0.max(1.0);
-        window.set_motion_rect(
-            self.drag_indicator,
-            [
-                slot_rect.origin.x.0,
-                slot_rect.origin.y.0 + clamped_y,
-                ind_w,
-                DRAG_INDICATOR_H_PX,
-            ],
-        );
-        window.set_motion_scalar(self.drag_indicator, PropertyKind::Opacity, 1.0);
-        self.drag_indicator_visible = true;
+        let next_rect = [
+            slot_rect.origin.x.0,
+            slot_rect.origin.y.0 + clamped_y,
+            ind_w,
+            DRAG_INDICATOR_H_PX,
+        ];
+        if let Some((band_start, band_end)) = band_bounds {
+            let mut st = self.shared.borrow_mut();
+            st.viewport_w = self.viewport_size.width.0;
+            st.viewport_h = self.viewport_size.height.0;
+            st.drag_info = Some(ActiveTableDrag {
+                source_vis_pos,
+                band_start,
+                band_end,
+                slot_origin_x: slot_rect.origin.x.0,
+                slot_origin_y: slot_rect.origin.y.0,
+                last_target: clamped_target,
+                last_rect: next_rect,
+            });
+        }
+        if !self.drag_indicator_visible || self.last_drag_rect != Some(next_rect) {
+            self.last_drag_rect = Some(next_rect);
+            window.set_motion_rect(self.drag_indicator, next_rect);
+        }
+        if !self.drag_indicator_visible {
+            window.set_motion_scalar(self.drag_indicator, PropertyKind::Opacity, 1.0);
+            self.drag_indicator_visible = true;
+        }
     }
 
     pub fn sync(
@@ -1028,41 +1195,79 @@ impl TableViewDom {
         };
         self.viewport_size = LogicalSize::new(px(vp_w), px(vp_h));
 
+        let prev_tier_before_sync = self.width_tier;
         let next_tier = TableWidthTier::from_width(vp_w);
-        if self.width_tier != next_tier {
+        let (live_tier, live_tier_applied, live_applied_rows) = {
+            let mut live = self.live.borrow_mut();
+            let applied = std::mem::replace(&mut live.tier_applied, false);
+            (live.width_tier, applied, live.applied_row_count)
+        };
+        if live_tier_applied && live_tier == next_tier {
             self.width_tier = next_tier;
+            let live = self.live.borrow();
+            for (idx, slot) in self
+                .row_slots
+                .iter_mut()
+                .take(live_applied_rows)
+                .enumerate()
             {
-                let mut live = self.live.borrow_mut();
-                live.width_tier = next_tier;
-                for (i, &cnode) in live.chart_col_nodes.iter().enumerate() {
-                    let col = TableColumn::ALL[i];
-                    let _ = ctx
-                        .window
-                        .set_layout_style(cnode, row_col_layout(col, next_tier));
+                if live.row_item_visible.get(idx).copied().unwrap_or(true) {
+                    slot.last_tier = Some(next_tier);
                 }
             }
-            for hcol in &self.header_cols {
+            drop(live);
+            for slot in self.row_slots.iter_mut().skip(live_applied_rows) {
+                if slot.last_tier != Some(next_tier) {
+                    let prev_slot_tier = slot.last_tier;
+                    slot.last_tier = Some(next_tier);
+                    for col in TableColumn::ALL {
+                        if prev_slot_tier
+                            .is_some_and(|p| p.shows_column(col) == next_tier.shows_column(col))
+                        {
+                            continue;
+                        }
+                        let _ = ctx.window.set_layout_style(
+                            slot.cells[col.index()],
+                            row_col_layout(col, next_tier),
+                        );
+                    }
+                }
+            }
+        } else if self.width_tier != next_tier {
+            let prev_tier = self.width_tier;
+            self.width_tier = next_tier;
+            let mut live = self.live.borrow_mut();
+            live.width_tier = next_tier;
+            for col in TableColumn::ALL {
+                if prev_tier.shows_column(col) == next_tier.shows_column(col) {
+                    continue;
+                }
+                let i = col.index();
+                let hcol = &self.header_cols[i];
                 let _ = ctx
                     .window
-                    .set_layout_style(hcol.root, header_col_layout(hcol.col, next_tier));
+                    .set_layout_style(hcol.root, header_col_layout(col, next_tier));
                 ctx.window.set_a11y_hidden(
                     hcol.root,
-                    hcol.col == TableColumn::Pin || !next_tier.shows_column(hcol.col),
+                    col == TableColumn::Pin || !next_tier.shows_column(col),
                 );
+                let row_lay = row_col_layout(col, next_tier);
+                let _ = ctx
+                    .window
+                    .set_layout_style(live.chart_col_nodes[i], row_lay.clone());
+                for slot in &mut self.row_slots {
+                    let _ = ctx.window.set_layout_style(slot.cells[i], row_lay.clone());
+                }
             }
+            drop(live);
             for slot in &mut self.row_slots {
                 slot.last_tier = Some(next_tier);
-                for col in TableColumn::ALL {
-                    let _ = ctx
-                        .window
-                        .set_layout_style(slot.cells[col.index()], row_col_layout(col, next_tier));
-                }
             }
         }
 
-        if self.last_header_sort != engine.config.sort
-            || self.last_header_locale != Some(lang.current())
-        {
+        let header_changed = self.last_header_sort != engine.config.sort
+            || self.last_header_locale != Some(lang.current());
+        if header_changed {
             self.last_header_sort = engine.config.sort;
             self.last_header_locale = Some(lang.current());
             self.sync_headers(ctx.window, &ctx.theme, lang, engine.config.sort, false);
@@ -1090,6 +1295,9 @@ impl TableViewDom {
             let _ = ctx
                 .window
                 .set_layout_style(self.hover_drag_handle, hover_drag_handle_layout(eff_row_h));
+            let _ = ctx
+                .window
+                .set_layout_style(self.drag_source_scrim, overlay_bar_layout(eff_row_h));
             self.last_chart_sig = 0;
         }
 
@@ -1101,10 +1309,43 @@ impl TableViewDom {
         }
         let max_scroll = (self.total_content_h - vp_h).max(0.0);
         let scroll_px = clamp_f32(opts.scroll_px, 0.0, max_scroll);
-        {
+        let (is_empty, hover_dirty_fast) = {
             let mut st = self.shared.borrow_mut();
+            st.viewport_w = vp_w;
+            st.viewport_h = vp_h;
             st.scroll_px = scroll_px;
             st.max_scroll_px = max_scroll;
+            let h_dirty = st.hover_dirty
+                || (st.hovered_row_idx.is_some()
+                    && (self.last_hover_scroll_px - scroll_px).abs() > 0.1)
+                || (st.hovered_row_idx.is_none()
+                    && (self.hover_visible || self.drag_handle_visible));
+            (st.layout_rows.is_empty(), h_dirty)
+        };
+
+        let scheme = ctx.theme.config.market_scheme;
+        let offset_secs = opts.offset.whole_seconds();
+        if !rebuilt_layout
+            && !dpr_changed
+            && !header_changed
+            && !is_empty
+            && !self.empty_visible
+            && self.all_slots_wide_synced
+            && self.last_data_ver == engine.data_version()
+            && self.last_sync_locale == Some(lang.current())
+            && self.last_sync_scheme == Some(scheme)
+            && self.last_sync_offset == Some(offset_secs)
+            && (self.last_sync_vp_h - vp_h).abs() <= 0.5
+            && (self.last_sync_scroll_px - scroll_px).abs() <= 0.01
+            && prev_tier_before_sync.shows_column(TableColumn::Sparkline)
+                == next_tier.shows_column(TableColumn::Sparkline)
+            && !flash.has_active(opts.now_s, opts.reduce_motion)
+            && !self.any_row_flash
+            && opts.dragging.is_none()
+            && !self.drag_indicator_visible
+            && !hover_dirty_fast
+        {
+            return;
         }
 
         if rebuilt_layout || dpr_changed {
@@ -1113,7 +1354,6 @@ impl TableViewDom {
             }
         }
 
-        let is_empty = self.shared.borrow().layout_rows.is_empty();
         if is_empty {
             let msg = lang.text("widget.market_indices.empty_no_matches");
             if !self.empty_visible || self.last_empty_text != msg {
@@ -1165,7 +1405,11 @@ impl TableViewDom {
                 self.width_tier,
                 eff_row_h,
             );
-            self.live.borrow_mut().row_cell_nodes.push(slot.cells);
+            {
+                let mut live = self.live.borrow_mut();
+                live.row_cell_nodes.push(slot.cells);
+                live.row_item_visible.push(true);
+            }
             self.row_slots.push(slot);
         }
 
@@ -1215,7 +1459,6 @@ impl TableViewDom {
         }
 
         let is_zh = lang.current() == Locale::ZhCn;
-        let scheme = ctx.theme.config.market_scheme;
         let scheme_u8: u8 = match scheme {
             MarketColorScheme::International => 0,
             MarketColorScheme::Asia => 1,
@@ -1234,6 +1477,8 @@ impl TableViewDom {
             && !dpr_changed
             && slot_rect.size.width.0 > 1.0
             && slot_rect.size.height.0 > 1.0;
+        let mut all_wide_synced = true;
+        let mut any_row_flash = false;
         let snapshot_len = self.rows_snapshot_scratch.len();
         for slot_idx in 0..snapshot_len {
             let r = self.rows_snapshot_scratch[slot_idx];
@@ -1285,6 +1530,21 @@ impl TableViewDom {
                             is_zh,
                         },
                     );
+                    if (slot.quote_synced_cols
+                        & (QUOTE_COL_CORE
+                            | QUOTE_COL_CHANGE
+                            | QUOTE_COL_HL
+                            | QUOTE_COL_RANGE
+                            | QUOTE_COL_UPDATED))
+                        != (QUOTE_COL_CORE
+                            | QUOTE_COL_CHANGE
+                            | QUOTE_COL_HL
+                            | QUOTE_COL_RANGE
+                            | QUOTE_COL_UPDATED)
+                    {
+                        all_wide_synced = false;
+                    }
+                    any_row_flash |= slot.flash_active;
                     if show_spark && let Some((span_local_y, span_h)) = item_span {
                         let spark_x = (SPARK_COL_W_PX - SPARK_DRAW_W_PX) * 0.5;
                         let spark_w = SPARK_DRAW_W_PX;
@@ -1309,6 +1569,14 @@ impl TableViewDom {
 
         for slot in &mut self.row_slots[snapshot_len..] {
             hide_row_slot(ctx.window, slot);
+        }
+
+        {
+            let mut live = self.live.borrow_mut();
+            live.row_item_visible.resize(self.row_slots.len(), false);
+            for (idx, slot) in self.row_slots.iter().enumerate() {
+                live.row_item_visible[idx] = slot.slot_kind == SlotKind::Item;
+            }
         }
 
         if self.spark_slots_scratch.is_empty() {
@@ -1361,12 +1629,28 @@ impl TableViewDom {
                 .sync(ctx.window, vp_h, self.total_content_h, scroll_px);
         }
 
-        if opts.dragging.is_some() || self.drag_indicator_visible {
+        if opts.dragging.is_some() || self.drag_indicator_visible || self.drag_scrim_visible {
+            let live_tgt = self.shared.borrow().drag_info.map(|info| info.last_target);
             let drag_tuple = opts.dragging.map(|(topic, band_idx, src_pos, tgt_pos)| {
-                (topic, band_idx, src_pos, tgt_pos, scroll_px)
+                (
+                    topic,
+                    band_idx,
+                    src_pos,
+                    live_tgt.unwrap_or(tgt_pos),
+                    scroll_px,
+                )
             });
             self.sync_drag_indicator(ctx.window, Some(engine), drag_tuple);
         }
+
+        self.last_data_ver = engine.data_version();
+        self.last_sync_locale = Some(lang.current());
+        self.last_sync_scheme = Some(scheme);
+        self.last_sync_offset = Some(offset_secs);
+        self.last_sync_vp_h = vp_h;
+        self.last_sync_scroll_px = scroll_px;
+        self.all_slots_wide_synced = all_wide_synced;
+        self.any_row_flash = any_row_flash;
     }
 
     pub fn sync_headers(
@@ -1448,6 +1732,10 @@ impl TableViewDom {
             VisualStyle::default().with_background(p.accent.with_opacity(HOVER_EDGE_OPACITY)),
         );
         let _ = ctx.window.set_visual_style(
+            self.drag_source_scrim,
+            VisualStyle::default().with_background(p.scrim),
+        );
+        let _ = ctx.window.set_visual_style(
             self.drag_indicator,
             VisualStyle::default().with_background(p.accent),
         );
@@ -1508,7 +1796,7 @@ impl TableViewDom {
             slot.last_quote_ver = u64::MAX;
             slot.last_scheme = None;
             slot.last_offset_secs = i32::MIN;
-            slot.last_tier_quote = None;
+            slot.quote_synced_cols = 0;
             slot.last_span_h = -1.0;
         }
         self.last_chart_sig = 0;
@@ -1517,6 +1805,9 @@ impl TableViewDom {
         self.last_sb_scroll_px = -1.0;
         self.last_header_sort = engine.config.sort;
         self.last_header_locale = Some(lang.current());
+        self.last_sync_locale = None;
+        self.last_sync_scheme = None;
+        self.all_slots_wide_synced = false;
         self.shared.borrow_mut().hover_dirty = true;
     }
 
@@ -1527,10 +1818,10 @@ impl TableViewDom {
         st.layout_rows.clear();
         st.can_drag_bands.clear();
         st.hover_dirty = true;
-        self.item_y_positions.clear();
+        st.item_y_positions.clear();
 
         let proj = engine.projection();
-        self.item_y_positions.resize(proj.visible_items.len(), 0.0);
+        st.item_y_positions.resize(proj.visible_items.len(), 0.0);
 
         let can_reorder_global = engine.config.sort.is_none() && !engine.has_active_filter();
         for band in &proj.bands {
@@ -1559,7 +1850,7 @@ impl TableViewDom {
                     band_idx,
                     visible_pos,
                 } => {
-                    if let Some(slot) = self.item_y_positions.get_mut(visible_pos) {
+                    if let Some(slot) = st.item_y_positions.get_mut(visible_pos) {
                         *slot = y;
                     }
                     st.layout_rows
@@ -1577,10 +1868,23 @@ impl TableViewDom {
         theme: &Theme,
         allow_visual_rect: bool,
     ) {
-        let (hovered_row, scroll_px, eff_row_h) = {
+        let (hovered_row, scroll_px, eff_row_h, active_drag) = {
             let st = self.shared.borrow();
-            (st.hovered_row_idx, st.scroll_px, st.eff_row_h)
+            (
+                st.hovered_row_idx,
+                st.scroll_px,
+                st.eff_row_h,
+                st.active_drag,
+            )
         };
+        if active_drag {
+            if self.hover_visible {
+                self.hover_visible = false;
+                window.set_motion_scalar(self.hover_veil, PropertyKind::Opacity, 0.0);
+                window.set_motion_scalar(self.hover_edge, PropertyKind::Opacity, 0.0);
+            }
+            return;
+        }
         let Some(row_idx) = hovered_row else {
             self.hide_hover_overlays(window);
             return;
@@ -1739,10 +2043,41 @@ fn resolve_row_at_y(st: &TableSharedInteraction, rel_y: f32) -> Option<usize> {
     }
 }
 
+fn target_vis_pos_in_band(
+    item_y_positions: &[f32],
+    engine: &MarketIndicesEngine,
+    band_idx: usize,
+    scroll_px: f32,
+    point: LogicalPoint,
+    slot_rect: LogicalRect,
+    eff_row_h: f32,
+) -> Option<usize> {
+    let band = engine.projection().bands.get(band_idx)?;
+    let end = band.end.min(item_y_positions.len());
+    if band.start >= end {
+        return None;
+    }
+    let rel_y = point.y.0 - slot_rect.origin.y.0 + scroll_px;
+    let half_row = eff_row_h * 0.5;
+    let slice = &item_y_positions[band.start..end];
+    let idx = slice.partition_point(|&row_y| row_y + half_row < rel_y);
+    let best_local = if idx == 0 {
+        0
+    } else if idx >= slice.len() {
+        slice.len() - 1
+    } else {
+        let d_prev = (rel_y - (slice[idx - 1] + half_row)).abs();
+        let d_curr = (rel_y - (slice[idx] + half_row)).abs();
+        if d_prev <= d_curr { idx - 1 } else { idx }
+    };
+    Some(band.start + best_local)
+}
+
 fn wire_table_events(
     ctx: &mut UiContext<'_>,
     table_slot: NodeId,
     hover_drag_handle: NodeId,
+    drag_indicator: NodeId,
     shared: Rc<RefCell<TableSharedInteraction>>,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
@@ -1794,9 +2129,56 @@ fn wire_table_events(
                 RoutedEvent::PointerMove { position, .. } => {
                     let mut st = sh.borrow_mut();
                     if st.active_drag {
+                        if let Some(mut info) = st.drag_info {
+                            let end = info.band_end.min(st.item_y_positions.len());
+                            if info.band_start < end {
+                                let rel_y = position.y.0 - info.slot_origin_y + st.scroll_px;
+                                let half_row = st.eff_row_h * 0.5;
+                                let slice = &st.item_y_positions[info.band_start..end];
+                                let idx = slice.partition_point(|&row_y| row_y + half_row < rel_y);
+                                let best_local = if idx == 0 {
+                                    0
+                                } else if idx >= slice.len() {
+                                    slice.len() - 1
+                                } else {
+                                    let d_prev = (rel_y - (slice[idx - 1] + half_row)).abs();
+                                    let d_curr = (rel_y - (slice[idx] + half_row)).abs();
+                                    if d_prev <= d_curr { idx - 1 } else { idx }
+                                };
+                                let target_vis_pos = info.band_start + best_local;
+                                let target_y = st.item_y_positions[target_vis_pos];
+                                let insert_after = target_vis_pos > info.source_vis_pos;
+                                let line_y = if insert_after {
+                                    target_y + st.eff_row_h
+                                        - st.scroll_px
+                                        - DRAG_INDICATOR_H_PX * 0.5
+                                } else {
+                                    target_y - st.scroll_px - DRAG_INDICATOR_H_PX * 0.5
+                                };
+                                let clamped_y = clamp_f32(
+                                    line_y,
+                                    0.0,
+                                    (st.viewport_h - DRAG_INDICATOR_H_PX).max(0.0),
+                                );
+                                let next_rect = [
+                                    info.slot_origin_x,
+                                    info.slot_origin_y + clamped_y,
+                                    st.viewport_w.max(1.0),
+                                    DRAG_INDICATOR_H_PX,
+                                ];
+                                if info.last_rect != next_rect {
+                                    info.last_rect = next_rect;
+                                    info.last_target = target_vis_pos;
+                                    st.drag_info = Some(info);
+                                    drop(st);
+                                    win.set_motion_rect(drag_indicator, next_rect);
+                                }
+                                return Propagation::Stop;
+                            }
+                        }
                         drop(st);
                         push_action(&a, &d, ViewAction::MoveDrag(position));
-                        return Propagation::Continue;
+                        return Propagation::Stop;
                     }
                     let rect = win.node_screen_rect(table_slot);
                     let rel_y = position.y.0 - rect.origin.y.0;
@@ -1886,6 +2268,7 @@ fn wire_table_events(
                     let mut st = sh.borrow_mut();
                     if st.active_drag {
                         st.active_drag = false;
+                        st.drag_info = None;
                         st.pending_click = None;
                         st.dragging_flag.set(false);
                         drop(st);
@@ -1927,6 +2310,7 @@ fn wire_table_events(
                     let mut st = sh.borrow_mut();
                     let was_dragging = st.active_drag;
                     st.active_drag = false;
+                    st.drag_info = None;
                     st.pending_click = None;
                     st.dragging_flag.set(false);
                     drop(st);
@@ -2493,7 +2877,7 @@ fn mount_row_slot(
         slot_kind: SlotKind::Item,
         bound_topic: None,
         last_tier: Some(tier),
-        last_tier_quote: None,
+        quote_synced_cols: 0,
         last_cat_collapsed: None,
         last_cat_title: SmolStr::new_static(""),
         last_cat_count: usize::MAX,
@@ -2523,7 +2907,6 @@ fn mount_row_slot(
         last_scheme: None,
         last_offset_secs: i32::MIN,
         last_is_zh: false,
-        last_source_dimmed: false,
         last_eff_h: eff_row_h,
         last_flash_y: -1.0,
         last_span_local_y: 0.0,
@@ -2595,10 +2978,6 @@ fn sync_cat_slot(
                     0.0,
                 );
             }
-            if slot.last_source_dimmed {
-                slot.last_source_dimmed = false;
-                window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 1.0);
-            }
         }
     }
 
@@ -2615,22 +2994,20 @@ fn sync_cat_slot(
             .update_node(window, slot.cat_chevron, p.text_muted);
     }
 
-    let title = engine
-        .category(category)
-        .map(|c| {
-            if lang.current() == Locale::ZhCn && !c.name.zh.is_empty() {
-                c.name.zh.clone()
-            } else {
-                c.name.en.clone()
-            }
-        })
-        .unwrap_or_default();
-    if slot.last_cat_title != title || slot.last_cat_count != count {
-        slot.last_cat_title = title.clone();
+    let title = engine.category(category).map_or("", |c| {
+        if lang.current() == Locale::ZhCn && !c.name.zh.is_empty() {
+            c.name.zh.as_str()
+        } else {
+            c.name.en.as_str()
+        }
+    });
+    if slot.last_cat_title.as_str() != title || slot.last_cat_count != count {
+        let title_smol = SmolStr::new(title);
+        slot.last_cat_title = title_smol.clone();
         slot.last_cat_count = count;
         window.set_text_content(
             slot.cat_title_lbl,
-            TextContent::styled(title.clone(), cat_title_style(theme, p.text_secondary)),
+            TextContent::styled(title_smol, cat_title_style(theme, p.text_secondary)),
         );
         let cnt_txt = format_smolstr!("({count})");
         window.set_text_content(
@@ -2687,8 +3064,12 @@ fn sync_item_slot(
         }
     }
     if slot.last_tier != Some(tier) {
+        let prev_tier = slot.last_tier;
         slot.last_tier = Some(tier);
         for col in TableColumn::ALL {
+            if prev_tier.is_some_and(|p| p.shows_column(col) == tier.shows_column(col)) {
+                continue;
+            }
             let _ = window.set_layout_style(slot.cells[col.index()], row_col_layout(col, tier));
         }
     }
@@ -2803,9 +3184,7 @@ fn sync_item_slot(
     let quote_ver = rec.quote.map_or(0, |q| q.version);
     let scheme = theme.config.market_scheme;
     let offset_secs = offset.whole_seconds();
-    let quote_tier_changed = slot.last_tier_quote != Some(tier);
     if rebind
-        || quote_tier_changed
         || slot.last_quote_ver != quote_ver
         || slot.last_scheme != Some(scheme)
         || slot.last_offset_secs != offset_secs
@@ -2813,53 +3192,82 @@ fn sync_item_slot(
         slot.last_quote_ver = quote_ver;
         slot.last_scheme = Some(scheme);
         slot.last_offset_secs = offset_secs;
-        slot.last_tier_quote = Some(tier);
+        slot.quote_synced_cols = 0;
+    }
 
+    let mut needed_cols = QUOTE_COL_CORE;
+    if tier.shows_column(TableColumn::Change) {
+        needed_cols |= QUOTE_COL_CHANGE;
+    }
+    if tier.shows_column(TableColumn::HighLow) {
+        needed_cols |= QUOTE_COL_HL;
+    }
+    if tier.shows_column(TableColumn::RangeBar) {
+        needed_cols |= QUOTE_COL_RANGE;
+    }
+    if tier.shows_column(TableColumn::UpdatedAt) {
+        needed_cols |= QUOTE_COL_UPDATED;
+    }
+    let missing_cols = needed_cols & !slot.quote_synced_cols;
+    if missing_cols != 0 {
+        slot.quote_synced_cols |= missing_cols;
         let dec = rec.clamped_decimals();
-        let (latest_txt, change_txt, pct_txt, price_col, delta_col, range_pos) =
-            if let Some(q) = rec.quote {
-                let p_col = match q.direction {
-                    MoveDirection::Up => p.market_up,
-                    MoveDirection::Down => p.market_down,
-                    MoveDirection::Flat => p.text_primary,
-                };
-                let d_col = match q.direction {
-                    MoveDirection::Up => p.market_up,
-                    MoveDirection::Down => p.market_down,
-                    MoveDirection::Flat => p.text_secondary,
-                };
+        let (price_col, delta_col) = if let Some(q) = rec.quote {
+            let p_col = match q.direction {
+                MoveDirection::Up => p.market_up,
+                MoveDirection::Down => p.market_down,
+                MoveDirection::Flat => p.text_primary,
+            };
+            let d_col = match q.direction {
+                MoveDirection::Up => p.market_up,
+                MoveDirection::Down => p.market_down,
+                MoveDirection::Flat => p.text_secondary,
+            };
+            (p_col, d_col)
+        } else {
+            (p.text_muted, p.text_muted)
+        };
+
+        if (missing_cols & QUOTE_COL_CORE) != 0 {
+            let (latest_txt, pct_txt) = if let Some(q) = rec.quote {
                 (
                     format_price(q.last_price, dec, rec.asset_class),
-                    format_signed_change(q.delta, dec, rec.asset_class),
                     format_change_pct(q.change_pct),
-                    p_col,
-                    d_col,
-                    q.range_pos.filter(|v| v.is_finite()),
                 )
             } else {
-                (
-                    SmolStr::new_static("--"),
-                    SmolStr::new_static("--"),
-                    SmolStr::new_static("--"),
-                    p.text_muted,
-                    p.text_muted,
-                    None,
-                )
+                (SmolStr::new_static("--"), SmolStr::new_static("--"))
             };
+            if slot.last_price_color != Some(price_col) {
+                slot.last_latest = latest_txt.clone();
+                slot.last_price_color = Some(price_col);
+                window.set_text_content_paint_only(
+                    slot.latest_lbl,
+                    TextContent::styled(latest_txt, numeric_cell_style(theme, price_col)),
+                );
+            } else if slot.last_latest != latest_txt {
+                slot.last_latest = latest_txt.clone();
+                window.set_text_paint_only(slot.latest_lbl, latest_txt);
+            }
 
-        if slot.last_price_color != Some(price_col) {
-            slot.last_latest = latest_txt.clone();
-            slot.last_price_color = Some(price_col);
-            window.set_text_content_paint_only(
-                slot.latest_lbl,
-                TextContent::styled(latest_txt, numeric_cell_style(theme, price_col)),
-            );
-        } else if slot.last_latest != latest_txt {
-            slot.last_latest = latest_txt.clone();
-            window.set_text_paint_only(slot.latest_lbl, latest_txt);
+            if slot.last_pct_color != Some(delta_col) {
+                slot.last_pct = pct_txt.clone();
+                slot.last_pct_color = Some(delta_col);
+                window.set_text_content_paint_only(
+                    slot.pct_lbl,
+                    TextContent::styled(pct_txt, numeric_cell_style(theme, delta_col)),
+                );
+            } else if slot.last_pct != pct_txt {
+                slot.last_pct = pct_txt.clone();
+                window.set_text_paint_only(slot.pct_lbl, pct_txt);
+            }
         }
 
-        if tier.shows_column(TableColumn::Change) {
+        if (missing_cols & QUOTE_COL_CHANGE) != 0 {
+            let change_txt = if let Some(q) = rec.quote {
+                format_signed_change(q.delta, dec, rec.asset_class)
+            } else {
+                SmolStr::new_static("--")
+            };
             if slot.last_change_color != Some(delta_col) {
                 slot.last_change = change_txt.clone();
                 slot.last_change_color = Some(delta_col);
@@ -2873,19 +3281,7 @@ fn sync_item_slot(
             }
         }
 
-        if slot.last_pct_color != Some(delta_col) {
-            slot.last_pct = pct_txt.clone();
-            slot.last_pct_color = Some(delta_col);
-            window.set_text_content_paint_only(
-                slot.pct_lbl,
-                TextContent::styled(pct_txt, numeric_cell_style(theme, delta_col)),
-            );
-        } else if slot.last_pct != pct_txt {
-            slot.last_pct = pct_txt.clone();
-            window.set_text_paint_only(slot.pct_lbl, pct_txt);
-        }
-
-        if tier.shows_column(TableColumn::HighLow) {
+        if (missing_cols & QUOTE_COL_HL) != 0 {
             let hl_colors = (p.text_secondary, p.text_muted);
             if let Some(q) = rec.quote {
                 let hl_key = (
@@ -2961,7 +3357,10 @@ fn sync_item_slot(
             }
         }
 
-        if tier.shows_column(TableColumn::RangeBar) {
+        if (missing_cols & QUOTE_COL_RANGE) != 0 {
+            let range_pos = rec
+                .quote
+                .and_then(|q| q.range_pos.filter(|v| v.is_finite()));
             if let Some(pos) = range_pos {
                 if slot.last_range_na != Some(false) {
                     slot.last_range_na = Some(false);
@@ -3008,7 +3407,7 @@ fn sync_item_slot(
             }
         }
 
-        if tier.shows_column(TableColumn::UpdatedAt) {
+        if (missing_cols & QUOTE_COL_UPDATED) != 0 {
             if let Some(q) = rec.quote {
                 let ts_key = (q.timestamp_ms.div_euclid(1000), offset_secs);
                 if slot.last_ts_key != Some(ts_key) || slot.last_updated_color != Some(p.text_muted)
@@ -3061,11 +3460,9 @@ fn hide_row_slot(window: &mut Window, slot: &mut TableRowSlot) {
     if slot.slot_kind != SlotKind::Hidden {
         slot.slot_kind = SlotKind::Hidden;
         slot.flash_active = false;
-        slot.last_source_dimmed = false;
         let _ = window.set_layout_style(slot.row_node, LayoutStyle::default().display_none());
         window.set_a11y_hidden(slot.row_node, true);
         window.cancel_node_animations(slot.flash_bar);
-        window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 1.0);
         window.animate_color(
             Some(slot.flash_bar),
             PropertyKind::Fill,

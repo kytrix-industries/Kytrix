@@ -12,9 +12,9 @@ use kytrix_model::{
         MarketSessionKind, SessionWindow, WeeklySchedule,
     },
     domains::{
-        LocalizedLabel, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
-        MarketIndicesCatalog,
+        AsciiCode8, AsciiCode16, FiniteF64, LocalizedLabel, MarketIndexAssetClass,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexIntradayPoint,
+        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog,
     },
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MarketCalendarSource},
@@ -66,6 +66,10 @@ const BASE_MS: i64 = 1_778_682_600_000;
 
 fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms).expect("valid unix millis")
+}
+
+fn fin(v: f64) -> FiniteF64 {
+    FiniteF64::new(v).expect("finite f64")
 }
 
 fn entitled_session(limit: u32) -> SessionEntitlements {
@@ -121,8 +125,8 @@ fn build_catalog(count: usize) -> MarketIndicesCatalog {
             } else {
                 2
             },
-            market_id: Some(SmolStr::new_static(mic)),
-            currency: Some(SmolStr::new_static("USD")),
+            market_id: Some(AsciiCode16::new_static(mic)),
+            currency: Some(AsciiCode8::new_static("USD")),
             featured: i < 8 || i % 16 == 0,
         });
     }
@@ -201,12 +205,12 @@ fn make_quote(code: &str, idx: usize, seq: i64) -> MarketIndexQuote {
     let last = base * (1.0 + delta_pct * 0.01);
     MarketIndexQuote {
         code: SmolStr::new(code),
-        last_price: last,
-        open_price: base,
-        high_price: last.max(base) + 5.0,
-        low_price: last.min(base) - 5.0,
-        prev_close_price: base,
-        change_pct: delta_pct,
+        last_price: fin(last),
+        open_price: fin(base),
+        high_price: fin(last.max(base) + 5.0),
+        low_price: fin(last.min(base) - 5.0),
+        prev_close_price: fin(base),
+        change_pct: fin(delta_pct),
         is_trading: true,
         timestamp_ms: ts(BASE_MS + seq * 16),
     }
@@ -219,7 +223,7 @@ fn make_240_points(base: f64, delta_pct: f64) -> Vec<MarketIndexIntradayPoint> {
             let wave = (i as f64 * 0.2).sin() * 0.002;
             MarketIndexIntradayPoint {
                 timestamp_ms: ts(BASE_MS - (240 - i as i64) * 60_000),
-                price: base * (1.0 + (delta_pct * 0.01) * frac + wave),
+                price: fin(base * (1.0 + (delta_pct * 0.01) * frac + wave)),
             }
         })
         .collect()
@@ -360,7 +364,7 @@ fn main() {
         hub_boot.publish_market_index_quote(make_quote(&d.code, i, 1));
         hub_boot.publish_market_index_intraday(MarketIndexIntradaySeries {
             code: d.code.clone(),
-            prev_close_price: base,
+            prev_close_price: fin(base),
             is_previous_session: false,
             points: make_240_points(base, pct),
         });
@@ -444,7 +448,7 @@ fn main() {
             let now_s = seq as f64 * 0.016;
             for q in &quotes_256 {
                 let mut next = q.clone();
-                next.last_price += (seq % 3) as f64 * 0.1;
+                next.last_price = fin(next.last_price.get() + (seq % 3) as f64 * 0.1);
                 next.timestamp_ms = ts(BASE_MS + seq * 16);
                 let _ = engine.ingest_quote(next, now_s, false, &mut flash);
             }
@@ -479,7 +483,7 @@ fn main() {
         let _ = spark_engine.set_catalog(catalog_256.clone());
         let _ = spark_engine.ingest_intraday(MarketIndexIntradaySeries {
             code: SmolStr::new_static("IDX0000"),
-            prev_close_price: 1000.0,
+            prev_close_price: fin(1000.0),
             is_previous_session: false,
             points: make_240_points(1000.0, 2.5),
         });

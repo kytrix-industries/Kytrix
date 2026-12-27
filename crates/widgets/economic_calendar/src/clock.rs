@@ -124,14 +124,13 @@ pub fn calendar_weekday(date: CalendarDate) -> Option<Weekday> {
 }
 
 pub fn event_utc_ms(date: CalendarDate, seconds_of_day: Option<u32>) -> Option<i64> {
-    let time_date = calendar_date_to_time_date(date)?;
+    let epoch_days = date.to_epoch_days()?;
     let secs = match seconds_of_day {
         Some(s) if s < SECONDS_PER_DAY => i64::from(s),
         Some(_) => return None,
         None => 0,
     };
-    let midnight_s = time_date.midnight().assume_utc().unix_timestamp();
-    Some(midnight_s * 1_000 + secs * 1_000)
+    Some(epoch_days * MILLIS_PER_DAY + secs * 1_000)
 }
 
 pub fn local_date_and_hhmm(

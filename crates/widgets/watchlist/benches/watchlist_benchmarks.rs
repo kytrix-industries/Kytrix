@@ -4,9 +4,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use data_core::{decimal::Decimal, time::UnixMillis};
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
-    instrument::{
-        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
     market::Ticker,
     venue::{BINANCE_SPOT, CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute},
 };
@@ -58,18 +56,15 @@ fn make_catalog_and_engine(
         };
         let key = instrument.listing_key(route.clone());
         let native_symbol = format_smolstr!("SYM{i}USDT");
-        infos.push(ListingInfo {
-            key: key.clone(),
+        infos.push(ListingInfo::new(
+            key.clone(),
             instrument,
-            status: ListingStatus::Trading,
-            description: None,
             native_symbol,
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 3),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+            Decimal::new(1, 2),
+            Decimal::new(1, 3),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
         keys.push(key);
     }
     let snapshot = CatalogSnapshot::new(

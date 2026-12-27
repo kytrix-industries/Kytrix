@@ -10,47 +10,63 @@ use smol_str::SmolStr;
 
 use crate::{catalog::I18n, locale::Locale};
 
+#[derive(Debug)]
+struct TranslateInner {
+    catalog: Arc<I18n>,
+    active: AtomicU8,
+}
+
 #[derive(Clone, Debug)]
 pub struct Translate {
-    catalog: Arc<I18n>,
-    active: Arc<AtomicU8>,
+    inner: Arc<TranslateInner>,
 }
+
+const _: () = assert!(std::mem::size_of::<Translate>() == std::mem::size_of::<usize>());
 
 impl Translate {
     pub fn new(catalog: Arc<I18n>, initial: Locale) -> Self {
         Self {
-            catalog,
-            active: Arc::new(AtomicU8::new(initial as u8)),
+            inner: Arc::new(TranslateInner {
+                catalog,
+                active: AtomicU8::new(initial as u8),
+            }),
         }
     }
 
+    #[inline]
     pub fn locale(&self) -> Locale {
-        Locale::from_u8(self.active.load(Ordering::Acquire))
+        Locale::from_u8(self.inner.active.load(Ordering::Relaxed))
     }
 
+    #[inline]
     pub fn set_locale(&self, locale: Locale) -> bool {
-        let prev = self.active.swap(locale as u8, Ordering::AcqRel);
+        let prev = self.inner.active.swap(locale as u8, Ordering::Relaxed);
         prev != locale as u8
     }
 
+    #[inline]
     pub fn catalog(&self) -> &Arc<I18n> {
-        &self.catalog
+        &self.inner.catalog
     }
 
+    #[inline]
     pub fn try_text(&self, key: &str) -> Option<SmolStr> {
-        self.catalog.try_text(self.locale(), key)
+        self.inner.catalog.try_text(self.locale(), key)
     }
 
+    #[inline]
     pub fn text(&self, key: &str) -> SmolStr {
-        self.catalog.text(self.locale(), key)
+        self.inner.catalog.text(self.locale(), key)
     }
 
+    #[inline]
     pub fn try_format(&self, key: &str, args: &[(&str, &dyn fmt::Display)]) -> Option<SmolStr> {
-        self.catalog.try_format(self.locale(), key, args)
+        self.inner.catalog.try_format(self.locale(), key, args)
     }
 
+    #[inline]
     pub fn format(&self, key: &str, args: &[(&str, &dyn fmt::Display)]) -> SmolStr {
-        self.catalog.format(self.locale(), key, args)
+        self.inner.catalog.format(self.locale(), key, args)
     }
 }
 

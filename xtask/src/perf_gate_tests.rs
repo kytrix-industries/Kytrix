@@ -40,11 +40,26 @@ fn sample_report(profile: &str, metrics: Vec<PerfMetricSample>) -> PerfGateRepor
 }
 
 #[test]
-fn perf_gate_packages_includes_all_twenty_one_crates() {
+fn perf_gate_packages_includes_all_thirty_five_crates() {
     assert_eq!(
         PERF_GATE_PACKAGES,
         [
             "audio",
+            "config",
+            "i18n_locales",
+            "transport",
+            "data_core",
+            "kytrix_model",
+            "market_model",
+            "market_runtime",
+            "download",
+            "kytrix_client",
+            "venue_binance",
+            "venue_okx",
+            "venue_kalshi",
+            "venue_polymarket",
+            "venue_hyperliquid",
+            "venue_longbridge",
             "ui",
             "widget",
             "widget_candlestick",
@@ -64,7 +79,6 @@ fn perf_gate_packages_includes_all_twenty_one_crates() {
             "widget_prediction_market",
             "widget_x_feed",
             "kytrix",
-            "kytrix_client",
         ]
     );
 }

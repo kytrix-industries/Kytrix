@@ -278,13 +278,10 @@ fn parse_us_series(
 
 fn parse_cnn_indicator(ind: CnnIndicatorSeries) -> Result<CnnIndicatorData, FearAndGreedDataError> {
     let current_score_bps = validate_score_bps(ind.current_score_bps)?;
-    if ind.latest_value.is_some_and(|v| !v.is_finite()) {
-        return Err(FearAndGreedDataError::NonFiniteIndicator { kind: ind.kind });
-    }
     let mut history: Vec<CnnIndicatorPointData> = Vec::with_capacity(ind.history.len());
     let mut sorted = true;
     for pt in ind.history {
-        let parsed = parse_cnn_point(ind.kind, pt)?;
+        let parsed = parse_cnn_point(pt)?;
         if let Some(prev) = history.last()
             && parsed.date <= prev.date
         {
@@ -299,26 +296,20 @@ fn parse_cnn_indicator(ind: CnnIndicatorSeries) -> Result<CnnIndicatorData, Fear
     Ok(CnnIndicatorData {
         kind: ind.kind,
         current_score_bps,
-        latest_value: ind.latest_value,
+        latest_value: ind.latest_value.get(),
         history,
         updated_at_ms: ind.updated_at_ms.as_i64(),
     })
 }
 
-fn parse_cnn_point(
-    kind: CnnIndicatorKind,
-    pt: CnnIndicatorPoint,
-) -> Result<CnnIndicatorPointData, FearAndGreedDataError> {
+fn parse_cnn_point(pt: CnnIndicatorPoint) -> Result<CnnIndicatorPointData, FearAndGreedDataError> {
     if !pt.date.is_valid() {
         return Err(FearAndGreedDataError::InvalidDate { date: pt.date });
     }
-    if !pt.value.is_finite() || pt.reference.is_some_and(|v| !v.is_finite()) {
-        return Err(FearAndGreedDataError::NonFiniteIndicator { kind });
-    }
     Ok(CnnIndicatorPointData {
         date: pt.date,
-        value: pt.value,
-        reference: pt.reference,
+        value: pt.value.get(),
+        reference: pt.reference.get(),
     })
 }
 
@@ -353,8 +344,6 @@ pub enum FearAndGreedDataError {
     ScoreOutOfRange { value: u16 },
     #[error("the fear and greed snapshot carried an invalid calendar date")]
     InvalidDate { date: CalendarDate },
-    #[error("the fear and greed snapshot carried a non-finite indicator value")]
-    NonFiniteIndicator { kind: CnnIndicatorKind },
 }
 
 impl FearAndGreedDataError {
@@ -362,7 +351,6 @@ impl FearAndGreedDataError {
         match self {
             Self::ScoreOutOfRange { .. } => "score_out_of_range",
             Self::InvalidDate { .. } => "invalid_date",
-            Self::NonFiniteIndicator { .. } => "non_finite_indicator",
         }
     }
 
@@ -381,7 +369,6 @@ impl FearAndGreedDataError {
                     value = formatted
                 )
             }
-            Self::NonFiniteIndicator { .. } => lang.text("error.fear_and_greed.stream_unavailable"),
         }
     }
 }

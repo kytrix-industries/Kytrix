@@ -15,8 +15,7 @@ use data_core::{
 use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{
-        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-        QuantityKind,
+        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind,
     },
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
@@ -192,18 +191,15 @@ impl SpyMarketHub {
             capabilities: caps,
             has_catalog: true,
         };
-        let info = ListingInfo {
-            key: listing.clone(),
-            instrument: inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTCUSDT"),
-            price_tick: parse_decimal("0.1").unwrap(),
-            qty_step: parse_decimal("0.001").unwrap(),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        };
+        let info = ListingInfo::new(
+            listing.clone(),
+            inst,
+            SmolStr::new_static("BTCUSDT"),
+            parse_decimal("0.1").unwrap(),
+            parse_decimal("0.001").unwrap(),
+            QuantityKind::BaseUnits,
+            caps,
+        );
         inner.set_catalog(vec![scope], vec![info]);
         {
             let mut st = inner.state.write();
@@ -1853,20 +1849,17 @@ fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_co
         settle: SmolStr::new_static("USDT"),
     };
     let okx_eth = okx_inst.listing_key(okx_route.clone());
-    let okx_info = ListingInfo {
-        key: okx_eth.clone(),
-        instrument: okx_inst,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static("ETH-USDT-SWAP"),
-        price_tick: dec(0.01),
-        qty_step: dec(0.01),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY
+    let okx_info = ListingInfo::new(
+        okx_eth.clone(),
+        okx_inst,
+        SmolStr::new_static("ETH-USDT-SWAP"),
+        dec(0.01),
+        dec(0.01),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY
             .with(CapabilityId::OpenInterest)
             .with(CapabilityId::Candlesticks),
-    };
+    );
 
     let saved_snapshot = hub.inner.snapshot();
     let bin_scopes = saved_snapshot.scopes().to_vec();

@@ -1,3 +1,5 @@
+use std::{borrow::Cow, fmt};
+
 use data_core::{
     decimal::{Decimal, parse_decimal},
     time::UnixMillis,
@@ -12,7 +14,11 @@ use market_model::{
     },
     venue::{KALSHI_PREDICT, VenueId, VenueRoute},
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, Visitor},
+};
+use serde_json::value::RawValue;
 use smol_str::{SmolStr, format_smolstr};
 use transport::proxy::router::RouteKey;
 
@@ -92,7 +98,7 @@ pub fn parse_kalshi_timestamp_iso(raw: &str) -> Option<UnixMillis> {
     UnixMillis::new(ts.as_millisecond())
 }
 
-pub fn parse_kalshi_ts_auto(raw: i64) -> Option<UnixMillis> {
+pub const fn parse_kalshi_ts_auto(raw: i64) -> Option<UnixMillis> {
     if raw >= 1_000_000_000_000 {
         UnixMillis::new(raw)
     } else {
@@ -100,47 +106,150 @@ pub fn parse_kalshi_ts_auto(raw: i64) -> Option<UnixMillis> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum WireScalar {
-    Str(SmolStr),
-    Int(i64),
-    Float(f64),
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+pub fn f64_to_decimal(value: f64) -> Option<Decimal> {
+    if !value.is_finite() {
+        return None;
+    }
+    Decimal::try_from(value).ok()
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WireScalar(Option<Decimal>);
+
 impl WireScalar {
-    pub fn to_decimal(&self) -> Option<Decimal> {
-        match self {
-            Self::Str(raw) => parse_decimal(raw),
-            Self::Int(n) => Some(Decimal::from(*n)),
-            Self::Float(v) => v
-                .is_finite()
-                .then(|| parse_decimal(&format_smolstr!("{v}")))
-                .flatten(),
-        }
+    pub const fn from_decimal(value: Option<Decimal>) -> Self {
+        Self(value)
+    }
+
+    pub const fn from_i64(value: i64) -> Self {
+        Self(Some(Decimal::from_parts(
+            value.unsigned_abs() as u32,
+            (value.unsigned_abs() >> 32) as u32,
+            0,
+            value < 0,
+            0,
+        )))
+    }
+
+    pub fn from_f64(value: f64) -> Self {
+        Self(f64_to_decimal(value))
+    }
+
+    pub const fn to_decimal(self) -> Option<Decimal> {
+        self.0
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum WireTimestamp {
-    Str(SmolStr),
-    Int(i64),
+struct WireScalarVisitor;
+
+impl Visitor<'_> for WireScalarVisitor {
+    type Value = WireScalar;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a decimal string, integer, or finite float")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(WireScalar(parse_decimal(v)))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(WireScalar(Some(Decimal::from(v))))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(WireScalar(Some(Decimal::from(v))))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(WireScalar(f64_to_decimal(v)))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(WireScalar(None))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(WireScalar(None))
+    }
 }
 
+impl<'de> Deserialize<'de> for WireScalar {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WireScalarVisitor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WireTimestamp(Option<UnixMillis>);
+
 impl WireTimestamp {
-    pub fn to_unix_millis(&self) -> Option<UnixMillis> {
-        match self {
-            Self::Str(raw) => {
-                let trimmed = raw.trim();
-                if let Ok(num) = trimmed.parse::<i64>() {
-                    parse_kalshi_ts_auto(num)
-                } else {
-                    parse_kalshi_timestamp_iso(trimmed)
-                }
-            }
-            Self::Int(n) => parse_kalshi_ts_auto(*n),
-        }
+    pub const fn from_i64(value: i64) -> Self {
+        Self(parse_kalshi_ts_auto(value))
+    }
+
+    pub fn from_str_raw(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let ts = if let Ok(num) = trimmed.parse::<i64>() {
+            parse_kalshi_ts_auto(num)
+        } else {
+            parse_kalshi_timestamp_iso(trimmed)
+        };
+        Self(ts)
+    }
+
+    pub const fn to_unix_millis(self) -> Option<UnixMillis> {
+        self.0
+    }
+}
+
+struct WireTimestampVisitor;
+
+impl Visitor<'_> for WireTimestampVisitor {
+    type Value = WireTimestamp;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a unix timestamp or ISO-8601 timestamp string")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(WireTimestamp::from_str_raw(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(WireTimestamp::from_i64(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(WireTimestamp(
+            i64::try_from(v).ok().and_then(parse_kalshi_ts_auto),
+        ))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(WireTimestamp(None))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(WireTimestamp(None))
+    }
+}
+
+impl<'de> Deserialize<'de> for WireTimestamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WireTimestampVisitor)
     }
 }
 
@@ -158,20 +267,24 @@ pub fn normalize_market_status(
         }
     });
 
-    match status
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("open") | Some("active") => (true, PredictionMarketStatus::Open, None),
-        Some("closed") => (false, PredictionMarketStatus::Closed, None),
-        Some("settled") | Some("finalized") | Some("determined") => {
-            (false, PredictionMarketStatus::Resolved, normalized_result)
+    if let Some(trimmed) = status.map(str::trim) {
+        if trimmed.eq_ignore_ascii_case("open") || trimmed.eq_ignore_ascii_case("active") {
+            return (true, PredictionMarketStatus::Open, None);
         }
-        _ if normalized_result.is_some() => {
-            (false, PredictionMarketStatus::Resolved, normalized_result)
+        if trimmed.eq_ignore_ascii_case("closed") {
+            return (false, PredictionMarketStatus::Closed, None);
         }
-        _ => (true, PredictionMarketStatus::Open, None),
+        if trimmed.eq_ignore_ascii_case("settled")
+            || trimmed.eq_ignore_ascii_case("finalized")
+            || trimmed.eq_ignore_ascii_case("determined")
+        {
+            return (false, PredictionMarketStatus::Resolved, normalized_result);
+        }
+    }
+    if normalized_result.is_some() {
+        (false, PredictionMarketStatus::Resolved, normalized_result)
+    } else {
+        (true, PredictionMarketStatus::Open, None)
     }
 }
 
@@ -240,48 +353,87 @@ pub fn classify_category(raw: Option<&str>) -> PredictionCategory {
             label: SmolStr::new_static("Other"),
         };
     };
-    let lower = trimmed.to_ascii_lowercase();
     for cat in KALSHI_CATEGORIES {
-        if lower == cat.key || lower == cat.label.to_ascii_lowercase() {
+        if trimmed.eq_ignore_ascii_case(cat.key) || trimmed.eq_ignore_ascii_case(cat.label) {
             return PredictionCategory {
                 key: SmolStr::new_static(cat.key),
                 label: SmolStr::new_static(cat.label),
             };
         }
     }
-    if lower.contains("climate") || lower.contains("weather") {
+    if contains_ascii_ignore_case(trimmed, "climate")
+        || contains_ascii_ignore_case(trimmed, "weather")
+    {
         return PredictionCategory {
             key: SmolStr::new_static("climate"),
             label: SmolStr::new_static("Climate and Weather"),
         };
     }
-    if lower.contains("tech") || lower.contains("science") {
+    if contains_ascii_ignore_case(trimmed, "tech") || contains_ascii_ignore_case(trimmed, "science")
+    {
         return PredictionCategory {
             key: SmolStr::new_static("tech"),
             label: SmolStr::new_static("Tech and Science"),
         };
     }
-    if lower.contains("elect") || lower.contains("politic") {
+    if contains_ascii_ignore_case(trimmed, "elect")
+        || contains_ascii_ignore_case(trimmed, "politic")
+    {
         return PredictionCategory {
             key: SmolStr::new_static("politics"),
             label: SmolStr::new_static("Politics"),
         };
     }
-    if lower.contains("econ") {
+    if contains_ascii_ignore_case(trimmed, "econ") {
         return PredictionCategory {
             key: SmolStr::new_static("economics"),
             label: SmolStr::new_static("Economics"),
         };
     }
-    if lower.contains("financ") {
+    if contains_ascii_ignore_case(trimmed, "financ") {
         return PredictionCategory {
             key: SmolStr::new_static("financials"),
             label: SmolStr::new_static("Financials"),
         };
     }
     PredictionCategory {
-        key: SmolStr::new(lower),
+        key: SmolStr::new(trimmed.to_ascii_lowercase()),
         label: SmolStr::new(trimmed),
+    }
+}
+
+pub(crate) fn compute_yes_probability(
+    bid: Option<Decimal>,
+    ask: Option<Decimal>,
+    last: Option<Decimal>,
+) -> Option<Decimal> {
+    let valid_two_sided = match (bid, ask) {
+        (Some(b), Some(a))
+            if b > Decimal::ZERO && a > Decimal::ZERO && a < Decimal::ONE && b <= a =>
+        {
+            Some((b + a) / Decimal::TWO)
+        }
+        _ => None,
+    };
+    if let Some(mid) = valid_two_sided {
+        return Some(mid);
+    }
+    if let Some(l) = last {
+        return Some(l.clamp(Decimal::ZERO, Decimal::ONE));
+    }
+    match (bid, ask) {
+        (Some(b), Some(a))
+            if b >= Decimal::ZERO
+                && a > Decimal::ZERO
+                && a <= Decimal::ONE
+                && b <= a
+                && !(b == Decimal::ZERO && a == Decimal::ONE) =>
+        {
+            Some((b + a) / Decimal::TWO)
+        }
+        (Some(b), _) if b > Decimal::ZERO && b <= Decimal::ONE => Some(b),
+        (_, Some(a)) if a > Decimal::ZERO && a < Decimal::ONE => Some(a),
+        _ => None,
     }
 }
 
@@ -407,14 +559,8 @@ impl KalshiMarketDto {
     pub fn yes_probability(&self) -> Option<Decimal> {
         let bid = parse_dollars(self.yes_bid_dollars.as_deref(), self.yes_bid);
         let ask = parse_dollars(self.yes_ask_dollars.as_deref(), self.yes_ask);
-        let mid = match (bid, ask) {
-            (Some(b), Some(a)) if b > Decimal::ZERO || a < Decimal::ONE => {
-                Some((b + a) / Decimal::TWO)
-            }
-            _ => None,
-        };
         let last = parse_dollars(self.last_price_dollars.as_deref(), self.last_price);
-        mid.or(last).map(|p| p.clamp(Decimal::ZERO, Decimal::ONE))
+        compute_yes_probability(bid, ask, last)
     }
 
     pub fn tick_size_decimal(&self) -> Decimal {
@@ -488,11 +634,11 @@ pub fn map_event_card(route: &VenueRoute, raw: &KalshiEventDto) -> Option<Predic
         if let Some(v) = parse_fp(market.volume_fp.as_deref(), market.volume)
             .or_else(|| parse_fp(market.volume_24h_fp.as_deref(), market.volume_24h))
         {
-            total_vol += v;
+            total_vol = total_vol.saturating_add(v);
             has_vol = true;
         }
         if let Some(l) = parse_dollars(market.liquidity_dollars.as_deref(), market.liquidity) {
-            total_liq += l;
+            total_liq = total_liq.saturating_add(l);
             has_liq = true;
         }
         if let Some(t) = market.end_time() {
@@ -599,7 +745,14 @@ pub fn map_event_detail(
         .map(SmolStr::new)
         .unwrap_or_else(|| event_ref.event_id.clone());
 
-    let group_key = raw_event.event_ticker.clone();
+    let group_key = {
+        let trimmed = raw_event.event_ticker.trim();
+        if trimmed.is_empty() {
+            event_ref.event_id.clone()
+        } else {
+            SmolStr::new(trimmed)
+        }
+    };
     let group_label = title.clone();
 
     let mut total_vol = Decimal::ZERO;
@@ -611,7 +764,7 @@ pub fn map_event_detail(
     let mut max_end: Option<UnixMillis> = None;
 
     let mut markets = Vec::with_capacity(raw_markets.len());
-    for (idx, m) in raw_markets.iter().enumerate() {
+    for m in raw_markets {
         let ticker = m.ticker.trim();
         if ticker.is_empty() {
             continue;
@@ -657,7 +810,7 @@ pub fn map_event_detail(
             },
         ];
 
-        let (open, status, resolved_outcome) =
+        let (_, status, resolved_outcome) =
             normalize_market_status(m.status.as_deref(), m.result.as_deref());
         let volume = parse_fp(m.volume_fp.as_deref(), m.volume);
         let volume_24h = parse_fp(m.volume_24h_fp.as_deref(), m.volume_24h);
@@ -665,15 +818,15 @@ pub fn map_event_detail(
         let end_time = m.end_time();
 
         if let Some(v) = volume {
-            total_vol += v;
+            total_vol = total_vol.saturating_add(v);
             has_vol = true;
         }
         if let Some(v24) = volume_24h {
-            total_vol_24h += v24;
+            total_vol_24h = total_vol_24h.saturating_add(v24);
             has_vol_24h = true;
         }
         if let Some(l) = liquidity {
-            total_liq += l;
+            total_liq = total_liq.saturating_add(l);
             has_liq = true;
         }
         if let Some(t) = end_time {
@@ -698,15 +851,15 @@ pub fn map_event_detail(
             .map(SmolStr::new)
             .unwrap_or_else(|| SmolStr::new(ticker));
 
+        let is_headline = markets.is_empty();
         markets.push(PredictionMarket {
             market: market_ref,
             label: market_label,
             group_key: group_key.clone(),
             group_label: group_label.clone(),
-            open,
             status,
             resolved_outcome,
-            headline: idx == 0,
+            headline: is_headline,
             volume,
             volume_24h,
             liquidity,
@@ -780,15 +933,17 @@ impl KalshiCandlestickDto {
         let bid = self
             .yes_bid
             .as_ref()
-            .and_then(|b| parse_dollars(b.close_dollars.as_deref(), b.close));
+            .and_then(|b| parse_dollars(b.close_dollars.as_deref(), b.close))
+            .map(|d| d.clamp(Decimal::ZERO, Decimal::ONE));
         let ask = self
             .yes_ask
             .as_ref()
-            .and_then(|a| parse_dollars(a.close_dollars.as_deref(), a.close));
+            .and_then(|a| parse_dollars(a.close_dollars.as_deref(), a.close))
+            .map(|d| d.clamp(Decimal::ZERO, Decimal::ONE));
         match (bid, ask) {
-            (Some(b), Some(a)) => Some(((b + a) / Decimal::TWO).clamp(Decimal::ZERO, Decimal::ONE)),
-            (Some(b), None) => Some(b.clamp(Decimal::ZERO, Decimal::ONE)),
-            (None, Some(a)) => Some(a.clamp(Decimal::ZERO, Decimal::ONE)),
+            (Some(b), Some(a)) => Some((b + a) / Decimal::TWO),
+            (Some(b), None) => Some(b),
+            (None, Some(a)) => Some(a),
             (None, None) => None,
         }
     }
@@ -800,6 +955,20 @@ pub struct KalshiCandlesticksResponse {
     pub ticker: Option<SmolStr>,
     #[serde(default)]
     pub candlesticks: Vec<KalshiCandlestickDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KalshiMarketCandlesticksEntry {
+    #[serde(default)]
+    pub market_ticker: SmolStr,
+    #[serde(default)]
+    pub candlesticks: Vec<KalshiCandlestickDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KalshiBatchCandlesticksResponse {
+    #[serde(default)]
+    pub markets: Vec<KalshiMarketCandlesticksEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -866,21 +1035,63 @@ pub struct KalshiTradesResponse {
     pub cursor: Option<SmolStr>,
 }
 
-pub fn decode_trade_for_leg(
-    dto: &KalshiTradeDto,
+#[derive(Debug, Deserialize)]
+pub struct WsTradeMsg<'a> {
+    #[serde(borrow, default)]
+    pub trade_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    pub ticker: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    pub market_ticker: Option<Cow<'a, str>>,
+    #[serde(default)]
+    pub count: Option<i64>,
+    #[serde(borrow, default)]
+    pub count_fp: Option<Cow<'a, str>>,
+    #[serde(default)]
+    pub yes_price: Option<i64>,
+    #[serde(borrow, default)]
+    pub yes_price_dollars: Option<Cow<'a, str>>,
+    #[serde(default)]
+    pub no_price: Option<i64>,
+    #[serde(borrow, default)]
+    pub no_price_dollars: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    pub taker_side: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    pub created_time: Option<Cow<'a, str>>,
+    #[serde(default)]
+    pub ts: Option<WireTimestamp>,
+}
+
+struct TradeFields<'a> {
+    trade_id: Option<&'a str>,
+    count: Option<i64>,
+    count_fp: Option<&'a str>,
+    yes_price: Option<i64>,
+    yes_price_dollars: Option<&'a str>,
+    no_price: Option<i64>,
+    no_price_dollars: Option<&'a str>,
+    taker_side: Option<&'a str>,
+    created_time: Option<&'a str>,
+    ts: Option<WireTimestamp>,
+}
+
+fn decode_trade_fields(
+    fields: TradeFields<'_>,
     leg: &PredictionLegRef,
     side: KalshiLegSide,
 ) -> Option<PredictionTrade> {
-    let yes_price = parse_dollars(dto.yes_price_dollars.as_deref(), dto.yes_price);
-    let no_price = parse_dollars(dto.no_price_dollars.as_deref(), dto.no_price);
+    let yes_price = parse_dollars(fields.yes_price_dollars, fields.yes_price)
+        .map(|p| p.clamp(Decimal::ZERO, Decimal::ONE));
+    let no_price = parse_dollars(fields.no_price_dollars, fields.no_price)
+        .map(|p| p.clamp(Decimal::ZERO, Decimal::ONE));
     let price = match side {
         KalshiLegSide::Yes => yes_price.or_else(|| no_price.map(|p| Decimal::ONE - p)),
         KalshiLegSide::No => no_price.or_else(|| yes_price.map(|p| Decimal::ONE - p)),
-    }?
-    .clamp(Decimal::ZERO, Decimal::ONE);
+    }?;
 
-    let size = parse_fp(dto.count_fp.as_deref(), dto.count).filter(|q| *q > Decimal::ZERO)?;
-    let taker_is_yes = match dto.taker_side.as_deref().map(str::trim) {
+    let size = parse_fp(fields.count_fp, fields.count).filter(|q| *q > Decimal::ZERO)?;
+    let taker_is_yes = match fields.taker_side.map(str::trim) {
         Some(s) if s.eq_ignore_ascii_case("yes") => true,
         Some(s) if s.eq_ignore_ascii_case("no") => false,
         _ => return None,
@@ -889,18 +1100,12 @@ pub fn decode_trade_for_leg(
         (KalshiLegSide::Yes, true) | (KalshiLegSide::No, false) => TradeSide::Buy,
         (KalshiLegSide::Yes, false) | (KalshiLegSide::No, true) => TradeSide::Sell,
     };
-    let timestamp = dto
+    let timestamp = fields
         .ts
-        .as_ref()
         .and_then(WireTimestamp::to_unix_millis)
-        .or_else(|| {
-            dto.created_time
-                .as_deref()
-                .and_then(parse_kalshi_timestamp_iso)
-        })?;
-    let trade_id = dto
+        .or_else(|| fields.created_time.and_then(parse_kalshi_timestamp_iso))?;
+    let trade_id = fields
         .trade_id
-        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(SmolStr::new)
@@ -919,6 +1124,52 @@ pub fn decode_trade_for_leg(
         side: trade_side,
         timestamp,
     })
+}
+
+pub fn decode_trade_for_leg(
+    dto: &KalshiTradeDto,
+    leg: &PredictionLegRef,
+    side: KalshiLegSide,
+) -> Option<PredictionTrade> {
+    decode_trade_fields(
+        TradeFields {
+            trade_id: dto.trade_id.as_deref(),
+            count: dto.count,
+            count_fp: dto.count_fp.as_deref(),
+            yes_price: dto.yes_price,
+            yes_price_dollars: dto.yes_price_dollars.as_deref(),
+            no_price: dto.no_price,
+            no_price_dollars: dto.no_price_dollars.as_deref(),
+            taker_side: dto.taker_side.as_deref(),
+            created_time: dto.created_time.as_deref(),
+            ts: dto.ts,
+        },
+        leg,
+        side,
+    )
+}
+
+pub fn decode_ws_trade_for_leg(
+    dto: &WsTradeMsg<'_>,
+    leg: &PredictionLegRef,
+    side: KalshiLegSide,
+) -> Option<PredictionTrade> {
+    decode_trade_fields(
+        TradeFields {
+            trade_id: dto.trade_id.as_deref(),
+            count: dto.count,
+            count_fp: dto.count_fp.as_deref(),
+            yes_price: dto.yes_price,
+            yes_price_dollars: dto.yes_price_dollars.as_deref(),
+            no_price: dto.no_price,
+            no_price_dollars: dto.no_price_dollars.as_deref(),
+            taker_side: dto.taker_side.as_deref(),
+            created_time: dto.created_time.as_deref(),
+            ts: dto.ts,
+        },
+        leg,
+        side,
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -952,74 +1203,68 @@ pub struct WsUnsubscribeCommand<'a> {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct WsFrameEnvelope {
-    #[serde(default, rename = "type")]
-    pub frame_type: SmolStr,
+pub struct WsFrameEnvelope<'a> {
+    #[serde(borrow, default, rename = "type")]
+    pub frame_type: Cow<'a, str>,
     #[serde(default)]
     pub id: Option<u64>,
     #[serde(default)]
     pub sid: Option<u64>,
     #[serde(default)]
     pub seq: Option<u64>,
-    #[serde(default)]
-    pub msg: Option<serde_json::Value>,
+    #[serde(borrow, default)]
+    pub msg: Option<&'a RawValue>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct WsSubscribedMsg {
-    #[serde(default)]
-    pub channel: SmolStr,
+pub struct WsSubscribedMsg<'a> {
+    #[serde(borrow, default)]
+    pub channel: Cow<'a, str>,
     #[serde(default)]
     pub sid: u64,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct WsErrorMsg {
+pub struct WsErrorMsg<'a> {
     #[serde(default)]
     pub code: Option<i64>,
-    #[serde(default)]
-    pub msg: Option<SmolStr>,
+    #[serde(borrow, default)]
+    pub msg: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct WsTickerMsg {
-    #[serde(default)]
-    pub market_ticker: SmolStr,
+pub struct WsTickerMsg<'a> {
+    #[serde(borrow, default)]
+    pub market_ticker: Cow<'a, str>,
     #[serde(default)]
     pub price: Option<i64>,
-    #[serde(default)]
-    pub price_dollars: Option<SmolStr>,
+    #[serde(borrow, default)]
+    pub price_dollars: Option<Cow<'a, str>>,
     #[serde(default)]
     pub yes_bid: Option<i64>,
-    #[serde(default)]
-    pub yes_bid_dollars: Option<SmolStr>,
+    #[serde(borrow, default)]
+    pub yes_bid_dollars: Option<Cow<'a, str>>,
     #[serde(default)]
     pub yes_ask: Option<i64>,
-    #[serde(default)]
-    pub yes_ask_dollars: Option<SmolStr>,
+    #[serde(borrow, default)]
+    pub yes_ask_dollars: Option<Cow<'a, str>>,
     #[serde(default)]
     pub ts: Option<WireTimestamp>,
 }
 
-impl WsTickerMsg {
+impl WsTickerMsg<'_> {
     pub fn yes_probability(&self) -> Option<Decimal> {
         let price = parse_dollars(self.price_dollars.as_deref(), self.price);
         let bid = parse_dollars(self.yes_bid_dollars.as_deref(), self.yes_bid);
         let ask = parse_dollars(self.yes_ask_dollars.as_deref(), self.yes_ask);
-        let mid = match (bid, ask) {
-            (Some(b), Some(a)) if b > Decimal::ZERO || a < Decimal::ONE => {
-                Some((b + a) / Decimal::TWO)
-            }
-            _ => None,
-        };
-        mid.or(price).map(|p| p.clamp(Decimal::ZERO, Decimal::ONE))
+        compute_yes_probability(bid, ask, price)
     }
 }
 
 #[derive(Debug, Deserialize)]
-pub struct WsOrderbookSnapshotMsg {
-    #[serde(default)]
-    pub market_ticker: SmolStr,
+pub struct WsOrderbookSnapshotMsg<'a> {
+    #[serde(borrow, default)]
+    pub market_ticker: Cow<'a, str>,
     #[serde(default)]
     pub yes_dollars_fp: Vec<[WireScalar; 2]>,
     #[serde(default)]
@@ -1037,19 +1282,19 @@ pub struct WsOrderbookSnapshotMsg {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct WsOrderbookDeltaMsg {
-    #[serde(default)]
-    pub market_ticker: SmolStr,
+pub struct WsOrderbookDeltaMsg<'a> {
+    #[serde(borrow, default)]
+    pub market_ticker: Cow<'a, str>,
     #[serde(default)]
     pub price: Option<i64>,
-    #[serde(default)]
-    pub price_dollars: Option<SmolStr>,
+    #[serde(borrow, default)]
+    pub price_dollars: Option<Cow<'a, str>>,
     #[serde(default)]
     pub delta: Option<i64>,
-    #[serde(default)]
-    pub delta_fp: Option<SmolStr>,
-    #[serde(default)]
-    pub side: SmolStr,
+    #[serde(borrow, default)]
+    pub delta_fp: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    pub side: Cow<'a, str>,
     #[serde(default)]
     pub ts: Option<WireTimestamp>,
 }

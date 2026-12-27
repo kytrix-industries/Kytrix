@@ -13,8 +13,7 @@ use data_core::{
 use market_model::{
     error::MarketError,
     instrument::{
-        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-        QuantityKind,
+        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind,
     },
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
@@ -99,22 +98,19 @@ impl PerfTradeHub {
             capabilities: caps,
             has_catalog: true,
         };
-        let info = ListingInfo {
-            key: listing,
-            instrument: Instrument::Spot {
+        let info = ListingInfo::new(
+            listing,
+            Instrument::Spot {
                 base: SmolStr::new_static("BTC"),
                 quote: SmolStr::new_static("USDT"),
                 disambiguator: None,
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTCUSDT"),
-            price_tick: dec("0.01"),
-            qty_step: dec("0.001"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        };
+            SmolStr::new_static("BTCUSDT"),
+            dec("0.01"),
+            dec("0.001"),
+            QuantityKind::BaseUnits,
+            caps,
+        );
         inner.set_catalog(vec![scope], vec![info]);
         Self {
             inner,

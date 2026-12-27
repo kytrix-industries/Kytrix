@@ -481,8 +481,10 @@ dependencies = [
 name = "audio"
 version = "0.0.3"
 dependencies = [
+ "ahash",
  "arc-swap",
  "crossbeam-queue",
+ "fearless_simd",
  "log",
  "parking_lot 0.13.0",
  "platform_audio",
@@ -1256,7 +1258,6 @@ name = "data_core"
 version = "0.0.3"
 dependencies = [
  "bs58",
- "bytes",
  "const-hex",
  "proptest",
  "rust_decimal",
@@ -1397,18 +1398,14 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 name = "download"
 version = "0.0.3"
 dependencies = [
- "ahash",
  "bytes",
- "const-hex",
  "data_core",
  "http",
  "hyper",
  "hyper-util",
- "log",
  "parking_lot 0.13.0",
  "proptest",
  "semver",
- "serde",
  "serde_json",
  "sha2",
  "smol_str",
@@ -1417,7 +1414,6 @@ dependencies = [
  "tokio-util",
  "transport",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -2170,10 +2166,8 @@ dependencies = [
 name = "i18n"
 version = "0.0.3"
 dependencies = [
- "ahash",
  "proptest",
  "serde",
- "serde-saphyr",
  "serde_json",
  "smol_str",
  "thiserror",
@@ -2726,14 +2720,12 @@ name = "kytrix_client"
 version = "0.0.3"
 dependencies = [
  "ahash",
- "arc-swap",
  "base64 0.23.1",
  "bitcode",
  "bs58",
  "bytes",
  "config",
  "const-hex",
- "criterion",
  "data_core",
  "futures",
  "http",
@@ -2741,7 +2733,6 @@ dependencies = [
  "hyper-util",
  "jiff 0.2.42",
  "kytrix_model",
- "log",
  "p256",
  "parking_lot 0.13.0",
  "proptest",
@@ -2749,6 +2740,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "smallvec",
  "smol_str",
  "tempfile",
  "thiserror",
@@ -2903,6 +2895,7 @@ name = "market_model"
 version = "0.0.3"
 dependencies = [
  "ahash",
+ "arc-swap",
  "data_core",
  "parking_lot 0.13.0",
  "proptest",
@@ -2926,7 +2919,6 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
- "log",
  "market_model",
  "parking_lot 0.13.0",
  "proptest",
@@ -4410,7 +4402,6 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -4620,12 +4611,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4799,18 +4784,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "serde_urlencoded"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3491c14715ca2294c4d6a88f15e84739788c1d030eed8c110436aafdaa2f3fd"
-dependencies = [
- "form_urlencoded",
- "itoa",
- "ryu",
- "serde",
 ]
 
 [[package]]
@@ -5453,15 +5426,16 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
- "log",
  "parking_lot 0.13.0",
  "percent-encoding",
  "platform_proxy",
  "proptest",
+ "rand 0.10.3",
  "reqwest",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "sha1 0.11.0",
  "smol_str",
  "thiserror",
  "tokio",
@@ -5469,6 +5443,7 @@ dependencies = [
  "tokio-util",
  "url",
  "yawc",
+ "zeroize",
 ]
 
 [[package]]
@@ -5663,6 +5638,7 @@ name = "venue_binance"
 version = "0.0.3"
 dependencies = [
  "ahash",
+ "arc-swap",
  "bytes",
  "config",
  "data_core",
@@ -5672,7 +5648,6 @@ dependencies = [
  "hyper-util",
  "market_model",
  "market_runtime",
- "parking_lot 0.13.0",
  "proptest",
  "serde",
  "serde_json",
@@ -5689,6 +5664,7 @@ name = "venue_hyperliquid"
 version = "0.0.3"
 dependencies = [
  "ahash",
+ "arc-swap",
  "base64 0.23.1",
  "bytes",
  "config",
@@ -5748,6 +5724,7 @@ name = "venue_longbridge"
 version = "0.0.3"
 dependencies = [
  "ahash",
+ "arc-swap",
  "bytes",
  "config",
  "const-hex",
@@ -5769,6 +5746,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2",
+ "smallvec",
  "smol_str",
  "tokio",
  "tokio-util",
@@ -5783,6 +5761,7 @@ name = "venue_okx"
 version = "0.0.3"
 dependencies = [
  "ahash",
+ "arc-swap",
  "bytes",
  "config",
  "data_core",
@@ -5792,7 +5771,6 @@ dependencies = [
  "hyper-util",
  "market_model",
  "market_runtime",
- "parking_lot 0.13.0",
  "proptest",
  "serde",
  "serde_json",
@@ -6895,6 +6873,7 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "sha1 0.10.7",
+ "simdutf8",
  "thiserror",
  "tokio",
  "tokio-util",

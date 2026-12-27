@@ -483,7 +483,7 @@ async fn fetch_route_tickers(
         });
     }
 
-    let listings: Vec<ListingInfo> = snapshot.listings_for_route(&route).cloned().collect();
+    let listings: Vec<ListingInfo> = snapshot.listings_for_route(&route).to_vec();
     Ok(RouteTickerAnswer { listings, tickers })
 }
 
@@ -758,7 +758,7 @@ async fn fetch_route_perp_snapshots(
         });
     }
 
-    let listings: Vec<ListingInfo> = snapshot.listings_for_route(&route).cloned().collect();
+    let listings: Vec<ListingInfo> = snapshot.listings_for_route(&route).to_vec();
     Ok(RoutePerpAnswer {
         listings,
         snapshots,

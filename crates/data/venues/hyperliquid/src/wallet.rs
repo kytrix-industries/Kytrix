@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
+use arc_swap::ArcSwap;
 use data_core::{
-    address::EvmAddress,
-    decimal::{Decimal, parse_decimal},
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
     download::BoxFuture,
-    stream::{DataStream, StreamEvent, StreamState, data_stream_channel},
+    stream::{DataStream, PushOutcome, StreamProducer},
     time::UnixMillis,
 };
+use futures::future::try_join_all;
 use market_model::{
     error::MarketError,
     hyperliquid::{
@@ -21,31 +23,36 @@ use market_model::{
         HyperliquidUserFill, HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
     instrument::ListingKey,
-    market::PositionSide,
-    venue::{VenueId, VenueRoute},
+    market::{PositionSide, TradeSide},
+    venue::{HYPERLIQUID_CORE_PERP, VenueId, VenueRoute},
 };
-use market_runtime::adapter::{HyperliquidWalletAdapter, VenueContext};
+use market_runtime::{
+    adapter::{HyperliquidWalletAdapter, VenueContext},
+    ws_pool::WsMessageFilter,
+};
 use smol_str::{SmolStr, format_smolstr};
+use transport::ws::WsMessage;
 
 use crate::{
     adapter::HyperliquidAdapter,
     catalog::CatalogIndex,
     client::noop_gap,
     config::{
-        HYPERLIQUID_MAX_FAST_CTX_BYTES, HYPERLIQUID_MAX_FILLS_WINDOW_MS,
-        HYPERLIQUID_MAX_PAGINATED_BATCH, HYPERLIQUID_MAX_PAGINATION_PAGES,
-        HYPERLIQUID_PERP_DEX_PREFIX, ScopeKind, parse_route,
+        HYPERLIQUID_MAX_FAST_CTX_BYTES, HYPERLIQUID_MAX_FAST_CTX_COINS,
+        HYPERLIQUID_MAX_FILLS_WINDOW_MS, HYPERLIQUID_MAX_PAGINATED_BATCH,
+        HYPERLIQUID_MAX_PAGINATION_PAGES, HYPERLIQUID_PERP_DEX_PREFIX, ScopeKind, parse_route,
     },
     rate_limit::{WEIGHT_HEAVY, WEIGHT_LIGHT},
     wire::{
-        InfoTypeReq, InfoUserFillsByTimeReq, InfoUserFillsReq, InfoUserFundingReq,
-        InfoUserLedgerReq, InfoUserReq, PatchField, WireClearinghouseState, WireDecimal,
-        WireFundingLedgerEntry, WireHistoricalOrder, WireLedgerUpdate, WireLeverage,
+        FastAssetCtxDecoder, InfoTypeReq, InfoUserFillsByTimeReq, InfoUserFillsReq,
+        InfoUserFundingReq, InfoUserLedgerReq, InfoUserReq, PatchField, WireClearinghouseState,
+        WireDecimal, WireFundingLedgerEntry, WireHistoricalOrder, WireLedgerUpdate, WireLeverage,
         WireMarginSummary, WireOpenOrder, WirePortfolioEntry, WireSpotBalance,
         WireSpotClearinghouseState, WireSpotMeta, WireTwapSliceFill, WireUserFill, WireVaultEquity,
         WireWsFundingItem, WsAllDexsClearinghouseStateData, WsOpenOrdersData, WsOpenOrdersSub,
         WsSimpleSub, WsSpotStateData, WsUserFillsData, WsUserFundingsData, WsUserLedgerData,
-        WsUserSub, WsUserTwapSliceFillsData, decode_fast_asset_ctxs, decode_ws_channel,
+        WsUserSub, WsUserTwapSliceFillsData, decode_ws_channel, decode_ws_channel_borrowed_str,
+        matches_ws_channel, parse_opt_tx_hash, ws_filter_channel_and_user, ws_filter_open_orders,
     },
 };
 
@@ -56,13 +63,90 @@ struct CachedFastPrice {
 }
 
 struct FastCtxState {
-    catalog: std::sync::Arc<parking_lot::RwLock<crate::catalog::CatalogIndex>>,
+    catalog: Arc<ArcSwap<CatalogIndex>>,
     routes: Vec<VenueRoute>,
     cache: AHashMap<SmolStr, CachedFastPrice>,
+    decoder: FastAssetCtxDecoder,
+    dirty_all: bool,
 }
 
 fn clear_fast_ctx_cache(state: &mut FastCtxState) {
     state.cache.clear();
+    state.dirty_all = false;
+}
+
+type LedgerDedupKey = (
+    UnixMillis,
+    Option<EvmTxHash>,
+    SmolStr,
+    Option<SmolStr>,
+    Option<Decimal>,
+    Option<Decimal>,
+    Option<HyperliquidTransferDirection>,
+);
+
+struct OpenOrdersSubState {
+    catalog: Arc<ArcSwap<CatalogIndex>>,
+    allowed: Vec<VenueRoute>,
+    expected_dex: Option<SmolStr>,
+    addr: EvmAddress,
+}
+
+fn user_ws_filter(
+    channels: &'static [&'static str],
+    user_hex: SmolStr,
+    user_optional: bool,
+) -> WsMessageFilter {
+    Arc::new(move |msg: &WsMessage| match msg {
+        WsMessage::Text(text) => {
+            ws_filter_channel_and_user(text.as_str(), channels, user_hex.as_str(), user_optional)
+        }
+        _ => false,
+    })
+}
+
+fn handle_open_orders_frame(
+    text: &str,
+    st: &mut OpenOrdersSubState,
+    producer: &StreamProducer<HyperliquidWalletUpdate>,
+) {
+    let Some(data) = decode_ws_channel::<WsOpenOrdersData>(text, &["openOrders"]) else {
+        return;
+    };
+    if data
+        .user
+        .as_deref()
+        .is_some_and(|raw| !addresses_match(raw, st.addr))
+    {
+        return;
+    }
+    let frame_dex = data.dex.filter(|d| !d.is_empty());
+    if frame_dex.as_deref() != st.expected_dex.as_deref() {
+        return;
+    }
+    let catalog = st.catalog.load();
+    let mut orders = Vec::with_capacity(data.orders.len());
+    for item in &data.orders {
+        let Some(listing) = resolve_order_listing(
+            &catalog,
+            item.coin.as_str(),
+            frame_dex.as_deref(),
+            &st.allowed,
+        ) else {
+            continue;
+        };
+        if let Ok(order) = convert_open_order(listing, frame_dex.clone(), item) {
+            orders.push(order);
+        }
+    }
+    if data.is_snapshot || data.orders.is_empty() || !orders.is_empty() {
+        let _ = producer.try_push(HyperliquidWalletUpdate::OpenOrders {
+            address: st.addr,
+            dex: frame_dex,
+            is_snapshot: data.is_snapshot,
+            orders,
+        });
+    }
 }
 
 impl HyperliquidWalletAdapter for HyperliquidAdapter {
@@ -129,6 +213,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                     &cancel,
                 )
                 .await?;
+            let catalog = self.catalog().load();
             let allowed = [route];
             let (
                 margin_summary,
@@ -137,7 +222,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 withdrawable,
                 positions,
             ) = convert_clearinghouse_parts(&raw, dex.as_ref(), |coin| {
-                self.resolve_listing_for_coin(coin, &allowed)
+                resolve_dex_coin(&catalog, coin, dex.as_deref(), &allowed)
             });
             Ok(HyperliquidPerpetualState {
                 margin_summary,
@@ -208,39 +293,30 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let user = address.to_hex();
             let user_ref = user.as_str();
             let cancel_ref = &cancel;
-            let futs: Vec<
-                BoxFuture<
-                    '_,
-                    Result<(Option<SmolStr>, Vec<VenueRoute>, Vec<WireOpenOrder>), MarketError>,
-                >,
-            > = targets
-                .into_iter()
-                .map(|(dex, target_routes)| {
-                    Box::pin(async move {
-                        let raw: Vec<WireOpenOrder> = self
-                            .client()
-                            .post_info(
-                                ctx,
-                                &InfoUserReq {
-                                    kind: "frontendOpenOrders",
-                                    user: user_ref,
-                                    dex: dex.as_deref(),
-                                },
-                                WEIGHT_HEAVY,
-                                cancel_ref,
-                            )
-                            .await?;
-                        Ok((dex, target_routes, raw))
-                    }) as BoxFuture<'_, Result<_, MarketError>>
-                })
-                .collect();
-            let batches = try_join_all_boxed(futs).await?;
+            let futs = targets.into_iter().map(|(dex, target_routes)| async move {
+                let raw: Vec<WireOpenOrder> = self
+                    .client()
+                    .post_info(
+                        ctx,
+                        &InfoUserReq {
+                            kind: "frontendOpenOrders",
+                            user: user_ref,
+                            dex: dex.as_deref(),
+                        },
+                        WEIGHT_HEAVY,
+                        cancel_ref,
+                    )
+                    .await?;
+                Ok::<_, MarketError>((dex, target_routes, raw))
+            });
+            let batches = try_join_all(futs).await?;
+            let catalog = self.catalog().load();
             let mut out = Vec::new();
             let mut seen: AHashSet<(Option<SmolStr>, u64)> = AHashSet::new();
             for (dex, target_routes, raw) in batches {
                 for item in &raw {
                     let Some(listing) = resolve_order_listing(
-                        &self.catalog().read(),
+                        &catalog,
                         item.coin.as_str(),
                         dex.as_deref(),
                         &target_routes,
@@ -279,10 +355,11 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                     &cancel,
                 )
                 .await?;
+            let catalog = self.catalog().load();
             let mut out = Vec::with_capacity(raw.len());
             for entry in &raw {
                 let Some(listing) =
-                    self.resolve_listing_for_coin(entry.order.coin.as_str(), &routes)
+                    catalog.resolve_listing_for_coin(entry.order.coin.as_str(), &routes)
                 else {
                     continue;
                 };
@@ -345,7 +422,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let end_ms = end.as_i64();
             let mut cursor_start = start.as_i64();
             let mut out = Vec::new();
-            let mut seen: AHashSet<(u64, UnixMillis, ListingKey)> = AHashSet::new();
+            let mut seen: AHashSet<(u64, u64, TradeSide, UnixMillis, ListingKey)> = AHashSet::new();
 
             for _ in 0..HYPERLIQUID_MAX_PAGINATION_PAGES {
                 let raw: Vec<WireUserFill> = self
@@ -366,7 +443,13 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 let batch_len = raw.len();
                 let max_ts = raw.iter().map(|item| item.time.as_i64()).max();
                 for fill in self.map_user_fills(address, &routes, &raw) {
-                    if seen.insert((fill.tid, fill.timestamp, fill.listing.clone())) {
+                    if seen.insert((
+                        fill.tid,
+                        fill.oid,
+                        fill.side,
+                        fill.timestamp,
+                        fill.listing.clone(),
+                    )) {
                         out.push(fill);
                     }
                 }
@@ -398,7 +481,8 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let user = address.to_hex();
             let mut cursor_start = start.as_i64();
             let mut out = Vec::new();
-            let mut seen: AHashSet<(UnixMillis, SmolStr, SmolStr)> = AHashSet::new();
+            let mut seen_counts: AHashMap<LedgerDedupKey, usize> = AHashMap::new();
+            let mut page_counts: AHashMap<LedgerDedupKey, usize> = AHashMap::new();
 
             for _ in 0..HYPERLIQUID_MAX_PAGINATION_PAGES {
                 let raw: Vec<WireLedgerUpdate> = self
@@ -416,9 +500,20 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                     .await?;
                 let batch_len = raw.len();
                 let max_ts = raw.iter().map(|item| item.time.as_i64()).max();
+                page_counts.clear();
                 for ev in map_ledger_events(address, &raw) {
-                    if seen.insert((ev.timestamp, ev.hash.clone(), ev.kind.clone())) {
+                    let key = ledger_dedup_key(&ev);
+                    let seen_prev = seen_counts.get(&key).copied().unwrap_or(0);
+                    let page_seen = page_counts.entry(key).or_insert(0);
+                    *page_seen += 1;
+                    if *page_seen > seen_prev {
                         out.push(ev);
+                    }
+                }
+                for (key, count) in page_counts.drain() {
+                    let entry = seen_counts.entry(key).or_insert(0);
+                    if count > *entry {
+                        *entry = count;
                     }
                 }
                 if batch_len < HYPERLIQUID_MAX_PAGINATED_BATCH {
@@ -511,7 +606,8 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let end_ms = end.as_i64();
             let mut cursor_start = start.as_i64();
             let mut out = Vec::new();
-            let mut seen: AHashSet<(UnixMillis, SmolStr, ListingKey, Decimal)> = AHashSet::new();
+            let mut seen: AHashSet<(UnixMillis, Option<EvmTxHash>, ListingKey, Decimal)> =
+                AHashSet::new();
 
             for _ in 0..HYPERLIQUID_MAX_PAGINATION_PAGES {
                 let raw: Vec<WireFundingLedgerEntry> = self
@@ -530,14 +626,15 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                     .await?;
                 let batch_len = raw.len();
                 let max_ts = raw.iter().map(|item| item.time.as_i64()).max();
+                let catalog = self.catalog().load();
                 for item in &raw {
                     let Some(listing) =
-                        self.resolve_listing_for_coin(item.delta.coin.as_str(), &routes)
+                        catalog.resolve_listing_for_coin(item.delta.coin.as_str(), &routes)
                     else {
                         continue;
                     };
                     let ev = convert_funding_ledger_entry(address, listing, item);
-                    if seen.insert((ev.timestamp, ev.hash.clone(), ev.listing.clone(), ev.usdc)) {
+                    if seen.insert((ev.timestamp, ev.hash, ev.listing.clone(), ev.usdc)) {
                         out.push(ev);
                     }
                 }
@@ -618,9 +715,11 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                     &cancel,
                 )
                 .await?;
+            let catalog = self.catalog().load();
             let mut out = Vec::with_capacity(raw.len());
             for item in &raw {
-                let Some(listing) = self.resolve_listing_for_coin(item.fill.coin.as_str(), &routes)
+                let Some(listing) =
+                    catalog.resolve_listing_for_coin(item.fill.coin.as_str(), &routes)
                 else {
                     continue;
                 };
@@ -646,11 +745,13 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "allDexsClearinghouseState",
                 user: user.as_str(),
             };
+            let filter = user_ws_filter(&["allDexsClearinghouseState"], user.clone(), false);
             let catalog = Arc::clone(self.catalog());
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
+                    filter,
                     (catalog, routes, address),
                     noop_gap,
                     |text, (cat, allowed, addr), producer| {
@@ -663,7 +764,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                         if !addresses_match(data.user.as_str(), *addr) {
                             return;
                         }
-                        let guard = cat.read();
+                        let guard = cat.load();
                         let state = convert_all_dexs_clearinghouse_state(
                             &guard,
                             allowed,
@@ -671,7 +772,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                         );
                         let _ = producer.try_push(HyperliquidWalletUpdate::ClearinghouseState {
                             address: *addr,
-                            state,
+                            state: Box::new(state),
                         });
                     },
                 )
@@ -692,31 +793,40 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "spotState",
                 user: user.as_str(),
             };
+            let filter = user_ws_filter(&["spotState"], user.clone(), true);
             self.client()
-                .subscribe_ws(ctx, sub, address, noop_gap, |text, addr, producer| {
-                    let Some(data) = decode_ws_channel::<WsSpotStateData>(text, &["spotState"])
-                    else {
-                        return;
-                    };
-                    if data
-                        .user
-                        .as_deref()
-                        .is_some_and(|raw| !addresses_match(raw, *addr))
-                    {
-                        return;
-                    }
-                    let Some(raw_balances) = data.spot_state.map(|s| s.balances).or(data.balances)
-                    else {
-                        return;
-                    };
-                    let state = HyperliquidSpotState {
-                        balances: map_spot_balances(&raw_balances),
-                    };
-                    let _ = producer.try_push(HyperliquidWalletUpdate::SpotState {
-                        address: *addr,
-                        state,
-                    });
-                })
+                .subscribe_ws(
+                    ctx,
+                    sub,
+                    filter,
+                    address,
+                    noop_gap,
+                    |text, addr, producer| {
+                        let Some(data) = decode_ws_channel::<WsSpotStateData>(text, &["spotState"])
+                        else {
+                            return;
+                        };
+                        if data
+                            .user
+                            .as_deref()
+                            .is_some_and(|raw| !addresses_match(raw, *addr))
+                        {
+                            return;
+                        }
+                        let Some(raw_balances) =
+                            data.spot_state.map(|s| s.balances).or(data.balances)
+                        else {
+                            return;
+                        };
+                        let state = HyperliquidSpotState {
+                            balances: map_spot_balances(&raw_balances),
+                        };
+                        let _ = producer.try_push(HyperliquidWalletUpdate::SpotState {
+                            address: *addr,
+                            state,
+                        });
+                    },
+                )
                 .await
         })
     }
@@ -738,73 +848,64 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 });
             }
             let user = address.to_hex();
-            let mut streams = Vec::with_capacity(targets.len());
+            let mut entries = Vec::with_capacity(targets.len());
             for (target_dex, target_routes) in targets {
-                let dex_clone = target_dex.clone();
+                let filter_user = user.clone();
+                let filter_dex = target_dex.clone();
+                let filter: WsMessageFilter = Arc::new(move |msg: &WsMessage| match msg {
+                    WsMessage::Text(text) => ws_filter_open_orders(
+                        text.as_str(),
+                        filter_user.as_str(),
+                        filter_dex.as_deref(),
+                    ),
+                    _ => false,
+                });
+                let state = OpenOrdersSubState {
+                    catalog: Arc::clone(self.catalog()),
+                    allowed: target_routes,
+                    expected_dex: target_dex,
+                    addr: address,
+                };
+                entries.push((filter, state));
+            }
+
+            if entries.len() == 1
+                && let Some((filter, state)) = entries.pop()
+            {
+                let dex_ref = state.expected_dex.clone();
                 let sub = WsOpenOrdersSub {
                     kind: "openOrders",
                     user: user.as_str(),
-                    dex: dex_clone.as_deref(),
+                    dex: dex_ref.as_deref(),
                 };
-                let catalog = Arc::clone(self.catalog());
-                let stream = self
+                return self
                     .client()
-                    .subscribe_ws(
-                        ctx,
-                        sub,
-                        (catalog, target_routes, target_dex, address),
-                        noop_gap,
-                        |text, (cat, allowed, expected_dex, addr), producer| {
-                            let Some(data) =
-                                decode_ws_channel::<WsOpenOrdersData>(text, &["openOrders"])
-                            else {
-                                return;
-                            };
-                            if data
-                                .user
-                                .as_deref()
-                                .is_some_and(|raw| !addresses_match(raw, *addr))
-                            {
-                                return;
-                            }
-                            let frame_dex = data.dex.filter(|d| !d.is_empty());
-                            if frame_dex.as_deref() != expected_dex.as_deref() {
-                                return;
-                            }
-                            let guard = cat.read();
-                            let mut orders = Vec::with_capacity(data.orders.len());
-                            for item in &data.orders {
-                                let Some(listing) = resolve_order_listing(
-                                    &guard,
-                                    item.coin.as_str(),
-                                    frame_dex.as_deref(),
-                                    allowed,
-                                ) else {
-                                    continue;
-                                };
-                                if let Ok(order) =
-                                    convert_open_order(listing, frame_dex.clone(), item)
-                                {
-                                    orders.push(order);
-                                }
-                            }
-                            if data.is_snapshot || data.orders.is_empty() || !orders.is_empty() {
-                                let _ = producer.try_push(HyperliquidWalletUpdate::OpenOrders {
-                                    address: *addr,
-                                    dex: frame_dex,
-                                    is_snapshot: data.is_snapshot,
-                                    orders,
-                                });
-                            }
+                    .subscribe_ws(ctx, sub, filter, state, noop_gap, handle_open_orders_frame)
+                    .await;
+            }
+
+            let dex_holders: Vec<Option<SmolStr>> = entries
+                .iter()
+                .map(|(_, st)| st.expected_dex.clone())
+                .collect();
+            let multi_entries = entries
+                .into_iter()
+                .zip(dex_holders.iter())
+                .map(|((filter, state), dex_opt)| {
+                    (
+                        WsOpenOrdersSub {
+                            kind: "openOrders",
+                            user: user.as_str(),
+                            dex: dex_opt.as_deref(),
                         },
+                        filter,
+                        state,
                     )
-                    .await?;
-                streams.push(stream);
-            }
-            if streams.len() == 1 {
-                return Ok(streams.pop().expect("single open orders stream"));
-            }
-            Ok(fan_in_wallet_streams(&ctx.runtime, streams))
+                })
+                .collect();
+            self.client()
+                .subscribe_ws_multi(ctx, multi_entries, handle_open_orders_frame)
+                .await
         })
     }
 
@@ -821,11 +922,13 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "userFills",
                 user: user.as_str(),
             };
-            let catalog = std::sync::Arc::clone(self.catalog());
+            let filter = user_ws_filter(&["userFills"], user.clone(), false);
+            let catalog = Arc::clone(self.catalog());
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
+                    filter,
                     (catalog, routes, address),
                     noop_gap,
                     |text, (cat, allowed, addr), producer| {
@@ -836,7 +939,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                         if !addresses_match(data.user.as_str(), *addr) {
                             return;
                         }
-                        let guard = cat.read();
+                        let guard = cat.load();
                         let mut fills = Vec::with_capacity(data.fills.len());
                         for item in &data.fills {
                             if let Some(listing) =
@@ -870,25 +973,33 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "userNonFundingLedgerUpdates",
                 user: user.as_str(),
             };
+            let filter = user_ws_filter(&["userNonFundingLedgerUpdates"], user.clone(), false);
             self.client()
-                .subscribe_ws(ctx, sub, address, noop_gap, |text, addr, producer| {
-                    let Some(data) = decode_ws_channel::<WsUserLedgerData>(
-                        text,
-                        &["userNonFundingLedgerUpdates"],
-                    ) else {
-                        return;
-                    };
-                    if !addresses_match(data.user.as_str(), *addr) {
-                        return;
-                    }
-                    let events = map_ledger_events(*addr, &data.updates);
-                    if data.is_snapshot || !events.is_empty() {
-                        let _ = producer.try_push(HyperliquidWalletUpdate::UserLedger {
-                            is_snapshot: data.is_snapshot,
-                            events,
-                        });
-                    }
-                })
+                .subscribe_ws(
+                    ctx,
+                    sub,
+                    filter,
+                    address,
+                    noop_gap,
+                    |text, addr, producer| {
+                        let Some(data) = decode_ws_channel::<WsUserLedgerData>(
+                            text,
+                            &["userNonFundingLedgerUpdates"],
+                        ) else {
+                            return;
+                        };
+                        if !addresses_match(data.user.as_str(), *addr) {
+                            return;
+                        }
+                        let events = map_ledger_events(*addr, &data.updates);
+                        if data.is_snapshot || !events.is_empty() {
+                            let _ = producer.try_push(HyperliquidWalletUpdate::UserLedger {
+                                is_snapshot: data.is_snapshot,
+                                events,
+                            });
+                        }
+                    },
+                )
                 .await
         })
     }
@@ -906,11 +1017,13 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "userFundings",
                 user: user.as_str(),
             };
+            let filter = user_ws_filter(&["userFundings"], user.clone(), false);
             let catalog = Arc::clone(self.catalog());
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
+                    filter,
                     (catalog, routes, address),
                     noop_gap,
                     |text, (cat, allowed, addr), producer| {
@@ -922,7 +1035,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                         if !addresses_match(data.user.as_str(), *addr) {
                             return;
                         }
-                        let guard = cat.read();
+                        let guard = cat.load();
                         let mut events = Vec::with_capacity(data.fundings.len());
                         for item in &data.fundings {
                             if let Some(ev) = convert_ws_funding_item(&guard, allowed, *addr, item)
@@ -955,11 +1068,13 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                 kind: "userTwapSliceFills",
                 user: user.as_str(),
             };
+            let filter = user_ws_filter(&["userTwapSliceFills"], user.clone(), false);
             let catalog = Arc::clone(self.catalog());
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
+                    filter,
                     (catalog, routes, address),
                     noop_gap,
                     |text, (cat, allowed, addr), producer| {
@@ -972,7 +1087,7 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
                         if !addresses_match(data.user.as_str(), *addr) {
                             return;
                         }
-                        let guard = cat.read();
+                        let guard = cat.load();
                         let mut fills = Vec::with_capacity(data.twap_slice_fills.len());
                         for item in &data.twap_slice_fills {
                             if let Some(listing) =
@@ -1007,55 +1122,112 @@ impl HyperliquidWalletAdapter for HyperliquidAdapter {
             let sub = WsSimpleSub {
                 kind: "fastAssetCtxs",
             };
+            let filter: WsMessageFilter = Arc::new(|msg: &WsMessage| match msg {
+                WsMessage::Text(text) => matches_ws_channel(text.as_str(), &["fastAssetCtxs"]),
+                _ => false,
+            });
             let state = FastCtxState {
                 catalog: Arc::clone(self.catalog()),
                 routes,
                 cache: AHashMap::new(),
+                decoder: FastAssetCtxDecoder::default(),
+                dirty_all: false,
             };
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
+                    filter,
                     state,
                     clear_fast_ctx_cache,
                     |text, st, producer| {
-                        let Some(encoded) = decode_ws_channel::<String>(text, &["fastAssetCtxs"])
+                        let Some(encoded) =
+                            decode_ws_channel_borrowed_str(text, &["fastAssetCtxs"])
                         else {
                             return;
                         };
-                        let Ok(patches) = decode_fast_asset_ctxs(
-                            encoded.as_str(),
+                        let guard = st.catalog.load();
+                        let catalog_loaded = !guard.is_empty();
+                        let mut contexts = Vec::new();
+                        let emit_full = st.dirty_all;
+                        let decode_res = st.decoder.decode_each(
+                            encoded.as_ref(),
                             HYPERLIQUID_MAX_FAST_CTX_BYTES,
-                        ) else {
+                            |coin, patch| {
+                                let listing = guard.resolve_listing_for_coin(coin, &st.routes);
+                                if listing.is_none() && catalog_loaded {
+                                    return;
+                                }
+                                let entry = if let Some(existing) = st.cache.get_mut(coin) {
+                                    existing
+                                } else {
+                                    if st.cache.len() >= HYPERLIQUID_MAX_FAST_CTX_COINS {
+                                        return;
+                                    }
+                                    st.cache.entry(SmolStr::new(coin)).or_default()
+                                };
+                                apply_patch_field(&mut entry.mark_price, patch.mark_px);
+                                apply_patch_field(&mut entry.mid_price, patch.mid_px);
+                                if !emit_full && let Some(listing) = listing {
+                                    contexts.push(HyperliquidAssetContext {
+                                        listing,
+                                        mark_price: entry.mark_price,
+                                        mid_price: entry.mid_price,
+                                    });
+                                }
+                            },
+                        );
+                        if decode_res.is_err() {
+                            st.cache.clear();
+                            st.dirty_all = false;
+                            producer.mark_gap();
                             return;
-                        };
-                        let guard = st.catalog.read();
-                        let mut contexts = Vec::with_capacity(patches.len());
-                        for (coin, patch) in patches {
-                            let entry = st.cache.entry(coin.clone()).or_default();
-                            apply_patch_field(&mut entry.mark_price, patch.mark_px);
-                            apply_patch_field(&mut entry.mid_price, patch.mid_px);
-                            if let Some(listing) =
-                                guard.resolve_listing_for_coin(coin.as_str(), &st.routes)
-                            {
-                                contexts.push(HyperliquidAssetContext {
-                                    listing,
-                                    mark_price: entry.mark_price,
-                                    mid_price: entry.mid_price,
-                                });
+                        }
+                        if emit_full {
+                            contexts.reserve(st.cache.len());
+                            for (coin, entry) in &st.cache {
+                                if let Some(listing) =
+                                    guard.resolve_listing_for_coin(coin.as_str(), &st.routes)
+                                {
+                                    contexts.push(HyperliquidAssetContext {
+                                        listing,
+                                        mark_price: entry.mark_price,
+                                        mid_price: entry.mid_price,
+                                    });
+                                }
                             }
                         }
                         contexts.sort_by(|a, b| a.listing.cmp(&b.listing));
                         if !contexts.is_empty() {
-                            let _ = producer.try_push(HyperliquidWalletUpdate::FastAssetContexts {
+                            match producer.try_push(HyperliquidWalletUpdate::FastAssetContexts {
                                 contexts: Arc::from(contexts),
-                            });
+                            }) {
+                                PushOutcome::Delivered => {
+                                    st.dirty_all = false;
+                                }
+                                PushOutcome::BackpressureGap => {
+                                    st.dirty_all = true;
+                                }
+                                PushOutcome::Closed => {}
+                            }
                         }
                     },
                 )
                 .await
         })
     }
+}
+
+fn ledger_dedup_key(ev: &HyperliquidLedgerEvent) -> LedgerDedupKey {
+    (
+        ev.timestamp,
+        ev.hash,
+        ev.kind.clone(),
+        ev.asset.clone(),
+        ev.amount,
+        ev.value,
+        ev.transfer_direction,
+    )
 }
 
 fn validate_routes(routes: &[VenueRoute]) -> Result<(), MarketError> {
@@ -1076,13 +1248,9 @@ fn addresses_match(raw: &str, expected: EvmAddress) -> bool {
 
 fn apply_patch_field(slot: &mut Option<Decimal>, field: PatchField) {
     match field {
-        PatchField::Absent => {}
-        PatchField::Value(None) => *slot = None,
-        PatchField::Value(Some(raw)) => {
-            if let Some(dec) = parse_decimal(raw.as_str()) {
-                *slot = Some(dec);
-            }
-        }
+        PatchField::Absent | PatchField::Invalid => {}
+        PatchField::Null => *slot = None,
+        PatchField::Value(dec) => *slot = Some(dec),
     }
 }
 
@@ -1185,7 +1353,7 @@ pub(crate) fn convert_user_fill(
         listing,
         tid: raw.tid,
         oid: raw.oid,
-        hash: raw.hash.clone(),
+        hash: parse_opt_tx_hash(raw.hash.as_str()),
         timestamp: raw.time,
         side: raw.side.into_trade_side(),
         quantity: raw.sz.0,
@@ -1234,7 +1402,7 @@ fn convert_leverage(raw: &WireLeverage) -> Option<HyperliquidLeverage> {
     })
 }
 
-fn convert_clearinghouse_parts<F>(
+pub(crate) fn convert_clearinghouse_parts<F>(
     raw: &WireClearinghouseState,
     dex: Option<&SmolStr>,
     mut resolve_coin: F,
@@ -1271,7 +1439,7 @@ where
             (PositionSide::Short, szi.abs())
         };
         let position_value = pos.position_value.map(|v| v.0);
-        let mark_price = position_value.and_then(|pv| pv.checked_div(size));
+        let mark_price = position_value.and_then(|pv| pv.abs().checked_div(size));
         let funding_since_open = pos
             .cum_funding
             .as_ref()
@@ -1338,14 +1506,19 @@ fn resolve_order_listing(
     resolve_dex_coin(catalog, coin, dex, allowed)
 }
 
-fn convert_all_dexs_clearinghouse_state(
+pub(crate) fn convert_all_dexs_clearinghouse_state(
     catalog: &CatalogIndex,
     allowed: &[VenueRoute],
     entries: &[(SmolStr, WireClearinghouseState)],
 ) -> HyperliquidPerpetualState {
+    let core_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+    let allow_core = allowed.contains(&core_route);
     let mut root = HyperliquidPerpetualState::default();
     for (dex_name, raw_state) in entries {
         if dex_name.is_empty() {
+            if !allow_core {
+                continue;
+            }
             let (
                 margin_summary,
                 cross_margin_summary,
@@ -1413,97 +1586,6 @@ fn partition_open_order_targets(routes: &[VenueRoute]) -> Vec<(Option<SmolStr>, 
     targets
 }
 
-fn fan_in_wallet_streams(
-    runtime: &tokio::runtime::Handle,
-    streams: Vec<DataStream<HyperliquidWalletUpdate>>,
-) -> DataStream<HyperliquidWalletUpdate> {
-    let (producer, out_stream) = data_stream_channel(256);
-    let out_cancel = producer.cancel_token();
-    let total_children = streams.len();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
-
-    for (idx, mut stream) in streams.into_iter().enumerate() {
-        let child_tx = tx.clone();
-        let child_cancel = out_cancel.clone();
-        runtime.spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = child_cancel.cancelled() => return,
-                    ev = stream.recv() => match ev {
-                        Some(item) => {
-                            let is_closed = matches!(item, StreamEvent::Status(StreamState::Closed(_)));
-                            if child_tx.send((idx, item)).await.is_err() || is_closed {
-                                return;
-                            }
-                        }
-                        None => return,
-                    }
-                }
-            }
-        });
-    }
-    drop(tx);
-
-    runtime.spawn(async move {
-        let mut closed_count = 0usize;
-        while let Some((_, ev)) = tokio::select! {
-            biased;
-            _ = out_cancel.cancelled() => None,
-            msg = rx.recv() => msg,
-        } {
-            match ev {
-                StreamEvent::Item(item) => {
-                    let _ = producer.try_push(item);
-                }
-                StreamEvent::GapDetected => {
-                    producer.mark_gap();
-                }
-                StreamEvent::Status(StreamState::Closed(reason)) => {
-                    closed_count += 1;
-                    if closed_count >= total_children {
-                        producer.close(reason);
-                        return;
-                    }
-                }
-                StreamEvent::Status(status) => {
-                    producer.set_state(status);
-                }
-            }
-        }
-    });
-
-    out_stream
-}
-
-async fn try_join_all_boxed<T, E>(mut futs: Vec<BoxFuture<'_, Result<T, E>>>) -> Result<Vec<T>, E> {
-    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
-    let mut remaining = futs.len();
-    std::future::poll_fn(|cx| {
-        for (idx, fut) in futs.iter_mut().enumerate() {
-            if results[idx].is_some() {
-                continue;
-            }
-            if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-                match res {
-                    Ok(val) => {
-                        results[idx] = Some(val);
-                        remaining -= 1;
-                    }
-                    Err(err) => return std::task::Poll::Ready(Err(err)),
-                }
-            }
-        }
-        if remaining == 0 {
-            std::task::Poll::Ready(Ok(()))
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await?;
-    Ok(results.into_iter().map(|r| r.expect("completed")).collect())
-}
-
 pub(crate) fn advance_cursor(cursor_start: i64, max_ts: Option<i64>) -> Option<i64> {
     match max_ts {
         Some(ts) if ts > cursor_start => Some(ts),
@@ -1535,7 +1617,7 @@ fn convert_funding_ledger_entry(
         address,
         listing,
         timestamp: item.time,
-        hash: item.hash.clone(),
+        hash: parse_opt_tx_hash(item.hash.as_str()),
         usdc: item.delta.usdc.0,
         position_size: item.delta.szi.0,
         funding_rate: item.delta.funding_rate.0,
@@ -1566,7 +1648,7 @@ fn convert_ws_funding_item(
                 address,
                 listing,
                 timestamp: *time,
-                hash: hash.clone(),
+                hash: parse_opt_tx_hash(hash.as_str()),
                 usdc: usdc.0,
                 position_size: szi.0,
                 funding_rate: funding_rate.0,
@@ -1597,7 +1679,7 @@ fn map_ledger_events(address: EvmAddress, raw: &[WireLedgerUpdate]) -> Vec<Hyper
 
         out.push(HyperliquidLedgerEvent {
             address,
-            hash: item.hash.clone(),
+            hash: parse_opt_tx_hash(item.hash.as_str()),
             kind: d.kind.clone(),
             asset,
             amount,
@@ -1609,7 +1691,7 @@ fn map_ledger_events(address: EvmAddress, raw: &[WireLedgerUpdate]) -> Vec<Hyper
     out
 }
 
-fn derive_transfer_direction(
+pub(crate) fn derive_transfer_direction(
     address: EvmAddress,
     d: &crate::wire::WireLedgerDelta,
 ) -> Option<HyperliquidTransferDirection> {
@@ -1621,6 +1703,9 @@ fn derive_transfer_direction(
         .user
         .as_deref()
         .is_some_and(|raw| addresses_match(raw, address));
+    if dest_is_me && src_is_me {
+        return None;
+    }
     if dest_is_me && !src_is_me {
         return Some(HyperliquidTransferDirection::Incoming);
     }
@@ -1632,7 +1717,7 @@ fn derive_transfer_direction(
             Some(HyperliquidTransferDirection::Incoming)
         }
         "withdraw" | "vaultDeposit" | "vaultCreate" => Some(HyperliquidTransferDirection::Outgoing),
-        "accountClassTransfer" => d.to_perp.map(|to_perp| {
+        "accountClassTransfer" | "usdClassTransfer" => d.to_perp.map(|to_perp| {
             if to_perp {
                 HyperliquidTransferDirection::Incoming
             } else {

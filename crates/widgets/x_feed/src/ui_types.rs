@@ -1,4 +1,4 @@
-use data_core::download::LocalTranslationStatus;
+use data_core::translation::LocalTranslationStatus;
 use i18n::locale::Locale;
 use kytrix_model::domains::{XMedia, XPost, XSelection, XUserProfile};
 use market_model::instrument::ListingKey;

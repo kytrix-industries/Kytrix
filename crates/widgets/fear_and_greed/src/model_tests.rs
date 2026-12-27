@@ -4,7 +4,8 @@ use kytrix_model::{
     domains::{
         CalendarDate, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries,
         CryptoFearAndGreedSeries, FearAndGreedHistoryPoint,
-        FearAndGreedSnapshot as ModelFearAndGreedSnapshot, UsStocksFearAndGreedSeries,
+        FearAndGreedSnapshot as ModelFearAndGreedSnapshot, FiniteF64, OptFiniteF64,
+        UsStocksFearAndGreedSeries,
     },
     error::KytrixError,
 };
@@ -30,6 +31,14 @@ fn d(year: i16, month: u8, day: u8) -> CalendarDate {
 
 fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms).expect("ts")
+}
+
+fn fin(v: f64) -> FiniteF64 {
+    FiniteF64::new(v).expect("finite")
+}
+
+fn opt_f(v: f64) -> OptFiniteF64 {
+    OptFiniteF64::some(v).expect("finite")
 }
 
 #[test]
@@ -152,22 +161,22 @@ fn snapshot_from_model_sorts_dedups_and_rejects_invalid_data() {
                 CnnIndicatorSeries {
                     kind: CnnIndicatorKind::JunkBondDemand,
                     current_score_bps: 5000,
-                    latest_value: Some(1.42),
+                    latest_value: opt_f(1.42),
                     history: vec![
                         CnnIndicatorPoint {
                             date: d(2026, 5, 2),
-                            value: 1.42,
-                            reference: None,
+                            value: fin(1.42),
+                            reference: OptFiniteF64::NONE,
                         },
                         CnnIndicatorPoint {
                             date: d(2026, 5, 1),
-                            value: 1.35,
-                            reference: None,
+                            value: fin(1.35),
+                            reference: OptFiniteF64::NONE,
                         },
                         CnnIndicatorPoint {
                             date: d(2026, 5, 1),
-                            value: 1.38,
-                            reference: None,
+                            value: fin(1.38),
+                            reference: OptFiniteF64::NONE,
                         },
                     ],
                     updated_at_ms: ts(1_700_000_100_000),
@@ -175,18 +184,18 @@ fn snapshot_from_model_sorts_dedups_and_rejects_invalid_data() {
                 CnnIndicatorSeries {
                     kind: CnnIndicatorKind::MarketMomentumSp500,
                     current_score_bps: 6200,
-                    latest_value: Some(5400.5),
+                    latest_value: opt_f(5400.5),
                     history: vec![CnnIndicatorPoint {
                         date: d(2026, 5, 2),
-                        value: 5400.5,
-                        reference: Some(5300.0),
+                        value: fin(5400.5),
+                        reference: opt_f(5300.0),
                     }],
                     updated_at_ms: ts(1_700_000_100_000),
                 },
                 CnnIndicatorSeries {
                     kind: CnnIndicatorKind::MarketMomentumSp500,
                     current_score_bps: 1000,
-                    latest_value: Some(1.0),
+                    latest_value: opt_f(1.0),
                     history: vec![],
                     updated_at_ms: ts(1_700_000_100_000),
                 },
@@ -248,55 +257,9 @@ fn snapshot_from_model_sorts_dedups_and_rejects_invalid_data() {
         })
     );
 
-    let bad_latest = ModelFearAndGreedSnapshot {
-        crypto: None,
-        us_stocks: Some(UsStocksFearAndGreedSeries {
-            current_score_bps: 5000,
-            history: vec![],
-            indicators: vec![CnnIndicatorSeries {
-                kind: CnnIndicatorKind::MarketVolatilityVix,
-                current_score_bps: 5000,
-                latest_value: Some(f64::NAN),
-                history: vec![],
-                updated_at_ms: ts(1_700_000_000_000),
-            }],
-            updated_at_ms: ts(1_700_000_000_000),
-        }),
-        updated_at_ms: ts(1_700_000_000_000),
-    };
-    assert_eq!(
-        FearAndGreedSnapshot::from_model(bad_latest),
-        Err(FearAndGreedDataError::NonFiniteIndicator {
-            kind: CnnIndicatorKind::MarketVolatilityVix
-        })
-    );
-
-    let bad_ref = ModelFearAndGreedSnapshot {
-        crypto: None,
-        us_stocks: Some(UsStocksFearAndGreedSeries {
-            current_score_bps: 5000,
-            history: vec![],
-            indicators: vec![CnnIndicatorSeries {
-                kind: CnnIndicatorKind::PutCallOptions,
-                current_score_bps: 5000,
-                latest_value: Some(0.9),
-                history: vec![CnnIndicatorPoint {
-                    date: d(2026, 5, 1),
-                    value: 0.9,
-                    reference: Some(f64::INFINITY),
-                }],
-                updated_at_ms: ts(1_700_000_000_000),
-            }],
-            updated_at_ms: ts(1_700_000_000_000),
-        }),
-        updated_at_ms: ts(1_700_000_000_000),
-    };
-    assert_eq!(
-        FearAndGreedSnapshot::from_model(bad_ref),
-        Err(FearAndGreedDataError::NonFiniteIndicator {
-            kind: CnnIndicatorKind::PutCallOptions
-        })
-    );
+    assert_eq!(OptFiniteF64::some(f64::NAN), None);
+    assert_eq!(OptFiniteF64::some(f64::INFINITY), None);
+    assert_eq!(FiniteF64::new(f64::NAN), None);
 }
 
 #[test]
@@ -337,12 +300,6 @@ fn errors_and_formatting_helpers_cover_all_variants() {
     let e8 = FearAndGreedError::Data(FearAndGreedDataError::ScoreOutOfRange { value: 12_300 });
     assert_eq!(e8.code(), "score_out_of_range");
     assert!(!e8.localized_message(&lang).is_empty());
-
-    let e9 = FearAndGreedError::Data(FearAndGreedDataError::NonFiniteIndicator {
-        kind: CnnIndicatorKind::SafeHavenDemand,
-    });
-    assert_eq!(e9.code(), "non_finite_indicator");
-    assert!(!e9.localized_message(&lang).is_empty());
 
     assert_eq!(
         strip_paragraph_markup("<p align=\"center\">Sign in required</p>").as_str(),

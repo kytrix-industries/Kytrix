@@ -1,5 +1,9 @@
 use ahash::AHashMap;
-use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+    time::UnixMillis,
+};
 use market_model::{
     hyperliquid::{
         HyperliquidDexClearinghouseState, HyperliquidFillDirection, HyperliquidFundingEvent,
@@ -77,7 +81,7 @@ fn make_fill(
         listing: core_perp_listing(coin),
         tid: ts_ms as u64,
         oid: 1,
-        hash: SmolStr::new_static("0x1"),
+        hash: Some(EvmTxHash::from_bytes([1; 32])),
         timestamp: UnixMillis::new(ts_ms.max(0)).expect("ts"),
         side,
         quantity: Decimal::from(qty),
@@ -279,7 +283,7 @@ fn portfolio_drawdown_and_alpha_metrics_exact() {
         address: EvmAddress::from_bytes([1; 20]),
         listing: core_perp_listing("BTC/USDC:USDC"),
         timestamp: UnixMillis::new(86_400_000).expect("ts"),
-        hash: SmolStr::new_static("0xf"),
+        hash: Some(EvmTxHash::from_bytes([0x0f; 32])),
         usdc: Decimal::from(25),
         position_size: Decimal::ONE,
         funding_rate: Decimal::ZERO,
@@ -367,7 +371,7 @@ proptest! {
                 address: EvmAddress::from_bytes([1; 20]),
                 listing: core_perp_listing(coins[i % coins.len()]),
                 timestamp: UnixMillis::new(1_700_000_000_000 + (i as i64) * 60_000).expect("ts"),
-                hash: SmolStr::new_static("0xf"),
+                hash: Some(EvmTxHash::from_bytes([0x0f; 32])),
                 usdc: Decimal::from(u),
                 position_size: Decimal::ONE,
                 funding_rate: Decimal::ZERO,

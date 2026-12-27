@@ -10,7 +10,7 @@ use audio::{
     hub::AudioHub,
     types::{AudioPriority, SoundCueId},
 };
-use data_core::{download::LocalTranslator, time::UnixMillis};
+use data_core::{time::UnixMillis, translation::LocalTranslator};
 use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{InstrumentKind, InstrumentSelection},

@@ -78,6 +78,7 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
         ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-0.1.0-setup.exe").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let mut notes = BTreeMap::new();
@@ -296,6 +297,7 @@ fn updater_dialog_blocks_escape_during_downloading_and_ready_to_install() {
         ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-0.1.0-setup.exe").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let mut notes = BTreeMap::new();
@@ -424,6 +426,7 @@ fn updater_dialog_overlay_scrollbar_and_symmetric_gutter() {
         ReleasePlatformAsset {
             url: Url::parse("https://example.com/kytrix-installer.exe").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let mut notes = BTreeMap::new();

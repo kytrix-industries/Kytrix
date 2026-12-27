@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use ahash::AHashMap;
+use arc_swap::ArcSwap;
 use config::schema::OkxRegion;
+use data_core::decimal::Decimal;
 use market_model::{
     error::MarketError,
     instrument::{Instrument, ListingInfo, ListingKey},
@@ -11,9 +13,11 @@ use market_model::{
     },
 };
 use market_runtime::ws_pool::KeepaliveSpec;
-use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
-use transport::{proxy::router::RouteKey, ws::WsMessage};
+use transport::{
+    proxy::router::RouteKey,
+    ws::{Utf8Bytes, WsMessage},
+};
 use url::Url;
 
 pub(crate) const OKX_ROUTE_KEY: RouteKey = RouteKey::new_static("venue:okx");
@@ -31,6 +35,7 @@ pub(crate) const OKX_HISTORY_CANDLES_MAX_LIMIT: usize = 100;
 pub(crate) const OKX_TRADES_MAX_LIMIT: usize = 500;
 pub(crate) const OKX_RUBIK_MAX_LIMIT: usize = 100;
 pub(crate) const OKX_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+pub(crate) const OKX_HEARTBEAT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const OKX_TIMEFRAMES: &[TimeFrame] = &[
     TimeFrame::Minute1,
@@ -122,30 +127,56 @@ pub(crate) fn build_http_url(base: &Url, path: &str, query: &[(&str, &str)]) -> 
     url
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum OkxScope {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OkxScope {
     Spot,
     Swap,
 }
 
 impl OkxScope {
-    pub(crate) const fn inst_type(self) -> &'static str {
+    pub const fn inst_type(self) -> &'static str {
         match self {
             Self::Spot => "SPOT",
             Self::Swap => "SWAP",
         }
     }
-}
 
-pub(crate) const fn scope_capabilities(scope: OkxScope) -> CapabilitySet {
-    let scopes = venue_descriptor(VenueId::Okx).scopes;
-    match scope {
-        OkxScope::Spot => scopes[0].capabilities,
-        OkxScope::Swap => scopes[1].capabilities,
+    pub const fn scope_name(self) -> &'static str {
+        match self {
+            Self::Spot => OKX_SPOT,
+            Self::Swap => OKX_SWAP,
+        }
     }
 }
 
-pub(crate) fn parse_scope(route: &VenueRoute) -> Result<OkxScope, MarketError> {
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub const fn scope_capabilities(scope: OkxScope) -> CapabilitySet {
+    let target = scope.scope_name().as_bytes();
+    let scopes = venue_descriptor(VenueId::Okx).scopes;
+    let mut i = 0;
+    while i < scopes.len() {
+        if bytes_eq(scopes[i].scope.as_bytes(), target) {
+            return scopes[i].capabilities;
+        }
+        i += 1;
+    }
+    CapabilitySet::EMPTY
+}
+
+pub fn parse_scope(route: &VenueRoute) -> Result<OkxScope, MarketError> {
     if route.venue != VenueId::Okx {
         return Err(MarketError::InvalidRequest {
             reason: SmolStr::new_static("route venue must be okx"),
@@ -166,60 +197,116 @@ pub(crate) fn require_swap_scope(
 ) -> Result<(), MarketError> {
     match parse_scope(route)? {
         OkxScope::Swap => Ok(()),
-        OkxScope::Spot => Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
+        OkxScope::Spot => Err(MarketError::unsupported_capability(
+            route.clone(),
             capability,
-        }),
+        )),
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct SwapCatalogEntry {
+    pub listing: ListingKey,
+    pub is_linear_stable_perp: bool,
+    pub is_inverse: bool,
+    pub contract_size: Option<Decimal>,
 }
 
 #[derive(Default)]
-pub(crate) struct CatalogIndex {
-    listing_to_native: AHashMap<ListingKey, SmolStr>,
-    native_to_listing: AHashMap<(VenueRoute, SmolStr), (ListingKey, bool)>,
+pub struct CatalogIndex {
+    spot_listing_to_native: AHashMap<SmolStr, SmolStr>,
+    swap_listing_to_native: AHashMap<SmolStr, SmolStr>,
+    spot_native_to_listing: AHashMap<SmolStr, ListingKey>,
+    swap_native_to_entry: AHashMap<SmolStr, SwapCatalogEntry>,
 }
 
 impl CatalogIndex {
-    pub(crate) fn from_listings(listings: &[ListingInfo]) -> Self {
-        let mut listing_to_native = AHashMap::with_capacity(listings.len());
-        let mut native_to_listing = AHashMap::with_capacity(listings.len());
+    pub fn from_listings(listings: &[ListingInfo]) -> Self {
+        let mut spot_listing_to_native = AHashMap::with_capacity(listings.len() / 2 + 1);
+        let mut swap_listing_to_native = AHashMap::with_capacity(listings.len() / 2 + 1);
+        let mut spot_native_to_listing = AHashMap::with_capacity(listings.len() / 2 + 1);
+        let mut swap_native_to_entry = AHashMap::with_capacity(listings.len() / 2 + 1);
+
         for item in listings {
-            let is_linear_stable_perp = matches!(
-                &item.instrument,
-                Instrument::Perpetual { quote, .. }
-                    if matches!(quote.as_str(), "USDT" | "USDC")
-            );
-            listing_to_native.insert(item.key.clone(), item.native_symbol.clone());
-            native_to_listing.insert(
-                (item.key.route.clone(), item.native_symbol.clone()),
-                (item.key.clone(), is_linear_stable_perp),
-            );
+            let Ok(scope) = parse_scope(&item.key.route) else {
+                continue;
+            };
+            match scope {
+                OkxScope::Spot => {
+                    spot_listing_to_native
+                        .insert(item.key.symbol.clone(), item.native_symbol.clone());
+                    spot_native_to_listing.insert(item.native_symbol.clone(), item.key.clone());
+                }
+                OkxScope::Swap => {
+                    let (is_linear_stable_perp, is_inverse) = match &item.instrument {
+                        Instrument::Perpetual { quote, settle, .. } => (
+                            matches!(quote.as_str(), "USDT" | "USDC") && settle == quote,
+                            settle != quote,
+                        ),
+                        _ => (false, false),
+                    };
+                    swap_listing_to_native
+                        .insert(item.key.symbol.clone(), item.native_symbol.clone());
+                    swap_native_to_entry.insert(
+                        item.native_symbol.clone(),
+                        SwapCatalogEntry {
+                            listing: item.key.clone(),
+                            is_linear_stable_perp,
+                            is_inverse,
+                            contract_size: item.contract_size,
+                        },
+                    );
+                }
+            }
         }
+
         Self {
-            listing_to_native,
-            native_to_listing,
+            spot_listing_to_native,
+            swap_listing_to_native,
+            spot_native_to_listing,
+            swap_native_to_entry,
         }
     }
 
-    pub(crate) fn resolve_native(&self, listing: &ListingKey) -> Option<SmolStr> {
-        self.listing_to_native.get(listing).cloned()
+    pub fn resolve_native_ref(&self, scope: OkxScope, symbol: &str) -> Option<&str> {
+        let map = match scope {
+            OkxScope::Spot => &self.spot_listing_to_native,
+            OkxScope::Swap => &self.swap_listing_to_native,
+        };
+        map.get(symbol).map(SmolStr::as_str)
     }
 
-    pub(crate) fn resolve_listing(&self, route: &VenueRoute, inst_id: &str) -> Option<ListingKey> {
-        self.native_to_listing
-            .get(&(route.clone(), SmolStr::new(inst_id)))
-            .map(|(listing, _)| listing.clone())
+    pub fn resolve_listing_ref(&self, scope: OkxScope, inst_id: &str) -> Option<&ListingKey> {
+        match scope {
+            OkxScope::Spot => self.spot_native_to_listing.get(inst_id),
+            OkxScope::Swap => self.swap_native_to_entry.get(inst_id).map(|e| &e.listing),
+        }
     }
 
-    pub(crate) fn resolve_linear_perp_listing(
+    pub fn swap_inverse_contract_size(&self, inst_id: &str) -> Option<Decimal> {
+        self.swap_native_to_entry
+            .get(inst_id)
+            .filter(|entry| entry.is_inverse)
+            .and_then(|entry| entry.contract_size)
+    }
+
+    pub fn resolve_listing(&self, route: &VenueRoute, inst_id: &str) -> Option<ListingKey> {
+        let scope = parse_scope(route).ok()?;
+        self.resolve_listing_ref(scope, inst_id).cloned()
+    }
+
+    pub fn resolve_linear_perp_listing(
         &self,
         route: &VenueRoute,
         inst_id: &str,
     ) -> Option<ListingKey> {
-        self.native_to_listing
-            .get(&(route.clone(), SmolStr::new(inst_id)))
-            .filter(|(_, is_linear)| *is_linear)
-            .map(|(listing, _)| listing.clone())
+        if !matches!(parse_scope(route), Ok(OkxScope::Swap)) {
+            return None;
+        }
+        self.swap_native_to_entry
+            .get(inst_id)
+            .filter(|entry| entry.is_linear_stable_perp)
+            .map(|entry| entry.listing.clone())
     }
 }
 
@@ -230,12 +317,46 @@ fn is_valid_segment(segment: &str) -> bool {
             .all(|b| !matches!(b, b'/' | b':' | b'-' | b'#' | b' ' | b'\t' | b'\n' | b'\r'))
 }
 
+fn format_upper_pair(base: &str, quote: &str, suffix: &str) -> SmolStr {
+    let total = base.len() + 1 + quote.len() + suffix.len();
+    if total <= 64 && base.is_ascii() && quote.is_ascii() {
+        let mut buf = [0u8; 64];
+        let mut pos = 0;
+        for &b in base.as_bytes() {
+            buf[pos] = b.to_ascii_uppercase();
+            pos += 1;
+        }
+        buf[pos] = b'-';
+        pos += 1;
+        for &b in quote.as_bytes() {
+            buf[pos] = b.to_ascii_uppercase();
+            pos += 1;
+        }
+        let sfx = suffix.as_bytes();
+        buf[pos..pos + sfx.len()].copy_from_slice(sfx);
+        pos += sfx.len();
+        if let Ok(s) = std::str::from_utf8(&buf[..pos]) {
+            return SmolStr::new(s);
+        }
+    }
+    let mut out = String::with_capacity(total);
+    for ch in base.chars() {
+        out.push(ch.to_ascii_uppercase());
+    }
+    out.push('-');
+    for ch in quote.chars() {
+        out.push(ch.to_ascii_uppercase());
+    }
+    out.push_str(suffix);
+    SmolStr::from(out)
+}
+
 fn parse_spot_inst_id(symbol: &str) -> Option<SmolStr> {
     let (base, quote) = symbol.split_once('/')?;
     if !is_valid_segment(base) || !is_valid_segment(quote) {
         return None;
     }
-    Some(format_smolstr!("{base}-{quote}"))
+    Some(format_upper_pair(base, quote, ""))
 }
 
 fn parse_swap_inst_id(symbol: &str) -> Option<SmolStr> {
@@ -244,16 +365,19 @@ fn parse_swap_inst_id(symbol: &str) -> Option<SmolStr> {
     if !is_valid_segment(base) || !is_valid_segment(quote) || !is_valid_segment(settle) {
         return None;
     }
-    Some(format_smolstr!("{base}-{quote}-SWAP"))
+    Some(format_upper_pair(base, quote, "-SWAP"))
 }
 
 fn resolve_inst_id_for_scope(
-    catalog: &RwLock<CatalogIndex>,
+    catalog: &ArcSwap<CatalogIndex>,
     scope: OkxScope,
     listing: &ListingKey,
 ) -> Result<SmolStr, MarketError> {
-    if let Some(inst_id) = catalog.read().resolve_native(listing) {
-        return Ok(inst_id);
+    if let Some(inst_id) = catalog
+        .load()
+        .resolve_native_ref(scope, listing.symbol.as_str())
+    {
+        return Ok(SmolStr::new(inst_id));
     }
     match scope {
         OkxScope::Spot => parse_spot_inst_id(&listing.symbol),
@@ -265,7 +389,7 @@ fn resolve_inst_id_for_scope(
 }
 
 pub(crate) fn resolve_listing_inst_id(
-    catalog: &RwLock<CatalogIndex>,
+    catalog: &ArcSwap<CatalogIndex>,
     listing: &ListingKey,
 ) -> Result<(OkxScope, SmolStr), MarketError> {
     let scope = parse_scope(&listing.route)?;
@@ -274,7 +398,7 @@ pub(crate) fn resolve_listing_inst_id(
 }
 
 pub(crate) fn resolve_swap_inst_id(
-    catalog: &RwLock<CatalogIndex>,
+    catalog: &ArcSwap<CatalogIndex>,
     listing: &ListingKey,
     capability: CapabilityId,
 ) -> Result<SmolStr, MarketError> {
@@ -338,10 +462,14 @@ pub(crate) const fn okx_stats_period(timeframe: StatisticsTimeFrame) -> &'static
     }
 }
 
-pub(crate) fn okx_heartbeat() -> KeepaliveSpec {
-    KeepaliveSpec {
-        interval: OKX_HEARTBEAT_INTERVAL,
-        send_while_active: false,
-        payload: WsMessage::Text(SmolStr::new_static("ping")),
-    }
+pub fn okx_heartbeat() -> KeepaliveSpec {
+    KeepaliveSpec::new(
+        OKX_HEARTBEAT_INTERVAL,
+        false,
+        WsMessage::Text(Utf8Bytes::from_static("ping")),
+    )
+    .with_expected_response(
+        WsMessage::Text(Utf8Bytes::from_static("pong")),
+        OKX_HEARTBEAT_RESPONSE_TIMEOUT,
+    )
 }

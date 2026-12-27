@@ -6,7 +6,7 @@ use audio::{
     types::{AudioPolicyConfig, CueRoute},
 };
 use data_core::{
-    address::EvmAddress,
+    address::{EvmAddress, EvmTxHash},
     decimal::{Decimal, parse_decimal},
     time::UnixMillis,
 };
@@ -22,7 +22,7 @@ use market_model::{
         HyperliquidSpotState, HyperliquidTransferDirection, HyperliquidTwapSliceFill,
         HyperliquidUserFill, HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
-    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    instrument::{Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{PositionSide, TradeSide},
     memory::InMemoryMarketHub,
     ports::{CatalogReader, HyperliquidWalletSource},
@@ -60,6 +60,12 @@ pub const DEFAULT_NOW_MS: i64 = 1_750_000_000_000;
 
 pub fn addr(seed: u8) -> EvmAddress {
     EvmAddress::from_bytes([seed; 20])
+}
+
+pub fn tx_hash(id: u64) -> EvmTxHash {
+    let mut bytes = [0u8; 32];
+    bytes[24..].copy_from_slice(&id.to_be_bytes());
+    EvmTxHash::from_bytes(bytes)
 }
 
 pub fn ts(ms: i64) -> UnixMillis {
@@ -122,86 +128,71 @@ pub fn hl_catalog_fixture() -> (Vec<ScopeDescriptor>, Vec<ListingInfo>) {
         },
     ];
     let listings = vec![
-        ListingInfo {
-            key: hype_spot(),
-            instrument: Instrument::Spot {
+        ListingInfo::new(
+            hype_spot(),
+            Instrument::Spot {
                 base: SmolStr::new_static("HYPE"),
                 quote: SmolStr::new_static("USDC"),
                 disambiguator: None,
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("@107"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 2),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        },
-        ListingInfo {
-            key: purr_spot(),
-            instrument: Instrument::Spot {
+            SmolStr::new_static("@107"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 2),
+            QuantityKind::BaseUnits,
+            caps,
+        ),
+        ListingInfo::new(
+            purr_spot(),
+            Instrument::Spot {
                 base: SmolStr::new_static("PURR"),
                 quote: SmolStr::new_static("USDC"),
                 disambiguator: None,
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("@108"),
-            price_tick: Decimal::new(1, 4),
-            qty_step: Decimal::new(1, 0),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        },
-        ListingInfo {
-            key: btc_perp(),
-            instrument: Instrument::Perpetual {
+            SmolStr::new_static("@108"),
+            Decimal::new(1, 4),
+            Decimal::new(1, 0),
+            QuantityKind::BaseUnits,
+            caps,
+        ),
+        ListingInfo::new(
+            btc_perp(),
+            Instrument::Perpetual {
                 base: SmolStr::new_static("BTC"),
                 quote: SmolStr::new_static("USDC"),
                 settle: SmolStr::new_static("USDC"),
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC"),
-            price_tick: Decimal::new(1, 1),
-            qty_step: Decimal::new(1, 4),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        },
-        ListingInfo {
-            key: eth_perp(),
-            instrument: Instrument::Perpetual {
+            SmolStr::new_static("BTC"),
+            Decimal::new(1, 1),
+            Decimal::new(1, 4),
+            QuantityKind::BaseUnits,
+            caps,
+        ),
+        ListingInfo::new(
+            eth_perp(),
+            Instrument::Perpetual {
                 base: SmolStr::new_static("ETH"),
                 quote: SmolStr::new_static("USDC"),
                 settle: SmolStr::new_static("USDC"),
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("ETH"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 3),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        },
-        ListingInfo {
-            key: xyz_sol_perp(),
-            instrument: Instrument::Perpetual {
+            SmolStr::new_static("ETH"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 3),
+            QuantityKind::BaseUnits,
+            caps,
+        ),
+        ListingInfo::new(
+            xyz_sol_perp(),
+            Instrument::Perpetual {
                 base: SmolStr::new_static("SOL"),
                 quote: SmolStr::new_static("USDC"),
                 settle: SmolStr::new_static("USDC"),
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("xyz:SOL"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 2),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        },
+            SmolStr::new_static("xyz:SOL"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 2),
+            QuantityKind::BaseUnits,
+            caps,
+        ),
     ];
     (scopes, listings)
 }
@@ -412,7 +403,7 @@ pub fn make_rich_fills(
             listing,
             tid: tid_base + i as u64 + 1,
             oid: tid_base + i as u64 + 100,
-            hash: format_smolstr!("0x{:064x}", tid_base + i as u64 + 1),
+            hash: Some(tx_hash(tid_base + i as u64 + 1)),
             timestamp: t,
             side,
             quantity: dec(qty),
@@ -625,7 +616,7 @@ pub fn seed_rich_wallet(
     let ledger = vec![
         HyperliquidLedgerEvent {
             address,
-            hash: format_smolstr!("0x{:064x}", tid_base + 50_001),
+            hash: Some(tx_hash(tid_base + 50_001)),
             kind: SmolStr::new_static("deposit"),
             asset: Some(SmolStr::new_static("USDC")),
             amount: Some(dec(50_000.0 * seed_scale)),
@@ -635,7 +626,7 @@ pub fn seed_rich_wallet(
         },
         HyperliquidLedgerEvent {
             address,
-            hash: format_smolstr!("0x{:064x}", tid_base + 50_002),
+            hash: Some(tx_hash(tid_base + 50_002)),
             kind: SmolStr::new_static("vaultDeposit"),
             asset: Some(SmolStr::new_static("USDC")),
             amount: Some(dec(30_000.0 * seed_scale)),
@@ -650,7 +641,7 @@ pub fn seed_rich_wallet(
             address,
             listing: btc_perp(),
             timestamp: ts(now_ms - 3_600_000),
-            hash: format_smolstr!("0x{:064x}", tid_base + 60_001),
+            hash: Some(tx_hash(tid_base + 60_001)),
             usdc: dec(68.5),
             position_size: dec(1.5),
             funding_rate: Decimal::new(125, 6),
@@ -659,7 +650,7 @@ pub fn seed_rich_wallet(
             address,
             listing: eth_perp(),
             timestamp: ts(now_ms - 7_200_000),
-            hash: format_smolstr!("0x{:064x}", tid_base + 60_002),
+            hash: Some(tx_hash(tid_base + 60_002)),
             usdc: dec(-22.0),
             position_size: dec(-10.0),
             funding_rate: dec(0.0001),

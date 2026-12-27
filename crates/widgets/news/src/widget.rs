@@ -2,8 +2,8 @@ use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use ahash::AHashSet;
 use data_core::{
-    download::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
     time::UnixMillis,
+    translation::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
 };
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::{domains::NewsItem, ports::KytrixDataSource};

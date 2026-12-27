@@ -394,15 +394,24 @@ fn bond_yield_bps_negative_yield_calendar_precedence_and_disconnect_retry() {
         .status;
     assert_eq!(spx_sess, kytrix_model::calendar::MarketSessionKind::Closed);
 
-    for prod in &hub.state.read().index_producers {
-        prod.mark_gap();
+    let old_tokens: Vec<_> = hub
+        .state
+        .read()
+        .index_producers
+        .iter()
+        .map(|s| s.producer.cancel_token())
+        .collect();
+    for sub in &hub.state.read().index_producers {
+        sub.producer.mark_gap();
     }
     h.pump_until(Duration::from_secs(2), |_| {
-        hub.state
-            .read()
-            .index_producers
-            .iter()
-            .any(|p| !p.is_closed())
+        old_tokens.iter().all(|t| t.is_cancelled())
+            && hub
+                .state
+                .read()
+                .index_producers
+                .iter()
+                .any(|s| !s.producer.is_closed())
     });
     hub.publish_market_index_quote(make_quote(
         "SPX",
@@ -420,8 +429,8 @@ fn bond_yield_bps_negative_yield_calendar_precedence_and_disconnect_retry() {
     });
     assert_contains_text(h.window(), "5,560.00");
 
-    for prod in hub.state.write().index_producers.drain(..) {
-        prod.close(StreamCloseReason::Disconnected);
+    for sub in hub.state.write().index_producers.drain(..) {
+        sub.producer.close(StreamCloseReason::Disconnected);
     }
     h.pump_until(Duration::from_secs(2), |harness| {
         harness.visible_texts().iter().any(|t| t.contains("Retry"))
@@ -598,14 +607,23 @@ fn rapid_stream_gap_burst_disconnect_has_content_banner_and_retry_recovery() {
     assert_contains_text(h.window(), "5,540.00");
 
     for step in 1..=5_i64 {
-        let count_before = hub.state.read().index_producers.len();
-        for prod in &hub.state.read().index_producers {
-            prod.mark_gap();
+        let old_tokens: Vec<_> = hub
+            .state
+            .read()
+            .index_producers
+            .iter()
+            .map(|s| s.producer.cancel_token())
+            .collect();
+        for sub in &hub.state.read().index_producers {
+            sub.producer.mark_gap();
         }
         h.pump_until(Duration::from_secs(2), |_| {
             let state = hub.state.read();
-            state.index_producers.len() > count_before
-                && state.index_producers.iter().any(|p| !p.is_closed())
+            old_tokens.iter().all(|t| t.is_cancelled())
+                && state
+                    .index_producers
+                    .iter()
+                    .any(|s| !s.producer.is_closed())
         });
         let price = 5540.0 + step as f64 * 5.0;
         hub.publish_market_index_quote(make_quote(
@@ -626,8 +644,8 @@ fn rapid_stream_gap_burst_disconnect_has_content_banner_and_retry_recovery() {
     }
     assert_contains_text(h.window(), "5,565.00");
 
-    for prod in hub.state.write().index_producers.drain(..) {
-        prod.close(StreamCloseReason::Disconnected);
+    for sub in hub.state.write().index_producers.drain(..) {
+        sub.producer.close(StreamCloseReason::Disconnected);
     }
     h.pump_until(Duration::from_secs(2), |harness| {
         harness.visible_texts().iter().any(|t| t.contains("Retry"))
@@ -653,15 +671,24 @@ fn rapid_stream_gap_burst_disconnect_has_content_banner_and_retry_recovery() {
             .any(|t| t.contains("5,590.00"))
     });
 
-    for prod in &hub.state.read().index_producers {
-        prod.mark_gap();
+    let old_tokens: Vec<_> = hub
+        .state
+        .read()
+        .index_producers
+        .iter()
+        .map(|s| s.producer.cancel_token())
+        .collect();
+    for sub in &hub.state.read().index_producers {
+        sub.producer.mark_gap();
     }
     h.pump_until(Duration::from_secs(2), |_| {
-        hub.state
-            .read()
-            .index_producers
-            .iter()
-            .any(|p| !p.is_closed())
+        old_tokens.iter().all(|t| t.is_cancelled())
+            && hub
+                .state
+                .read()
+                .index_producers
+                .iter()
+                .any(|s| !s.producer.is_closed())
     });
     hub.publish_market_index_quote(make_quote(
         "SPX",
@@ -1714,12 +1741,12 @@ fn table_columns_zero_overlap_across_all_tiers_and_dpis() {
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDX5D"),
-        last_price: 50_388.99,
-        open_price: 50_300.00,
-        high_price: 50_554.51,
-        low_price: 50_223.47,
-        prev_close_price: 50_250.00,
-        change_pct: ((50_388.99 - 50_250.00) / 50_250.00) * 100.0,
+        last_price: crate::fixtures::fin(50_388.99),
+        open_price: crate::fixtures::fin(50_300.00),
+        high_price: crate::fixtures::fin(50_554.51),
+        low_price: crate::fixtures::fin(50_223.47),
+        prev_close_price: crate::fixtures::fin(50_250.00),
+        change_pct: crate::fixtures::fin(((50_388.99 - 50_250.00) / 50_250.00) * 100.0),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });
@@ -1734,12 +1761,12 @@ fn table_columns_zero_overlap_across_all_tiers_and_dpis() {
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDX6D"),
-        last_price: 120_000.12,
-        open_price: 121_000.00,
-        high_price: 123_456.78,
-        low_price: 120_000.12,
-        prev_close_price: 121_000.00,
-        change_pct: ((120_000.12 - 121_000.00) / 121_000.00) * 100.0,
+        last_price: crate::fixtures::fin(120_000.12),
+        open_price: crate::fixtures::fin(121_000.00),
+        high_price: crate::fixtures::fin(123_456.78),
+        low_price: crate::fixtures::fin(120_000.12),
+        prev_close_price: crate::fixtures::fin(121_000.00),
+        change_pct: crate::fixtures::fin(((120_000.12 - 121_000.00) / 121_000.00) * 100.0),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });
@@ -1754,12 +1781,12 @@ fn table_columns_zero_overlap_across_all_tiers_and_dpis() {
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDXHI"),
-        last_price: 9_988.77,
-        open_price: 9_500.00,
-        high_price: 9_988.77,
-        low_price: 9_111.22,
-        prev_close_price: 9_400.00,
-        change_pct: ((9_988.77 - 9_400.00) / 9_400.00) * 100.0,
+        last_price: crate::fixtures::fin(9_988.77),
+        open_price: crate::fixtures::fin(9_500.00),
+        high_price: crate::fixtures::fin(9_988.77),
+        low_price: crate::fixtures::fin(9_111.22),
+        prev_close_price: crate::fixtures::fin(9_400.00),
+        change_pct: crate::fixtures::fin(((9_988.77 - 9_400.00) / 9_400.00) * 100.0),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });

@@ -10,13 +10,14 @@ use i18n::{
     catalog::{I18n, StaticEntry},
     locale::Locale,
     t,
-    template::StaticTemplate,
+    template::{StaticTemplate, StaticTemplatePart},
     translate::Translate,
 };
 
 struct CountingAlloc;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static DEALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -25,6 +26,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        DEALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -33,47 +35,56 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 #[test]
-fn static_translation_lookup_performs_zero_heap_allocations() {
-    let en = "long:\n  message: \"This is a long static translation string exceeding 23 inline bytes\"\n";
-    let zh = "long:\n  message: \"这是一段超过二十三字节的静态本地化长文本内容\"\n";
-    let catalog = Arc::new(I18n::from_yaml(en, zh).unwrap());
-    let translate = Translate::new(catalog, Locale::En);
-
-    let warmup = t!(translate, "long.message");
-    assert!(warmup.len() > 23);
-
-    let before = ALLOCATIONS.load(Ordering::SeqCst);
-    for _ in 0..1000 {
-        let text = t!(translate, "long.message");
-        assert_eq!(text.as_str(), warmup.as_str());
-    }
-    let after = ALLOCATIONS.load(Ordering::SeqCst);
-    assert_eq!(
-        after - before,
-        0,
-        "yaml static lookup must perform zero heap allocations"
-    );
-
-    const EN_STATIC: &[StaticEntry] = &[StaticEntry {
-        key: "long.message",
-        template: StaticTemplate::Static(
-            "This is a compile-time static translation string exceeding 23 inline bytes",
-        ),
-    }];
-    const ZH_STATIC: &[StaticEntry] = &[StaticEntry {
-        key: "long.message",
-        template: StaticTemplate::Static(
-            "这是一段编译期静态生成的超长本地化文本内容超过二十三字节",
-        ),
-    }];
+fn static_lookup_and_inline_interpolation_perform_zero_heap_allocations_or_deallocations() {
+    const EN_STATIC: &[StaticEntry] = &[
+        StaticEntry {
+            key: "inline.rtt",
+            template: StaticTemplate::Interpolated {
+                parts: &[
+                    StaticTemplatePart::Param("ms"),
+                    StaticTemplatePart::Literal(" ms"),
+                ],
+                min_len: 3,
+            },
+        },
+        StaticEntry {
+            key: "long.message",
+            template: StaticTemplate::Static(
+                "This is a compile-time static translation string exceeding 23 inline bytes",
+            ),
+        },
+    ];
+    const ZH_STATIC: &[StaticEntry] = &[
+        StaticEntry {
+            key: "inline.rtt",
+            template: StaticTemplate::Interpolated {
+                parts: &[
+                    StaticTemplatePart::Param("ms"),
+                    StaticTemplatePart::Literal(" ms"),
+                ],
+                min_len: 3,
+            },
+        },
+        StaticEntry {
+            key: "long.message",
+            template: StaticTemplate::Static(
+                "这是一段编译期静态生成的超长本地化文本内容超过二十三字节",
+            ),
+        },
+    ];
 
     let static_catalog = Arc::new(I18n::from_static(EN_STATIC, ZH_STATIC));
     let static_translate = Translate::new(Arc::clone(&static_catalog), Locale::En);
     let static_warmup = t!(static_translate, "long.message");
     assert!(static_warmup.len() > 23);
+    let inline_warmup = t!(static_translate, "inline.rtt", ms = 18);
+    assert_eq!(inline_warmup.as_str(), "18 ms");
+    assert!(!inline_warmup.is_heap_allocated());
 
-    let before_static = ALLOCATIONS.load(Ordering::SeqCst);
-    for _ in 0..1000 {
+    let allocs_before = ALLOCATIONS.load(Ordering::SeqCst);
+    let deallocs_before = DEALLOCATIONS.load(Ordering::SeqCst);
+
+    for i in 0..1000u32 {
         let text = t!(static_translate, "long.message");
         assert_eq!(text.as_str(), static_warmup.as_str());
         assert_eq!(
@@ -86,9 +97,13 @@ fn static_translation_lookup_performs_zero_heap_allocations() {
                 .as_str(),
             static_warmup.as_str()
         );
+        let rtt = t!(static_translate, "inline.rtt", ms = i);
+        assert!(!rtt.is_heap_allocated());
+        let cloned = static_translate.clone();
+        assert_eq!(cloned.locale(), Locale::En);
     }
     static_translate.set_locale(Locale::ZhCn);
-    for _ in 0..1000 {
+    for i in 0..1000u32 {
         let text = t!(static_translate, "long.message");
         assert!(text.len() > 23);
         assert_eq!(
@@ -97,11 +112,21 @@ fn static_translation_lookup_performs_zero_heap_allocations() {
                 .as_deref(),
             Some(text.as_str())
         );
+        let rtt = t!(static_translate, "inline.rtt", ms = i);
+        assert!(!rtt.is_heap_allocated());
     }
-    let after_static = ALLOCATIONS.load(Ordering::SeqCst);
+
+    let allocs_after = ALLOCATIONS.load(Ordering::SeqCst);
+    let deallocs_after = DEALLOCATIONS.load(Ordering::SeqCst);
+
     assert_eq!(
-        after_static - before_static,
+        allocs_after - allocs_before,
         0,
-        "compile-time static catalog lookup must perform zero heap allocations"
+        "static catalog lookup and <=23B interpolation must perform zero heap allocations"
+    );
+    assert_eq!(
+        deallocs_after - deallocs_before,
+        0,
+        "static catalog lookup and <=23B interpolation must perform zero heap deallocations"
     );
 }

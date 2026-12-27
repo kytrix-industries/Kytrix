@@ -16,8 +16,7 @@ use i18n::locale::Locale;
 use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{
-        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-        QuantityKind,
+        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind,
     },
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
@@ -148,18 +147,15 @@ impl MockCandlestickHub {
             capabilities: caps,
             has_catalog: true,
         };
-        let info = ListingInfo {
-            key: listing.clone(),
+        let info = ListingInfo::new(
+            listing.clone(),
             instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTCUSDT"),
-            price_tick: parse_decimal("0.01").unwrap(),
-            qty_step: parse_decimal("0.001").unwrap(),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        };
+            SmolStr::new_static("BTCUSDT"),
+            parse_decimal("0.01").unwrap(),
+            parse_decimal("0.001").unwrap(),
+            QuantityKind::BaseUnits,
+            caps,
+        );
         self.inner.set_catalog(vec![scope], vec![info]);
         self.inner.state.write().timeframes.insert(
             route.clone(),
@@ -1971,30 +1967,25 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     };
     let btc_perp_key = btc_perp.listing_key(binance_perp_route.clone());
     let okx_inv_key = okx_inv.listing_key(okx_swap_route.clone());
-    let btc_perp_info = ListingInfo {
-        key: btc_perp_key.clone(),
-        instrument: btc_perp,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static("BTCUSDT"),
-        price_tick: parse_decimal("0.1").unwrap(),
-        qty_step: parse_decimal("0.001").unwrap(),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: caps,
-    };
-    let okx_inv_info = ListingInfo {
-        key: okx_inv_key.clone(),
-        instrument: okx_inv,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static("BTC-USD-SWAP"),
-        price_tick: parse_decimal("0.1").unwrap(),
-        qty_step: parse_decimal("1").unwrap(),
-        contract_size: Some(parse_decimal("100").unwrap()),
-        quantity_kind: QuantityKind::Contracts,
-        capabilities: caps,
-    };
+    let btc_perp_info = ListingInfo::new(
+        btc_perp_key.clone(),
+        btc_perp,
+        SmolStr::new_static("BTCUSDT"),
+        parse_decimal("0.1").unwrap(),
+        parse_decimal("0.001").unwrap(),
+        QuantityKind::BaseUnits,
+        caps,
+    );
+    let okx_inv_info = ListingInfo::new(
+        okx_inv_key.clone(),
+        okx_inv,
+        SmolStr::new_static("BTC-USD-SWAP"),
+        parse_decimal("0.1").unwrap(),
+        parse_decimal("1").unwrap(),
+        QuantityKind::Contracts,
+        caps,
+    )
+    .with_contract_size(Some(parse_decimal("100").unwrap()));
     hub.inner.set_catalog(
         vec![
             ScopeDescriptor {
@@ -3319,18 +3310,16 @@ fn top_toolbar_layout_order_secondary_indicators_and_right_aligned_popups() {
         disambiguator: None,
     };
     let nvda_key = nvda.listing_key(us_route);
-    let nvda_info = ListingInfo {
-        key: nvda_key.clone(),
-        instrument: nvda,
-        status: ListingStatus::Trading,
-        description: Some(SmolStr::new_static("NVIDIA Corp.")),
-        native_symbol: SmolStr::new_static("NVDA.US"),
-        price_tick: parse_decimal("0.01").unwrap(),
-        qty_step: parse_decimal("1").unwrap(),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: caps,
-    };
+    let nvda_info = ListingInfo::new(
+        nvda_key.clone(),
+        nvda,
+        SmolStr::new_static("NVDA.US"),
+        parse_decimal("0.01").unwrap(),
+        parse_decimal("1").unwrap(),
+        QuantityKind::BaseUnits,
+        caps,
+    )
+    .with_description(Some(SmolStr::new_static("NVIDIA Corp.")));
     let sel = hub.setup_single_listing(nvda_info, vec![Adjustment::None, Adjustment::Forward]);
     let base_ts = 1_700_000_000_000i64;
     hub.set_on_candles(move |_| Ok(make_candles(60, base_ts, 60_000)));
@@ -3413,18 +3402,15 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     let no_ticker_key =
         no_ticker_inst.listing_key(VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT));
     let no_ticker_sel = hub_no_ticker.setup_single_listing(
-        ListingInfo {
-            key: no_ticker_key,
-            instrument: no_ticker_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("NO_TICK"),
-            price_tick: parse_decimal("0.01").unwrap(),
-            qty_step: parse_decimal("0.001").unwrap(),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: CapabilitySet::EMPTY.with(CapabilityId::Candlesticks),
-        },
+        ListingInfo::new(
+            no_ticker_key,
+            no_ticker_inst,
+            SmolStr::new_static("NO_TICK"),
+            parse_decimal("0.01").unwrap(),
+            parse_decimal("0.001").unwrap(),
+            QuantityKind::BaseUnits,
+            CapabilitySet::EMPTY.with(CapabilityId::Candlesticks),
+        ),
         vec![Adjustment::None],
     );
     let c_clone = candles.clone();
@@ -3455,18 +3441,15 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
         HYPERLIQUID_CORE_PERP,
     ));
     let hl_sel = hub_hl.setup_single_listing(
-        ListingInfo {
-            key: hl_key.clone(),
-            instrument: hl_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("HYPE"),
-            price_tick: parse_decimal("0.01").unwrap(),
-            qty_step: parse_decimal("0.1").unwrap(),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: hl_caps,
-        },
+        ListingInfo::new(
+            hl_key.clone(),
+            hl_inst,
+            SmolStr::new_static("HYPE"),
+            parse_decimal("0.01").unwrap(),
+            parse_decimal("0.1").unwrap(),
+            QuantityKind::BaseUnits,
+            hl_caps,
+        ),
         vec![Adjustment::None],
     );
     let c_clone = candles.clone();
@@ -3504,18 +3487,16 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     };
     let okx_key = okx_inst.listing_key(VenueRoute::new_static(VenueId::Okx, OKX_SWAP));
     let okx_sel = hub_okx.setup_single_listing(
-        ListingInfo {
-            key: okx_key.clone(),
-            instrument: okx_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC-USDT-SWAP"),
-            price_tick: parse_decimal("0.1").unwrap(),
-            qty_step: parse_decimal("1").unwrap(),
-            contract_size: Some(parse_decimal("0.01").unwrap()),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: hl_caps,
-        },
+        ListingInfo::new(
+            okx_key.clone(),
+            okx_inst,
+            SmolStr::new_static("BTC-USDT-SWAP"),
+            parse_decimal("0.1").unwrap(),
+            parse_decimal("1").unwrap(),
+            QuantityKind::Contracts,
+            hl_caps,
+        )
+        .with_contract_size(Some(parse_decimal("0.01").unwrap())),
         vec![Adjustment::None],
     );
     let c_clone = candles.clone();
@@ -3556,18 +3537,16 @@ fn top_toolbar_ticker_multi_venue_cold_start_missing_fields_and_fusion_isolation
     };
     let us_key = us_inst.listing_key(VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US));
     let us_sel = hub_us.setup_single_listing(
-        ListingInfo {
-            key: us_key.clone(),
-            instrument: us_inst,
-            status: ListingStatus::Trading,
-            description: Some(SmolStr::new_static("Apple Inc.")),
-            native_symbol: SmolStr::new_static("AAPL.US"),
-            price_tick: parse_decimal("0.01").unwrap(),
-            qty_step: parse_decimal("1").unwrap(),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: hl_caps,
-        },
+        ListingInfo::new(
+            us_key.clone(),
+            us_inst,
+            SmolStr::new_static("AAPL.US"),
+            parse_decimal("0.01").unwrap(),
+            parse_decimal("1").unwrap(),
+            QuantityKind::BaseUnits,
+            hl_caps,
+        )
+        .with_description(Some(SmolStr::new_static("Apple Inc."))),
         vec![Adjustment::None, Adjustment::Forward],
     );
     let c_clone = candles;
@@ -4003,17 +3982,16 @@ fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
     };
     let btc_key = btc_inst.listing_key(route.clone());
     let eth_key = eth_inst.listing_key(route.clone());
-    let make_info = |key: ListingKey, instrument: Instrument, native: &'static str| ListingInfo {
-        key,
-        instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static(native),
-        price_tick: parse_decimal("0.01").unwrap(),
-        qty_step: parse_decimal("0.001").unwrap(),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: caps,
+    let make_info = |key: ListingKey, instrument: Instrument, native: &'static str| {
+        ListingInfo::new(
+            key,
+            instrument,
+            SmolStr::new_static(native),
+            parse_decimal("0.01").unwrap(),
+            parse_decimal("0.001").unwrap(),
+            QuantityKind::BaseUnits,
+            caps,
+        )
     };
     hub.inner.set_catalog(
         vec![ScopeDescriptor {
@@ -4118,18 +4096,15 @@ fn timeframe_labels_localize_across_dropdown_quick_bar_and_tab_on_locale_switch(
             capabilities: caps,
             has_catalog: true,
         }],
-        vec![ListingInfo {
-            key: btc_key.clone(),
-            instrument: btc_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTCUSDT"),
-            price_tick: parse_decimal("0.01").unwrap(),
-            qty_step: parse_decimal("0.001").unwrap(),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        }],
+        vec![ListingInfo::new(
+            btc_key.clone(),
+            btc_inst,
+            SmolStr::new_static("BTCUSDT"),
+            parse_decimal("0.01").unwrap(),
+            parse_decimal("0.001").unwrap(),
+            QuantityKind::BaseUnits,
+            caps,
+        )],
     );
     hub.inner.state.write().timeframes.insert(
         route.clone(),
@@ -5152,30 +5127,24 @@ fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_co
     };
     let btc_key = btc_inst.listing_key(bin_route.clone());
     let eth_key = eth_inst.listing_key(okx_route.clone());
-    let btc_info = ListingInfo {
-        key: btc_key.clone(),
-        instrument: btc_inst,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static("BTCUSDT"),
-        price_tick: parse_decimal("0.01").unwrap(),
-        qty_step: parse_decimal("0.0001").unwrap(),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: caps,
-    };
-    let eth_info = ListingInfo {
-        key: eth_key.clone(),
-        instrument: eth_inst,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static("ETH-USDT-SWAP"),
-        price_tick: parse_decimal("0.01").unwrap(),
-        qty_step: parse_decimal("0.01").unwrap(),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: caps,
-    };
+    let btc_info = ListingInfo::new(
+        btc_key.clone(),
+        btc_inst,
+        SmolStr::new_static("BTCUSDT"),
+        parse_decimal("0.01").unwrap(),
+        parse_decimal("0.0001").unwrap(),
+        QuantityKind::BaseUnits,
+        caps,
+    );
+    let eth_info = ListingInfo::new(
+        eth_key.clone(),
+        eth_inst,
+        SmolStr::new_static("ETH-USDT-SWAP"),
+        parse_decimal("0.01").unwrap(),
+        parse_decimal("0.01").unwrap(),
+        QuantityKind::BaseUnits,
+        caps,
+    );
 
     hub.inner.set_venue_load_fixture(
         VenueId::Binance,

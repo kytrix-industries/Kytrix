@@ -1,8 +1,11 @@
 use bytes::Bytes;
 
-use crate::wire::schema::{
-    ClientFrame, ClientRequest, MAX_CLIENT_WS_FRAME_BYTES, MAX_SERVER_WS_FRAME_BYTES, ServerFrame,
-    WireError, deduplicate_topics, validate_server_frame_bounds,
+use crate::wire::{
+    borrowed::BorrowedServerFrame,
+    schema::{
+        ClientFrame, ClientRequest, MAX_CLIENT_WS_FRAME_BYTES, MAX_SERVER_WS_FRAME_BYTES,
+        ServerFrame, WireError, deduplicate_topics, validate_server_frame_bounds,
+    },
 };
 
 pub fn encode_client_frame_into(
@@ -35,6 +38,20 @@ pub fn decode_server_frame_with(
         .map_err(|_| WireError::DecodeFailed)?;
     validate_server_frame_bounds(&frame)?;
     Ok(frame)
+}
+
+pub(crate) fn decode_borrowed_server_frame<'a>(
+    bytes: &'a [u8],
+    buf: &'a mut bitcode::Buffer,
+) -> Result<BorrowedServerFrame<'a>, WireError> {
+    if bytes.len() > MAX_SERVER_WS_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge {
+            actual: bytes.len(),
+            max: MAX_SERVER_WS_FRAME_BYTES,
+        });
+    }
+    buf.decode::<BorrowedServerFrame<'a>>(bytes)
+        .map_err(|_| WireError::DecodeFailed)
 }
 
 pub fn encode_server_frame_into(frame: &ServerFrame, buf: &mut bitcode::Buffer) -> Bytes {

@@ -21,5 +21,9 @@ tokio-util.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 
+[[bench]]
+name = "perf_gate"
+harness = false
+
 [lints]
 workspace = true

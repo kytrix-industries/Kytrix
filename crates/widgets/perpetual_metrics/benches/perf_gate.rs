@@ -10,8 +10,7 @@ use i18n::{locale::Locale, translate::Translate};
 use market_model::{
     error::MarketError,
     instrument::{
-        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-        QuantityKind,
+        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind,
     },
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
@@ -160,18 +159,15 @@ impl PerfStatsHub {
             capabilities: caps,
             has_catalog: true,
         };
-        let info = ListingInfo {
-            key: listing.clone(),
-            instrument: inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTCUSDT"),
-            price_tick: parse_decimal("0.1").unwrap(),
-            qty_step: parse_decimal("0.001").unwrap(),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        };
+        let info = ListingInfo::new(
+            listing.clone(),
+            inst,
+            SmolStr::new_static("BTCUSDT"),
+            parse_decimal("0.1").unwrap(),
+            parse_decimal("0.001").unwrap(),
+            QuantityKind::BaseUnits,
+            caps,
+        );
         inner.set_catalog(vec![scope], vec![info]);
         {
             let mut st = inner.state.write();

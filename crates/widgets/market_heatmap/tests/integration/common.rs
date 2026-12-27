@@ -23,9 +23,7 @@ use kytrix_model::{
 };
 use market_model::{
     error::MarketError,
-    instrument::{
-        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{
         Adjustment, Candle, CandleQuery, EquitySnapshot, EquityTradeStatus, ExtendedHoursQuote,
         ForceOrder, LongShortRatioPoint, MarketTrade, OpenInterestPoint, OrderBookSnapshot,
@@ -621,18 +619,15 @@ pub fn spot_entry(route: &VenueRoute, base: &str, quote: &str, native: &str) -> 
         quote: SmolStr::new(quote),
         disambiguator: None,
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(native),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 3),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: ALL_TICKERS_CAPS,
-    }
+        SmolStr::new(native),
+        Decimal::new(1, 2),
+        Decimal::new(1, 3),
+        QuantityKind::BaseUnits,
+        ALL_TICKERS_CAPS,
+    )
 }
 
 pub fn perp_entry(
@@ -647,18 +642,15 @@ pub fn perp_entry(
         quote: SmolStr::new(quote),
         settle: SmolStr::new(settle),
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(native),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 3),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: PERP_SNAP_CAPS,
-    }
+        SmolStr::new(native),
+        Decimal::new(1, 2),
+        Decimal::new(1, 3),
+        QuantityKind::BaseUnits,
+        PERP_SNAP_CAPS,
+    )
 }
 
 pub fn us_equity_entry(symbol: &str) -> ListingInfo {
@@ -668,18 +660,15 @@ pub fn us_equity_entry(symbol: &str) -> ListingInfo {
         quote: SmolStr::new_static("USD"),
         disambiguator: None,
     };
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::from(format!("{symbol}.US")),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::ONE,
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: US_EQUITY_CAPS,
-    }
+        SmolStr::from(format!("{symbol}.US")),
+        Decimal::new(1, 2),
+        Decimal::ONE,
+        QuantityKind::BaseUnits,
+        US_EQUITY_CAPS,
+    )
 }
 
 pub fn make_ticker(key: ListingKey, open: &str, last: &str, quote_volume: &str) -> Ticker {

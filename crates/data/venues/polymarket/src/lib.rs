@@ -1,9 +1,9 @@
 pub mod adapter;
-mod categories;
-mod clob;
-mod gamma;
-mod http_client;
-mod ws;
+pub mod categories;
+pub mod clob;
+pub mod gamma;
+pub mod http_client;
+pub mod ws;
 
 #[cfg(test)]
 mod polymarket_tests;

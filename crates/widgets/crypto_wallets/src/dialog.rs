@@ -551,14 +551,14 @@ impl ManageWalletsDialog {
         self.rows_cache.clear();
         if let Some(eth) = input.eth_selections {
             for sel in eth {
-                let key = WalletKey::new(WalletChain::Ethereum, sel.address.clone());
+                let key = WalletKey::new(WalletChain::Ethereum, sel.address.to_smol_str());
                 let alias = input.aliases.get(&key).cloned();
                 self.rows_cache.push(DialogRowEntry { key, alias });
             }
         }
         if let Some(sol) = input.sol_selections {
             for sel in sol {
-                let key = WalletKey::new(WalletChain::Solana, sel.address.clone());
+                let key = WalletKey::new(WalletChain::Solana, sel.address.to_smol_str());
                 let alias = input.aliases.get(&key).cloned();
                 self.rows_cache.push(DialogRowEntry { key, alias });
             }

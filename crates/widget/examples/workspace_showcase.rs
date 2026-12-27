@@ -1,6 +1,11 @@
 use std::sync::Arc;
 
-use i18n::{catalog::I18n, locale::Locale, translate::Translate};
+use i18n::{
+    catalog::{I18n, StaticEntry},
+    locale::Locale,
+    template::StaticTemplate,
+    translate::Translate,
+};
 use market_model::{
     instrument::{InstrumentSelection, ListingKey},
     venue::{CapabilityId, VenueId, VenueRoute},
@@ -43,9 +48,43 @@ use widget::{
     services::WidgetHost,
 };
 
+const SHOWCASE_ENTRIES: &[StaticEntry] = &[
+    StaticEntry {
+        key: "widget.empty.hint",
+        template: StaticTemplate::Static("Select a widget to mount"),
+    },
+    StaticEntry {
+        key: "widget.empty.title",
+        template: StaticTemplate::Static("Empty Pane"),
+    },
+    StaticEntry {
+        key: "widget.showcase.candlestick",
+        template: StaticTemplate::Static("Candlestick"),
+    },
+    StaticEntry {
+        key: "widget.showcase.news",
+        template: StaticTemplate::Static("Macro Wire"),
+    },
+    StaticEntry {
+        key: "widget.showcase.order_book",
+        template: StaticTemplate::Static("Order Book"),
+    },
+    StaticEntry {
+        key: "widget.showcase.watchlist",
+        template: StaticTemplate::Static("Watchlist"),
+    },
+    StaticEntry {
+        key: "widget.tab.new",
+        template: StaticTemplate::Static("New Tab"),
+    },
+    StaticEntry {
+        key: "window.pane.select_widget",
+        template: StaticTemplate::Static("Select Widget"),
+    },
+];
+
 fn showcase_translate() -> Translate {
-    let yaml = "widget:\n  empty:\n    title: Empty Pane\n    hint: Select a widget to mount\n  tab:\n    new: New Tab\n  showcase:\n    candlestick: Candlestick\n    order_book: Order Book\n    watchlist: Watchlist\n    news: Macro Wire\nwindow:\n  pane:\n    select_widget: Select Widget\n";
-    let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
+    let i18n = I18n::from_static(SHOWCASE_ENTRIES, SHOWCASE_ENTRIES);
     Translate::new(Arc::new(i18n), Locale::En)
 }
 

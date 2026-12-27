@@ -38,7 +38,7 @@ pub enum TransportError {
     #[error("websocket connect failed: {reason}")]
     WebSocketConnect { reason: SmolStr, is_timeout: bool },
     #[error("websocket io failed: {reason}")]
-    WebSocketIo { reason: SmolStr },
+    WebSocketIo { reason: SmolStr, is_timeout: bool },
     #[error("probe failed: {reason}")]
     Probe { reason: SmolStr, is_timeout: bool },
     #[error("invalid probe scheme `{scheme}`")]
@@ -46,6 +46,8 @@ pub enum TransportError {
     #[error("transport closed")]
     Closed,
 }
+
+const _: () = assert!(std::mem::size_of::<TransportError>() <= 32);
 
 impl TransportError {
     pub const fn is_connect_only(&self) -> bool {
@@ -67,6 +69,9 @@ impl TransportError {
                 is_timeout: true,
                 ..
             } | Self::WebSocketConnect {
+                is_timeout: true,
+                ..
+            } | Self::WebSocketIo {
                 is_timeout: true,
                 ..
             } | Self::Probe {

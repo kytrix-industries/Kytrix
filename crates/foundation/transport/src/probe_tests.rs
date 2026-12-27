@@ -1206,10 +1206,7 @@ async fn probe_http_connect_anti_optimistic_200_auth_and_faults() {
             ProxyRule::Http(ProxyEndpoint {
                 host: SmolStr::new_static("127.0.0.1"),
                 port: auth_proxy.port(),
-                auth: Some(ProxyAuth {
-                    username: SmolStr::new_static("alice"),
-                    password: SmolStr::new_static("s3cr3t"),
-                }),
+                auth: Some(ProxyAuth::new("alice", "s3cr3t")),
             }),
         )
         .with_override(
@@ -1217,10 +1214,7 @@ async fn probe_http_connect_anti_optimistic_200_auth_and_faults() {
             ProxyRule::Http(ProxyEndpoint {
                 host: SmolStr::new_static("127.0.0.1"),
                 port: auth_proxy.port(),
-                auth: Some(ProxyAuth {
-                    username: SmolStr::new_static("alice"),
-                    password: SmolStr::new_static("wrong"),
-                }),
+                auth: Some(ProxyAuth::new("alice", "wrong")),
             }),
         )
         .with_override(
@@ -1384,10 +1378,7 @@ async fn probe_socks5_dns_modes_auth_bnd_drain_and_faults() {
             ProxyRule::Socks5(Socks5Endpoint {
                 host: SmolStr::new_static("127.0.0.1"),
                 port: s5_remote.port(),
-                auth: Some(ProxyAuth {
-                    username: SmolStr::new_static("user"),
-                    password: SmolStr::new_static("pass"),
-                }),
+                auth: Some(ProxyAuth::new("user", "pass")),
                 resolve_dns_at_remote: true,
             }),
         )
@@ -1396,10 +1387,7 @@ async fn probe_socks5_dns_modes_auth_bnd_drain_and_faults() {
             ProxyRule::Socks5(Socks5Endpoint {
                 host: SmolStr::new_static("127.0.0.1"),
                 port: s5_remote.port(),
-                auth: Some(ProxyAuth {
-                    username: SmolStr::new_static("user"),
-                    password: SmolStr::new_static("nope"),
-                }),
+                auth: Some(ProxyAuth::new("user", "nope")),
                 resolve_dns_at_remote: true,
             }),
         )
@@ -1408,10 +1396,7 @@ async fn probe_socks5_dns_modes_auth_bnd_drain_and_faults() {
             ProxyRule::Socks5(Socks5Endpoint {
                 host: SmolStr::new_static("127.0.0.1"),
                 port: s5_remote.port(),
-                auth: Some(ProxyAuth {
-                    username: SmolStr::new("u".repeat(256)),
-                    password: SmolStr::new_static("p"),
-                }),
+                auth: Some(ProxyAuth::new("u".repeat(256), "p")),
                 resolve_dns_at_remote: true,
             }),
         )
@@ -1644,11 +1629,15 @@ async fn probe_ipv6_singleflight_eviction_ttl_and_cancellation() {
     let waiter_u = stall_url.clone();
     let waiter_r = route.clone();
     let waiter_c = CancellationToken::new();
+    let waiter_c_trig = waiter_c.clone();
     let waiter_task =
         tokio::spawn(async move { waiter_p.probe(&waiter_r, &waiter_u, &waiter_c).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
     leader_task.abort();
     let _ = leader_task.await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiter_task.is_finished());
+    waiter_c_trig.cancel();
     let waiter_res = waiter_task.await.unwrap();
     assert_eq!(waiter_res, Err(TransportError::Cancelled));
 
@@ -2112,10 +2101,7 @@ async fn probe_cancellation_race_and_tunnel_edge_errors() {
         ProxyRule::Socks5(Socks5Endpoint {
             host: SmolStr::new_static("127.0.0.1"),
             port: eof_s5_addr.port(),
-            auth: Some(ProxyAuth {
-                username: SmolStr::new_static("u"),
-                password: SmolStr::new_static("p"),
-            }),
+            auth: Some(ProxyAuth::new("u", "p")),
             resolve_dns_at_remote: true,
         }),
     ));
@@ -2629,4 +2615,377 @@ async fn probe_per_route_isolation_metadata_update_and_system_flip() {
 
     assert!(life.shutdown_and_wait(Duration::from_secs(2)).await);
     c_h2.cancel();
+}
+
+async fn spawn_https_connect_proxy() -> (SocketAddr, Arc<MutexCaptured>, CancellationToken) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(MutexCaptured::default());
+    let acceptor = make_tls_acceptor(&[b"http/1.1"]);
+    let cancel = CancellationToken::new();
+    let task_cap = Arc::clone(&captured);
+    let task_cancel = cancel.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let tcp = tokio::select! {
+                _ = task_cancel.cancelled() => break,
+                res = listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            let acc = acceptor.clone();
+            let cap = Arc::clone(&task_cap);
+            tokio::spawn(async move {
+                let Ok(mut client) = acc.accept(tcp).await else {
+                    return;
+                };
+                let Some(head) = read_http_request_head(&mut client).await else {
+                    return;
+                };
+                cap.push_head(head.clone());
+                let Some(target) = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.strip_prefix("CONNECT "))
+                    .and_then(|r| r.split_ascii_whitespace().next())
+                else {
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                };
+                let Ok(mut upstream) = TcpStream::connect(target).await else {
+                    let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return;
+                };
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let _ = client.flush().await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    (addr, captured, cancel)
+}
+
+#[tokio::test]
+async fn probe_https_proxy_coalesced_2xx_crlf_lru_and_healthy_cancel() {
+    let (up_addr, up_stats, c_up) = spawn_h2_tls_server(
+        "127.0.0.1:0",
+        Duration::from_millis(20),
+        H2FaultMode::Normal,
+        None,
+    )
+    .await;
+    let (https_proxy_addr, https_cap, c_hp) = spawn_https_connect_proxy().await;
+
+    let r_https = RouteKey::new_static("https-proxy");
+    let r_bad_colon = RouteKey::new_static("http-colon-user");
+    let r_coalesced = RouteKey::new_static("http-coalesced");
+
+    let coalesced_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coalesced_addr = coalesced_listener.local_addr().unwrap();
+    let c_coal = CancellationToken::new();
+    let c_coal_t = c_coal.clone();
+    tokio::spawn(async move {
+        loop {
+            let mut client = tokio::select! {
+                _ = c_coal_t.cancelled() => break,
+                res = coalesced_listener.accept() => match res {
+                    Ok((s, _)) => s,
+                    Err(_) => break,
+                }
+            };
+            tokio::spawn(async move {
+                if read_http_request_head(&mut client).await.is_none() {
+                    return;
+                }
+                let combined = b"HTTP/1.1 201 Created\r\n\r\nHTTP/1.1 200 OK\r\nServer: Caf\xE9\r\nConnection: keep-alive\r\n\r\n";
+                let _ = client.write_all(combined).await;
+                let _ = client.flush().await;
+                let _ = read_http_request_head(&mut client).await;
+            });
+        }
+    });
+
+    let table = ProxyTable::default()
+        .with_override(
+            r_https.clone(),
+            ProxyRule::Https(ProxyEndpoint {
+                host: SmolStr::new_static("localhost"),
+                port: https_proxy_addr.port(),
+                auth: Some(ProxyAuth::new("bob", "secret")),
+            }),
+        )
+        .with_override(
+            r_bad_colon.clone(),
+            ProxyRule::Http(ProxyEndpoint {
+                host: SmolStr::new_static("127.0.0.1"),
+                port: coalesced_addr.port(),
+                auth: Some(ProxyAuth::new("bad:user", "pass")),
+            }),
+        )
+        .with_override(
+            r_coalesced.clone(),
+            ProxyRule::Http(ProxyEndpoint {
+                host: SmolStr::new_static("127.0.0.1"),
+                port: coalesced_addr.port(),
+                auth: None,
+            }),
+        );
+
+    let (prober, _, life) =
+        new_prober_with_router(test_tls_policy(true), table, ProbeConfig::default());
+    let cancel = CancellationToken::new();
+    let up_url = Url::parse(&format!("wss://127.0.0.1:{}/ws", up_addr.port())).unwrap();
+
+    let s_https = prober.probe(&r_https, &up_url, &cancel).await.unwrap();
+    assert_eq!(s_https.protocol, ProbeProtocol::Http2Ping);
+    assert_eq!(https_cap.heads.lock().len(), 1);
+    assert_eq!(up_stats.accepts.load(Ordering::Acquire), 1);
+
+    assert!(matches!(
+        prober.probe(&r_bad_colon, &up_url, &cancel).await,
+        Err(TransportError::InvalidProxy { .. })
+    ));
+
+    let plain_target = Url::parse("http://127.0.0.1:80/").unwrap();
+    let s_coal = prober
+        .probe(&r_coalesced, &plain_target, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(s_coal.protocol, ProbeProtocol::Http1Head);
+
+    let crlf_prober = EndpointProber::new(
+        TransportPolicy {
+            allow_plaintext: true,
+            extra_root_certificates: Vec::new(),
+            user_agent: SmolStr::new_static("Bad\r\nX-Injected: 1"),
+        },
+        Arc::new(ProxyRouter::new(
+            ProxyTable::default(),
+            Arc::new(DefaultSystemProxy::default()),
+        )),
+        Arc::new(LifecycleBarrier::new()),
+    );
+    assert!(matches!(
+        crlf_prober
+            .probe(&RouteKey::new_static("x"), &plain_target, &cancel)
+            .await,
+        Err(TransportError::ClientBuild { .. })
+    ));
+
+    let (slow_h2_addr, slow_stats, c_slow) = spawn_h2_tls_server(
+        "127.0.0.1:0",
+        Duration::from_millis(80),
+        H2FaultMode::Normal,
+        None,
+    )
+    .await;
+    let slow_url = Url::parse(&format!("wss://127.0.0.1:{}/", slow_h2_addr.port())).unwrap();
+    let r_dir = RouteKey::new_static("direct-h2");
+    assert!(prober.probe(&r_dir, &slow_url, &cancel).await.is_ok());
+    assert_eq!(slow_stats.accepts.load(Ordering::Acquire), 1);
+
+    let p1 = Arc::clone(&prober);
+    let r1 = r_dir.clone();
+    let u1 = slow_url.clone();
+    let c1 = cancel.clone();
+    let t1 = tokio::spawn(async move { p1.probe(&r1, &u1, &c1).await });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let c2 = CancellationToken::new();
+    let c2_trig = c2.clone();
+    let p2 = Arc::clone(&prober);
+    let r2 = r_dir.clone();
+    let u2 = slow_url.clone();
+    let t2 = tokio::spawn(async move { p2.probe(&r2, &u2, &c2).await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    c2_trig.cancel();
+    assert!(matches!(t2.await.unwrap(), Err(TransportError::Cancelled)));
+    assert!(t1.await.unwrap().is_ok());
+    assert!(prober.probe(&r_dir, &slow_url, &cancel).await.is_ok());
+    assert_eq!(slow_stats.accepts.load(Ordering::Acquire), 1);
+
+    let (lru_a_addr, lru_a_stats, c_la) =
+        spawn_h2_tls_server("127.0.0.1:0", Duration::ZERO, H2FaultMode::Normal, None).await;
+    let (lru_b_addr, lru_b_stats, c_lb) =
+        spawn_h2_tls_server("127.0.0.1:0", Duration::ZERO, H2FaultMode::Normal, None).await;
+    let (lru_c_addr, _, c_lc) =
+        spawn_h2_tls_server("127.0.0.1:0", Duration::ZERO, H2FaultMode::Normal, None).await;
+    let (lru_prober, _, lru_life) = new_prober_with_router(
+        test_tls_policy(false),
+        ProxyTable::default(),
+        ProbeConfig {
+            max_pooled: 2,
+            ..ProbeConfig::default()
+        },
+    );
+    let ua = Url::parse(&format!("wss://127.0.0.1:{}/", lru_a_addr.port())).unwrap();
+    let ub = Url::parse(&format!("wss://127.0.0.1:{}/", lru_b_addr.port())).unwrap();
+    let uc = Url::parse(&format!("wss://127.0.0.1:{}/", lru_c_addr.port())).unwrap();
+    assert!(lru_prober.probe(&r_dir, &ua, &cancel).await.is_ok());
+    assert!(lru_prober.probe(&r_dir, &ub, &cancel).await.is_ok());
+    assert!(lru_prober.probe(&r_dir, &ua, &cancel).await.is_ok());
+    assert!(lru_prober.probe(&r_dir, &uc, &cancel).await.is_ok());
+    assert!(lru_prober.probe(&r_dir, &ua, &cancel).await.is_ok());
+    assert_eq!(lru_a_stats.accepts.load(Ordering::Acquire), 1);
+    assert!(lru_prober.probe(&r_dir, &ub, &cancel).await.is_ok());
+    assert_eq!(lru_b_stats.accepts.load(Ordering::Acquire), 2);
+
+    assert!(crate::probe::parse_h1_response(b"HTTP/1.1 200 OK\r\n\r\n", 100).is_err());
+    let obs_text_resp = b"HTTP/1.1 200 OK\r\nServer: Caf\xE9\r\nConnection: keep-alive \r\n\r\n";
+    assert!(crate::probe::parse_h1_response(obs_text_resp, obs_text_resp.len() - 4).unwrap());
+    assert_eq!(
+        crate::tunnel::parse_connect_status(b"HTTP/1.1   204 No Content").unwrap(),
+        204
+    );
+
+    let tls_cfg =
+        crate::pool::build_tls_config(&test_tls_policy(true), &[b"h2", b"http/1.1"]).unwrap();
+    let bad_target_proxy = ResolvedProxy::Http(ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: coalesced_addr.port(),
+        auth: None,
+    });
+    assert!(
+        crate::tunnel::connect_probe_stream(
+            &bad_target_proxy,
+            "bad\r\nhost",
+            443,
+            false,
+            &tls_cfg,
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await
+        .is_err()
+    );
+
+    let bad_https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_https_port = bad_https_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = bad_https_listener.accept().await {
+            let _ = s.write_all(b"NOT_TLS").await;
+        }
+    });
+    let bad_https_proxy = ResolvedProxy::Https(ProxyEndpoint {
+        host: SmolStr::new_static("127.0.0.1"),
+        port: bad_https_port,
+        auth: None,
+    });
+    assert!(
+        crate::tunnel::connect_probe_stream(
+            &bad_https_proxy,
+            "127.0.0.1",
+            up_addr.port(),
+            false,
+            &tls_cfg,
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await
+        .is_err()
+    );
+
+    let plain_echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain_echo_port = plain_echo.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = plain_echo.accept().await;
+    });
+    let mut plain_conn = crate::tunnel::connect_probe_stream(
+        &ResolvedProxy::Direct,
+        "127.0.0.1",
+        plain_echo_port,
+        false,
+        &tls_cfg,
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let _ = plain_conn.io.flush().await;
+    let _ = plain_conn.io.shutdown().await;
+
+    let mut tls_proxy_conn = crate::tunnel::connect_probe_stream(
+        &ResolvedProxy::Https(ProxyEndpoint {
+            host: SmolStr::new_static("localhost"),
+            port: https_proxy_addr.port(),
+            auth: Some(ProxyAuth::new("bob", "secret")),
+        }),
+        "127.0.0.1",
+        up_addr.port(),
+        false,
+        &tls_cfg,
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let _ = tls_proxy_conn.io.shutdown().await;
+
+    assert_eq!(
+        crate::tunnel::resolve_local_ip("127.0.0.1", 80)
+            .await
+            .unwrap(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+    assert_eq!(
+        crate::tunnel::resolve_local_ip("::1", 80).await.unwrap(),
+        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    );
+    assert!(
+        crate::tunnel::resolve_local_ip("nonexistent.invalid", 80)
+            .await
+            .is_err()
+    );
+
+    let rst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rst_port = rst_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = rst_listener.accept().await {
+            let mut b = [0u8; 256];
+            let _ = s.read(&mut b).await;
+            let _ = s.set_zero_linger();
+            drop(s);
+        }
+    });
+    let rst_url = Url::parse(&format!("http://127.0.0.1:{rst_port}/")).unwrap();
+    assert!(prober.probe(&r_dir, &rst_url, &cancel).await.is_err());
+
+    let (sf_slow_addr, sf_slow_stats, c_sf_slow) = spawn_h2_tls_server(
+        "127.0.0.1:0",
+        Duration::from_millis(10),
+        H2FaultMode::Normal,
+        None,
+    )
+    .await;
+    let sf_url = Url::parse(&format!("wss://127.0.0.1:{}/", sf_slow_addr.port())).unwrap();
+    let c_lead = CancellationToken::new();
+    let c_lead_t = c_lead.clone();
+    let lp = Arc::clone(&prober);
+    let lr = r_dir.clone();
+    let lu = sf_url.clone();
+    let leader_fut = tokio::spawn(async move { lp.probe(&lr, &lu, &c_lead).await });
+    let fp = Arc::clone(&prober);
+    let fr = r_dir.clone();
+    let fu = sf_url.clone();
+    let fc = cancel.clone();
+    let follower_fut = tokio::spawn(async move { fp.probe(&fr, &fu, &fc).await });
+    c_lead_t.cancel();
+    let _ = leader_fut.await.unwrap();
+    assert!(follower_fut.await.unwrap().is_ok());
+    assert_eq!(sf_slow_stats.accepts.load(Ordering::Acquire), 1);
+
+    assert!(lru_life.shutdown_and_wait(Duration::from_secs(2)).await);
+    assert!(life.shutdown_and_wait(Duration::from_secs(2)).await);
+    for tok in [c_up, c_hp, c_coal, c_slow, c_la, c_lb, c_lc, c_sf_slow] {
+        tok.cancel();
+    }
 }

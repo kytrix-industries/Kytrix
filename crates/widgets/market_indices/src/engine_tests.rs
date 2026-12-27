@@ -2,8 +2,8 @@ use data_core::time::UnixMillis;
 use kytrix_model::{
     calendar::{CalendarSourceTier, MarketCalendarState, test_default_calendar},
     domains::{
-        LocalizedLabel, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexQuote, MarketIndicesCatalog,
+        AsciiCode8, AsciiCode16, FiniteF64, LocalizedLabel, MarketIndexAssetClass,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexQuote, MarketIndicesCatalog,
     },
 };
 use smol_str::SmolStr;
@@ -49,8 +49,8 @@ fn sample_catalog() -> MarketIndicesCatalog {
                 },
                 asset_class: MarketIndexAssetClass::EquityIndex,
                 price_decimals: 2,
-                market_id: Some(SmolStr::new_static("XNYS")),
-                currency: Some(SmolStr::new_static("USD")),
+                market_id: Some(AsciiCode16::new_static("XNYS")),
+                currency: Some(AsciiCode8::new_static("USD")),
                 featured: true,
             },
             MarketIndexDefinition {
@@ -62,8 +62,8 @@ fn sample_catalog() -> MarketIndicesCatalog {
                 },
                 asset_class: MarketIndexAssetClass::EquityIndex,
                 price_decimals: 2,
-                market_id: Some(SmolStr::new_static("XNAS")),
-                currency: Some(SmolStr::new_static("USD")),
+                market_id: Some(AsciiCode16::new_static("XNAS")),
+                currency: Some(AsciiCode8::new_static("USD")),
                 featured: true,
             },
             MarketIndexDefinition {
@@ -75,8 +75,8 @@ fn sample_catalog() -> MarketIndicesCatalog {
                 },
                 asset_class: MarketIndexAssetClass::EquityIndex,
                 price_decimals: 2,
-                market_id: Some(SmolStr::new_static("XNYS")),
-                currency: Some(SmolStr::new_static("USD")),
+                market_id: Some(AsciiCode16::new_static("XNYS")),
+                currency: Some(AsciiCode8::new_static("USD")),
                 featured: false,
             },
             MarketIndexDefinition {
@@ -88,8 +88,8 @@ fn sample_catalog() -> MarketIndicesCatalog {
                 },
                 asset_class: MarketIndexAssetClass::EquityIndex,
                 price_decimals: 2,
-                market_id: Some(SmolStr::new_static("XLON")),
-                currency: Some(SmolStr::new_static("GBP")),
+                market_id: Some(AsciiCode16::new_static("XLON")),
+                currency: Some(AsciiCode8::new_static("GBP")),
                 featured: true,
             },
         ],
@@ -109,12 +109,12 @@ fn sel(code: &str) -> SelectedIndexEntry {
 fn quote(code: &str, last: f64, pct: f64, ts_ms: i64) -> MarketIndexQuote {
     MarketIndexQuote {
         code: SmolStr::new(code),
-        last_price: last,
-        open_price: last,
-        high_price: last + 5.0,
-        low_price: last - 5.0,
-        prev_close_price: last / (1.0 + pct / 100.0),
-        change_pct: pct,
+        last_price: FiniteF64::new(last).expect("finite"),
+        open_price: FiniteF64::new(last).expect("finite"),
+        high_price: FiniteF64::new(last + 5.0).expect("finite"),
+        low_price: FiniteF64::new(last - 5.0).expect("finite"),
+        prev_close_price: FiniteF64::new(last / (1.0 + pct / 100.0)).expect("finite"),
+        change_pct: FiniteF64::new(pct).expect("finite"),
         is_trading: true,
         timestamp_ms: UnixMillis::new(ts_ms).expect("ts"),
     }

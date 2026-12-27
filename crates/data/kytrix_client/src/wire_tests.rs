@@ -2,8 +2,8 @@ use proptest::prelude::*;
 
 use crate::wire::{
     codec::{
-        decode_client_frame_with, decode_server_frame_with, encode_client_frame_into,
-        encode_server_frame_into,
+        decode_borrowed_server_frame, decode_client_frame_with, decode_server_frame_with,
+        encode_client_frame_into, encode_server_frame_into,
     },
     schema::{
         AccountIdentity, CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint,
@@ -12,30 +12,31 @@ use crate::wire::{
         CryptoFearAndGreedSeries, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, ErrorCode, EtfAsset, EtfAssetTable, EtfFlowRow,
         FearAndGreedHistoryPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
-        MAX_AMOUNT_STR_LEN, MAX_AUTH_TOKEN_LEN, MAX_CALENDAR_COUNTRY_LEN,
-        MAX_CALENDAR_CURRENCY_LEN, MAX_CALENDAR_DESC_LEN, MAX_CALENDAR_EVENTS,
-        MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_ID_LEN, MAX_CALENDAR_METRIC_LEN,
-        MAX_CALENDAR_NAME_LEN, MAX_CALENDAR_REF_LEN, MAX_CALENDAR_SOURCE_LEN,
-        MAX_CALENDAR_UNIT_LEN, MAX_CLIENT_WS_FRAME_BYTES, MAX_CNN_INDICATOR_POINTS,
-        MAX_CNN_INDICATORS, MAX_DISPLAY_HANDLE_LEN, MAX_DISPLAY_NAME_LEN, MAX_ETF_ASSETS,
-        MAX_ETF_ROWS, MAX_ETF_TICKERS, MAX_EVENT_ID_LEN, MAX_FEAR_AND_GREED_HISTORY_POINTS,
-        MAX_FEAR_AND_GREED_SCORE_BPS, MAX_INDEX_CATEGORIES, MAX_INDEX_CURRENCY_LEN,
-        MAX_INDEX_DEFINITIONS, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
-        MAX_INDEX_PRICE_DECIMALS, MAX_LINKED_IDENTITIES, MAX_NEWS_CHANNEL_LEN,
-        MAX_NEWS_CONTENT_LEN, MAX_NEWS_ID_LEN, MAX_NEWS_SNAPSHOT, MAX_NEWS_TITLE_LEN,
-        MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES, MAX_SUBSCRIPTION_TOPICS, MAX_TOKEN_SYMBOL_LEN,
-        MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN, MAX_URL_LEN, MAX_USER_ID_LEN, MAX_WALLET_ADDRESS_LEN,
-        MAX_WALLET_SELECTIONS, MAX_WALLET_TOKEN_DECIMALS, MAX_X_DESCRIPTION_LEN,
-        MAX_X_HANDLE_OR_URL_LEN, MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS, MAX_X_MEDIA_PIXELS,
-        MAX_X_POSTS, MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SELECTIONS, MAX_X_TEXT_SEGMENTS,
-        MAX_X_USERNAME_LEN, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
-        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, OAuthProvider, PlanCode, PlanFeatures,
-        PushEvent, RejectedTopic, ResponsePayload, ServerFrame, SessionState, Topic,
-        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
-        WalletTxKind, WireError, XFeedEvent, XMedia, XPost, XPostContent, XPostReference,
-        XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        is_valid_calendar_date, validate_fear_and_greed_snapshot, validate_server_frame_bounds,
+        MAX_AMOUNT_STR_LEN, MAX_AUTH_CHALLENGE_TTL_MS, MAX_AUTH_TOKEN_LEN,
+        MAX_CALENDAR_COUNTRY_LEN, MAX_CALENDAR_CURRENCY_LEN, MAX_CALENDAR_DESC_LEN,
+        MAX_CALENDAR_EVENTS, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_ID_LEN,
+        MAX_CALENDAR_METRIC_LEN, MAX_CALENDAR_NAME_LEN, MAX_CALENDAR_REF_LEN,
+        MAX_CALENDAR_SOURCE_LEN, MAX_CALENDAR_UNIT_LEN, MAX_CLIENT_WS_FRAME_BYTES,
+        MAX_CNN_INDICATOR_POINTS, MAX_CNN_INDICATORS, MAX_DISPLAY_HANDLE_LEN, MAX_DISPLAY_NAME_LEN,
+        MAX_ETF_ASSETS, MAX_ETF_ROWS, MAX_ETF_TICKER_LEN, MAX_ETF_TICKERS, MAX_EVENT_ID_LEN,
+        MAX_FEAR_AND_GREED_HISTORY_POINTS, MAX_FEAR_AND_GREED_SCORE_BPS, MAX_INDEX_CATEGORIES,
+        MAX_INDEX_CURRENCY_LEN, MAX_INDEX_DEFINITIONS, MAX_INDEX_INTRADAY_POINTS,
+        MAX_INDEX_MARKET_ID_LEN, MAX_INDEX_PRICE_DECIMALS, MAX_LINKED_IDENTITIES,
+        MAX_NEWS_CHANNEL_LEN, MAX_NEWS_CONTENT_LEN, MAX_NEWS_ID_LEN, MAX_NEWS_SNAPSHOT,
+        MAX_NEWS_TITLE_LEN, MAX_NONCE_LEN, MAX_SERVER_WS_FRAME_BYTES, MAX_SUBSCRIPTION_TOPICS,
+        MAX_TOKEN_SYMBOL_LEN, MAX_TOPIC_CODE_LEN, MAX_TX_HASH_LEN, MAX_URL_LEN, MAX_USER_ID_LEN,
+        MAX_WALLET_ADDRESS_LEN, MAX_WALLET_SELECTIONS, MAX_WALLET_TOKEN_DECIMALS,
+        MAX_X_DESCRIPTION_LEN, MAX_X_HANDLE_OR_URL_LEN, MAX_X_MEDIA_DIMENSION, MAX_X_MEDIA_ITEMS,
+        MAX_X_MEDIA_PIXELS, MAX_X_POSTS, MAX_X_POSTS_LIMIT, MAX_X_PROFILES, MAX_X_SELECTIONS,
+        MAX_X_TEXT_SEGMENT_LEN, MAX_X_TEXT_SEGMENTS, MAX_X_USERNAME_LEN, MarketIndexAssetClass,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexIntradayPoint,
+        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog, NewsEvent, NewsItem,
+        NewsKind, OAuthProvider, PlanCode, PlanFeatures, PushEvent, RejectedTopic, ResponsePayload,
+        ServerFrame, SessionState, Topic, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain,
+        WalletSelection, WalletTransfer, WalletTxKind, WireError, XFeedEvent, XMedia, XPost,
+        XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection, XSelectionStatus,
+        XTextSegment, XUserProfile, deduplicate_topics, is_valid_calendar_date,
+        validate_fear_and_greed_snapshot, validate_server_frame_bounds,
     },
 };
 
@@ -3710,4 +3711,566 @@ fn crafted_malformed_bitcode_market_indices_frames_rejected_without_panic() {
     }
     assert!(decode_server_frame_with(&[], &mut scratch).is_err());
     assert!(decode_server_frame_with(&[0xff, 0xff, 0xff, 0xff], &mut scratch).is_err());
+}
+
+#[test]
+fn wire_security_redaction_and_hardened_bounds() {
+    assert_eq!(MAX_X_USERNAME_LEN, 15);
+    assert_eq!(MAX_AUTH_CHALLENGE_TTL_MS, 86_400_000);
+
+    let reauth = ClientRequest::Reauthenticate {
+        access_token: "secret-access-token-xyz".to_owned(),
+        dpop_proof: "secret-dpop-proof-abc".to_owned(),
+    };
+    let dbg = format!("{reauth:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("secret-access-token-xyz"));
+    assert!(!dbg.contains("secret-dpop-proof-abc"));
+
+    let all_client_requests = [
+        ClientRequest::SetSubscriptions {
+            topics: vec![Topic::News],
+        },
+        ClientRequest::ResolveXHandle {
+            handle_or_url: "alice".to_owned(),
+        },
+        ClientRequest::GetXPosts {
+            x_user_id: Some(42),
+            limit: Some(10),
+        },
+        ClientRequest::ListXSelections,
+        ClientRequest::AddXSelection { x_user_id: 42 },
+        ClientRequest::RemoveXSelection { x_user_id: 42 },
+        ClientRequest::ListWalletSelections {
+            chain: WalletChain::Ethereum,
+        },
+        ClientRequest::AddWalletSelection {
+            chain: WalletChain::Ethereum,
+            address: "0x0123456789abcdef0123456789abcdef01234567".to_owned(),
+        },
+        ClientRequest::RemoveWalletSelection {
+            chain: WalletChain::Solana,
+            address: "11111111111111111111111111111111".to_owned(),
+        },
+        ClientRequest::GetEconomicCalendarRange {
+            from: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 1,
+            },
+            to: CalendarDate {
+                year: 2026,
+                month: 3,
+                day: 7,
+            },
+        },
+        ClientRequest::GetEconomicCalendarDetail {
+            event_id: "ev-1".to_owned(),
+            series_id: Some("ser-1".to_owned()),
+            history_limit: Some(12),
+        },
+    ];
+    for req in &all_client_requests {
+        assert!(!format!("{req:?}").is_empty());
+    }
+
+    let mut oversized_buf = bitcode::Buffer::new();
+    assert_eq!(
+        decode_borrowed_server_frame(
+            &vec![0u8; MAX_SERVER_WS_FRAME_BYTES + 1],
+            &mut oversized_buf
+        )
+        .err(),
+        Some(WireError::FrameTooLarge {
+            actual: MAX_SERVER_WS_FRAME_BYTES + 1,
+            max: MAX_SERVER_WS_FRAME_BYTES,
+        })
+    );
+
+    let d1 = CalendarDate {
+        year: 2026,
+        month: 3,
+        day: 1,
+    };
+    let bad_ranges = [
+        EconomicCalendarRange {
+            from: d1,
+            to: d1,
+            events: vec![],
+            fetched_at_ms: 0,
+        },
+        EconomicCalendarRange {
+            from: CalendarDate {
+                year: 2026,
+                month: 2,
+                day: 29,
+            },
+            to: d1,
+            events: vec![],
+            fetched_at_ms: 1,
+        },
+        EconomicCalendarRange {
+            from: d1,
+            to: CalendarDate {
+                year: 2026,
+                month: 2,
+                day: 29,
+            },
+            events: vec![],
+            fetched_at_ms: 1,
+        },
+        EconomicCalendarRange {
+            from: CalendarDate {
+                year: 2026,
+                month: 4,
+                day: 1,
+            },
+            to: d1,
+            events: vec![],
+            fetched_at_ms: 1,
+        },
+        EconomicCalendarRange {
+            from: CalendarDate {
+                year: 2026,
+                month: 1,
+                day: 1,
+            },
+            to: CalendarDate {
+                year: 2026,
+                month: 5,
+                day: 1,
+            },
+            events: vec![],
+            fetched_at_ms: 1,
+        },
+        EconomicCalendarRange {
+            from: d1,
+            to: d1,
+            events: vec![valid_calendar_event(); MAX_CALENDAR_EVENTS + 1],
+            fetched_at_ms: 1,
+        },
+    ];
+    for r in bad_ranges {
+        assert!(
+            validate_server_frame_bounds(&ServerFrame::Response {
+                id: 1,
+                result: Ok(ResponsePayload::EconomicCalendarRange(r)),
+            })
+            .is_err()
+        );
+    }
+
+    let mut bad_details = Vec::new();
+    let mut d = valid_calendar_detail();
+    d.event_id = String::new();
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.series_id = Some(String::new());
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.description = Some("x".repeat(MAX_CALENDAR_DESC_LEN + 1));
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.source = Some("x".repeat(MAX_CALENDAR_SOURCE_LEN + 1));
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.source_url = Some("javascript:alert(1)".to_owned());
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.history[0].date = CalendarDate {
+        year: 2026,
+        month: 2,
+        day: 29,
+    };
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.history[0].reference = Some(String::new());
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.history[0].actual = Some(CalendarMetricValue {
+        display: " ".to_owned(),
+        numeric: None,
+        unit: None,
+    });
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.history[0].forecast = Some(CalendarMetricValue {
+        display: "1".to_owned(),
+        numeric: Some(f64::NAN),
+        unit: None,
+    });
+    bad_details.push(d);
+    let mut d = valid_calendar_detail();
+    d.history[0].previous = Some(CalendarMetricValue {
+        display: "1".to_owned(),
+        numeric: None,
+        unit: Some(String::new()),
+    });
+    bad_details.push(d);
+    for det in bad_details {
+        assert!(
+            validate_server_frame_bounds(&ServerFrame::Response {
+                id: 1,
+                result: Ok(ResponsePayload::EconomicCalendarDetail(det)),
+            })
+            .is_err()
+        );
+    }
+
+    let mut long_seg = valid_post_content();
+    long_seg.text_segments[0].text = "x".repeat(MAX_X_TEXT_SEGMENT_LEN + 1);
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
+            post: XPost {
+                content: long_seg,
+                edit_root_id: 9001,
+                is_self_thread: false,
+                is_backfill: false,
+                stage: 1,
+                reference: None,
+            },
+            profiles: vec![],
+        }))),
+        Err(WireError::LimitExceeded("text"))
+    );
+
+    for (w, h) in [(0, 100), (100, 0)] {
+        let mut half_zero = valid_post_content();
+        half_zero.media = vec![XMedia::Image {
+            image_url: "https://example.com/a.jpg".to_owned(),
+            width: w,
+            height: h,
+        }];
+        assert_eq!(
+            validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Post {
+                post: XPost {
+                    content: half_zero,
+                    edit_root_id: 9001,
+                    is_self_thread: false,
+                    is_backfill: false,
+                    stage: 1,
+                    reference: None,
+                },
+                profiles: vec![],
+            }))),
+            Err(WireError::InvalidField("media_dimension"))
+        );
+    }
+
+    let mut bad_user = valid_profile();
+    bad_user.username = "alice bob".to_owned();
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::XFeed(XFeedEvent::Profile(
+            bad_user
+        )))),
+        Err(WireError::InvalidField("username"))
+    );
+
+    assert_eq!(
+        validate_server_frame_bounds(&ServerFrame::Push(PushEvent::CryptoEtf(
+            CryptoEtfSnapshot {
+                assets: vec![EtfAssetTable {
+                    asset: EtfAsset::Btc,
+                    tickers: vec!["T".repeat(MAX_ETF_TICKER_LEN + 1)],
+                    rows: vec![],
+                }],
+                updated_at_ms: 1_750_000_000_000,
+            }
+        ))),
+        Err(WireError::LimitExceeded("ticker"))
+    );
+}
+
+#[test]
+fn borrowed_wire_types_match_owned_layout_and_reject_truncated_prefixes() {
+    use crate::wire::borrowed::*;
+
+    fn assert_borrowed_roundtrip<'a, O, B>(owned: &O, scratch: &'a mut Vec<u8>)
+    where
+        O: bitcode::Encode,
+        B: bitcode::Decode<'a>,
+    {
+        let mut enc_buf = bitcode::Buffer::new();
+        *scratch = enc_buf.encode(owned).to_vec();
+        let mut dec_buf = bitcode::Buffer::new();
+        assert!(dec_buf.decode::<B>(scratch.as_slice()).is_ok());
+        for len in 0..scratch.len() {
+            let _ = dec_buf.decode::<B>(&scratch[..len]);
+        }
+    }
+
+    let mut raw = Vec::new();
+    let ss = valid_session_state();
+    assert_borrowed_roundtrip::<_, BorrowedLinkedIdentity<'_>>(
+        &ss.identity.identities[0],
+        &mut raw,
+    );
+    assert_borrowed_roundtrip::<_, BorrowedAccountIdentity<'_>>(&ss.identity, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedSessionState<'_>>(&ss, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedTopic<'_>>(
+        &Topic::MarketIndex("SPX".to_owned()),
+        &mut raw,
+    );
+    assert_borrowed_roundtrip::<_, BorrowedRejectedTopic<'_>>(
+        &RejectedTopic {
+            topic: Topic::XFeed,
+            error: ErrorCode::FeatureNotEntitled,
+        },
+        &mut raw,
+    );
+    let news = valid_news_item();
+    assert_borrowed_roundtrip::<_, BorrowedNewsItem<'_>>(&news, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedNewsEvent<'_>>(&NewsEvent::Item(news), &mut raw);
+    let label = LocalizedLabel {
+        en: "US".to_owned(),
+        zh: "美股".to_owned(),
+    };
+    assert_borrowed_roundtrip::<_, BorrowedLocalizedLabel<'_>>(&label, &mut raw);
+    let cat = MarketIndexCategory {
+        code: "us".to_owned(),
+        name: label.clone(),
+    };
+    assert_borrowed_roundtrip::<_, BorrowedMarketIndexCategory<'_>>(&cat, &mut raw);
+    let def = MarketIndexDefinition {
+        code: "SPX".to_owned(),
+        category: "us".to_owned(),
+        name: label,
+        asset_class: MarketIndexAssetClass::EquityIndex,
+        price_decimals: 2,
+        market_id: Some("XNYS".to_owned()),
+        currency: Some("USD".to_owned()),
+        featured: true,
+    };
+    assert_borrowed_roundtrip::<_, BorrowedMarketIndexDefinition<'_>>(&def, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedMarketIndicesCatalog<'_>>(
+        &MarketIndicesCatalog {
+            revision: 1,
+            categories: vec![cat],
+            indices: vec![def],
+        },
+        &mut raw,
+    );
+    assert_borrowed_roundtrip::<_, BorrowedMarketIndexQuote<'_>>(
+        &MarketIndexQuote {
+            code: "SPX".to_owned(),
+            last_price: 5000.0,
+            open_price: 4990.0,
+            high_price: 5010.0,
+            low_price: 4980.0,
+            prev_close_price: 4995.0,
+            change_pct: 0.1,
+            is_trading: true,
+            timestamp_ms: 1_750_000_000_000,
+        },
+        &mut raw,
+    );
+    assert_borrowed_roundtrip::<_, BorrowedMarketIndexIntradaySeries<'_>>(
+        &MarketIndexIntradaySeries {
+            code: "SPX".to_owned(),
+            prev_close_price: 4995.0,
+            is_previous_session: false,
+            points: vec![MarketIndexIntradayPoint {
+                timestamp_ms: 1_750_000_000_000,
+                price: 5000.0,
+            }],
+        },
+        &mut raw,
+    );
+    let etf_table = EtfAssetTable {
+        asset: EtfAsset::Btc,
+        tickers: vec!["IBIT".to_owned()],
+        rows: vec![EtfFlowRow {
+            date: CalendarDate {
+                year: 2026,
+                month: 12,
+                day: 19,
+            },
+            values: vec![Some(10.0)],
+            total: Some(10.0),
+        }],
+    };
+    assert_borrowed_roundtrip::<_, BorrowedEtfAssetTable<'_>>(&etf_table, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedCryptoEtfSnapshot<'_>>(
+        &CryptoEtfSnapshot {
+            assets: vec![etf_table],
+            updated_at_ms: 1_750_000_000_000,
+        },
+        &mut raw,
+    );
+    let metric = valid_calendar_metric();
+    assert_borrowed_roundtrip::<_, BorrowedCalendarMetricValue<'_>>(&metric, &mut raw);
+    let ev = valid_calendar_event();
+    assert_borrowed_roundtrip::<_, BorrowedCalendarEvent<'_>>(&ev, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedEconomicCalendarSnapshot<'_>>(
+        &EconomicCalendarSnapshot {
+            window_start: ev.date,
+            window_end: ev.date,
+            events: vec![ev.clone()],
+            updated_at_ms: 1_750_000_000_000,
+        },
+        &mut raw,
+    );
+    assert_borrowed_roundtrip::<_, BorrowedEconomicCalendarRange<'_>>(
+        &EconomicCalendarRange {
+            from: ev.date,
+            to: ev.date,
+            events: vec![ev],
+            fetched_at_ms: 1_750_000_000_000,
+        },
+        &mut raw,
+    );
+    let det = valid_calendar_detail();
+    assert_borrowed_roundtrip::<_, BorrowedCalendarHistoryPoint<'_>>(&det.history[0], &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedEconomicCalendarDetail<'_>>(&det, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedWalletSelection<'_>>(
+        &WalletSelection {
+            address: "0x0123456789abcdef0123456789abcdef01234567".to_owned(),
+            created_at_ms: 1_750_000_000_000,
+        },
+        &mut raw,
+    );
+    assert_borrowed_roundtrip::<_, BorrowedWalletTransfer<'_>>(
+        &WalletTransfer {
+            chain: WalletChain::Ethereum,
+            event_id: "e1".to_owned(),
+            tx_hash: "0x1".to_owned(),
+            from_address: None,
+            to_address: None,
+            amount: "1.0".to_owned(),
+            token_symbol: "ETH".to_owned(),
+            token_address: None,
+            token_decimals: Some(18),
+            asset_kind: WalletAssetKind::Native,
+            tx_kind: WalletTxKind::Transfer,
+            usd_value: Some(1.0),
+            timestamp_ms: 1_750_000_000_000,
+        },
+        &mut raw,
+    );
+    let prof = valid_profile();
+    assert_borrowed_roundtrip::<_, BorrowedXUserProfile<'_>>(&prof, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedXSelection<'_>>(
+        &XSelection {
+            x_user_id: 42,
+            status: XSelectionStatus::Active,
+            swaps_used_30d: 0,
+            swaps_limit_30d: 5,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            profile: Some(prof.clone()),
+        },
+        &mut raw,
+    );
+    let content = valid_post_content();
+    assert_borrowed_roundtrip::<_, BorrowedXTextSegment<'_>>(&content.text_segments[0], &mut raw);
+    let all_media = vec![
+        XMedia::Image {
+            image_url: "https://example.com/a.jpg".to_owned(),
+            width: 100,
+            height: 100,
+        },
+        XMedia::Video {
+            playback_url: "https://video.twimg.com/v.mp4".to_owned(),
+            thumbnail_url: "https://pbs.twimg.com/t.jpg".to_owned(),
+            width: 1280,
+            height: 720,
+        },
+        XMedia::Gif {
+            animation_url: "https://video.twimg.com/g.mp4".to_owned(),
+            image_url: "https://pbs.twimg.com/g.jpg".to_owned(),
+            width: 640,
+            height: 360,
+        },
+    ];
+    for m in &all_media {
+        assert_borrowed_roundtrip::<_, BorrowedXMedia<'_>>(m, &mut raw);
+    }
+    assert_borrowed_roundtrip::<_, Vec<BorrowedXMedia<'_>>>(&all_media, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedXPostContent<'_>>(&content, &mut raw);
+    let rep = XRepostedPost {
+        content: content.clone(),
+        quote: None,
+    };
+    assert_borrowed_roundtrip::<_, BorrowedXRepostedPost<'_>>(&rep, &mut raw);
+    let post_ref = XPostReference::Repost(rep);
+    let all_refs = vec![post_ref.clone(), XPostReference::Quote(content.clone())];
+    for r in &all_refs {
+        assert_borrowed_roundtrip::<_, BorrowedXPostReference<'_>>(r, &mut raw);
+    }
+    assert_borrowed_roundtrip::<_, Vec<BorrowedXPostReference<'_>>>(&all_refs, &mut raw);
+    let post = XPost {
+        content,
+        edit_root_id: 9001,
+        is_self_thread: false,
+        is_backfill: false,
+        stage: 1,
+        reference: Some(post_ref),
+    };
+    assert_borrowed_roundtrip::<_, BorrowedXPost<'_>>(&post, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedXPostsBatch<'_>>(
+        &XPostsBatch {
+            posts: vec![post.clone()],
+            profiles: vec![prof.clone()],
+        },
+        &mut raw,
+    );
+    assert_borrowed_roundtrip::<_, BorrowedXFeedEvent<'_>>(
+        &XFeedEvent::Post {
+            post,
+            profiles: vec![prof.clone()],
+        },
+        &mut raw,
+    );
+    let all_responses = vec![
+        ResponsePayload::Ack,
+        ResponsePayload::SubscriptionsAck {
+            accepted: vec![Topic::News],
+            rejected: vec![],
+        },
+        ResponsePayload::XResolvedProfile(prof),
+    ];
+    for resp in &all_responses {
+        assert_borrowed_roundtrip::<_, BorrowedResponsePayload<'_>>(resp, &mut raw);
+    }
+    assert_borrowed_roundtrip::<_, Vec<BorrowedResponsePayload<'_>>>(&all_responses, &mut raw);
+    let all_pushes = vec![
+        PushEvent::News(NewsEvent::Snapshot(vec![])),
+        PushEvent::CryptoEtf(CryptoEtfSnapshot {
+            assets: vec![],
+            updated_at_ms: 1_750_000_000_000,
+        }),
+    ];
+    for push in &all_pushes {
+        assert_borrowed_roundtrip::<_, BorrowedPushEvent<'_>>(push, &mut raw);
+    }
+    assert_borrowed_roundtrip::<_, Vec<BorrowedPushEvent<'_>>>(&all_pushes, &mut raw);
+    assert_borrowed_roundtrip::<_, BorrowedServerFrame<'_>>(
+        &ServerFrame::Disconnected(DisconnectReason::ServerShutdown),
+        &mut raw,
+    );
+}
+
+proptest! {
+    #[test]
+    fn proptest_deduplicate_topics_preserves_order_and_uniqueness(
+        codes in prop::collection::vec(prop_oneof![Just("SPX"), Just("NDX"), Just("DXY"), Just("VIX")], 0..32)
+    ) {
+        let input: Vec<Topic> = codes.iter().map(|c| Topic::MarketIndex((*c).to_owned())).collect();
+        let mut deduped = input.clone();
+        deduplicate_topics(&mut deduped);
+        let mut deduped_twice = deduped.clone();
+        deduplicate_topics(&mut deduped_twice);
+        prop_assert_eq!(&deduped, &deduped_twice);
+        let mut seen = ahash::AHashSet::new();
+        for t in &deduped {
+            prop_assert!(seen.insert(t.clone()));
+        }
+        prop_assert!(deduped.len() <= input.len());
+    }
+
+    #[test]
+    fn proptest_borrowed_decoder_never_panics(raw in prop::collection::vec(any::<u8>(), 0..512)) {
+        let mut buf = bitcode::Buffer::new();
+        let _ = decode_borrowed_server_frame(&raw, &mut buf);
+    }
 }

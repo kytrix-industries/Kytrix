@@ -18,9 +18,8 @@ impl Resolve for LocalhostDnsResolver {
             let addrs: Addrs = Box::new(LOOPBACK_ADDRS.into_iter());
             return Box::pin(future::ready(Ok(addrs)));
         }
-        let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((host, 0)).await?;
+            let addrs = tokio::net::lookup_host((name.as_str().to_owned(), 0)).await?;
             Ok(Box::new(addrs) as Addrs)
         })
     }

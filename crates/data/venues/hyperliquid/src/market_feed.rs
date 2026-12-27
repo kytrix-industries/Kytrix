@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ahash::{AHashMap, AHashSet};
 use data_core::{download::BoxFuture, stream::DataStream, time::UnixMillis};
 use market_model::{
@@ -9,8 +11,13 @@ use market_model::{
     },
     venue::{CapabilityId, VenueRoute},
 };
-use market_runtime::adapter::{MarketFeedAdapter, VenueContext};
+use market_runtime::{
+    adapter::{MarketFeedAdapter, VenueContext},
+    ws_pool::WsMessageFilter,
+};
+use serde::de::IgnoredAny;
 use smol_str::{SmolStr, format_smolstr};
+use transport::ws::WsMessage;
 
 use crate::{
     adapter::HyperliquidAdapter,
@@ -28,9 +35,30 @@ use crate::{
     wire::{
         CandleSnapshotInner, CandleSnapshotReq, InfoCoinReq, InfoDexReq, InfoTypeReq, WireAssetCtx,
         WireCandle, WireL2Book, WirePerpMeta, WireSpotMeta, WireTrade, WsActiveAssetCtxData,
-        WsCandleSub, WsCoinSub, decode_ws_channel,
+        WsCandleSub, WsCoinSub, decode_ws_channel, ws_filter_channel_and_coin,
     },
 };
+
+fn effective_depth(depth: u16) -> usize {
+    if depth == 0 {
+        HYPERLIQUID_MAX_ORDER_BOOK_DEPTH as usize
+    } else {
+        depth.min(HYPERLIQUID_MAX_ORDER_BOOK_DEPTH) as usize
+    }
+}
+
+fn coin_ws_filter(
+    channels: &'static [&'static str],
+    field: &'static str,
+    coin: SmolStr,
+) -> WsMessageFilter {
+    Arc::new(move |msg: &WsMessage| match msg {
+        WsMessage::Text(text) => {
+            ws_filter_channel_and_coin(text.as_str(), channels, field, coin.as_str())
+        }
+        _ => false,
+    })
+}
 
 impl MarketFeedAdapter for HyperliquidAdapter {
     fn candles<'a>(
@@ -80,6 +108,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 .await?;
             let mut candles: Vec<Candle> = raw.iter().map(|c| convert_candle(c, now)).collect();
             candles.sort_by_key(|c| c.open_time);
+            candles.dedup_by_key(|c| c.open_time);
             if candles.len() > limit {
                 let drop_n = candles.len() - limit;
                 candles.drain(..drop_n);
@@ -103,17 +132,18 @@ impl MarketFeedAdapter for HyperliquidAdapter {
             }
             let interval = timeframe_to_hl(timeframe)?;
             let coin = self.resolve_wire_coin(&listing)?;
+            let filter = coin_ws_filter(&["candle"], "s", coin.clone());
             let sub = WsCandleSub {
                 kind: "candle",
                 coin: coin.as_str(),
                 interval,
             };
-            let target_coin = coin.clone();
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
-                    (target_coin, interval),
+                    filter,
+                    (coin.clone(), interval),
                     noop_gap,
                     |text, (target_coin, target_interval), producer| {
                         let Some(data) = decode_ws_channel::<WireCandle>(text, &["candle"]) else {
@@ -137,7 +167,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
     ) -> BoxFuture<'a, Result<OrderBookSnapshot, MarketError>> {
         Box::pin(async move {
             let coin = self.resolve_wire_coin(&listing)?;
-            let limit = depth.min(HYPERLIQUID_MAX_ORDER_BOOK_DEPTH) as usize;
+            let limit = effective_depth(depth);
             let cancel = ctx.transport.lifecycle().token();
             let raw: WireL2Book = self
                 .client()
@@ -170,17 +200,18 @@ impl MarketFeedAdapter for HyperliquidAdapter {
     ) -> BoxFuture<'a, Result<DataStream<OrderBookUpdate>, MarketError>> {
         Box::pin(async move {
             let coin = self.resolve_wire_coin(&listing)?;
-            let limit = depth.min(HYPERLIQUID_MAX_ORDER_BOOK_DEPTH) as usize;
+            let limit = effective_depth(depth);
+            let filter = coin_ws_filter(&["l2Book"], "coin", coin.clone());
             let sub = WsCoinSub {
                 kind: "l2Book",
                 coin: coin.as_str(),
             };
-            let target_coin = coin.clone();
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
-                    (target_coin, listing, limit),
+                    filter,
+                    (coin.clone(), listing, limit),
                     noop_gap,
                     |text, (target_coin, key, max_depth), producer| {
                         let Some(data) = decode_ws_channel::<WireL2Book>(text, &["l2Book"]) else {
@@ -242,16 +273,17 @@ impl MarketFeedAdapter for HyperliquidAdapter {
     ) -> BoxFuture<'a, Result<DataStream<MarketTrade>, MarketError>> {
         Box::pin(async move {
             let coin = self.resolve_wire_coin(&listing)?;
+            let filter = coin_ws_filter(&["trades"], "coin", coin.clone());
             let sub = WsCoinSub {
                 kind: "trades",
                 coin: coin.as_str(),
             };
-            let target_coin = coin.clone();
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
-                    target_coin,
+                    filter,
+                    coin.clone(),
                     noop_gap,
                     |text, target_coin, producer| {
                         let Some(data) = decode_ws_channel::<Vec<WireTrade>>(text, &["trades"])
@@ -275,10 +307,10 @@ impl MarketFeedAdapter for HyperliquidAdapter {
         route: VenueRoute,
     ) -> BoxFuture<'a, Result<DataStream<ForceOrder>, MarketError>> {
         Box::pin(async move {
-            Err(MarketError::UnsupportedCapability {
+            Err(MarketError::unsupported_capability(
                 route,
-                capability: CapabilityId::ForceOrder,
-            })
+                CapabilityId::ForceOrder,
+            ))
         })
     }
 
@@ -288,10 +320,90 @@ impl MarketFeedAdapter for HyperliquidAdapter {
         listing: ListingKey,
     ) -> BoxFuture<'a, Result<Ticker, MarketError>> {
         Box::pin(async move {
-            let all = self.all_tickers(ctx, listing.route.clone()).await?;
-            all.into_iter()
-                .find(|t| t.listing == listing)
-                .ok_or(MarketError::ListingNotFound(listing))
+            let scope = parse_route(&listing.route)?;
+            let cancel = ctx.transport.lifecycle().token();
+            let ts = now_millis();
+            match scope {
+                ScopeKind::CorePerp | ScopeKind::PerpDex(_) => {
+                    let dex = match scope {
+                        ScopeKind::PerpDex(d) => Some(d),
+                        _ => None,
+                    };
+                    let (meta, ctxs): (WirePerpMeta, Vec<WireAssetCtx>) = self
+                        .client()
+                        .post_info(
+                            ctx,
+                            &InfoDexReq {
+                                kind: "metaAndAssetCtxs",
+                                dex,
+                            },
+                            WEIGHT_HEAVY,
+                            &cancel,
+                        )
+                        .await?;
+                    for (asset, ctx_item) in meta.universe.iter().zip(ctxs.iter()) {
+                        let (base, _) = normalize_perp_coin(asset.name.as_str(), dex);
+                        if perp_listing_key(&listing.route, base) == listing {
+                            return Ok(convert_ticker(listing, ctx_item, ts));
+                        }
+                    }
+                    Err(MarketError::listing_not_found(listing))
+                }
+                ScopeKind::CoreSpot => {
+                    let (spot_meta, ctxs): (WireSpotMeta, Vec<WireAssetCtx>) = self
+                        .client()
+                        .post_info(
+                            ctx,
+                            &InfoTypeReq {
+                                kind: "spotMetaAndAssetCtxs",
+                            },
+                            WEIGHT_HEAVY,
+                            &cancel,
+                        )
+                        .await?;
+                    let coin_symbols = build_spot_coin_symbols(&spot_meta);
+                    let catalog = self.catalog().load();
+                    let allowed = [listing.route.clone()];
+                    for ctx_item in &ctxs {
+                        let Some(coin) = ctx_item.coin.as_ref() else {
+                            continue;
+                        };
+                        if coin.starts_with('#') {
+                            continue;
+                        }
+                        let matched = coin_symbols
+                            .get(coin)
+                            .is_some_and(|sym| sym == &listing.symbol)
+                            || catalog
+                                .resolve_listing_for_coin(coin.as_str(), &allowed)
+                                .is_some_and(|k| k == listing);
+                        if matched {
+                            return Ok(convert_ticker(listing, ctx_item, ts));
+                        }
+                    }
+                    Err(MarketError::listing_not_found(listing))
+                }
+                ScopeKind::OutcomeCore | ScopeKind::OutcomeVenue => {
+                    let wire_coin = self.resolve_wire_coin(&listing)?;
+                    let (_, ctxs): (IgnoredAny, Vec<WireAssetCtx>) = self
+                        .client()
+                        .post_info(
+                            ctx,
+                            &InfoTypeReq {
+                                kind: "spotMetaAndAssetCtxs",
+                            },
+                            WEIGHT_HEAVY,
+                            &cancel,
+                        )
+                        .await?;
+                    for ctx_item in &ctxs {
+                        if ctx_item.coin.as_deref() == Some(wire_coin.as_str()) {
+                            return Ok(convert_ticker(listing, ctx_item, ts));
+                        }
+                    }
+                    Err(MarketError::listing_not_found(listing))
+                }
+            }
         })
     }
 
@@ -350,7 +462,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                     Ok(self.build_spot_tickers(&route, &spot_meta, &ctxs, ts))
                 }
                 ScopeKind::OutcomeCore | ScopeKind::OutcomeVenue => {
-                    let (_, ctxs): (WireSpotMeta, Vec<WireAssetCtx>) = self
+                    let (_, ctxs): (IgnoredAny, Vec<WireAssetCtx>) = self
                         .client()
                         .post_info(
                             ctx,
@@ -377,10 +489,10 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 ScopeKind::CorePerp => None,
                 ScopeKind::PerpDex(dex) => Some(dex),
                 ScopeKind::CoreSpot | ScopeKind::OutcomeCore | ScopeKind::OutcomeVenue => {
-                    return Err(MarketError::UnsupportedCapability {
+                    return Err(MarketError::unsupported_capability(
                         route,
-                        capability: CapabilityId::PerpSnapshots,
-                    });
+                        CapabilityId::PerpSnapshots,
+                    ));
                 }
             };
             let cancel = ctx.transport.lifecycle().token();
@@ -408,16 +520,21 @@ impl MarketFeedAdapter for HyperliquidAdapter {
     ) -> BoxFuture<'a, Result<DataStream<Ticker>, MarketError>> {
         Box::pin(async move {
             let coin = self.resolve_wire_coin(&listing)?;
+            let filter = coin_ws_filter(
+                &["activeAssetCtx", "activeSpotAssetCtx"],
+                "coin",
+                coin.clone(),
+            );
             let sub = WsCoinSub {
                 kind: "activeAssetCtx",
                 coin: coin.as_str(),
             };
-            let target_coin = coin.clone();
             self.client()
                 .subscribe_ws(
                     ctx,
                     sub,
-                    (target_coin, listing),
+                    filter,
+                    (coin.clone(), listing),
                     noop_gap,
                     |text, (target_coin, key), producer| {
                         let Some(data) = decode_ws_channel::<WsActiveAssetCtxData>(

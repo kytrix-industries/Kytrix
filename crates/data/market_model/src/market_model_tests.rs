@@ -1,11 +1,11 @@
 use std::{collections::HashSet, future::Future, sync::Arc};
 
 use data_core::{
-    address::EvmAddress,
+    address::{EvmAddress, EvmTxHash},
     decimal::Decimal,
     error::LocalizedError,
     stream::{PushOutcome, StreamCloseReason, StreamEvent, StreamState},
-    time::UnixMillis,
+    time::{UnixMillis, is_valid_ymd},
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -45,29 +45,9 @@ use crate::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
         HYPERLIQUID_CORE_SPOT, KALSHI_PREDICT, LONGBRIDGE_US, OKX_SPOT, OKX_SWAP,
         POLYMARKET_PREDICT, ScopeDescriptor, VenueId, VenueMask, VenueRoute, VenueScope,
-        supported_venues, venue_descriptor, venue_requires_credentials, venues_supporting,
+        supported_venues, venue_descriptor, venue_requires_credentials, venues_supporting_mask,
     },
 };
-
-const ALL_CAPABILITIES: [CapabilityId; 17] = [
-    CapabilityId::Candlesticks,
-    CapabilityId::OrderBook,
-    CapabilityId::MarketTrade,
-    CapabilityId::ForceOrder,
-    CapabilityId::Tickers,
-    CapabilityId::AllTickers,
-    CapabilityId::OpenInterest,
-    CapabilityId::TopTraderAccountRatio,
-    CapabilityId::TopTraderPositionRatio,
-    CapabilityId::LongShortAccountRatio,
-    CapabilityId::TakerVolume,
-    CapabilityId::PredictionEvents,
-    CapabilityId::PredictionOrderBook,
-    CapabilityId::Wallet,
-    CapabilityId::PredictionTrades,
-    CapabilityId::PerpSnapshots,
-    CapabilityId::BatchEquitySnapshots,
-];
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -77,59 +57,20 @@ fn block_on<F: Future>(fut: F) -> F::Output {
         .block_on(fut)
 }
 
-fn cap_set_from_mask(mask: u32) -> CapabilitySet {
-    let mut set = CapabilitySet::EMPTY;
-    for (idx, &cap) in ALL_CAPABILITIES.iter().enumerate() {
-        if (mask & (1u32 << idx)) != 0 {
-            set = set.with(cap);
-        }
-    }
-    set
-}
-
-fn cap_intersect(a: CapabilitySet, b: CapabilitySet) -> CapabilitySet {
-    let mut out = CapabilitySet::EMPTY;
-    for cap in ALL_CAPABILITIES {
-        if a.contains(cap) && b.contains(cap) {
-            out = out.with(cap);
-        }
-    }
-    out
-}
-
-fn cap_difference(a: CapabilitySet, b: CapabilitySet) -> CapabilitySet {
-    let mut out = CapabilitySet::EMPTY;
-    for cap in ALL_CAPABILITIES {
-        if a.contains(cap) && !b.contains(cap) {
-            out = out.with(cap);
-        }
-    }
-    out
-}
-
-fn cap_is_subset(a: CapabilitySet, b: CapabilitySet) -> bool {
-    ALL_CAPABILITIES
-        .iter()
-        .all(|&cap| !a.contains(cap) || b.contains(cap))
-}
-
 fn sample_listing(
     route: VenueRoute,
     instrument: Instrument,
     native_symbol: &'static str,
 ) -> ListingInfo {
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static(native_symbol),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-    }
+        SmolStr::new_static(native_symbol),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::bit(CapabilityId::Candlesticks),
+    )
 }
 
 #[test]
@@ -168,37 +109,51 @@ fn venue_descriptors_routes_and_capabilities() {
     );
     assert!(venue_descriptor(VenueId::Binance).scopes[0].has_catalog);
     assert_eq!(
-        venues_supporting(CapabilityId::PredictionOrderBook),
-        vec![VenueId::Hyperliquid, VenueId::Polymarket, VenueId::Kalshi,]
+        venues_supporting_mask(CapabilityId::PredictionOrderBook)
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![VenueId::Hyperliquid, VenueId::Polymarket, VenueId::Kalshi]
     );
     assert_eq!(
-        venues_supporting(CapabilityId::PredictionTrades),
-        vec![VenueId::Hyperliquid, VenueId::Polymarket, VenueId::Kalshi,]
+        venues_supporting_mask(CapabilityId::PredictionTrades)
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![VenueId::Hyperliquid, VenueId::Polymarket, VenueId::Kalshi]
     );
     assert_eq!(
-        venues_supporting(CapabilityId::Wallet),
-        vec![VenueId::Hyperliquid]
+        venues_supporting_mask(CapabilityId::Wallet),
+        VenueMask::single(VenueId::Hyperliquid)
     );
     assert_eq!(
-        venues_supporting(CapabilityId::PerpSnapshots),
+        venues_supporting_mask(CapabilityId::PerpSnapshots)
+            .iter()
+            .collect::<Vec<_>>(),
         vec![VenueId::Binance, VenueId::Okx, VenueId::Hyperliquid]
     );
     assert_eq!(
-        venues_supporting(CapabilityId::BatchEquitySnapshots),
-        vec![VenueId::Longbridge]
+        venues_supporting_mask(CapabilityId::BatchEquitySnapshots),
+        VenueMask::single(VenueId::Longbridge)
     );
 
     let mut cap_hashes = HashSet::new();
-    for cap in ALL_CAPABILITIES {
-        assert!(!venues_supporting(cap).is_empty());
+    for cap in CapabilityId::ALL {
+        assert!(!venues_supporting_mask(cap).is_empty());
         let single = CapabilitySet::bit(cap);
+        assert_eq!(CapabilitySet::from(cap), single);
         assert!(!single.is_empty());
+        assert_eq!(single.len(), 1);
         assert!(single.contains(cap));
         let json = serde_json::to_string(&cap).unwrap();
         assert_eq!(serde_json::from_str::<CapabilityId>(&json).unwrap(), cap);
         assert!(cap_hashes.insert(cap));
     }
     assert_eq!(cap_hashes.len(), 17);
+    assert_eq!(CapabilitySet::ALL.len(), 17);
+    let mut all_cap_iter = CapabilitySet::ALL.iter();
+    assert_eq!(all_cap_iter.len(), 17);
+    assert_eq!(all_cap_iter.size_hint(), (17, Some(17)));
+    assert_eq!(all_cap_iter.by_ref().collect::<Vec<_>>(), CapabilityId::ALL);
+    assert_eq!(all_cap_iter.next(), None);
     assert!(CapabilityId::Candlesticks < CapabilityId::OrderBook);
     assert!(CapabilityId::OrderBook < CapabilityId::Wallet);
 
@@ -208,11 +163,18 @@ fn venue_descriptors_routes_and_capabilities() {
     let scope = VenueScope::new("spot");
     let static_scope = VenueScope::new_static(BINANCE_SPOT);
     assert_eq!(scope, static_scope);
+    assert_eq!(VenueScope::try_new("spot"), Some(static_scope));
+    assert_eq!(VenueScope::try_new(""), None);
+    assert_eq!(VenueScope::try_new("bad scope"), None);
+    assert_eq!(VenueScope::try_new("bad\nscope"), None);
     assert_eq!(scope.as_str(), "spot");
     assert_eq!(
         serde_json::from_str::<VenueScope>(&serde_json::to_string(&scope).unwrap()).unwrap(),
         scope
     );
+    assert!(serde_json::from_str::<VenueScope>("\"\"").is_err());
+    assert!(serde_json::from_str::<VenueScope>("\"has space\"").is_err());
+    assert!(serde_json::from_str::<VenueScope>("123").is_err());
 
     let route = VenueRoute::new(VenueId::Binance, "spot");
     let static_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
@@ -238,55 +200,77 @@ fn venue_descriptors_routes_and_capabilities() {
 proptest! {
     #[test]
     fn capability_set_bitmap_algebraic_laws(
-        mask_a in 0u32..(1u32 << 17),
-        mask_b in 0u32..(1u32 << 17),
-        mask_c in 0u32..(1u32 << 17),
+        raw_a in any::<u32>(),
+        raw_b in any::<u32>(),
+        raw_c in any::<u32>(),
         cap_idx_1 in 0usize..17,
         cap_idx_2 in 0usize..17,
     ) {
-        let a = cap_set_from_mask(mask_a);
-        let b = cap_set_from_mask(mask_b);
-        let c = cap_set_from_mask(mask_c);
-        let cap1 = ALL_CAPABILITIES[cap_idx_1];
-        let cap2 = ALL_CAPABILITIES[cap_idx_2];
+        let a = CapabilitySet::from_bits_truncate(raw_a);
+        let b = CapabilitySet::from_bits_truncate(raw_b);
+        let c = CapabilitySet::from_bits_truncate(raw_c);
+        let cap1 = CapabilityId::ALL[cap_idx_1];
+        let cap2 = CapabilityId::ALL[cap_idx_2];
 
-        prop_assert_eq!(a.is_empty(), mask_a == 0);
-        prop_assert_eq!(a.union(CapabilitySet::EMPTY), a);
-        prop_assert_eq!(CapabilitySet::EMPTY.union(a), a);
-        prop_assert_eq!(a.union(a), a);
-        prop_assert_eq!(a.union(b), b.union(a));
-        prop_assert_eq!(a.union(b).union(c), a.union(b.union(c)));
+        prop_assert_eq!(a.bits(), raw_a & CapabilitySet::ALL.bits());
+        prop_assert_eq!(a.is_empty(), a.bits() == 0);
+        prop_assert_eq!(a.len(), a.iter().count());
+        let collected: Vec<CapabilityId> = a.iter().collect();
+        prop_assert_eq!(collected.into_iter().collect::<CapabilitySet>(), a);
 
-        prop_assert_eq!(a.with(cap1), a.union(CapabilitySet::bit(cap1)));
-        prop_assert_eq!(a.with(cap1).with(cap1), a.with(cap1));
-        prop_assert_eq!(a.with(cap1).with(cap2), a.with(cap2).with(cap1));
+        prop_assert_eq!(a | CapabilitySet::EMPTY, a);
+        prop_assert_eq!(a & CapabilitySet::ALL, a);
+        prop_assert_eq!(a & CapabilitySet::EMPTY, CapabilitySet::EMPTY);
+        prop_assert_eq!(a - a, CapabilitySet::EMPTY);
+        prop_assert_eq!(a.union(b), a | b);
+        prop_assert_eq!(a.intersection(b), a & b);
+        prop_assert_eq!(a.difference(b), a - b);
+        prop_assert_eq!((a | b) | c, a | (b | c));
+        prop_assert_eq!((a & b) & c, a & (b & c));
 
-        for &cap in &ALL_CAPABILITIES {
-            prop_assert_eq!(a.union(b).contains(cap), a.contains(cap) || b.contains(cap));
+        let mut mut_or = a;
+        mut_or |= b;
+        prop_assert_eq!(mut_or, a | b);
+        let mut mut_and = a;
+        mut_and &= b;
+        prop_assert_eq!(mut_and, a & b);
+
+        let mut ins = a;
+        ins.insert(cap1);
+        ins.insert(cap2);
+        prop_assert_eq!(ins, a.with(cap1).with(cap2));
+        ins.remove(cap1);
+        prop_assert_eq!(ins, a.with(cap2).without(cap1));
+
+        prop_assert_eq!(b.contains_all(a), (a | b) == b);
+        prop_assert!((a | b).contains_all(a));
+        prop_assert!(a.contains_all(a & b));
+        prop_assert_eq!((a - b) | (a & b), a);
+        prop_assert!(((a - b) & b).is_empty());
+
+        for cap in CapabilityId::ALL {
+            prop_assert_eq!((a | b).contains(cap), a.contains(cap) || b.contains(cap));
+            prop_assert_eq!((a & b).contains(cap), a.contains(cap) && b.contains(cap));
+            prop_assert_eq!((a - b).contains(cap), a.contains(cap) && !b.contains(cap));
         }
-
-        let inter = cap_intersect(a, b);
-        let diff = cap_difference(a, b);
-        prop_assert_eq!(inter, cap_intersect(b, a));
-        prop_assert_eq!(cap_is_subset(a, b), a.union(b) == b);
-        prop_assert!(cap_is_subset(a, a.union(b)));
-        prop_assert!(cap_is_subset(inter, a));
-        prop_assert!(cap_is_subset(inter, b));
-        prop_assert_eq!(diff.union(inter), a);
-        prop_assert!(cap_intersect(diff, b).is_empty());
     }
 
     #[test]
     fn contract_date_bounds_and_formatting(
-        year in 1990u16..=2099,
-        month in 1u8..=12,
-        day in 1u8..=31,
+        year in 0u16..=2200,
+        month in 0u8..=13,
+        day in 0u8..=32,
     ) {
-        let date = ContractDate::new(year, month, day).unwrap();
-        let formatted = date.format_yymmdd();
-        prop_assert_eq!(formatted.len(), 6);
-        let expected = format!("{:02}{:02}{:02}", year % 100, month, day);
-        prop_assert_eq!(formatted.as_str(), expected);
+        let parsed = ContractDate::new(year, month, day);
+        let expected_valid = year >= 1 && is_valid_ymd(year as i32, month, day);
+        prop_assert_eq!(parsed.is_some(), expected_valid);
+        if let Some(date) = parsed {
+            let formatted = date.format_yymmdd();
+            prop_assert_eq!(formatted.len(), 6);
+            prop_assert!(!formatted.is_heap_allocated());
+            let expected = format!("{:02}{:02}{:02}", year % 100, month, day);
+            prop_assert_eq!(formatted.as_str(), expected);
+        }
     }
 
     #[test]
@@ -311,13 +295,11 @@ proptest! {
         }
         let snap = CatalogSnapshot::new(
             7,
-            vec![
-                ScopeDescriptor {
-                    route: spot_route.clone(),
-                    capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-                    has_catalog: true,
-                },
-            ],
+            vec![ScopeDescriptor {
+                route: spot_route.clone(),
+                capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+                has_catalog: true,
+            }],
             listings.clone(),
         );
         prop_assert_eq!(snap.generation(), 7);
@@ -325,9 +307,17 @@ proptest! {
         for item in &listings {
             prop_assert_eq!(snap.get(&item.key), Some(item));
         }
-        let binance_count = snap.listings_for_route(&spot_route).count();
-        let okx_count = snap.listings_for_route(&okx_route).count();
-        prop_assert_eq!(binance_count + okx_count, listings.len());
+        let binance_slice = snap.listings_for_route(&spot_route);
+        let okx_slice = snap.listings_for_route(&okx_route);
+        prop_assert_eq!(binance_slice.len() + okx_slice.len(), listings.len());
+        prop_assert_eq!(
+            snap.listings_for_venue(VenueId::Binance).len(),
+            binance_slice.len()
+        );
+        prop_assert_eq!(
+            snap.listings_for_venue(VenueId::Okx).len(),
+            okx_slice.len()
+        );
         prop_assert!(snap.is_route_loaded(&spot_route));
         prop_assert!(!snap.is_route_loaded(&okx_route));
     }
@@ -392,10 +382,15 @@ fn instrument_kinds_contract_dates_and_unified_symbols() {
     }
     assert_eq!(qty_kinds.len(), 4);
 
+    assert_eq!(ContractDate::new(0, 1, 1), None);
     assert_eq!(ContractDate::new(2026, 0, 15), None);
     assert_eq!(ContractDate::new(2026, 13, 15), None);
     assert_eq!(ContractDate::new(2026, 6, 0), None);
-    assert_eq!(ContractDate::new(2026, 6, 32), None);
+    assert_eq!(ContractDate::new(2026, 2, 29), None);
+    assert_eq!(ContractDate::new(2100, 2, 29), None);
+    assert_eq!(ContractDate::new(2026, 4, 31), None);
+    assert!(ContractDate::new(2024, 2, 29).is_some());
+    assert!(ContractDate::new(2000, 2, 29).is_some());
     let d1 = ContractDate::new(2026, 12, 25).unwrap();
     let d2 = ContractDate::new(2000, 1, 5).unwrap();
     assert_eq!(d1.format_yymmdd(), "261225");
@@ -525,7 +520,7 @@ fn instrument_kinds_contract_dates_and_unified_symbols() {
 }
 
 #[test]
-fn listing_info_and_catalog_snapshot_queries() {
+fn listing_info_and_catalog_snapshot_queries_and_dedup() {
     let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
     let spot = Instrument::Spot {
         base: SmolStr::new_static("BTC"),
@@ -535,8 +530,20 @@ fn listing_info_and_catalog_snapshot_queries() {
     let key = spot.listing_key(route.clone());
     assert_eq!(key.symbol, "BTC/USDT");
     assert_eq!(
+        ListingKey::try_new(route.clone(), "BTC/USDT"),
+        Some(key.clone())
+    );
+    assert_eq!(ListingKey::try_new(route.clone(), ""), None);
+    assert_eq!(ListingKey::try_new(route.clone(), "BTC\nUSDT"), None);
+    assert_eq!(
         serde_json::from_str::<ListingKey>(&serde_json::to_string(&key).unwrap()).unwrap(),
         key
+    );
+    assert!(
+        serde_json::from_str::<ListingKey>(
+            r#"{"route":{"venue":"binance","scope":"spot"},"symbol":""}"#
+        )
+        .is_err()
     );
 
     let sel = InstrumentSelection::new(key.clone());
@@ -553,12 +560,24 @@ fn listing_info_and_catalog_snapshot_queries() {
             disambiguator: None,
         },
         "AAPL.US",
-    );
-    lb_listing.description = Some(SmolStr::new_static("Apple Inc. - Common Stock"));
+    )
+    .with_status(ListingStatus::Scheduled)
+    .with_description(Some(SmolStr::new_static("Apple Inc. - Common Stock")))
+    .with_contract_size(Some(Decimal::ONE));
+    assert_eq!(lb_listing.status, ListingStatus::Scheduled);
+    assert_eq!(lb_listing.contract_size, Some(Decimal::ONE));
     assert_eq!(
         lb_listing.description.as_deref(),
         Some("Apple Inc. - Common Stock")
     );
+    assert_eq!(lb_listing.price_tick(), Decimal::new(1, 2));
+    assert_eq!(lb_listing.qty_step(), Decimal::new(1, 4));
+    lb_listing.set_price_tick(Decimal::new(100, 5));
+    lb_listing.set_qty_step(Decimal::new(50, 3));
+    assert_eq!(lb_listing.price_decimals(), 3);
+    assert_eq!(lb_listing.qty_decimals(), 2);
+    lb_listing.set_price_tick(Decimal::new(1, 2));
+    lb_listing.set_qty_step(Decimal::new(1, 4));
 
     let listings = [
         sample_listing(route.clone(), spot, "BTCUSDT"),
@@ -646,6 +665,7 @@ fn listing_info_and_catalog_snapshot_queries() {
     ];
     for (listing, expected) in listings.iter().zip(expected_symbols) {
         assert_eq!(listing.unified_symbol(), expected);
+        assert_eq!(listing.symbol(), expected);
         assert_eq!(listing.key.symbol, expected);
         assert_eq!(listing.kind(), listing.instrument.kind());
         assert_eq!(listing.base(), listing.instrument.base());
@@ -660,6 +680,12 @@ fn listing_info_and_catalog_snapshot_queries() {
     assert!(!empty_cat.is_route_loaded(&route));
     let missing_key = ListingKey::new(route.clone(), "ETH/USDT");
     assert_eq!(empty_cat.get(&missing_key), None);
+    assert!(empty_cat.listings_for_route(&route).is_empty());
+
+    let mut dup_input = listings.to_vec();
+    let mut updated_btc = listings[0].clone();
+    updated_btc.native_symbol = SmolStr::new_static("BTCUSDT_V2");
+    dup_input.push(updated_btc.clone());
 
     let snap = CatalogSnapshot::new(
         2,
@@ -668,16 +694,18 @@ fn listing_info_and_catalog_snapshot_queries() {
             capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
             has_catalog: true,
         }],
-        listings.to_vec(),
+        dup_input,
     );
     assert_eq!(snap.generation(), 2);
     assert_eq!(snap.scopes().len(), 1);
     assert_eq!(snap.scope(&route).unwrap().route, route);
     assert!(snap.is_route_loaded(&route));
     assert_eq!(snap.listings().len(), 9);
-    assert_eq!(snap.get(&key), Some(&listings[0]));
+    assert_eq!(snap.get(&key), Some(&updated_btc));
     assert_eq!(snap.get(&missing_key), None);
-    assert_eq!(snap.listings_for_route(&route).count(), 1);
+    assert_eq!(snap.listings_for_route(&route).len(), 1);
+    assert_eq!(snap.listings_for_venue(VenueId::Binance).len(), 2);
+    assert_eq!(snap.listings_for_venue(VenueId::Polymarket).len(), 0);
     assert_eq!(snap.filter(None, None, None).len(), 9);
     assert_eq!(
         snap.filter(
@@ -712,7 +740,7 @@ fn listing_info_and_catalog_snapshot_queries() {
 
 #[test]
 fn market_timeframes_adjustments_and_structs() {
-    let all_tfs = [
+    let expected_meta = [
         (TimeFrame::Second1, "1s", Some(1_000)),
         (TimeFrame::Minute1, "1m", Some(60_000)),
         (TimeFrame::Minute2, "2m", Some(120_000)),
@@ -739,9 +767,11 @@ fn market_timeframes_adjustments_and_structs() {
         (TimeFrame::Quarter1, "1Q", None),
         (TimeFrame::Year1, "1Y", None),
     ];
+    assert_eq!(TimeFrame::ALL.len(), expected_meta.len());
     assert_eq!(TimeFrame::default(), TimeFrame::Minute1);
     let mut tf_set = HashSet::new();
-    for (tf, label, dur) in all_tfs {
+    for (all_tf, (tf, label, dur)) in TimeFrame::ALL.into_iter().zip(expected_meta) {
+        assert_eq!(all_tf, tf);
         assert_eq!(tf.label(), label);
         assert_eq!(tf.duration_ms(), dur);
         let json = serde_json::to_string(&tf).unwrap();
@@ -763,8 +793,11 @@ fn market_timeframes_adjustments_and_structs() {
 
     assert_eq!(StatisticsTimeFrame::default(), StatisticsTimeFrame::Minute5);
     let mut stf_set = HashSet::new();
+    let mut prev_dur = 0i64;
     for stf in StatisticsTimeFrame::ALL {
         assert!(!stf.label().is_empty());
+        assert!(stf.duration_ms() > prev_dur);
+        prev_dur = stf.duration_ms();
         let json = serde_json::to_string(&stf).unwrap();
         assert_eq!(json.trim_matches('"'), stf.label());
         assert_eq!(
@@ -774,6 +807,7 @@ fn market_timeframes_adjustments_and_structs() {
         assert!(stf_set.insert(stf));
     }
     assert_eq!(stf_set.len(), 9);
+    assert_eq!(StatisticsTimeFrame::Day1.duration_ms(), 86_400_000);
     assert!(StatisticsTimeFrame::Minute5 < StatisticsTimeFrame::Day1);
 
     for side in [TradeSide::Buy, TradeSide::Sell] {
@@ -992,7 +1026,6 @@ fn prediction_hyperliquid_and_error_contracts() {
         label: SmolStr::new_static("M1"),
         group_key: SmolStr::new_static("g"),
         group_label: SmolStr::new_static("G"),
-        open: true,
         status: PredictionMarketStatus::Open,
         resolved_outcome: None,
         headline: true,
@@ -1005,6 +1038,11 @@ fn prediction_hyperliquid_and_error_contracts() {
         legs: vec![leg],
         default_leg: Some(l_ref.clone()),
     };
+    assert!(market.is_open());
+    let mut closed_market = market.clone();
+    closed_market.status = PredictionMarketStatus::Closed;
+    assert!(!closed_market.is_open());
+
     let detail = PredictionEventDetail {
         event: ev_ref,
         title: SmolStr::new_static("T"),
@@ -1125,15 +1163,12 @@ fn prediction_hyperliquid_and_error_contracts() {
             "window.market_participants.credentials_required_message",
         ),
         (
-            MarketError::UnsupportedCapability {
-                route,
-                capability: CapabilityId::OrderBook,
-            },
+            MarketError::unsupported_capability(route, CapabilityId::OrderBook),
             false,
             "error.market.unsupported_capability",
         ),
         (
-            MarketError::ListingNotFound(key),
+            MarketError::listing_not_found(key),
             false,
             "error.market.listing_not_found",
         ),
@@ -1303,8 +1338,12 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         market_id: SmolStr::new_static("m1"),
     };
     let leg_ref = PredictionLegRef {
-        market: market_ref,
+        market: market_ref.clone(),
         leg_id: SmolStr::new_static("yes"),
+    };
+    let other_leg_ref = PredictionLegRef {
+        market: market_ref,
+        leg_id: SmolStr::new_static("no"),
     };
 
     let candle_query = CandleQuery {
@@ -1328,15 +1367,15 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         page_size: 20,
     };
 
-    assert_eq!(block_on(hub.candles(candle_query.clone())), Ok(Vec::new()));
+    assert_eq!(block_on(hub.candles(candle_query)), Ok(Vec::new()));
     assert_eq!(
         block_on(hub.order_book(key.clone(), 20)),
-        Err(MarketError::ListingNotFound(key.clone()))
+        Err(MarketError::listing_not_found(key.clone()))
     );
     assert_eq!(block_on(hub.trades(key.clone(), 20)), Ok(Vec::new()));
     assert_eq!(
         block_on(hub.ticker(key.clone())),
-        Err(MarketError::ListingNotFound(key.clone()))
+        Err(MarketError::listing_not_found(key.clone()))
     );
     assert_eq!(block_on(hub.all_tickers(route.clone())), Ok(Vec::new()));
     assert_eq!(
@@ -1409,7 +1448,7 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
     );
 
     let sample_candle = Candle {
-        open_time: UnixMillis::ZERO,
+        open_time: UnixMillis::new(1_000).unwrap(),
         open: Decimal::ONE,
         high: Decimal::TWO,
         low: Decimal::ONE,
@@ -1417,6 +1456,14 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         volume: Decimal::TEN,
         quote_volume: Decimal::TEN,
         is_closed: true,
+    };
+    let sample_candle_2 = Candle {
+        open_time: UnixMillis::new(2_000).unwrap(),
+        ..sample_candle
+    };
+    let sample_candle_3 = Candle {
+        open_time: UnixMillis::new(3_000).unwrap(),
+        ..sample_candle
     };
     let sample_level = OrderBookLevel {
         price: Decimal::ONE,
@@ -1426,8 +1473,8 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         listing: key.clone(),
         sequence: 5,
         timestamp: UnixMillis::ZERO,
-        bids: vec![sample_level],
-        asks: vec![sample_level],
+        bids: vec![sample_level, sample_level],
+        asks: vec![sample_level, sample_level],
     };
     let sample_trade = MarketTrade {
         id: 7,
@@ -1463,12 +1510,35 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         buy_volume: Decimal::ONE,
         sell_volume: Decimal::TWO,
     };
+    let macro_cat = PredictionCategory {
+        key: SmolStr::new_static("macro"),
+        label: SmolStr::new_static("Macro"),
+    };
+    let crypto_cat = PredictionCategory {
+        key: SmolStr::new_static("crypto"),
+        label: SmolStr::new_static("Crypto"),
+    };
+    let card_macro = PredictionEventCard {
+        event: event_ref.clone(),
+        title: SmolStr::new_static("Fed Rate Cut"),
+        category: macro_cat.clone(),
+        options: Vec::new(),
+        volume: None,
+        liquidity: None,
+        end_time: None,
+    };
+    let card_crypto = PredictionEventCard {
+        event: event_ref.clone(),
+        title: SmolStr::new_static("BTC 100K"),
+        category: crypto_cat.clone(),
+        options: Vec::new(),
+        volume: None,
+        liquidity: None,
+        end_time: None,
+    };
     let sample_page = PredictionEventsPage {
-        events: Vec::new(),
-        categories: vec![PredictionCategory {
-            key: SmolStr::new_static("macro"),
-            label: SmolStr::new_static("Macro"),
-        }],
+        events: vec![card_macro.clone(), card_crypto],
+        categories: vec![macro_cat, crypto_cat],
         next_cursor: Some(SmolStr::new_static("next")),
     };
     let sample_detail = PredictionEventDetail {
@@ -1483,13 +1553,22 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         end_time: None,
         markets: Vec::new(),
     };
-    let sample_series = vec![PredictionSeries {
-        leg: leg_ref.clone(),
-        points: vec![PredictionPricePoint {
-            timestamp: UnixMillis::ZERO,
-            probability: Decimal::new(6, 1),
-        }],
-    }];
+    let sample_series = vec![
+        PredictionSeries {
+            leg: leg_ref.clone(),
+            points: vec![PredictionPricePoint {
+                timestamp: UnixMillis::ZERO,
+                probability: Decimal::new(6, 1),
+            }],
+        },
+        PredictionSeries {
+            leg: other_leg_ref,
+            points: vec![PredictionPricePoint {
+                timestamp: UnixMillis::ZERO,
+                probability: Decimal::new(4, 1),
+            }],
+        },
+    ];
     let sample_pred_book = PredictionOrderBook {
         leg: leg_ref.clone(),
         tick_size: Decimal::new(1, 2),
@@ -1498,32 +1577,49 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
         last_trade_price: Some(Decimal::new(5, 1)),
         timestamp: UnixMillis::ZERO,
     };
-    let sample_pred_trades = vec![PredictionTrade {
-        trade_id: SmolStr::new_static("pt-1"),
-        leg: leg_ref.clone(),
-        price: Decimal::new(55, 2),
-        size: Decimal::TEN,
-        notional: Decimal::new(55, 1),
-        side: TradeSide::Buy,
-        timestamp: UnixMillis::ZERO,
-    }];
+    let sample_pred_trades = vec![
+        PredictionTrade {
+            trade_id: SmolStr::new_static("pt-1"),
+            leg: leg_ref.clone(),
+            price: Decimal::new(55, 2),
+            size: Decimal::TEN,
+            notional: Decimal::new(55, 1),
+            side: TradeSide::Buy,
+            timestamp: UnixMillis::ZERO,
+        },
+        PredictionTrade {
+            trade_id: SmolStr::new_static("pt-2"),
+            leg: leg_ref.clone(),
+            price: Decimal::new(56, 2),
+            size: Decimal::ONE,
+            notional: Decimal::new(56, 2),
+            side: TradeSide::Sell,
+            timestamp: UnixMillis::ZERO,
+        },
+    ];
 
     {
         let mut st = hub.state.write();
-        st.candles.insert(key.clone(), Ok(vec![sample_candle]));
+        st.candles.insert(
+            key.clone(),
+            Ok(vec![sample_candle, sample_candle_2, sample_candle_3]),
+        );
         st.order_books.insert(key.clone(), Ok(sample_book.clone()));
-        st.trades.insert(key.clone(), Ok(vec![sample_trade]));
+        st.trades
+            .insert(key.clone(), Ok(vec![sample_trade, sample_trade]));
         st.tickers.insert(key.clone(), Ok(sample_ticker.clone()));
         st.all_tickers
             .insert(route.clone(), Ok(vec![sample_ticker.clone()]));
-        st.open_interest.insert(key.clone(), Ok(vec![sample_oi]));
+        st.open_interest
+            .insert(key.clone(), Ok(vec![sample_oi, sample_oi]));
         st.top_trader_account_ratio
-            .insert(key.clone(), Ok(vec![sample_lsr]));
+            .insert(key.clone(), Ok(vec![sample_lsr, sample_lsr]));
         st.top_trader_position_ratio
-            .insert(key.clone(), Ok(vec![sample_lsr]));
+            .insert(key.clone(), Ok(vec![sample_lsr, sample_lsr]));
         st.long_short_account_ratio
-            .insert(key.clone(), Ok(vec![sample_lsr]));
-        st.taker_volume.insert(key.clone(), Ok(vec![sample_tv]));
+            .insert(key.clone(), Ok(vec![sample_lsr, sample_lsr]));
+        st.taker_volume
+            .insert(key.clone(), Ok(vec![sample_tv, sample_tv]));
         st.prediction_pages
             .insert(VenueId::Polymarket, Ok(sample_page.clone()));
         st.prediction_details
@@ -1536,34 +1632,75 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
             .insert(leg_ref.clone(), Ok(sample_pred_trades.clone()));
     }
 
-    assert_eq!(block_on(hub.candles(candle_query)), Ok(vec![sample_candle]));
+    let ranged_candles = block_on(hub.candles(CandleQuery {
+        listing: key.clone(),
+        timeframe: TimeFrame::Minute1,
+        adjustment: Adjustment::None,
+        start: UnixMillis::new(1_500),
+        end: UnixMillis::new(3_000),
+        limit: 1,
+    }))
+    .unwrap();
+    assert_eq!(ranged_candles, vec![sample_candle_2]);
+
+    let truncated_book = block_on(hub.order_book(key.clone(), 1)).unwrap();
+    assert_eq!(truncated_book.bids.len(), 1);
+    assert_eq!(truncated_book.asks.len(), 1);
     assert_eq!(block_on(hub.order_book(key.clone(), 20)), Ok(sample_book));
-    assert_eq!(
-        block_on(hub.trades(key.clone(), 20)),
-        Ok(vec![sample_trade])
-    );
+    assert_eq!(block_on(hub.trades(key.clone(), 1)), Ok(vec![sample_trade]));
     assert_eq!(block_on(hub.ticker(key.clone())), Ok(sample_ticker.clone()));
     assert_eq!(
         block_on(hub.all_tickers(route.clone())),
         Ok(vec![sample_ticker.clone()])
     );
+
+    let limited_stats = StatsQuery {
+        limit: 1,
+        ..stats_query
+    };
     assert_eq!(
-        block_on(hub.open_interest(stats_query.clone())),
+        block_on(hub.open_interest(limited_stats.clone())),
         Ok(vec![sample_oi])
     );
     assert_eq!(
-        block_on(hub.top_trader_account_ratio(stats_query.clone())),
+        block_on(hub.top_trader_account_ratio(limited_stats.clone())),
         Ok(vec![sample_lsr])
     );
     assert_eq!(
-        block_on(hub.top_trader_position_ratio(stats_query.clone())),
+        block_on(hub.top_trader_position_ratio(limited_stats.clone())),
         Ok(vec![sample_lsr])
     );
     assert_eq!(
-        block_on(hub.long_short_account_ratio(stats_query.clone())),
+        block_on(hub.long_short_account_ratio(limited_stats.clone())),
         Ok(vec![sample_lsr])
     );
-    assert_eq!(block_on(hub.taker_volume(stats_query)), Ok(vec![sample_tv]));
+    assert_eq!(
+        block_on(hub.taker_volume(limited_stats)),
+        Ok(vec![sample_tv])
+    );
+
+    let filtered_pred_page = block_on(hub.prediction_events(PredictionEventsQuery {
+        venue: VenueId::Polymarket,
+        category: Some(SmolStr::new_static("MACRO")),
+        search: Some(SmolStr::new_static("rate")),
+        cursor: None,
+        page_size: 1,
+    }))
+    .unwrap();
+    assert_eq!(filtered_pred_page.events, vec![card_macro]);
+    assert_eq!(
+        block_on(hub.prediction_events(PredictionEventsQuery {
+            venue: VenueId::Polymarket,
+            category: None,
+            search: Some(SmolStr::new_static("")),
+            cursor: None,
+            page_size: 1,
+        }))
+        .unwrap()
+        .events
+        .len(),
+        1
+    );
     assert_eq!(block_on(hub.prediction_events(pred_query)), Ok(sample_page));
     assert_eq!(
         block_on(hub.prediction_event(event_ref.clone())),
@@ -1575,7 +1712,7 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
             vec![leg_ref.clone()],
             PredictionRange::Day1,
         )),
-        Ok(sample_series.clone())
+        Ok(vec![sample_series[0].clone()])
     );
     assert_eq!(
         block_on(hub.prediction_order_book(
@@ -1590,9 +1727,9 @@ fn in_memory_market_hub_market_data_queries_and_streams() {
             event_ref.clone(),
             vec![leg_ref.clone()],
             leg_ref.clone(),
-            50,
+            1,
         )),
-        Ok(sample_pred_trades.clone())
+        Ok(vec![sample_pred_trades[0].clone()])
     );
 
     let mut candle_stream =
@@ -1696,6 +1833,9 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
     let hub = InMemoryMarketHub::new();
     let addr = EvmAddress::from_bytes([7u8; 20]);
     let vault_addr = EvmAddress::from_bytes([9u8; 20]);
+    let tx_hash_fill = EvmTxHash::from_bytes([0x11; 32]);
+    let tx_hash_ledger = EvmTxHash::from_bytes([0x22; 32]);
+    let tx_hash_fund = EvmTxHash::from_bytes([0x33; 32]);
     let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
     let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
     let key = ListingKey::new(perp_route.clone(), "BTC/USDC:USDC");
@@ -1838,8 +1978,8 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         listing: key.clone(),
         tid: 10,
         oid: 42,
-        hash: SmolStr::new_static("0xfill"),
-        timestamp: UnixMillis::ZERO,
+        hash: Some(tx_hash_fill),
+        timestamp: UnixMillis::new(1_000).unwrap(),
         side: TradeSide::Buy,
         quantity: Decimal::ONE,
         price: Decimal::TEN,
@@ -1851,15 +1991,25 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         liquidation: false,
         direction: Some(HyperliquidFillDirection::OpenLong),
     };
+    let user_fill_late = HyperliquidUserFill {
+        tid: 11,
+        timestamp: UnixMillis::new(5_000).unwrap(),
+        hash: None,
+        ..user_fill.clone()
+    };
     let ledger_event = HyperliquidLedgerEvent {
         address: addr,
-        hash: SmolStr::new_static("0xabc"),
+        hash: Some(tx_hash_ledger),
         kind: SmolStr::new_static("deposit"),
         asset: Some(SmolStr::new_static("USDC")),
         amount: Some(Decimal::TEN),
         value: Some(Decimal::TEN),
         transfer_direction: Some(HyperliquidTransferDirection::Incoming),
-        timestamp: UnixMillis::ZERO,
+        timestamp: UnixMillis::new(2_000).unwrap(),
+    };
+    let ledger_old = HyperliquidLedgerEvent {
+        timestamp: UnixMillis::new(500).unwrap(),
+        ..ledger_event.clone()
     };
     let portfolio = HyperliquidPortfolio {
         periods: vec![HyperliquidPortfolioSeries {
@@ -1878,11 +2028,15 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
     let funding_event = HyperliquidFundingEvent {
         address: addr,
         listing: key.clone(),
-        timestamp: UnixMillis::ZERO,
-        hash: SmolStr::new_static("0xfund"),
+        timestamp: UnixMillis::new(3_000).unwrap(),
+        hash: Some(tx_hash_fund),
         usdc: Decimal::new(-125, 2),
         position_size: Decimal::ONE,
         funding_rate: Decimal::new(1, 4),
+    };
+    let funding_outside = HyperliquidFundingEvent {
+        timestamp: UnixMillis::new(9_000).unwrap(),
+        ..funding_event.clone()
     };
     let vault_equity = HyperliquidVaultEquity {
         vault_address: vault_addr,
@@ -1907,11 +2061,13 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         st.hl_open_orders.insert(addr, Ok(vec![open_order.clone()]));
         st.hl_historical_orders
             .insert(addr, Ok(vec![hist_order.clone()]));
-        st.hl_user_fills.insert(addr, Ok(vec![user_fill.clone()]));
+        st.hl_user_fills
+            .insert(addr, Ok(vec![user_fill.clone(), user_fill_late.clone()]));
         st.hl_user_ledger
-            .insert(addr, Ok(vec![ledger_event.clone()]));
+            .insert(addr, Ok(vec![ledger_old, ledger_event.clone()]));
         st.hl_portfolios.insert(addr, Ok(portfolio.clone()));
-        st.hl_fundings.insert(addr, Ok(vec![funding_event.clone()]));
+        st.hl_fundings
+            .insert(addr, Ok(vec![funding_event.clone(), funding_outside]));
         st.hl_vault_equities.insert(addr, Ok(vec![vault_equity]));
         st.hl_twap_fills.insert(addr, Ok(vec![twap_fill.clone()]));
     }
@@ -1935,19 +2091,23 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
     );
     assert_eq!(
         block_on(hub.user_fills(vec![perp_route.clone()], addr, true)),
-        Ok(vec![user_fill.clone()])
+        Ok(vec![user_fill.clone(), user_fill_late])
     );
     assert_eq!(
         block_on(hub.user_fills_by_time(
             vec![perp_route.clone()],
             addr,
-            UnixMillis::ZERO,
-            UnixMillis::ZERO,
+            UnixMillis::new(500).unwrap(),
+            UnixMillis::new(2_000).unwrap(),
         )),
         Ok(vec![user_fill.clone()])
     );
     assert_eq!(
-        block_on(hub.user_ledger(vec![perp_route.clone()], addr, UnixMillis::ZERO)),
+        block_on(hub.user_ledger(
+            vec![perp_route.clone()],
+            addr,
+            UnixMillis::new(1_000).unwrap()
+        )),
         Ok(vec![ledger_event.clone()])
     );
     assert_eq!(
@@ -1958,8 +2118,8 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         block_on(hub.user_funding(
             vec![perp_route.clone()],
             addr,
-            UnixMillis::ZERO,
-            UnixMillis::ZERO
+            UnixMillis::new(2_000).unwrap(),
+            UnixMillis::new(4_000).unwrap(),
         )),
         Ok(vec![funding_event.clone()])
     );
@@ -1986,7 +2146,7 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
         block_on(hub.subscribe_user_fundings(vec![perp_route.clone()], addr)).unwrap();
     let mut twap_stream =
         block_on(hub.subscribe_user_twap_slice_fills(vec![perp_route.clone()], addr)).unwrap();
-    let mut ctx_stream = block_on(hub.subscribe_fast_contexts(vec![perp_route])).unwrap();
+    let mut ctx_stream = block_on(hub.subscribe_fast_contexts(vec![perp_route.clone()])).unwrap();
 
     let counts = hub.hl_sub_counts();
     assert_eq!(counts.clearinghouse.created, 1);
@@ -2001,7 +2161,7 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
 
     let u_ch = HyperliquidWalletUpdate::ClearinghouseState {
         address: addr,
-        state: perp_state,
+        state: Box::new(perp_state),
     };
     let u_spot = HyperliquidWalletUpdate::SpotState {
         address: addr,
@@ -2078,6 +2238,12 @@ fn in_memory_market_hub_hyperliquid_wallet_source() {
     assert_eq!(after_drop.fast_ctx.active, 0);
     assert_eq!(after_drop.clearinghouse.active, 1);
 
+    let _orders_reopen = block_on(hub.subscribe_open_orders(vec![perp_route], addr)).unwrap();
+    let after_reopen = hub.hl_sub_counts();
+    assert_eq!(after_reopen.open_orders.created, 2);
+    assert_eq!(after_reopen.open_orders.active, 1);
+    assert_eq!(hub.state.read().hl_open_orders_producers.len(), 1);
+
     let _ = InMemoryMarketState::default();
 }
 
@@ -2153,7 +2319,7 @@ fn in_memory_market_hub_concurrent_readers_writers_and_stream_backpressure() {
         );
 
         let mut trade_stream = hub.subscribe_trades(key.clone()).await.unwrap();
-        let dropped_stream = hub.subscribe_trades(key).await.unwrap();
+        let dropped_stream = hub.subscribe_trades(key.clone()).await.unwrap();
         drop(dropped_stream);
 
         {
@@ -2205,6 +2371,9 @@ fn in_memory_market_hub_concurrent_readers_writers_and_stream_backpressure() {
                 other => panic!("expected item {seq}, got {other:?}"),
             }
         }
+
+        let _fresh_trade_stream = hub.subscribe_trades(key).await.unwrap();
+        assert_eq!(hub.state.read().trade_producers.len(), 2);
     });
 }
 
@@ -2295,8 +2464,12 @@ fn venue_mask_layout_and_basics() {
     assert_eq!(VenueMask::ALL.len(), VenueId::ALL.len());
     assert_eq!(VenueMask::ALL.bits(), 0b0011_1111);
     assert_eq!(VenueMask::from_bits_truncate(u8::MAX), VenueMask::ALL);
-    let ordered: Vec<VenueId> = VenueMask::ALL.iter().collect();
+    let mut all_iter = VenueMask::ALL.iter();
+    assert_eq!(all_iter.len(), 6);
+    assert_eq!(all_iter.size_hint(), (6, Some(6)));
+    let ordered: Vec<VenueId> = all_iter.by_ref().collect();
     assert_eq!(ordered, VenueId::ALL.to_vec());
+    assert_eq!(all_iter.next(), None);
     assert!(VenueMask::EMPTY < VenueMask::ALL);
     let mut set = HashSet::new();
     assert!(set.insert(VenueMask::single(VenueId::Binance)));
@@ -2369,7 +2542,7 @@ fn in_memory_market_hub_load_fixtures_outcomes_and_disconnect() {
     assert_eq!(hub.snapshot().get(&okx_listing.key), Some(&okx_listing));
 
     assert_eq!(block_on(hub.load(VenueId::Binance)), Ok(()));
-    assert_eq!(hub.snapshot().listings_for_route(&binance_route).count(), 1);
+    assert_eq!(hub.snapshot().listings_for_route(&binance_route).len(), 1);
     assert_eq!(hub.take_load_calls(), vec![VenueId::Okx, VenueId::Binance]);
 
     hub.set_venue_load_result(VenueId::Hyperliquid, Err(MarketError::Timeout));
@@ -2419,6 +2592,58 @@ fn in_memory_market_hub_load_fixtures_outcomes_and_disconnect() {
     assert_eq!(hub.take_disconnect_calls(), vec![VenueId::Okx]);
     assert_eq!(hub.snapshot().get(&okx_listing.key), Some(&okx_listing));
     assert_eq!(hub.snapshot().generation(), gen_before_preserve);
+}
+
+#[test]
+fn in_memory_market_hub_concurrent_load_and_disconnect_stay_consistent() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let hub = Arc::new(InMemoryMarketHub::new());
+        let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+        let listing = sample_listing(
+            route.clone(),
+            Instrument::Spot {
+                base: SmolStr::new_static("BTC"),
+                quote: SmolStr::new_static("USDT"),
+                disambiguator: None,
+            },
+            "BTCUSDT",
+        );
+        hub.set_venue_load_fixture(
+            VenueId::Binance,
+            vec![ScopeDescriptor {
+                route: route.clone(),
+                capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
+                has_catalog: true,
+            }],
+            vec![listing.clone()],
+        );
+
+        let h1 = Arc::clone(&hub);
+        let h2 = Arc::clone(&hub);
+        let loader = tokio::spawn(async move {
+            for _ in 0..30 {
+                let _ = h1.load(VenueId::Binance).await;
+                tokio::task::yield_now().await;
+            }
+        });
+        let disconnector = tokio::spawn(async move {
+            for _ in 0..30 {
+                h2.disconnect(VenueId::Binance).await;
+                tokio::task::yield_now().await;
+            }
+        });
+        loader.await.unwrap();
+        disconnector.await.unwrap();
+
+        let is_loaded = hub.is_loaded(VenueId::Binance);
+        let has_listing = hub.snapshot().get(&listing.key).is_some();
+        assert_eq!(is_loaded, has_listing);
+    });
 }
 
 #[test]
@@ -2591,13 +2816,13 @@ fn perp_and_equity_snapshot_types_defaults_and_in_memory_hub() {
         volume_ratio: Some(Decimal::new(135, 2)),
         turnover_rate: Some(Decimal::new(29, 4)),
         trade_status: EquityTradeStatus::Normal,
-        pre_market: Some(ext),
-        post_market: Some(ext),
-        overnight: Some(ext),
+        pre_market: Some(Box::new(ext)),
+        post_market: Some(Box::new(ext)),
+        overnight: Some(Box::new(ext)),
     };
     let eq_nvda = EquitySnapshot {
         listing: nvda,
-        ..eq_aapl
+        ..eq_aapl.clone()
     };
     assert_eq!(eq_aapl.clone(), eq_aapl);
     assert_ne!(eq_aapl, eq_nvda);
@@ -2675,7 +2900,7 @@ fn perp_and_equity_snapshot_types_defaults_and_in_memory_hub() {
             &self,
             listing: ListingKey,
         ) -> data_core::download::BoxFuture<'_, Result<Ticker, MarketError>> {
-            Box::pin(async move { Err(MarketError::ListingNotFound(listing)) })
+            Box::pin(async move { Err(MarketError::listing_not_found(listing)) })
         }
 
         fn all_tickers(
@@ -2818,24 +3043,21 @@ fn perp_and_equity_snapshot_types_defaults_and_in_memory_hub() {
     let default_src = DefaultMarketSourceStub;
     assert_eq!(
         block_on(default_src.all_perp_snapshots(perp_route.clone())),
-        Err(MarketError::UnsupportedCapability {
-            route: perp_route.clone(),
-            capability: CapabilityId::PerpSnapshots,
-        })
+        Err(MarketError::unsupported_capability(
+            perp_route.clone(),
+            CapabilityId::PerpSnapshots,
+        ))
     );
     assert_eq!(
         block_on(default_src.batch_equity_snapshots(vec![aapl.clone()])),
-        Err(MarketError::UnsupportedCapability {
-            route: us_route.clone(),
-            capability: CapabilityId::BatchEquitySnapshots,
-        })
+        Err(MarketError::unsupported_capability(
+            us_route.clone(),
+            CapabilityId::BatchEquitySnapshots,
+        ))
     );
     assert_eq!(
         block_on(default_src.batch_equity_snapshots(Vec::new())),
-        Err(MarketError::UnsupportedCapability {
-            route: us_route.clone(),
-            capability: CapabilityId::BatchEquitySnapshots,
-        })
+        Ok(Vec::new())
     );
 
     let hub = InMemoryMarketHub::new();

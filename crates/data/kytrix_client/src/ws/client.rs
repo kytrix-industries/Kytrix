@@ -31,6 +31,7 @@ use crate::{
         service::{AuthClient, ClockFn},
     },
     endpoints::KytrixEndpoints,
+    wire::schema::MAX_SUBSCRIPTION_TOPICS,
     ws::{
         codec::{
             invalid_arg, normalize_wallet_address, validate_calendar_detail_args,
@@ -50,8 +51,14 @@ struct ClientInner {
     stream_capacity: usize,
     entitlements_tx: watch::Sender<Option<SessionEntitlements>>,
     ws_metrics_tx: watch::Sender<Option<WsConnectionMetrics>>,
-    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    cmd_tx: mpsc::Sender<SessionCommand>,
     shutdown: CancellationToken,
+}
+
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 #[derive(Clone)]
@@ -156,15 +163,11 @@ impl KytrixClient {
         build: impl FnOnce(oneshot::Sender<Result<T, KytrixError>>) -> ExternalRpc,
     ) -> Result<T, KytrixError> {
         let (tx, rx) = oneshot::channel();
-        if self
-            .inner
-            .cmd_tx
-            .send(SessionCommand::Rpc(build(tx)))
-            .is_err()
-        {
-            return Err(KytrixError::Closed);
+        match self.inner.cmd_tx.try_send(SessionCommand::Rpc(build(tx))) {
+            Ok(()) => rx.await.unwrap_or(Err(KytrixError::Closed)),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(KytrixError::RateLimited),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(KytrixError::Closed),
         }
-        rx.await.unwrap_or(Err(KytrixError::Closed))
     }
 
     async fn send_mutation<T>(
@@ -172,29 +175,30 @@ impl KytrixClient {
         build: impl FnOnce(oneshot::Sender<MutationOutcome<T>>) -> ExternalRpc,
     ) -> MutationOutcome<T> {
         let (tx, rx) = oneshot::channel();
-        if self
-            .inner
-            .cmd_tx
-            .send(SessionCommand::Rpc(build(tx)))
-            .is_err()
-        {
-            return MutationOutcome::Rejected(KytrixError::Closed);
+        match self.inner.cmd_tx.try_send(SessionCommand::Rpc(build(tx))) {
+            Ok(()) => rx
+                .await
+                .unwrap_or(MutationOutcome::Rejected(KytrixError::Closed)),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                MutationOutcome::Rejected(KytrixError::RateLimited)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                MutationOutcome::Rejected(KytrixError::Closed)
+            }
         }
-        rx.await
-            .unwrap_or(MutationOutcome::Rejected(KytrixError::Closed))
     }
 
     async fn send_subscribe(&self, request: SubscribeRequest) -> Result<(), KytrixError> {
         let (tx, rx) = oneshot::channel();
-        if self
+        match self
             .inner
             .cmd_tx
-            .send(SessionCommand::Subscribe { request, reply: tx })
-            .is_err()
+            .try_send(SessionCommand::Subscribe { request, reply: tx })
         {
-            return Err(KytrixError::Closed);
+            Ok(()) => rx.await.unwrap_or(Err(KytrixError::Closed)),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(KytrixError::RateLimited),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(KytrixError::Closed),
         }
-        rx.await.unwrap_or(Err(KytrixError::Closed))
     }
 }
 
@@ -304,12 +308,12 @@ impl KytrixDataSource for KytrixClient {
                     "market index subscription codes cannot be empty",
                 ));
             }
-            let mut dedup = AHashSet::with_capacity(codes.len());
-            let mut normalized = Vec::with_capacity(codes.len());
+            let mut normalized = AHashSet::with_capacity(codes.len().min(MAX_SUBSCRIPTION_TOPICS));
             for raw in codes {
                 let code = validate_index_code(raw.as_str())?;
-                if dedup.insert(code.clone()) {
-                    normalized.push(code);
+                normalized.insert(code);
+                if normalized.len() > MAX_SUBSCRIPTION_TOPICS {
+                    return Err(invalid_arg("market index subscription exceeds max topics"));
                 }
             }
             let (producer, stream) = data_stream_channel(self.inner.stream_capacity);

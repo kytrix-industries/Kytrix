@@ -1,9 +1,9 @@
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use data_core::{
-    download::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
     error::LocalizedError,
     stream::{DataStream, StreamCloseReason, StreamEvent, StreamState},
+    translation::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
 };
 use i18n::locale::Locale;
 use kytrix_model::{
@@ -176,7 +176,7 @@ impl NewsService {
         self.scope
             .start_or_replace(StreamSlot::Entitlements, move |_epoch, cancel| async move {
                 let mut rx = source.subscribe_entitlements();
-                let initial = rx.borrow_and_update().clone();
+                let initial = *rx.borrow_and_update();
                 if tx.send(initial).await.is_err() {
                     return;
                 }
@@ -188,7 +188,7 @@ impl NewsService {
                             if changed.is_err() {
                                 break;
                             }
-                            let next = rx.borrow_and_update().clone();
+                            let next = *rx.borrow_and_update();
                             if tx.send(next).await.is_err() {
                                 break;
                             }

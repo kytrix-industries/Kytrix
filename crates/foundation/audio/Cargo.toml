@@ -8,8 +8,10 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+ahash.workspace = true
 arc-swap.workspace = true
 crossbeam-queue.workspace = true
+fearless_simd.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 platform_audio.workspace = true

@@ -2,7 +2,7 @@ use data_core::{
     decimal::{Decimal, format_decimal_places},
     time::UnixMillis,
 };
-use market_model::venue::{CapabilityId, VenueId, VenueRoute, venues_supporting};
+use market_model::venue::{CapabilityId, VenueId, VenueRoute, venues_supporting_mask};
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -45,13 +45,13 @@ pub fn route_display_label(route: &VenueRoute, lang: &LanguageState) -> SmolStr 
 }
 
 pub fn joined_supported_venues(lang: &LanguageState) -> SmolStr {
-    let venues = venues_supporting(CapabilityId::ForceOrder);
+    let venues = venues_supporting_mask(CapabilityId::ForceOrder);
     let mut out = String::with_capacity(venues.len() * 12);
     for (idx, venue) in venues.iter().enumerate() {
         if idx > 0 {
             out.push_str(", ");
         }
-        out.push_str(venue_display_name(*venue, lang).as_str());
+        out.push_str(venue_display_name(venue, lang).as_str());
     }
     SmolStr::new(out)
 }

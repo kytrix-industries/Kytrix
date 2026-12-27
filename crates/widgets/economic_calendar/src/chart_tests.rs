@@ -1,5 +1,5 @@
 use kytrix_model::domains::{
-    CalendarDate, CalendarHistoryPoint, CalendarMetricValue, CalendarPolarity,
+    CalendarDate, CalendarHistoryPoint, CalendarMetricValue, CalendarPolarity, OptFiniteF64,
 };
 use smol_str::SmolStr;
 use ui::{
@@ -28,7 +28,7 @@ fn pt(
     let mk = |v: Option<f64>| {
         v.map(|num| CalendarMetricValue {
             display: SmolStr::new(format!("{num:.2}%")),
-            numeric: Some(num),
+            numeric: OptFiniteF64::some(num).unwrap_or(OptFiniteF64::NONE),
             unit: Some(SmolStr::new_static("%")),
         })
     };

@@ -429,7 +429,7 @@ fn cal_live_actual_flash_zero_node_churn() {
 
     let base_nodes = h.dom_nodes().len();
     let mut updated = events;
-    updated[0].actual = Some(metric("3.6%", Some(3.6), Some("%")));
+    crate::fixtures::set_event_actual(&mut updated[0], Some(metric("3.6%", Some(3.6), Some("%"))));
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {
@@ -459,8 +459,8 @@ fn cal_flash_transfer_across_scroll() {
         .iter()
         .find(|e| {
             e.date == today
-                && e.seconds_of_day.is_some_and(|s| s > 12 * 3_600)
-                && e.actual.is_none()
+                && e.seconds_of_day.is_some_and(|s| s.as_u32() > 12 * 3_600)
+                && e.actual().is_none()
         })
         .expect("upcoming today event")
         .event_id
@@ -486,7 +486,7 @@ fn cal_flash_transfer_across_scroll() {
 
     for ev in &mut events {
         if ev.event_id == target_id {
-            ev.actual = Some(metric("4.9%", Some(4.9), Some("%")));
+            crate::fixtures::set_event_actual(ev, Some(metric("4.9%", Some(4.9), Some("%"))));
             break;
         }
     }
@@ -563,7 +563,7 @@ fn cal_reduce_motion_suppresses_flash() {
     h.pump_until_idle(40);
 
     let mut updated = events;
-    updated[0].actual = Some(metric("3.8%", Some(3.8), Some("%")));
+    crate::fixtures::set_event_actual(&mut updated[0], Some(metric("3.8%", Some(3.8), Some("%"))));
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {
@@ -974,7 +974,10 @@ fn cal_background_live_alerts_during_history() {
     sound.clear_recorded_cues();
 
     let mut released_live = live_events;
-    released_live[0].actual = Some(metric("3.9%", Some(3.9), Some("%")));
+    crate::fixtures::set_event_actual(
+        &mut released_live[0],
+        Some(metric("3.9%", Some(3.9), Some("%"))),
+    );
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {
@@ -1146,7 +1149,7 @@ fn cal_same_minute_batch_alert_dedup() {
     wait_until_loaded(&mut h);
 
     for ev in &mut events {
-        ev.actual = Some(metric("250K", Some(250.0), Some("K")));
+        crate::fixtures::set_event_actual(ev, Some(metric("250K", Some(250.0), Some("K"))));
     }
     let released_snap = EconomicCalendarSnapshot {
         window_start: ws,
@@ -1211,7 +1214,7 @@ fn cal_detail_cache_invalidated_on_live_print() {
     assert_eq!(hub.state.read().calendar_detail_calls.len(), 1);
 
     let mut updated = events;
-    updated[0].actual = Some(metric("2.9%", Some(2.9), Some("%")));
+    crate::fixtures::set_event_actual(&mut updated[0], Some(metric("2.9%", Some(2.9), Some("%"))));
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {

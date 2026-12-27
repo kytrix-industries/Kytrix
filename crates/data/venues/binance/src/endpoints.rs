@@ -1,12 +1,15 @@
 use ahash::AHashMap;
+use arc_swap::ArcSwap;
 use market_model::{
     error::MarketError,
     instrument::ListingKey,
     market::TimeFrame,
-    venue::{BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, VenueId, VenueRoute},
+    venue::{
+        BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, VenueId, VenueRoute,
+        venue_descriptor,
+    },
 };
 use market_runtime::adapter::VenueContext;
-use parking_lot::RwLock;
 use smol_str::{SmolStr, format_smolstr};
 use transport::proxy::router::RouteKey;
 use url::Url;
@@ -36,14 +39,14 @@ impl Default for BinanceEndpoints {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum BinanceScope {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BinanceScope {
     Spot,
     UsdMPerp,
 }
 
 impl BinanceScope {
-    pub(crate) fn from_route(route: &VenueRoute) -> Result<Self, MarketError> {
+    pub fn from_route(route: &VenueRoute) -> Result<Self, MarketError> {
         if route.venue != VenueId::Binance {
             return Err(MarketError::InvalidRequest {
                 reason: SmolStr::new_static("route venue is not binance"),
@@ -58,18 +61,45 @@ impl BinanceScope {
         }
     }
 
-    pub(crate) fn require_perp(
-        route: &VenueRoute,
-        capability: CapabilityId,
-    ) -> Result<(), MarketError> {
+    pub fn require_perp(route: &VenueRoute, capability: CapabilityId) -> Result<(), MarketError> {
         match Self::from_route(route)? {
             Self::UsdMPerp => Ok(()),
-            Self::Spot => Err(MarketError::UnsupportedCapability {
-                route: route.clone(),
+            Self::Spot => Err(MarketError::unsupported_capability(
+                route.clone(),
                 capability,
-            }),
+            )),
         }
     }
+
+    pub const fn capabilities(self) -> CapabilitySet {
+        let target = match self {
+            Self::Spot => BINANCE_SPOT,
+            Self::UsdMPerp => BINANCE_USD_M_PERP,
+        };
+        let scopes = venue_descriptor(VenueId::Binance).scopes;
+        let mut idx = 0;
+        while idx < scopes.len() {
+            if bytes_eq(scopes[idx].scope.as_bytes(), target.as_bytes()) {
+                return scopes[idx].capabilities;
+            }
+            idx += 1;
+        }
+        CapabilitySet::EMPTY
+    }
+}
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -112,7 +142,7 @@ pub(crate) fn resolve_ws_endpoint(
         (None, BinanceScope::UsdMPerp) => SmolStr::new_static(DEFAULT_PERP_WS),
     };
     let (pool_scope, path) = match (scope, channel) {
-        (BinanceScope::Spot, _) => (SmolStr::new_static("spot"), "/ws"),
+        (BinanceScope::Spot, _) => (SmolStr::new_static(BINANCE_SPOT), "/ws"),
         (BinanceScope::UsdMPerp, WsChannelKind::Market) => {
             (SmolStr::new_static("usd-m-perp:market"), "/market/stream")
         }
@@ -222,51 +252,121 @@ pub(crate) fn depth_request_limit(scope: BinanceScope, depth: u16) -> Result<u16
 
 struct CatalogEntry {
     listing: ListingKey,
+    native_upper: SmolStr,
     is_active: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct CatalogIndex {
-    listing_to_native: AHashMap<ListingKey, SmolStr>,
-    native_to_listing: AHashMap<(VenueRoute, SmolStr), CatalogEntry>,
+pub struct CatalogIndex {
+    spot_symbol_to_native: AHashMap<SmolStr, SmolStr>,
+    perp_symbol_to_native: AHashMap<SmolStr, SmolStr>,
+    spot_native_to_listing: AHashMap<SmolStr, CatalogEntry>,
+    perp_native_to_listing: AHashMap<SmolStr, CatalogEntry>,
 }
 
 impl CatalogIndex {
-    pub(crate) fn insert(&mut self, listing: ListingKey, native_symbol: &str, is_active: bool) {
+    pub fn with_capacities(spot_cap: usize, perp_cap: usize) -> Self {
+        Self {
+            spot_symbol_to_native: AHashMap::with_capacity(spot_cap),
+            perp_symbol_to_native: AHashMap::with_capacity(perp_cap),
+            spot_native_to_listing: AHashMap::with_capacity(spot_cap),
+            perp_native_to_listing: AHashMap::with_capacity(perp_cap),
+        }
+    }
+
+    pub fn insert(&mut self, listing: ListingKey, native_symbol: &str, is_active: bool) {
+        let Ok(scope) = BinanceScope::from_route(&listing.route) else {
+            return;
+        };
         let upper = to_ascii_upper(native_symbol);
-        self.listing_to_native
-            .insert(listing.clone(), upper.clone());
-        self.native_to_listing.insert(
-            (listing.route.clone(), upper),
-            CatalogEntry { listing, is_active },
+        let (sym_map, native_map) = match scope {
+            BinanceScope::Spot => (
+                &mut self.spot_symbol_to_native,
+                &mut self.spot_native_to_listing,
+            ),
+            BinanceScope::UsdMPerp => (
+                &mut self.perp_symbol_to_native,
+                &mut self.perp_native_to_listing,
+            ),
+        };
+        sym_map.insert(listing.symbol.clone(), upper.clone());
+        native_map.insert(
+            upper.clone(),
+            CatalogEntry {
+                listing,
+                native_upper: upper,
+                is_active,
+            },
         );
     }
 
-    pub(crate) fn resolve_native(
-        &self,
-        route: &VenueRoute,
-        native_symbol: &str,
-    ) -> Option<ListingKey> {
+    fn lookup_entry(&self, scope: BinanceScope, native_symbol: &str) -> Option<&CatalogEntry> {
+        let map = match scope {
+            BinanceScope::Spot => &self.spot_native_to_listing,
+            BinanceScope::UsdMPerp => &self.perp_native_to_listing,
+        };
+        if !native_symbol.bytes().any(|b| b.is_ascii_lowercase()) {
+            return map.get(native_symbol);
+        }
+        if native_symbol.is_ascii() && native_symbol.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf.iter_mut().zip(native_symbol.as_bytes()) {
+                *dst = src.to_ascii_uppercase();
+            }
+            let key = std::str::from_utf8(&buf[..native_symbol.len()]).ok()?;
+            return map.get(key);
+        }
         let upper = to_ascii_upper(native_symbol);
-        self.native_to_listing
-            .get(&(route.clone(), upper))
-            .map(|entry| entry.listing.clone())
+        map.get(upper.as_str())
     }
 
-    pub(crate) fn resolve_active_native(
+    pub fn lookup_native_symbol(&self, scope: BinanceScope, unified_symbol: &str) -> Option<&str> {
+        let map = match scope {
+            BinanceScope::Spot => &self.spot_symbol_to_native,
+            BinanceScope::UsdMPerp => &self.perp_symbol_to_native,
+        };
+        map.get(unified_symbol).map(SmolStr::as_str)
+    }
+
+    pub fn resolve_native_ref(
+        &self,
+        scope: BinanceScope,
+        native_symbol: &str,
+    ) -> Option<&ListingKey> {
+        self.lookup_entry(scope, native_symbol)
+            .map(|entry| &entry.listing)
+    }
+
+    pub fn resolve_native(&self, route: &VenueRoute, native_symbol: &str) -> Option<ListingKey> {
+        let scope = BinanceScope::from_route(route).ok()?;
+        self.resolve_native_ref(scope, native_symbol).cloned()
+    }
+
+    pub fn resolve_active_native_ref(
+        &self,
+        scope: BinanceScope,
+        native_symbol: &str,
+    ) -> Option<(&ListingKey, &SmolStr)> {
+        self.lookup_entry(scope, native_symbol)
+            .filter(|entry| entry.is_active)
+            .map(|entry| (&entry.listing, &entry.native_upper))
+    }
+
+    pub fn resolve_active_native(
         &self,
         route: &VenueRoute,
         native_symbol: &str,
     ) -> Option<ListingKey> {
-        let upper = to_ascii_upper(native_symbol);
-        self.native_to_listing
-            .get(&(route.clone(), upper))
-            .filter(|entry| entry.is_active)
-            .map(|entry| entry.listing.clone())
+        let scope = BinanceScope::from_route(route).ok()?;
+        self.resolve_active_native_ref(scope, native_symbol)
+            .map(|(listing, _)| listing.clone())
     }
 }
 
 pub(crate) fn to_ascii_upper(raw: &str) -> SmolStr {
+    if !raw.bytes().any(|b| b.is_ascii_lowercase()) {
+        return SmolStr::new(raw);
+    }
     raw.chars().map(|c| c.to_ascii_uppercase()).collect()
 }
 
@@ -320,11 +420,12 @@ pub(crate) fn normalize_cold_start_symbol(
 
 pub(crate) fn resolve_listing(
     listing: &ListingKey,
-    catalog: &RwLock<CatalogIndex>,
+    catalog: &ArcSwap<CatalogIndex>,
 ) -> Result<(BinanceScope, SmolStr), MarketError> {
     let scope = BinanceScope::from_route(&listing.route)?;
-    if let Some(native) = catalog.read().listing_to_native.get(listing) {
-        return Ok((scope, native.clone()));
+    let guard = catalog.load();
+    if let Some(native) = guard.lookup_native_symbol(scope, listing.symbol.as_str()) {
+        return Ok((scope, SmolStr::new(native)));
     }
     let symbol = normalize_cold_start_symbol(scope, listing.symbol.as_str())?;
     Ok((scope, symbol))

@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use data_core::time::UnixMillis;
+use data_core::{
+    address::WalletAddress,
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::domains::{
     WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind,
@@ -38,6 +42,21 @@ fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms.max(0)).expect("ts")
 }
 
+fn eth_addr(raw: &str) -> WalletAddress {
+    WalletAddress::parse_evm_case_insensitive(raw).expect("eth addr")
+}
+
+fn sol_addr(raw: &str) -> WalletAddress {
+    WalletAddress::parse_solana(raw).expect("sol addr")
+}
+
+fn chain_addr(chain: WalletChain, raw: &str) -> WalletAddress {
+    match chain {
+        WalletChain::Ethereum => eth_addr(raw),
+        WalletChain::Solana => sol_addr(raw),
+    }
+}
+
 fn make_transfer(
     chain: WalletChain,
     event_id: &str,
@@ -52,16 +71,16 @@ fn make_transfer(
         chain,
         event_id: SmolStr::new(event_id),
         tx_hash: SmolStr::new(format!("tx_{event_id}")),
-        from_address: from.map(SmolStr::new),
-        to_address: to.map(SmolStr::new),
+        from_address: from.map(|a| chain_addr(chain, a)),
+        to_address: to.map(|a| chain_addr(chain, a)),
         token_symbol: SmolStr::new(symbol),
-        token_address: Some(SmolStr::new(match chain {
-            WalletChain::Ethereum => "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
-            WalletChain::Solana => "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-        })),
+        token_address: Some(match chain {
+            WalletChain::Ethereum => eth_addr("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+            WalletChain::Solana => sol_addr("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
+        }),
         token_decimals: Some(6),
-        amount: SmolStr::new(amount),
-        usd_value,
+        amount: parse_decimal(amount).expect("amount"),
+        usd_value: usd_value.map(|v| Decimal::try_from(v).expect("usd")),
         asset_kind: match chain {
             WalletChain::Ethereum => WalletAssetKind::Erc20,
             WalletChain::Solana => WalletAssetKind::Spl,
@@ -163,11 +182,11 @@ proptest! {
         cfg.sanitize();
 
         let eth_sel = vec![WalletSelection {
-            address: SmolStr::new_static(watched_eth),
+            address: eth_addr(watched_eth),
             created_at_ms: ts(1_000),
         }];
         let sol_sel = vec![WalletSelection {
-            address: SmolStr::new_static(watched_sol),
+            address: sol_addr(watched_sol),
             created_at_ms: ts(1_000),
         }];
 
@@ -388,7 +407,7 @@ fn engine_5000_distinct_transfers_slab_reuse_and_intern_stability() {
             Some(1_000.0 + i as f64),
             base_ts + (i as i64) * 10,
         );
-        tx.token_address = Some(SmolStr::new(&tok_addr));
+        tx.token_address = Some(eth_addr(&tok_addr));
         let out = engine.push_transfer(tx);
         assert!(out.inserted);
     }
@@ -532,7 +551,7 @@ fn engine_window_summary_exact_boundary_nan_zero_dust_and_parity() {
     let watched = "0x1111111111111111111111111111111111111111";
     let other = "0x2222222222222222222222222222222222222222";
     let eth_sel = vec![WalletSelection {
-        address: SmolStr::new_static(watched),
+        address: eth_addr(watched),
         created_at_ms: ts(1_000),
     }];
 

@@ -16,19 +16,18 @@ use data_core::{
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{
-        CalendarCategory, CalendarDate, CalendarEvent, CalendarImportance, CalendarMetricValue,
-        CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries,
-        CryptoEtfSnapshot, CryptoFearAndGreedSeries, EconomicCalendarSnapshot, EtfAsset,
-        EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint, FearAndGreedSnapshot, NewsEvent,
-        NewsItem, NewsKind, UsStocksFearAndGreedSeries,
+        AsciiCode8, AsciiCode16, CalendarCategory, CalendarDate, CalendarEvent,
+        CalendarEventMetrics, CalendarImportance, CalendarMetricValue, CalendarPolarity,
+        CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
+        CryptoFearAndGreedSeries, EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow,
+        FearAndGreedHistoryPoint, FearAndGreedSnapshot, FiniteF64, NewsEvent, NewsItem, NewsKind,
+        OptFiniteF64, SecondOfDay, UsStocksFearAndGreedSeries,
     },
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MediaStore},
 };
 use market_model::{
-    instrument::{
-        Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind},
     market::{
         Adjustment, Candle, MarketTrade, OpenInterestPoint, OrderBookLevel, OrderBookSnapshot,
         Ticker, TimeFrame, TradeSide,
@@ -120,18 +119,16 @@ fn make_perp_listing(route: &VenueRoute, base: &str) -> ListingInfo {
         quote: SmolStr::new_static("USDT"),
         settle: SmolStr::new_static("USDT"),
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: format_smolstr!("{base}USDT"),
-        price_tick: dec("0.10"),
-        qty_step: dec("0.001"),
-        contract_size: Some(dec("1")),
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: perp_caps(),
-    }
+        format_smolstr!("{base}USDT"),
+        dec("0.10"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        perp_caps(),
+    )
+    .with_contract_size(Some(dec("1")))
 }
 
 fn make_spot_listing(route: &VenueRoute, base: &str) -> ListingInfo {
@@ -140,18 +137,15 @@ fn make_spot_listing(route: &VenueRoute, base: &str) -> ListingInfo {
         quote: SmolStr::new_static("USDT"),
         disambiguator: None,
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: format_smolstr!("{base}USDT"),
-        price_tick: dec("0.01"),
-        qty_step: dec("0.001"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: spot_caps(),
-    }
+        format_smolstr!("{base}USDT"),
+        dec("0.01"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        spot_caps(),
+    )
 }
 
 fn build_candles() -> Vec<Candle> {
@@ -565,15 +559,18 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
                 month: d.month() as u8,
                 day: d.day(),
             },
-            values: vec![Some(ibit), Some(fbtc)],
-            total: Some(ibit + fbtc),
+            values: vec![
+                OptFiniteF64::some(ibit).expect("finite ibit"),
+                OptFiniteF64::some(fbtc).expect("finite fbtc"),
+            ],
+            total: OptFiniteF64::some(ibit + fbtc).expect("finite total"),
         });
     }
 
     let metric =
         |display: &'static str, numeric: f64, unit: Option<&'static str>| CalendarMetricValue {
             display: SmolStr::new_static(display),
-            numeric: Some(numeric),
+            numeric: OptFiniteF64::some(numeric).expect("finite metric"),
             unit: unit.map(SmolStr::new_static),
         };
     let cal_events = vec![
@@ -585,17 +582,19 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
                 month: 3,
                 day: 19,
             },
-            seconds_of_day: Some(12 * 3600 + 30 * 60),
-            country_code: SmolStr::new_static("US"),
-            currency: Some(SmolStr::new_static("USD")),
+            seconds_of_day: SecondOfDay::new(12 * 3600 + 30 * 60),
+            country_code: AsciiCode16::new_static("US"),
+            currency: Some(AsciiCode8::new_static("USD")),
             category: CalendarCategory::Employment,
             name: SmolStr::new_static("Initial Jobless Claims"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("W/E Mar 14")),
-            actual: Some(metric("215K", 215.0, Some("K"))),
-            forecast: Some(metric("220K", 220.0, Some("K"))),
-            previous: Some(metric("222K", 222.0, Some("K"))),
-            revised_previous: None,
+            metrics: CalendarEventMetrics {
+                actual: Some(metric("215K", 215.0, Some("K"))),
+                forecast: Some(metric("220K", 220.0, Some("K"))),
+                previous: Some(metric("222K", 222.0, Some("K"))),
+                revised_previous: None,
+            },
             polarity: CalendarPolarity::LowerIsStronger,
         },
         CalendarEvent {
@@ -606,17 +605,19 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
                 month: 3,
                 day: 19,
             },
-            seconds_of_day: Some(14 * 3600),
-            country_code: SmolStr::new_static("US"),
-            currency: Some(SmolStr::new_static("USD")),
+            seconds_of_day: SecondOfDay::new(14 * 3600),
+            country_code: AsciiCode16::new_static("US"),
+            currency: Some(AsciiCode8::new_static("USD")),
             category: CalendarCategory::Manufacturing,
             name: SmolStr::new_static("Philadelphia Fed Manufacturing Index"),
             importance: CalendarImportance::Medium,
             reference: Some(SmolStr::new_static("Mar")),
-            actual: Some(metric("12.5", 12.5, None)),
-            forecast: Some(metric("8.5", 8.5, None)),
-            previous: Some(metric("18.1", 18.1, None)),
-            revised_previous: None,
+            metrics: CalendarEventMetrics {
+                actual: Some(metric("12.5", 12.5, None)),
+                forecast: Some(metric("8.5", 8.5, None)),
+                previous: Some(metric("18.1", 18.1, None)),
+                revised_previous: None,
+            },
             polarity: CalendarPolarity::HigherIsStronger,
         },
         CalendarEvent {
@@ -627,17 +628,19 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
                 month: 3,
                 day: 19,
             },
-            seconds_of_day: Some(18 * 3600),
-            country_code: SmolStr::new_static("US"),
-            currency: Some(SmolStr::new_static("USD")),
+            seconds_of_day: SecondOfDay::new(18 * 3600),
+            country_code: AsciiCode16::new_static("US"),
+            currency: Some(AsciiCode8::new_static("USD")),
             category: CalendarCategory::CentralBank,
             name: SmolStr::new_static("FOMC Rate Decision"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("Q1")),
-            actual: Some(metric("4.50%", 4.50, Some("%"))),
-            forecast: Some(metric("4.50%", 4.50, Some("%"))),
-            previous: Some(metric("4.50%", 4.50, Some("%"))),
-            revised_previous: None,
+            metrics: CalendarEventMetrics {
+                actual: Some(metric("4.50%", 4.50, Some("%"))),
+                forecast: Some(metric("4.50%", 4.50, Some("%"))),
+                previous: Some(metric("4.50%", 4.50, Some("%"))),
+                revised_previous: None,
+            },
             polarity: CalendarPolarity::Neutral,
         },
         CalendarEvent {
@@ -648,17 +651,19 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
                 month: 3,
                 day: 20,
             },
-            seconds_of_day: Some(7 * 3600),
-            country_code: SmolStr::new_static("UK"),
-            currency: Some(SmolStr::new_static("GBP")),
+            seconds_of_day: SecondOfDay::new(7 * 3600),
+            country_code: AsciiCode16::new_static("UK"),
+            currency: Some(AsciiCode8::new_static("GBP")),
             category: CalendarCategory::Consumer,
             name: SmolStr::new_static("Retail Sales YoY"),
             importance: CalendarImportance::Medium,
             reference: Some(SmolStr::new_static("Feb")),
-            actual: None,
-            forecast: Some(metric("0.5%", 0.5, Some("%"))),
-            previous: Some(metric("1.0%", 1.0, Some("%"))),
-            revised_previous: None,
+            metrics: CalendarEventMetrics {
+                actual: None,
+                forecast: Some(metric("0.5%", 0.5, Some("%"))),
+                previous: Some(metric("1.0%", 1.0, Some("%"))),
+                revised_previous: None,
+            },
             polarity: CalendarPolarity::HigherIsStronger,
         },
         CalendarEvent {
@@ -669,17 +674,19 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
                 month: 3,
                 day: 20,
             },
-            seconds_of_day: Some(10 * 3600),
-            country_code: SmolStr::new_static("EU"),
-            currency: Some(SmolStr::new_static("EUR")),
+            seconds_of_day: SecondOfDay::new(10 * 3600),
+            country_code: AsciiCode16::new_static("EU"),
+            currency: Some(AsciiCode8::new_static("EUR")),
             category: CalendarCategory::Inflation,
             name: SmolStr::new_static("Eurozone CPI Final YoY"),
             importance: CalendarImportance::High,
             reference: Some(SmolStr::new_static("Feb")),
-            actual: None,
-            forecast: Some(metric("2.3%", 2.3, Some("%"))),
-            previous: Some(metric("2.3%", 2.3, Some("%"))),
-            revised_previous: None,
+            metrics: CalendarEventMetrics {
+                actual: None,
+                forecast: Some(metric("2.3%", 2.3, Some("%"))),
+                previous: Some(metric("2.3%", 2.3, Some("%"))),
+                revised_previous: None,
+            },
             polarity: CalendarPolarity::LowerIsStronger,
         },
     ];
@@ -768,11 +775,13 @@ fn configure_intel_hub(hub: &InMemoryKytrixHub) {
                         month: d.month() as u8,
                         day: d.day(),
                     },
-                    value,
-                    reference,
+                    value: FiniteF64::new(value).expect("finite value"),
+                    reference: OptFiniteF64::from_option(reference).expect("finite reference"),
                 });
             }
-            let latest_value = ind_history.last().map(|pt| pt.value);
+            let latest_value = ind_history.last().map_or(OptFiniteF64::NONE, |pt| {
+                OptFiniteF64::some(pt.value.get()).expect("finite latest")
+            });
             CnnIndicatorSeries {
                 kind,
                 current_score_bps: 4_800 + (k_idx as u16) * 420,

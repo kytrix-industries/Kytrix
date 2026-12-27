@@ -1,9 +1,9 @@
 pub mod adapter;
-mod dto;
+pub mod dto;
 pub mod endpoints;
-mod http;
-mod rest;
-mod ws;
+pub mod http;
+pub mod rest;
+pub mod ws;
 
 #[cfg(test)]
 mod binance_tests;

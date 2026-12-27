@@ -59,10 +59,18 @@ impl KytrixEndpoints {
         static_origin: Option<&str>,
     ) -> Self {
         Self {
-            account_origin: parse_override_url(account_origin, "http://localhost:8080"),
-            api_origin: parse_override_url(api_origin, "http://localhost:8080"),
-            ws_url: parse_override_url(ws_url, "ws://localhost:8080/ws"),
-            static_origin: parse_override_url(static_origin, "http://localhost:8080"),
+            account_origin: parse_override_url(
+                account_origin,
+                "http://localhost:8080",
+                &["http", "https"],
+            ),
+            api_origin: parse_override_url(api_origin, "http://localhost:8080", &["http", "https"]),
+            ws_url: parse_override_url(ws_url, "ws://localhost:8080/ws", &["ws", "wss"]),
+            static_origin: parse_override_url(
+                static_origin,
+                "http://localhost:8080",
+                &["http", "https"],
+            ),
         }
     }
 
@@ -126,6 +134,8 @@ impl KytrixEndpoints {
 
     pub fn ws_dpop_htu(&self) -> SmolStr {
         let mut htu = self.ws_url.clone();
+        let _ = htu.set_username("");
+        let _ = htu.set_password(None);
         htu.set_fragment(None);
         htu.set_query(None);
         let mapped = match htu.scheme() {
@@ -140,10 +150,19 @@ impl KytrixEndpoints {
     }
 }
 
-fn parse_override_url(override_value: Option<&str>, fallback: &str) -> Url {
+fn parse_override_url(
+    override_value: Option<&str>,
+    fallback: &str,
+    allowed_schemes: &[&str],
+) -> Url {
     override_value
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .and_then(|value| Url::parse(value).ok())
+        .filter(|url| {
+            !url.cannot_be_a_base()
+                && url.host_str().is_some()
+                && allowed_schemes.contains(&url.scheme())
+        })
         .unwrap_or_else(|| Url::parse(fallback).expect("valid fallback url"))
 }

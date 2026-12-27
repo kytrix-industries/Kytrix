@@ -748,6 +748,7 @@ pub fn resolve_overlay_listing(
                     }
                     let mut matches: Vec<&ListingInfo> = cat
                         .listings_for_route(&route)
+                        .iter()
                         .filter(|info| is_usable_candlestick_listing(info) && is_btc_listing(info))
                         .collect();
                     matches.sort_by(|a, b| {
@@ -806,6 +807,7 @@ pub fn resolve_overlay_listing(
                         return OverlayResolution::Ready(exact);
                     }
                     cat.listings_for_route(&route)
+                        .iter()
                         .find(|info| {
                             is_usable_candlestick_listing(info)
                                 && info.base().eq_ignore_ascii_case("SPY")

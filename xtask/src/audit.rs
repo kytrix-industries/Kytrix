@@ -60,6 +60,8 @@ enum TokenKind {
     Semi,
     Bang,
     Comma,
+    Lt,
+    Gt,
     OtherPunct,
 }
 
@@ -460,6 +462,8 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     check_kytrix_protocol_alignment(root, &mut violations)?;
     check_audio_pipeline_invariants(root, &mut violations)?;
     check_frosted_backdrop_invariants(root, &mut violations)?;
+    check_data_hot_parser_invariants(root, &mut violations)?;
+    check_foundation_data_hygiene_invariants(root, &mut violations)?;
 
     violations.sort_by(|a, b| {
         a.check
@@ -471,7 +475,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] audit: 0 violation(s) across all 18 zero-allowlist checks");
+        println!("[PASS] audit: 0 violation(s) across all 20 zero-allowlist checks");
         return Ok(());
     }
 
@@ -2860,7 +2864,13 @@ fn find_mask_arm_or_branch_end(tokens: &[Token], start: usize) -> usize {
                 if paren_depth == 0 {
                     let continues = matches!(
                         tokens.get(idx + 1).map(|t| &t.kind),
-                        Some(TokenKind::LBrace | TokenKind::FatArrow | TokenKind::OtherPunct)
+                        Some(
+                            TokenKind::LBrace
+                                | TokenKind::FatArrow
+                                | TokenKind::Lt
+                                | TokenKind::Gt
+                                | TokenKind::OtherPunct
+                        )
                     ) || matches!(
                         tokens.get(idx + 1).map(|t| &t.kind),
                         Some(TokenKind::Ident(id)) if id == "if"
@@ -3650,6 +3660,32 @@ fn lex_rust(src: &str) -> LexedFile {
             b',' => {
                 cursor.bump_byte();
                 TokenKind::Comma
+            }
+            b'-' if cursor.peek_at(1) == Some(b'>') => {
+                cursor.bump_byte();
+                cursor.bump_byte();
+                TokenKind::OtherPunct
+            }
+            b'<' if matches!(cursor.peek_at(1), Some(b'=' | b'<' | b'-')) => {
+                cursor.bump_byte();
+                cursor.bump_byte();
+                if cursor.peek() == Some(b'=') {
+                    cursor.bump_byte();
+                }
+                TokenKind::OtherPunct
+            }
+            b'<' => {
+                cursor.bump_byte();
+                TokenKind::Lt
+            }
+            b'>' if cursor.peek_at(1) == Some(b'=') => {
+                cursor.bump_byte();
+                cursor.bump_byte();
+                TokenKind::OtherPunct
+            }
+            b'>' => {
+                cursor.bump_byte();
+                TokenKind::Gt
             }
             _ => {
                 cursor.bump_char();
@@ -4736,4 +4772,456 @@ fn check_frosted_backdrop_invariants(
     }
 
     Ok(())
+}
+
+fn check_data_hot_parser_invariants(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let data_dir = root.join("crates/data");
+    if !data_dir.is_dir() {
+        return Ok(());
+    }
+    let mut rs_files = Vec::new();
+    collect_rs_files(
+        &data_dir,
+        &|p| skip_target_dir(p) || is_excluded_submodule(root, p),
+        &mut rs_files,
+    )?;
+    rs_files.sort();
+
+    for path in rs_files {
+        if !is_under_crate_src(root, &path) {
+            continue;
+        }
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+            continue;
+        }
+        let rel_norm = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_venue_src = rel_norm.starts_with("crates/data/venues/");
+        let is_hot_parser_src = is_venue_src
+            || rel_norm.starts_with("crates/data/kytrix_client/src/ws/")
+            || rel_norm.starts_with("crates/data/market_runtime/src/");
+
+        let content = read_utf8(&path)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+
+        scan_data_blocking_io(&path, &prod_tokens, violations);
+        if is_hot_parser_src {
+            scan_hot_parser_serde_value(&path, &prod_tokens, violations);
+        }
+        if is_venue_src {
+            scan_venue_rwlock_catalog_index(&path, &prod_tokens, violations);
+        }
+    }
+
+    Ok(())
+}
+
+fn scan_hot_parser_serde_value(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    for idx in 0..tokens.len() {
+        match &tokens[idx].kind {
+            TokenKind::Ident(id) if id == "serde_json" => {
+                if !matches!(
+                    tokens.get(idx + 1).map(|t| &t.kind),
+                    Some(TokenKind::ColonColon)
+                ) {
+                    continue;
+                }
+                match tokens.get(idx + 2).map(|t| &t.kind) {
+                    Some(TokenKind::Ident(next_id)) if next_id == "Value" => {
+                        let tok = &tokens[idx];
+                        violations.push(Violation {
+                            check: "data-hot-parser-invariants",
+                            path: path.to_path_buf(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden `serde_json::Value` in L1 hot parser (use typed visitor or `&RawValue`)".to_owned(),
+                        });
+                    }
+                    Some(TokenKind::LBrace) => {
+                        if let Some(end) = find_matching_brace(tokens, idx + 2) {
+                            for item in split_top_level_commas(&tokens[idx + 3..end]) {
+                                if let Some(tok) = item.first()
+                                    && matches!(&tok.kind, TokenKind::Ident(item_id) if item_id == "Value")
+                                {
+                                    violations.push(Violation {
+                                        check: "data-hot-parser-invariants",
+                                        path: path.to_path_buf(),
+                                        line: tok.line,
+                                        col: tok.col,
+                                        detail: "forbidden `serde_json::Value` import in L1 hot parser (use typed visitor or `&RawValue`)".to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            TokenKind::Ident(id) if id == "from_value" => {
+                let tok = &tokens[idx];
+                violations.push(Violation {
+                    check: "data-hot-parser-invariants",
+                    path: path.to_path_buf(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: "forbidden `from_value` in L1 hot parser (avoid intermediate `serde_json::Value` DOM allocation)".to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_venue_rwlock_catalog_index(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    for idx in 0..tokens.len() {
+        if !matches!(&tokens[idx].kind, TokenKind::Ident(id) if id == "RwLock") {
+            continue;
+        }
+        if !matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokenKind::Lt)) {
+            continue;
+        }
+        let mut cursor = idx + 2;
+        while matches!(
+            tokens.get(cursor).map(|t| &t.kind),
+            Some(TokenKind::Ident(_))
+        ) && matches!(
+            tokens.get(cursor + 1).map(|t| &t.kind),
+            Some(TokenKind::ColonColon)
+        ) {
+            cursor += 2;
+        }
+        if matches!(
+            tokens.get(cursor).map(|t| &t.kind),
+            Some(TokenKind::Ident(id)) if id == "CatalogIndex"
+        ) && matches!(tokens.get(cursor + 1).map(|t| &t.kind), Some(TokenKind::Gt))
+        {
+            let tok = &tokens[idx];
+            violations.push(Violation {
+                check: "data-hot-parser-invariants",
+                path: path.to_path_buf(),
+                line: tok.line,
+                col: tok.col,
+                detail: "forbidden `RwLock<CatalogIndex>` in venue crate (use wait-free `ArcSwap<CatalogIndex>`)".to_owned(),
+            });
+        }
+    }
+}
+
+fn scan_data_blocking_io(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    for idx in 0..tokens.len() {
+        match &tokens[idx].kind {
+            TokenKind::Ident(id) if id == "std" => {
+                if !matches!(
+                    tokens.get(idx + 1).map(|t| &t.kind),
+                    Some(TokenKind::ColonColon)
+                ) {
+                    continue;
+                }
+                match tokens.get(idx + 2).map(|t| &t.kind) {
+                    Some(TokenKind::Ident(sub)) if sub == "fs" => {
+                        let tok = &tokens[idx];
+                        violations.push(Violation {
+                            check: "data-hot-parser-invariants",
+                            path: path.to_path_buf(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden synchronous `std::fs` in `crates/data` production code (use `tokio::fs`)".to_owned(),
+                        });
+                    }
+                    Some(TokenKind::Ident(sub)) if sub == "thread" => {
+                        scan_thread_sleep_after_thread(
+                            path,
+                            tokens,
+                            idx + 2,
+                            &tokens[idx],
+                            violations,
+                        );
+                    }
+                    Some(TokenKind::LBrace) => {
+                        if let Some(end) = find_matching_brace(tokens, idx + 2) {
+                            for item in split_top_level_commas(&tokens[idx + 3..end]) {
+                                if let Some(first) = item.first() {
+                                    match &first.kind {
+                                        TokenKind::Ident(item_id) if item_id == "fs" => {
+                                            violations.push(Violation {
+                                                check: "data-hot-parser-invariants",
+                                                path: path.to_path_buf(),
+                                                line: first.line,
+                                                col: first.col,
+                                                detail: "forbidden synchronous `std::fs` import in `crates/data` production code (use `tokio::fs`)".to_owned(),
+                                            });
+                                        }
+                                        TokenKind::Ident(item_id) if item_id == "thread" => {
+                                            scan_thread_sleep_after_thread(
+                                                path, item, 0, first, violations,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            TokenKind::Ident(id) if id == "thread" => {
+                let preceded_by_std = idx >= 2
+                    && matches!(&tokens[idx - 2].kind, TokenKind::Ident(prev) if prev == "std")
+                    && matches!(tokens[idx - 1].kind, TokenKind::ColonColon);
+                if preceded_by_std {
+                    continue;
+                }
+                if matches!(
+                    tokens.get(idx + 1).map(|t| &t.kind),
+                    Some(TokenKind::ColonColon)
+                ) && matches!(
+                    tokens.get(idx + 2).map(|t| &t.kind),
+                    Some(TokenKind::Ident(next_id)) if next_id == "sleep"
+                ) {
+                    let tok = &tokens[idx];
+                    violations.push(Violation {
+                        check: "data-hot-parser-invariants",
+                        path: path.to_path_buf(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: "forbidden blocking `thread::sleep` in `crates/data` production code (use `tokio::time::sleep`)".to_owned(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_thread_sleep_after_thread(
+    path: &Path,
+    tokens: &[Token],
+    thread_idx: usize,
+    anchor: &Token,
+    violations: &mut Vec<Violation>,
+) {
+    if !matches!(
+        tokens.get(thread_idx + 1).map(|t| &t.kind),
+        Some(TokenKind::ColonColon)
+    ) {
+        return;
+    }
+    match tokens.get(thread_idx + 2).map(|t| &t.kind) {
+        Some(TokenKind::Ident(next_id)) if next_id == "sleep" => {
+            violations.push(Violation {
+                check: "data-hot-parser-invariants",
+                path: path.to_path_buf(),
+                line: anchor.line,
+                col: anchor.col,
+                detail: "forbidden blocking `std::thread::sleep` in `crates/data` production code (use `tokio::time::sleep`)".to_owned(),
+            });
+        }
+        Some(TokenKind::LBrace) => {
+            if let Some(end) = find_matching_brace(tokens, thread_idx + 2) {
+                for sub in split_top_level_commas(&tokens[thread_idx + 3..end]) {
+                    if let Some(tok) = sub.first()
+                        && matches!(&tok.kind, TokenKind::Ident(sub_id) if sub_id == "sleep")
+                    {
+                        violations.push(Violation {
+                            check: "data-hot-parser-invariants",
+                            path: path.to_path_buf(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: "forbidden blocking `std::thread::sleep` import in `crates/data` production code (use `tokio::time::sleep`)".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_foundation_data_hygiene_invariants(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let mut rs_files = Vec::new();
+    for top in [root.join("crates/foundation"), root.join("crates/data")] {
+        if top.is_dir() {
+            collect_rs_files(
+                &top,
+                &|p| skip_target_dir(p) || is_excluded_submodule(root, p),
+                &mut rs_files,
+            )?;
+        }
+    }
+    rs_files.sort();
+
+    for path in rs_files {
+        let content = read_utf8(&path)?;
+        let lexed = lex_rust(&content);
+
+        scan_forbidden_allow_attrs(&path, &lexed.tokens, violations);
+
+        if !is_under_crate_src(root, &path) {
+            continue;
+        }
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+            continue;
+        }
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        scan_std_sync_locks(&path, &prod_tokens, violations);
+    }
+
+    Ok(())
+}
+
+fn scan_forbidden_allow_attrs(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    for idx in 0..tokens.len() {
+        if !matches!(tokens[idx].kind, TokenKind::Pound) {
+            continue;
+        }
+        let bracket_idx = match tokens.get(idx + 1).map(|t| &t.kind) {
+            Some(TokenKind::LBracket) => idx + 1,
+            Some(TokenKind::Bang)
+                if matches!(
+                    tokens.get(idx + 2).map(|t| &t.kind),
+                    Some(TokenKind::LBracket)
+                ) =>
+            {
+                idx + 2
+            }
+            _ => continue,
+        };
+        let Some(bracket_end) = find_matching_bracket(tokens, bracket_idx) else {
+            continue;
+        };
+        let inner = &tokens[bracket_idx + 1..bracket_end];
+        if matches!(inner.first().map(|t| &t.kind), Some(TokenKind::Ident(id)) if id == "allow")
+            && matches!(inner.get(1).map(|t| &t.kind), Some(TokenKind::LParen))
+        {
+            let tok = &tokens[idx];
+            violations.push(Violation {
+                check: "foundation-data-hygiene-invariants",
+                path: path.to_path_buf(),
+                line: tok.line,
+                col: tok.col,
+                detail:
+                    "forbidden `#[allow(...)]` attribute in `crates/foundation` / `crates/data`"
+                        .to_owned(),
+            });
+            continue;
+        }
+        if matches!(inner.first().map(|t| &t.kind), Some(TokenKind::Ident(id)) if id == "cfg_attr")
+            && matches!(inner.get(1).map(|t| &t.kind), Some(TokenKind::LParen))
+            && let Some(paren_end) = find_matching_paren(inner, 1)
+        {
+            for arg in split_top_level_commas(&inner[2..paren_end])
+                .into_iter()
+                .skip(1)
+            {
+                if matches!(arg.first().map(|t| &t.kind), Some(TokenKind::Ident(id)) if id == "allow")
+                    && matches!(arg.get(1).map(|t| &t.kind), Some(TokenKind::LParen))
+                {
+                    let tok = &arg[0];
+                    violations.push(Violation {
+                        check: "foundation-data-hygiene-invariants",
+                        path: path.to_path_buf(),
+                        line: tok.line,
+                        col: tok.col,
+                        detail: "forbidden `#[cfg_attr(..., allow(...))]` attribute in `crates/foundation` / `crates/data`".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn scan_std_sync_locks(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    for idx in 0..tokens.len() {
+        if !matches!(&tokens[idx].kind, TokenKind::Ident(id) if id == "std") {
+            continue;
+        }
+        if !matches!(
+            tokens.get(idx + 1).map(|t| &t.kind),
+            Some(TokenKind::ColonColon)
+        ) {
+            continue;
+        }
+        match tokens.get(idx + 2).map(|t| &t.kind) {
+            Some(TokenKind::Ident(sub)) if sub == "sync" => {
+                scan_std_sync_lock_after_sync(path, tokens, idx + 2, &tokens[idx], violations);
+            }
+            Some(TokenKind::LBrace) => {
+                if let Some(end) = find_matching_brace(tokens, idx + 2) {
+                    for item in split_top_level_commas(&tokens[idx + 3..end]) {
+                        if let Some(first) = item.first()
+                            && matches!(&first.kind, TokenKind::Ident(item_id) if item_id == "sync")
+                        {
+                            scan_std_sync_lock_after_sync(path, item, 0, first, violations);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_std_sync_lock_after_sync(
+    path: &Path,
+    tokens: &[Token],
+    sync_idx: usize,
+    anchor: &Token,
+    violations: &mut Vec<Violation>,
+) {
+    if !matches!(
+        tokens.get(sync_idx + 1).map(|t| &t.kind),
+        Some(TokenKind::ColonColon)
+    ) {
+        return;
+    }
+    match tokens.get(sync_idx + 2).map(|t| &t.kind) {
+        Some(TokenKind::Ident(lock_id)) if lock_id == "Mutex" || lock_id == "RwLock" => {
+            violations.push(Violation {
+                check: "foundation-data-hygiene-invariants",
+                path: path.to_path_buf(),
+                line: anchor.line,
+                col: anchor.col,
+                detail: format!(
+                    "forbidden `std::sync::{lock_id}` in L0/L1 production code (use `parking_lot` or lock-free atomics / `ArcSwap`)"
+                ),
+            });
+        }
+        Some(TokenKind::LBrace) => {
+            if let Some(end) = find_matching_brace(tokens, sync_idx + 2) {
+                for sub in split_top_level_commas(&tokens[sync_idx + 3..end]) {
+                    if let Some(tok) = sub.first()
+                        && matches!(
+                            &tok.kind,
+                            TokenKind::Ident(lock_id) if lock_id == "Mutex" || lock_id == "RwLock"
+                        )
+                        && let TokenKind::Ident(lock_id) = &tok.kind
+                    {
+                        violations.push(Violation {
+                            check: "foundation-data-hygiene-invariants",
+                            path: path.to_path_buf(),
+                            line: tok.line,
+                            col: tok.col,
+                            detail: format!(
+                                "forbidden `std::sync::{lock_id}` import in L0/L1 production code (use `parking_lot` or lock-free atomics / `ArcSwap`)"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }

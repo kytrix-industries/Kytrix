@@ -12,7 +12,10 @@ use config::{
     error::SecretError,
     secret::{InMemorySecretStore, SecretFuture, SecretKey, SecretStore},
 };
-use http::StatusCode;
+use http::{
+    HeaderName, HeaderValue, StatusCode,
+    header::{CONTENT_TYPE, WWW_AUTHENTICATE},
+};
 use kytrix_model::{
     error::KytrixError,
     ports::KytrixAuthService,
@@ -22,6 +25,7 @@ use p256::{
     Sec1Point,
     ecdsa::{Signature, VerifyingKey, signature::Verifier},
 };
+use proptest::prelude::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use smol_str::SmolStr;
@@ -45,11 +49,11 @@ use crate::{
             unix_now_secs,
         },
         loopback::{
-            LoopbackCallbackServer, MAX_CALLBACK_REQUEST_BYTES, format_callback_response,
-            parse_callback_request, read_http_request,
+            CallbackOutcome, LoopbackCallbackServer, MAX_CALLBACK_REQUEST_BYTES,
+            format_callback_response, parse_callback_request, read_http_request,
         },
         service::{
-            AuthClient, is_replay_safe_transport_error, is_valid_handoff_code,
+            AuthClient, AuthClientOptions, is_replay_safe_transport_error, is_valid_handoff_code,
             is_valid_lowercase_uuid, map_non_ok_status, map_transport_error,
         },
     },
@@ -248,13 +252,14 @@ fn dpop_key_pkce_and_jws_verification() {
     vk.verify(signing_input.as_bytes(), &sig)
         .expect("valid ES256 signature");
 
-    let proof_no_opt = key.sign_proof("GET", "http://api.localhost/", None, None, 100);
+    let proof_no_opt = key.sign_proof("GET", "http://api.localhost/?q=1#frag", None, None, 100);
     let c2: Value = serde_json::from_slice(
         &URL_SAFE_NO_PAD
             .decode(proof_no_opt.split('.').nth(1).unwrap())
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(c2["htu"], "http://api.localhost/");
     assert!(c2.get("ath").is_none());
     assert!(c2.get("nonce").is_none());
 
@@ -287,12 +292,50 @@ fn loopback_parser_and_response_security_headers() {
     let valid_req = format!(
         "GET /oauth/callback?code={code}&state={state} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nX-Extra: ok\r\n\r\n"
     );
-    assert_eq!(
-        parse_callback_request(valid_req.as_bytes(), host, &state)
-            .unwrap()
-            .as_str(),
-        code
+    match parse_callback_request(valid_req.as_bytes(), host, &state) {
+        Some(CallbackOutcome::Code(parsed_code)) => assert_eq!(parsed_code.as_str(), code),
+        other => panic!("expected code outcome, got {other:?}"),
+    }
+
+    let denied_req = format!(
+        "GET /oauth/callback?error=access_denied&error_description=user_cancelled&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
     );
+    assert_eq!(
+        parse_callback_request(denied_req.as_bytes(), host, &state),
+        Some(CallbackOutcome::OAuthError(SmolStr::new_static(
+            "access_denied"
+        )))
+    );
+
+    let forged_denied_req = format!(
+        "GET /oauth/callback?error=access_denied&state={other} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+    );
+    assert!(parse_callback_request(forged_denied_req.as_bytes(), host, &state).is_none());
+
+    let mixed_code_err = format!(
+        "GET /oauth/callback?code={code}&error=access_denied&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+    );
+    assert!(parse_callback_request(mixed_code_err.as_bytes(), host, &state).is_none());
+
+    let dangling_err_desc = format!(
+        "GET /oauth/callback?code={code}&error_description=x&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+    );
+    assert!(parse_callback_request(dangling_err_desc.as_bytes(), host, &state).is_none());
+
+    for bad_err_req in [
+        format!("GET /oauth/callback?error=bad!err&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        format!(
+            "GET /oauth/callback?error=a&error=b&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        ),
+        format!(
+            "GET /oauth/callback?error=a&error_description=x&error_description=y&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        ),
+        format!(
+            "GET /oauth/callback?error=a&error_uri=x&error_uri=y&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        ),
+    ] {
+        assert!(parse_callback_request(bad_err_req.as_bytes(), host, &state).is_none());
+    }
 
     let invalid_cases = vec![
         "GET\r\n\r\n".to_owned(),
@@ -520,12 +563,22 @@ fn auth_helpers_and_status_mapping() {
     assert!(!is_valid_handoff_code("short"));
     assert!(!is_valid_handoff_code(&"!".repeat(43)));
 
-    assert!(is_replay_safe_transport_error(&TransportError::Closed));
+    assert!(!is_replay_safe_transport_error(&TransportError::Closed));
     assert!(is_replay_safe_transport_error(
         &TransportError::InvalidProxy {
             reason: SmolStr::new_static("p"),
         }
     ));
+    assert!(is_replay_safe_transport_error(&TransportError::Request {
+        reason: SmolStr::new_static("refused"),
+        is_connect: true,
+        is_timeout: false,
+    }));
+    assert!(!is_replay_safe_transport_error(&TransportError::Request {
+        reason: SmolStr::new_static("post-send"),
+        is_connect: false,
+        is_timeout: false,
+    }));
     assert!(!is_replay_safe_transport_error(&TransportError::Cancelled));
 
     assert_eq!(
@@ -585,14 +638,18 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
             Arc::new(move || c.load(Ordering::SeqCst))
         };
 
-        let auth = AuthClient::new(
+        let auth = AuthClient::with_options(
             server.endpoints(),
             Arc::clone(&transport),
             Arc::clone(&secrets) as Arc<dyn SecretStore>,
             test_handle(),
-        )
-        .with_clock(clock.clone())
-        .with_loopback_timeouts(Duration::from_secs(5), Duration::from_secs(1));
+            AuthClientOptions {
+                clock: clock.clone(),
+                attempt_ttl: Duration::from_secs(5),
+                conn_read_timeout: Duration::from_secs(1),
+                ..AuthClientOptions::default()
+            },
+        );
 
         assert_eq!(auth.account_portal_url(), server.http_base_url().as_str());
         assert_eq!(auth.endpoints(), &server.endpoints());
@@ -657,11 +714,29 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
         });
         assert_eq!(auth.session_state(), AuthSessionState::SignedIn(live_identity));
 
-        server.state().lock().handoff_responses.push_back(FakeHttpReply::status_body(
-            StatusCode::UNAUTHORIZED,
-            Bytes::new(),
-        ));
+        {
+            let mut st = server.state().lock();
+            st.handoff_responses
+                .push_back(FakeHttpReply::status_body(StatusCode::UNAUTHORIZED, Bytes::new()));
+            st.handoff_responses
+                .push_back(FakeHttpReply::status_body(StatusCode::UNAUTHORIZED, Bytes::new()));
+        }
         assert_eq!(auth.dashboard_handoff_url().await, Err(KytrixError::Authentication));
+
+        server
+            .state()
+            .lock()
+            .handoff_responses
+            .push_back(FakeHttpReply::status_body(StatusCode::UNAUTHORIZED, Bytes::new()));
+        let recovered_handoff = auth
+            .dashboard_handoff_url()
+            .await
+            .expect("handoff recovers via 1-shot refresh on 401");
+        assert!(
+            recovered_handoff
+                .as_str()
+                .contains("/account#ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_")
+        );
 
         server
             .state()
@@ -720,23 +795,43 @@ fn auth_client_login_singleflight_refresh_handoff_and_signout() {
         let (tok2_cached, _) = auth.access_token(30).await.expect("cached after rotation");
         assert_eq!(tok2_cached.as_str(), "access_tok_2");
 
+        let reqs_before_tok3 = server.state().lock().token_requests.len();
         server.state().lock().default_display_name = SmolStr::new_static("UpdatedTester");
         clock_val.store(1_700_001_500, Ordering::SeqCst);
         let (tok3, _) = auth.access_token(30).await.expect("rotated token");
-        assert_eq!(tok3.as_str(), "access_tok_2");
+        assert!(!tok3.is_empty());
+        assert_eq!(
+            server.state().lock().token_requests.len(),
+            reqs_before_tok3 + 1
+        );
+        match auth.session_state() {
+            AuthSessionState::SignedIn(ref id) => {
+                assert_eq!(id.display_name.as_str(), "UpdatedTester");
+            }
+            other => panic!("expected signed in state, got {other:?}"),
+        }
 
-        let auth2 = AuthClient::new(
+        let auth2 = AuthClient::with_options(
             server.endpoints(),
             Arc::clone(&transport),
             Arc::clone(&secrets) as Arc<dyn SecretStore>,
             test_handle(),
-        )
-        .with_clock(clock.clone());
+            AuthClientOptions {
+                clock: clock.clone(),
+                ..AuthClientOptions::default()
+            },
+        );
         let restored = auth2.restore_session().await.expect("restore active");
         assert!(matches!(restored, AuthSessionState::SignedIn(_)));
 
         auth.sign_out().await.expect("sign out");
         assert_eq!(auth.session_state(), AuthSessionState::SignedOut);
+        let revoke_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while server.state().lock().revoke_requests.is_empty()
+            && tokio::time::Instant::now() < revoke_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(!server.state().lock().revoke_requests.is_empty());
 
         assert_eq!(
@@ -757,13 +852,16 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
         };
 
         let secrets = Arc::new(ScriptedSecretStore::new());
-        let auth = AuthClient::new(
+        let auth = AuthClient::with_options(
             server.endpoints(),
             plaintext_transport(),
             Arc::clone(&secrets) as Arc<dyn SecretStore>,
             test_handle(),
-        )
-        .with_clock(clock.clone());
+            AuthClientOptions {
+                clock: clock.clone(),
+                ..AuthClientOptions::default()
+            },
+        );
 
         secrets.fail_get.store(1, Ordering::SeqCst);
         assert_eq!(auth.restore_session().await, Err(KytrixError::Authentication));
@@ -1058,13 +1156,16 @@ fn auth_client_restore_replay_barrier_and_error_recovery() {
         assert_eq!(raw_auth.session_state(), AuthSessionState::RefreshOutcomeUnknown);
 
         assert!(
-            AuthClient::new(
+            AuthClient::with_options(
                 server.endpoints(),
                 plaintext_transport(),
                 Arc::new(InMemorySecretStore::new()) as Arc<dyn SecretStore>,
                 test_handle(),
+                AuthClientOptions {
+                    bind_addr: SmolStr::new_static("invalid-host-addr:0"),
+                    ..AuthClientOptions::default()
+                },
             )
-            .with_bind_addr("invalid-host-addr:0")
             .start_browser_login()
             .await
             .is_err()
@@ -1250,6 +1351,20 @@ fn dpop_and_callback_parser_boundary_inputs() {
         assert_eq!(claims["ath"], expected_empty_ath);
     }
 
+    let long_htu = format!("https://api.kytrix.xyz/{}", "p".repeat(600));
+    let long_proof = key.sign_proof(
+        "POST",
+        &long_htu,
+        Some("long-access-token"),
+        Some(&"n".repeat(128)),
+        1_700_000_000,
+    );
+    let long_parts: Vec<&str> = long_proof.split('.').collect();
+    assert_eq!(long_parts.len(), 3);
+    let long_claims: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(long_parts[1]).unwrap()).unwrap();
+    assert_eq!(long_claims["htu"], long_htu);
+
     let state = random_b64url_32();
     let code = random_b64url_32();
     let host = "127.0.0.1:45678";
@@ -1265,5 +1380,373 @@ fn dpop_and_callback_parser_boundary_inputs() {
         format!("GET /oauth/callback/?code={code}&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"),
     ] {
         assert!(parse_callback_request(req.as_bytes(), host, &state).is_none());
+    }
+}
+
+#[test]
+fn auth_dpop_nonce_retries_cancellation_scoping_and_fast_signout() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let secrets = Arc::new(ScriptedSecretStore::new());
+        let transport = plaintext_transport();
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clock = {
+            let c = Arc::clone(&clock_val);
+            Arc::new(move || c.load(Ordering::SeqCst))
+        };
+
+        let auth = AuthClient::with_options(
+            server.endpoints(),
+            Arc::clone(&transport),
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            test_handle(),
+            AuthClientOptions {
+                clock: clock.clone(),
+                attempt_ttl: Duration::from_secs(5),
+                conn_read_timeout: Duration::from_secs(1),
+                revoke_timeout: Duration::from_millis(200),
+                ..AuthClientOptions::default()
+            },
+        );
+
+        server.state().lock().token_responses.push_back(FakeHttpReply {
+            status: StatusCode::BAD_REQUEST,
+            headers: vec![
+                (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                (
+                    HeaderName::from_static("dpop-nonce"),
+                    HeaderValue::from_static("bad nonce space"),
+                ),
+            ],
+            body: Bytes::from_static(
+                br#"{"error":{"code":"BAD_REQUEST","message":"invalid redirect"}}"#,
+            ),
+            delay: Duration::ZERO,
+        });
+        assert!(matches!(
+            complete_browser_login(&auth).await,
+            Err(KytrixError::Protocol { .. })
+        ));
+
+        server.state().lock().token_responses.push_back(FakeHttpReply {
+            status: StatusCode::BAD_REQUEST,
+            headers: vec![(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            body: Bytes::from_static(br#"{"error":"invalid_request"}"#),
+            delay: Duration::ZERO,
+        });
+        assert!(matches!(
+            complete_browser_login(&auth).await,
+            Err(KytrixError::Protocol { .. })
+        ));
+
+        server.state().lock().token_responses.push_back(FakeHttpReply {
+            status: StatusCode::BAD_REQUEST,
+            headers: vec![
+                (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                (
+                    HeaderName::from_static("dpop-nonce"),
+                    HeaderValue::from_static("auth-nonce-1"),
+                ),
+            ],
+            body: Bytes::from_static(br#"{"error":"use_dpop_nonce"}"#),
+            delay: Duration::ZERO,
+        });
+        let identity = complete_browser_login(&auth)
+            .await
+            .expect("login retries with dpop nonce");
+        {
+            let st = server.state().lock();
+            assert_eq!(st.token_requests.len(), 4);
+            let retry_dpop = st.token_requests[3].dpop.as_deref().unwrap();
+            let retry_claims: Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(retry_dpop.split('.').nth(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(retry_claims["nonce"], "auth-nonce-1");
+        }
+
+        server.state().lock().token_responses.push_back(FakeHttpReply {
+            status: StatusCode::BAD_REQUEST,
+            headers: vec![
+                (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                (
+                    HeaderName::from_static("dpop-nonce"),
+                    HeaderValue::from_static("refresh-nonce-2"),
+                ),
+            ],
+            body: Bytes::from_static(
+                br#"{"error":{"code":"USE_DPOP_NONCE","message":"nonce required"}}"#,
+            ),
+            delay: Duration::ZERO,
+        });
+        clock_val.fetch_add(1_000, Ordering::SeqCst);
+        let _ = auth
+            .access_token(30)
+            .await
+            .expect("refresh retries with dpop nonce");
+        {
+            let st = server.state().lock();
+            let last_dpop = st.token_requests.last().unwrap().dpop.as_deref().unwrap();
+            let claims: Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(last_dpop.split('.').nth(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(claims["nonce"], "refresh-nonce-2");
+        }
+
+        server
+            .state()
+            .lock()
+            .handoff_responses
+            .push_back(FakeHttpReply {
+                status: StatusCode::UNAUTHORIZED,
+                headers: vec![
+                    (
+                        WWW_AUTHENTICATE,
+                        HeaderValue::from_static(r#"DPoP error="use_dpop_nonce""#),
+                    ),
+                    (
+                        HeaderName::from_static("dpop-nonce"),
+                        HeaderValue::from_static("api-nonce-3"),
+                    ),
+                ],
+                body: Bytes::new(),
+                delay: Duration::ZERO,
+            });
+        let _ = auth
+            .dashboard_handoff_url()
+            .await
+            .expect("handoff retries with dpop nonce");
+        {
+            let st = server.state().lock();
+            let last_dpop = st.handoff_requests.last().unwrap().dpop.as_deref().unwrap();
+            let claims: Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(last_dpop.split('.').nth(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(claims["nonce"], "api-nonce-3");
+        }
+
+        assert!(
+            !auth
+                .invalidate_session_for_user("99999999-2222-3333-4444-555555555555")
+                .await
+        );
+        assert!(matches!(auth.session_state(), AuthSessionState::SignedIn(_)));
+        assert!(auth.invalidate_session_for_user(identity.user_id.as_str()).await);
+        assert_eq!(auth.session_state(), AuthSessionState::Invalidated);
+        assert!(!auth.invalidate_session_for_user(identity.user_id.as_str()).await);
+
+        let _ = complete_browser_login(&auth).await.unwrap();
+        server.state().lock().revoke_delay = Duration::from_secs(5);
+        let started_signout = tokio::time::Instant::now();
+        auth.sign_out().await.expect("fast local sign out");
+        assert!(started_signout.elapsed() < Duration::from_millis(500));
+        assert_eq!(auth.session_state(), AuthSessionState::SignedOut);
+        assert!(secrets.get(&SecretKey::KytrixOAuth).await.unwrap().is_none());
+        server.state().lock().revoke_delay = Duration::ZERO;
+
+        server.state().lock().token_responses.push_back(FakeHttpReply {
+            status: StatusCode::OK,
+            headers: vec![(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            body: Bytes::from_static(
+                br#"{"access_token":"late_tok","token_type":"DPoP","expires_in":600,"refresh_token":"late_rt","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Late","kytrix_plan_code":"pro","kytrix_identities":[]}"#,
+            ),
+            delay: Duration::from_millis(150),
+        });
+        let (started, completion) = auth.start_browser_login().await.unwrap();
+        let parsed = Url::parse(started.authorize_url.as_str()).unwrap();
+        let mut redirect_uri = String::new();
+        let mut state = String::new();
+        for (k, v) in parsed.query_pairs() {
+            if k == "redirect_uri" {
+                redirect_uri = v.into_owned();
+            } else if k == "state" {
+                state = v.into_owned();
+            }
+        }
+        let port = Url::parse(&redirect_uri).unwrap().port().unwrap();
+        let code = random_b64url_32();
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        conn.write_all(
+            format!(
+                "GET /oauth/callback?code={code}&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        auth.cancel_pending_login();
+        assert_eq!(completion.await, Err(KytrixError::Cancelled));
+        assert_eq!(auth.session_state(), AuthSessionState::SignedOut);
+        assert!(secrets.get(&SecretKey::KytrixOAuth).await.unwrap().is_none());
+
+        let pre_shutdown_transport = plaintext_transport();
+        let pre_shutdown_secrets = Arc::new(InMemorySecretStore::new());
+        let pre_shutdown_auth = AuthClient::with_options(
+            server.endpoints(),
+            Arc::clone(&pre_shutdown_transport),
+            Arc::clone(&pre_shutdown_secrets) as Arc<dyn SecretStore>,
+            test_handle(),
+            AuthClientOptions {
+                clock: clock.clone(),
+                ..AuthClientOptions::default()
+            },
+        );
+        let _ = complete_browser_login(&pre_shutdown_auth).await.unwrap();
+        let _ = pre_shutdown_transport
+            .shutdown(Duration::from_secs(1))
+            .await;
+        clock_val.fetch_add(1_000, Ordering::SeqCst);
+        assert_eq!(
+            pre_shutdown_auth.access_token(30).await,
+            Err(KytrixError::Closed)
+        );
+        assert_ne!(
+            pre_shutdown_auth.session_state(),
+            AuthSessionState::RefreshOutcomeUnknown
+        );
+        let persisted_pre = pre_shutdown_secrets
+            .get(&SecretKey::KytrixOAuth)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(persisted_pre.contains(r#""state":"active""#));
+
+        let shutdown_transport = plaintext_transport();
+        let shutdown_secrets = Arc::new(InMemorySecretStore::new());
+        let shutdown_auth = AuthClient::with_options(
+            server.endpoints(),
+            Arc::clone(&shutdown_transport),
+            Arc::clone(&shutdown_secrets) as Arc<dyn SecretStore>,
+            test_handle(),
+            AuthClientOptions {
+                clock: clock.clone(),
+                ..AuthClientOptions::default()
+            },
+        );
+        let _ = complete_browser_login(&shutdown_auth).await.unwrap();
+        server.state().lock().token_responses.push_back(FakeHttpReply {
+            status: StatusCode::OK,
+            headers: vec![(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            body: Bytes::from_static(
+                br#"{"access_token":"never","token_type":"DPoP","expires_in":600,"refresh_token":"never_rt","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Never","kytrix_plan_code":"pro","kytrix_identities":[]}"#,
+            ),
+            delay: Duration::from_millis(250),
+        });
+        clock_val.fetch_add(1_000, Ordering::SeqCst);
+        let refresh_handle = {
+            let a = shutdown_auth.clone();
+            test_handle().spawn(async move { a.access_token(30).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = shutdown_transport.shutdown(Duration::from_secs(1)).await;
+        assert_eq!(
+            refresh_handle.await.unwrap(),
+            Err(KytrixError::Authentication)
+        );
+        assert_eq!(
+            shutdown_auth.session_state(),
+            AuthSessionState::RefreshOutcomeUnknown
+        );
+
+        let loopback_denied = LoopbackCallbackServer::bind(test_handle())
+            .await
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_millis(200));
+        let denied_port = loopback_denied.port();
+        let denied_state = random_b64url_32();
+        let denied_task = test_handle().spawn(loopback_denied.wait_for_callback(
+            SmolStr::new(&denied_state),
+            CancellationToken::new(),
+        ));
+        let wrong_state = random_b64url_32();
+        let mut forged_conn = TcpStream::connect(("127.0.0.1", denied_port))
+            .await
+            .unwrap();
+        forged_conn
+            .write_all(
+                format!(
+                    "GET /oauth/callback?error=access_denied&state={wrong_state} HTTP/1.1\r\nHost: 127.0.0.1:{denied_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut forged_resp = Vec::new();
+        let _ = forged_conn.read_to_end(&mut forged_resp).await;
+        assert!(String::from_utf8_lossy(&forged_resp).contains("400 Bad Request"));
+
+        let mut real_denied = TcpStream::connect(("127.0.0.1", denied_port))
+            .await
+            .unwrap();
+        real_denied
+            .write_all(
+                format!(
+                    "GET /oauth/callback?error=access_denied&state={denied_state} HTTP/1.1\r\nHost: 127.0.0.1:{denied_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut denied_resp = Vec::new();
+        let _ = real_denied.read_to_end(&mut denied_resp).await;
+        assert!(String::from_utf8_lossy(&denied_resp).contains("200 OK"));
+        assert_eq!(denied_task.await.unwrap(), Err(KytrixError::Cancelled));
+
+        let loopback_err = LoopbackCallbackServer::bind(test_handle())
+            .await
+            .unwrap()
+            .with_timeouts(Duration::from_secs(2), Duration::from_millis(200));
+        let err_port = loopback_err.port();
+        let err_state = random_b64url_32();
+        let err_task = test_handle().spawn(loopback_err.wait_for_callback(
+            SmolStr::new(&err_state),
+            CancellationToken::new(),
+        ));
+        let mut err_conn = TcpStream::connect(("127.0.0.1", err_port)).await.unwrap();
+        err_conn
+            .write_all(
+                format!(
+                    "GET /oauth/callback?error=server_error&state={err_state} HTTP/1.1\r\nHost: 127.0.0.1:{err_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_task.await.unwrap(), Err(KytrixError::Authentication));
+    });
+}
+
+proptest! {
+    #[test]
+    fn proptest_dpop_sign_proof_strips_query_and_fragment(
+        path in "/[a-zA-Z0-9/_.-]{0,40}",
+        query in "[a-zA-Z0-9_=&-]{0,30}",
+        frag in "[a-zA-Z0-9_-]{0,20}",
+    ) {
+        let key = DpopKey::generate();
+        let base = format!("https://api.kytrix.xyz{path}");
+        let with_qf = format!("{base}?{query}#{frag}");
+        let proof = key.sign_proof("POST", &with_qf, None, None, 1_700_000_000);
+        let payload_b64 = proof.split('.').nth(1).unwrap();
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload_b64).unwrap()).unwrap();
+        prop_assert_eq!(claims["htu"].as_str(), Some(base.as_str()));
+    }
+
+    #[test]
+    fn proptest_callback_parser_never_panics_on_arbitrary_bytes(
+        raw in proptest::collection::vec(any::<u8>(), 0..256),
+    ) {
+        let state = random_b64url_32();
+        let _ = parse_callback_request(&raw, "127.0.0.1:45678", &state);
     }
 }

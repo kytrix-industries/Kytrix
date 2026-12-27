@@ -10,7 +10,12 @@ use zeroize::Zeroizing;
 use crate::error::SecretError;
 
 pub const MAX_SECRET_BYTES: usize = 4096;
+pub const KEYRING_CHUNK_BYTES: usize = 1024;
 pub const DEFAULT_KEYRING_SERVICE: &str = "xyz.kytrix.desktop";
+
+const CHUNK_MANIFEST_PREFIX: &str = "\x1ekytrix:chunked:v1:";
+const MAX_CHUNKS: usize = 5;
+const MAX_KEY_SEGMENT_LEN: usize = 128;
 
 pub type SecretFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, SecretError>> + Send + 'a>>;
 
@@ -29,6 +34,38 @@ impl SecretKey {
             Self::VenueCredential { venue, slot } => format_smolstr!("venue:{venue}:{slot}"),
         }
     }
+
+    pub fn validated_storage_key(&self) -> Result<SmolStr, SecretError> {
+        match self {
+            Self::KytrixOAuth => Ok(SmolStr::new_static("oauth")),
+            Self::ProxyPassword(name) => {
+                validate_key_segment("proxy", name.as_str())?;
+                Ok(format_smolstr!("proxy:{name}"))
+            }
+            Self::VenueCredential { venue, slot } => {
+                validate_key_segment("venue", venue.as_str())?;
+                validate_key_segment("slot", slot.as_str())?;
+                Ok(format_smolstr!("venue:{venue}:{slot}"))
+            }
+        }
+    }
+}
+
+fn validate_key_segment(kind: &str, segment: &str) -> Result<(), SecretError> {
+    if segment.is_empty() || segment.len() > MAX_KEY_SEGMENT_LEN {
+        return Err(SecretError::InvalidKey {
+            reason: format_smolstr!("{kind} segment length out of bounds"),
+        });
+    }
+    if !segment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(SecretError::InvalidKey {
+            reason: format_smolstr!("{kind} segment contains forbidden characters"),
+        });
+    }
+    Ok(())
 }
 
 pub trait SecretStore: Send + Sync {
@@ -59,23 +96,30 @@ impl fmt::Debug for InMemorySecretStore {
 
 impl SecretStore for InMemorySecretStore {
     fn get(&self, key: &SecretKey) -> SecretFuture<'_, Option<Zeroizing<String>>> {
-        let storage_key = key.storage_key();
-        let value = self.entries.read().get(&storage_key).cloned();
-        Box::pin(async move { Ok(value) })
+        let key = key.clone();
+        Box::pin(async move {
+            let storage_key = key.validated_storage_key()?;
+            Ok(self.entries.read().get(&storage_key).cloned())
+        })
     }
 
     fn set(&self, key: &SecretKey, value: Zeroizing<String>) -> SecretFuture<'_, ()> {
-        let storage_key = key.storage_key();
-        let result = validate_secret_size(value.as_str()).map(|()| {
+        let key = key.clone();
+        Box::pin(async move {
+            let storage_key = key.validated_storage_key()?;
+            validate_secret_size(value.as_str())?;
             self.entries.write().insert(storage_key, value);
-        });
-        Box::pin(async move { result })
+            Ok(())
+        })
     }
 
     fn delete(&self, key: &SecretKey) -> SecretFuture<'_, ()> {
-        let storage_key = key.storage_key();
-        self.entries.write().remove(&storage_key);
-        Box::pin(async move { Ok(()) })
+        let key = key.clone();
+        Box::pin(async move {
+            let storage_key = key.validated_storage_key()?;
+            self.entries.write().remove(&storage_key);
+            Ok(())
+        })
     }
 }
 
@@ -121,42 +165,158 @@ impl<B: Keyring> SecretStore for KeyringSecretStore<B> {
     fn get(&self, key: &SecretKey) -> SecretFuture<'_, Option<Zeroizing<String>>> {
         let backend = Arc::clone(&self.backend);
         let service = self.service.clone();
-        let account = key.storage_key();
+        let key = key.clone();
         let handle = self.handle.clone();
         Box::pin(async move {
-            let value = handle
-                .spawn_blocking(move || backend.get(&service, &account))
-                .await??;
-            Ok(value)
+            let account = key.validated_storage_key()?;
+            handle
+                .spawn_blocking(move || keyring_get_chunked(backend.as_ref(), &service, &account))
+                .await?
         })
     }
 
     fn set(&self, key: &SecretKey, value: Zeroizing<String>) -> SecretFuture<'_, ()> {
         let backend = Arc::clone(&self.backend);
         let service = self.service.clone();
-        let account = key.storage_key();
+        let key = key.clone();
         let handle = self.handle.clone();
         Box::pin(async move {
+            let account = key.validated_storage_key()?;
             validate_secret_size(value.as_str())?;
             handle
-                .spawn_blocking(move || backend.set(&service, &account, value))
-                .await??;
-            Ok(())
+                .spawn_blocking(move || {
+                    keyring_set_chunked(backend.as_ref(), &service, &account, value)
+                })
+                .await?
         })
     }
 
     fn delete(&self, key: &SecretKey) -> SecretFuture<'_, ()> {
         let backend = Arc::clone(&self.backend);
         let service = self.service.clone();
-        let account = key.storage_key();
+        let key = key.clone();
         let handle = self.handle.clone();
         Box::pin(async move {
+            let account = key.validated_storage_key()?;
             handle
-                .spawn_blocking(move || backend.delete(&service, &account))
-                .await??;
-            Ok(())
+                .spawn_blocking(move || {
+                    keyring_delete_chunked(backend.as_ref(), &service, &account)
+                })
+                .await?
         })
     }
+}
+
+fn chunk_account(base: &str, idx: usize) -> SmolStr {
+    format_smolstr!("{base}#{idx}")
+}
+
+fn parse_chunk_count(raw: &str) -> Option<usize> {
+    let rest = raw.strip_prefix(CHUNK_MANIFEST_PREFIX)?;
+    let count = rest.parse::<usize>().ok()?;
+    (1..=MAX_CHUNKS).contains(&count).then_some(count)
+}
+
+fn split_utf8_chunks(value: &str) -> Vec<&str> {
+    let mut chunks = Vec::with_capacity(value.len().div_ceil(KEYRING_CHUNK_BYTES).max(1));
+    let mut cursor = 0usize;
+    while cursor < value.len() {
+        let mut end = (cursor + KEYRING_CHUNK_BYTES).min(value.len());
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(&value[cursor..end]);
+        cursor = end;
+    }
+    chunks
+}
+
+fn cleanup_trailing_chunks<B: Keyring>(backend: &B, service: &str, account: &str, start: usize) {
+    for idx in start..MAX_CHUNKS {
+        let sub = chunk_account(account, idx);
+        match backend.get(service, &sub) {
+            Ok(Some(_)) => {
+                let _ = backend.delete(service, &sub);
+            }
+            _ => break,
+        }
+    }
+}
+
+fn keyring_get_chunked<B: Keyring>(
+    backend: &B,
+    service: &str,
+    account: &str,
+) -> Result<Option<Zeroizing<String>>, SecretError> {
+    let Some(primary) = backend.get(service, account)? else {
+        return Ok(None);
+    };
+    let Some(chunk_count) = parse_chunk_count(primary.as_str()) else {
+        return Ok(Some(primary));
+    };
+    let mut assembled = Zeroizing::new(String::with_capacity(chunk_count * KEYRING_CHUNK_BYTES));
+    for idx in 0..chunk_count {
+        let sub = chunk_account(account, idx);
+        let Some(part) = backend.get(service, &sub)? else {
+            return Err(SecretError::Io {
+                reason: format_smolstr!("missing secret chunk {idx} of {chunk_count}"),
+            });
+        };
+        assembled.push_str(part.as_str());
+    }
+    Ok(Some(assembled))
+}
+
+fn keyring_set_chunked<B: Keyring>(
+    backend: &B,
+    service: &str,
+    account: &str,
+    value: Zeroizing<String>,
+) -> Result<(), SecretError> {
+    if value.len() <= KEYRING_CHUNK_BYTES && !value.starts_with(CHUNK_MANIFEST_PREFIX) {
+        backend.set(service, account, value)?;
+        cleanup_trailing_chunks(backend, service, account, 0);
+        return Ok(());
+    }
+
+    let chunks = split_utf8_chunks(value.as_str());
+    let chunk_count = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let sub = chunk_account(account, idx);
+        if let Err(err) = backend.set(service, &sub, Zeroizing::new((*chunk).to_owned())) {
+            for rollback_idx in 0..idx {
+                let _ = backend.delete(service, &chunk_account(account, rollback_idx));
+            }
+            return Err(err.into());
+        }
+    }
+
+    let manifest = Zeroizing::new(format!("{CHUNK_MANIFEST_PREFIX}{chunk_count}"));
+    if let Err(err) = backend.set(service, account, manifest) {
+        for rollback_idx in 0..chunk_count {
+            let _ = backend.delete(service, &chunk_account(account, rollback_idx));
+        }
+        return Err(err.into());
+    }
+
+    cleanup_trailing_chunks(backend, service, account, chunk_count);
+    Ok(())
+}
+
+fn keyring_delete_chunked<B: Keyring>(
+    backend: &B,
+    service: &str,
+    account: &str,
+) -> Result<(), SecretError> {
+    let chunk_count = backend
+        .get(service, account)?
+        .and_then(|v| parse_chunk_count(v.as_str()))
+        .unwrap_or(0);
+    backend.delete(service, account)?;
+    for idx in 0..chunk_count {
+        backend.delete(service, &chunk_account(account, idx))?;
+    }
+    Ok(())
 }
 
 impl From<KeyringError> for SecretError {

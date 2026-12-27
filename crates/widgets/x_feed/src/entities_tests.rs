@@ -35,18 +35,16 @@ fn spot_listing(
         disambiguator: None,
     };
     let key = instrument.listing_key(route);
-    ListingInfo {
+    ListingInfo::new(
         key,
         instrument,
-        status,
-        description: None,
-        native_symbol: SmolStr::new(format!("{base}{quote}")),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: caps,
-    }
+        SmolStr::new(format!("{base}{quote}")),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        caps,
+    )
+    .with_status(status)
 }
 
 fn perp_listing(venue: VenueId, scope: &'static str, base: &str, quote: &str) -> ListingInfo {
@@ -57,18 +55,15 @@ fn perp_listing(venue: VenueId, scope: &'static str, base: &str, quote: &str) ->
         settle: SmolStr::new(quote),
     };
     let key = instrument.listing_key(route);
-    ListingInfo {
+    ListingInfo::new(
         key,
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(format!("{base}{quote}")),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY.with(CapabilityId::Tickers),
-    }
+        SmolStr::new(format!("{base}{quote}")),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY.with(CapabilityId::Tickers),
+    )
 }
 
 #[test]
@@ -168,30 +163,24 @@ fn spot_catalog_index_rejects_derivatives_halted_and_disconnected_venues() {
             "HLPERP",
             "USDC",
         ),
-        ListingInfo {
-            key: fut_inst.listing_key(fut_route.clone()),
-            instrument: fut_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("FUTONLY"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 4),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: tickers,
-        },
-        ListingInfo {
-            key: opt_inst.listing_key(fut_route),
-            instrument: opt_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("OPTONLY"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 4),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: tickers,
-        },
+        ListingInfo::new(
+            fut_inst.listing_key(fut_route.clone()),
+            fut_inst,
+            SmolStr::new_static("FUTONLY"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 4),
+            QuantityKind::BaseUnits,
+            tickers,
+        ),
+        ListingInfo::new(
+            opt_inst.listing_key(fut_route),
+            opt_inst,
+            SmolStr::new_static("OPTONLY"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 4),
+            QuantityKind::BaseUnits,
+            tickers,
+        ),
         spot_listing(
             VenueId::Longbridge,
             LONGBRIDGE_US,

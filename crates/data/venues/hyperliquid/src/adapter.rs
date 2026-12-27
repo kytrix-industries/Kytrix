@@ -1,5 +1,9 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
+use arc_swap::ArcSwap;
 use data_core::{address::EvmAddress, download::BoxFuture, time::UnixMillis};
 use market_model::{
     error::MarketError,
@@ -12,7 +16,6 @@ use market_runtime::adapter::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
     PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
 };
-use parking_lot::RwLock;
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 use transport::proxy::router::RouteKey;
@@ -32,7 +35,8 @@ use crate::{
 
 pub struct HyperliquidAdapter {
     client: HyperliquidClient,
-    catalog: Arc<RwLock<CatalogIndex>>,
+    catalog: Arc<ArcSwap<CatalogIndex>>,
+    epoch: AtomicU64,
 }
 
 impl Default for HyperliquidAdapter {
@@ -49,7 +53,8 @@ impl HyperliquidAdapter {
     pub fn with_config(endpoints: HyperliquidEndpoints, rate_limit: RateLimitConfig) -> Self {
         Self {
             client: HyperliquidClient::new(endpoints, rate_limit),
-            catalog: Arc::new(RwLock::new(CatalogIndex::default())),
+            catalog: Arc::new(ArcSwap::from_pointee(CatalogIndex::default())),
+            epoch: AtomicU64::new(1),
         }
     }
 
@@ -57,22 +62,12 @@ impl HyperliquidAdapter {
         &self.client
     }
 
-    pub(crate) fn catalog(&self) -> &Arc<RwLock<CatalogIndex>> {
+    pub(crate) fn catalog(&self) -> &Arc<ArcSwap<CatalogIndex>> {
         &self.catalog
     }
 
     pub(crate) fn resolve_wire_coin(&self, listing: &ListingKey) -> Result<SmolStr, MarketError> {
-        self.catalog.read().resolve_wire_coin(listing)
-    }
-
-    pub(crate) fn resolve_listing_for_coin(
-        &self,
-        coin: &str,
-        allowed_routes: &[VenueRoute],
-    ) -> Option<ListingKey> {
-        self.catalog
-            .read()
-            .resolve_listing_for_coin(coin, allowed_routes)
+        self.catalog.load().resolve_wire_coin(listing)
     }
 
     pub(crate) fn build_spot_tickers(
@@ -83,6 +78,7 @@ impl HyperliquidAdapter {
         ts: UnixMillis,
     ) -> Vec<Ticker> {
         let coin_symbols = build_spot_coin_symbols(spot_meta);
+        let catalog = self.catalog.load();
         let allowed = [route.clone()];
         let mut out = Vec::with_capacity(ctxs.len());
         for ctx_item in ctxs {
@@ -95,7 +91,7 @@ impl HyperliquidAdapter {
             let Some(listing) = coin_symbols
                 .get(coin)
                 .map(|sym| ListingKey::new(route.clone(), sym.clone()))
-                .or_else(|| self.resolve_listing_for_coin(coin.as_str(), &allowed))
+                .or_else(|| catalog.resolve_listing_for_coin(coin.as_str(), &allowed))
             else {
                 continue;
             };
@@ -110,13 +106,14 @@ impl HyperliquidAdapter {
         ctxs: &[WireAssetCtx],
         ts: UnixMillis,
     ) -> Vec<Ticker> {
+        let catalog = self.catalog.load();
         let allowed = [route.clone()];
         let mut out = Vec::new();
         for ctx_item in ctxs {
             let Some(coin) = ctx_item.coin.as_ref().filter(|c| c.starts_with('#')) else {
                 continue;
             };
-            if let Some(listing) = self.resolve_listing_for_coin(coin.as_str(), &allowed) {
+            if let Some(listing) = catalog.resolve_listing_for_coin(coin.as_str(), &allowed) {
                 out.push(convert_ticker(listing, ctx_item, ts));
             }
         }
@@ -129,9 +126,10 @@ impl HyperliquidAdapter {
         routes: &[VenueRoute],
         raw: &[WireUserFill],
     ) -> Vec<HyperliquidUserFill> {
+        let catalog = self.catalog.load();
         let mut out = Vec::with_capacity(raw.len());
         for item in raw {
-            if let Some(listing) = self.resolve_listing_for_coin(item.coin.as_str(), routes) {
+            if let Some(listing) = catalog.resolve_listing_for_coin(item.coin.as_str(), routes) {
                 out.push(convert_user_fill(address, listing, item));
             }
         }
@@ -160,14 +158,19 @@ impl VenueAdapter for HyperliquidAdapter {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
         Box::pin(async move {
+            let epoch = self.epoch.load(Ordering::Acquire);
             let (loaded, index) = fetch_full_catalog(&self.client, ctx, cancel).await?;
-            *self.catalog.write() = index;
+            if self.epoch.load(Ordering::Acquire) != epoch || cancel.is_cancelled() {
+                return Err(MarketError::Cancelled);
+            }
+            self.catalog.store(Arc::new(index));
             Ok(loaded)
         })
     }
 
     fn disconnect(&self) {
-        *self.catalog.write() = CatalogIndex::default();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.catalog.store(Arc::new(CatalogIndex::default()));
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {

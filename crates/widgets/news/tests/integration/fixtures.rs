@@ -13,8 +13,9 @@ use audio::{
     types::{AudioPolicyConfig, CueRoute},
 };
 use data_core::{
-    download::{BoxFuture, LocalTranslationService, LocalTranslationStatus, LocalTranslator},
+    download::BoxFuture,
     time::UnixMillis,
+    translation::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
 };
 use kytrix_model::{
     domains::{NewsEvent, NewsItem, NewsKind},
@@ -362,7 +363,13 @@ pub fn widget_ref(h: &WidgetHarness) -> &NewsWidget {
 
 pub fn wait_for_subscription(h: &mut WidgetHarness, hub: &InMemoryKytrixHub, expected_len: usize) {
     h.pump_until(Duration::from_secs(3), |_| {
-        hub.state.read().news_producers.len() >= expected_len
+        hub.state
+            .read()
+            .news_producers
+            .iter()
+            .filter(|p| !p.is_closed())
+            .count()
+            >= expected_len
     });
 }
 

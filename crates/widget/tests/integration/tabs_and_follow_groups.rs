@@ -3,7 +3,12 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use i18n::{catalog::I18n, locale::Locale, translate::Translate};
+use i18n::{
+    catalog::{I18n, StaticEntry},
+    locale::Locale,
+    template::StaticTemplate,
+    translate::Translate,
+};
 use market_model::{
     instrument::{InstrumentKind, InstrumentSelection, ListingKey},
     venue::{CapabilityId, VenueId, VenueRoute},
@@ -46,9 +51,67 @@ use widget::{
     tab_strip::PaneTabStrip,
 };
 
+const TEST_ENTRIES: &[StaticEntry] = &[
+    StaticEntry {
+        key: "widget.empty.hint",
+        template: StaticTemplate::Static("Pick"),
+    },
+    StaticEntry {
+        key: "widget.empty.title",
+        template: StaticTemplate::Static("Empty"),
+    },
+    StaticEntry {
+        key: "widget.mock.book",
+        template: StaticTemplate::Static("OrderBook"),
+    },
+    StaticEntry {
+        key: "widget.mock.candle",
+        template: StaticTemplate::Static("Candlestick"),
+    },
+    StaticEntry {
+        key: "widget.mock.news",
+        template: StaticTemplate::Static("News"),
+    },
+    StaticEntry {
+        key: "widget.mock.perp",
+        template: StaticTemplate::Static("PerpStats"),
+    },
+    StaticEntry {
+        key: "widget.mock.watch",
+        template: StaticTemplate::Static("Watchlist"),
+    },
+    StaticEntry {
+        key: "widget.tab.new",
+        template: StaticTemplate::Static("New"),
+    },
+    StaticEntry {
+        key: "window.pane.add_tab",
+        template: StaticTemplate::Static("Add instrument tab"),
+    },
+    StaticEntry {
+        key: "window.pane.close_other_tabs",
+        template: StaticTemplate::Static("Close other tabs"),
+    },
+    StaticEntry {
+        key: "window.pane.close_tab",
+        template: StaticTemplate::Static("Close tab"),
+    },
+    StaticEntry {
+        key: "window.pane.pin_tab",
+        template: StaticTemplate::Static("Pin tab"),
+    },
+    StaticEntry {
+        key: "window.pane.select_instrument",
+        template: StaticTemplate::Static("Select instrument"),
+    },
+    StaticEntry {
+        key: "window.pane.select_widget",
+        template: StaticTemplate::Static("Select"),
+    },
+];
+
 fn test_translate() -> Translate {
-    let yaml = "widget:\n  empty:\n    title: Empty\n    hint: Pick\n  tab:\n    new: New\n  mock:\n    candle: Candlestick\n    book: OrderBook\n    perp: PerpStats\n    watch: Watchlist\n    news: News\nwindow:\n  pane:\n    select_widget: Select\n    select_instrument: Select instrument\n    add_tab: Add instrument tab\n    pin_tab: Pin tab\n    close_tab: Close tab\n    close_other_tabs: Close other tabs\n";
-    let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
+    let i18n = I18n::from_static(TEST_ENTRIES, TEST_ENTRIES);
     Translate::new(Arc::new(i18n), Locale::En)
 }
 

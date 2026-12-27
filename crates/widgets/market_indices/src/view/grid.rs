@@ -204,15 +204,21 @@ struct GridLiveLayout {
     header_nodes: Vec<NodeId>,
     bound_header_cats: Vec<Option<CategoryIdx>>,
     header_shown: Vec<bool>,
+    header_geom: Vec<(f32, f32, f32)>,
     card_nodes: Vec<NodeId>,
     bound_card_topics: Vec<Option<TopicIdx>>,
     card_shown: Vec<bool>,
+    card_geom: Vec<(f32, f32, f32)>,
     unit_sparks: AHashMap<TopicIdx, UnitSparkSnapshot>,
     palette: TerminalPalette,
+    scheme_u8: u8,
     chart_version: u64,
     chart_has_content: bool,
+    chart_sig: u64,
+    matched_all_visible: bool,
     chart_content_scratch: ChartContent,
     relayout_applied: bool,
+    last_layout_win_vp: LogicalSize,
     grid_chart_canvas: NodeId,
     scroll_px_cell: Rc<Cell<f32>>,
     max_scroll_cell: Rc<Cell<f32>>,
@@ -247,15 +253,21 @@ impl GridLiveLayout {
             header_nodes: Vec::with_capacity(8),
             bound_header_cats: Vec::with_capacity(8),
             header_shown: Vec::with_capacity(8),
+            header_geom: Vec::with_capacity(8),
             card_nodes: Vec::with_capacity(16),
             bound_card_topics: Vec::with_capacity(16),
             card_shown: Vec::with_capacity(16),
+            card_geom: Vec::with_capacity(16),
             unit_sparks: AHashMap::with_capacity(64),
             palette,
+            scheme_u8: 0,
             chart_version: 0,
             chart_has_content: false,
+            chart_sig: 0,
+            matched_all_visible: false,
             chart_content_scratch: ChartContent::new(),
             relayout_applied: false,
+            last_layout_win_vp: LogicalSize::ZERO,
             grid_chart_canvas,
             scroll_px_cell,
             max_scroll_cell,
@@ -294,14 +306,24 @@ pub struct GridViewDom {
     item_rects: Vec<LogicalRect>,
     visible_topics_scratch: Vec<Option<TopicIdx>>,
     prev_topics_scratch: Vec<Option<TopicIdx>>,
-    visible_card_entries_scratch: Vec<(usize, GridItemPlacement)>,
+    pending_headers_scratch: Vec<(CategoryIdx, usize, bool, f32)>,
+    header_slot_used_scratch: Vec<bool>,
+    header_assigned_slot_scratch: Vec<usize>,
+    pending_cards_scratch: Vec<GridItemPlacement>,
+    card_slot_used_scratch: Vec<bool>,
+    card_assigned_slot_scratch: Vec<usize>,
     flash_actions_scratch: Vec<SlotFlashAction>,
     spark_slots_scratch: Vec<SparklineSlot>,
     chart_content_scratch: ChartContent,
     chart_has_content: bool,
     chart_version: u64,
     last_chart_sig: u64,
+    last_unit_sparks_resamples: u64,
     last_proj_ver: u64,
+    last_data_ver: u64,
+    last_sync_locale: Option<Locale>,
+    last_sync_scheme: Option<MarketColorScheme>,
+    any_card_flash_or_dim: bool,
     last_proj_cols: usize,
     last_proj_card_w: f32,
     last_sb_vp_h: f32,
@@ -469,14 +491,24 @@ impl GridViewDom {
             item_rects: Vec::with_capacity(64),
             visible_topics_scratch: Vec::with_capacity(24),
             prev_topics_scratch: Vec::with_capacity(24),
-            visible_card_entries_scratch: Vec::with_capacity(24),
+            pending_headers_scratch: Vec::with_capacity(8),
+            header_slot_used_scratch: Vec::with_capacity(8),
+            header_assigned_slot_scratch: Vec::with_capacity(8),
+            pending_cards_scratch: Vec::with_capacity(24),
+            card_slot_used_scratch: Vec::with_capacity(24),
+            card_assigned_slot_scratch: Vec::with_capacity(24),
             flash_actions_scratch: Vec::with_capacity(24),
             spark_slots_scratch: Vec::with_capacity(24),
             chart_content_scratch: ChartContent::new(),
             chart_has_content: false,
             chart_version: 0,
             last_chart_sig: 0,
+            last_unit_sparks_resamples: u64::MAX,
             last_proj_ver: 0,
+            last_data_ver: 0,
+            last_sync_locale: None,
+            last_sync_scheme: None,
+            any_card_flash_or_dim: false,
             last_proj_cols: 0,
             last_proj_card_w: 0.0,
             last_sb_vp_h: -1.0,
@@ -725,30 +757,68 @@ impl GridViewDom {
             return;
         }
 
-        let relayout_applied = {
+        let cur_win_vp = ctx.window.viewport();
+        let scheme = ctx.theme.config.market_scheme;
+        let stale_window_resize = {
+            let st = self.live.borrow();
+            st.relayout_applied
+                && st.last_layout_win_vp.width.0 > 1.0
+                && ((cur_win_vp.width.0 - st.last_layout_win_vp.width.0).abs() > 0.5
+                    || (cur_win_vp.height.0 - st.last_layout_win_vp.height.0).abs() > 0.5)
+        };
+        if stale_window_resize
+            && self.last_proj_ver == engine.projection_version()
+            && self.last_proj_ver != 0
+            && self.last_data_ver == engine.data_version()
+            && self.last_sync_locale == Some(lang.current())
+            && self.last_sync_scheme == Some(scheme)
+            && !flash.has_active(opts.now_s, opts.reduce_motion)
+            && opts.dragging.is_none()
+            && !self.drag_indicator_visible
+        {
+            return;
+        }
+
+        let mut live_layout_reused = false;
+        let (relayout_applied, live_matched_all) = {
             let mut st = self.live.borrow_mut();
             let applied = std::mem::replace(&mut st.relayout_applied, false);
+            let matched_all = st.matched_all_visible;
             if applied {
                 self.cols = st.cols;
                 self.chart_version = st.chart_version;
                 self.chart_has_content = st.chart_has_content;
-                self.last_chart_sig = 0;
+                self.last_chart_sig = if matched_all { st.chart_sig } else { 0 };
                 for (i, slot) in self.header_slots.iter_mut().enumerate() {
                     let shown = st.header_shown.get(i).copied().unwrap_or(!slot.hidden);
                     slot.hidden = !shown;
-                    slot.width_px = -1.0;
-                    slot.last_x = -1.0e9;
-                    slot.last_y = -1.0e9;
+                    if shown && let Some(&(gx, gy, gw)) = st.header_geom.get(i) {
+                        slot.last_x = gx;
+                        slot.last_y = gy;
+                        slot.width_px = gw;
+                    } else {
+                        slot.bound_cat.set(None);
+                        slot.width_px = -1.0;
+                        slot.last_x = -1.0e9;
+                        slot.last_y = -1.0e9;
+                    }
                 }
                 for (i, slot) in self.card_slots.iter_mut().enumerate() {
                     let shown = st.card_shown.get(i).copied().unwrap_or(!slot.hidden);
                     slot.hidden = !shown;
-                    slot.width_px = -1.0;
-                    slot.last_x = -1.0e9;
-                    slot.last_y = -1.0e9;
+                    if shown && let Some(&(gx, gy, gw)) = st.card_geom.get(i) {
+                        slot.last_x = gx;
+                        slot.last_y = gy;
+                        slot.width_px = gw;
+                    } else {
+                        slot.bound_topic.set(None);
+                        slot.width_px = -1.0;
+                        slot.last_x = -1.0e9;
+                        slot.last_y = -1.0e9;
+                    }
                 }
             }
-            applied
+            (applied, matched_all)
         };
 
         let vp_rect = ctx.window.node_screen_rect(self.viewport);
@@ -774,26 +844,46 @@ impl GridViewDom {
         self.card_w = card_w;
 
         let proj_ver = engine.projection_version();
-        let rebuilt_layout = relayout_applied
-            || self.last_proj_ver != proj_ver
-            || proj_ver == 0
-            || self.last_proj_cols != cols
-            || (self.last_proj_card_w - card_w).abs() > 0.1;
-        if rebuilt_layout {
-            self.last_proj_ver = proj_ver;
-            self.last_proj_cols = cols;
-            self.last_proj_card_w = card_w;
-            let proj = engine.projection();
-            self.total_content_h = rebuild_grid_layout(
-                &proj.rows,
-                proj.visible_items.len(),
-                cols,
-                card_w,
-                &mut self.layout_rows,
-                &mut self.card_placements,
-                &mut self.item_rects,
-            );
-        }
+        let rebuilt_layout =
+            if relayout_applied && self.last_proj_ver == proj_ver && proj_ver != 0 && {
+                let st = self.live.borrow();
+                st.cols == cols && (st.card_w - card_w).abs() <= 0.1
+            } {
+                let st = self.live.borrow();
+                self.last_proj_cols = cols;
+                self.last_proj_card_w = card_w;
+                self.total_content_h = st.total_content_h;
+                self.layout_rows.clear();
+                self.layout_rows.extend_from_slice(&st.rows);
+                self.card_placements.clear();
+                self.card_placements.extend_from_slice(&st.card_placements);
+                self.item_rects.clear();
+                self.item_rects.extend_from_slice(&st.item_rects);
+                live_layout_reused = true;
+                false
+            } else {
+                let need_rebuild = relayout_applied
+                    || self.last_proj_ver != proj_ver
+                    || proj_ver == 0
+                    || self.last_proj_cols != cols
+                    || (self.last_proj_card_w - card_w).abs() > 0.1;
+                if need_rebuild {
+                    self.last_proj_ver = proj_ver;
+                    self.last_proj_cols = cols;
+                    self.last_proj_card_w = card_w;
+                    let proj = engine.projection();
+                    self.total_content_h = rebuild_grid_layout(
+                        &proj.rows,
+                        proj.visible_items.len(),
+                        cols,
+                        card_w,
+                        &mut self.layout_rows,
+                        &mut self.card_placements,
+                        &mut self.item_rects,
+                    );
+                }
+                need_rebuild
+            };
 
         let max_scroll = (self.total_content_h - vp_h).max(0.0);
         let scroll_px = clamp_f32(opts.scroll_px, 0.0, max_scroll);
@@ -801,6 +891,30 @@ impl GridViewDom {
         self.max_scroll_cell.set(max_scroll);
 
         let is_empty = self.layout_rows.is_empty();
+        if live_layout_reused
+            && live_matched_all
+            && !is_empty
+            && !self.empty_visible
+            && self.last_data_ver == engine.data_version()
+            && self.last_sync_locale == Some(lang.current())
+            && self.last_sync_scheme == Some(scheme)
+            && !flash.has_active(opts.now_s, opts.reduce_motion)
+            && !self.any_card_flash_or_dim
+            && opts.dragging.is_none()
+            && !self.drag_indicator_visible
+        {
+            if (self.last_sb_vp_h - vp_h).abs() > 0.1
+                || (self.last_sb_content_h - self.total_content_h).abs() > 0.1
+                || (self.last_sb_scroll_px - scroll_px).abs() > 0.1
+            {
+                self.last_sb_vp_h = vp_h;
+                self.last_sb_content_h = self.total_content_h;
+                self.last_sb_scroll_px = scroll_px;
+                self.scrollbar
+                    .sync(ctx.window, vp_h, self.total_content_h, scroll_px);
+            }
+            return;
+        }
         if is_empty {
             let msg = lang.text("widget.market_indices.empty_no_matches");
             if !self.empty_visible || self.last_empty_text != msg {
@@ -875,20 +989,8 @@ impl GridViewDom {
             || self.header_slots.len() != prev_header_len
             || self.card_slots.len() != prev_card_len;
 
-        self.prev_topics_scratch.clear();
-        for slot in self.card_slots.iter().take(needed_cards) {
-            self.prev_topics_scratch.push(if slot.hidden {
-                None
-            } else {
-                slot.bound_topic.get()
-            });
-        }
-
-        self.visible_topics_scratch.clear();
-        self.visible_card_entries_scratch.clear();
-
-        let mut hdr_cursor = 0usize;
-        let mut card_cursor = 0usize;
+        self.pending_headers_scratch.clear();
+        self.pending_cards_scratch.clear();
         for row in &self.layout_rows[first_row_idx..last_row_idx] {
             match *row {
                 GridLayoutRow::CategoryHeader {
@@ -897,34 +999,126 @@ impl GridViewDom {
                     collapsed,
                     y,
                 } => {
-                    let slot = &mut self.header_slots[hdr_cursor];
-                    if slot.hidden || slot.bound_cat.get() != Some(category) {
-                        slots_dirty = true;
-                    }
-                    sync_header_slot(
-                        ctx.window,
-                        &ctx.theme,
-                        lang,
-                        engine,
-                        slot,
-                        category,
-                        count,
-                        collapsed,
-                        inner_w,
-                        PAD_PX,
-                        y - scroll_px,
-                    );
-                    hdr_cursor += 1;
+                    self.pending_headers_scratch
+                        .push((category, count, collapsed, y));
                 }
                 GridLayoutRow::CardRow { start, count, .. } => {
                     let end = start.saturating_add(count).min(self.card_placements.len());
-                    for &entry in &self.card_placements[start..end] {
-                        self.visible_topics_scratch.push(Some(entry.topic));
-                        self.visible_card_entries_scratch.push((card_cursor, entry));
-                        card_cursor += 1;
-                    }
+                    self.pending_cards_scratch
+                        .extend_from_slice(&self.card_placements[start..end]);
                 }
             }
+        }
+
+        let n_hdr_slots = self.header_slots.len();
+        self.header_slot_used_scratch.clear();
+        self.header_slot_used_scratch.resize(n_hdr_slots, false);
+        self.header_assigned_slot_scratch.clear();
+        self.header_assigned_slot_scratch
+            .resize(self.pending_headers_scratch.len(), usize::MAX);
+        let mut hdr_hint = 0usize;
+        for (i, &(category, _, _, _)) in self.pending_headers_scratch.iter().enumerate() {
+            let matched = if hdr_hint < n_hdr_slots
+                && !self.header_slot_used_scratch[hdr_hint]
+                && !self.header_slots[hdr_hint].hidden
+                && self.header_slots[hdr_hint].bound_cat.get() == Some(category)
+            {
+                Some(hdr_hint)
+            } else {
+                (0..n_hdr_slots).find(|&s| {
+                    !self.header_slot_used_scratch[s]
+                        && !self.header_slots[s].hidden
+                        && self.header_slots[s].bound_cat.get() == Some(category)
+                })
+            };
+            if let Some(s) = matched {
+                self.header_slot_used_scratch[s] = true;
+                self.header_assigned_slot_scratch[i] = s;
+                hdr_hint = s + 1;
+            }
+        }
+        let mut hdr_free = 0usize;
+        for i in 0..self.pending_headers_scratch.len() {
+            if self.header_assigned_slot_scratch[i] == usize::MAX {
+                while hdr_free < n_hdr_slots && self.header_slot_used_scratch[hdr_free] {
+                    hdr_free += 1;
+                }
+                self.header_slot_used_scratch[hdr_free] = true;
+                self.header_assigned_slot_scratch[i] = hdr_free;
+                hdr_free += 1;
+            }
+        }
+        for (i, &(category, count, collapsed, y)) in self.pending_headers_scratch.iter().enumerate()
+        {
+            let slot_idx = self.header_assigned_slot_scratch[i];
+            let slot = &mut self.header_slots[slot_idx];
+            if slot.hidden || slot.bound_cat.get() != Some(category) {
+                slots_dirty = true;
+            }
+            sync_header_slot(
+                ctx.window,
+                &ctx.theme,
+                lang,
+                engine,
+                slot,
+                category,
+                count,
+                collapsed,
+                inner_w,
+                PAD_PX,
+                y - scroll_px,
+            );
+        }
+
+        let n_card_slots = self.card_slots.len();
+        self.prev_topics_scratch.clear();
+        for slot in &self.card_slots {
+            self.prev_topics_scratch.push(if slot.hidden {
+                None
+            } else {
+                slot.bound_topic.get()
+            });
+        }
+        self.card_slot_used_scratch.clear();
+        self.card_slot_used_scratch.resize(n_card_slots, false);
+        self.card_assigned_slot_scratch.clear();
+        self.card_assigned_slot_scratch
+            .resize(self.pending_cards_scratch.len(), usize::MAX);
+        let mut card_hint = 0usize;
+        for (i, entry) in self.pending_cards_scratch.iter().enumerate() {
+            let target = Some(entry.topic);
+            let matched = if card_hint < n_card_slots
+                && !self.card_slot_used_scratch[card_hint]
+                && self.prev_topics_scratch[card_hint] == target
+            {
+                Some(card_hint)
+            } else {
+                (0..n_card_slots).find(|&s| {
+                    !self.card_slot_used_scratch[s] && self.prev_topics_scratch[s] == target
+                })
+            };
+            if let Some(s) = matched {
+                self.card_slot_used_scratch[s] = true;
+                self.card_assigned_slot_scratch[i] = s;
+                card_hint = s + 1;
+            }
+        }
+        let mut card_free = 0usize;
+        for i in 0..self.pending_cards_scratch.len() {
+            if self.card_assigned_slot_scratch[i] == usize::MAX {
+                while card_free < n_card_slots && self.card_slot_used_scratch[card_free] {
+                    card_free += 1;
+                }
+                self.card_slot_used_scratch[card_free] = true;
+                self.card_assigned_slot_scratch[i] = card_free;
+                card_free += 1;
+            }
+        }
+
+        self.visible_topics_scratch.clear();
+        self.visible_topics_scratch.resize(n_card_slots, None);
+        for (i, entry) in self.pending_cards_scratch.iter().enumerate() {
+            self.visible_topics_scratch[self.card_assigned_slot_scratch[i]] = Some(entry.topic);
         }
 
         flash.reconcile_slots(
@@ -937,7 +1131,6 @@ impl GridViewDom {
 
         let can_reorder_global = engine.config.sort.is_none() && !engine.has_active_filter();
         let is_zh = lang.current() == Locale::ZhCn;
-        let scheme = ctx.theme.config.market_scheme;
         let scheme_u8: u8 = match scheme {
             MarketColorScheme::International => 0,
             MarketColorScheme::Asia => 1,
@@ -951,17 +1144,18 @@ impl GridViewDom {
 
         let chart_w = (card_w - 20.0).max(4.0);
         let bands = &engine.projection().bands;
-        for &(idx, entry) in &self.visible_card_entries_scratch {
+        for (i, &entry) in self.pending_cards_scratch.iter().enumerate() {
+            let slot_idx = self.card_assigned_slot_scratch[i];
             let can_drag = can_reorder_global
                 && bands
                     .get(entry.band_idx)
                     .is_some_and(|b| b.end.saturating_sub(b.start) >= 2);
             let flash_action = self
                 .flash_actions_scratch
-                .get(idx)
+                .get(slot_idx)
                 .copied()
                 .unwrap_or(SlotFlashAction::EnsureOff);
-            let slot = &mut self.card_slots[idx];
+            let slot = &mut self.card_slots[slot_idx];
             if slot.hidden || slot.bound_topic.get() != Some(entry.topic) {
                 slots_dirty = true;
             }
@@ -1000,17 +1194,23 @@ impl GridViewDom {
             });
         }
 
-        for slot in &mut self.header_slots[hdr_cursor..] {
-            if !slot.hidden || slot.bound_cat.get().is_some() {
-                slots_dirty = true;
+        for (slot_idx, &used) in self.header_slot_used_scratch.iter().enumerate() {
+            if !used {
+                let slot = &mut self.header_slots[slot_idx];
+                if !slot.hidden || slot.bound_cat.get().is_some() {
+                    slots_dirty = true;
+                }
+                hide_header_slot(ctx.window, slot);
             }
-            hide_header_slot(ctx.window, slot);
         }
-        for slot in &mut self.card_slots[card_cursor..] {
-            if !slot.hidden || slot.bound_topic.get().is_some() {
-                slots_dirty = true;
+        for (slot_idx, &used) in self.card_slot_used_scratch.iter().enumerate() {
+            if !used {
+                let slot = &mut self.card_slots[slot_idx];
+                if !slot.hidden || slot.bound_topic.get().is_some() {
+                    slots_dirty = true;
+                }
+                hide_card_slot(ctx.window, slot);
             }
-            hide_card_slot(ctx.window, slot);
         }
 
         let mut chart_rebuilt = false;
@@ -1020,6 +1220,7 @@ impl GridViewDom {
                     .set_chart(self.grid_chart_canvas, ChartContent::new());
                 self.chart_has_content = false;
                 self.last_chart_sig = 0;
+                self.last_unit_sparks_resamples = u64::MAX;
                 chart_rebuilt = true;
             }
         } else if !self.chart_has_content || self.last_chart_sig != chart_sig {
@@ -1061,8 +1262,9 @@ impl GridViewDom {
             st.chart_version = self.chart_version;
             st.chart_has_content = self.chart_has_content;
             st.palette = ctx.theme.palette;
+            st.scheme_u8 = scheme_u8;
 
-            if rebuilt_layout {
+            if rebuilt_layout && !live_layout_reused {
                 let proj = engine.projection();
                 st.projected_rows.clear();
                 st.projected_rows.extend_from_slice(&proj.rows);
@@ -1079,19 +1281,34 @@ impl GridViewDom {
                 st.header_nodes.clear();
                 st.bound_header_cats.clear();
                 st.header_shown.clear();
+                st.header_geom.clear();
                 for slot in &self.header_slots {
                     st.header_nodes.push(slot.root);
                     st.bound_header_cats.push(slot.bound_cat.get());
                     st.header_shown.push(!slot.hidden);
+                    st.header_geom
+                        .push((slot.last_x, slot.last_y, slot.width_px));
                 }
 
                 st.card_nodes.clear();
                 st.bound_card_topics.clear();
                 st.card_shown.clear();
+                st.card_geom.clear();
                 for slot in &self.card_slots {
                     st.card_nodes.push(slot.root);
                     st.bound_card_topics.push(slot.bound_topic.get());
                     st.card_shown.push(!slot.hidden);
+                    st.card_geom.push((slot.last_x, slot.last_y, slot.width_px));
+                }
+            } else {
+                st.header_geom
+                    .resize(self.header_slots.len(), (0.0, 0.0, 0.0));
+                for (dst, slot) in st.header_geom.iter_mut().zip(&self.header_slots) {
+                    *dst = (slot.last_x, slot.last_y, slot.width_px);
+                }
+                st.card_geom.resize(self.card_slots.len(), (0.0, 0.0, 0.0));
+                for (dst, slot) in st.card_geom.iter_mut().zip(&self.card_slots) {
+                    *dst = (slot.last_x, slot.last_y, slot.width_px);
                 }
             }
 
@@ -1099,8 +1316,16 @@ impl GridViewDom {
                 let visible_items = &engine.projection().visible_items;
                 if visible_items.is_empty() {
                     st.unit_sparks.clear();
+                    self.last_unit_sparks_resamples = u64::MAX;
                 } else {
-                    scene.sync_unit_snapshots(visible_items, &mut st.unit_sparks);
+                    let resamples = scene.resamples_total();
+                    if rebuilt_layout
+                        || self.last_unit_sparks_resamples != resamples
+                        || st.unit_sparks.is_empty()
+                    {
+                        scene.sync_unit_snapshots(visible_items, &mut st.unit_sparks);
+                        self.last_unit_sparks_resamples = resamples;
+                    }
                 }
             }
         }
@@ -1111,6 +1336,14 @@ impl GridViewDom {
             });
             self.sync_drag_indicator(ctx.window, Some(engine), drag_tuple);
         }
+
+        self.last_data_ver = engine.data_version();
+        self.last_sync_locale = Some(lang.current());
+        self.last_sync_scheme = Some(scheme);
+        self.any_card_flash_or_dim = self
+            .card_slots
+            .iter()
+            .any(|s| s.flash_active || s.last_source_dimmed);
     }
 
     pub fn on_theme_or_locale(
@@ -1171,9 +1404,12 @@ impl GridViewDom {
             slot.last_scheme = None;
         }
         self.last_chart_sig = 0;
+        self.last_unit_sparks_resamples = u64::MAX;
         self.last_sb_vp_h = -1.0;
         self.last_sb_content_h = -1.0;
         self.last_sb_scroll_px = -1.0;
+        self.last_sync_locale = None;
+        self.last_sync_scheme = None;
         let _ = engine;
     }
 }
@@ -1241,24 +1477,49 @@ fn handle_viewport_layout_change(
     st_ref.matched_cards_scratch.clear();
     st_ref.matched_cards_scratch.resize(card_len, false);
     st_ref.header_shown.resize(hdr_len, false);
+    st_ref.header_geom.resize(hdr_len, (-1.0e9, -1.0e9, -1.0));
     st_ref.card_shown.resize(card_len, false);
+    st_ref.card_geom.resize(card_len, (-1.0e9, -1.0e9, -1.0));
     st_ref.matched_sparks_scratch.clear();
 
+    let mut all_matched = true;
+    let mut hdr_hint = 0usize;
+    let mut card_hint = 0usize;
     for row in &st_ref.rows[first_row_idx..last_row_idx] {
         match *row {
             GridLayoutRow::CategoryHeader { category, y, .. } => {
-                if let Some(slot_idx) = (0..hdr_len).find(|&i| {
-                    !st_ref.matched_headers_scratch[i]
-                        && st_ref.bound_header_cats[i] == Some(category)
-                }) {
+                let matched_idx = if hdr_hint < hdr_len
+                    && !st_ref.matched_headers_scratch[hdr_hint]
+                    && st_ref.bound_header_cats[hdr_hint] == Some(category)
+                {
+                    Some(hdr_hint)
+                } else {
+                    (0..hdr_len).find(|&i| {
+                        !st_ref.matched_headers_scratch[i]
+                            && st_ref.bound_header_cats[i] == Some(category)
+                    })
+                };
+                hdr_hint += 1;
+                if let Some(slot_idx) = matched_idx {
                     st_ref.matched_headers_scratch[slot_idx] = true;
                     let node = st_ref.header_nodes[slot_idx];
-                    let _ = win
-                        .set_layout_style(node, cat_header_layout(PAD_PX, y - scroll_px, inner_w));
+                    let local_y = y - scroll_px;
+                    let (gx, gy, gw) = st_ref.header_geom[slot_idx];
+                    if !st_ref.header_shown[slot_idx]
+                        || (gx - PAD_PX).abs() > 0.25
+                        || (gy - local_y).abs() > 0.25
+                        || (gw - inner_w).abs() > 0.5
+                    {
+                        let _ =
+                            win.set_layout_style(node, cat_header_layout(PAD_PX, local_y, inner_w));
+                        st_ref.header_geom[slot_idx] = (PAD_PX, local_y, inner_w);
+                    }
                     if !st_ref.header_shown[slot_idx] {
                         win.set_a11y_hidden(node, false);
                         st_ref.header_shown[slot_idx] = true;
                     }
+                } else {
+                    all_matched = false;
                 }
             }
             GridLayoutRow::CardRow { y, start, count } => {
@@ -1266,14 +1527,32 @@ fn handle_viewport_layout_change(
                     .saturating_add(count)
                     .min(st_ref.card_placements.len());
                 for entry in &st_ref.card_placements[start..end] {
-                    if let Some(slot_idx) = (0..card_len).find(|&i| {
-                        !st_ref.matched_cards_scratch[i]
-                            && st_ref.bound_card_topics[i] == Some(entry.topic)
-                    }) {
+                    let matched_idx = if card_hint < card_len
+                        && !st_ref.matched_cards_scratch[card_hint]
+                        && st_ref.bound_card_topics[card_hint] == Some(entry.topic)
+                    {
+                        Some(card_hint)
+                    } else {
+                        (0..card_len).find(|&i| {
+                            !st_ref.matched_cards_scratch[i]
+                                && st_ref.bound_card_topics[i] == Some(entry.topic)
+                        })
+                    };
+                    card_hint += 1;
+                    if let Some(slot_idx) = matched_idx {
                         st_ref.matched_cards_scratch[slot_idx] = true;
                         let node = st_ref.card_nodes[slot_idx];
                         let local_y = y - scroll_px;
-                        let _ = win.set_layout_style(node, card_layout(entry.x, local_y, card_w));
+                        let (gx, gy, gw) = st_ref.card_geom[slot_idx];
+                        if !st_ref.card_shown[slot_idx]
+                            || (gx - entry.x).abs() > 0.25
+                            || (gy - local_y).abs() > 0.25
+                            || (gw - card_w).abs() > 0.5
+                        {
+                            let _ =
+                                win.set_layout_style(node, card_layout(entry.x, local_y, card_w));
+                            st_ref.card_geom[slot_idx] = (entry.x, local_y, card_w);
+                        }
                         if !st_ref.card_shown[slot_idx] {
                             win.set_a11y_hidden(node, false);
                             st_ref.card_shown[slot_idx] = true;
@@ -1284,7 +1563,11 @@ fn handle_viewport_layout_change(
                                 entry.x + CHART_REL_X,
                                 local_y + CHART_REL_Y,
                             ));
+                        } else {
+                            all_matched = false;
                         }
+                    } else {
+                        all_matched = false;
                     }
                 }
             }
@@ -1297,6 +1580,8 @@ fn handle_viewport_layout_change(
             let _ = win.set_layout_style(node, LayoutStyle::default().display_none());
             win.set_a11y_hidden(node, true);
             st_ref.header_shown[slot_idx] = false;
+            st_ref.bound_header_cats[slot_idx] = None;
+            st_ref.header_geom[slot_idx] = (-1.0e9, -1.0e9, -1.0);
         }
     }
 
@@ -1306,21 +1591,36 @@ fn handle_viewport_layout_change(
             let _ = win.set_layout_style(node, LayoutStyle::default().display_none());
             win.set_a11y_hidden(node, true);
             st_ref.card_shown[slot_idx] = false;
+            st_ref.bound_card_topics[slot_idx] = None;
+            st_ref.card_geom[slot_idx] = (-1.0e9, -1.0e9, -1.0);
         }
     }
 
+    let mut chart_sig = 0xcbf29ce484222325u64;
     if st_ref.matched_sparks_scratch.is_empty() {
         if st_ref.chart_has_content {
             win.set_chart(st_ref.grid_chart_canvas, ChartContent::new());
             st_ref.chart_has_content = false;
             st_ref.chart_version = st_ref.chart_version.wrapping_add(1).max(1);
         }
+        st_ref.chart_sig = 0;
     } else {
         let chart_w = (card_w - 20.0).max(4.0);
+        chart_sig = fnv_mix(chart_sig, st_ref.scheme_u8 as u64);
+        chart_sig = fnv_mix(chart_sig, color_key_u64(st_ref.palette.market_up));
+        chart_sig = fnv_mix(chart_sig, color_key_u64(st_ref.palette.market_down));
+        chart_sig = fnv_mix(chart_sig, color_key_u64(st_ref.palette.text_muted));
         let mut snap_slots: Vec<(LogicalPoint, LogicalSize, &UnitSparkSnapshot)> =
             Vec::with_capacity(st_ref.matched_sparks_scratch.len());
         for &(topic, ox, oy) in &st_ref.matched_sparks_scratch {
             if let Some(snap) = st_ref.unit_sparks.get(&topic) {
+                chart_sig = fnv_mix(chart_sig, topic.0 as u64);
+                chart_sig = fnv_mix(chart_sig, snap.quote_ver);
+                chart_sig = fnv_mix(chart_sig, snap.intraday_ver);
+                chart_sig = fnv_mix(chart_sig, ox.to_bits() as u64);
+                chart_sig = fnv_mix(chart_sig, oy.to_bits() as u64);
+                chart_sig = fnv_mix(chart_sig, chart_w.to_bits() as u64);
+                chart_sig = fnv_mix(chart_sig, CHART_REL_H.to_bits() as u64);
                 snap_slots.push((
                     LogicalPoint::new(px(ox), px(oy)),
                     LogicalSize::new(px(chart_w), px(CHART_REL_H)),
@@ -1339,8 +1639,11 @@ fn handle_viewport_layout_change(
         content.version = st_ref.chart_version;
         win.set_chart(st_ref.grid_chart_canvas, content);
         st_ref.chart_has_content = true;
+        st_ref.chart_sig = chart_sig;
     }
 
+    st_ref.matched_all_visible = all_matched;
+    st_ref.last_layout_win_vp = win.viewport();
     st_ref.relayout_applied = true;
     push_action(
         &st_ref.actions,
@@ -1735,23 +2038,21 @@ fn sync_header_slot(
         window.set_a11y_expanded(slot.root, Some(!collapsed));
     }
 
-    let title = engine
-        .category(category)
-        .map(|c| {
-            if lang.current() == Locale::ZhCn && !c.name.zh.is_empty() {
-                c.name.zh.clone()
-            } else {
-                c.name.en.clone()
-            }
-        })
-        .unwrap_or_default();
+    let title = engine.category(category).map_or("", |c| {
+        if lang.current() == Locale::ZhCn && !c.name.zh.is_empty() {
+            c.name.zh.as_str()
+        } else {
+            c.name.en.as_str()
+        }
+    });
 
-    if slot.last_title != title || slot.last_count != count {
-        slot.last_title = title.clone();
+    if slot.last_title.as_str() != title || slot.last_count != count {
+        let title_smol = SmolStr::new(title);
+        slot.last_title = title_smol.clone();
         slot.last_count = count;
         window.set_text_content(
             slot.title_lbl,
-            TextContent::styled(title.clone(), cat_title_style(theme, p.text_secondary)),
+            TextContent::styled(title_smol, cat_title_style(theme, p.text_secondary)),
         );
         let cnt_txt = format_smolstr!("({count})");
         window.set_text_content(
@@ -2228,14 +2529,16 @@ fn sync_card_slot(
 
     let mut a11y_needs_update = false;
     let force_code_style = slot.last_code.is_empty();
-    if set_text_content_shape_aware(
-        window,
-        slot.code_lbl,
-        &mut slot.last_code,
-        rec.code.clone(),
-        card_code_style(theme, p.text_primary),
-        force_code_style,
-    ) {
+    if (force_code_style || slot.last_code != rec.code)
+        && set_text_content_shape_aware(
+            window,
+            slot.code_lbl,
+            &mut slot.last_code,
+            rec.code.clone(),
+            card_code_style(theme, p.text_primary),
+            force_code_style,
+        )
+    {
         a11y_needs_update = true;
     }
 

@@ -13,7 +13,10 @@ use ui::math::clamp_f32;
 use crate::{
     clock::{event_utc_ms, local_date_and_hhmm, local_date_and_hhmm_from_utc_ms, local_today},
     config::{CategoryMask, EconomicCalendarConfig, ImportanceMask},
-    countries::{CountryBitset, STATIC_COUNTRY_COUNT, lookup_country, lookup_country_index},
+    countries::{
+        COUNTRIES, CountryBitset, CountryMeta, STATIC_COUNTRY_COUNT, lookup_country,
+        lookup_country_index, lookup_country_index_bytes,
+    },
     format::format_surprise_delta,
 };
 
@@ -235,12 +238,9 @@ pub fn compute_surprise(
     let (Some(act), Some(fc)) = (actual, forecast) else {
         return (None, BeatOutcome::Neutral, None);
     };
-    let (Some(a_num), Some(f_num)) = (act.numeric, fc.numeric) else {
+    let (Some(a_num), Some(f_num)) = (act.numeric.get(), fc.numeric.get()) else {
         return (None, BeatOutcome::Neutral, None);
     };
-    if !a_num.is_finite() || !f_num.is_finite() {
-        return (None, BeatOutcome::Neutral, None);
-    }
     let delta = a_num - f_num;
     if !delta.is_finite() {
         return (None, BeatOutcome::Neutral, None);
@@ -291,10 +291,10 @@ fn contains_ascii_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|win| win == needle)
 }
 
-fn normalize_upper_smol(raw: &SmolStr) -> SmolStr {
+fn normalize_upper_smol(raw: &str) -> SmolStr {
     let trimmed = raw.trim();
-    if trimmed.len() == raw.len() && !trimmed.bytes().any(|b| b.is_ascii_lowercase()) {
-        return raw.clone();
+    if !trimmed.bytes().any(|b| b.is_ascii_lowercase()) {
+        return SmolStr::new(trimmed);
     }
     SmolStr::new(trimmed.to_ascii_uppercase())
 }
@@ -303,37 +303,33 @@ fn build_search_haystack_lower_into(
     buf: &mut String,
     raw: &CalendarEvent,
     country_upper: &str,
+    country_meta: Option<&CountryMeta>,
     currency_upper: Option<&str>,
 ) -> SmolStr {
     buf.clear();
+    let alias_len = country_meta.map_or(0, |m| m.aliases_lower.len() + 1);
     let needed = raw.name.len()
         + country_upper.len()
         + currency_upper.map_or(0, str::len)
         + raw.reference.as_ref().map_or(0, |r| r.len())
-        + 32;
+        + alias_len
+        + 8;
     if buf.capacity() < needed {
         buf.reserve(needed - buf.capacity());
     }
-    for b in raw.name.bytes() {
-        buf.push(b.to_ascii_lowercase() as char);
-    }
+    buf.push_str(raw.name.as_str());
     buf.push(' ');
-    for b in country_upper.bytes() {
-        buf.push(b.to_ascii_lowercase() as char);
-    }
+    buf.push_str(country_meta.map_or(country_upper, |m| m.code_lower));
     if let Some(cur) = currency_upper {
         buf.push(' ');
-        for b in cur.bytes() {
-            buf.push(b.to_ascii_lowercase() as char);
-        }
+        buf.push_str(cur);
     }
     if let Some(reference) = &raw.reference {
         buf.push(' ');
-        for b in reference.bytes() {
-            buf.push(b.to_ascii_lowercase() as char);
-        }
+        buf.push_str(reference.as_str());
     }
-    if let Some(meta) = lookup_country(country_upper) {
+    buf.make_ascii_lowercase();
+    if let Some(meta) = country_meta {
         buf.push(' ');
         buf.push_str(meta.aliases_lower);
     }
@@ -345,14 +341,16 @@ fn build_search_haystack_lower(
     country_upper: &str,
     currency_upper: Option<&str>,
 ) -> SmolStr {
+    let country_meta = lookup_country(country_upper);
     let mut buf = String::with_capacity(
         raw.name.len()
             + country_upper.len()
             + currency_upper.map_or(0, str::len)
             + raw.reference.as_ref().map_or(0, |r| r.len())
-            + 32,
+            + country_meta.map_or(0, |m| m.aliases_lower.len() + 1)
+            + 8,
     );
-    build_search_haystack_lower_into(&mut buf, raw, country_upper, currency_upper)
+    build_search_haystack_lower_into(&mut buf, raw, country_upper, country_meta, currency_upper)
 }
 
 pub fn compare_indexed_events(a: &IndexedEvent, b: &IndexedEvent) -> Ordering {
@@ -404,50 +402,72 @@ impl CalendarDataset {
         }
 
         let mut next_extra_idx = STATIC_COUNTRY_COUNT as u16;
-        let mut country_set: AHashSet<SmolStr> = AHashSet::with_capacity(32);
+        let mut seen_countries = CountryBitset::EMPTY;
+        let mut overflow_countries: Option<AHashSet<SmolStr>> = None;
         let mut haystack_buf = String::with_capacity(128);
 
         for raw in raw_events {
-            let country_upper = normalize_upper_smol(&raw.country_code);
-            let country_idx = if let Some(idx) = lookup_country_index(country_upper.as_str()) {
-                idx
-            } else if let Some(&idx) = self.extra_countries.get(country_upper.as_str()) {
-                idx
-            } else if usize::from(next_extra_idx) < 256 {
-                let assigned = next_extra_idx;
-                next_extra_idx += 1;
-                self.extra_countries.insert(country_upper.clone(), assigned);
-                assigned
-            } else {
-                255
-            };
+            let (country_idx, country_upper, country_meta) =
+                if let Some(idx) = lookup_country_index_bytes(raw.country_code.as_bytes()) {
+                    let meta = &COUNTRIES[usize::from(idx)];
+                    (idx, SmolStr::new_static(meta.code), Some(meta))
+                } else {
+                    let country_upper = normalize_upper_smol(raw.country_code.as_str());
+                    let idx = if let Some(&idx) = self.extra_countries.get(country_upper.as_str()) {
+                        idx
+                    } else if usize::from(next_extra_idx) < 256 {
+                        let assigned = next_extra_idx;
+                        next_extra_idx += 1;
+                        self.extra_countries.insert(country_upper.clone(), assigned);
+                        assigned
+                    } else {
+                        255
+                    };
+                    (idx, country_upper, None)
+                };
 
-            let currency_upper = raw
-                .currency
-                .as_ref()
-                .map(normalize_upper_smol)
-                .filter(|c| !c.is_empty());
+            let currency_upper = raw.currency.and_then(|c| {
+                if let Some(meta) = country_meta
+                    && c.as_bytes() == meta.currency.as_bytes()
+                {
+                    return Some(SmolStr::new_static(meta.currency));
+                }
+                let normalized = normalize_upper_smol(c.as_str());
+                (!normalized.is_empty()).then_some(normalized)
+            });
 
-            let all_day = raw.seconds_of_day.is_none();
+            let secs = raw.seconds_of_day.map(|s| s.as_u32());
+            let all_day = secs.is_none();
             let at_ms = if all_day {
                 None
             } else {
-                event_utc_ms(raw.date, raw.seconds_of_day)
+                event_utc_ms(raw.date, secs)
             };
             let (local_date, local_hhmm) =
-                local_date_and_hhmm_from_utc_ms(raw.date, raw.seconds_of_day, at_ms, zone);
+                local_date_and_hhmm_from_utc_ms(raw.date, secs, at_ms, zone);
             let (surprise_delta, beat_outcome, surprise_display) =
-                compute_surprise(raw.actual.as_ref(), raw.forecast.as_ref(), raw.polarity);
-            let has_revision = raw.revised_previous.is_some();
+                compute_surprise(raw.actual(), raw.forecast(), raw.polarity);
+            let has_revision = raw.revised_previous().is_some();
             let search_haystack_lower = build_search_haystack_lower_into(
                 &mut haystack_buf,
                 raw,
                 country_upper.as_str(),
+                country_meta,
                 currency_upper.as_deref(),
             );
 
-            if !country_upper.is_empty() && country_set.insert(country_upper.clone()) {
-                self.country_codes_present.push(country_upper.clone());
+            if !country_upper.is_empty() {
+                if country_idx < 255 {
+                    if !seen_countries.contains(country_idx) {
+                        seen_countries.set(country_idx);
+                        self.country_codes_present.push(country_upper.clone());
+                    }
+                } else if overflow_countries
+                    .get_or_insert_with(AHashSet::new)
+                    .insert(country_upper.clone())
+                {
+                    self.country_codes_present.push(country_upper.clone());
+                }
             }
 
             let imp_slot = match raw.importance {
@@ -484,8 +504,12 @@ impl CalendarDataset {
 
     pub fn regroup_timezone(&mut self, zone: UtcOffset) {
         for ev in &mut self.events {
-            let (local_date, local_hhmm) =
-                local_date_and_hhmm_from_utc_ms(ev.raw.date, ev.raw.seconds_of_day, ev.at_ms, zone);
+            let (local_date, local_hhmm) = local_date_and_hhmm_from_utc_ms(
+                ev.raw.date,
+                ev.raw.seconds_of_day.map(|s| s.as_u32()),
+                ev.at_ms,
+                zone,
+            );
             ev.local_date = local_date;
             ev.local_hhmm = local_hhmm;
         }
@@ -866,22 +890,22 @@ impl CalendarEngine {
             let haystack_changed = slot.raw.name != next_raw.name
                 || slot.raw.currency != next_raw.currency
                 || slot.raw.reference != next_raw.reference;
-            let surprise_changed = slot.raw.actual != next_raw.actual
-                || slot.raw.forecast != next_raw.forecast
+            let surprise_changed = slot.raw.actual() != next_raw.actual()
+                || slot.raw.forecast() != next_raw.forecast()
                 || slot.raw.polarity != next_raw.polarity;
 
             needs_resort |= time_changed || imp_changed || slot.raw.name != next_raw.name;
 
             if time_changed {
-                let all_day = next_raw.seconds_of_day.is_none();
+                let secs = next_raw.seconds_of_day.map(|s| s.as_u32());
+                let all_day = secs.is_none();
                 slot.all_day = all_day;
                 slot.at_ms = if all_day {
                     None
                 } else {
-                    event_utc_ms(next_raw.date, next_raw.seconds_of_day)
+                    event_utc_ms(next_raw.date, secs)
                 };
-                let (local_date, local_hhmm) =
-                    local_date_and_hhmm(next_raw.date, next_raw.seconds_of_day, zone);
+                let (local_date, local_hhmm) = local_date_and_hhmm(next_raw.date, secs, zone);
                 slot.local_date = local_date;
                 slot.local_hhmm = local_hhmm;
             }
@@ -911,16 +935,13 @@ impl CalendarEngine {
                 );
             }
             if surprise_changed {
-                let (delta, outcome, display) = compute_surprise(
-                    next_raw.actual.as_ref(),
-                    next_raw.forecast.as_ref(),
-                    next_raw.polarity,
-                );
+                let (delta, outcome, display) =
+                    compute_surprise(next_raw.actual(), next_raw.forecast(), next_raw.polarity);
                 slot.surprise_delta = delta;
                 slot.beat_outcome = outcome;
                 slot.surprise_display = display;
             }
-            slot.has_revision = next_raw.revised_previous.is_some();
+            slot.has_revision = next_raw.revised_previous().is_some();
             slot.raw = next_raw.clone();
         }
 
@@ -1333,7 +1354,7 @@ impl CalendarEngine {
                 break;
             }
             let ev = &self.live_store.events[ev_idx];
-            if ev.raw.actual.is_some() {
+            if ev.raw.actual().is_some() {
                 continue;
             }
             let is_pinned = if !has_pins {
@@ -1389,7 +1410,7 @@ impl CalendarEngine {
         let start = timed.partition_point(|&(at, _)| at <= now_i64);
         timed[start..]
             .iter()
-            .any(|&(_, ev_idx)| self.live_store.events[ev_idx].raw.actual.is_none())
+            .any(|&(_, ev_idx)| self.live_store.events[ev_idx].raw.actual().is_none())
     }
 
     pub fn next_pre_release_alert_wake_ms(
@@ -1410,7 +1431,7 @@ impl CalendarEngine {
         let threshold = now_i64.saturating_add(lead_ms);
         let start = timed.partition_point(|&(at, _)| at <= threshold);
         for &(at, ev_idx) in &timed[start..] {
-            if self.live_store.events[ev_idx].raw.actual.is_none() {
+            if self.live_store.events[ev_idx].raw.actual().is_none() {
                 return Some(at.saturating_sub(lead_ms));
             }
         }
@@ -1428,18 +1449,17 @@ const fn importance_slot(importance: CalendarImportance) -> usize {
 }
 
 fn record_event_diff(prev: &CalendarEvent, next: &CalendarEvent, out: &mut Vec<DiffEventChange>) {
-    let actual_changed = prev.actual != next.actual;
+    let actual_changed = prev.actual() != next.actual();
     let prev_changed =
-        prev.previous != next.previous || prev.revised_previous != next.revised_previous;
+        prev.previous() != next.previous() || prev.revised_previous() != next.revised_previous();
 
     if actual_changed {
-        let kind = if prev.actual.is_none() && next.actual.is_some() {
+        let kind = if prev.actual().is_none() && next.actual().is_some() {
             ReleaseChangeKind::ActualLanded
         } else {
             ReleaseChangeKind::ActualRevised
         };
-        let (_, outcome, _) =
-            compute_surprise(next.actual.as_ref(), next.forecast.as_ref(), next.polarity);
+        let (_, outcome, _) = compute_surprise(next.actual(), next.forecast(), next.polarity);
         out.push(DiffEventChange {
             event_id: next.event_id.clone(),
             series_id: next.series_id.clone(),

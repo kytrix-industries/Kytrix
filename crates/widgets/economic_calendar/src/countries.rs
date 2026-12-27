@@ -426,20 +426,24 @@ impl RegionPreset {
     }
 }
 
-pub fn lookup_country_index(code: &str) -> Option<u16> {
-    let trimmed = code.trim();
+pub fn lookup_country_index_bytes(raw: &[u8]) -> Option<u16> {
+    let trimmed = raw.trim_ascii();
     if trimmed.is_empty() || trimmed.len() > 8 || !trimmed.is_ascii() {
         return None;
     }
     let mut upper_buf = [0u8; 8];
-    for (dst, src) in upper_buf.iter_mut().zip(trimmed.bytes()) {
+    for (dst, &src) in upper_buf.iter_mut().zip(trimmed) {
         *dst = src.to_ascii_uppercase();
     }
-    let needle = std::str::from_utf8(&upper_buf[..trimmed.len()]).ok()?;
+    let needle = &upper_buf[..trimmed.len()];
     COUNTRIES
-        .binary_search_by(|entry| entry.code.cmp(needle))
+        .binary_search_by(|entry| entry.code.as_bytes().cmp(needle))
         .ok()
         .map(|idx| idx as u16)
+}
+
+pub fn lookup_country_index(code: &str) -> Option<u16> {
+    lookup_country_index_bytes(code.trim().as_bytes())
 }
 
 pub fn lookup_country(code: &str) -> Option<&'static CountryMeta> {

@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::domains::{
     CalendarCategory, CalendarDate, CalendarHistoryPoint, CalendarImportance, CalendarMetricValue,
-    CalendarPolarity, EconomicCalendarSnapshot,
+    CalendarPolarity, EconomicCalendarSnapshot, OptFiniteF64,
 };
 use smol_str::SmolStr;
 use ui::{
@@ -85,12 +85,12 @@ fn probe_chart_extreme_numeric_and_tiny_dims() {
         reference: None,
         actual: a.map(|v| CalendarMetricValue {
             display: SmolStr::new(format!("{v}")),
-            numeric: Some(v),
+            numeric: OptFiniteF64::some(v).unwrap_or(OptFiniteF64::NONE),
             unit: None,
         }),
         forecast: f.map(|v| CalendarMetricValue {
             display: SmolStr::new(format!("{v}")),
-            numeric: Some(v),
+            numeric: OptFiniteF64::some(v).unwrap_or(OptFiniteF64::NONE),
             unit: None,
         }),
         previous: None,

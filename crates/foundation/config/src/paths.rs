@@ -3,7 +3,7 @@ use std::path::PathBuf;
 const APP_DIR_NAME: &str = "kytrix";
 
 pub(crate) fn resolve_app_dir(base: Option<PathBuf>, leaf: &str) -> PathBuf {
-    base.unwrap_or_else(|| PathBuf::from(".")).join(leaf)
+    base.unwrap_or_else(std::env::temp_dir).join(leaf)
 }
 
 pub fn config_dir() -> PathBuf {

@@ -1,6 +1,9 @@
 use std::{cell::RefCell, rc::Rc};
 
-use data_core::{address::EvmAddress, decimal::Decimal};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+};
 use i18n::t;
 use market_model::{
     hyperliquid::{HyperliquidMarginMode, HyperliquidOrderKind},
@@ -1038,8 +1041,8 @@ pub struct TableSyncContext<'a> {
 #[derive(Clone, Debug)]
 pub struct TableRowContextData {
     pub coin: Option<SmolStr>,
-    pub address: Option<data_core::address::EvmAddress>,
-    pub tx_hash: Option<SmolStr>,
+    pub address: Option<EvmAddress>,
+    pub tx_hash: Option<EvmTxHash>,
 }
 
 pub struct TablePool {
@@ -1424,9 +1427,7 @@ impl TablePool {
                 .icon(IconName::ExternalLink),
             ));
         }
-        if let Some(tx) = &row_data.tx_hash
-            && !tx.is_empty()
-        {
+        if let Some(tx) = row_data.tx_hash {
             entries.push(MenuEntry::Divider);
             entries.push(MenuEntry::Item(
                 MenuItem::new(
@@ -2621,7 +2622,7 @@ fn format_wallet_row(
             let time_str = format_clock_time(ev.timestamp.as_i64(), sync.time_zone);
 
             if wide {
-                let hash_str = short_hash(ev.hash.as_str());
+                let hash_str = short_hash(ev.hash);
                 out[0] = (time_str, p.text_muted);
                 out[1] = (kind_lbl, p.text_primary);
                 out[2] = (SmolStr::new(asset), p.text_secondary);
@@ -2663,7 +2664,7 @@ fn format_wallet_row(
                 out[2] = (size_str, p.text_secondary);
                 out[3] = (rate_str, p.text_secondary);
                 out[4] = (usdc_str, usdc_col);
-                out[5] = (short_hash(ev.hash.as_str()), p.info);
+                out[5] = (short_hash(ev.hash), p.info);
                 6
             } else {
                 out[0] = (ev.listing.symbol.clone(), p.text_primary);
@@ -2744,7 +2745,7 @@ fn format_live_feed_row(
         out[2] = (entry.coin.clone(), p.text_primary);
         out[3] = (ev_lbl, ev_col);
         out[4] = (val_str, p.text_primary);
-        out[5] = (short_hash(entry.tx_hash.as_str()), p.info);
+        out[5] = (short_hash(entry.tx_hash), p.info);
         6
     } else {
         out[0] = (wallet_lbl, wallet_col);
@@ -2833,13 +2834,11 @@ fn order_status_display(
     }
 }
 
-fn short_hash(hash: &str) -> SmolStr {
-    let trimmed = hash.trim();
-    if trimmed.is_empty() {
+fn short_hash(hash: Option<EvmTxHash>) -> SmolStr {
+    let Some(hash) = hash else {
         return SmolStr::new_static("-");
-    }
-    if trimmed.len() <= 12 {
-        return SmolStr::new(trimmed);
-    }
-    format_smolstr!("{}…{}", &trimmed[..6], &trimmed[trimmed.len() - 4..])
+    };
+    let buf = hash.encode_hex_buf();
+    let full = std::str::from_utf8(&buf).unwrap_or("");
+    format_smolstr!("{}…{}", &full[..6], &full[full.len() - 4..])
 }

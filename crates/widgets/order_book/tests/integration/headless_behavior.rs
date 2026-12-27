@@ -16,8 +16,7 @@ use i18n::locale::Locale;
 use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{
-        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-        QuantityKind,
+        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind,
     },
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
@@ -378,18 +377,15 @@ fn spot_listing(
         disambiguator: None,
     };
     let key = instrument.listing_key(route.clone());
-    let info = ListingInfo {
-        key: key.clone(),
+    let info = ListingInfo::new(
+        key.clone(),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: dec(price_tick),
-        qty_step: dec(qty_step),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: spot_scope(route).capabilities,
-    };
+        SmolStr::new(symbol),
+        dec(price_tick),
+        dec(qty_step),
+        QuantityKind::BaseUnits,
+        spot_scope(route).capabilities,
+    );
     (key, info)
 }
 
@@ -3015,18 +3011,15 @@ fn headless_adaptive_dropdown_clean_labels_and_hyperliquid_effective_tick() {
         settle: SmolStr::new_static("USDC"),
     };
     let sol_key = sol_inst.listing_key(hl_route.clone());
-    let sol_info = ListingInfo {
-        key: sol_key.clone(),
-        instrument: sol_inst,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new_static("SOL"),
-        price_tick: dec("0.0001"),
-        qty_step: dec("0.01"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY.with(CapabilityId::OrderBook),
-    };
+    let sol_info = ListingInfo::new(
+        sol_key.clone(),
+        sol_inst,
+        SmolStr::new_static("SOL"),
+        dec("0.0001"),
+        dec("0.01"),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY.with(CapabilityId::OrderBook),
+    );
 
     let hub = Arc::new(MockOrderBookHub::new());
     hub.set_catalog(

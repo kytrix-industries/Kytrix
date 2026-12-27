@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
-use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+    time::UnixMillis,
+};
 use smol_str::SmolStr;
 
 use crate::{
     instrument::ListingKey,
     market::{PositionSide, TradeSide},
 };
+
+const _: () = assert!(std::mem::size_of::<HyperliquidWalletUpdate>() <= 80);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HyperliquidMarginMode {
@@ -158,7 +164,7 @@ pub struct HyperliquidUserFill {
     pub listing: ListingKey,
     pub tid: u64,
     pub oid: u64,
-    pub hash: SmolStr,
+    pub hash: Option<EvmTxHash>,
     pub timestamp: UnixMillis,
     pub side: TradeSide,
     pub quantity: Decimal,
@@ -175,7 +181,7 @@ pub struct HyperliquidUserFill {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HyperliquidLedgerEvent {
     pub address: EvmAddress,
-    pub hash: SmolStr,
+    pub hash: Option<EvmTxHash>,
     pub kind: SmolStr,
     pub asset: Option<SmolStr>,
     pub amount: Option<Decimal>,
@@ -220,7 +226,7 @@ pub struct HyperliquidFundingEvent {
     pub address: EvmAddress,
     pub listing: ListingKey,
     pub timestamp: UnixMillis,
-    pub hash: SmolStr,
+    pub hash: Option<EvmTxHash>,
     pub usdc: Decimal,
     pub position_size: Decimal,
     pub funding_rate: Decimal,
@@ -250,7 +256,7 @@ pub struct HyperliquidAssetContext {
 pub enum HyperliquidWalletUpdate {
     ClearinghouseState {
         address: EvmAddress,
-        state: HyperliquidPerpetualState,
+        state: Box<HyperliquidPerpetualState>,
     },
     SpotState {
         address: EvmAddress,

@@ -5,7 +5,7 @@ use market_model::{
     instrument::InstrumentSelection,
     market::TradeSide,
     ports::{CatalogReader, MarketDataSource},
-    venue::{CapabilityId, VenueId, VenueMask, venues_supporting},
+    venue::{CapabilityId, VenueId, VenueMask, venues_supporting_mask},
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -883,7 +883,7 @@ impl InstrumentTabBehavior for MarketTradesBody {
         {
             return scope.capabilities.contains(CapabilityId::MarketTrade);
         }
-        venues_supporting(CapabilityId::MarketTrade).contains(&selection.listing.route.venue)
+        venues_supporting_mask(CapabilityId::MarketTrade).contains(selection.listing.route.venue)
     }
 
     fn activate_tab(

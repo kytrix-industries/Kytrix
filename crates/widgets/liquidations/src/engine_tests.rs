@@ -37,18 +37,16 @@ fn perp_listing(
         quote: SmolStr::new(quote),
         settle: SmolStr::new(settle),
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status,
-        description: None,
-        native_symbol: format_smolstr!("{base}{quote}"),
-        price_tick: dec("0.1"),
-        qty_step: dec("0.001"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY.with(CapabilityId::ForceOrder),
-    }
+        format_smolstr!("{base}{quote}"),
+        dec("0.1"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY.with(CapabilityId::ForceOrder),
+    )
+    .with_status(status)
 }
 
 fn spot_listing(route: &VenueRoute, base: &str, quote: &str) -> ListingInfo {
@@ -57,18 +55,15 @@ fn spot_listing(route: &VenueRoute, base: &str, quote: &str) -> ListingInfo {
         quote: SmolStr::new(quote),
         disambiguator: None,
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: format_smolstr!("{base}{quote}"),
-        price_tick: dec("0.1"),
-        qty_step: dec("0.001"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY.with(CapabilityId::Tickers),
-    }
+        format_smolstr!("{base}{quote}"),
+        dec("0.1"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY.with(CapabilityId::Tickers),
+    )
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use data_core::download::LocalTranslationStatus;
+use data_core::translation::LocalTranslationStatus;
 use i18n::{locale::Locale, t, translate::Translate};
 use market_model::venue::VenueId;
 use smol_str::{SmolStr, format_smolstr};

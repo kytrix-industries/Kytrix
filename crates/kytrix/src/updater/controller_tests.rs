@@ -79,7 +79,7 @@ impl DownloadManager for StubDownloadManager {
             status: DownloadStatus::Downloading,
             downloaded_bytes: 0,
             total_bytes: Some(16),
-            mb_per_second: 1.0,
+            bytes_per_second: 1_048_576,
         });
         self.publish();
         Box::pin(async { Ok(()) })
@@ -143,6 +143,7 @@ fn cancel_ready_to_install_transitions_immediately_and_deletes_staged_file_off_t
         ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.0.bin").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let manifest = ReleaseManifest {
@@ -220,6 +221,7 @@ fn dispatcher_woken_and_speed_smoothed_on_download_progress() {
         ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.1.bin").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let manifest = Arc::new(ReleaseManifest {
@@ -240,7 +242,7 @@ fn dispatcher_woken_and_speed_smoothed_on_download_progress() {
         let mut guard = downloads.tasks.lock();
         guard[0].downloaded_bytes = 4;
         guard[0].total_bytes = Some(16);
-        guard[0].mb_per_second = 10.0;
+        guard[0].bytes_per_second = 10 * 1_048_576;
     }
     downloads.publish();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -262,7 +264,7 @@ fn dispatcher_woken_and_speed_smoothed_on_download_progress() {
     {
         let mut guard = downloads.tasks.lock();
         guard[0].downloaded_bytes = 8;
-        guard[0].mb_per_second = 20.0;
+        guard[0].bytes_per_second = 20 * 1_048_576;
     }
     downloads.publish();
     let deadline2 = Instant::now() + Duration::from_secs(2);

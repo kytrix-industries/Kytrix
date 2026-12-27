@@ -10,9 +10,9 @@ use kytrix_model::{
         CalendarDate, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
         CryptoFearAndGreedSeries, EconomicCalendarDetail, EconomicCalendarRange,
         EconomicCalendarSnapshot, FearAndGreedHistoryPoint,
-        FearAndGreedSnapshot as ModelFearAndGreedSnapshot, MarketIndexEvent, MarketIndicesCatalog,
-        NewsEvent, UsStocksFearAndGreedSeries, WalletChain, WalletSelection, WalletTransfer,
-        XFeedEvent, XPostsBatch, XSelection, XUserProfile,
+        FearAndGreedSnapshot as ModelFearAndGreedSnapshot, FiniteF64, MarketIndexEvent,
+        MarketIndicesCatalog, NewsEvent, OptFiniteF64, UsStocksFearAndGreedSeries, WalletChain,
+        WalletSelection, WalletTransfer, XFeedEvent, XPostsBatch, XSelection, XUserProfile,
     },
     error::{KytrixError, MutationOutcome},
     memory::InMemoryKytrixHub,
@@ -139,15 +139,18 @@ fn build_snapshot(
                     .map(|j| {
                         let day = END_EPOCH_DAY - 259 + j;
                         let val = 100.0 + f64::from(j) * 0.4 + (k_idx as f64) * 5.0;
-                        let reference = matches!(
-                            kind,
-                            CnnIndicatorKind::MarketMomentumSp500
-                                | CnnIndicatorKind::MarketVolatilityVix
+                        let reference = OptFiniteF64::from_option(
+                            matches!(
+                                kind,
+                                CnnIndicatorKind::MarketMomentumSp500
+                                    | CnnIndicatorKind::MarketVolatilityVix
+                            )
+                            .then_some(val - 3.5),
                         )
-                        .then_some(val - 3.5);
+                        .expect("finite");
                         CnnIndicatorPoint {
                             date: day_date(day),
-                            value: val,
+                            value: FiniteF64::new(val).expect("finite"),
                             reference,
                         }
                     })
@@ -155,7 +158,8 @@ fn build_snapshot(
                 CnnIndicatorSeries {
                     kind,
                     current_score_bps: 5200 + (k_idx as u16) * 300,
-                    latest_value: ind_hist.last().map(|p| p.value),
+                    latest_value: OptFiniteF64::from_option(ind_hist.last().map(|p| p.value.get()))
+                        .expect("finite"),
                     history: ind_hist,
                     updated_at_ms: ts_ms(i64::from(END_EPOCH_DAY) * MS_PER_DAY),
                 }
@@ -343,22 +347,21 @@ impl KytrixDataSource for GatedHub {
 }
 
 fn spot_listing(route: VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route, symbol),
-        instrument: Instrument::Spot {
+    ListingInfo::new(
+        ListingKey::new(route, symbol),
+        Instrument::Spot {
             base: SmolStr::new(base),
             quote: SmolStr::new(quote),
             disambiguator: None,
         },
-        status: ListingStatus::Trading,
-        description: Some(SmolStr::new(format!("{base}/{quote}"))),
-        native_symbol: SmolStr::new(symbol),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-    }
+        SmolStr::new(symbol),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::bit(CapabilityId::Candlesticks),
+    )
+    .with_status(ListingStatus::Trading)
+    .with_description(Some(SmolStr::new(format!("{base}/{quote}"))))
 }
 
 fn make_daily_candles(len: usize, start_price: i64) -> Vec<Candle> {

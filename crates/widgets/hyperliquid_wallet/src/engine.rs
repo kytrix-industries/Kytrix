@@ -2,7 +2,11 @@ use std::{collections::VecDeque, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
 use bitflags::bitflags;
-use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+    time::UnixMillis,
+};
 use market_model::{
     hyperliquid::{
         HyperliquidAssetContext, HyperliquidFundingEvent, HyperliquidHistoricalOrder,
@@ -307,8 +311,8 @@ pub struct WalletAccountState {
     pub fundings: Vec<HyperliquidFundingEvent>,
     pub twap_fills: Vec<HyperliquidTwapSliceFill>,
     fill_dedup: BoundedDedup<(u64, ListingKey, UnixMillis)>,
-    ledger_dedup: BoundedDedup<(SmolStr, SmolStr, UnixMillis)>,
-    funding_dedup: BoundedDedup<(SmolStr, ListingKey, UnixMillis)>,
+    ledger_dedup: BoundedDedup<(Option<EvmTxHash>, SmolStr, UnixMillis)>,
+    funding_dedup: BoundedDedup<(Option<EvmTxHash>, ListingKey, UnixMillis)>,
     twap_dedup: BoundedDedup<(u64, u64, UnixMillis)>,
     pub core_rev: u64,
     pub price_rev: u64,
@@ -461,7 +465,7 @@ impl WalletAccountState {
     ) -> Vec<HyperliquidLedgerEvent> {
         let mut incoming = Vec::new();
         for event in events {
-            let key = (event.hash.clone(), event.kind.clone(), event.timestamp);
+            let key = (event.hash, event.kind.clone(), event.timestamp);
             if self.ledger_dedup.insert(key) {
                 incoming.push(event);
             }
@@ -482,7 +486,7 @@ impl WalletAccountState {
     pub fn ingest_fundings(&mut self, events: Vec<HyperliquidFundingEvent>) -> usize {
         let mut incoming = Vec::new();
         for event in events {
-            let key = (event.hash.clone(), event.listing.clone(), event.timestamp);
+            let key = (event.hash, event.listing.clone(), event.timestamp);
             if self.funding_dedup.insert(key) {
                 incoming.push(event);
             }
@@ -746,7 +750,7 @@ pub struct LiveFeedEntry {
     pub is_liquidation: bool,
     pub is_flip: bool,
     pub is_transfer: bool,
-    pub tx_hash: SmolStr,
+    pub tx_hash: Option<EvmTxHash>,
     pub kind: LiveFeedKind,
 }
 
@@ -760,7 +764,7 @@ enum LiveFeedDedupKey {
     },
     Ledger {
         wallet: EvmAddress,
-        hash: SmolStr,
+        hash: Option<EvmTxHash>,
         kind: SmolStr,
         timestamp: UnixMillis,
     },
@@ -845,7 +849,7 @@ impl LiveFeedStore {
             is_liquidation: is_liquidation_fill(&fill),
             is_flip: is_flip_fill(&fill),
             is_transfer: false,
-            tx_hash: fill.hash.clone(),
+            tx_hash: fill.hash,
             kind: LiveFeedKind::Fill(fill),
         };
         self.insert_sorted_bounded(entry);
@@ -860,7 +864,7 @@ impl LiveFeedStore {
         }
         let key = LiveFeedDedupKey::Ledger {
             wallet: event.address,
-            hash: event.hash.clone(),
+            hash: event.hash,
             kind: event.kind.clone(),
             timestamp: event.timestamp,
         };
@@ -885,7 +889,7 @@ impl LiveFeedStore {
             is_liquidation: is_liq,
             is_flip: false,
             is_transfer: !is_liq,
-            tx_hash: event.hash.clone(),
+            tx_hash: event.hash,
             kind: LiveFeedKind::Ledger(event),
         };
         self.insert_sorted_bounded(entry);
@@ -927,7 +931,7 @@ impl LiveFeedStore {
             },
             LiveFeedKind::Ledger(e) => LiveFeedDedupKey::Ledger {
                 wallet: e.address,
-                hash: e.hash.clone(),
+                hash: e.hash,
                 kind: e.kind.clone(),
                 timestamp: e.timestamp,
             },
@@ -950,7 +954,7 @@ impl LiveFeedStore {
                     },
                     LiveFeedKind::Ledger(ev) => LiveFeedDedupKey::Ledger {
                         wallet: ev.address,
-                        hash: ev.hash.clone(),
+                        hash: ev.hash,
                         kind: ev.kind.clone(),
                         timestamp: ev.timestamp,
                     },

@@ -1,6 +1,16 @@
 use crate::api::{SystemProxySource, WinHttpProxyConfig};
 
-const MACOS_ENV_KEYS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+const MACOS_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SOCKS_SERVER",
+];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MacosProxySource;

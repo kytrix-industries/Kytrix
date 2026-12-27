@@ -1,14 +1,26 @@
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, header::LOCATION};
+use http::{
+    HeaderMap, HeaderValue, StatusCode,
+    header::{CONTENT_TYPE, LOCATION},
+};
 use kytrix_model::{error::KytrixError, ports::MediaStore};
+use proptest::prelude::*;
 use smol_str::SmolStr;
 use tempfile::TempDir;
-use tokio::runtime::{Handle, Runtime};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    runtime::{Handle, Runtime},
+    sync::Notify,
+};
 use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
@@ -18,9 +30,9 @@ use url::Url;
 
 use crate::{
     fake_server_tests::{FakeHttpReply, FakeKytrixServer},
-    media::{
-        XMediaStore, XMediaStoreConfig, cache_path_for, default_x_media_cache_dir,
-        evict_lru_locked, is_allowed_x_media_url, map_media_transport_error, touch_mtime,
+    media::{XMediaStore, XMediaStoreConfig, default_x_media_cache_dir, is_allowed_x_media_url},
+    media_cache::{
+        cache_path_for, is_allowed_media_content_type, map_media_transport_error,
         validate_media_body,
     },
 };
@@ -95,6 +107,58 @@ fn url_allowlist_and_body_validation() {
     assert_eq!(cfg.max_cache_files, 512);
     let default_store = XMediaStore::new(plaintext_transport());
     assert_eq!(default_store.cache_dir(), default_x_media_cache_dir());
+
+    let mut headers = HeaderMap::new();
+    assert!(is_allowed_media_content_type(&headers));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("image/png; charset=binary"),
+    );
+    assert!(is_allowed_media_content_type(&headers));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    assert!(is_allowed_media_content_type(&headers));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    assert!(is_allowed_media_content_type(&headers));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    assert!(!is_allowed_media_content_type(&headers));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("; charset=utf-8"));
+    assert!(is_allowed_media_content_type(&headers));
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_bytes(b"image/\xff").unwrap(),
+    );
+    assert!(!is_allowed_media_content_type(&headers));
+}
+
+proptest! {
+    #[test]
+    fn proptest_x_media_url_allowlist(
+        scheme in prop_oneof![Just("https"), Just("http"), Just("ftp")],
+        host in prop_oneof![
+            Just("pbs.twimg.com"),
+            Just("video.twimg.com"),
+            Just("abs.twimg.com"),
+            Just("evil.example"),
+        ],
+        port in prop_oneof![Just(""), Just(":443"), Just(":8443")],
+        userinfo in prop_oneof![Just(""), Just("u@"), Just("u:p@")],
+        path in "[a-zA-Z0-9/_.-]{1,24}",
+    ) {
+        let raw = format!("{scheme}://{userinfo}{host}{port}/{path}");
+        if let Ok(url) = Url::parse(&raw) {
+            let expected = scheme == "https"
+                && userinfo.is_empty()
+                && port != ":8443"
+                && matches!(host, "pbs.twimg.com" | "video.twimg.com");
+            prop_assert_eq!(is_allowed_x_media_url(&url), expected);
+        }
+    }
 }
 
 #[test]
@@ -210,22 +274,36 @@ fn fetch_cache_hit_bypass_eviction_and_error_recovery() {
                     status: StatusCode::OK,
                     headers: Vec::new(),
                     body: Bytes::from_static(b"late"),
-                    delay: Duration::from_millis(250),
+                    delay: Duration::from_millis(1500),
                 },
             );
         }
 
         let tmp = TempDir::new().unwrap();
+        let allowlist: Arc<dyn Fn(&Url) -> bool + Send + Sync> =
+            Arc::new(move |u: &Url| u.host_str() == Some(base_host.as_str()));
         let store = XMediaStore::with_config(
             plaintext_transport(),
             tmp.path().join("cache"),
             XMediaStoreConfig {
-                overall_deadline: Duration::from_millis(120),
+                overall_deadline: Duration::from_secs(5),
                 max_body_bytes: 128,
                 max_redirects: 4,
                 max_cache_files: 4,
                 max_cache_bytes: 1024,
-                url_allowlist: Arc::new(move |u: &Url| u.host_str() == Some(base_host.as_str())),
+                url_allowlist: Arc::clone(&allowlist),
+            },
+        );
+        let slow_store = XMediaStore::with_config(
+            plaintext_transport(),
+            tmp.path().join("cache_slow"),
+            XMediaStoreConfig {
+                overall_deadline: Duration::from_millis(200),
+                max_body_bytes: 128,
+                max_redirects: 4,
+                max_cache_files: 4,
+                max_cache_bytes: 1024,
+                url_allowlist: allowlist,
             },
         );
         let cancel = CancellationToken::new();
@@ -315,7 +393,9 @@ fn fetch_cache_hit_bypass_eviction_and_error_recovery() {
             Err(KytrixError::Protocol { .. })
         ));
         assert_eq!(
-            store.fetch(&format!("{base}/slow"), false, &cancel).await,
+            slow_store
+                .fetch(&format!("{base}/slow"), false, &cancel)
+                .await,
             Err(KytrixError::Timeout)
         );
 
@@ -438,29 +518,25 @@ fn lru_eviction_limits_tie_breaking_and_io_errors() {
         let url2 = format!("{base}/img2");
         let url3 = format!("{base}/img3");
 
-        let _ = store.fetch(&url1, false, &cancel).await.unwrap();
-        tokio::fs::write(store.cache_dir().join("leftover.tmp"), b"tmp")
-            .await
-            .unwrap();
+        tokio::fs::create_dir_all(store.cache_dir()).await.unwrap();
+        let leftover_tmp = store.cache_dir().join("leftover.tmp");
+        tokio::fs::write(&leftover_tmp, b"tmp").await.unwrap();
         tokio::fs::create_dir_all(store.cache_dir().join("subdir"))
             .await
             .unwrap();
+
+        let _ = store.fetch(&url1, false, &cancel).await.unwrap();
+        assert!(!leftover_tmp.exists());
         let p1_path = cache_path_for(store.cache_dir(), &url1);
-        let old_file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&p1_path)
-            .await
-            .unwrap();
-        old_file
-            .set_modified(SystemTime::now() - Duration::from_secs(60))
-            .await
-            .unwrap();
-        drop(old_file);
+        let p2_path = cache_path_for(store.cache_dir(), &url2);
+        let p3_path = cache_path_for(store.cache_dir(), &url3);
 
         let _ = store.fetch(&url2, false, &cancel).await.unwrap();
+        let _ = store.fetch(&url1, false, &cancel).await.unwrap();
         let _ = store.fetch(&url3, false, &cancel).await.unwrap();
-        assert!(!p1_path.exists());
-        assert!(cache_path_for(store.cache_dir(), &url3).exists());
+        assert!(p1_path.exists());
+        assert!(!p2_path.exists());
+        assert!(p3_path.exists());
 
         let tight_dir = TempDir::new().unwrap();
         let tight = XMediaStore::with_config(
@@ -475,15 +551,6 @@ fn lru_eviction_limits_tie_breaking_and_io_errors() {
         let p1 = cache_path_for(tight.cache_dir(), "u1");
         let p2 = cache_path_for(tight.cache_dir(), "u2");
         tight.store_cached(&p1, b"12345678").await.unwrap();
-        let f1 = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&p1)
-            .await
-            .unwrap();
-        f1.set_modified(SystemTime::now() - Duration::from_secs(30))
-            .await
-            .unwrap();
-        drop(f1);
         tight.store_cached(&p2, b"abcdefgh").await.unwrap();
         assert!(!p1.exists());
         assert!(p2.exists());
@@ -495,26 +562,11 @@ fn lru_eviction_limits_tie_breaking_and_io_errors() {
             .unwrap();
         assert!(keep_only.exists());
 
-        assert!(
-            touch_mtime(&tight_dir.path().join("does-not-exist"))
-                .await
-                .is_err()
-        );
-
         let dir_target = tight_dir.path().join("target_is_dir");
         tokio::fs::create_dir_all(&dir_target).await.unwrap();
         assert!(tight.store_cached(&dir_target, b"abc").await.is_err());
 
         let tie_dir = TempDir::new().unwrap();
-        let tie_store = XMediaStore::with_config(
-            plaintext_transport(),
-            tie_dir.path().to_path_buf(),
-            XMediaStoreConfig {
-                max_cache_files: 1,
-                max_cache_bytes: 1024,
-                ..XMediaStoreConfig::default()
-            },
-        );
         let same_time = SystemTime::now() - Duration::from_secs(10);
         let ta = tie_dir.path().join("aaaa");
         let tb = tie_dir.path().join("bbbb");
@@ -529,15 +581,165 @@ fn lru_eviction_limits_tie_breaking_and_io_errors() {
                 .unwrap();
             f.set_modified(same_time).await.unwrap();
         }
+        let tie_store = XMediaStore::with_config(
+            plaintext_transport(),
+            tie_dir.path().to_path_buf(),
+            XMediaStoreConfig {
+                max_cache_files: 1,
+                max_cache_bytes: 1024,
+                ..XMediaStoreConfig::default()
+            },
+        );
         tie_store.store_cached(&tc, b"3").await.unwrap();
         assert!(!ta.exists());
         assert!(!tb.exists());
         assert!(tc.exists());
+    });
+}
 
-        assert!(
-            evict_lru_locked(&tie_dir.path().join("missing-dir"), &tc, 1, 1024)
-                .await
-                .is_err()
-        );
+#[test]
+fn x_media_singleflight_canonical_keys_content_type_and_corrupt_disk_recovery() {
+    test_rt().block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let first_entered = Arc::new(Notify::new());
+        let first_release = Arc::new(Notify::new());
+
+        let srv_hits = Arc::clone(&hits);
+        let srv_entered = Arc::clone(&first_entered);
+        let srv_release = Arc::clone(&first_release);
+        let server_task = test_handle().spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let srv_hits = Arc::clone(&srv_hits);
+                let srv_entered = Arc::clone(&srv_entered);
+                let srv_release = Arc::clone(&srv_release);
+                test_handle().spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let hit = srv_hits.fetch_add(1, Ordering::SeqCst);
+                    if req.contains("GET /sf.jpg") {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let body = b"singleflight-jpg-bytes";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else if req.contains("GET /html.jpg") {
+                        let body = b"<html>error</html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else if req.contains("GET /handoff.jpg") {
+                        if hit == 0 {
+                            srv_entered.notify_one();
+                            srv_release.notified().await;
+                        }
+                        let body = b"handoff-ok";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(XMediaStore::with_config(
+            plaintext_transport(),
+            tmp.path().join("x_sf"),
+            XMediaStoreConfig {
+                overall_deadline: Duration::from_secs(2),
+                max_body_bytes: 64,
+                url_allowlist: Arc::new(|u: &Url| u.host_str() == Some("127.0.0.1")),
+                ..XMediaStoreConfig::default()
+            },
+        ));
+        let cancel = CancellationToken::new();
+
+        for bad_raw in [
+            format!(" http://{addr}/sf.jpg"),
+            format!("http://{addr}/sf.jpg\n"),
+            format!("http://@{addr}/sf.jpg"),
+        ] {
+            assert!(matches!(
+                store.fetch(&bad_raw, false, &cancel).await,
+                Err(KytrixError::InvalidArgument { .. })
+            ));
+        }
+
+        let url_sf = format!("http://{addr}/sf.jpg");
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let s = Arc::clone(&store);
+            let u = url_sf.clone();
+            let c = cancel.clone();
+            tasks.push(test_handle().spawn(async move { s.fetch(&u, false, &c).await }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap().unwrap().as_ref(), b"singleflight-jpg-bytes");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let canonical_url = Url::parse(&url_sf).unwrap();
+        let cache_file = cache_path_for(store.cache_dir(), canonical_url.as_str());
+        for _ in 0..75 {
+            let hit = store.fetch(&url_sf, false, &cancel).await.unwrap();
+            assert_eq!(hit.as_ref(), b"singleflight-jpg-bytes");
+        }
+        tokio::fs::write(&cache_file, b"").await.unwrap();
+        let refetched_empty = store.fetch(&url_sf, false, &cancel).await.unwrap();
+        assert_eq!(refetched_empty.as_ref(), b"singleflight-jpg-bytes");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        tokio::fs::write(&cache_file, vec![b'Z'; 128]).await.unwrap();
+        let refetched = store.fetch(&url_sf, false, &cancel).await.unwrap();
+        assert_eq!(refetched.as_ref(), b"singleflight-jpg-bytes");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        store.evict("not a valid url").await;
+        store.evict(&format!("http://{addr}/nonexistent.jpg")).await;
+
+        let url_html = format!("http://{addr}/html.jpg");
+        assert!(matches!(
+            store.fetch(&url_html, false, &cancel).await,
+            Err(KytrixError::Protocol { .. })
+        ));
+
+        hits.store(0, Ordering::SeqCst);
+        let url_handoff = format!("http://{addr}/handoff.jpg");
+        let leader_cancel = CancellationToken::new();
+        let t1 = {
+            let s = Arc::clone(&store);
+            let u = url_handoff.clone();
+            let c = leader_cancel.clone();
+            test_handle().spawn(async move { s.fetch(&u, false, &c).await })
+        };
+        first_entered.notified().await;
+        let t2 = {
+            let s = Arc::clone(&store);
+            let u = url_handoff.clone();
+            let c = CancellationToken::new();
+            test_handle().spawn(async move { s.fetch(&u, false, &c).await })
+        };
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        leader_cancel.cancel();
+        assert_eq!(t1.await.unwrap(), Err(KytrixError::Cancelled));
+        first_release.notify_one();
+        assert_eq!(t2.await.unwrap().unwrap().as_ref(), b"handoff-ok");
+
+        server_task.abort();
     });
 }

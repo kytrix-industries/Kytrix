@@ -17,8 +17,23 @@ const HIGH_BASELINE_THRESHOLD_US: f64 = 50.0;
 const HIGH_BASELINE_MIN_DELTA_US: f64 = 5.0;
 const LOW_BASELINE_DELTA_FRACTION: f64 = 0.10;
 const LOW_BASELINE_MIN_DELTA_US: f64 = 0.25;
-pub(crate) const PERF_GATE_PACKAGES: [&str; 21] = [
+pub(crate) const PERF_GATE_PACKAGES: [&str; 35] = [
     "audio",
+    "config",
+    "i18n_locales",
+    "transport",
+    "data_core",
+    "kytrix_model",
+    "market_model",
+    "market_runtime",
+    "download",
+    "kytrix_client",
+    "venue_binance",
+    "venue_okx",
+    "venue_kalshi",
+    "venue_polymarket",
+    "venue_hyperliquid",
+    "venue_longbridge",
     "ui",
     "widget",
     "widget_candlestick",
@@ -38,7 +53,6 @@ pub(crate) const PERF_GATE_PACKAGES: [&str; 21] = [
     "widget_prediction_market",
     "widget_x_feed",
     "kytrix",
-    "kytrix_client",
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

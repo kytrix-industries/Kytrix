@@ -127,7 +127,7 @@ impl AlertEngine {
                 let Some(ev) = live_store.get_by_id(change.event_id.as_str()) else {
                     continue;
                 };
-                let Some(actual) = ev.raw.actual.as_ref() else {
+                let Some(actual) = ev.raw.actual() else {
                     continue;
                 };
                 let pinned = self
@@ -147,8 +147,7 @@ impl AlertEngine {
                 if self.fired_release.insert(key) {
                     let forecast = ev
                         .raw
-                        .forecast
-                        .as_ref()
+                        .forecast()
                         .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
                     triggered.push(TriggeredItem {
                         importance: ev.raw.importance,
@@ -175,7 +174,7 @@ impl AlertEngine {
                     break;
                 }
                 let ev = &live_store.events[ev_idx];
-                if ev.raw.actual.is_some() {
+                if ev.raw.actual().is_some() {
                     continue;
                 }
                 let remaining_ms = at_ms - now_i64;
@@ -256,7 +255,7 @@ impl AlertEngine {
         let lead = config.alerts.lead_time.minutes();
         let lead_ms = lead.map_or(0, |m| i64::from(m) * 60_000);
         for ev in &live_store.events {
-            if let Some(actual) = ev.raw.actual.as_ref() {
+            if let Some(actual) = ev.raw.actual() {
                 self.fired_release
                     .insert((ev.raw.event_id.clone(), actual.display.clone()));
             } else if let (Some(lead_min), Some(at_ms)) = (lead, ev.at_ms) {

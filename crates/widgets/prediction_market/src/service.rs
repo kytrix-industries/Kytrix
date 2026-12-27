@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::{download::LocalTranslator, stream::StreamEvent};
+use data_core::{stream::StreamEvent, translation::LocalTranslator};
 use market_model::{
     error::MarketError,
     ports::MarketDataSource,

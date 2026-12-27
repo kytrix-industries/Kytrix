@@ -94,7 +94,7 @@ struct CatalogEntry {
 }
 
 #[cfg(not(ai_translation))]
-const FALLBACK_MODEL_MAX_BYTES: usize = 16 * 1024 * 1024 * 1024;
+const FALLBACK_MODEL_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[cfg(not(ai_translation))]
 const FALLBACK_MODELS: [CatalogEntry; 8] = [
@@ -1473,7 +1473,7 @@ fn patch_model_row(
                 },
                 DownloadStatus::Downloading,
             ) if *task_id == t.id => {
-                let speed = format_smolstr!("{:.1} MB/s", t.mb_per_second.max(0.0));
+                let speed = format_smolstr!("{:.1} MB/s", t.mb_per_second().max(0.0));
                 let label = tr.format(
                     "settings_ui.ai.downloading_progress",
                     &[("speed", &speed), ("percent", &pct)],
@@ -1590,7 +1590,7 @@ fn mount_row_dynamic_slots(
         let frac = clamp_f32(t.downloaded_bytes as f32 / total as f32, 0.0, 1.0);
         match t.status {
             DownloadStatus::Downloading => {
-                let speed = format_smolstr!("{:.1} MB/s", t.mb_per_second.max(0.0));
+                let speed = format_smolstr!("{:.1} MB/s", t.mb_per_second().max(0.0));
                 let label = tr.format(
                     "settings_ui.ai.downloading_progress",
                     &[("speed", &speed), ("percent", &pct)],

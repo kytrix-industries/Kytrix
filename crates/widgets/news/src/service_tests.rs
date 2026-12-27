@@ -1,9 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use data_core::{
-    download::{BoxFuture, LocalTranslationService, LocalTranslationStatus, LocalTranslator},
+    download::BoxFuture,
     stream::{DataStream, StreamCloseReason, StreamProducer, data_stream_channel},
     time::UnixMillis,
+    translation::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
 };
 use i18n::{locale::Locale, translate::Translate};
 use i18n_locales::catalog::embedded;

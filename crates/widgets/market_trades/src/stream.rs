@@ -98,10 +98,13 @@ impl MarketTradesError {
                         let market = lang.text(venue.display_name_key());
                         tr.format(key, &[("market", &market)])
                     }
-                    MarketError::UnsupportedCapability { route, capability } => {
-                        let route_s =
-                            format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
-                        let cap_s = format_smolstr!("{capability:?}");
+                    MarketError::UnsupportedCapability(details) => {
+                        let route_s = format_smolstr!(
+                            "{}:{}",
+                            details.route.venue.as_str(),
+                            details.route.scope.as_str()
+                        );
+                        let cap_s = format_smolstr!("{:?}", details.capability);
                         tr.format(key, &[("capability", &cap_s), ("route", &route_s)])
                     }
                     MarketError::Network { reason, .. } => tr.format(key, &[("cause", reason)]),
@@ -134,7 +137,7 @@ pub fn classify_market_error(error: MarketError, route: &VenueRoute) -> MarketTr
             venue: SmolStr::new_static(route.venue.as_str()),
             scope: SmolStr::new(route.scope.as_str()),
         },
-        MarketError::UnsupportedCapability { .. } => MarketTradesError::UnsupportedCapability,
+        MarketError::UnsupportedCapability(_) => MarketTradesError::UnsupportedCapability,
         other => MarketTradesError::Market(other),
     }
 }
@@ -153,7 +156,7 @@ pub fn resolve_listing_meta(
     }
     let info = snapshot.get(&selection.listing).ok_or_else(|| {
         classify_market_error(
-            MarketError::ListingNotFound(selection.listing.clone()),
+            MarketError::listing_not_found(selection.listing.clone()),
             route,
         )
     })?;

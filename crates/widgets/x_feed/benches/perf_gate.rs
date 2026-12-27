@@ -25,9 +25,7 @@ use kytrix_model::{
 };
 use market_model::{
     error::VenueLoadState,
-    instrument::{
-        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{Candle, EquitySnapshot, EquityTradeStatus, Ticker},
     memory::InMemoryMarketHub,
     ports::{CatalogReader, MarketDataSource, VenueDirectory},
@@ -122,22 +120,19 @@ fn spot_listing(venue: VenueId, scope: &'static str, base: &str, quote: &str) ->
         quote: SmolStr::new(quote),
         disambiguator: None,
     };
-    ListingInfo {
-        key: inst.listing_key(route),
-        instrument: inst,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(format!("{base}{quote}")),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY
+    ListingInfo::new(
+        inst.listing_key(route),
+        inst,
+        SmolStr::new(format!("{base}{quote}")),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY
             .with(CapabilityId::Tickers)
             .with(CapabilityId::AllTickers)
             .with(CapabilityId::Candlesticks)
             .with(CapabilityId::BatchEquitySnapshots),
-    }
+    )
 }
 
 fn make_24h_candles(now_ms: i64, start_cents: i64, delta_cents: i64) -> Vec<Candle> {
@@ -368,7 +363,7 @@ fn make_1k_posts(now_ms: UnixMillis) -> (Vec<XPost>, Vec<XUserProfile>, Vec<XSel
             Vec::new()
         };
         let reference = (i % 12 == 0).then(|| {
-            XPostReference::Quote(XPostContent {
+            Box::new(XPostReference::Quote(XPostContent {
                 post_id: 90_000 + i as u64,
                 timestamp_ms: ts(ts_ms - 60_000),
                 x_user_id: profiles[(i + 1) % profiles.len()].x_user_id,
@@ -377,7 +372,7 @@ fn make_1k_posts(now_ms: UnixMillis) -> (Vec<XPost>, Vec<XUserProfile>, Vec<XSel
                     url: None,
                 }],
                 media: Vec::new(),
-            })
+            }))
         });
         posts.push(XPost {
             content: XPostContent {

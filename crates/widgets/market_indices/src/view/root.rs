@@ -295,8 +295,8 @@ impl MarketIndicesRootView {
     }
 
     pub fn is_hover_frozen(&self, window: &Window) -> bool {
-        self.hovered_topic.is_some()
-            || self.drag.is_some()
+        self.drag.is_some()
+            || self.hovered_topic.is_some()
             || self.is_context_menu_open(window)
             || self.table.is_hover_or_drag_active()
     }
@@ -607,9 +607,8 @@ impl MarketIndicesRootView {
         if let (Some(sel), Some(dr)) = (&mut self.selector, draft) {
             sel.sync(ctx, lang, engine, dr);
         }
-        let theme = ctx.theme.clone();
         self.preview_card
-            .refresh_if_visible(ctx.window, &theme, lang, engine, offset, now_sec);
+            .refresh_if_visible(ctx.window, &ctx.theme, lang, engine, offset, now_sec);
     }
 
     pub fn on_theme_or_locale(

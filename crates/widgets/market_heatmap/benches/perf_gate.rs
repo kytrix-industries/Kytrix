@@ -11,9 +11,7 @@ use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::calendar::MarketSessionKind;
 use market_model::{
     error::MarketError,
-    instrument::{
-        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{
         Adjustment, Candle, CandleQuery, EquitySnapshot, EquityTradeStatus, ForceOrder,
         LongShortRatioPoint, MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate,
@@ -83,18 +81,15 @@ fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> List
         quote: SmolStr::new(quote),
         disambiguator: None,
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: parse_decimal("0.01").expect("price tick"),
-        qty_step: parse_decimal("0.001").expect("qty step"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: ALL_TICKERS_CAPS,
-    }
+        SmolStr::new(symbol),
+        parse_decimal("0.01").expect("price tick"),
+        parse_decimal("0.001").expect("qty step"),
+        QuantityKind::BaseUnits,
+        ALL_TICKERS_CAPS,
+    )
 }
 
 fn perp_entry(route: &VenueRoute, base: &str, symbol: &str) -> ListingInfo {
@@ -103,18 +98,15 @@ fn perp_entry(route: &VenueRoute, base: &str, symbol: &str) -> ListingInfo {
         quote: SmolStr::new_static("USDT"),
         settle: SmolStr::new_static("USDT"),
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: parse_decimal("0.01").expect("price tick"),
-        qty_step: parse_decimal("0.001").expect("qty step"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: PERP_SNAP_CAPS,
-    }
+        SmolStr::new(symbol),
+        parse_decimal("0.01").expect("price tick"),
+        parse_decimal("0.001").expect("qty step"),
+        QuantityKind::BaseUnits,
+        PERP_SNAP_CAPS,
+    )
 }
 
 fn make_ticker(key: ListingKey, open: Decimal, last: Decimal, quote_volume: Decimal) -> Ticker {

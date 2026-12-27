@@ -99,7 +99,7 @@ use transport::{
     http::{HttpProfile, HttpRequest},
     hub::{TransportHub, TransportPolicy},
     proxy::router::{ProxyEndpoint, ResolvedProxy, RouteKey, SystemProxyProvider},
-    ws::WsMessage,
+    ws::{Utf8Bytes, WsMessage},
 };
 use ui::{
     event::{CanvasBackdropMode, KeyCode, Modifiers},
@@ -2642,7 +2642,9 @@ async fn next_text_ws_message(stream: &mut DataStream<WsMessage>) -> SmolStr {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(500), stream.recv()).await {
-            Ok(Some(StreamEvent::Item(WsMessage::Text(text)))) => return text,
+            Ok(Some(StreamEvent::Item(WsMessage::Text(text)))) => {
+                return SmolStr::new(text.as_str());
+            }
             Ok(Some(StreamEvent::Item(WsMessage::Ping(_) | WsMessage::Pong(_)))) => continue,
             Ok(Some(StreamEvent::Status(_) | StreamEvent::GapDetected)) => continue,
             Ok(Some(other)) => panic!("unexpected ws item: {other:?}"),
@@ -3026,7 +3028,7 @@ fn kytrix_proxy_and_venue_isolation_zero_collateral_invariants() {
         assert!(transport.ws_pool().len() >= 2);
 
         okx_ws
-            .send(WsMessage::Text(SmolStr::new_static("okx:alive:1")))
+            .send(WsMessage::Text(Utf8Bytes::from_static("okx:alive:1")))
             .await
             .expect("okx send 1");
         assert_eq!(
@@ -4412,7 +4414,7 @@ fn kytrix_prediction_selector_debounce_zero_typing_churn_and_inplace_card_select
         .selector_modal_mut()
         .prediction_mut()
         .expect("pred")
-        .set_search_query(SmolStr::new_static("fed"));
+        .set_search_query(SmolStr::new_static("debounced"));
     h.step_ms(16.0);
     {
         let win = h.headless.window(h.win_id).expect("win");
@@ -4622,6 +4624,7 @@ fn kytrix_live_telemetry_paint_only_no_layout_and_updater_pausing_transition() {
         data_core::download::ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-9.9.9.bin").expect("url"),
             format: data_core::download::ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let manifest = Arc::new(data_core::download::ReleaseManifest {

@@ -13,9 +13,10 @@ use audio::{
 };
 use data_core::{
     decimal::{Decimal, parse_decimal},
-    download::{BoxFuture, LocalTranslator},
+    download::BoxFuture,
     stream::{DataStream, StreamProducer, data_stream_channel},
     time::UnixMillis,
+    translation::LocalTranslator,
 };
 use market_model::{
     error::{MarketError, VenueLoadState},
@@ -99,7 +100,6 @@ pub fn make_multi_outcome_event(event_id: &str, count: usize) -> PredictionEvent
             label: SmolStr::from(format!("Outcome {i}")),
             group_key: SmolStr::new_static("main"),
             group_label: SmolStr::new_static("Main"),
-            open: true,
             status: PredictionMarketStatus::Open,
             resolved_outcome: None,
             headline: i == 0,

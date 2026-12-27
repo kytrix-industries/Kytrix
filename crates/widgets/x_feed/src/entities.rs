@@ -586,7 +586,7 @@ pub fn extract_xpost_entities(post: &XPost, index: &SpotCatalogIndex) -> PostEnt
             collector.scan_text(seg.text.as_str());
         }
     }
-    match &post.reference {
+    match post.reference.as_deref() {
         Some(XPostReference::Repost(rep)) => {
             for seg in &rep.content.text_segments {
                 if seg.url.is_none() || !seg.text.starts_with("http") {

@@ -3,7 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+    time::UnixMillis,
+};
 use market_model::{
     hyperliquid::{
         HyperliquidAssetContext, HyperliquidMarginSummary, HyperliquidOpenOrder,
@@ -11,7 +15,7 @@ use market_model::{
         HyperliquidPortfolioPeriod, HyperliquidPortfolioPoint, HyperliquidPortfolioSeries,
         HyperliquidSpotState, HyperliquidUserFill, HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
-    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    instrument::{Instrument, ListingInfo, ListingKey, QuantityKind},
     market::TradeSide,
     memory::InMemoryMarketHub,
     venue::{
@@ -57,38 +61,32 @@ fn setup_hub() -> Arc<InMemoryMarketHub> {
         },
     ];
     let listings = vec![
-        ListingInfo {
-            key: ListingKey::new(spot_route, "HYPE/USDC"),
-            instrument: Instrument::Spot {
+        ListingInfo::new(
+            ListingKey::new(spot_route, "HYPE/USDC"),
+            Instrument::Spot {
                 base: SmolStr::new_static("HYPE"),
                 quote: SmolStr::new_static("USDC"),
                 disambiguator: None,
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("@107"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 2),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: wallet_caps,
-        },
-        ListingInfo {
-            key: ListingKey::new(perp_route, "BTC/USDC:USDC"),
-            instrument: Instrument::Perpetual {
+            SmolStr::new_static("@107"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 2),
+            QuantityKind::BaseUnits,
+            wallet_caps,
+        ),
+        ListingInfo::new(
+            ListingKey::new(perp_route, "BTC/USDC:USDC"),
+            Instrument::Perpetual {
                 base: SmolStr::new_static("BTC"),
                 quote: SmolStr::new_static("USDC"),
                 settle: SmolStr::new_static("USDC"),
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC"),
-            price_tick: Decimal::new(1, 1),
-            qty_step: Decimal::new(1, 4),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: wallet_caps,
-        },
+            SmolStr::new_static("BTC"),
+            Decimal::new(1, 1),
+            Decimal::new(1, 4),
+            QuantityKind::BaseUnits,
+            wallet_caps,
+        ),
     ];
     hub.set_catalog(scopes, listings);
     hub
@@ -334,7 +332,7 @@ fn deterministic_clock_drives_debounce_periodic_and_gap_recovery() {
             ),
             tid: 99,
             oid: 1,
-            hash: SmolStr::new_static("0x99"),
+            hash: Some(EvmTxHash::from_bytes([0x99; 32])),
             timestamp: UnixMillis::new(1_750_000_000_500).expect("ts"),
             side: TradeSide::Buy,
             quantity: Decimal::ONE,

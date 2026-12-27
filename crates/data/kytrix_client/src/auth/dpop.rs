@@ -1,5 +1,5 @@
 use std::{
-    fmt,
+    fmt, io,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -16,6 +16,7 @@ use smol_str::SmolStr;
 use zeroize::Zeroizing;
 
 pub const B64URL_32_LEN: usize = 43;
+const B64URL_64_LEN: usize = 86;
 
 #[derive(Serialize)]
 struct ThumbprintJwk<'a> {
@@ -52,12 +53,59 @@ struct DpopClaims<'a> {
     nonce: Option<&'a str>,
 }
 
+enum ClaimsScratch {
+    Stack { buf: [u8; 320], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl ClaimsScratch {
+    const fn new() -> Self {
+        Self::Stack {
+            buf: [0u8; 320],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl io::Write for ClaimsScratch {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Stack { buf, len } => {
+                let next = *len + data.len();
+                if next <= buf.len() {
+                    buf[*len..next].copy_from_slice(data);
+                    *len = next;
+                } else {
+                    let mut vec = Vec::with_capacity(next.max(512));
+                    vec.extend_from_slice(&buf[..*len]);
+                    vec.extend_from_slice(data);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.extend_from_slice(data),
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct DpopKey {
     signing_key: SigningKey,
     jwk_x: SmolStr,
     jwk_y: SmolStr,
     thumbprint: SmolStr,
+    header_b64: SmolStr,
 }
 
 impl DpopKey {
@@ -69,17 +117,15 @@ impl DpopKey {
         if encoded.len() != B64URL_32_LEN {
             return Err(KytrixError::Authentication);
         }
-        let decoded = Zeroizing::new(
-            URL_SAFE_NO_PAD
-                .decode(encoded)
-                .map_err(|_| KytrixError::Authentication)?,
-        );
-        let raw: Zeroizing<[u8; 32]> = Zeroizing::new(
-            decoded
-                .as_slice()
-                .try_into()
-                .expect("43 base64url chars decode to 32 bytes"),
-        );
+        let mut decoded = Zeroizing::new([0u8; 33]);
+        let len = URL_SAFE_NO_PAD
+            .decode_slice(encoded, decoded.as_mut())
+            .map_err(|_| KytrixError::Authentication)?;
+        if len != 32 {
+            return Err(KytrixError::Authentication);
+        }
+        let raw: Zeroizing<[u8; 32]> =
+            Zeroizing::new(decoded[..32].try_into().expect("verified 32-byte scalar"));
         let signing_key =
             SigningKey::from_bytes(&(*raw).into()).map_err(|_| KytrixError::Authentication)?;
         Ok(Self::from_signing_key(signing_key))
@@ -88,14 +134,30 @@ impl DpopKey {
     fn from_signing_key(signing_key: SigningKey) -> Self {
         let sec1 = signing_key.verifying_key().to_sec1_point(false);
         let bytes = sec1.as_bytes();
-        let jwk_x = SmolStr::new(URL_SAFE_NO_PAD.encode(&bytes[1..33]));
-        let jwk_y = SmolStr::new(URL_SAFE_NO_PAD.encode(&bytes[33..65]));
+        let mut x_buf = [0u8; B64URL_32_LEN];
+        let mut y_buf = [0u8; B64URL_32_LEN];
+        let jwk_x = SmolStr::new(encode_b64url_slice(&bytes[1..33], &mut x_buf));
+        let jwk_y = SmolStr::new(encode_b64url_slice(&bytes[33..65], &mut y_buf));
         let thumbprint = compute_thumbprint(jwk_x.as_str(), jwk_y.as_str());
+        let header = DpopHeader {
+            typ: "dpop+jwt",
+            alg: "ES256",
+            jwk: DpopJwk {
+                kty: "EC",
+                crv: "P-256",
+                x: jwk_x.as_str(),
+                y: jwk_y.as_str(),
+            },
+        };
+        let mut header_json = ClaimsScratch::new();
+        serde_json::to_writer(&mut header_json, &header).expect("valid dpop header json");
+        let header_b64 = SmolStr::new(URL_SAFE_NO_PAD.encode(header_json.as_slice()));
         Self {
             signing_key,
             jwk_x,
             jwk_y,
             thumbprint,
+            header_b64,
         }
     }
 
@@ -124,37 +186,41 @@ impl DpopKey {
         nonce: Option<&str>,
         now_secs: i64,
     ) -> String {
-        let header = DpopHeader {
-            typ: "dpop+jwt",
-            alg: "ES256",
-            jwk: DpopJwk {
-                kty: "EC",
-                crv: "P-256",
-                x: self.jwk_x.as_str(),
-                y: self.jwk_y.as_str(),
-            },
-        };
-        let header_json = serde_json::to_vec(&header).expect("valid dpop header json");
-        let header_b64 = URL_SAFE_NO_PAD.encode(header_json);
+        let mut jti_raw = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(jti_raw.as_mut());
+        let mut jti_buf = Zeroizing::new([0u8; B64URL_32_LEN]);
+        let jti = encode_b64url_slice(jti_raw.as_slice(), &mut jti_buf);
 
-        let jti = random_b64url_32();
-        let ath_value =
-            access_token.map(|tok| URL_SAFE_NO_PAD.encode(Sha256::digest(tok.as_bytes())));
+        let mut ath_buf = [0u8; B64URL_32_LEN];
+        let ath = access_token.map(|tok| {
+            let digest = Sha256::digest(tok.as_bytes());
+            encode_b64url_slice(digest.as_slice(), &mut ath_buf)
+        });
+
+        let clean_htu = sanitize_dpop_htu(htu);
         let claims = DpopClaims {
-            jti: jti.as_str(),
+            jti,
             htm,
-            htu,
+            htu: clean_htu,
             iat: now_secs,
-            ath: ath_value.as_deref(),
+            ath,
             nonce,
         };
-        let claims_json = serde_json::to_vec(&claims).expect("valid dpop claims json");
-        let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json);
+        let mut claims_json = ClaimsScratch::new();
+        serde_json::to_writer(&mut claims_json, &claims).expect("valid dpop claims json");
+        let claims_slice = claims_json.as_slice();
+        let claims_b64_len =
+            base64::encoded_len(claims_slice.len(), false).unwrap_or(claims_slice.len() * 2);
 
-        let signing_input = format!("{header_b64}.{claims_b64}");
-        let signature: Signature = self.signing_key.sign(signing_input.as_bytes());
-        let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes().as_slice());
-        format!("{signing_input}.{sig_b64}")
+        let mut jwt =
+            String::with_capacity(self.header_b64.len() + 1 + claims_b64_len + 1 + B64URL_64_LEN);
+        jwt.push_str(self.header_b64.as_str());
+        jwt.push('.');
+        URL_SAFE_NO_PAD.encode_string(claims_slice, &mut jwt);
+        let signature: Signature = self.signing_key.sign(jwt.as_bytes());
+        jwt.push('.');
+        URL_SAFE_NO_PAD.encode_string(signature.to_bytes().as_slice(), &mut jwt);
+        jwt
     }
 }
 
@@ -174,6 +240,17 @@ impl fmt::Debug for DpopKey {
     }
 }
 
+pub(crate) fn sanitize_dpop_htu(htu: &str) -> &str {
+    htu.split(['?', '#']).next().unwrap_or(htu)
+}
+
+fn encode_b64url_slice<'a>(input: &[u8], out: &'a mut [u8; B64URL_32_LEN]) -> &'a str {
+    let len = URL_SAFE_NO_PAD
+        .encode_slice(input, out)
+        .expect("32 bytes encode to 43 base64url chars");
+    std::str::from_utf8(&out[..len]).expect("base64url is ascii")
+}
+
 fn compute_thumbprint(x: &str, y: &str) -> SmolStr {
     let canonical = ThumbprintJwk {
         crv: "P-256",
@@ -181,8 +258,11 @@ fn compute_thumbprint(x: &str, y: &str) -> SmolStr {
         x,
         y,
     };
-    let json = serde_json::to_vec(&canonical).expect("valid thumbprint json");
-    SmolStr::new(URL_SAFE_NO_PAD.encode(Sha256::digest(json)))
+    let mut json = ClaimsScratch::new();
+    serde_json::to_writer(&mut json, &canonical).expect("valid thumbprint json");
+    let digest = Sha256::digest(json.as_slice());
+    let mut out = [0u8; B64URL_32_LEN];
+    SmolStr::new(encode_b64url_slice(digest.as_slice(), &mut out))
 }
 
 pub struct PkceChallenge {
@@ -194,8 +274,10 @@ pub struct PkceChallenge {
 impl PkceChallenge {
     pub fn generate() -> Self {
         let code_verifier = Zeroizing::new(random_b64url_32());
+        let digest = Sha256::digest(code_verifier.as_bytes());
+        let mut challenge_buf = [0u8; B64URL_32_LEN];
         let code_challenge =
-            SmolStr::new(URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes())));
+            SmolStr::new(encode_b64url_slice(digest.as_slice(), &mut challenge_buf));
         let state = SmolStr::new(random_b64url_32());
         Self {
             code_verifier,
@@ -225,19 +307,27 @@ pub(crate) fn is_canonical_b64url_32(value: &str) -> bool {
     if value.len() != B64URL_32_LEN {
         return false;
     }
-    let Ok(decoded) = URL_SAFE_NO_PAD.decode(value) else {
+    let mut decoded = [0u8; 33];
+    let Ok(len) = URL_SAFE_NO_PAD.decode_slice(value, &mut decoded) else {
         return false;
     };
-    decoded.len() == 32 && URL_SAFE_NO_PAD.encode(&decoded) == value
+    if len != 32 {
+        return false;
+    }
+    let mut reencoded = [0u8; B64URL_32_LEN];
+    let Ok(enc_len) = URL_SAFE_NO_PAD.encode_slice(&decoded[..32], &mut reencoded) else {
+        return false;
+    };
+    enc_len == B64URL_32_LEN && reencoded.as_slice() == value.as_bytes()
 }
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff = 0u8;
+    let mut diff = std::hint::black_box(0u8);
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff = std::hint::black_box(diff | (x ^ y));
     }
     diff == 0
 }

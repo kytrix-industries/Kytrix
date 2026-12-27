@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
-    CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
-    CalendarMetricValue, CalendarPolarity, EconomicCalendarDetail, EconomicCalendarRange,
-    EconomicCalendarSnapshot,
+    AsciiCode8, AsciiCode16, CalendarCategory, CalendarDate, CalendarEvent, CalendarEventMetrics,
+    CalendarHistoryPoint, CalendarImportance, CalendarMetricValue, CalendarPolarity,
+    EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot, OptFiniteF64,
+    SecondOfDay,
 };
 use proptest::prelude::*;
 use smol_str::SmolStr;
@@ -19,9 +20,13 @@ use crate::{
 fn metric(display: &str, numeric: Option<f64>, unit: Option<&str>) -> CalendarMetricValue {
     CalendarMetricValue {
         display: SmolStr::new(display),
-        numeric,
+        numeric: OptFiniteF64::from_option(numeric).expect("finite metric"),
         unit: unit.map(SmolStr::new),
     }
+}
+
+fn set_actual(ev: &mut CalendarEvent, val: Option<CalendarMetricValue>) {
+    ev.metrics.actual = val;
 }
 
 fn make_event(
@@ -37,17 +42,23 @@ fn make_event(
         event_id: SmolStr::new(id),
         series_id: Some(SmolStr::new(format!("ser_{id}"))),
         date,
-        seconds_of_day: secs,
-        country_code: SmolStr::new(country),
-        currency: Some(SmolStr::new(if country == "US" { "USD" } else { "EUR" })),
+        seconds_of_day: secs.and_then(SecondOfDay::new),
+        country_code: AsciiCode16::new(country).expect("country code"),
+        currency: Some(AsciiCode8::new_static(if country == "US" {
+            "USD"
+        } else {
+            "EUR"
+        })),
         category: cat,
         name: SmolStr::new(name),
         importance: imp,
         reference: Some(SmolStr::new_static("May")),
-        actual: None,
-        forecast: Some(metric("3.0%", Some(3.0), Some("%"))),
-        previous: Some(metric("2.9%", Some(2.9), Some("%"))),
-        revised_previous: None,
+        metrics: CalendarEventMetrics {
+            actual: None,
+            forecast: Some(metric("3.0%", Some(3.0), Some("%"))),
+            previous: Some(metric("2.9%", Some(2.9), Some("%"))),
+            revised_previous: None,
+        },
         polarity: CalendarPolarity::HigherIsStronger,
     }
 }
@@ -97,7 +108,7 @@ fn sort_invariant_pins_all_day_top_then_time_then_importance() {
             "Bank Holiday",
         ),
     ];
-    events[0].actual = Some(metric("210K", Some(210.0), Some("K")));
+    set_actual(&mut events[0], Some(metric("210K", Some(210.0), Some("K"))));
 
     let mut dataset = CalendarDataset::default();
     dataset.ingest(day, day, UnixMillis::ZERO, &events, UtcOffset::UTC);
@@ -140,7 +151,7 @@ fn now_divider_sticky_headers_and_visible_window_work_across_tiers() {
         CalendarCategory::Growth,
         "GDP 1",
     );
-    e1.actual = Some(metric("3.2%", Some(3.2), Some("%")));
+    set_actual(&mut e1, Some(metric("3.2%", Some(3.2), Some("%"))));
     let mut e2 = make_event(
         "d1_past_2",
         day1,
@@ -150,7 +161,7 @@ fn now_divider_sticky_headers_and_visible_window_work_across_tiers() {
         CalendarCategory::Growth,
         "GDP 2",
     );
-    e2.actual = Some(metric("3.1%", Some(3.1), Some("%")));
+    set_actual(&mut e2, Some(metric("3.1%", Some(3.1), Some("%"))));
     let mut e3 = make_event(
         "d1_past_3",
         day1,
@@ -160,7 +171,7 @@ fn now_divider_sticky_headers_and_visible_window_work_across_tiers() {
         CalendarCategory::Growth,
         "GDP 3",
     );
-    e3.actual = Some(metric("3.0%", Some(3.0), Some("%")));
+    set_actual(&mut e3, Some(metric("3.0%", Some(3.0), Some("%"))));
     let e4 = make_event(
         "d1_future",
         day1,
@@ -297,7 +308,7 @@ fn snapshot_diff_invalidates_detail_cache_and_notifies_open_inspector() {
         now_ms.as_i64(),
     );
 
-    ev1.actual = Some(metric("3.4%", Some(3.4), Some("%")));
+    set_actual(&mut ev1, Some(metric("3.4%", Some(3.4), Some("%"))));
     let snap2 = EconomicCalendarSnapshot {
         window_start: day,
         window_end: day,
@@ -374,9 +385,12 @@ fn incremental_live_update_handles_unsorted_inputs_resorts_and_fallbacks() {
     );
 
     let mut ev_b_updated = ev_b;
-    ev_b_updated.actual = Some(metric("3.5%", Some(3.5), Some("%")));
+    set_actual(
+        &mut ev_b_updated,
+        Some(metric("3.5%", Some(3.5), Some("%"))),
+    );
     let mut ev_c_reordered = ev_c;
-    ev_c_reordered.seconds_of_day = Some(8 * 3_600);
+    ev_c_reordered.seconds_of_day = SecondOfDay::new(8 * 3_600);
     ev_c_reordered.importance = CalendarImportance::High;
 
     let d_unsorted = engine.ingest_live_snapshot(
@@ -405,7 +419,7 @@ fn incremental_live_update_handles_unsorted_inputs_resorts_and_fallbacks() {
     assert_eq!(engine.live_store.importance_counts[1], 0);
 
     let mut ev_a_country = ev_a;
-    ev_a_country.country_code = SmolStr::new_static("CA");
+    ev_a_country.country_code = AsciiCode16::new_static("CA");
     let ev_d = make_event(
         "ev_d",
         day,
@@ -707,7 +721,10 @@ fn next_up_chronological_union_tie_breaker_and_skips() {
         CalendarCategory::Inflation,
         "Released CPI",
     );
-    ev_released_high.actual = Some(metric("3.1%", Some(3.1), Some("%")));
+    set_actual(
+        &mut ev_released_high,
+        Some(metric("3.1%", Some(3.1), Some("%"))),
+    );
     let ev_all_day_high = make_event(
         "ev_all_day_high",
         day,

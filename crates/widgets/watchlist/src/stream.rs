@@ -50,9 +50,9 @@ pub fn format_market_error(error: &MarketError, lang: &LanguageState) -> SmolStr
             let market = venue_display_name(*venue, lang);
             lang.translate().format(key, &[("market", &market)])
         }
-        MarketError::UnsupportedCapability { route, capability } => {
-            let route_label = route_display_label(route, lang);
-            let cap_label = format_smolstr!("{capability:?}");
+        MarketError::UnsupportedCapability(details) => {
+            let route_label = route_display_label(&details.route, lang);
+            let cap_label = format_smolstr!("{:?}", details.capability);
             lang.translate()
                 .format(key, &[("capability", &cap_label), ("route", &route_label)])
         }

@@ -10,7 +10,7 @@ use audio::{
     types::{AudioPolicyConfig, CueRoute},
 };
 use data_core::{
-    address::EvmAddress,
+    address::{EvmAddress, EvmTxHash},
     decimal::{Decimal, parse_decimal},
     time::UnixMillis,
 };
@@ -27,9 +27,7 @@ use market_model::{
         HyperliquidSpotState, HyperliquidTransferDirection, HyperliquidTwapSliceFill,
         HyperliquidUserFill, HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
-    instrument::{
-        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{PositionSide, TradeSide},
     memory::InMemoryMarketHub,
     ports::{CatalogReader, HyperliquidWalletSource},
@@ -91,6 +89,12 @@ fn addr(seed: u8) -> EvmAddress {
     EvmAddress::from_bytes([seed; 20])
 }
 
+fn tx_hash(id: u64) -> EvmTxHash {
+    let mut bytes = [0u8; 32];
+    bytes[24..].copy_from_slice(&id.to_be_bytes());
+    EvmTxHash::from_bytes(bytes)
+}
+
 fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms.max(0)).expect("ts")
 }
@@ -150,22 +154,19 @@ fn build_20_perp_20_spot_catalog() -> (
         };
         let p_key = ListingKey::new(core_perp_route(), format_smolstr!("{sym}/USDC:USDC"));
         perp_keys.push(p_key.clone());
-        listings.push(ListingInfo {
-            key: p_key,
-            instrument: Instrument::Perpetual {
+        listings.push(ListingInfo::new(
+            p_key,
+            Instrument::Perpetual {
                 base: sym.clone(),
                 quote: SmolStr::new_static("USDC"),
                 settle: SmolStr::new_static("USDC"),
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: sym,
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 3),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+            sym,
+            Decimal::new(1, 2),
+            Decimal::new(1, 3),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
 
         let spot_sym = if i == 0 {
             SmolStr::new_static("HYPE")
@@ -174,22 +175,19 @@ fn build_20_perp_20_spot_catalog() -> (
         };
         let s_key = ListingKey::new(core_spot_route(), format_smolstr!("{spot_sym}/USDC"));
         spot_keys.push(s_key.clone());
-        listings.push(ListingInfo {
-            key: s_key,
-            instrument: Instrument::Spot {
+        listings.push(ListingInfo::new(
+            s_key,
+            Instrument::Spot {
                 base: spot_sym,
                 quote: SmolStr::new_static("USDC"),
                 disambiguator: None,
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: format_smolstr!("@{}", 100 + i),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 2),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+            format_smolstr!("@{}", 100 + i),
+            Decimal::new(1, 2),
+            Decimal::new(1, 2),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
     }
 
     (scopes, listings, perp_keys, spot_keys)
@@ -262,7 +260,7 @@ fn make_fills(address: EvmAddress, count: usize, tid_base: u64) -> Vec<Hyperliqu
                 listing,
                 tid: tid_base + i as u64 + 1,
                 oid: tid_base + i as u64 + 10,
-                hash: format_smolstr!("0x{:064x}", tid_base + i as u64 + 1),
+                hash: Some(tx_hash(tid_base + i as u64 + 1)),
                 timestamp: t,
                 side,
                 quantity: dec(1.0 + (i % 5) as f64 * 0.25),
@@ -289,7 +287,7 @@ fn make_fundings(address: EvmAddress, count: usize) -> Vec<HyperliquidFundingEve
             address,
             listing: if i % 2 == 0 { btc_perp() } else { eth_perp() },
             timestamp: ts(NOW_MS - (i as i64) * 3_600_000),
-            hash: format_smolstr!("0x{:064x}", 800_000 + i),
+            hash: Some(tx_hash(800_000 + i as u64)),
             usdc: dec(if i % 3 == 0 { -15.0 } else { 28.5 }),
             position_size: dec(1.5),
             funding_rate: dec(0.0001),
@@ -405,7 +403,7 @@ fn setup_perf_hub(
             a,
             Ok(vec![HyperliquidLedgerEvent {
                 address: a,
-                hash: format_smolstr!("0x{:064x}", 900_000 + w_idx),
+                hash: Some(tx_hash(900_000 + w_idx as u64)),
                 kind: SmolStr::new_static("deposit"),
                 asset: Some(SmolStr::new_static("USDC")),
                 amount: Some(dec(50_000.0)),

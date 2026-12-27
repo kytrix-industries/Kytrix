@@ -19,11 +19,15 @@ tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
-url = { workspace = true, features = ["serde"] }
+url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+
+[[bench]]
+name = "perf_gate"
+harness = false
 
 [lints]
 workspace = true

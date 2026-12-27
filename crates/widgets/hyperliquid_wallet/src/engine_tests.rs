@@ -1,5 +1,9 @@
 use ahash::AHashSet;
-use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+    time::UnixMillis,
+};
 use market_model::{
     hyperliquid::{
         HyperliquidAssetContext, HyperliquidFillDirection, HyperliquidFundingEvent,
@@ -9,7 +13,7 @@ use market_model::{
         HyperliquidSpotState, HyperliquidTransferDirection, HyperliquidTwapSliceFill,
         HyperliquidUserFill, HyperliquidVaultEquity,
     },
-    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    instrument::{Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{PositionSide, TradeSide},
     venue::{
         CapabilitySet, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, ScopeDescriptor, VenueId,
@@ -55,54 +59,45 @@ fn test_precision() -> DisplayPrecision {
         },
     ];
     let listings = vec![
-        ListingInfo {
-            key: listing(core_spot(), "HYPE/USDC"),
-            instrument: Instrument::Spot {
+        ListingInfo::new(
+            listing(core_spot(), "HYPE/USDC"),
+            Instrument::Spot {
                 base: SmolStr::new_static("HYPE"),
                 quote: SmolStr::new_static("USDC"),
                 disambiguator: None,
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("@107"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 2),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: CapabilitySet::EMPTY,
-        },
-        ListingInfo {
-            key: listing(core_spot(), "HYPE/USDT"),
-            instrument: Instrument::Spot {
+            SmolStr::new_static("@107"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 2),
+            QuantityKind::BaseUnits,
+            CapabilitySet::EMPTY,
+        ),
+        ListingInfo::new(
+            listing(core_spot(), "HYPE/USDT"),
+            Instrument::Spot {
                 base: SmolStr::new_static("HYPE"),
                 quote: SmolStr::new_static("USDT"),
                 disambiguator: None,
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("@108"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 2),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: CapabilitySet::EMPTY,
-        },
-        ListingInfo {
-            key: listing(core_perp(), "BTC/USDC:USDC"),
-            instrument: Instrument::Perpetual {
+            SmolStr::new_static("@108"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 2),
+            QuantityKind::BaseUnits,
+            CapabilitySet::EMPTY,
+        ),
+        ListingInfo::new(
+            listing(core_perp(), "BTC/USDC:USDC"),
+            Instrument::Perpetual {
                 base: SmolStr::new_static("BTC"),
                 quote: SmolStr::new_static("USDC"),
                 settle: SmolStr::new_static("USDC"),
             },
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: SmolStr::new_static("BTC"),
-            price_tick: Decimal::new(1, 1),
-            qty_step: Decimal::new(1, 4),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: CapabilitySet::EMPTY,
-        },
+            SmolStr::new_static("BTC"),
+            Decimal::new(1, 1),
+            Decimal::new(1, 4),
+            QuantityKind::BaseUnits,
+            CapabilitySet::EMPTY,
+        ),
     ];
     let snap = market_model::instrument::CatalogSnapshot::new(1, scopes, listings);
     DisplayPrecision::from_snapshot(&snap, &[core_spot(), core_perp()]).expect("precision")
@@ -208,7 +203,7 @@ fn per_dex_open_orders_replacement_preserves_other_dex_and_dedups_fills() {
         listing: listing(core_perp(), "BTC/USDC:USDC"),
         tid: 77,
         oid: 1,
-        hash: SmolStr::new_static("0xh"),
+        hash: Some(EvmTxHash::from_bytes([0x01; 32])),
         timestamp: UnixMillis::new(5_000).expect("ts"),
         side: TradeSide::Buy,
         quantity: Decimal::ONE,
@@ -237,7 +232,7 @@ fn live_feed_bounds_at_500_dedups_and_projects_filters() {
             listing: listing(core_perp(), "BTC/USDC:USDC"),
             tid: i,
             oid: i,
-            hash: SmolStr::new_static("0x1"),
+            hash: Some(EvmTxHash::from_bytes([0x01; 32])),
             timestamp: UnixMillis::new(1_000_000 + i as i64 * 100).expect("ts"),
             side: TradeSide::Buy,
             quantity: Decimal::from(2),
@@ -264,7 +259,7 @@ fn live_feed_bounds_at_500_dedups_and_projects_filters() {
 
     let ledger_deposit = HyperliquidLedgerEvent {
         address: w1,
-        hash: SmolStr::new_static("0xdep"),
+        hash: Some(EvmTxHash::from_bytes([0x02; 32])),
         kind: SmolStr::new_static("deposit"),
         asset: Some(SmolStr::new_static("USDC")),
         amount: Some(Decimal::from(500_000)),
@@ -419,7 +414,7 @@ fn table_view_projection_covers_all_9_detail_tables_and_2k_cap() {
             listing: listing(core_perp(), "BTC/USDC:USDC"),
             tid: 1,
             oid: 1,
-            hash: SmolStr::new_static("0x1"),
+            hash: Some(EvmTxHash::from_bytes([0x01; 32])),
             timestamp: UnixMillis::new(3_000).expect("ts"),
             side: TradeSide::Buy,
             quantity: Decimal::ONE,
@@ -439,7 +434,7 @@ fn table_view_projection_covers_all_9_detail_tables_and_2k_cap() {
             listing: listing(core_perp(), "BTC/USDC:USDC"),
             tid: i,
             oid: i,
-            hash: SmolStr::new_static("0xf"),
+            hash: Some(EvmTxHash::from_bytes([0x03; 32])),
             timestamp: UnixMillis::new(10_000 + i as i64 * 1_000).expect("ts"),
             side: TradeSide::Buy,
             quantity: Decimal::ONE,
@@ -456,7 +451,7 @@ fn table_view_projection_covers_all_9_detail_tables_and_2k_cap() {
     state.ingest_fills(many_fills);
     state.ingest_ledger(vec![HyperliquidLedgerEvent {
         address: addr,
-        hash: SmolStr::new_static("0xl"),
+        hash: Some(EvmTxHash::from_bytes([0x04; 32])),
         kind: SmolStr::new_static("deposit"),
         asset: Some(SmolStr::new_static("USDC")),
         amount: Some(Decimal::from(100)),
@@ -468,7 +463,7 @@ fn table_view_projection_covers_all_9_detail_tables_and_2k_cap() {
         address: addr,
         listing: listing(core_perp(), "BTC/USDC:USDC"),
         timestamp: UnixMillis::new(5_000).expect("ts"),
-        hash: SmolStr::new_static("0xfund"),
+        hash: Some(EvmTxHash::from_bytes([0x05; 32])),
         usdc: Decimal::from(-12),
         position_size: Decimal::ONE,
         funding_rate: Decimal::new(1, 4),
@@ -740,7 +735,7 @@ fn incremental_record_ingestion_preserves_descending_order_for_small_and_large_b
             listing: listing(core_perp(), "BTC/USDC:USDC"),
             tid: i * 10,
             oid: i,
-            hash: SmolStr::new_static("0xinit"),
+            hash: Some(EvmTxHash::from_bytes([0x06; 32])),
             timestamp: UnixMillis::new(10_000 + i as i64 * 1_000).expect("ts"),
             side: TradeSide::Buy,
             quantity: Decimal::ONE,
@@ -771,7 +766,7 @@ fn incremental_record_ingestion_preserves_descending_order_for_small_and_large_b
             listing: listing(core_perp(), "BTC/USDC:USDC"),
             tid: 50_000 + idx as u64,
             oid: 50_000 + idx as u64,
-            hash: SmolStr::new_static("0xsmall"),
+            hash: Some(EvmTxHash::from_bytes([0x07; 32])),
             timestamp: UnixMillis::new(t).expect("ts"),
             side: TradeSide::Sell,
             quantity: Decimal::ONE,
@@ -802,7 +797,7 @@ fn incremental_record_ingestion_preserves_descending_order_for_small_and_large_b
             listing: listing(core_perp(), "BTC/USDC:USDC"),
             tid: 90_000 + i,
             oid: 90_000 + i,
-            hash: SmolStr::new_static("0xlarge"),
+            hash: Some(EvmTxHash::from_bytes([0x08; 32])),
             timestamp: UnixMillis::new(20_500 + ((i * 7) % 32) as i64 * 2_000).expect("ts"),
             side: TradeSide::Buy,
             quantity: Decimal::ONE,
@@ -837,7 +832,7 @@ fn live_feed_would_accept_timestamp_rejects_stale_items_when_full() {
             listing: listing(core_perp(), "BTC/USDC:USDC"),
             tid: i,
             oid: i,
-            hash: SmolStr::new_static("0xfull"),
+            hash: Some(EvmTxHash::from_bytes([0x09; 32])),
             timestamp: UnixMillis::new(2_000_000 + i as i64 * 100).expect("ts"),
             side: TradeSide::Buy,
             quantity: Decimal::ONE,
@@ -861,7 +856,7 @@ fn live_feed_would_accept_timestamp_rejects_stale_items_when_full() {
         listing: listing(core_perp(), "BTC/USDC:USDC"),
         tid: 999_999,
         oid: 999_999,
-        hash: SmolStr::new_static("0xstale"),
+        hash: Some(EvmTxHash::from_bytes([0x0a; 32])),
         timestamp: UnixMillis::new(1_000_000).expect("ts"),
         side: TradeSide::Buy,
         quantity: Decimal::ONE,

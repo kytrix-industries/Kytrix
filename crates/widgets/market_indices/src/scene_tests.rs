@@ -1,8 +1,8 @@
 use ahash::AHashMap;
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
-    LocalizedLabel, MarketIndexAssetClass, MarketIndexIntradayPoint, MarketIndexIntradaySeries,
-    MarketIndexQuote,
+    FiniteF64, LocalizedLabel, MarketIndexAssetClass, MarketIndexIntradayPoint,
+    MarketIndexIntradaySeries, MarketIndexQuote,
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -24,13 +24,17 @@ use crate::{
     },
 };
 
+fn fin(v: f64) -> FiniteF64 {
+    FiniteF64::new(v).expect("finite")
+}
+
 fn make_points(start_ms: i64, prices: &[f64]) -> Vec<MarketIndexIntradayPoint> {
     prices
         .iter()
         .enumerate()
         .map(|(i, &price)| MarketIndexIntradayPoint {
             timestamp_ms: UnixMillis::new(start_ms + i as i64 * 60_000).expect("ts"),
-            price,
+            price: fin(price),
         })
         .collect()
 }
@@ -42,18 +46,18 @@ fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
     let mut intraday = IntradayBuffer::default();
     intraday.apply_series(&MarketIndexIntradaySeries {
         code: SmolStr::new_static("SPX"),
-        prev_close_price: 100.0,
+        prev_close_price: fin(100.0),
         is_previous_session: false,
         points: pts,
     });
     let q = MarketIndexQuote {
         code: SmolStr::new_static("SPX"),
-        last_price: 102.0,
-        open_price: 100.0,
-        high_price: 102.0,
-        low_price: 99.5,
-        prev_close_price: 100.0,
-        change_pct: 2.0,
+        last_price: fin(102.0),
+        open_price: fin(100.0),
+        high_price: fin(102.0),
+        low_price: fin(99.5),
+        prev_close_price: fin(100.0),
+        change_pct: fin(2.0),
         is_trading: true,
         timestamp_ms: UnixMillis::new(1_700_000_180_000).expect("ts"),
     };

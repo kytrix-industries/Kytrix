@@ -9,7 +9,7 @@ use market_model::{
     instrument::{ListingKey, QuantityKind},
     market::{ForceOrder, PositionSide},
     ports::{CatalogReader, MarketDataSource},
-    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting},
+    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting_mask},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -419,7 +419,7 @@ impl LiquidationsWidget {
         self.has_loaded_routes = !discovered.is_empty();
         self.has_catalog_entries = discovered
             .iter()
-            .any(|route| snapshot.listings_for_route(route).next().is_some());
+            .any(|route| !snapshot.listings_for_route(route).is_empty());
 
         let mut desired: AHashMap<VenueRoute, AHashSet<ListingKey>> =
             AHashMap::with_capacity(discovered.len());
@@ -521,7 +521,9 @@ impl LiquidationsWidget {
         let venues: Vec<VenueId> = if !self.config.selected_venues.is_empty() {
             self.config.selected_venues.clone()
         } else {
-            venues_supporting(CapabilityId::ForceOrder)
+            venues_supporting_mask(CapabilityId::ForceOrder)
+                .iter()
+                .collect()
         };
         if venues.len() == 1 {
             let venue = venues[0];
@@ -1817,7 +1819,9 @@ impl Widget for LiquidationsWidget {
             let candidates = if !self.config.selected_venues.is_empty() {
                 self.config.selected_venues.clone()
             } else {
-                venues_supporting(CapabilityId::ForceOrder)
+                venues_supporting_mask(CapabilityId::ForceOrder)
+                    .iter()
+                    .collect()
             };
             if let Some(venue) = candidates
                 .iter()

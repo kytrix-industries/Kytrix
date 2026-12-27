@@ -52,8 +52,8 @@ use widget_hyperliquid_wallet::{
 use crate::fixtures::{
     DEFAULT_NOW_MS, addr, btc_perp, click_exact_text, dec, find_chart_box_by_title, hype_spot,
     make_full_portfolio, make_test_audio_hub, make_wallet_harness, purr_spot, push_fast_prices,
-    right_click_at, seed_10_wallets, seed_rich_wallet, setup_hl_hub, ts, wait_until_wallets_loaded,
-    widget_mut, widget_ref,
+    right_click_at, seed_10_wallets, seed_rich_wallet, setup_hl_hub, ts, tx_hash,
+    wait_until_wallets_loaded, widget_mut, widget_ref,
 };
 
 fn find_modal_inputs(h: &WidgetHarness) -> Vec<ui::tree::NodeId> {
@@ -840,6 +840,7 @@ fn hl_cross_wallet_live_feed_and_configurable_alerts() {
     assert!(h.spy.toasts().is_empty());
     assert!(audio.recorded_cues().is_empty());
 
+    let feed_hash = tx_hash(0x00fe_ed12_3456);
     let push_fill_to = |addr_target: data_core::address::EvmAddress,
                         tid: u64,
                         is_snapshot: bool,
@@ -850,7 +851,7 @@ fn hl_cross_wallet_live_feed_and_configurable_alerts() {
             listing: btc_perp(),
             tid,
             oid: tid,
-            hash: SmolStr::new_static("0xfeed123456"),
+            hash: Some(feed_hash),
             timestamp: ts(DEFAULT_NOW_MS + tid as i64 * 100),
             side: TradeSide::Buy,
             quantity: dec(notional_qty),
@@ -883,7 +884,7 @@ fn hl_cross_wallet_live_feed_and_configurable_alerts() {
             .live_feed
             .entries()
             .iter()
-            .any(|e| e.tx_hash == "0xfeed123456")
+            .any(|e| e.tx_hash == Some(feed_hash))
     });
     assert!(h.spy.toasts().is_empty());
     assert!(audio.recorded_cues().is_empty());
@@ -1052,7 +1053,7 @@ fn hl_gap_recovery_debounce_periodic_refresh_privacy_and_waiting_reconnect() {
         listing: btc_perp(),
         tid: 77_777,
         oid: 77_777,
-        hash: SmolStr::new_static("0xdebouncetrig"),
+        hash: Some(tx_hash(77_777)),
         timestamp: ts(DEFAULT_NOW_MS + 1_000),
         side: TradeSide::Buy,
         quantity: dec(2.0),
@@ -1123,7 +1124,7 @@ fn hl_gap_recovery_debounce_periodic_refresh_privacy_and_waiting_reconnect() {
         listing: btc_perp(),
         tid: 77_778,
         oid: 77_778,
-        hash: SmolStr::new_static("0xmaskedalert"),
+        hash: Some(tx_hash(77_778)),
         timestamp: ts(DEFAULT_NOW_MS + 2_000),
         side: TradeSide::Sell,
         quantity: dec(2.0),

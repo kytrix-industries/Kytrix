@@ -1,10 +1,11 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, VecDeque},
+    fmt::{self, Write as _},
 };
 
 use ahash::{AHashMap, AHashSet};
-use data_core::time::UnixMillis;
+use data_core::{address::WalletAddress, decimal::Decimal, time::UnixMillis};
 use kytrix_model::domains::{
     WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind,
 };
@@ -101,6 +102,7 @@ impl TransferTier {
 pub struct AddressEntry {
     pub id: AddressId,
     pub key: WalletKey,
+    pub wallet_address: Option<WalletAddress>,
     pub short_display: SmolStr,
     pub search_lower: Vec<u8>,
     pub alias: Option<SmolStr>,
@@ -121,6 +123,8 @@ pub struct AddressTable {
     free_slots: Vec<u32>,
     eth_index: AHashMap<SmolStr, AddressId>,
     sol_index: AHashMap<SmolStr, AddressId>,
+    eth_typed: AHashMap<[u8; 20], AddressId>,
+    sol_typed: AHashMap<[u8; 32], AddressId>,
     active_len: usize,
 }
 
@@ -131,6 +135,8 @@ impl AddressTable {
             free_slots: Vec::new(),
             eth_index: AHashMap::with_capacity(64),
             sol_index: AHashMap::with_capacity(64),
+            eth_typed: AHashMap::with_capacity(64),
+            sol_typed: AHashMap::with_capacity(64),
             active_len: 0,
         }
     }
@@ -140,6 +146,8 @@ impl AddressTable {
         self.free_slots.clear();
         self.eth_index.clear();
         self.sol_index.clear();
+        self.eth_typed.clear();
+        self.sol_typed.clear();
         self.active_len = 0;
     }
 
@@ -192,12 +200,112 @@ impl AddressTable {
         let id = AddressId(raw_id);
         let short_display = format_short_address(canonical.address.as_str());
         let search_lower = canonical.address.as_str().to_ascii_lowercase().into_bytes();
+        let wallet_address = match canonical.chain {
+            WalletChain::Ethereum => WalletAddress::parse_evm(canonical.address.as_str()).ok(),
+            WalletChain::Solana => WalletAddress::parse_solana(canonical.address.as_str()).ok(),
+        };
         self.chain_index_mut(chain)
             .insert(canonical.address.clone(), id);
+        if let Some(wa) = wallet_address {
+            self.insert_typed(chain, wa, id);
+        }
         let slot_val = AddressSlot {
             entry: AddressEntry {
                 id,
                 key: canonical,
+                wallet_address,
+                short_display,
+                search_lower,
+                alias: None,
+                alias_lower: Vec::new(),
+                monitored: false,
+            },
+            ref_count: u32::from(add_ref),
+            pinned: false,
+        };
+        if (raw_id as usize) < self.slots.len() {
+            self.slots[raw_id as usize] = Some(slot_val);
+        } else {
+            self.slots.push(Some(slot_val));
+        }
+        self.active_len += 1;
+        (id, true)
+    }
+
+    #[inline]
+    fn get_typed(&self, chain: WalletChain, address: WalletAddress) -> Option<AddressId> {
+        match (chain, address) {
+            (WalletChain::Ethereum, WalletAddress::Evm(evm)) => {
+                self.eth_typed.get(evm.as_bytes()).copied()
+            }
+            (WalletChain::Solana, WalletAddress::Solana(sol)) => {
+                self.sol_typed.get(sol.as_bytes()).copied()
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn insert_typed(&mut self, chain: WalletChain, address: WalletAddress, id: AddressId) {
+        match (chain, address) {
+            (WalletChain::Ethereum, WalletAddress::Evm(evm)) => {
+                self.eth_typed.insert(*evm.as_bytes(), id);
+            }
+            (WalletChain::Solana, WalletAddress::Solana(sol)) => {
+                self.sol_typed.insert(*sol.as_bytes(), id);
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn remove_typed(&mut self, chain: WalletChain, address: WalletAddress) {
+        match (chain, address) {
+            (WalletChain::Ethereum, WalletAddress::Evm(evm)) => {
+                self.eth_typed.remove(evm.as_bytes());
+            }
+            (WalletChain::Solana, WalletAddress::Solana(sol)) => {
+                self.sol_typed.remove(sol.as_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    fn intern_wallet_address(
+        &mut self,
+        chain: WalletChain,
+        address: WalletAddress,
+        add_ref: bool,
+    ) -> (AddressId, bool) {
+        if let Some(id) = self.get_typed(chain, address) {
+            if add_ref && let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                slot.ref_count = slot.ref_count.saturating_add(1);
+            }
+            return (id, false);
+        }
+        let addr_str = address.to_smol_str();
+        if let Some(&id) = self.chain_index(chain).get(addr_str.as_str()) {
+            if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
+                slot.entry.wallet_address = Some(address);
+                if add_ref {
+                    slot.ref_count = slot.ref_count.saturating_add(1);
+                }
+            }
+            self.insert_typed(chain, address, id);
+            return (id, false);
+        }
+        let raw_id = self.free_slots.pop().unwrap_or(self.slots.len() as u32);
+        let id = AddressId(raw_id);
+        let short_display = format_short_address(addr_str.as_str());
+        let search_lower = wallet_address_lower_bytes(address);
+        let canonical = WalletKey::new(chain, addr_str.clone());
+        self.chain_index_mut(chain).insert(addr_str, id);
+        self.insert_typed(chain, address, id);
+        let slot_val = AddressSlot {
+            entry: AddressEntry {
+                id,
+                key: canonical,
+                wallet_address: Some(address),
                 short_display,
                 search_lower,
                 alias: None,
@@ -220,10 +328,6 @@ impl AddressTable {
         self.intern_internal(chain, raw_address, true).0
     }
 
-    fn intern_with_flag(&mut self, chain: WalletChain, raw_address: &str) -> (AddressId, bool) {
-        self.intern_internal(chain, raw_address, true)
-    }
-
     pub fn release(&mut self, id: u32) -> bool {
         if id == ADDRESS_NONE {
             return false;
@@ -240,6 +344,9 @@ impl AddressTable {
         if should_free && let Some(removed) = slot_opt.take() {
             self.chain_index_mut(removed.entry.key.chain)
                 .remove(removed.entry.key.address.as_str());
+            if let Some(wa) = removed.entry.wallet_address {
+                self.remove_typed(removed.entry.key.chain, wa);
+            }
             self.free_slots.push(id);
             self.active_len = self.active_len.saturating_sub(1);
             return true;
@@ -282,7 +389,7 @@ impl AddressTable {
             }
         }
         for sel in eth_selections {
-            let (id, _) = self.intern_internal(WalletChain::Ethereum, sel.address.as_str(), false);
+            let (id, _) = self.intern_wallet_address(WalletChain::Ethereum, sel.address, false);
             if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
                 slot.entry.monitored = true;
                 if !slot.pinned {
@@ -292,7 +399,7 @@ impl AddressTable {
             }
         }
         for sel in sol_selections {
-            let (id, _) = self.intern_internal(WalletChain::Solana, sel.address.as_str(), false);
+            let (id, _) = self.intern_wallet_address(WalletChain::Solana, sel.address, false);
             if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
                 slot.entry.monitored = true;
                 if !slot.pinned {
@@ -351,7 +458,7 @@ pub struct TokenEntry {
     pub id: TokenId,
     pub chain: WalletChain,
     pub symbol: SmolStr,
-    pub address: Option<SmolStr>,
+    pub address: Option<WalletAddress>,
     pub symbol_lower: Vec<u8>,
     pub address_lower: Vec<u8>,
 }
@@ -366,7 +473,7 @@ struct TokenSlot {
 pub struct TokenTable {
     slots: Vec<Option<TokenSlot>>,
     free_slots: Vec<u32>,
-    index: AHashMap<(WalletChain, SmolStr, Option<SmolStr>), TokenId>,
+    index: AHashMap<(WalletChain, SmolStr, Option<WalletAddress>), TokenId>,
     distinct_symbol_counts: BTreeMap<SmolStr, u32>,
     distinct_symbols_rev: u64,
     active_len: usize,
@@ -415,7 +522,7 @@ impl TokenTable {
         &mut self,
         chain: WalletChain,
         symbol: SmolStr,
-        address: Option<SmolStr>,
+        address: Option<WalletAddress>,
     ) -> (TokenId, bool) {
         let key = (chain, symbol, address);
         if let Some(&id) = self.index.get(&key) {
@@ -427,12 +534,9 @@ impl TokenTable {
         let raw_id = self.free_slots.pop().unwrap_or(self.slots.len() as u32);
         let id = TokenId(raw_id);
         let symbol = key.1.clone();
-        let address = key.2.clone();
+        let address = key.2;
         let symbol_lower = symbol.as_str().to_ascii_lowercase().into_bytes();
-        let address_lower = address
-            .as_ref()
-            .map(|a| a.as_str().to_ascii_lowercase().into_bytes())
-            .unwrap_or_default();
+        let address_lower = address.map(wallet_address_lower_bytes).unwrap_or_default();
         if !symbol.is_empty() {
             let count = self
                 .distinct_symbol_counts
@@ -468,7 +572,7 @@ impl TokenTable {
         &mut self,
         chain: WalletChain,
         symbol: SmolStr,
-        address: Option<SmolStr>,
+        address: Option<WalletAddress>,
     ) -> TokenId {
         self.intern_with_flag(chain, symbol, address).0
     }
@@ -487,7 +591,7 @@ impl TokenTable {
             let key = (
                 removed.entry.chain,
                 removed.entry.symbol.clone(),
-                removed.entry.address.clone(),
+                removed.entry.address,
             );
             self.index.remove(&key);
             if !removed.entry.symbol.is_empty()
@@ -537,7 +641,8 @@ impl TokenTable {
 pub struct ColdTransferPayload {
     pub event_id: SmolStr,
     pub tx_hash: SmolStr,
-    pub amount_str: SmolStr,
+    pub amount: Decimal,
+    pub usd_value: Option<Decimal>,
     pub amount_display: SmolStr,
     pub token_decimals: Option<u8>,
 }
@@ -1322,16 +1427,16 @@ impl WalletEngine {
                 from_address: self
                     .addresses
                     .get(meta.from_addr)
-                    .map(|a| a.key.address.clone()),
+                    .and_then(|a| a.wallet_address),
                 to_address: self
                     .addresses
                     .get(meta.to_addr)
-                    .map(|a| a.key.address.clone()),
+                    .and_then(|a| a.wallet_address),
                 token_symbol: tok.map(|t| t.symbol.clone()).unwrap_or_default(),
-                token_address: tok.and_then(|t| t.address.clone()),
+                token_address: tok.and_then(|t| t.address),
                 token_decimals: payload.token_decimals,
-                amount: payload.amount_str.clone(),
-                usd_value: meta.usd_option(),
+                amount: payload.amount,
+                usd_value: payload.usd_value,
                 asset_kind: meta.asset_kind(),
                 tx_kind: meta.tx_kind(),
                 timestamp_ms: UnixMillis::new(meta.timestamp_ms.max(0)).unwrap_or(UnixMillis::ZERO),
@@ -1452,22 +1557,18 @@ impl WalletEngine {
         let ts_ms = transfer.timestamp_ms.as_i64();
         let slot = self.free_slots.pop().expect("slab slot available");
 
-        let (from_addr, from_new) =
-            transfer
-                .from_address
-                .as_deref()
-                .map_or((ADDRESS_NONE, false), |addr| {
-                    let (addr_id, inserted) = self.addresses.intern_with_flag(transfer.chain, addr);
-                    (addr_id.0, inserted)
-                });
-        let (to_addr, to_new) =
-            transfer
-                .to_address
-                .as_deref()
-                .map_or((ADDRESS_NONE, false), |addr| {
-                    let (addr_id, inserted) = self.addresses.intern_with_flag(transfer.chain, addr);
-                    (addr_id.0, inserted)
-                });
+        let (from_addr, from_new) = transfer.from_address.map_or((ADDRESS_NONE, false), |addr| {
+            let (addr_id, inserted) =
+                self.addresses
+                    .intern_wallet_address(transfer.chain, addr, true);
+            (addr_id.0, inserted)
+        });
+        let (to_addr, to_new) = transfer.to_address.map_or((ADDRESS_NONE, false), |addr| {
+            let (addr_id, inserted) =
+                self.addresses
+                    .intern_wallet_address(transfer.chain, addr, true);
+            (addr_id.0, inserted)
+        });
         let (token_id_val, token_new) = self.tokens.intern_with_flag(
             transfer.chain,
             transfer.token_symbol,
@@ -1488,11 +1589,11 @@ impl WalletEngine {
                 .on_token_inserted(token_id, &self.tokens);
         }
 
-        let amount_f64 = parse_amount_f64(transfer.amount.as_str());
-        let usd_value = match transfer.usd_value {
-            Some(v) if v.is_finite() && v >= 0.0 => v,
-            _ => f64::NAN,
-        };
+        let amount_f64 = decimal_to_non_neg_f64(transfer.amount);
+        let usd_value = transfer
+            .usd_value
+            .and_then(decimal_to_non_neg_f64_opt)
+            .unwrap_or(f64::NAN);
         let is_dust = is_dust_transfer(amount_f64, usd_value);
         let usd_bucket = MinUsdFilter::bucket_for_usd(usd_value);
         let tier = TransferTier::from_usd(usd_value, self.large_usd, self.whale_usd);
@@ -1511,12 +1612,13 @@ impl WalletEngine {
             slot,
         );
 
-        let amount_display = format_amount_display(transfer.amount.as_str(), amount_f64);
+        let amount_display = format_decimal_amount(transfer.amount, amount_f64);
         let dedup_key = (transfer.chain, transfer.event_id.clone());
         self.payloads[slot as usize] = Some(ColdTransferPayload {
             event_id: transfer.event_id,
             tx_hash: transfer.tx_hash,
-            amount_str: transfer.amount,
+            amount: transfer.amount,
+            usd_value: transfer.usd_value,
             amount_display,
             token_decimals: transfer.token_decimals,
         });
@@ -1823,6 +1925,181 @@ pub fn parse_amount_f64(raw: &str) -> f64 {
     } else {
         0.0
     }
+}
+
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+const POW10_U64: [u64; 19] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+];
+
+#[inline]
+fn decimal_to_non_neg_f64_opt(value: Decimal) -> Option<f64> {
+    if value.is_sign_negative() {
+        return None;
+    }
+    let mant = value.mantissa();
+    let scale = value.scale() as usize;
+    if mant <= (1i128 << 53) && scale < POW10_F64.len() {
+        let raw = (mant as u64) as f64;
+        let v = if scale == 0 {
+            raw
+        } else {
+            raw / POW10_F64[scale]
+        };
+        return (v.is_finite() && v >= 0.0).then_some(v);
+    }
+    decimal_to_non_neg_f64_slow(value)
+}
+
+#[cold]
+#[inline(never)]
+fn decimal_to_non_neg_f64_slow(value: Decimal) -> Option<f64> {
+    f64::try_from(value)
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+#[inline]
+fn decimal_to_non_neg_f64(value: Decimal) -> f64 {
+    decimal_to_non_neg_f64_opt(value).unwrap_or(0.0)
+}
+
+fn wallet_address_lower_bytes(addr: WalletAddress) -> Vec<u8> {
+    match addr {
+        WalletAddress::Evm(evm) => evm.encode_hex_buf().to_vec(),
+        WalletAddress::Solana(sol) => {
+            let (buf, len) = sol.encode_base58_buf();
+            buf[..len].iter().map(|b| b.to_ascii_lowercase()).collect()
+        }
+    }
+}
+
+struct StackAsciiBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackAsciiBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> fmt::Write for StackAsciiBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let take = bytes.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+#[inline]
+fn write_u64_ascii(buf: &mut [u8; 32], mut n: u64) -> usize {
+    if n == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    while n > 0 {
+        pos -= 1;
+        tmp[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let len = tmp.len() - pos;
+    buf[..len].copy_from_slice(&tmp[pos..]);
+    len
+}
+
+#[inline]
+fn format_decimal_amount(amount: Decimal, amount_f64: f64) -> SmolStr {
+    if amount_f64.is_finite() && amount_f64 >= 1_000_000.0 {
+        return crate::format::format_compact_number(amount_f64);
+    }
+    if !amount.is_sign_negative() {
+        let mant = amount.mantissa();
+        let scale = amount.scale() as usize;
+        if mant >= 0 && mant <= u64::MAX as i128 && scale < POW10_U64.len() {
+            let mant_u64 = mant as u64;
+            let div = POW10_U64[scale];
+            let int_part = mant_u64 / div;
+            let frac_raw = mant_u64 % div;
+            let max_frac = if int_part >= 1_000 {
+                2
+            } else if int_part != 0 {
+                4
+            } else {
+                6
+            };
+            let mut kept_digits = scale.min(max_frac);
+            let mut frac = if scale > kept_digits {
+                frac_raw / POW10_U64[scale - kept_digits]
+            } else {
+                frac_raw
+            };
+            while frac > 0 && frac.is_multiple_of(10) {
+                frac /= 10;
+                kept_digits -= 1;
+            }
+            let mut buf = [0u8; 32];
+            let mut len = write_u64_ascii(&mut buf, int_part);
+            if frac > 0 {
+                buf[len] = b'.';
+                len += 1;
+                let start = len;
+                len += kept_digits;
+                let mut rem = frac;
+                let mut pos = len;
+                while pos > start {
+                    pos -= 1;
+                    buf[pos] = b'0' + (rem % 10) as u8;
+                    rem /= 10;
+                }
+            }
+            return SmolStr::new(std::str::from_utf8(&buf[..len]).unwrap_or("0"));
+        }
+    }
+    format_decimal_amount_slow(amount, amount_f64)
+}
+
+#[cold]
+#[inline(never)]
+fn format_decimal_amount_slow(amount: Decimal, amount_f64: f64) -> SmolStr {
+    let mut buf = StackAsciiBuf::<64>::new();
+    let _ = write!(&mut buf, "{amount}");
+    format_amount_display(buf.as_str(), amount_f64)
 }
 
 fn compare_meta_desc(a: &TransferMeta, b: &TransferMeta) -> Ordering {

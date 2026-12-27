@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::download::LocalTranslationStatus;
+use data_core::translation::LocalTranslationStatus;
 use i18n::locale::Locale;
 use kytrix_model::domains::NewsKind;
 use smol_str::{SmolStr, format_smolstr};
@@ -636,6 +636,13 @@ fn gate2_regressions_long_body_clamp_warm_and_account_bleed() {
             .expect("add blank ws")
     };
     h.pump_until_idle(40);
+    h.pump_until(Duration::from_secs(3), |_| {
+        hub.state
+            .read()
+            .news_producers
+            .iter()
+            .all(|p| p.is_closed())
+    });
     {
         let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         assert!(
@@ -644,7 +651,7 @@ fn gate2_regressions_long_body_clamp_warm_and_account_bleed() {
         );
     }
     h.primary_pane = h.manager.stage().pane_ids()[0].clone();
-    wait_for_subscription(&mut h, &hub, 2);
+    wait_for_subscription(&mut h, &hub, 1);
     assert!(widget_ref(&h).engine().items.is_empty());
 
     let long_body = "Central bank policy divergence deepens across G10 sovereign yield curves as quantitative tightening liquidity absorption meets fiscal issuance expansion. ".repeat(4)

@@ -1236,7 +1236,7 @@ fn alert_scope_lead_on_release_mute_and_same_minute_batch() {
 
     let mut released = base_events;
     for ev in &mut released[1..6] {
-        ev.actual = Some(metric("220K", Some(220.0), Some("K")));
+        crate::fixtures::set_event_actual(ev, Some(metric("220K", Some(220.0), Some("K"))));
     }
     push_live_snapshot(
         &hub,
@@ -1703,7 +1703,7 @@ fn two_loaded_snapshots_in_one_tick_preserve_all_release_alerts() {
     h.spy.clear_toasts();
     sound.clear_recorded_cues();
 
-    events[0].actual = Some(metric("3.5%", Some(3.5), Some("%")));
+    crate::fixtures::set_event_actual(&mut events[0], Some(metric("3.5%", Some(3.5), Some("%"))));
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {
@@ -1713,7 +1713,7 @@ fn two_loaded_snapshots_in_one_tick_preserve_all_release_alerts() {
             updated_at_ms: ts(now.as_i64() + 1_000),
         },
     );
-    events[1].actual = Some(metric("2.8%", Some(2.8), Some("%")));
+    crate::fixtures::set_event_actual(&mut events[1], Some(metric("2.8%", Some(2.8), Some("%"))));
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {
@@ -1821,7 +1821,10 @@ fn live_push_during_history_after_ttl_expiry_does_not_refetch_or_reset_scroll() 
     assert!(scroll_before > 50.0);
 
     clock.advance_ms(305_000);
-    live_events[0].actual = Some(metric("3.9%", Some(3.9), Some("%")));
+    crate::fixtures::set_event_actual(
+        &mut live_events[0],
+        Some(metric("3.9%", Some(3.9), Some("%"))),
+    );
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {
@@ -1896,7 +1899,7 @@ fn closed_inspector_does_not_refetch_detail_on_live_print() {
     h.pump_until_idle(40);
     assert!(!widget_ref(&h).docked_inspector_open());
 
-    events[0].actual = Some(metric("2.9%", Some(2.9), Some("%")));
+    crate::fixtures::set_event_actual(&mut events[0], Some(metric("2.9%", Some(2.9), Some("%"))));
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {
@@ -1959,7 +1962,7 @@ fn alert_scope_all_matched_respects_pinned_only_filter() {
     h.spy.clear_toasts();
     sound.clear_recorded_cues();
 
-    events[0].actual = Some(metric("3.5%", Some(3.5), Some("%")));
+    crate::fixtures::set_event_actual(&mut events[0], Some(metric("3.5%", Some(3.5), Some("%"))));
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {
@@ -1974,7 +1977,7 @@ fn alert_scope_all_matched_respects_pinned_only_filter() {
             .engine()
             .live_store
             .get_by_id("ev_unpinned")
-            .and_then(|e| e.raw.actual.as_ref())
+            .and_then(|e| e.raw.actual())
             .is_some()
     });
     h.pump_frames(6, 16.6);
@@ -2917,7 +2920,7 @@ fn next_up_order_transparent_bg_and_bottom_separator() {
     );
     assert_eq!(h.window().text(prefix), Some("Next major"));
 
-    events[0].actual = Some(metric("3.4%", Some(3.4), Some("%")));
+    crate::fixtures::set_event_actual(&mut events[0], Some(metric("3.4%", Some(3.4), Some("%"))));
     push_live_snapshot(
         &hub,
         EconomicCalendarSnapshot {

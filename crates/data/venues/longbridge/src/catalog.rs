@@ -40,7 +40,7 @@ pub(crate) const fn us_capabilities() -> CapabilitySet {
 }
 
 pub fn parse_nasdaq_listed(text: &str) -> Vec<SymDirEntry> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(text.len() / 80);
     let mut lines = text.lines();
     let _ = lines.next();
     for line in lines {
@@ -48,18 +48,26 @@ pub fn parse_nasdaq_listed(text: &str) -> Vec<SymDirEntry> {
         if trimmed.is_empty() || trimmed.starts_with("File Creation Time") {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('|').collect();
-        if cols.len() < 7 {
-            continue;
-        }
-        if cols[3].trim() == "Y" {
-            continue;
-        }
-        let Some(code) = normalize_ticker_code(cols[0]) else {
+        let mut cols = trimmed.split('|');
+        let (Some(raw_sym), Some(raw_name), Some(_), Some(test_issue), Some(_), Some(_), Some(etf)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
             continue;
         };
-        let name = SmolStr::new(cols[1].trim());
-        let is_etf = cols[6].trim() == "Y";
+        if test_issue.trim() == "Y" {
+            continue;
+        }
+        let Some(code) = normalize_ticker_code(raw_sym) else {
+            continue;
+        };
+        let name = SmolStr::new(raw_name.trim());
+        let is_etf = etf.trim() == "Y";
         entries.push(SymDirEntry {
             code,
             name,
@@ -71,7 +79,7 @@ pub fn parse_nasdaq_listed(text: &str) -> Vec<SymDirEntry> {
 }
 
 pub fn parse_other_listed(text: &str) -> Vec<SymDirEntry> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(text.len() / 80);
     let mut lines = text.lines();
     let _ = lines.next();
     for line in lines {
@@ -79,21 +87,38 @@ pub fn parse_other_listed(text: &str) -> Vec<SymDirEntry> {
         if trimmed.is_empty() || trimmed.starts_with("File Creation Time") {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split('|').collect();
-        if cols.len() < 7 {
-            continue;
-        }
-        if cols[6].trim() == "Y" {
-            continue;
-        }
-        let Some(mic) = other_exchange_mic(cols[2].trim()) else {
+        let mut cols = trimmed.split('|');
+        let (
+            Some(raw_sym),
+            Some(raw_name),
+            Some(exchange),
+            Some(_),
+            Some(etf),
+            Some(_),
+            Some(test_issue),
+        ) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        )
+        else {
             continue;
         };
-        let Some(code) = normalize_ticker_code(cols[0]) else {
+        if test_issue.trim() == "Y" {
+            continue;
+        }
+        let Some(mic) = other_exchange_mic(exchange.trim()) else {
             continue;
         };
-        let name = SmolStr::new(cols[1].trim());
-        let is_etf = cols[4].trim() == "Y";
+        let Some(code) = normalize_ticker_code(raw_sym) else {
+            continue;
+        };
+        let name = SmolStr::new(raw_name.trim());
+        let is_etf = etf.trim() == "Y";
         entries.push(SymDirEntry {
             code,
             name,
@@ -116,11 +141,12 @@ fn other_exchange_mic(exchange: &str) -> Option<&'static str> {
     }
 }
 
-async fn fetch_symdir_text(
+async fn fetch_symdir_entries(
     ctx: &VenueContext,
     raw_url: &str,
+    parse: fn(&str) -> Vec<SymDirEntry>,
     cancel: &CancellationToken,
-) -> Result<String, MarketError> {
+) -> Result<Vec<SymDirEntry>, MarketError> {
     let url = Url::parse(raw_url).map_err(|_| MarketError::InvalidRequest {
         reason: SmolStr::new_static("invalid symdir url"),
     })?;
@@ -157,9 +183,10 @@ async fn fetch_symdir_text(
         .await
         .map_err(map_transport_error)?;
 
-    String::from_utf8(bytes.to_vec()).map_err(|_| MarketError::Protocol {
+    let text = std::str::from_utf8(&bytes).map_err(|_| MarketError::Protocol {
         reason: SmolStr::new_static("symdir response is not valid utf-8"),
-    })
+    })?;
+    Ok(parse(text))
 }
 
 pub(crate) async fn fetch_us_catalog(
@@ -167,13 +194,20 @@ pub(crate) async fn fetch_us_catalog(
     endpoints: &LongbridgeEndpoints,
     cancel: &CancellationToken,
 ) -> Result<LoadedCatalog, MarketError> {
-    let (nasdaq_text, other_text) = tokio::try_join!(
-        fetch_symdir_text(ctx, endpoints.nasdaq_listed_url.as_str(), cancel),
-        fetch_symdir_text(ctx, endpoints.other_listed_url.as_str(), cancel),
+    let (nasdaq, other) = tokio::try_join!(
+        fetch_symdir_entries(
+            ctx,
+            endpoints.nasdaq_listed_url.as_str(),
+            parse_nasdaq_listed,
+            cancel
+        ),
+        fetch_symdir_entries(
+            ctx,
+            endpoints.other_listed_url.as_str(),
+            parse_other_listed,
+            cancel
+        ),
     )?;
-
-    let nasdaq = parse_nasdaq_listed(&nasdaq_text);
-    let other = parse_other_listed(&other_text);
 
     let route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
     let caps = us_capabilities();
@@ -182,29 +216,31 @@ pub(crate) async fn fetch_us_catalog(
     let mut listings = Vec::with_capacity(total);
 
     for entry in nasdaq.into_iter().chain(other) {
-        if !seen.insert(entry.code.clone()) {
+        if seen.contains(entry.code.as_str()) {
             continue;
         }
+        let native_symbol = format_smolstr!("{}.US", entry.code);
+        seen.insert(entry.code.clone());
         let instrument = Instrument::Spot {
-            base: entry.code.clone(),
+            base: entry.code,
             quote: SmolStr::new_static("USD"),
             disambiguator: None,
         };
         let key = instrument.listing_key(route.clone());
         let description = (!entry.name.is_empty()).then_some(entry.name);
-        let native_symbol = format_smolstr!("{}.US", entry.code);
-        listings.push(ListingInfo {
-            key,
-            instrument,
-            status: ListingStatus::Trading,
-            description,
-            native_symbol,
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::ONE,
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+        listings.push(
+            ListingInfo::new(
+                key,
+                instrument,
+                native_symbol,
+                Decimal::new(1, 2),
+                Decimal::ONE,
+                QuantityKind::BaseUnits,
+                caps,
+            )
+            .with_status(ListingStatus::Trading)
+            .with_description(description),
+        );
     }
 
     Ok(LoadedCatalog {

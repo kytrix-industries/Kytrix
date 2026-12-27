@@ -136,8 +136,8 @@ pub fn resolve_listing_meta(
         QuantityKind::OutcomeShares => QuantityUnitLabel::OutcomeTokens,
     };
     Ok(ListingMeta {
-        price_tick: listing.price_tick,
-        qty_step: listing.qty_step,
+        price_tick: listing.price_tick(),
+        qty_step: listing.qty_step(),
         base_unit,
         quote_label: SmolStr::new(listing.quote()),
     })
@@ -150,7 +150,7 @@ fn classify_market_error(error: MarketError, listing: &ListingKey) -> Statistics
             scope: SmolStr::new(listing.route.scope.as_str()),
         },
         MarketError::ListingNotFound(_) => StatisticsError::UnsupportedInstrument,
-        MarketError::UnsupportedCapability { .. } => StatisticsError::UnsupportedCapability,
+        MarketError::UnsupportedCapability(_) => StatisticsError::UnsupportedCapability,
         MarketError::Timeout => StatisticsError::Timeout {
             seconds: ATTEMPT_TIMEOUT.as_secs(),
         },

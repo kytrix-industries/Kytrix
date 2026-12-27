@@ -1,26 +1,56 @@
-use std::io::Read;
+use std::{borrow::Cow, fmt, io::Read};
 
-use ahash::AHashMap;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use data_core::{
+    address::EvmTxHash,
     decimal::{Decimal, parse_decimal},
     time::UnixMillis,
 };
 use flate2::read::DeflateDecoder;
-use market_model::{error::MarketError, market::TradeSide};
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use market_model::{
+    error::MarketError,
+    market::TradeSide,
+    prediction::{PredictionLegRef, PredictionPricePoint, PredictionSeries},
+};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::value::RawValue;
 use smol_str::SmolStr;
+
+const MAX_RETAINED_SCRATCH_CAP: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) struct WireDecimal(pub Decimal);
 
+struct WireDecimalVisitor;
+
+impl Visitor<'_> for WireDecimalVisitor {
+    type Value = WireDecimal;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a hyperliquid decimal string")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        parse_decimal(value)
+            .map(WireDecimal)
+            .ok_or_else(|| E::custom("invalid hyperliquid decimal"))
+    }
+}
+
 impl<'de> Deserialize<'de> for WireDecimal {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = SmolStr::deserialize(deserializer)?;
-        parse_decimal(raw.as_str())
-            .map(Self)
-            .ok_or_else(|| serde::de::Error::custom("invalid hyperliquid decimal"))
+        deserializer.deserialize_str(WireDecimalVisitor)
     }
+}
+
+pub(crate) fn parse_opt_tx_hash(raw: &str) -> Option<EvmTxHash> {
+    if raw.is_empty() {
+        return None;
+    }
+    EvmTxHash::parse_case_insensitive(raw).ok()
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -640,9 +670,23 @@ pub(crate) struct WsChannelHeader {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct WsEnvelope<T> {
+struct WsEnvelope<T> {
     #[serde(rename = "data")]
-    pub data: T,
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct WsEnvelopeRaw<'a> {
+    #[serde(borrow, rename = "channel")]
+    channel: Cow<'a, str>,
+    #[serde(borrow, rename = "data")]
+    data: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct WsEnvelopeBorrowedStr<'a> {
+    #[serde(borrow, rename = "data")]
+    data: Cow<'a, str>,
 }
 
 fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
@@ -654,6 +698,52 @@ fn skip_json_ws(bytes: &[u8], mut idx: usize) -> usize {
         }
     }
     idx
+}
+
+fn parse_simple_json_string(text: &str, idx: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if *bytes.get(idx)? != b'"' {
+        return None;
+    }
+    let start = idx + 1;
+    let mut end = start;
+    while let Some(&b) = bytes.get(end) {
+        if b == b'"' {
+            return Some((text.get(start..end)?, end + 1));
+        }
+        if b == b'\\' || b < 0x20 {
+            return None;
+        }
+        end += 1;
+    }
+    None
+}
+
+fn skip_simple_json_primitive(bytes: &[u8], mut idx: usize) -> Option<usize> {
+    let &first = bytes.get(idx)?;
+    if first == b'"' {
+        idx += 1;
+        while let Some(&b) = bytes.get(idx) {
+            if b == b'"' {
+                return Some(idx + 1);
+            }
+            if b == b'\\' || b < 0x20 {
+                return None;
+            }
+            idx += 1;
+        }
+        return None;
+    }
+    if matches!(first, b'{' | b'[') {
+        return None;
+    }
+    while let Some(&b) = bytes.get(idx) {
+        if matches!(b, b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r') {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
 }
 
 pub(crate) fn extract_ws_channel(text: &str) -> Option<&str> {
@@ -672,23 +762,70 @@ pub(crate) fn extract_ws_channel(text: &str) -> Option<&str> {
         return None;
     }
     i = skip_json_ws(bytes, i + 1);
-    if *bytes.get(i)? != b'"' {
+    let (channel, end_quote) = parse_simple_json_string(text, i)?;
+    let after = skip_json_ws(bytes, end_quote);
+    match bytes.get(after) {
+        Some(b',' | b'}') => Some(channel),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_ws_data_str_field<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if *bytes.get(i)? != b'{' {
         return None;
     }
-    let start = i + 1;
-    let mut end = start;
-    while let Some(&b) = bytes.get(end) {
-        if b == b'"' {
-            let after = skip_json_ws(bytes, end + 1);
-            return match bytes.get(after) {
-                Some(b',' | b'}') => text.get(start..end),
-                _ => None,
-            };
-        }
-        if b == b'\\' || b < 0x20 {
+    i = skip_json_ws(bytes, i + 1);
+    let (k1, next) = parse_simple_json_string(text, i)?;
+    if k1 != "channel" {
+        return None;
+    }
+    i = skip_json_ws(bytes, next);
+    if *bytes.get(i)? != b':' {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    let (_, after_ch) = parse_simple_json_string(text, i)?;
+    i = skip_json_ws(bytes, after_ch);
+    if *bytes.get(i)? != b',' {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    let (k2, after_k2) = parse_simple_json_string(text, i)?;
+    if k2 != "data" {
+        return None;
+    }
+    i = skip_json_ws(bytes, after_k2);
+    if *bytes.get(i)? != b':' {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    if *bytes.get(i)? != b'{' {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    while let Some(&b) = bytes.get(i) {
+        if b == b'}' {
             return None;
         }
-        end += 1;
+        let (key, after_key) = parse_simple_json_string(text, i)?;
+        i = skip_json_ws(bytes, after_key);
+        if *bytes.get(i)? != b':' {
+            return None;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        if key == field {
+            let (val, _) = parse_simple_json_string(text, i)?;
+            return Some(val);
+        }
+        i = skip_simple_json_primitive(bytes, i)?;
+        i = skip_json_ws(bytes, i);
+        match bytes.get(i) {
+            Some(b',') => i = skip_json_ws(bytes, i + 1),
+            Some(b'}') => return None,
+            _ => return None,
+        }
     }
     None
 }
@@ -701,14 +838,110 @@ pub(crate) fn matches_ws_channel(text: &str, expected: &[&str]) -> bool {
         .is_ok_and(|hdr| expected.contains(&hdr.channel.as_str()))
 }
 
-pub(crate) fn decode_ws_channel<T: DeserializeOwned>(text: &str, expected: &[&str]) -> Option<T> {
+pub(crate) fn ws_filter_channel_and_coin(
+    text: &str,
+    expected: &[&str],
+    field: &str,
+    target_coin: &str,
+) -> bool {
     if !matches_ws_channel(text, expected) {
+        return false;
+    }
+    if let Some(val) = extract_ws_data_str_field(text, field) {
+        return val == target_coin;
+    }
+    if target_coin.is_empty() || text.contains("\\u") {
+        return true;
+    }
+    text.contains(target_coin)
+}
+
+fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|win| win.eq_ignore_ascii_case(needle))
+}
+
+pub(crate) fn ws_filter_channel_and_user(
+    text: &str,
+    expected: &[&str],
+    expected_user_hex: &str,
+    user_optional: bool,
+) -> bool {
+    if !matches_ws_channel(text, expected) {
+        return false;
+    }
+    if let Some(val) = extract_ws_data_str_field(text, "user") {
+        return val.eq_ignore_ascii_case(expected_user_hex);
+    }
+    if user_optional || text.contains("\\u") {
+        return true;
+    }
+    contains_ascii_icase(text.as_bytes(), expected_user_hex.as_bytes())
+}
+
+pub(crate) fn ws_filter_open_orders(
+    text: &str,
+    expected_user_hex: &str,
+    expected_dex: Option<&str>,
+) -> bool {
+    if !matches_ws_channel(text, &["openOrders"]) {
+        return false;
+    }
+    if let Some(val) = extract_ws_data_str_field(text, "user")
+        && !val.eq_ignore_ascii_case(expected_user_hex)
+    {
+        return false;
+    }
+    if let Some(dex_val) = extract_ws_data_str_field(text, "dex") {
+        let frame_dex = (!dex_val.is_empty()).then_some(dex_val);
+        return frame_dex == expected_dex;
+    }
+    if let Some(dex) = expected_dex
+        && !text.contains("\\u")
+        && !text.contains(dex)
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn decode_ws_channel<T: DeserializeOwned>(text: &str, expected: &[&str]) -> Option<T> {
+    if let Some(channel) = extract_ws_channel(text) {
+        if !expected.contains(&channel) {
+            return None;
+        }
+        return serde_json::from_str::<WsEnvelope<T>>(text)
+            .ok()
+            .map(|env| env.data);
+    }
+    let raw = serde_json::from_str::<WsEnvelopeRaw<'_>>(text).ok()?;
+    if !expected.contains(&raw.channel.as_ref()) {
         return None;
     }
-    match serde_json::from_str::<WsEnvelope<T>>(text) {
-        Ok(env) => Some(env.data),
-        Err(_) => None,
+    let data = raw.data?;
+    serde_json::from_str::<T>(data.get()).ok()
+}
+
+pub(crate) fn decode_ws_channel_borrowed_str<'a>(
+    text: &'a str,
+    expected: &[&str],
+) -> Option<Cow<'a, str>> {
+    if let Some(channel) = extract_ws_channel(text) {
+        if !expected.contains(&channel) {
+            return None;
+        }
+        return serde_json::from_str::<WsEnvelopeBorrowedStr<'a>>(text)
+            .ok()
+            .map(|env| env.data);
     }
+    let raw = serde_json::from_str::<WsEnvelopeRaw<'a>>(text).ok()?;
+    if !expected.contains(&raw.channel.as_ref()) {
+        return None;
+    }
+    let data = raw.data?;
+    serde_json::from_str::<Cow<'a, str>>(data.get()).ok()
 }
 
 #[derive(Deserialize)]
@@ -719,10 +952,150 @@ pub(crate) struct WsActiveAssetCtxData {
     pub ctx: WireAssetCtx,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct WsAllMidsData {
-    #[serde(rename = "mids")]
-    pub mids: AHashMap<SmolStr, SmolStr>,
+pub(crate) fn decode_ws_all_mids_for_targets(
+    text: &str,
+    targets: &[(SmolStr, PredictionLegRef)],
+    ts: UnixMillis,
+) -> Option<Vec<PredictionSeries>> {
+    if let Some(channel) = extract_ws_channel(text) {
+        if channel != "allMids" {
+            return None;
+        }
+        let mut de = serde_json::Deserializer::from_str(text);
+        let seed = AllMidsEnvelopeSeed { targets, ts };
+        return seed.deserialize(&mut de).ok().flatten();
+    }
+    let raw = serde_json::from_str::<WsEnvelopeRaw<'_>>(text).ok()?;
+    if raw.channel.as_ref() != "allMids" {
+        return None;
+    }
+    let data = raw.data?;
+    let mut de = serde_json::Deserializer::from_str(data.get());
+    let seed = AllMidsDataSeed { targets, ts };
+    seed.deserialize(&mut de).ok()
+}
+
+struct AllMidsEnvelopeSeed<'a> {
+    targets: &'a [(SmolStr, PredictionLegRef)],
+    ts: UnixMillis,
+}
+
+impl<'de> DeserializeSeed<'de> for AllMidsEnvelopeSeed<'_> {
+    type Value = Option<Vec<PredictionSeries>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for AllMidsEnvelopeSeed<'_> {
+    type Value = Option<Vec<PredictionSeries>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("allMids websocket envelope")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = None;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == "data" {
+                out = Some(map.next_value_seed(AllMidsDataSeed {
+                    targets: self.targets,
+                    ts: self.ts,
+                })?);
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct AllMidsDataSeed<'a> {
+    targets: &'a [(SmolStr, PredictionLegRef)],
+    ts: UnixMillis,
+}
+
+impl<'de> DeserializeSeed<'de> for AllMidsDataSeed<'_> {
+    type Value = Vec<PredictionSeries>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for AllMidsDataSeed<'_> {
+    type Value = Vec<PredictionSeries>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("allMids data object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == "mids" {
+                map.next_value_seed(AllMidsMapSeed {
+                    targets: self.targets,
+                    ts: self.ts,
+                    out: &mut out,
+                })?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct AllMidsMapSeed<'a> {
+    targets: &'a [(SmolStr, PredictionLegRef)],
+    ts: UnixMillis,
+    out: &'a mut Vec<PredictionSeries>,
+}
+
+impl<'de> DeserializeSeed<'de> for AllMidsMapSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for AllMidsMapSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("allMids coin map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while let Some(coin) = map.next_key::<Cow<'de, str>>()? {
+            let matched = self
+                .targets
+                .iter()
+                .any(|(c, _)| c.as_str() == coin.as_ref());
+            if matched {
+                let raw_px = map.next_value::<Cow<'de, str>>()?;
+                if let Some(probability) = parse_decimal(raw_px.as_ref()) {
+                    for (c, leg) in self.targets {
+                        if c.as_str() == coin.as_ref() {
+                            self.out.push(PredictionSeries {
+                                leg: leg.clone(),
+                                points: vec![PredictionPricePoint {
+                                    timestamp: self.ts,
+                                    probability,
+                                }],
+                            });
+                        }
+                    }
+                }
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -775,24 +1148,75 @@ pub(crate) struct WsOpenOrdersData {
     pub orders: Vec<WireOpenOrder>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 pub(crate) enum WireWsFundingItem {
     Nested(WireFundingLedgerEntry),
     Flat {
-        #[serde(rename = "time")]
         time: UnixMillis,
-        #[serde(default, rename = "hash")]
         hash: SmolStr,
-        #[serde(rename = "coin")]
         coin: SmolStr,
-        #[serde(rename = "usdc")]
         usdc: WireDecimal,
-        #[serde(rename = "szi")]
         szi: WireDecimal,
-        #[serde(rename = "fundingRate")]
         funding_rate: WireDecimal,
     },
+}
+
+struct WireWsFundingItemVisitor;
+
+impl<'de> Visitor<'de> for WireWsFundingItemVisitor {
+    type Value = WireWsFundingItem;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a nested or flat hyperliquid funding item")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut time: Option<UnixMillis> = None;
+        let mut hash: Option<SmolStr> = None;
+        let mut delta: Option<WireFundingDelta> = None;
+        let mut coin: Option<SmolStr> = None;
+        let mut usdc: Option<WireDecimal> = None;
+        let mut szi: Option<WireDecimal> = None;
+        let mut funding_rate: Option<WireDecimal> = None;
+
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "time" => time = Some(map.next_value()?),
+                "hash" => hash = Some(map.next_value()?),
+                "delta" => delta = Some(map.next_value()?),
+                "coin" => coin = Some(map.next_value()?),
+                "usdc" => usdc = Some(map.next_value()?),
+                "szi" => szi = Some(map.next_value()?),
+                "fundingRate" => funding_rate = Some(map.next_value()?),
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        let time = time.ok_or_else(|| de::Error::missing_field("time"))?;
+        let hash = hash.unwrap_or_default();
+        if let Some(delta) = delta {
+            return Ok(WireWsFundingItem::Nested(WireFundingLedgerEntry {
+                time,
+                hash,
+                delta,
+            }));
+        }
+        Ok(WireWsFundingItem::Flat {
+            time,
+            hash,
+            coin: coin.ok_or_else(|| de::Error::missing_field("coin"))?,
+            usdc: usdc.ok_or_else(|| de::Error::missing_field("usdc"))?,
+            szi: szi.ok_or_else(|| de::Error::missing_field("szi"))?,
+            funding_rate: funding_rate.ok_or_else(|| de::Error::missing_field("fundingRate"))?,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for WireWsFundingItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(WireWsFundingItemVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -815,20 +1239,47 @@ pub(crate) struct WsUserTwapSliceFillsData {
     pub twap_slice_fills: Vec<WireTwapSliceFill>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum PatchField {
     #[default]
     Absent,
-    Value(Option<SmolStr>),
+    Null,
+    Value(Decimal),
+    Invalid,
+}
+
+struct PatchFieldVisitor;
+
+impl<'de> Visitor<'de> for PatchFieldVisitor {
+    type Value = PatchField;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a decimal string or null")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(PatchField::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(match parse_decimal(value) {
+            Some(dec) => PatchField::Value(dec),
+            None => PatchField::Invalid,
+        })
+    }
 }
 
 fn deserialize_patch_field<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<PatchField, D::Error> {
-    Option::<SmolStr>::deserialize(deserializer).map(PatchField::Value)
+    deserializer.deserialize_option(PatchFieldVisitor)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 pub(crate) struct WireFastAssetCtxPatch {
     #[serde(
         default,
@@ -844,30 +1295,98 @@ pub(crate) struct WireFastAssetCtxPatch {
     pub mid_px: PatchField,
 }
 
-pub(crate) fn decode_fast_asset_ctxs(
-    encoded: &str,
-    max_bytes: usize,
-) -> Result<AHashMap<SmolStr, WireFastAssetCtxPatch>, MarketError> {
-    let compressed = STANDARD
-        .decode(encoded.as_bytes())
+#[derive(Default)]
+pub(crate) struct FastAssetCtxDecoder {
+    compressed_buf: Vec<u8>,
+    inflate_buf: Vec<u8>,
+}
+
+impl FastAssetCtxDecoder {
+    pub(crate) fn decode_each<F>(
+        &mut self,
+        encoded: &str,
+        max_bytes: usize,
+        mut on_entry: F,
+    ) -> Result<(), MarketError>
+    where
+        F: FnMut(&str, WireFastAssetCtxPatch),
+    {
+        self.compressed_buf.clear();
+        STANDARD
+            .decode_vec(encoded.as_bytes(), &mut self.compressed_buf)
+            .map_err(|_| MarketError::Protocol {
+                reason: SmolStr::new_static("invalid fastAssetCtxs base64"),
+            })?;
+        self.inflate_buf.clear();
+        let mut decoder = DeflateDecoder::new(self.compressed_buf.as_slice());
+        decoder
+            .by_ref()
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut self.inflate_buf)
+            .map_err(|_| MarketError::Protocol {
+                reason: SmolStr::new_static("invalid fastAssetCtxs deflate stream"),
+            })?;
+        if self.inflate_buf.len() > max_bytes {
+            self.shrink_oversized();
+            return Err(MarketError::Protocol {
+                reason: SmolStr::new_static("fastAssetCtxs payload exceeds size limit"),
+            });
+        }
+        let mut de = serde_json::Deserializer::from_slice(&self.inflate_buf);
+        let res = FastAssetCtxMapSeed {
+            on_entry: &mut on_entry,
+        }
+        .deserialize(&mut de)
+        .and_then(|()| de.end())
         .map_err(|_| MarketError::Protocol {
-            reason: SmolStr::new_static("invalid fastAssetCtxs base64"),
-        })?;
-    let mut decoder = DeflateDecoder::new(compressed.as_slice());
-    let mut raw = Vec::new();
-    decoder
-        .by_ref()
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| MarketError::Protocol {
-            reason: SmolStr::new_static("invalid fastAssetCtxs deflate stream"),
-        })?;
-    if raw.len() > max_bytes {
-        return Err(MarketError::Protocol {
-            reason: SmolStr::new_static("fastAssetCtxs payload exceeds size limit"),
+            reason: SmolStr::new_static("invalid fastAssetCtxs json"),
         });
+        self.shrink_oversized();
+        res
     }
-    serde_json::from_slice(&raw).map_err(|_| MarketError::Protocol {
-        reason: SmolStr::new_static("invalid fastAssetCtxs json"),
-    })
+
+    fn shrink_oversized(&mut self) {
+        if self.compressed_buf.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            self.compressed_buf.clear();
+            self.compressed_buf.shrink_to(MAX_RETAINED_SCRATCH_CAP);
+        }
+        if self.inflate_buf.capacity() > MAX_RETAINED_SCRATCH_CAP {
+            self.inflate_buf.clear();
+            self.inflate_buf.shrink_to(MAX_RETAINED_SCRATCH_CAP);
+        }
+    }
+}
+
+struct FastAssetCtxMapSeed<'a, F> {
+    on_entry: &'a mut F,
+}
+
+impl<'de, F> DeserializeSeed<'de> for FastAssetCtxMapSeed<'_, F>
+where
+    F: FnMut(&str, WireFastAssetCtxPatch),
+{
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de, F> Visitor<'de> for FastAssetCtxMapSeed<'_, F>
+where
+    F: FnMut(&str, WireFastAssetCtxPatch),
+{
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("fastAssetCtxs coin map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while let Some(coin) = map.next_key::<Cow<'de, str>>()? {
+            let patch = map.next_value::<WireFastAssetCtxPatch>()?;
+            (self.on_entry)(coin.as_ref(), patch);
+        }
+        Ok(())
+    }
 }

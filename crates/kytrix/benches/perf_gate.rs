@@ -72,7 +72,7 @@ use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{
         CatalogSnapshot, Instrument, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
-        ListingStatus, QuantityKind,
+        QuantityKind,
     },
     market::{Adjustment, TimeFrame},
     memory::InMemoryMarketHub,
@@ -412,23 +412,22 @@ fn make_listing(
             disambiguator: None,
         },
     };
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(native_symbol),
-        price_tick: parse_decimal("0.01").expect("dec"),
-        qty_step: parse_decimal("0.001").expect("dec"),
-        contract_size: (kind == InstrumentKind::Perpetual)
-            .then(|| parse_decimal("1").expect("dec")),
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: if kind == InstrumentKind::Perpetual {
+        SmolStr::new(native_symbol),
+        parse_decimal("0.01").expect("dec"),
+        parse_decimal("0.001").expect("dec"),
+        QuantityKind::BaseUnits,
+        if kind == InstrumentKind::Perpetual {
             perp_caps()
         } else {
             spot_caps()
         },
-    }
+    )
+    .with_contract_size(
+        (kind == InstrumentKind::Perpetual).then(|| parse_decimal("1").expect("dec")),
+    )
 }
 
 fn build_2k_listings_for_venue(
@@ -1652,7 +1651,7 @@ fn main() {
             status: DownloadStatus::Downloading,
             downloaded_bytes: model_size_bytes / 10,
             total_bytes: Some(model_size_bytes),
-            mb_per_second: 42.5,
+            bytes_per_second: (42.5 * 1_048_576.0) as u64,
         };
 
         let settings_registry = WidgetRegistry::new();
@@ -1742,7 +1741,7 @@ fn main() {
                 };
                 downloads_gen = downloads_gen.wrapping_add(1);
                 dl_task.downloaded_bytes = (model_size_bytes * dl_tick_pct) / 100;
-                dl_task.mb_per_second = 35.0 + (dl_tick_pct % 20) as f32;
+                dl_task.bytes_per_second = (35 + (dl_tick_pct % 20)) * 1_048_576;
                 let tasks = [dl_task.clone()];
                 {
                     let (win, reactive) = bench_shell

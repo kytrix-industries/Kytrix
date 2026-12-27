@@ -17,8 +17,7 @@ use i18n::locale::Locale;
 use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{
-        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-        QuantityKind,
+        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind,
     },
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
@@ -354,18 +353,15 @@ fn make_spot_listing(
         disambiguator: None,
     };
     let key = instrument.listing_key(route.clone());
-    let info = ListingInfo {
-        key: key.clone(),
+    let info = ListingInfo::new(
+        key.clone(),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: dec(price_tick),
-        qty_step: dec(qty_step),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: spot_scope(route).capabilities,
-    };
+        SmolStr::new(symbol),
+        dec(price_tick),
+        dec(qty_step),
+        QuantityKind::BaseUnits,
+        spot_scope(route).capabilities,
+    );
     (key, info)
 }
 

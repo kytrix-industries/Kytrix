@@ -14,9 +14,7 @@ use data_core::{
 use i18n::{locale::Locale, translate::Translate};
 use market_model::{
     error::MarketError,
-    instrument::{
-        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
         OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery, TakerVolumePoint,
@@ -107,18 +105,15 @@ impl PerfWatchHub {
                 disambiguator: None,
             };
             let key = instrument.listing_key(route.clone());
-            infos.push(ListingInfo {
-                key: key.clone(),
+            infos.push(ListingInfo::new(
+                key.clone(),
                 instrument,
-                status: ListingStatus::Trading,
-                description: None,
-                native_symbol: native,
-                price_tick: dec("0.01"),
-                qty_step: dec("0.001"),
-                contract_size: None,
-                quantity_kind: QuantityKind::BaseUnits,
-                capabilities: caps,
-            });
+                native,
+                dec("0.01"),
+                dec("0.001"),
+                QuantityKind::BaseUnits,
+                caps,
+            ));
             initial.insert(key.clone(), make_ticker(&key, 1, i));
             keys.push(key);
         }
@@ -213,7 +208,7 @@ impl MarketDataSource for PerfWatchHub {
             .initial
             .get(&l)
             .cloned()
-            .ok_or(MarketError::ListingNotFound(l));
+            .ok_or_else(|| MarketError::listing_not_found(l));
         Box::pin(async move { ans })
     }
     fn all_tickers(&self, r: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {

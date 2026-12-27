@@ -2,7 +2,7 @@ use data_core::time::UnixMillis;
 use kytrix_model::{
     calendar::{CalendarSourceTier, MarketCalendarState, MarketSessionKind, test_default_calendar},
     domains::{
-        MAX_INDEX_INTRADAY_POINTS, MarketIndexAssetClass, MarketIndexIntradayPoint,
+        FiniteF64, MAX_INDEX_INTRADAY_POINTS, MarketIndexAssetClass, MarketIndexIntradayPoint,
         MarketIndexIntradaySeries, MarketIndexQuote,
     },
 };
@@ -13,16 +13,20 @@ use crate::model::{
     CalendarSessionCache, ComputedQuote, IntradayBuffer, MoveDirection, session_badge_tone,
 };
 
+fn fin(v: f64) -> FiniteF64 {
+    FiniteF64::new(v).expect("finite")
+}
+
 #[test]
 fn computed_quote_handles_finite_clamping_and_yield_move() {
     let q = MarketIndexQuote {
         code: SmolStr::new_static("US10Y"),
-        last_price: 4.25,
-        open_price: 4.20,
-        high_price: 4.30,
-        low_price: 4.10,
-        prev_close_price: 4.20,
-        change_pct: 1.19,
+        last_price: fin(4.25),
+        open_price: fin(4.20),
+        high_price: fin(4.30),
+        low_price: fin(4.10),
+        prev_close_price: fin(4.20),
+        change_pct: fin(1.19),
         is_trading: true,
         timestamp_ms: UnixMillis::new(1_700_000_000_000).expect("ts"),
     };
@@ -32,23 +36,20 @@ fn computed_quote_handles_finite_clamping_and_yield_move() {
     assert!((cq.normalized_move - 5.0).abs() < 1e-6);
     assert!((cq.range_pos.expect("range_pos") - 0.75).abs() < 1e-9);
 
-    let nan_q = MarketIndexQuote {
-        last_price: f64::NAN,
-        ..q
-    };
-    assert!(ComputedQuote::from_quote(&nan_q, MarketIndexAssetClass::EquityIndex, 1).is_none());
+    assert_eq!(FiniteF64::new(f64::NAN), None);
+    assert_eq!(FiniteF64::new(f64::INFINITY), None);
 }
 
 #[test]
 fn computed_quote_supports_negative_and_zero_bond_yields() {
     let neg_q = MarketIndexQuote {
         code: SmolStr::new_static("DE10Y"),
-        last_price: -0.150,
-        open_price: -0.190,
-        high_price: -0.140,
-        low_price: -0.220,
-        prev_close_price: -0.200,
-        change_pct: f64::NAN,
+        last_price: fin(-0.150),
+        open_price: fin(-0.190),
+        high_price: fin(-0.140),
+        low_price: fin(-0.220),
+        prev_close_price: fin(-0.200),
+        change_pct: fin(25.0),
         is_trading: true,
         timestamp_ms: UnixMillis::new(1_700_000_000_000).expect("ts"),
     };
@@ -66,12 +67,12 @@ fn computed_quote_supports_negative_and_zero_bond_yields() {
     assert!((cq.range_pos.expect("range_pos") - 0.875).abs() < 1e-9);
 
     let zero_prev = MarketIndexQuote {
-        prev_close_price: 0.0,
-        last_price: 0.050,
-        open_price: 0.0,
-        high_price: 0.050,
-        low_price: 0.0,
-        change_pct: 0.0,
+        prev_close_price: fin(0.0),
+        last_price: fin(0.050),
+        open_price: fin(0.0),
+        high_price: fin(0.050),
+        low_price: fin(0.0),
+        change_pct: fin(0.0),
         ..neg_q
     };
     let zq = ComputedQuote::from_quote(&zero_prev, MarketIndexAssetClass::BondYield, 2)
@@ -93,12 +94,12 @@ fn intraday_buffer_caps_points_and_rolls_over_sessions() {
     let points: Vec<_> = (0..300)
         .map(|i| MarketIndexIntradayPoint {
             timestamp_ms: UnixMillis::new(1_700_000_000_000 + i * 60_000).expect("ts"),
-            price: 100.0 + i as f64 * 0.1,
+            price: fin(100.0 + i as f64 * 0.1),
         })
         .collect();
     buf.apply_series(&MarketIndexIntradaySeries {
         code: SmolStr::new_static("SPX"),
-        prev_close_price: 99.0,
+        prev_close_price: fin(99.0),
         is_previous_session: false,
         points,
     });
@@ -136,11 +137,11 @@ fn intraday_buffer_push_quote_skips_version_bump_for_unchanged_same_bucket_price
     let base_ts = bucket_ms * 100;
     buf.apply_series(&MarketIndexIntradaySeries {
         code: SmolStr::new_static("SPX"),
-        prev_close_price: 5000.0,
+        prev_close_price: fin(5000.0),
         is_previous_session: true,
         points: vec![MarketIndexIntradayPoint {
             timestamp_ms: UnixMillis::new(base_ts).expect("ts"),
-            price: 5010.0,
+            price: fin(5010.0),
         }],
     });
     let v_init = buf.version;
@@ -189,7 +190,7 @@ fn intraday_buffer_push_quote_skips_version_bump_for_unchanged_same_bucket_price
     buf.push_quote(&changed_same_bucket, MarketIndexAssetClass::EquityIndex);
     assert!(buf.version > v_active);
     assert_eq!(buf.points.len(), 1);
-    assert_eq!(buf.points[0].price, 5012.5);
+    assert_eq!(buf.points[0].price.get(), 5012.5);
 }
 
 #[test]

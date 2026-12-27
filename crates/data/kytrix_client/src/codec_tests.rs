@@ -1,4 +1,4 @@
-use data_core::{address::SolanaAddress, time::UnixMillis};
+use data_core::{address::SolanaAddress, decimal::Decimal, time::UnixMillis};
 use kytrix_model::{
     domains::{
         CalendarCategory, CalendarDate, CalendarImportance, CalendarPolarity, CnnIndicatorKind,
@@ -17,20 +17,23 @@ use crate::{
     wire::{
         codec::encode_server_frame_into,
         schema::{
-            self as wire, MAX_CALENDAR_HISTORY_LIMIT, MAX_SERVER_WS_FRAME_BYTES, MAX_X_POSTS_LIMIT,
+            self as wire, MAX_AUTH_CHALLENGE_TTL_MS, MAX_CALENDAR_HISTORY_LIMIT,
+            MAX_ETF_TICKER_LEN, MAX_SERVER_WS_FRAME_BYTES, MAX_X_POSTS_LIMIT,
+            MAX_X_TEXT_SEGMENT_LEN, MAX_X_USERNAME_LEN,
         },
     },
     ws::{
         codec::{
-            DecodedAuthChallenge, DecodedPushEvent, MAX_X_MEDIA_DIMENSION, decode_auth_challenge,
+            DecodedAuthChallenge, DecodedPushEvent, DecodedResponsePayload, DecodedServerFrame,
+            MAX_X_MEDIA_DIMENSION, RawWalletSelection, decode_auth_challenge,
             decode_calendar_event, decode_crypto_etf, decode_economic_calendar,
             decode_economic_calendar_detail, decode_economic_calendar_range, decode_error_code,
             decode_fear_and_greed, decode_market_index_asset_class, decode_market_index_intraday,
             decode_market_index_quote, decode_market_indices_catalog, decode_news_event,
-            decode_news_item, decode_push_event, decode_server_frame, decode_session_state,
-            decode_topic, decode_topic_error, decode_wallet_selections, decode_wallet_transfer,
-            decode_x_feed_event, decode_x_post, decode_x_posts_batch, decode_x_selections,
-            decode_x_user_profile, decode_x_user_profiles, encode_topic,
+            decode_news_item, decode_push_event, decode_server_frame, decode_server_frame_model,
+            decode_session_state, decode_topic, decode_topic_error, decode_wallet_selections,
+            decode_wallet_transfer, decode_x_feed_event, decode_x_post, decode_x_posts_batch,
+            decode_x_selections, decode_x_user_profile, decode_x_user_profiles, encode_topic,
             is_canonical_solana_address, normalize_wallet_address, validate_calendar_detail_args,
             validate_calendar_range, validate_decimal_uint_bound, validate_http_or_https_url,
             validate_https_url, validate_index_code, validate_media_dims, validate_x_handle_or_url,
@@ -172,15 +175,20 @@ fn server_frame_decode_errors_and_auth_challenge() {
     );
 
     assert_eq!(
-        decode_auth_challenge("nonce-abc".to_owned(), 2_000_000, 1_900).unwrap(),
+        decode_auth_challenge("nonce-abc", 2_000_000, 1_900).unwrap(),
         DecodedAuthChallenge {
             nonce: SmolStr::new_static("nonce-abc"),
             expires_at_ms: 2_000_000,
         }
     );
-    assert!(decode_auth_challenge(String::new(), 2_000_000, 1_900).is_err());
-    assert!(decode_auth_challenge("bad space".to_owned(), 2_000_000, 1_900).is_err());
-    assert!(decode_auth_challenge("nonce".to_owned(), 1_900_000, 1_900).is_err());
+    assert!(decode_auth_challenge("", 2_000_000, 1_900).is_err());
+    assert!(decode_auth_challenge("bad space", 2_000_000, 1_900).is_err());
+    assert!(decode_auth_challenge("nonce", 1_900_000, 1_900).is_err());
+    assert!(
+        decode_auth_challenge("nonce", 1_900_000 + MAX_AUTH_CHALLENGE_TTL_MS + 1, 1_900).is_err()
+    );
+    assert!(decode_auth_challenge("nonce", i64::MAX, 1_900).is_err());
+    assert!(decode_auth_challenge("nonce", 1_900_000 + MAX_AUTH_CHALLENGE_TTL_MS, 1_900).is_ok());
 }
 
 #[test]
@@ -371,8 +379,17 @@ fn domain_push_events_and_validation() {
         MarketIndexAssetClass::EquityIndex
     );
     assert_eq!(decoded_cat.indices[0].price_decimals, 2);
-    assert_eq!(decoded_cat.indices[0].market_id.as_deref(), Some("XNYS"));
-    assert_eq!(decoded_cat.indices[0].currency.as_deref(), Some("USD"));
+    assert_eq!(
+        decoded_cat.indices[0]
+            .market_id
+            .as_ref()
+            .map(|c| c.as_str()),
+        Some("XNYS")
+    );
+    assert_eq!(
+        decoded_cat.indices[0].currency.as_ref().map(|c| c.as_str()),
+        Some("USD")
+    );
     assert!(decoded_cat.indices[0].featured);
 
     for wire_ac in wire::MarketIndexAssetClass::ALL {
@@ -1223,11 +1240,14 @@ fn wallet_and_x_decoders() {
     let DecodedPushEvent::WalletTransfer(decoded_sol_wt) = wt else {
         panic!("expected wallet transfer");
     };
-    assert_eq!(decoded_sol_wt.token_address.as_deref(), Some(sol.as_str()));
+    assert_eq!(
+        decoded_sol_wt.token_address.map(|a| a.to_smol_str()),
+        Some(SmolStr::new(&sol))
+    );
     assert_eq!(decoded_sol_wt.token_decimals, Some(9));
     assert_eq!(decoded_sol_wt.asset_kind, WalletAssetKind::Spl);
     assert_eq!(decoded_sol_wt.tx_kind, WalletTxKind::Swap);
-    assert_eq!(decoded_sol_wt.usd_value, Some(1_875.0));
+    assert_eq!(decoded_sol_wt.usd_value, Some(Decimal::from(1_875)));
 
     let eth_wt = decode_wallet_transfer(wire::WalletTransfer {
         chain: wire::WalletChain::Ethereum,
@@ -1246,13 +1266,15 @@ fn wallet_and_x_decoders() {
     })
     .unwrap();
     assert_eq!(
-        eth_wt.token_address.as_deref(),
-        Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+        eth_wt.token_address.map(|a| a.to_smol_str()),
+        Some(SmolStr::new_static(
+            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        ))
     );
     assert_eq!(eth_wt.token_decimals, Some(wire::MAX_WALLET_TOKEN_DECIMALS));
     assert_eq!(eth_wt.asset_kind, WalletAssetKind::Erc20);
     assert_eq!(eth_wt.tx_kind, WalletTxKind::Mint);
-    assert_eq!(eth_wt.usd_value, Some(0.0));
+    assert_eq!(eth_wt.usd_value, Some(Decimal::ZERO));
 
     for (w_ak, m_ak) in [
         (wire::WalletAssetKind::Native, WalletAssetKind::Native),
@@ -1446,7 +1468,7 @@ fn wallet_and_x_decoders() {
     assert_eq!(decoded_post.stage, 2);
     assert!(decoded_post.is_edited());
     assert!(matches!(
-        decoded_post.reference,
+        decoded_post.reference.as_deref(),
         Some(XPostReference::Repost(_))
     ));
     assert_eq!(decoded_post.content.media.len(), 3);
@@ -1467,7 +1489,7 @@ fn wallet_and_x_decoders() {
     assert!(!quote_post.is_edited());
     assert!(quote_post.is_backfill);
     assert!(matches!(
-        quote_post.reference,
+        quote_post.reference.as_deref(),
         Some(XPostReference::Quote(_))
     ));
 
@@ -1645,6 +1667,9 @@ fn validators_and_rpc_waiter_paths() {
     assert!(validate_https_url("https://example.com/a"));
     assert!(!validate_https_url("http://example.com/a"));
     assert!(!validate_https_url("https://user@example.com/a"));
+    assert!(!validate_https_url("https://@example.com/a"));
+    assert!(!validate_https_url(" https://example.com/a"));
+    assert!(!validate_https_url("https://example.com/a\n"));
     assert!(!validate_https_url("not a url"));
     assert!(validate_http_or_https_url("http://example.com/a"));
     assert!(validate_http_or_https_url("https://example.com/@user"));
@@ -1659,31 +1684,23 @@ fn validators_and_rpc_waiter_paths() {
     let mut buf = bitcode::Buffer::new();
     let subs_bytes = encode_set_subscriptions(1, &[SubscriptionTopic::News], &mut buf).unwrap();
     assert!(!subs_bytes.is_empty());
-    let reauth_bytes = encode_reauthenticate(
-        2,
-        &Zeroizing::new("tok".to_owned()),
-        "proof".to_owned(),
-        &mut buf,
-    )
-    .unwrap();
+    let reauth_bytes =
+        encode_reauthenticate(2, &Zeroizing::new("tok".to_owned()), "proof".to_owned()).unwrap();
     assert!(!reauth_bytes.is_empty());
 
-    let ack = decode_set_subscriptions_response(Ok(wire::ResponsePayload::SubscriptionsAck {
-        accepted: vec![wire::Topic::News],
-        rejected: vec![wire::RejectedTopic {
-            topic: wire::Topic::XFeed,
-            error: wire::ErrorCode::FeatureNotEntitled,
-        }],
+    let ack = decode_set_subscriptions_response(Ok(DecodedResponsePayload::SubscriptionsAck {
+        accepted: vec![SubscriptionTopic::News],
+        rejected: vec![(SubscriptionTopic::XFeed, KytrixError::EntitlementRequired)],
     }))
     .unwrap();
     assert_eq!(ack.accepted, vec![SubscriptionTopic::News]);
     assert_eq!(ack.rejected.len(), 1);
     assert!(decode_set_subscriptions_response(Err(wire::ErrorCode::Unauthorized)).is_err());
-    assert!(decode_set_subscriptions_response(Ok(wire::ResponsePayload::Ack)).is_err());
-    assert!(decode_reauthenticate_response(Ok(wire::ResponsePayload::Ack)).is_ok());
+    assert!(decode_set_subscriptions_response(Ok(DecodedResponsePayload::Ack)).is_err());
+    assert!(decode_reauthenticate_response(Ok(DecodedResponsePayload::Ack)).is_ok());
     assert!(decode_reauthenticate_response(Err(wire::ErrorCode::Unauthorized)).is_err());
     assert!(
-        decode_reauthenticate_response(Ok(wire::ResponsePayload::XSelections(vec![]))).is_err()
+        decode_reauthenticate_response(Ok(DecodedResponsePayload::XSelections(vec![]))).is_err()
     );
 
     let (tx, rx) = oneshot::channel();
@@ -1696,7 +1713,7 @@ fn validators_and_rpc_waiter_paths() {
         ExternalRpc::AddWalletSelection(WalletChain::Ethereum, SmolStr::new(valid_evm()), tx)
             .into_wire_and_waiter(1, &mut buf)
             .unwrap();
-    w.resolve(Ok(wire::ResponsePayload::Ack));
+    w.resolve(Ok(DecodedResponsePayload::Ack));
     assert!(matches!(
         rx.blocking_recv().unwrap(),
         MutationOutcome::Unknown(MutationUnknown::Protocol)
@@ -1707,10 +1724,10 @@ fn validators_and_rpc_waiter_paths() {
         ExternalRpc::RemoveWalletSelection(WalletChain::Solana, SmolStr::new(valid_sol()), tx)
             .into_wire_and_waiter(2, &mut buf)
             .unwrap();
-    w.resolve(Ok(wire::ResponsePayload::WalletSelections(vec![
-        wire::WalletSelection {
-            address: "invalid-sol".to_owned(),
-            created_at_ms: 1000,
+    w.resolve(Ok(DecodedResponsePayload::WalletSelections(vec![
+        RawWalletSelection {
+            address: SmolStr::new_static("invalid-sol"),
+            created_at_ms: UnixMillis::new(1000).unwrap(),
         },
     ])));
     assert!(matches!(
@@ -1722,10 +1739,10 @@ fn validators_and_rpc_waiter_paths() {
     let (_, w) = ExternalRpc::GetWalletSelections(WalletChain::Solana, tx)
         .into_wire_and_waiter(3, &mut buf)
         .unwrap();
-    w.resolve(Ok(wire::ResponsePayload::WalletSelections(vec![
-        wire::WalletSelection {
-            address: "invalid-sol".to_owned(),
-            created_at_ms: 1000,
+    w.resolve(Ok(DecodedResponsePayload::WalletSelections(vec![
+        RawWalletSelection {
+            address: SmolStr::new_static("invalid-sol"),
+            created_at_ms: UnixMillis::new(1000).unwrap(),
         },
     ])));
     assert!(matches!(
@@ -1759,8 +1776,8 @@ fn validators_and_rpc_waiter_paths() {
     let (_, w) = ExternalRpc::ResolveXHandle(SmolStr::new_static("alice"), tx)
         .into_wire_and_waiter(5, &mut buf)
         .unwrap();
-    w.resolve(Ok(wire::ResponsePayload::XResolvedProfile(
-        sample_wire_profile(10, "alice"),
+    w.resolve(Ok(DecodedResponsePayload::XResolvedProfile(
+        decode_x_user_profile(sample_wire_profile(10, "alice")).unwrap(),
     )));
     assert_eq!(rx.blocking_recv().unwrap().unwrap().username, "alice");
 
@@ -1856,8 +1873,8 @@ fn validators_and_rpc_waiter_paths() {
     }
     .into_wire_and_waiter(5, &mut buf)
     .unwrap();
-    w.resolve(Ok(wire::ResponsePayload::EconomicCalendarRange(
-        wire::EconomicCalendarRange {
+    w.resolve(Ok(DecodedResponsePayload::EconomicCalendarRange(
+        decode_economic_calendar_range(wire::EconomicCalendarRange {
             from: wire::CalendarDate {
                 year: 2026,
                 month: 3,
@@ -1870,7 +1887,8 @@ fn validators_and_rpc_waiter_paths() {
             },
             events: Vec::new(),
             fetched_at_ms: 1_700_000_000_000,
-        },
+        })
+        .unwrap(),
     )));
     assert_eq!(rx.blocking_recv().unwrap().unwrap().from, d1);
 
@@ -1893,15 +1911,16 @@ fn validators_and_rpc_waiter_paths() {
     }
     .into_wire_and_waiter(6, &mut buf)
     .unwrap();
-    w.resolve(Ok(wire::ResponsePayload::EconomicCalendarDetail(
-        wire::EconomicCalendarDetail {
+    w.resolve(Ok(DecodedResponsePayload::EconomicCalendarDetail(
+        decode_economic_calendar_detail(wire::EconomicCalendarDetail {
             event_id: "ev-1".to_owned(),
             series_id: None,
             description: None,
             source: None,
             source_url: None,
             history: Vec::new(),
-        },
+        })
+        .unwrap(),
     )));
     assert_eq!(rx.blocking_recv().unwrap().unwrap().event_id, "ev-1");
 }
@@ -1948,7 +1967,10 @@ proptest! {
         prop_assert_eq!(res.is_ok(), valid);
         if let Ok(decoded) = res {
             let expected = token_addr.to_ascii_lowercase();
-            prop_assert_eq!(decoded.token_address.as_deref(), Some(expected.as_str()));
+            prop_assert_eq!(
+                decoded.token_address.map(|a| a.to_smol_str()),
+                Some(SmolStr::new(&expected))
+            );
         }
     }
 }
@@ -1973,8 +1995,10 @@ fn wallet_transfer_decoder_edge_boundaries_and_bitcode_corruption() {
 
     let decoded_mixed = decode_wallet_transfer(base_eth.clone()).unwrap();
     assert_eq!(
-        decoded_mixed.token_address.as_deref(),
-        Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+        decoded_mixed.token_address.map(|a| a.to_smol_str()),
+        Some(SmolStr::new_static(
+            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        ))
     );
     let mut upper_prefix = base_eth.clone();
     upper_prefix.token_address = Some("0XA0B86991C6218B36C1D19D4A2E9EB0CE3606EB48".to_owned());
@@ -1982,8 +2006,10 @@ fn wallet_transfer_decoder_edge_boundaries_and_bitcode_corruption() {
         decode_wallet_transfer(upper_prefix)
             .unwrap()
             .token_address
-            .as_deref(),
-        Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+            .map(|a| a.to_smol_str()),
+        Some(SmolStr::new_static(
+            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+        ))
     );
 
     for bad_evm in [
@@ -2069,8 +2095,11 @@ fn wallet_transfer_decoder_edge_boundaries_and_bitcode_corruption() {
         let mut wt = base_sol.clone();
         wt.token_address = Some(valid_sol_addr.clone());
         assert_eq!(
-            decode_wallet_transfer(wt).unwrap().token_address.as_deref(),
-            Some(valid_sol_addr.as_str())
+            decode_wallet_transfer(wt)
+                .unwrap()
+                .token_address
+                .map(|a| a.to_smol_str()),
+            Some(SmolStr::new(&valid_sol_addr))
         );
     }
 
@@ -2106,17 +2135,20 @@ fn wallet_transfer_decoder_edge_boundaries_and_bitcode_corruption() {
         assert!(decode_wallet_transfer(wt).is_err());
     }
 
-    for usd in [
-        None,
-        Some(0.0),
-        Some(-0.0),
-        Some(f64::MIN_POSITIVE),
-        Some(f64::MAX),
+    for (usd, expected) in [
+        (None, None),
+        (Some(0.0), Some(Decimal::ZERO)),
+        (Some(-0.0), Some(Decimal::ZERO)),
+        (Some(0.01), Some("0.01".parse::<Decimal>().unwrap())),
+        (
+            Some(1_000_000.5),
+            Some("1000000.5".parse::<Decimal>().unwrap()),
+        ),
     ] {
         let mut wt = base_eth.clone();
         wt.usd_value = usd;
         let decoded = decode_wallet_transfer(wt).unwrap();
-        assert_eq!(decoded.usd_value.map(f64::to_bits), usd.map(f64::to_bits));
+        assert_eq!(decoded.usd_value, expected);
     }
     for bad_usd in [
         -1e-308_f64,
@@ -2124,6 +2156,7 @@ fn wallet_transfer_decoder_edge_boundaries_and_bitcode_corruption() {
         f64::NAN,
         f64::INFINITY,
         f64::NEG_INFINITY,
+        f64::MAX,
     ] {
         let mut wt = base_eth.clone();
         wt.usd_value = Some(bad_usd);
@@ -2169,5 +2202,592 @@ fn wallet_transfer_decoder_edge_boundaries_and_bitcode_corruption() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn standalone_decoders_enforce_canonical_bounds_and_single_pass_parity() {
+    let mut long_seg = sample_wire_content(1, 1);
+    long_seg.text_segments[0].text = "x".repeat(MAX_X_TEXT_SEGMENT_LEN + 1);
+    assert!(
+        decode_x_post(wire::XPost {
+            content: long_seg,
+            edit_root_id: 1,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
+            reference: None,
+        })
+        .is_err()
+    );
+
+    let mut half_zero_media = sample_wire_content(1, 1);
+    half_zero_media.media.push(wire::XMedia::Image {
+        image_url: "https://pbs.twimg.com/img.jpg".to_owned(),
+        width: 0,
+        height: 100,
+    });
+    assert!(
+        decode_x_post(wire::XPost {
+            content: half_zero_media,
+            edit_root_id: 1,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
+            reference: None,
+        })
+        .is_err()
+    );
+
+    assert!(
+        decode_x_user_profile(sample_wire_profile(1, &"a".repeat(MAX_X_USERNAME_LEN + 1))).is_err()
+    );
+    assert!(decode_x_user_profile(sample_wire_profile(1, "bad name")).is_err());
+
+    assert!(
+        decode_crypto_etf(wire::CryptoEtfSnapshot {
+            assets: vec![wire::EtfAssetTable {
+                asset: wire::EtfAsset::Btc,
+                tickers: vec!["T".repeat(MAX_ETF_TICKER_LEN + 1)],
+                rows: Vec::new(),
+            }],
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .is_err()
+    );
+
+    assert!(
+        decode_fear_and_greed(wire::FearAndGreedSnapshot {
+            crypto: Some(wire::CryptoFearAndGreedSeries {
+                current_score_bps: 10_001,
+                history: Vec::new(),
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            us_stocks: None,
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .is_err()
+    );
+
+    let good_date = wire::CalendarDate {
+        year: 2026,
+        month: 12,
+        day: 19,
+    };
+    let bad_date = wire::CalendarDate {
+        year: 2026,
+        month: 2,
+        day: 29,
+    };
+    for bad_fg in [
+        wire::FearAndGreedSnapshot {
+            crypto: Some(wire::CryptoFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![wire::FearAndGreedHistoryPoint {
+                    date: bad_date,
+                    score_bps: 5_000,
+                }],
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            us_stocks: None,
+            updated_at_ms: 1_700_000_000_000,
+        },
+        wire::FearAndGreedSnapshot {
+            crypto: Some(wire::CryptoFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: vec![wire::FearAndGreedHistoryPoint {
+                    date: good_date,
+                    score_bps: 10_001,
+                }],
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            us_stocks: None,
+            updated_at_ms: 1_700_000_000_000,
+        },
+        wire::FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                current_score_bps: 10_001,
+                history: Vec::new(),
+                indicators: Vec::new(),
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            updated_at_ms: 1_700_000_000_000,
+        },
+        wire::FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: Vec::new(),
+                indicators: vec![
+                    wire::CnnIndicatorSeries {
+                        kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                        current_score_bps: 5_000,
+                        latest_value: Some(1.0),
+                        history: Vec::new(),
+                        updated_at_ms: 1_700_000_000_000,
+                    },
+                    wire::CnnIndicatorSeries {
+                        kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                        current_score_bps: 5_000,
+                        latest_value: Some(1.0),
+                        history: Vec::new(),
+                        updated_at_ms: 1_700_000_000_000,
+                    },
+                ],
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            updated_at_ms: 1_700_000_000_000,
+        },
+        wire::FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: Vec::new(),
+                indicators: vec![wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                    current_score_bps: 10_001,
+                    latest_value: None,
+                    history: Vec::new(),
+                    updated_at_ms: 1_700_000_000_000,
+                }],
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            updated_at_ms: 1_700_000_000_000,
+        },
+        wire::FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: Vec::new(),
+                indicators: vec![wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                    current_score_bps: 5_000,
+                    latest_value: Some(f64::NAN),
+                    history: Vec::new(),
+                    updated_at_ms: 1_700_000_000_000,
+                }],
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            updated_at_ms: 1_700_000_000_000,
+        },
+        wire::FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: Vec::new(),
+                indicators: vec![wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                    current_score_bps: 5_000,
+                    latest_value: Some(1.0),
+                    history: vec![wire::CnnIndicatorPoint {
+                        date: good_date,
+                        value: f64::INFINITY,
+                        reference: None,
+                    }],
+                    updated_at_ms: 1_700_000_000_000,
+                }],
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            updated_at_ms: 1_700_000_000_000,
+        },
+        wire::FearAndGreedSnapshot {
+            crypto: None,
+            us_stocks: Some(wire::UsStocksFearAndGreedSeries {
+                current_score_bps: 5_000,
+                history: Vec::new(),
+                indicators: vec![wire::CnnIndicatorSeries {
+                    kind: wire::CnnIndicatorKind::MarketMomentumSp500,
+                    current_score_bps: 5_000,
+                    latest_value: Some(1.0),
+                    history: vec![wire::CnnIndicatorPoint {
+                        date: good_date,
+                        value: 1.0,
+                        reference: Some(f64::NAN),
+                    }],
+                    updated_at_ms: 1_700_000_000_000,
+                }],
+                updated_at_ms: 1_700_000_000_000,
+            }),
+            updated_at_ms: 1_700_000_000_000,
+        },
+    ] {
+        assert!(decode_fear_and_greed(bad_fg).is_err());
+    }
+
+    let base_quote = wire::MarketIndexQuote {
+        code: "SPX".to_owned(),
+        last_price: 5000.0,
+        open_price: 4990.0,
+        high_price: 5010.0,
+        low_price: 4980.0,
+        prev_close_price: 4995.0,
+        change_pct: 0.1,
+        is_trading: true,
+        timestamp_ms: 1_700_000_000_000,
+    };
+    for field in 0..6 {
+        let mut q = base_quote.clone();
+        match field {
+            0 => q.code = "bad code".to_owned(),
+            1 => q.open_price = f64::NAN,
+            2 => q.high_price = f64::INFINITY,
+            3 => q.low_price = f64::NEG_INFINITY,
+            4 => q.prev_close_price = f64::NAN,
+            _ => q.change_pct = f64::INFINITY,
+        }
+        assert!(decode_market_index_quote(q).is_err());
+    }
+
+    for imp in [
+        wire::CalendarImportance::Low,
+        wire::CalendarImportance::Medium,
+        wire::CalendarImportance::High,
+    ] {
+        let ev = decode_calendar_event(wire::CalendarEvent {
+            event_id: "ev-imp".to_owned(),
+            series_id: None,
+            date: good_date,
+            seconds_of_day: None,
+            country_code: "US".to_owned(),
+            currency: None,
+            category: wire::CalendarCategory::Growth,
+            name: "GDP".to_owned(),
+            importance: imp,
+            reference: None,
+            actual: None,
+            forecast: None,
+            previous: None,
+            revised_previous: None,
+            polarity: wire::CalendarPolarity::Neutral,
+        })
+        .unwrap();
+        assert!(ev.metrics.is_empty());
+    }
+
+    for plan in [
+        wire::PlanCode::Free,
+        wire::PlanCode::Plus,
+        wire::PlanCode::Pro,
+    ] {
+        let (id, _) = decode_session_state(wire::SessionState {
+            revision: 1,
+            identity: wire::AccountIdentity {
+                user_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+                display_name: "U".to_owned(),
+                plan,
+                identities: Vec::new(),
+            },
+            features: wire::PlanFeatures {
+                news: true,
+                crypto_etf: true,
+                economic_calendar: true,
+                fear_and_greed: true,
+                market_indices: 1,
+                ethereum_wallet: 1,
+                solana_wallet: 1,
+                x_feed: 1,
+            },
+            next_change_at_ms: None,
+        })
+        .unwrap();
+        assert_eq!(id.display_name, "U");
+    }
+
+    assert!(
+        decode_crypto_etf(wire::CryptoEtfSnapshot {
+            assets: vec![wire::EtfAssetTable {
+                asset: wire::EtfAsset::Btc,
+                tickers: vec!["IBIT".to_owned()],
+                rows: vec![wire::EtfFlowRow {
+                    date: good_date,
+                    values: vec![Some(1.0)],
+                    total: Some(f64::NAN),
+                }],
+            }],
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .is_err()
+    );
+    assert!(
+        decode_crypto_etf(wire::CryptoEtfSnapshot {
+            assets: vec![wire::EtfAssetTable {
+                asset: wire::EtfAsset::Btc,
+                tickers: vec!["IBIT".to_owned()],
+                rows: vec![wire::EtfFlowRow {
+                    date: bad_date,
+                    values: vec![Some(1.0)],
+                    total: Some(1.0),
+                }],
+            }],
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .is_err()
+    );
+
+    let mut bad_vid = sample_wire_content(1, 1);
+    bad_vid.media.push(wire::XMedia::Video {
+        playback_url: "http://bad".to_owned(),
+        thumbnail_url: "https://pbs.twimg.com/t.jpg".to_owned(),
+        width: 100,
+        height: 100,
+    });
+    assert!(
+        decode_x_post(wire::XPost {
+            content: bad_vid,
+            edit_root_id: 1,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
+            reference: None,
+        })
+        .is_err()
+    );
+    let mut bad_gif = sample_wire_content(1, 1);
+    bad_gif.media.push(wire::XMedia::Gif {
+        animation_url: "http://bad".to_owned(),
+        image_url: "https://pbs.twimg.com/g.jpg".to_owned(),
+        width: 100,
+        height: 100,
+    });
+    assert!(
+        decode_x_post(wire::XPost {
+            content: bad_gif,
+            edit_root_id: 1,
+            is_self_thread: false,
+            is_backfill: false,
+            stage: 1,
+            reference: None,
+        })
+        .is_err()
+    );
+    let mut bad_prof = sample_wire_profile(0, "alice");
+    assert!(decode_x_user_profile(bad_prof.clone()).is_err());
+    bad_prof.x_user_id = 1;
+    bad_prof.display_name = "d".repeat(wire::MAX_DISPLAY_NAME_LEN + 1);
+    assert!(decode_x_user_profile(bad_prof.clone()).is_err());
+    bad_prof.display_name = "ok".to_owned();
+    bad_prof.description = "d".repeat(wire::MAX_X_DESCRIPTION_LEN + 1);
+    assert!(decode_x_user_profile(bad_prof).is_err());
+
+    let (tx, rx) = oneshot::channel();
+    ExternalRpc::AddWalletSelection(WalletChain::Ethereum, SmolStr::new(valid_evm()), tx)
+        .fail(RpcFailure::Rejected(KytrixError::NotSignedIn));
+    assert_eq!(
+        rx.blocking_recv().unwrap(),
+        MutationOutcome::Rejected(KytrixError::NotSignedIn)
+    );
+    let (tx, rx) = oneshot::channel();
+    ExternalRpc::RemoveWalletSelection(WalletChain::Ethereum, SmolStr::new(valid_evm()), tx)
+        .fail(RpcFailure::Rejected(KytrixError::NotSignedIn));
+    assert_eq!(
+        rx.blocking_recv().unwrap(),
+        MutationOutcome::Rejected(KytrixError::NotSignedIn)
+    );
+    let (tx, rx) = oneshot::channel();
+    ExternalRpc::AddXSelection(10, tx).fail(RpcFailure::Rejected(KytrixError::NotSignedIn));
+    assert_eq!(
+        rx.blocking_recv().unwrap(),
+        MutationOutcome::Rejected(KytrixError::NotSignedIn)
+    );
+    let (tx, rx) = oneshot::channel();
+    let mut enc_buf = bitcode::Buffer::new();
+    let res = ExternalRpc::GetEconomicCalendarDetail {
+        event_id: SmolStr::new("e".repeat(wire::MAX_CALENDAR_ID_LEN + 1)),
+        series_id: None,
+        history_limit: None,
+        reply: tx,
+    }
+    .into_wire_and_waiter(99, &mut enc_buf);
+    let (waiter, err) = res.unwrap_err();
+    assert!(matches!(err, KytrixError::Protocol { .. }));
+    waiter.fail(RpcFailure::Rejected(err));
+    assert!(matches!(
+        rx.blocking_recv().unwrap(),
+        Err(KytrixError::Protocol { .. })
+    ));
+
+    let mut buf = bitcode::Buffer::new();
+    let sample_frames = vec![
+        wire::ServerFrame::Disconnected(wire::DisconnectReason::ServerShutdown),
+        wire::ServerFrame::AuthChallenge {
+            nonce: "single-pass-nonce".to_owned(),
+            expires_at_ms: 1_700_000_060_000,
+        },
+        wire::ServerFrame::Response {
+            id: 42,
+            result: Ok(wire::ResponsePayload::Ack),
+        },
+        wire::ServerFrame::Response {
+            id: 43,
+            result: Err(wire::ErrorCode::QuotaExceeded),
+        },
+        wire::ServerFrame::Response {
+            id: 44,
+            result: Ok(wire::ResponsePayload::XResolvedProfile(
+                sample_wire_profile(10, "alice"),
+            )),
+        },
+        wire::ServerFrame::Response {
+            id: 45,
+            result: Ok(wire::ResponsePayload::WalletSelections(vec![
+                wire::WalletSelection {
+                    address: valid_evm(),
+                    created_at_ms: 1_700_000_000_000,
+                },
+            ])),
+        },
+    ];
+    for frame in sample_frames {
+        let raw = encode_server_frame_into(&frame, &mut buf);
+        let decoded = decode_server_frame_model(&raw, &mut buf, 1_700_000_000).unwrap();
+        match (frame, decoded) {
+            (wire::ServerFrame::Disconnected(r1), DecodedServerFrame::Disconnected(r2)) => {
+                assert_eq!(r1, r2)
+            }
+            (
+                wire::ServerFrame::AuthChallenge {
+                    nonce,
+                    expires_at_ms,
+                },
+                DecodedServerFrame::AuthChallenge(c),
+            ) => {
+                assert_eq!(c.nonce.as_str(), nonce);
+                assert_eq!(c.expires_at_ms, expires_at_ms);
+            }
+            (
+                wire::ServerFrame::Response {
+                    id: id1,
+                    result: Ok(wire::ResponsePayload::Ack),
+                },
+                DecodedServerFrame::Response {
+                    id: id2,
+                    result: Ok(DecodedResponsePayload::Ack),
+                },
+            ) => assert_eq!(id1, id2),
+            (
+                wire::ServerFrame::Response {
+                    id: id1,
+                    result: Err(e1),
+                },
+                DecodedServerFrame::Response {
+                    id: id2,
+                    result: Err(e2),
+                },
+            ) => {
+                assert_eq!(id1, id2);
+                assert_eq!(e1, e2);
+            }
+            (
+                wire::ServerFrame::Response {
+                    id: id1,
+                    result: Ok(wire::ResponsePayload::XResolvedProfile(_)),
+                },
+                DecodedServerFrame::Response {
+                    id: id2,
+                    result: Ok(DecodedResponsePayload::XResolvedProfile(p)),
+                },
+            ) => {
+                assert_eq!(id1, id2);
+                assert_eq!(p.username.as_str(), "alice");
+            }
+            (
+                wire::ServerFrame::Response {
+                    id: id1,
+                    result: Ok(wire::ResponsePayload::WalletSelections(_)),
+                },
+                DecodedServerFrame::Response {
+                    id: id2,
+                    result: Ok(DecodedResponsePayload::WalletSelections(s)),
+                },
+            ) => {
+                assert_eq!(id1, id2);
+                assert_eq!(s.len(), 1);
+            }
+            other => panic!("unexpected parity mismatch: {other:?}"),
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn proptest_validate_media_dims_invariants(w in 0u32..=20_000u32, h in 0u32..=20_000u32) {
+        let expected = (w == 0 && h == 0)
+            || (w > 0
+                && h > 0
+                && w <= MAX_X_MEDIA_DIMENSION
+                && h <= MAX_X_MEDIA_DIMENSION
+                && u64::from(w) * u64::from(h) <= 100_000_000);
+        prop_assert_eq!(validate_media_dims(w, h), expected);
+    }
+
+    #[test]
+    fn proptest_validate_https_url_rejects_userinfo_and_whitespace(
+        prefix in prop_oneof![Just(""), Just(" "), Just("\t"), Just("user@"), Just("@")],
+        host in "[a-z]{3,10}\\.[a-z]{2,4}",
+        path in "/[a-z0-9/_-]{0,20}",
+    ) {
+        let raw = if prefix.contains('@') {
+            format!("https://{prefix}{host}{path}")
+        } else {
+            format!("{prefix}https://{host}{path}")
+        };
+        prop_assert_eq!(validate_https_url(&raw), prefix.is_empty());
+    }
+
+    #[test]
+    fn proptest_url_validators_match_reference_url_parse(
+        scheme in prop_oneof![Just("https"), Just("http"), Just("HTTPS"), Just("ftp")],
+        host in prop_oneof![
+            Just("pbs.twimg.com"),
+            Just("example.com"),
+            Just("sub-1.example.co.uk"),
+            Just("xn--bcher-kva.example"),
+            Just("127.0.0.1"),
+            Just("[::1]"),
+            Just("localhost"),
+            Just("-bad.com"),
+            Just("bad..com"),
+            Just("a.123"),
+        ],
+        port in prop_oneof![Just(""), Just(":443"), Just(":8080"), Just(":65535"), Just(":99999"), Just(":abc")],
+        tail in prop_oneof![
+            Just(""),
+            Just("/media/1.jpg?a=1&b=2#top"),
+            Just("/path%20space"),
+            Just("/@user/status/123"),
+            Just("/bad space"),
+            Just("/bad\\slash"),
+        ],
+    ) {
+        let raw = format!("{scheme}://{host}{port}{tail}");
+        let expected_https = raw.len() <= 2_048
+            && crate::media_cache::has_clean_raw_url(&raw)
+            && url::Url::parse(&raw).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.host_str().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            });
+        let expected_http_or_https = raw.len() <= 2_048
+            && crate::media_cache::has_clean_raw_url(&raw)
+            && url::Url::parse(&raw).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.host_str().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            });
+        prop_assert_eq!(
+            validate_https_url(&raw),
+            expected_https,
+            "https mismatch for {}",
+            raw
+        );
+        prop_assert_eq!(
+            validate_http_or_https_url(&raw),
+            expected_http_or_https,
+            "http/https mismatch for {}",
+            raw
+        );
     }
 }

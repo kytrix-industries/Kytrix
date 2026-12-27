@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 ahash.workspace = true
+arc-swap.workspace = true
 bytes.workspace = true
 config.workspace = true
 const-hex.workspace = true
@@ -23,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+smallvec.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 tokio.workspace = true
 tokio-util.workspace = true
@@ -36,6 +38,10 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 proptest.workspace = true
 yawc = { workspace = true, features = ["reqwest"] }
+
+[[bench]]
+name = "perf_gate"
+harness = false
 
 [lints]
 workspace = true

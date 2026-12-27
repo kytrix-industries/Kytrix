@@ -1,14 +1,16 @@
+use std::sync::Arc;
+
 use ahash::AHashMap;
 use jiff::Timestamp;
 use kytrix_model::{
     calendar::{
-        DayOverrideKind, LocalizedLabel as CalendarLabel, MarketCalendarState, MarketEvalSnapshot,
+        CompiledMarketCalendar, DayOverrideKind, MarketCalendarState, MarketEvalSnapshot,
         MarketSessionKind,
     },
     domains::{
-        LocalizedLabel, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_PRICE_DECIMALS, MarketIndexAssetClass,
-        MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
-        MarketIndicesCatalog,
+        AsciiCode16, FiniteF64, LocalizedLabel, MAX_INDEX_INTRADAY_POINTS,
+        MAX_INDEX_PRICE_DECIMALS, MarketIndexAssetClass, MarketIndexIntradayPoint,
+        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog,
     },
 };
 use smol_str::SmolStr;
@@ -60,29 +62,21 @@ impl ComputedQuote {
         asset_class: MarketIndexAssetClass,
         version: u64,
     ) -> Option<Self> {
-        if !quote.last_price.is_finite() {
-            return None;
-        }
-        let last = quote.last_price;
+        let last = quote.last_price.get();
         let allow_non_positive = asset_class == MarketIndexAssetClass::BondYield;
-        let valid_ref = |v: f64| v.is_finite() && (allow_non_positive || v > 0.0);
-        let prev_close = if valid_ref(quote.prev_close_price) {
-            quote.prev_close_price
+        let valid_ref = |v: f64| allow_non_positive || v > 0.0;
+        let prev_close_raw = quote.prev_close_price.get();
+        let prev_close = if valid_ref(prev_close_raw) {
+            prev_close_raw
         } else {
             last
         };
-        let open = if valid_ref(quote.open_price) {
-            quote.open_price
-        } else {
-            last
-        };
-        let raw_high = if quote.high_price.is_finite() {
-            quote.high_price.max(last)
-        } else {
-            last
-        };
-        let raw_low = if valid_ref(quote.low_price) {
-            quote.low_price.min(last)
+        let open_raw = quote.open_price.get();
+        let open = if valid_ref(open_raw) { open_raw } else { last };
+        let raw_high = quote.high_price.get().max(last);
+        let low_raw = quote.low_price.get();
+        let raw_low = if valid_ref(low_raw) {
+            low_raw.min(last)
         } else {
             last
         };
@@ -91,13 +85,7 @@ impl ComputedQuote {
 
         let delta = last - prev_close;
         let prev_abs = prev_close.abs();
-        let change_pct = if quote.change_pct.is_finite() {
-            quote.change_pct
-        } else if prev_abs > 1e-12 {
-            (delta / prev_abs) * 100.0
-        } else {
-            0.0
-        };
+        let change_pct = quote.change_pct.get();
         let open_gap = if allow_non_positive {
             (open - prev_close) * 100.0
         } else if prev_abs > 1e-12 {
@@ -191,41 +179,27 @@ impl IntradayBuffer {
         self.points.clear();
         self.min_price = f64::INFINITY;
         self.max_price = f64::NEG_INFINITY;
-        self.prev_close_price = if series.prev_close_price.is_finite() {
-            series.prev_close_price
-        } else {
-            0.0
-        };
+        self.prev_close_price = series.prev_close_price.get();
         self.is_previous_session = series.is_previous_session;
 
-        let valid_count = series
-            .points
-            .iter()
-            .filter(|pt| pt.price.is_finite())
-            .count();
-        if valid_count <= MAX_INDEX_INTRADAY_POINTS {
-            self.points.reserve(valid_count);
+        let count = series.points.len();
+        if count <= MAX_INDEX_INTRADAY_POINTS {
+            self.points.reserve(count);
             for pt in &series.points {
-                if pt.price.is_finite() {
-                    self.min_price = self.min_price.min(pt.price);
-                    self.max_price = self.max_price.max(pt.price);
-                    self.points.push(*pt);
-                }
+                let price = pt.price.get();
+                self.min_price = self.min_price.min(price);
+                self.max_price = self.max_price.max(price);
+                self.points.push(*pt);
             }
         } else {
             self.points.reserve(MAX_INDEX_INTRADAY_POINTS);
-            let step = (valid_count - 1) as f64 / (MAX_INDEX_INTRADAY_POINTS - 1) as f64;
-            let mut valid_pts = Vec::with_capacity(valid_count);
-            for pt in &series.points {
-                if pt.price.is_finite() {
-                    valid_pts.push(*pt);
-                }
-            }
+            let step = (count - 1) as f64 / (MAX_INDEX_INTRADAY_POINTS - 1) as f64;
             for i in 0..MAX_INDEX_INTRADAY_POINTS {
-                let idx = ((i as f64 * step).round() as usize).min(valid_pts.len() - 1);
-                let pt = valid_pts[idx];
-                self.min_price = self.min_price.min(pt.price);
-                self.max_price = self.max_price.max(pt.price);
+                let idx = ((i as f64 * step).round() as usize).min(count - 1);
+                let pt = series.points[idx];
+                let price = pt.price.get();
+                self.min_price = self.min_price.min(price);
+                self.max_price = self.max_price.max(price);
                 self.points.push(pt);
             }
         }
@@ -233,9 +207,9 @@ impl IntradayBuffer {
     }
 
     pub fn push_quote(&mut self, quote: &ComputedQuote, asset_class: MarketIndexAssetClass) {
-        if !quote.last_price.is_finite() {
+        let Some(last_price) = FiniteF64::new(quote.last_price) else {
             return;
-        }
+        };
         let allow_non_positive = asset_class == MarketIndexAssetClass::BondYield;
         let valid_prev = quote.prev_close_price.is_finite()
             && (allow_non_positive || quote.prev_close_price > 0.0);
@@ -257,13 +231,13 @@ impl IntradayBuffer {
         let pt = MarketIndexIntradayPoint {
             timestamp_ms: data_core::time::UnixMillis::new(ts_ms)
                 .unwrap_or(data_core::time::UnixMillis::ZERO),
-            price: quote.last_price,
+            price: last_price,
         };
 
         if let Some(last) = self.points.last_mut() {
             let last_bucket = last.timestamp_ms.as_i64().max(0) / bucket_ms;
             if bucket == last_bucket {
-                if !self.is_previous_session && last.price.to_bits() == pt.price.to_bits() {
+                if !self.is_previous_session && last.price == pt.price {
                     last.timestamp_ms = pt.timestamp_ms;
                     return;
                 }
@@ -281,9 +255,10 @@ impl IntradayBuffer {
             self.points.push(pt);
             self.recompute_extrema_if_needed();
         } else {
+            let price = pt.price.get();
             self.points.push(pt);
-            self.min_price = self.min_price.min(pt.price);
-            self.max_price = self.max_price.max(pt.price);
+            self.min_price = self.min_price.min(price);
+            self.max_price = self.max_price.max(price);
         }
         self.is_previous_session = false;
         self.version = self.version.wrapping_add(1).max(1);
@@ -292,7 +267,7 @@ impl IntradayBuffer {
     pub fn to_series(&self, code: SmolStr) -> MarketIndexIntradaySeries {
         MarketIndexIntradaySeries {
             code,
-            prev_close_price: self.prev_close_price,
+            prev_close_price: FiniteF64::new(self.prev_close_price).unwrap_or(FiniteF64::ZERO),
             is_previous_session: self.is_previous_session,
             points: self.points.clone(),
         }
@@ -302,10 +277,9 @@ impl IntradayBuffer {
         self.min_price = f64::INFINITY;
         self.max_price = f64::NEG_INFINITY;
         for pt in &self.points {
-            if pt.price.is_finite() {
-                self.min_price = self.min_price.min(pt.price);
-                self.max_price = self.max_price.max(pt.price);
-            }
+            let price = pt.price.get();
+            self.min_price = self.min_price.min(price);
+            self.max_price = self.max_price.max(price);
         }
     }
 }
@@ -338,7 +312,7 @@ pub struct ResolvedSession {
     pub next_status: Option<MarketSessionKind>,
     pub next_transition_ts: Option<i64>,
     pub override_kind: Option<DayOverrideKind>,
-    pub override_reason: Option<CalendarLabel>,
+    pub override_reason: Option<LocalizedLabel>,
     pub has_calendar: bool,
     pub is_estimated: bool,
     pub local_hour: u8,
@@ -384,7 +358,8 @@ pub struct CalendarSessionCache {
     minute_bucket: i64,
     earliest_next_transition_ts: Option<i64>,
     has_calendar_error: bool,
-    snapshots: AHashMap<SmolStr, MarketEvalSnapshot>,
+    calendar: Option<Arc<CompiledMarketCalendar>>,
+    snapshots: AHashMap<AsciiCode16, MarketEvalSnapshot>,
     scratch_eval: Vec<MarketEvalSnapshot>,
 }
 
@@ -429,9 +404,10 @@ impl CalendarSessionCache {
                     None => ts,
                 });
             }
-            self.snapshots.insert(snap.mic.clone(), snap);
+            self.snapshots.insert(snap.mic, snap);
         }
 
+        self.calendar = Some(Arc::clone(&calendar_state.calendar));
         self.generation = calendar_state.generation;
         self.minute_bucket = minute_bucket;
         self.earliest_next_transition_ts = earliest;
@@ -444,20 +420,25 @@ impl CalendarSessionCache {
         market_id: Option<&str>,
         quote_is_trading: Option<bool>,
     ) -> ResolvedSession {
-        if let Some(mic) = market_id
-            && let Some(snap) = self.snapshots.get(mic)
+        if let Some(mic) = market_id.and_then(AsciiCode16::new)
+            && let Some(snap) = self.snapshots.get(&mic)
         {
+            let override_reason = snap.override_idx.and_then(|idx| {
+                self.calendar
+                    .as_ref()
+                    .and_then(|cal| cal.override_reason(idx).cloned())
+            });
             return ResolvedSession {
                 status: snap.status,
                 next_status: snap.next_status,
                 next_transition_ts: snap.next_transition_ts,
                 override_kind: snap.override_kind,
-                override_reason: snap.override_reason.clone(),
+                override_reason,
                 has_calendar: true,
                 is_estimated: snap.is_estimated || self.has_calendar_error,
                 local_hour: snap.local_hour,
                 local_minute: snap.local_minute,
-                tz_abbr: snap.tz_abbr.clone(),
+                tz_abbr: SmolStr::new(snap.tz_abbr.as_str()),
             };
         }
 
@@ -480,7 +461,8 @@ impl CalendarSessionCache {
     }
 
     pub fn snapshot_for_mic(&self, mic: &str) -> Option<&MarketEvalSnapshot> {
-        self.snapshots.get(mic)
+        let code = AsciiCode16::new(mic)?;
+        self.snapshots.get(&code)
     }
 
     pub const fn generation(&self) -> u64 {

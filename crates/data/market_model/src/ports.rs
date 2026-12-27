@@ -22,7 +22,7 @@ use crate::{
         PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
         PredictionSeries, PredictionTrade,
     },
-    venue::{CapabilityId, LONGBRIDGE_US, VenueId, VenueRoute},
+    venue::{CapabilityId, VenueId, VenueRoute},
 };
 
 pub trait VenueDirectory: Send + Sync {
@@ -89,10 +89,10 @@ pub trait MarketDataSource: Send + Sync {
         route: VenueRoute,
     ) -> BoxFuture<'_, Result<Vec<PerpMarketSnapshot>, MarketError>> {
         Box::pin(async move {
-            Err(MarketError::UnsupportedCapability {
+            Err(MarketError::unsupported_capability(
                 route,
-                capability: CapabilityId::PerpSnapshots,
-            })
+                CapabilityId::PerpSnapshots,
+            ))
         })
     }
     fn batch_equity_snapshots(
@@ -100,14 +100,13 @@ pub trait MarketDataSource: Send + Sync {
         listings: Vec<ListingKey>,
     ) -> BoxFuture<'_, Result<Vec<EquitySnapshot>, MarketError>> {
         Box::pin(async move {
-            let route = listings
-                .first()
-                .map(|key| key.route.clone())
-                .unwrap_or_else(|| VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US));
-            Err(MarketError::UnsupportedCapability {
-                route,
-                capability: CapabilityId::BatchEquitySnapshots,
-            })
+            let Some(first) = listings.first() else {
+                return Ok(Vec::new());
+            };
+            Err(MarketError::unsupported_capability(
+                first.route.clone(),
+                CapabilityId::BatchEquitySnapshots,
+            ))
         })
     }
     fn subscribe_ticker(

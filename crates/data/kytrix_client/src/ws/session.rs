@@ -4,7 +4,7 @@ use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use data_core::{
     download::BoxFuture,
-    stream::{StreamCloseReason, StreamProducer, StreamState},
+    stream::{PushOutcome, StreamCloseReason, StreamProducer, StreamState},
     time::UnixMillis,
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
@@ -18,7 +18,8 @@ use kytrix_model::{
     ports::KytrixAuthService,
     session::{AuthSessionState, SessionEntitlements},
 };
-use rand::Rng;
+use rand::{Rng, RngExt};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tokio::{
     runtime::Handle,
@@ -38,14 +39,14 @@ use zeroize::Zeroizing;
 use crate::{
     auth::service::{
         AuthClient, ClockFn, DEFAULT_EARLY_REFRESH_SECS, WS_RENEWAL_EARLY_REFRESH_SECS,
-        map_transport_error,
+        map_transport_error, sensitive_header_value,
     },
     endpoints::{KytrixEndpoints, ROUTE_KEY_KYTRIX},
-    wire::schema::{self as wire, WS_SUBPROTOCOL_V1},
+    wire::schema::{self as wire, MAX_AUTH_CHALLENGE_TTL_MS, WS_SUBPROTOCOL_V1},
     ws::{
         codec::{
-            DecodedAuthChallenge, DecodedPushEvent, decode_auth_challenge, decode_push_event,
-            decode_server_frame, decode_session_state, protocol_err,
+            DecodedAuthChallenge, DecodedPushEvent, DecodedResponsePayload, DecodedServerFrame,
+            decode_server_frame_model, protocol_err,
         },
         protocol::{
             ExternalRpc, ExternalWaiter, KytrixClientConfig, RequestIdGen, RpcFailure,
@@ -56,6 +57,12 @@ use crate::{
     },
 };
 
+const COMMAND_CHANNEL_CAPACITY: usize = 256;
+const RESYNC_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_AUTH_DEADLINE_SECS: u64 = 86_400 + 300;
+const HEADER_DPOP: HeaderName = HeaderName::from_static("dpop");
+const HEADER_SEC_WS_PROTOCOL: HeaderName = HeaderName::from_static("sec-websocket-protocol");
+
 pub(crate) enum SubscribeRequest {
     CryptoEtf(StreamProducer<CryptoEtfSnapshot>),
     MarketIndicesCatalog(StreamProducer<MarketIndicesCatalog>),
@@ -63,7 +70,7 @@ pub(crate) enum SubscribeRequest {
     FearAndGreed(StreamProducer<FearAndGreedSnapshot>),
     News(StreamProducer<NewsEvent>),
     MarketIndices {
-        codes: Vec<SmolStr>,
+        codes: AHashSet<SmolStr>,
         producer: StreamProducer<MarketIndexEvent>,
     },
     Wallet {
@@ -105,6 +112,9 @@ pub(crate) enum SessionCommand {
         request: SubscribeRequest,
         reply: oneshot::Sender<Result<(), KytrixError>>,
     },
+}
+
+enum InternalEvent {
     SubscriberCancelled(u64),
     ReauthTokenReady {
         nonce: SmolStr,
@@ -135,8 +145,10 @@ struct PendingReauth {
     deadline: Instant,
     next_attempt_at: Option<Instant>,
     in_flight: bool,
+    forced_refresh_attempted: bool,
 }
 
+#[cfg(test)]
 pub(crate) trait WsSocket: Send {
     fn resolved_route(&self) -> ResolvedRoute;
     fn send_binary<'a>(
@@ -156,36 +168,62 @@ pub(crate) trait WsSocket: Send {
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
 }
 
-impl WsSocket for WsStream {
+pub(crate) enum LiveSocket {
+    Stream(WsStream),
+    #[cfg(test)]
+    Mock(Box<dyn WsSocket>),
+}
+
+impl LiveSocket {
     fn resolved_route(&self) -> ResolvedRoute {
-        self.route().clone()
+        match self {
+            Self::Stream(s) => s.route().clone(),
+            #[cfg(test)]
+            Self::Mock(m) => m.resolved_route(),
+        }
     }
 
-    fn send_binary<'a>(
-        &'a mut self,
+    async fn send_binary(
+        &mut self,
         data: Bytes,
-        cancel: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<(), TransportError>> {
-        Box::pin(WsStream::send_binary(self, data, cancel))
+        cancel: &CancellationToken,
+    ) -> Result<(), TransportError> {
+        match self {
+            Self::Stream(s) => s.send_binary(data, cancel).await,
+            #[cfg(test)]
+            Self::Mock(m) => m.send_binary(data, cancel).await,
+        }
     }
 
-    fn send_ping<'a>(
-        &'a mut self,
+    async fn send_ping(
+        &mut self,
         payload: Bytes,
-        cancel: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<(), TransportError>> {
-        Box::pin(WsStream::send_ping(self, payload, cancel))
+        cancel: &CancellationToken,
+    ) -> Result<(), TransportError> {
+        match self {
+            Self::Stream(s) => s.send_ping(payload, cancel).await,
+            #[cfg(test)]
+            Self::Mock(m) => m.send_ping(payload, cancel).await,
+        }
     }
 
-    fn recv<'a>(
-        &'a mut self,
-        cancel: &'a CancellationToken,
-    ) -> BoxFuture<'a, Result<Option<WsMessage>, TransportError>> {
-        Box::pin(WsStream::recv(self, cancel))
+    async fn recv(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<WsMessage>, TransportError> {
+        match self {
+            Self::Stream(s) => s.recv(cancel).await,
+            #[cfg(test)]
+            Self::Mock(m) => m.recv(cancel).await,
+        }
     }
 
-    fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
-        Box::pin(WsStream::close(*self))
+    async fn close(self) {
+        match self {
+            Self::Stream(s) => s.close().await,
+            #[cfg(test)]
+            Self::Mock(m) => m.close().await,
+        }
     }
 }
 
@@ -194,7 +232,7 @@ pub(crate) type WsConnectFn = Arc<
             url::Url,
             HeaderMap,
             CancellationToken,
-        ) -> BoxFuture<'static, Result<Box<dyn WsSocket>, TransportError>>
+        ) -> BoxFuture<'static, Result<LiveSocket, TransportError>>
         + Send
         + Sync,
 >;
@@ -214,13 +252,13 @@ pub(crate) fn default_ws_connector(transport: Arc<TransportHub>) -> WsConnectFn 
                     &cancel,
                 )
                 .await?;
-            Ok(Box::new(stream) as Box<dyn WsSocket>)
+            Ok(LiveSocket::Stream(stream))
         })
     })
 }
 
 struct LiveConnection {
-    stream: Box<dyn WsSocket>,
+    stream: LiveSocket,
     user_id: SmolStr,
     route: ResolvedRoute,
     rtt_prober: WsRttProber,
@@ -237,9 +275,11 @@ struct Subscribers {
     fear_and_greed: AHashMap<u64, StreamProducer<FearAndGreedSnapshot>>,
     news: AHashMap<u64, StreamProducer<NewsEvent>>,
     market_indices: AHashMap<u64, (AHashSet<SmolStr>, StreamProducer<MarketIndexEvent>)>,
+    market_index_subs: AHashMap<SmolStr, SmallVec<[u64; 2]>>,
     eth_wallet: AHashMap<u64, StreamProducer<WalletTransfer>>,
     sol_wallet: AHashMap<u64, StreamProducer<WalletTransfer>>,
     x: AHashMap<u64, StreamProducer<XFeedEvent>>,
+    gapped: AHashSet<u64>,
 }
 
 impl Subscribers {
@@ -253,6 +293,22 @@ impl Subscribers {
             && self.eth_wallet.is_empty()
             && self.sol_wallet.is_empty()
             && self.x.is_empty()
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        self.crypto_etf.contains_key(&id)
+            || self.market_indices_catalog.contains_key(&id)
+            || self.economic_calendar.contains_key(&id)
+            || self.fear_and_greed.contains_key(&id)
+            || self.news.contains_key(&id)
+            || self.market_indices.contains_key(&id)
+            || self.eth_wallet.contains_key(&id)
+            || self.sol_wallet.contains_key(&id)
+            || self.x.contains_key(&id)
+    }
+
+    fn has_gapped(&self) -> bool {
+        !self.gapped.is_empty()
     }
 
     fn insert(&mut self, id: u64, request: SubscribeRequest) -> CancellationToken {
@@ -284,8 +340,13 @@ impl Subscribers {
             }
             SubscribeRequest::MarketIndices { codes, producer } => {
                 let token = producer.cancel_token();
-                let set: AHashSet<SmolStr> = codes.into_iter().collect();
-                self.market_indices.insert(id, (set, producer));
+                for code in &codes {
+                    self.market_index_subs
+                        .entry(code.clone())
+                        .or_default()
+                        .push(id);
+                }
+                self.market_indices.insert(id, (codes, producer));
                 token
             }
             SubscribeRequest::Wallet {
@@ -313,15 +374,33 @@ impl Subscribers {
     }
 
     fn remove(&mut self, id: u64) -> bool {
+        self.gapped.remove(&id);
+        if let Some((codes, _)) = self.market_indices.remove(&id) {
+            self.remove_from_market_index_subs(id, &codes);
+            return true;
+        }
         self.crypto_etf.remove(&id).is_some()
             || self.market_indices_catalog.remove(&id).is_some()
             || self.economic_calendar.remove(&id).is_some()
             || self.fear_and_greed.remove(&id).is_some()
             || self.news.remove(&id).is_some()
-            || self.market_indices.remove(&id).is_some()
             || self.eth_wallet.remove(&id).is_some()
             || self.sol_wallet.remove(&id).is_some()
             || self.x.remove(&id).is_some()
+    }
+
+    fn remove_from_market_index_subs(&mut self, id: u64, codes: &AHashSet<SmolStr>) {
+        for code in codes {
+            let remove_key = if let Some(list) = self.market_index_subs.get_mut(code) {
+                list.retain(|sub_id| *sub_id != id);
+                list.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                self.market_index_subs.remove(code);
+            }
+        }
     }
 
     fn set_live(&self, id: u64) {
@@ -380,12 +459,18 @@ impl Subscribers {
                 p.set_state(StreamState::Live);
             }
         }
-        for (codes, p) in self.market_indices.values() {
-            if codes
+        if !self.market_indices.is_empty() {
+            let active_codes: AHashSet<&str> = active
                 .iter()
-                .all(|c| active.contains(&SubscriptionTopic::MarketIndex(c.clone())))
-            {
-                p.set_state(StreamState::Live);
+                .filter_map(|t| match t {
+                    SubscriptionTopic::MarketIndex(c) => Some(c.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for (codes, p) in self.market_indices.values() {
+                if codes.iter().all(|c| active_codes.contains(c.as_str())) {
+                    p.set_state(StreamState::Live);
+                }
             }
         }
         if active.contains(&SubscriptionTopic::EthereumWallet) {
@@ -405,42 +490,96 @@ impl Subscribers {
         }
     }
 
-    fn replay_for_subscriber(&self, id: u64, cache: &ReplayCache) {
-        if let Some(producer) = self.crypto_etf.get(&id)
-            && let Some(snapshot) = cache.crypto_etf()
-        {
-            let _ = producer.try_push(snapshot.clone());
-        }
-        if let Some(producer) = self.market_indices_catalog.get(&id)
-            && let Some(catalog) = cache.market_indices_catalog()
-        {
-            let _ = producer.try_push(catalog.clone());
-        }
-        if let Some(producer) = self.economic_calendar.get(&id)
-            && let Some(snapshot) = cache.economic_calendar()
-        {
-            let _ = producer.try_push(snapshot.clone());
-        }
-        if let Some(producer) = self.fear_and_greed.get(&id)
-            && let Some(snapshot) = cache.fear_and_greed()
-        {
-            let _ = producer.try_push(snapshot.clone());
-        }
-        if let Some(producer) = self.news.get(&id)
-            && let Some(snapshot) = cache.replay_news()
-        {
-            let _ = producer.try_push(snapshot);
-        }
-        if let Some((codes, producer)) = self.market_indices.get(&id) {
+    fn replay_for_subscriber(&mut self, id: u64, cache: &ReplayCache) -> PushOutcome {
+        let outcome = if let Some(producer) = self.crypto_etf.get(&id) {
+            cache
+                .crypto_etf()
+                .map_or(PushOutcome::Delivered, |s| producer.try_push(s.clone()))
+        } else if let Some(producer) = self.market_indices_catalog.get(&id) {
+            cache
+                .market_indices_catalog()
+                .map_or(PushOutcome::Delivered, |c| producer.try_push(c.clone()))
+        } else if let Some(producer) = self.economic_calendar.get(&id) {
+            cache
+                .economic_calendar()
+                .map_or(PushOutcome::Delivered, |s| producer.try_push(s.clone()))
+        } else if let Some(producer) = self.fear_and_greed.get(&id) {
+            cache
+                .fear_and_greed()
+                .map_or(PushOutcome::Delivered, |s| producer.try_push(s.clone()))
+        } else if let Some(producer) = self.news.get(&id) {
+            cache
+                .replay_news()
+                .map_or(PushOutcome::Delivered, |s| producer.try_push(s))
+        } else if let Some((codes, producer)) = self.market_indices.get(&id) {
+            let mut result = PushOutcome::Delivered;
             for code in codes {
                 if let Some(series) = cache.market_index_intraday(code.as_str()) {
-                    let _ = producer.try_push(MarketIndexEvent::Intraday(series.clone()));
+                    match producer.try_push(MarketIndexEvent::Intraday(series.clone())) {
+                        PushOutcome::Delivered => {}
+                        other => {
+                            result = other;
+                            break;
+                        }
+                    }
                 }
                 if let Some(quote) = cache.market_index_quote(code.as_str()) {
-                    let _ = producer.try_push(MarketIndexEvent::Quote(quote.clone()));
+                    match producer.try_push(MarketIndexEvent::Quote(quote.clone())) {
+                        PushOutcome::Delivered => {}
+                        other => {
+                            result = other;
+                            break;
+                        }
+                    }
+                }
+            }
+            result
+        } else {
+            PushOutcome::Delivered
+        };
+
+        if outcome == PushOutcome::BackpressureGap {
+            self.gapped.insert(id);
+        }
+        outcome
+    }
+
+    fn resync_gapped(&mut self, cache: &ReplayCache) -> bool {
+        if self.gapped.is_empty() {
+            return false;
+        }
+        let ids: SmallVec<[u64; 8]> = self.gapped.iter().copied().collect();
+        let mut had_closed = false;
+        for id in ids {
+            let is_cached_domain = self.crypto_etf.contains_key(&id)
+                || self.market_indices_catalog.contains_key(&id)
+                || self.economic_calendar.contains_key(&id)
+                || self.fear_and_greed.contains_key(&id)
+                || self.news.contains_key(&id)
+                || self.market_indices.contains_key(&id);
+            if !is_cached_domain {
+                let closed = self.eth_wallet.get(&id).is_some_and(|p| p.is_closed())
+                    || self.sol_wallet.get(&id).is_some_and(|p| p.is_closed())
+                    || self.x.get(&id).is_some_and(|p| p.is_closed());
+                if closed {
+                    self.remove(id);
+                    had_closed = true;
+                }
+                continue;
+            }
+            match self.replay_for_subscriber(id, cache) {
+                PushOutcome::Delivered => {
+                    self.gapped.remove(&id);
+                    self.set_live(id);
+                }
+                PushOutcome::BackpressureGap => {}
+                PushOutcome::Closed => {
+                    self.remove(id);
+                    had_closed = true;
                 }
             }
         }
+        had_closed
     }
 
     fn desired_topics(&self) -> Vec<SubscriptionTopic> {
@@ -467,10 +606,8 @@ impl Subscribers {
         if !self.news.is_empty() {
             set.insert(SubscriptionTopic::News);
         }
-        for (codes, _) in self.market_indices.values() {
-            for code in codes {
-                set.insert(SubscriptionTopic::MarketIndex(code.clone()));
-            }
+        for code in self.market_index_subs.keys() {
+            set.insert(SubscriptionTopic::MarketIndex(code.clone()));
         }
         if !self.eth_wallet.is_empty() {
             set.insert(SubscriptionTopic::EthereumWallet);
@@ -515,6 +652,8 @@ impl Subscribers {
     }
 
     fn close_all(&mut self, reason: StreamCloseReason) {
+        self.gapped.clear();
+        self.market_index_subs.clear();
         for (_, p) in self.crypto_etf.drain() {
             p.close(reason);
         }
@@ -547,116 +686,248 @@ impl Subscribers {
     fn close_for_topic(&mut self, topic: &SubscriptionTopic, reason: StreamCloseReason) {
         match topic {
             SubscriptionTopic::CryptoEtf => {
-                for (_, p) in self.crypto_etf.drain() {
+                for (id, p) in self.crypto_etf.drain() {
+                    self.gapped.remove(&id);
                     p.close(reason);
                 }
             }
             SubscriptionTopic::MarketIndicesCatalog => {
-                for (_, p) in self.market_indices_catalog.drain() {
+                for (id, p) in self.market_indices_catalog.drain() {
+                    self.gapped.remove(&id);
                     p.close(reason);
                 }
             }
             SubscriptionTopic::EconomicCalendar => {
-                for (_, p) in self.economic_calendar.drain() {
+                for (id, p) in self.economic_calendar.drain() {
+                    self.gapped.remove(&id);
                     p.close(reason);
                 }
             }
             SubscriptionTopic::FearAndGreed => {
-                for (_, p) in self.fear_and_greed.drain() {
+                for (id, p) in self.fear_and_greed.drain() {
+                    self.gapped.remove(&id);
                     p.close(reason);
                 }
             }
             SubscriptionTopic::News => {
-                for (_, p) in self.news.drain() {
+                for (id, p) in self.news.drain() {
+                    self.gapped.remove(&id);
                     p.close(reason);
                 }
             }
             SubscriptionTopic::MarketIndex(code) => {
-                let matching_ids: Vec<u64> = self
-                    .market_indices
-                    .iter()
-                    .filter_map(|(&id, (codes, _))| codes.contains(code).then_some(id))
-                    .collect();
+                let matching_ids: SmallVec<[u64; 4]> = self
+                    .market_index_subs
+                    .get(code)
+                    .map(|list| list.iter().copied().collect())
+                    .unwrap_or_default();
                 for id in matching_ids {
-                    if let Some((_, p)) = self.market_indices.remove(&id) {
+                    self.gapped.remove(&id);
+                    if let Some((codes, p)) = self.market_indices.remove(&id) {
+                        self.remove_from_market_index_subs(id, &codes);
                         p.close(reason);
                     }
                 }
             }
             SubscriptionTopic::EthereumWallet => {
-                for (_, p) in self.eth_wallet.drain() {
+                for (id, p) in self.eth_wallet.drain() {
+                    self.gapped.remove(&id);
                     p.close(reason);
                 }
             }
             SubscriptionTopic::SolanaWallet => {
-                for (_, p) in self.sol_wallet.drain() {
+                for (id, p) in self.sol_wallet.drain() {
+                    self.gapped.remove(&id);
                     p.close(reason);
                 }
             }
             SubscriptionTopic::XFeed => {
-                for (_, p) in self.x.drain() {
+                for (id, p) in self.x.drain() {
+                    self.gapped.remove(&id);
                     p.close(reason);
                 }
             }
         }
     }
 
-    fn dispatch_event(&self, event: DecodedPushEvent, replay_cache: &mut ReplayCache) {
-        replay_cache.apply_push(&event);
-
+    fn dispatch_event(&mut self, event: DecodedPushEvent, replay_cache: &mut ReplayCache) -> bool {
+        let mut closed_ids: SmallVec<[u64; 4]> = SmallVec::new();
         match event {
             DecodedPushEvent::News(ev) => {
-                for producer in self.news.values() {
-                    let _ = producer.try_push(ev.clone());
+                if self.news.is_empty() {
+                    return false;
                 }
+                replay_cache.apply_news(&ev);
+                deliver_to_map(&self.news, ev, &mut self.gapped, &mut closed_ids, false);
             }
             DecodedPushEvent::MarketIndicesCatalog(catalog) => {
-                for producer in self.market_indices_catalog.values() {
-                    let _ = producer.try_push(catalog.clone());
+                if self.market_indices_catalog.is_empty() {
+                    return false;
                 }
+                replay_cache.apply_push(&DecodedPushEvent::MarketIndicesCatalog(catalog.clone()));
+                deliver_to_map(
+                    &self.market_indices_catalog,
+                    catalog,
+                    &mut self.gapped,
+                    &mut closed_ids,
+                    true,
+                );
             }
             DecodedPushEvent::MarketIndexQuote(quote) => {
-                for (codes, producer) in self.market_indices.values() {
-                    if codes.contains(&quote.code) {
-                        let _ = producer.try_push(MarketIndexEvent::Quote(quote.clone()));
-                    }
+                let Some(sub_ids) = self.market_index_subs.get(&quote.code) else {
+                    return false;
+                };
+                if sub_ids.is_empty() {
+                    return false;
                 }
+                replay_cache.apply_push(&DecodedPushEvent::MarketIndexQuote(quote.clone()));
+                deliver_to_market_index_subs(
+                    sub_ids,
+                    &self.market_indices,
+                    MarketIndexEvent::Quote(quote),
+                    &mut self.gapped,
+                    &mut closed_ids,
+                );
             }
             DecodedPushEvent::MarketIndexIntraday(series) => {
-                for (codes, producer) in self.market_indices.values() {
-                    if codes.contains(&series.code) {
-                        let _ = producer.try_push(MarketIndexEvent::Intraday(series.clone()));
-                    }
+                let Some(sub_ids) = self.market_index_subs.get(&series.code) else {
+                    return false;
+                };
+                if sub_ids.is_empty() {
+                    return false;
                 }
+                replay_cache.apply_push(&DecodedPushEvent::MarketIndexIntraday(series.clone()));
+                deliver_to_market_index_subs(
+                    sub_ids,
+                    &self.market_indices,
+                    MarketIndexEvent::Intraday(series),
+                    &mut self.gapped,
+                    &mut closed_ids,
+                );
             }
             DecodedPushEvent::CryptoEtf(snapshot) => {
-                for producer in self.crypto_etf.values() {
-                    let _ = producer.try_push(snapshot.clone());
+                if self.crypto_etf.is_empty() {
+                    return false;
                 }
+                replay_cache.apply_push(&DecodedPushEvent::CryptoEtf(snapshot.clone()));
+                deliver_to_map(
+                    &self.crypto_etf,
+                    snapshot,
+                    &mut self.gapped,
+                    &mut closed_ids,
+                    true,
+                );
             }
             DecodedPushEvent::EconomicCalendar(snapshot) => {
-                for producer in self.economic_calendar.values() {
-                    let _ = producer.try_push(snapshot.clone());
+                if self.economic_calendar.is_empty() {
+                    return false;
                 }
+                replay_cache.apply_push(&DecodedPushEvent::EconomicCalendar(snapshot.clone()));
+                deliver_to_map(
+                    &self.economic_calendar,
+                    snapshot,
+                    &mut self.gapped,
+                    &mut closed_ids,
+                    true,
+                );
             }
             DecodedPushEvent::FearAndGreed(snapshot) => {
-                for producer in self.fear_and_greed.values() {
-                    let _ = producer.try_push(snapshot.clone());
+                if self.fear_and_greed.is_empty() {
+                    return false;
                 }
+                replay_cache.apply_push(&DecodedPushEvent::FearAndGreed(snapshot.clone()));
+                deliver_to_map(
+                    &self.fear_and_greed,
+                    snapshot,
+                    &mut self.gapped,
+                    &mut closed_ids,
+                    true,
+                );
             }
             DecodedPushEvent::WalletTransfer(transfer) => {
                 let targets = match transfer.chain {
                     WalletChain::Ethereum => &self.eth_wallet,
                     WalletChain::Solana => &self.sol_wallet,
                 };
-                for producer in targets.values() {
-                    let _ = producer.try_push(transfer.clone());
+                if targets.is_empty() {
+                    return false;
                 }
+                deliver_to_map(targets, transfer, &mut self.gapped, &mut closed_ids, true);
             }
             DecodedPushEvent::XFeed(ev) => {
-                for producer in self.x.values() {
-                    let _ = producer.try_push(ev.clone());
+                if self.x.is_empty() {
+                    return false;
                 }
+                deliver_to_map(&self.x, ev, &mut self.gapped, &mut closed_ids, true);
+            }
+        }
+
+        if closed_ids.is_empty() {
+            return false;
+        }
+        for id in closed_ids {
+            self.remove(id);
+        }
+        true
+    }
+}
+
+fn deliver_to_map<T: Clone>(
+    map: &AHashMap<u64, StreamProducer<T>>,
+    item: T,
+    gapped: &mut AHashSet<u64>,
+    closed_ids: &mut SmallVec<[u64; 4]>,
+    recover_on_deliver: bool,
+) {
+    let mut item = Some(item);
+    let mut iter = map.iter().peekable();
+    while let Some((&id, producer)) = iter.next() {
+        let payload = if iter.peek().is_none() {
+            item.take().expect("last subscriber receives owned payload")
+        } else {
+            item.as_ref().expect("payload available").clone()
+        };
+        match producer.try_push(payload) {
+            PushOutcome::Delivered => {
+                if recover_on_deliver && gapped.remove(&id) {
+                    producer.set_state(StreamState::Live);
+                }
+            }
+            PushOutcome::BackpressureGap => {
+                gapped.insert(id);
+            }
+            PushOutcome::Closed => {
+                closed_ids.push(id);
+            }
+        }
+    }
+}
+
+fn deliver_to_market_index_subs(
+    sub_ids: &[u64],
+    market_indices: &AHashMap<u64, (AHashSet<SmolStr>, StreamProducer<MarketIndexEvent>)>,
+    event: MarketIndexEvent,
+    gapped: &mut AHashSet<u64>,
+    closed_ids: &mut SmallVec<[u64; 4]>,
+) {
+    let mut item = Some(event);
+    let last_idx = sub_ids.len().saturating_sub(1);
+    for (idx, &id) in sub_ids.iter().enumerate() {
+        let Some((_, producer)) = market_indices.get(&id) else {
+            continue;
+        };
+        let payload = if idx == last_idx {
+            item.take().expect("last subscriber receives owned event")
+        } else {
+            item.as_ref().expect("event available").clone()
+        };
+        match producer.try_push(payload) {
+            PushOutcome::Delivered => {}
+            PushOutcome::BackpressureGap => {
+                gapped.insert(id);
+            }
+            PushOutcome::Closed => {
+                closed_ids.push(id);
             }
         }
     }
@@ -687,8 +958,9 @@ pub(crate) struct SessionActor {
     ws_metrics_tx: watch::Sender<Option<WsConnectionMetrics>>,
     session_rx: watch::Receiver<AuthSessionState>,
     proxy_rx: watch::Receiver<ProxyRouterEvent>,
-    cmd_tx: mpsc::WeakUnboundedSender<SessionCommand>,
-    cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    cmd_rx: mpsc::Receiver<SessionCommand>,
+    ctrl_tx: mpsc::UnboundedSender<InternalEvent>,
+    ctrl_rx: mpsc::UnboundedReceiver<InternalEvent>,
     shutdown: CancellationToken,
     ws: Option<LiveConnection>,
     wire_buf: bitcode::Buffer,
@@ -699,11 +971,13 @@ pub(crate) struct SessionActor {
     replay_cache: ReplayCache,
     reconnect_at: Option<Instant>,
     reconnect_attempt: u32,
+    resync_at: Option<Instant>,
 }
 
 impl SessionActor {
-    pub(crate) fn spawn(args: SessionActorArgs) -> mpsc::UnboundedSender<SessionCommand> {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    pub(crate) fn spawn(args: SessionActorArgs) -> mpsc::Sender<SessionCommand> {
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let session_rx = args.auth.subscribe_session();
         let proxy_rx = args.transport.router().subscribe();
         let runtime = args.runtime.clone();
@@ -719,8 +993,9 @@ impl SessionActor {
             ws_metrics_tx: args.ws_metrics_tx,
             session_rx,
             proxy_rx,
-            cmd_tx: cmd_tx.downgrade(),
             cmd_rx,
+            ctrl_tx,
+            ctrl_rx,
             shutdown: args.shutdown,
             ws: None,
             wire_buf: bitcode::Buffer::new(),
@@ -731,16 +1006,25 @@ impl SessionActor {
             replay_cache: ReplayCache::new(),
             reconnect_at: None,
             reconnect_attempt: 0,
+            resync_at: None,
         };
         runtime.spawn(actor.run());
         cmd_tx
     }
 
     async fn run(mut self) {
+        let timer_sleep = tokio::time::sleep_until(Instant::now());
+        tokio::pin!(timer_sleep);
+        let mut armed_deadline: Option<Instant> = None;
+
         loop {
             let next_deadline = self.next_timer_deadline();
-            let timer_sleep = next_deadline.map(tokio::time::sleep_until);
-            tokio::pin!(timer_sleep);
+            if next_deadline != armed_deadline {
+                if let Some(deadline) = next_deadline {
+                    timer_sleep.as_mut().reset(deadline);
+                }
+                armed_deadline = next_deadline;
+            }
 
             tokio::select! {
                 biased;
@@ -751,6 +1035,11 @@ impl SessionActor {
                 _ = self.proxy_rx.changed() => {
                     self.on_proxy_table_changed().await;
                 }
+                ctrl = self.ctrl_rx.recv() => {
+                    if let Some(ev) = ctrl {
+                        self.handle_internal_event(ev).await;
+                    }
+                }
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
                         break;
@@ -760,7 +1049,8 @@ impl SessionActor {
                 frame = recv_live(&mut self.ws, &self.shutdown), if self.ws.is_some() => {
                     self.handle_ws_recv(frame).await;
                 }
-                _ = wait_timer(timer_sleep), if next_deadline.is_some() => {
+                _ = &mut timer_sleep, if armed_deadline.is_some() => {
+                    armed_deadline = None;
                     self.on_timer_tick(Instant::now()).await;
                 }
             }
@@ -794,10 +1084,15 @@ impl SessionActor {
             SessionCommand::Subscribe { request, reply } => {
                 self.handle_subscribe(request, reply).await;
             }
-            SessionCommand::SubscriberCancelled(sub_id) => {
+        }
+    }
+
+    async fn handle_internal_event(&mut self, ev: InternalEvent) {
+        match ev {
+            InternalEvent::SubscriberCancelled(sub_id) => {
                 self.handle_subscriber_cancelled(sub_id).await;
             }
-            SessionCommand::ReauthTokenReady { nonce, outcome } => {
+            InternalEvent::ReauthTokenReady { nonce, outcome } => {
                 self.handle_reauth_token_ready(nonce, outcome).await;
             }
         }
@@ -807,10 +1102,38 @@ impl SessionActor {
         if self.ws.is_some() {
             return Ok(());
         }
-        let (access_token, dpop_key, user_id) = self
-            .auth
-            .access_token_with_user(DEFAULT_EARLY_REFRESH_SECS)
-            .await?;
+        if self.shutdown.is_cancelled() {
+            return Err(KytrixError::Closed);
+        }
+
+        let _ = self.session_rx.borrow_and_update();
+        let auth = Arc::clone(&self.auth);
+        let token_fut = auth.access_token_with_user(DEFAULT_EARLY_REFRESH_SECS);
+        tokio::pin!(token_fut);
+
+        let (access_token, dpop_key, user_id) = loop {
+            tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => return Err(KytrixError::Closed),
+                changed = self.session_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(KytrixError::Closed);
+                    }
+                    let next = self.session_rx.borrow_and_update().clone();
+                    if !matches!(next, AuthSessionState::SignedIn(_)) {
+                        let _ = self.entitlements_tx.send_replace(None);
+                        self.disconnect_fatal(
+                            RpcFailure::Unknown(MutationUnknown::Authentication),
+                            StreamCloseReason::Authentication,
+                        )
+                        .await;
+                        return Err(KytrixError::Authentication);
+                    }
+                }
+                res = &mut token_fut => break res?,
+            }
+        };
+
         let now_secs = (self.clock)();
         let htu = self.endpoints.ws_dpop_htu();
         let proof = dpop_key.sign_proof(
@@ -823,16 +1146,10 @@ impl SessionActor {
         let auth_header = Zeroizing::new(format!("DPoP {}", access_token.as_str()));
 
         let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, sensitive_header_value(auth_header.as_str()));
+        headers.insert(HEADER_DPOP, sensitive_header_value(&proof));
         headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(auth_header.as_str()).expect("valid ascii auth header"),
-        );
-        headers.insert(
-            HeaderName::from_static("dpop"),
-            HeaderValue::from_str(&proof).expect("valid ascii dpop header"),
-        );
-        headers.insert(
-            HeaderName::from_static("sec-websocket-protocol"),
+            HEADER_SEC_WS_PROTOCOL,
             HeaderValue::from_static(WS_SUBPROTOCOL_V1),
         );
 
@@ -851,6 +1168,42 @@ impl SessionActor {
         let stream = loop {
             tokio::select! {
                 biased;
+                _ = self.shutdown.cancelled() => {
+                    dial_cancel.cancel();
+                    return Err(KytrixError::Closed);
+                }
+                changed = self.session_rx.changed() => {
+                    if changed.is_err() {
+                        dial_cancel.cancel();
+                        return Err(KytrixError::Closed);
+                    }
+                    let next = self.session_rx.borrow_and_update().clone();
+                    match next {
+                        AuthSessionState::SignedIn(ref id) if id.user_id == user_id => {}
+                        AuthSessionState::SignedIn(_) => {
+                            dial_cancel.cancel();
+                            let _ = self.entitlements_tx.send_replace(None);
+                            self.disconnect_fatal(
+                                RpcFailure::Rejected(KytrixError::AccountChanged),
+                                StreamCloseReason::Authentication,
+                            )
+                            .await;
+                            return Err(KytrixError::AccountChanged);
+                        }
+                        AuthSessionState::SignedOut
+                        | AuthSessionState::RefreshOutcomeUnknown
+                        | AuthSessionState::Invalidated => {
+                            dial_cancel.cancel();
+                            let _ = self.entitlements_tx.send_replace(None);
+                            self.disconnect_fatal(
+                                RpcFailure::Unknown(MutationUnknown::Authentication),
+                                StreamCloseReason::Authentication,
+                            )
+                            .await;
+                            return Err(KytrixError::Authentication);
+                        }
+                    }
+                }
                 _ = self.proxy_rx.changed() => {
                     let _ = self.proxy_rx.borrow_and_update();
                     match self.transport.router().check_route(
@@ -879,8 +1232,34 @@ impl SessionActor {
             }
         };
 
+        let current_session = self.session_rx.borrow_and_update().clone();
+        match current_session {
+            AuthSessionState::SignedIn(ref id) if id.user_id == user_id => {}
+            AuthSessionState::SignedIn(_) => {
+                stream.close().await;
+                let _ = self.entitlements_tx.send_replace(None);
+                self.disconnect_fatal(
+                    RpcFailure::Rejected(KytrixError::AccountChanged),
+                    StreamCloseReason::Authentication,
+                )
+                .await;
+                return Err(KytrixError::AccountChanged);
+            }
+            AuthSessionState::SignedOut
+            | AuthSessionState::RefreshOutcomeUnknown
+            | AuthSessionState::Invalidated => {
+                stream.close().await;
+                let _ = self.entitlements_tx.send_replace(None);
+                self.disconnect_fatal(
+                    RpcFailure::Unknown(MutationUnknown::Authentication),
+                    StreamCloseReason::Authentication,
+                )
+                .await;
+                return Err(KytrixError::Authentication);
+            }
+        }
+
         let mut route = stream.resolved_route();
-        let _ = self.session_rx.borrow_and_update();
         let _ = self.proxy_rx.borrow_and_update();
         match self
             .transport
@@ -945,14 +1324,34 @@ impl SessionActor {
         }
     }
 
+    fn external_pending_count(&self) -> usize {
+        self.pending_rpcs
+            .values()
+            .filter(|p| {
+                matches!(
+                    p.waiter,
+                    PendingWaiter::External(_) | PendingWaiter::Subscribe { .. }
+                )
+            })
+            .count()
+    }
+
     async fn handle_external_rpc(&mut self, rpc: ExternalRpc) {
-        if self.pending_rpcs.len() >= self.config.max_pending_rpcs {
+        if self.external_pending_count() >= self.config.max_pending_rpcs {
             rpc.fail(RpcFailure::Rejected(KytrixError::RateLimited));
             return;
         }
+        let was_disconnected = self.ws.is_none();
         if let Err(err) = self.connect_now().await {
             rpc.fail(RpcFailure::Rejected(err));
             return;
+        }
+        if was_disconnected && !self.subscribers.is_empty() {
+            self.sync_subscriptions_if_needed().await;
+            if self.ws.is_none() {
+                rpc.fail(RpcFailure::Unknown(MutationUnknown::Write));
+                return;
+            }
         }
         let id = self.id_gen.next_id();
         match rpc.into_wire_and_waiter(id, &mut self.wire_buf) {
@@ -960,8 +1359,9 @@ impl SessionActor {
                 self.send_pending_rpc(id, frame, PendingWaiter::External(waiter))
                     .await;
             }
-            Err(err) => {
-                let _ = err;
+            Err((waiter, err)) => {
+                waiter.fail(RpcFailure::Rejected(err));
+                self.update_idle_deadline();
             }
         }
     }
@@ -988,26 +1388,29 @@ impl SessionActor {
         };
 
         if already_covered {
-            self.subscribers
+            let _ = self
+                .subscribers
                 .replay_for_subscriber(sub_id, &self.replay_cache);
             self.subscribers.set_live(sub_id);
             self.spawn_cancel_watcher(sub_id, cancel_token);
+            self.update_resync_schedule();
             self.update_idle_deadline();
             let _ = reply.send(Ok(()));
             return;
         }
 
-        if self.pending_rpcs.len() >= self.config.max_pending_rpcs {
+        if self.external_pending_count() >= self.config.max_pending_rpcs {
             self.subscribers.remove(sub_id);
+            self.update_idle_deadline();
             let _ = reply.send(Err(KytrixError::RateLimited));
             return;
         }
 
-        self.spawn_cancel_watcher(sub_id, cancel_token);
         let desired = self.subscribers.desired_topics();
         let id = self.id_gen.next_id();
         match encode_set_subscriptions(id, &desired, &mut self.wire_buf) {
             Ok(frame) => {
+                self.spawn_cancel_watcher(sub_id, cancel_token);
                 self.send_pending_rpc(
                     id,
                     frame,
@@ -1021,17 +1424,18 @@ impl SessionActor {
             }
             Err(err) => {
                 self.subscribers.remove(sub_id);
+                self.update_idle_deadline();
                 let _ = reply.send(Err(err));
             }
         }
     }
 
     fn spawn_cancel_watcher(&self, sub_id: u64, token: CancellationToken) {
-        let weak_tx = self.cmd_tx.clone();
+        let weak_tx = self.ctrl_tx.downgrade();
         self.runtime.spawn(async move {
             token.cancelled().await;
             if let Some(tx) = weak_tx.upgrade() {
-                let _ = tx.send(SessionCommand::SubscriberCancelled(sub_id));
+                let _ = tx.send(InternalEvent::SubscriberCancelled(sub_id));
             }
         });
     }
@@ -1041,6 +1445,7 @@ impl SessionActor {
             return;
         }
         self.prune_caches();
+        self.update_resync_schedule();
         if self.subscribers.is_empty() {
             self.reconnect_at = None;
             self.reconnect_attempt = 0;
@@ -1054,19 +1459,36 @@ impl SessionActor {
         self.replay_cache.retain_topics(&active);
     }
 
+    fn update_resync_schedule(&mut self) {
+        if self.subscribers.has_gapped() && self.ws.is_some() {
+            if self.resync_at.is_none() {
+                self.resync_at = Some(Instant::now() + RESYNC_POLL_INTERVAL);
+            }
+        } else {
+            self.resync_at = None;
+        }
+    }
+
     async fn sync_subscriptions_if_needed(&mut self) {
         let Some(ws) = &self.ws else {
             return;
         };
-        let desired = self.subscribers.desired_topics();
-        let desired_set: AHashSet<SubscriptionTopic> = desired.iter().cloned().collect();
+        let desired_set = self.subscribers.desired_topic_set();
         if desired_set == ws.active_topics {
             return;
         }
+        let mut desired: Vec<SubscriptionTopic> = desired_set.into_iter().collect();
+        desired.sort();
         let id = self.id_gen.next_id();
-        if let Ok(frame) = encode_set_subscriptions(id, &desired, &mut self.wire_buf) {
-            self.send_pending_rpc(id, frame, PendingWaiter::InternalSync)
-                .await;
+        match encode_set_subscriptions(id, &desired, &mut self.wire_buf) {
+            Ok(frame) => {
+                self.send_pending_rpc(id, frame, PendingWaiter::InternalSync)
+                    .await;
+            }
+            Err(_) => {
+                self.handle_transient_disconnect(MutationUnknown::Protocol)
+                    .await;
+            }
         }
     }
 
@@ -1096,7 +1518,7 @@ impl SessionActor {
                 self.handle_transient_disconnect(MutationUnknown::Protocol)
                     .await;
             }
-            Ok(Some(WsMessage::Close)) | Ok(None) => {
+            Ok(Some(WsMessage::Close(_))) | Ok(None) => {
                 self.handle_transient_disconnect(MutationUnknown::Disconnected)
                     .await;
             }
@@ -1109,7 +1531,7 @@ impl SessionActor {
 
     async fn handle_binary_frame(&mut self, raw: &[u8]) {
         let now_secs = (self.clock)();
-        let decoded = match decode_server_frame(raw, &mut self.wire_buf) {
+        let decoded = match decode_server_frame_model(raw, &mut self.wire_buf, now_secs) {
             Ok(frame) => frame,
             Err(_) => {
                 self.handle_transient_disconnect(MutationUnknown::Protocol)
@@ -1119,44 +1541,48 @@ impl SessionActor {
         };
 
         match decoded {
-            wire::ServerFrame::Response { id, result } => {
+            DecodedServerFrame::Response { id, result } => {
                 self.handle_response(id, result).await;
             }
-            wire::ServerFrame::Push(event) => {
-                let decoded_event = match decode_push_event(event) {
-                    Ok(ev) => ev,
-                    Err(_) => {
-                        self.handle_transient_disconnect(MutationUnknown::Protocol)
-                            .await;
-                        return;
-                    }
-                };
-                self.subscribers
+            DecodedServerFrame::Push(decoded_event) => {
+                let had_closed = self
+                    .subscribers
                     .dispatch_event(decoded_event, &mut self.replay_cache);
+                self.update_resync_schedule();
+                if had_closed {
+                    self.prune_caches();
+                    self.sync_subscriptions_if_needed().await;
+                    self.update_idle_deadline();
+                }
             }
-            wire::ServerFrame::SessionState(state) => match decode_session_state(state) {
-                Ok((identity, entitlements)) => {
-                    self.auth.apply_live_identity(identity);
-                    let _ = self.entitlements_tx.send_replace(Some(entitlements));
-                }
-                Err(_) => {
+            DecodedServerFrame::SessionState {
+                identity,
+                entitlements,
+            } => {
+                let user_matches = self
+                    .ws
+                    .as_ref()
+                    .is_some_and(|ws| ws.user_id == identity.user_id);
+                if !user_matches {
                     self.handle_transient_disconnect(MutationUnknown::Protocol)
                         .await;
+                    return;
                 }
-            },
-            wire::ServerFrame::AuthChallenge {
-                nonce,
-                expires_at_ms,
-            } => match decode_auth_challenge(nonce, expires_at_ms, now_secs) {
-                Ok(challenge) => {
-                    self.handle_auth_challenge(challenge, now_secs);
-                }
-                Err(_) => {
-                    self.handle_transient_disconnect(MutationUnknown::Protocol)
-                        .await;
-                }
-            },
-            wire::ServerFrame::Disconnected(reason) => {
+                self.auth.apply_live_identity(identity);
+                self.entitlements_tx.send_if_modified(|current| {
+                    if let Some(prev) = current
+                        && (entitlements.revision < prev.revision || *prev == entitlements)
+                    {
+                        return false;
+                    }
+                    *current = Some(entitlements);
+                    true
+                });
+            }
+            DecodedServerFrame::AuthChallenge(challenge) => {
+                self.handle_auth_challenge(challenge, now_secs);
+            }
+            DecodedServerFrame::Disconnected(reason) => {
                 self.handle_server_disconnected(reason).await;
             }
         }
@@ -1168,9 +1594,15 @@ impl SessionActor {
             | wire::DisconnectReason::RefreshTokenReuse
             | wire::DisconnectReason::UserRevoked
             | wire::DisconnectReason::UserDisabled => {
-                let _ = self.entitlements_tx.send_replace(None);
-                self.auth.invalidate_session().await;
-                let _ = self.session_rx.borrow_and_update();
+                let ws_user_id = self.ws.as_ref().map(|ws| ws.user_id.clone());
+                let invalidated = match ws_user_id {
+                    Some(ref uid) => self.auth.invalidate_session_for_user(uid.as_str()).await,
+                    None => false,
+                };
+                if invalidated {
+                    let _ = self.entitlements_tx.send_replace(None);
+                    let _ = self.session_rx.borrow_and_update();
+                }
                 self.disconnect_fatal(
                     RpcFailure::Unknown(MutationUnknown::Authentication),
                     StreamCloseReason::Authentication,
@@ -1205,11 +1637,12 @@ impl SessionActor {
     async fn handle_response(
         &mut self,
         id: u32,
-        result: Result<wire::ResponsePayload, wire::ErrorCode>,
+        result: Result<DecodedResponsePayload, wire::ErrorCode>,
     ) {
         let Some(pending) = self.pending_rpcs.remove(&id) else {
             return;
         };
+        let mut needs_resync = false;
         match pending.waiter {
             PendingWaiter::External(waiter) => {
                 waiter.resolve(result);
@@ -1238,23 +1671,34 @@ impl SessionActor {
                     }
                     if let Some(err) = rejected_match {
                         self.subscribers.remove(sub_id);
-                        self.replay_cache.retain_topics(&active);
+                        self.subscribers.set_live_for_active(&active);
                         let _ = reply.send(Err(err));
+                        needs_resync = true;
                     } else if requested.iter().all(|t| active.contains(t)) {
-                        self.subscribers
-                            .replay_for_subscriber(sub_id, &self.replay_cache);
-                        self.replay_cache.retain_topics(&active);
-                        self.subscribers.set_live(sub_id);
-                        let _ = reply.send(Ok(()));
+                        if self.subscribers.contains(sub_id) {
+                            let _ = self
+                                .subscribers
+                                .replay_for_subscriber(sub_id, &self.replay_cache);
+                            self.replay_cache.retain_topics(&active);
+                            self.subscribers.set_live_for_active(&active);
+                            self.update_resync_schedule();
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            self.subscribers.set_live_for_active(&active);
+                            let _ = reply.send(Err(KytrixError::Cancelled));
+                            needs_resync = true;
+                        }
                     } else {
                         self.subscribers.remove(sub_id);
-                        self.replay_cache.retain_topics(&active);
+                        self.subscribers.set_live_for_active(&active);
                         let _ = reply.send(Err(protocol_err("subscription topic not confirmed")));
+                        needs_resync = true;
                     }
                 }
                 Err(err) => {
                     self.subscribers.remove(sub_id);
                     let _ = reply.send(Err(err));
+                    needs_resync = true;
                 }
             },
             PendingWaiter::InternalSync => match decode_set_subscriptions_response(result) {
@@ -1278,6 +1722,7 @@ impl SessionActor {
                 Err(_) => {
                     self.handle_transient_disconnect(MutationUnknown::Protocol)
                         .await;
+                    return;
                 }
             },
             PendingWaiter::Reauthenticate { nonce } => match decode_reauthenticate_response(result)
@@ -1288,19 +1733,50 @@ impl SessionActor {
                         ws.pending_reauth = None;
                     }
                 }
+                Err(KytrixError::Authentication) => {
+                    let should_force_refresh = self
+                        .ws
+                        .as_mut()
+                        .and_then(|ws| ws.pending_reauth.as_mut())
+                        .filter(|reauth| reauth.nonce == nonce && !reauth.forced_refresh_attempted)
+                        .map(|reauth| {
+                            reauth.forced_refresh_attempted = true;
+                            reauth.in_flight = true;
+                            reauth.next_attempt_at = None;
+                        })
+                        .is_some();
+                    if should_force_refresh {
+                        self.auth.clear_cached_access_token();
+                        self.spawn_reauth_token_fetch(nonce);
+                    } else {
+                        self.schedule_reauth_retry(nonce);
+                    }
+                }
                 Err(_) => {
                     self.schedule_reauth_retry(nonce);
                 }
             },
+        }
+        if needs_resync {
+            self.prune_caches();
+            self.sync_subscriptions_if_needed().await;
         }
         self.update_idle_deadline();
     }
 
     fn handle_auth_challenge(&mut self, challenge: DecodedAuthChallenge, now_secs: i64) {
         let now_ms = now_secs.saturating_mul(1_000);
-        let remaining_ms = (challenge.expires_at_ms - now_ms).max(0) as u64;
-        let deadline =
-            Instant::now() + Duration::from_millis(remaining_ms) + self.config.auth_grace_period;
+        let remaining_ms = challenge
+            .expires_at_ms
+            .saturating_sub(now_ms)
+            .clamp(0, MAX_AUTH_CHALLENGE_TTL_MS) as u64;
+        let ttl = Duration::from_millis(remaining_ms)
+            .saturating_add(self.config.auth_grace_period)
+            .min(Duration::from_secs(MAX_AUTH_DEADLINE_SECS));
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(ttl)
+            .unwrap_or_else(|| now + Duration::from_secs(60));
         let nonce = challenge.nonce;
         self.ws
             .as_mut()
@@ -1310,13 +1786,14 @@ impl SessionActor {
             deadline,
             next_attempt_at: None,
             in_flight: true,
+            forced_refresh_attempted: false,
         });
         self.spawn_reauth_token_fetch(nonce);
     }
 
     fn spawn_reauth_token_fetch(&self, nonce: SmolStr) {
         let auth = Arc::clone(&self.auth);
-        let weak_tx = self.cmd_tx.clone();
+        let weak_tx = self.ctrl_tx.downgrade();
         let htu = self.endpoints.ws_dpop_htu();
         let clock = Arc::clone(&self.clock);
         self.runtime.spawn(async move {
@@ -1334,7 +1811,7 @@ impl SessionActor {
                 Err(err) => Err(err),
             };
             if let Some(tx) = weak_tx.upgrade() {
-                let _ = tx.send(SessionCommand::ReauthTokenReady { nonce, outcome });
+                let _ = tx.send(InternalEvent::ReauthTokenReady { nonce, outcome });
             }
         });
     }
@@ -1355,7 +1832,7 @@ impl SessionActor {
         match outcome {
             Ok((token, proof)) => {
                 let id = self.id_gen.next_id();
-                match encode_reauthenticate(id, &token, proof, &mut self.wire_buf) {
+                match encode_reauthenticate(id, &token, proof) {
                     Ok(frame) => {
                         self.send_pending_rpc(id, frame, PendingWaiter::Reauthenticate { nonce })
                             .await;
@@ -1448,6 +1925,7 @@ impl SessionActor {
 
     async fn handle_transient_disconnect(&mut self, reason: MutationUnknown) {
         self.ws = None;
+        self.resync_at = None;
         self.replay_cache.clear();
         self.fail_all_pending(RpcFailure::Unknown(reason));
 
@@ -1476,6 +1954,7 @@ impl SessionActor {
         self.replay_cache.clear();
         self.reconnect_at = None;
         self.reconnect_attempt = 0;
+        self.resync_at = None;
         self.fail_all_pending(rpc_failure);
         self.subscribers.close_all(stream_reason);
     }
@@ -1535,6 +2014,9 @@ impl SessionActor {
         if let Some(reconnect_at) = self.reconnect_at {
             consider(reconnect_at);
         }
+        if let Some(resync_at) = self.resync_at {
+            consider(resync_at);
+        }
         earliest
     }
 
@@ -1544,6 +2026,7 @@ impl SessionActor {
             .iter()
             .filter_map(|(&id, p)| (p.deadline <= now).then_some(id))
             .collect();
+        let mut had_subscribe_timeout = false;
         for id in expired_ids {
             let pending = self
                 .pending_rpcs
@@ -1556,6 +2039,7 @@ impl SessionActor {
                 PendingWaiter::Subscribe { sub_id, reply, .. } => {
                     self.subscribers.remove(sub_id);
                     let _ = reply.send(Err(KytrixError::Timeout));
+                    had_subscribe_timeout = true;
                 }
                 PendingWaiter::InternalSync => {
                     self.handle_transient_disconnect(MutationUnknown::Timeout)
@@ -1566,6 +2050,27 @@ impl SessionActor {
                     self.schedule_reauth_retry(nonce);
                 }
             }
+        }
+
+        if had_subscribe_timeout {
+            self.prune_caches();
+            self.sync_subscriptions_if_needed().await;
+            if self.ws.is_none() {
+                return;
+            }
+        }
+
+        if self.resync_at.is_some_and(|t| t <= now) {
+            self.resync_at = None;
+            let had_closed = self.subscribers.resync_gapped(&self.replay_cache);
+            if had_closed {
+                self.prune_caches();
+                self.sync_subscriptions_if_needed().await;
+                if self.ws.is_none() {
+                    return;
+                }
+            }
+            self.update_resync_schedule();
         }
 
         self.update_idle_deadline();
@@ -1584,6 +2089,7 @@ impl SessionActor {
                 .await;
             self.publish_ws_metrics(None);
             self.replay_cache.clear();
+            self.resync_at = None;
             return;
         }
 
@@ -1610,6 +2116,9 @@ impl SessionActor {
                                 .mark_ping_sent(token, std::time::Instant::now());
                         }
                     } else {
+                        if let Some(ws) = self.ws.as_mut() {
+                            ws.rtt_prober.on_ping_send_failed(std::time::Instant::now());
+                        }
                         self.handle_transient_disconnect(MutationUnknown::Write)
                             .await;
                         return;
@@ -1657,7 +2166,11 @@ impl SessionActor {
                 Ok(()) => {
                     self.sync_subscriptions_if_needed().await;
                 }
-                Err(KytrixError::NotSignedIn | KytrixError::Authentication) => {
+                Err(
+                    KytrixError::NotSignedIn
+                    | KytrixError::Authentication
+                    | KytrixError::AccountChanged,
+                ) => {
                     self.subscribers
                         .close_all(StreamCloseReason::Authentication);
                 }
@@ -1701,18 +2214,25 @@ async fn recv_live(
         .await
 }
 
-async fn wait_timer(sleep: std::pin::Pin<&mut Option<tokio::time::Sleep>>) {
-    sleep
-        .as_pin_mut()
-        .expect("guarded by next_deadline.is_some()")
-        .await;
-}
-
 pub(crate) fn compute_reconnect_delay(config: &KytrixClientConfig, attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(16);
     let factor = 1u32 << shift;
-    config
+    let base = config
         .reconnect_base
         .saturating_mul(factor)
-        .min(config.reconnect_max)
+        .min(config.reconnect_max);
+    let base_nanos = base.as_nanos();
+    let jitter_span = base_nanos / 5;
+    if jitter_span == 0 {
+        return base;
+    }
+    let span_u64 = jitter_span.saturating_mul(2).min(u128::from(u64::MAX)) as u64;
+    let offset = u128::from(rand::rng().random_range(0..=span_u64));
+    let jittered = base_nanos
+        .saturating_sub(jitter_span)
+        .saturating_add(offset);
+    let min_nanos = config.reconnect_base.as_nanos();
+    let max_nanos = config.reconnect_max.as_nanos().max(min_nanos);
+    let bounded = jittered.clamp(min_nanos, max_nanos);
+    Duration::from_nanos(bounded.min(u128::from(u64::MAX)) as u64)
 }

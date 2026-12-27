@@ -2,6 +2,7 @@ mod dns;
 pub mod error;
 pub mod http;
 pub mod hub;
+mod pool;
 pub mod probe;
 pub mod proxy;
 pub mod rtt;

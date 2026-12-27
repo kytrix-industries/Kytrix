@@ -98,7 +98,7 @@ pub fn resolve_listing_meta(
     }
     let info = snapshot.get(&selection.listing).ok_or_else(|| {
         classify_market_error(
-            MarketError::ListingNotFound(selection.listing.clone()),
+            MarketError::listing_not_found(selection.listing.clone()),
             route,
         )
     })?;
@@ -119,8 +119,8 @@ pub fn resolve_listing_meta(
     Ok(ListingDisplayMeta {
         venue: route.venue,
         precision: ListingPrecision {
-            price_tick: info.price_tick,
-            quantity_tick: info.qty_step,
+            price_tick: info.price_tick(),
+            quantity_tick: info.qty_step(),
         },
         quote_label: SmolStr::new(info.quote()),
         amount_unit,

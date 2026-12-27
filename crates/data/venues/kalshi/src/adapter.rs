@@ -28,10 +28,15 @@ use crate::{
     dto::{KALSHI_DEFAULT_HTTP, KALSHI_DEFAULT_WS, KALSHI_ROUTE_KEY},
     http::{
         SeriesTickerCache, fetch_event_detail, fetch_events_page, fetch_prediction_order_book,
-        fetch_prediction_series, fetch_prediction_trades, probe_auth,
+        fetch_prediction_series, fetch_prediction_trades, parse_base_url, probe_auth,
     },
-    ws::{ChannelRefTracker, subscribe_order_book, subscribe_series, subscribe_trades},
+    ws::{
+        ChannelRefTracker, SignerCacheSlot, subscribe_order_book, subscribe_series,
+        subscribe_trades,
+    },
 };
+
+const MAX_CRED_GEN_RETRIES: usize = 3;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KalshiEndpoints {
@@ -50,7 +55,8 @@ impl Default for KalshiEndpoints {
 
 pub struct KalshiAdapter {
     endpoints: KalshiEndpoints,
-    signer: Mutex<Option<(u64, Arc<KalshiSigner>)>>,
+    base_http_url: Result<Url, MarketError>,
+    signer: SignerCacheSlot,
     ws_tracker: Arc<ChannelRefTracker>,
     series_cache: Arc<SeriesTickerCache>,
 }
@@ -67,9 +73,11 @@ impl KalshiAdapter {
     }
 
     pub fn with_endpoints(endpoints: KalshiEndpoints) -> Self {
+        let base_http_url = parse_base_url(endpoints.http.as_str());
         Self {
             endpoints,
-            signer: Mutex::new(None),
+            base_http_url,
+            signer: Arc::new(Mutex::new(None)),
             ws_tracker: Arc::new(ChannelRefTracker::default()),
             series_cache: Arc::new(SeriesTickerCache::default()),
         }
@@ -79,20 +87,34 @@ impl KalshiAdapter {
         &self.endpoints
     }
 
+    fn base_url(&self) -> Result<&Url, MarketError> {
+        self.base_http_url.as_ref().map_err(Clone::clone)
+    }
+
     fn clear_signer(&self) {
         *self.signer.lock() = None;
     }
 
     async fn ensure_signer(&self, ctx: &VenueContext) -> Result<Arc<KalshiSigner>, MarketError> {
-        let cred_gen = ctx.venues_config.borrow().kalshi_credentials_generation;
-        if let Some((cached_gen, cached)) = self.signer.lock().as_ref()
-            && *cached_gen == cred_gen
-        {
-            return Ok(Arc::clone(cached));
+        for _ in 0..MAX_CRED_GEN_RETRIES {
+            let cred_gen = ctx.venues_config.borrow().kalshi_credentials_generation;
+            if let Some((cached_gen, cached)) = self.signer.lock().as_ref()
+                && *cached_gen == cred_gen
+            {
+                return Ok(Arc::clone(cached));
+            }
+            let loaded = Arc::new(load_credentials(ctx.secrets.as_ref()).await?);
+            let after_gen = ctx.venues_config.borrow().kalshi_credentials_generation;
+            if after_gen == cred_gen {
+                *self.signer.lock() = Some((cred_gen, Arc::clone(&loaded)));
+                return Ok(loaded);
+            }
         }
+        let final_gen = ctx.venues_config.borrow().kalshi_credentials_generation;
         let loaded = Arc::new(load_credentials(ctx.secrets.as_ref()).await?);
-        let latest_gen = ctx.venues_config.borrow().kalshi_credentials_generation;
-        *self.signer.lock() = Some((latest_gen, Arc::clone(&loaded)));
+        if ctx.venues_config.borrow().kalshi_credentials_generation == final_gen {
+            *self.signer.lock() = Some((final_gen, Arc::clone(&loaded)));
+        }
         Ok(loaded)
     }
 
@@ -131,6 +153,7 @@ impl VenueAdapter for KalshiAdapter {
             if cancel.is_cancelled() {
                 return Err(MarketError::Cancelled);
             }
+            let base_url = self.base_url()?;
             let cred_gen = ctx.venues_config.borrow().kalshi_credentials_generation;
             let signer = match load_credentials(ctx.secrets.as_ref()).await {
                 Ok(s) => Arc::new(s),
@@ -142,14 +165,16 @@ impl VenueAdapter for KalshiAdapter {
             if cancel.is_cancelled() {
                 return Err(MarketError::Cancelled);
             }
-            if let Err(err) = probe_auth(ctx, self.endpoints.http.as_str(), &signer, cancel).await {
+            if let Err(err) = probe_auth(ctx, base_url, &signer, cancel).await {
                 self.clear_signer();
                 return Err(err);
             }
             if cancel.is_cancelled() {
                 return Err(MarketError::Cancelled);
             }
-            *self.signer.lock() = Some((cred_gen, signer));
+            if ctx.venues_config.borrow().kalshi_credentials_generation == cred_gen {
+                *self.signer.lock() = Some((cred_gen, signer));
+            }
 
             let descriptor = venue_descriptor(VenueId::Kalshi);
             let scopes = descriptor
@@ -180,24 +205,24 @@ impl VenueAdapter for KalshiAdapter {
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
-            capability: CapabilityId::Candlesticks,
-        })
+        Err(MarketError::unsupported_capability(
+            route.clone(),
+            CapabilityId::Candlesticks,
+        ))
     }
 
     fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
-            capability: CapabilityId::Candlesticks,
-        })
+        Err(MarketError::unsupported_capability(
+            route.clone(),
+            CapabilityId::Candlesticks,
+        ))
     }
 
     fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
-            capability: CapabilityId::OrderBook,
-        })
+        Err(MarketError::unsupported_capability(
+            route.clone(),
+            CapabilityId::OrderBook,
+        ))
     }
 
     fn market_feed(&self) -> Option<&dyn MarketFeedAdapter> {
@@ -224,15 +249,9 @@ impl PredictionAdapter for KalshiAdapter {
         query: PredictionEventsQuery,
     ) -> BoxFuture<'a, Result<PredictionEventsPage, MarketError>> {
         Box::pin(async move {
+            let base_url = self.base_url()?;
             let signer = self.ensure_signer(ctx).await?;
-            let res = fetch_events_page(
-                ctx,
-                self.endpoints.http.as_str(),
-                &signer,
-                &self.series_cache,
-                query,
-            )
-            .await;
+            let res = fetch_events_page(ctx, base_url, &signer, &self.series_cache, query).await;
             self.clear_signer_if_unauthorized(res)
         })
     }
@@ -243,15 +262,9 @@ impl PredictionAdapter for KalshiAdapter {
         event: PredictionEventRef,
     ) -> BoxFuture<'a, Result<PredictionEventDetail, MarketError>> {
         Box::pin(async move {
+            let base_url = self.base_url()?;
             let signer = self.ensure_signer(ctx).await?;
-            let res = fetch_event_detail(
-                ctx,
-                self.endpoints.http.as_str(),
-                &signer,
-                &self.series_cache,
-                event,
-            )
-            .await;
+            let res = fetch_event_detail(ctx, base_url, &signer, &self.series_cache, event).await;
             self.clear_signer_if_unauthorized(res)
         })
     }
@@ -264,10 +277,11 @@ impl PredictionAdapter for KalshiAdapter {
         range: PredictionRange,
     ) -> BoxFuture<'a, Result<Vec<PredictionSeries>, MarketError>> {
         Box::pin(async move {
+            let base_url = self.base_url()?;
             let signer = self.ensure_signer(ctx).await?;
             let res = fetch_prediction_series(
                 ctx,
-                self.endpoints.http.as_str(),
+                base_url,
                 &signer,
                 &self.series_cache,
                 event,
@@ -291,6 +305,7 @@ impl PredictionAdapter for KalshiAdapter {
                 ctx,
                 self.endpoints.ws.clone(),
                 signer,
+                Some(Arc::clone(&self.signer)),
                 Arc::clone(&self.ws_tracker),
                 event,
                 legs,
@@ -308,10 +323,9 @@ impl PredictionAdapter for KalshiAdapter {
         leg: PredictionLegRef,
     ) -> BoxFuture<'a, Result<PredictionOrderBook, MarketError>> {
         Box::pin(async move {
+            let base_url = self.base_url()?;
             let signer = self.ensure_signer(ctx).await?;
-            let res =
-                fetch_prediction_order_book(ctx, self.endpoints.http.as_str(), &signer, event, leg)
-                    .await;
+            let res = fetch_prediction_order_book(ctx, base_url, &signer, event, leg).await;
             self.clear_signer_if_unauthorized(res)
         })
     }
@@ -329,6 +343,7 @@ impl PredictionAdapter for KalshiAdapter {
                 ctx,
                 self.endpoints.ws.clone(),
                 signer,
+                Some(Arc::clone(&self.signer)),
                 Arc::clone(&self.ws_tracker),
                 event,
                 leg,
@@ -347,16 +362,9 @@ impl PredictionAdapter for KalshiAdapter {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<PredictionTrade>, MarketError>> {
         Box::pin(async move {
+            let base_url = self.base_url()?;
             let signer = self.ensure_signer(ctx).await?;
-            let res = fetch_prediction_trades(
-                ctx,
-                self.endpoints.http.as_str(),
-                &signer,
-                event,
-                leg,
-                limit,
-            )
-            .await;
+            let res = fetch_prediction_trades(ctx, base_url, &signer, event, leg, limit).await;
             self.clear_signer_if_unauthorized(res)
         })
     }
@@ -374,6 +382,7 @@ impl PredictionAdapter for KalshiAdapter {
                 ctx,
                 self.endpoints.ws.clone(),
                 signer,
+                Some(Arc::clone(&self.signer)),
                 Arc::clone(&self.ws_tracker),
                 event,
                 leg,

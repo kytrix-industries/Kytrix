@@ -1,9 +1,9 @@
 pub mod adapter;
-mod dto;
+pub mod dto;
 pub mod endpoints;
-mod http;
-mod parse;
-mod ws;
+pub mod http;
+pub mod parse;
+pub mod ws;
 
 #[cfg(test)]
 mod okx_tests;

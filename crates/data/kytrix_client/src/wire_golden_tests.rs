@@ -1,24 +1,27 @@
-use crate::wire::{
-    codec::{
-        decode_client_frame_with, decode_server_frame_with, encode_client_frame_into,
-        encode_server_frame_into,
+use crate::{
+    wire::{
+        codec::{
+            decode_borrowed_server_frame, decode_client_frame_with, decode_server_frame_with,
+            encode_client_frame_into, encode_server_frame_into,
+        },
+        schema::{
+            AccountIdentity, CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint,
+            CalendarImportance, CalendarMetricValue, CalendarPolarity, ClientFrame, ClientRequest,
+            CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
+            CryptoFearAndGreedSeries, DisconnectReason, EconomicCalendarDetail,
+            EconomicCalendarRange, EconomicCalendarSnapshot, ErrorCode, EtfAsset, EtfAssetTable,
+            EtfFlowRow, FearAndGreedHistoryPoint, FearAndGreedSnapshot, LinkedIdentity,
+            LocalizedLabel, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
+            MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
+            MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, OAuthProvider, PlanCode,
+            PlanFeatures, PushEvent, RejectedTopic, ResponsePayload, ServerFrame, SessionState,
+            Topic, UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection,
+            WalletTransfer, WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference,
+            XPostsBatch, XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+            validate_server_frame_bounds,
+        },
     },
-    schema::{
-        AccountIdentity, CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint,
-        CalendarImportance, CalendarMetricValue, CalendarPolarity, ClientFrame, ClientRequest,
-        CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries, CryptoEtfSnapshot,
-        CryptoFearAndGreedSeries, DisconnectReason, EconomicCalendarDetail, EconomicCalendarRange,
-        EconomicCalendarSnapshot, ErrorCode, EtfAsset, EtfAssetTable, EtfFlowRow,
-        FearAndGreedHistoryPoint, FearAndGreedSnapshot, LinkedIdentity, LocalizedLabel,
-        MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
-        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, OAuthProvider, PlanCode, PlanFeatures,
-        PushEvent, RejectedTopic, ResponsePayload, ServerFrame, SessionState, Topic,
-        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
-        WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
-        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
-        validate_server_frame_bounds,
-    },
+    ws::codec::decode_server_frame_model,
 };
 
 enum GoldenCase {
@@ -1266,6 +1269,12 @@ fn golden_v1_vectors_match_byte_for_byte_and_round_trip() {
                 assert_eq!(encoded.as_ref(), expected_bytes.as_slice(), "case {name}");
                 let decoded = decode_server_frame_with(&encoded, &mut buf).unwrap();
                 assert_eq!(decoded, frame, "roundtrip {name}");
+                let borrowed = decode_borrowed_server_frame(&encoded, &mut buf);
+                assert!(borrowed.is_ok(), "borrowed decode {name}");
+                if !name.starts_with("server_session_state_") {
+                    let model = decode_server_frame_model(&encoded, &mut buf, 1_750_000_000);
+                    assert!(model.is_ok(), "model decode {name}: {model:?}");
+                }
             }
         }
     }

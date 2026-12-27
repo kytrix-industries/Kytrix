@@ -1,6 +1,8 @@
+use std::ops::Range;
+
 use ahash::AHashMap;
-use data_core::decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use data_core::{decimal::Decimal, time::is_valid_ymd};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::venue::{CapabilityId, CapabilitySet, ScopeDescriptor, VenueId, VenueRoute};
@@ -30,7 +32,7 @@ pub struct ContractDate {
 
 impl ContractDate {
     pub const fn new(year: u16, month: u8, day: u8) -> Option<Self> {
-        if month >= 1 && month <= 12 && day >= 1 && day <= 31 {
+        if year >= 1 && is_valid_ymd(year as i32, month, day) {
             Some(Self { year, month, day })
         } else {
             None
@@ -38,7 +40,16 @@ impl ContractDate {
     }
 
     pub fn format_yymmdd(self) -> SmolStr {
-        format_smolstr!("{:02}{:02}{:02}", self.year % 100, self.month, self.day)
+        let yy = (self.year % 100) as u8;
+        let buf = [
+            b'0' + (yy / 10),
+            b'0' + (yy % 10),
+            b'0' + (self.month / 10),
+            b'0' + (self.month % 10),
+            b'0' + (self.day / 10),
+            b'0' + (self.day % 10),
+        ];
+        SmolStr::new_inline(std::str::from_utf8(&buf).unwrap_or(""))
     }
 }
 
@@ -180,7 +191,12 @@ impl Instrument {
                 quote,
                 settle,
                 expiry,
-            } => format_smolstr!("{base}/{quote}:{settle}-{}", expiry.format_yymmdd()),
+            } => format_smolstr!(
+                "{base}/{quote}:{settle}-{:02}{:02}{:02}",
+                expiry.year % 100,
+                expiry.month,
+                expiry.day
+            ),
             Self::Option {
                 base,
                 quote,
@@ -189,8 +205,10 @@ impl Instrument {
                 strike,
                 option_kind,
             } => format_smolstr!(
-                "{base}/{quote}:{settle}-{}-{}-{}",
-                expiry.format_yymmdd(),
+                "{base}/{quote}:{settle}-{:02}{:02}{:02}-{}-{}",
+                expiry.year % 100,
+                expiry.month,
+                expiry.day,
                 strike.normalize(),
                 option_kind.code()
             ),
@@ -246,18 +264,46 @@ pub enum QuantityKind {
     OutcomeShares,
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+fn is_valid_listing_symbol(raw: &str) -> bool {
+    !raw.is_empty() && !raw.chars().any(char::is_control)
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ListingKey {
     pub route: VenueRoute,
     pub symbol: SmolStr,
 }
 
 impl ListingKey {
+    pub fn try_new(route: VenueRoute, symbol: impl Into<SmolStr>) -> Option<Self> {
+        let symbol = symbol.into();
+        if is_valid_listing_symbol(symbol.as_str()) {
+            Some(Self { route, symbol })
+        } else {
+            None
+        }
+    }
+
     pub fn new(route: VenueRoute, symbol: impl Into<SmolStr>) -> Self {
         Self {
             route,
             symbol: symbol.into(),
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawListingKey {
+    route: VenueRoute,
+    symbol: SmolStr,
+}
+
+impl<'de> Deserialize<'de> for ListingKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawListingKey::deserialize(deserializer)?;
+        Self::try_new(raw.route, raw.symbol).ok_or_else(|| {
+            de::Error::custom("listing symbol must be non-empty without control characters")
+        })
     }
 }
 
@@ -279,24 +325,90 @@ pub struct ListingInfo {
     pub status: ListingStatus,
     pub description: Option<SmolStr>,
     pub native_symbol: SmolStr,
-    pub price_tick: Decimal,
-    pub qty_step: Decimal,
+    price_tick: Decimal,
+    qty_step: Decimal,
     pub contract_size: Option<Decimal>,
     pub quantity_kind: QuantityKind,
     pub capabilities: CapabilitySet,
+    price_decimals: u8,
+    qty_decimals: u8,
 }
 
 impl ListingInfo {
-    pub fn price_decimals(&self) -> u32 {
-        self.price_tick.normalize().scale()
+    pub fn new(
+        key: ListingKey,
+        instrument: Instrument,
+        native_symbol: SmolStr,
+        price_tick: Decimal,
+        qty_step: Decimal,
+        quantity_kind: QuantityKind,
+        capabilities: CapabilitySet,
+    ) -> Self {
+        let price_decimals = price_tick.normalize().scale() as u8;
+        let qty_decimals = qty_step.normalize().scale() as u8;
+        Self {
+            key,
+            instrument,
+            status: ListingStatus::Trading,
+            description: None,
+            native_symbol,
+            price_tick,
+            qty_step,
+            contract_size: None,
+            quantity_kind,
+            capabilities,
+            price_decimals,
+            qty_decimals,
+        }
     }
 
-    pub fn qty_decimals(&self) -> u32 {
-        self.qty_step.normalize().scale()
+    pub const fn with_status(mut self, status: ListingStatus) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub fn with_description(mut self, description: Option<SmolStr>) -> Self {
+        self.description = description;
+        self
+    }
+
+    pub const fn with_contract_size(mut self, contract_size: Option<Decimal>) -> Self {
+        self.contract_size = contract_size;
+        self
+    }
+
+    pub const fn price_tick(&self) -> Decimal {
+        self.price_tick
+    }
+
+    pub const fn qty_step(&self) -> Decimal {
+        self.qty_step
+    }
+
+    pub fn set_price_tick(&mut self, price_tick: Decimal) {
+        self.price_tick = price_tick;
+        self.price_decimals = price_tick.normalize().scale() as u8;
+    }
+
+    pub fn set_qty_step(&mut self, qty_step: Decimal) {
+        self.qty_step = qty_step;
+        self.qty_decimals = qty_step.normalize().scale() as u8;
+    }
+
+    pub const fn price_decimals(&self) -> u32 {
+        self.price_decimals as u32
+    }
+
+    pub const fn qty_decimals(&self) -> u32 {
+        self.qty_decimals as u32
     }
 
     pub const fn kind(&self) -> InstrumentKind {
         self.instrument.kind()
+    }
+
+    pub fn symbol(&self) -> &str {
+        self.key.symbol.as_str()
     }
 
     pub fn base(&self) -> &str {
@@ -316,25 +428,67 @@ impl ListingInfo {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct CatalogSnapshot {
     generation: u64,
-    scopes: Vec<ScopeDescriptor>,
-    listings: Vec<ListingInfo>,
+    scopes: Box<[ScopeDescriptor]>,
+    listings: Box<[ListingInfo]>,
     index: AHashMap<ListingKey, usize>,
+    route_ranges: AHashMap<VenueRoute, Range<usize>>,
+    venue_ranges: [Range<usize>; VenueId::ALL.len()],
 }
 
 impl CatalogSnapshot {
     pub fn new(generation: u64, scopes: Vec<ScopeDescriptor>, listings: Vec<ListingInfo>) -> Self {
-        let mut index = AHashMap::with_capacity(listings.len());
+        let mut last_pos = AHashMap::with_capacity(listings.len());
         for (i, item) in listings.iter().enumerate() {
-            index.insert(item.key.clone(), i);
+            last_pos.insert(&item.key, i);
         }
+        let mut deduped = if last_pos.len() == listings.len() {
+            drop(last_pos);
+            listings
+        } else {
+            let keep: Vec<bool> = listings
+                .iter()
+                .enumerate()
+                .map(|(i, item)| last_pos.get(&item.key) == Some(&i))
+                .collect();
+            drop(last_pos);
+            listings
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(item, k)| k.then_some(item))
+                .collect()
+        };
+
+        deduped.sort_by(|a, b| a.key.route.cmp(&b.key.route));
+
+        let mut index = AHashMap::with_capacity(deduped.len());
+        let mut route_ranges: AHashMap<VenueRoute, Range<usize>> = AHashMap::new();
+        let mut venue_ranges: [Range<usize>; VenueId::ALL.len()] = Default::default();
+
+        let mut i = 0;
+        while i < deduped.len() {
+            let venue = deduped[i].key.route.venue;
+            let v_start = i;
+            while i < deduped.len() && deduped[i].key.route.venue == venue {
+                let r_start = i;
+                while i < deduped.len() && deduped[i].key.route == deduped[r_start].key.route {
+                    index.insert(deduped[i].key.clone(), i);
+                    i += 1;
+                }
+                route_ranges.insert(deduped[r_start].key.route.clone(), r_start..i);
+            }
+            venue_ranges[venue as usize] = v_start..i;
+        }
+
         Self {
             generation,
-            scopes,
-            listings,
+            scopes: scopes.into_boxed_slice(),
+            listings: deduped.into_boxed_slice(),
             index,
+            route_ranges,
+            venue_ranges,
         }
     }
 
@@ -358,15 +512,34 @@ impl CatalogSnapshot {
         self.index.get(key).map(|&idx| &self.listings[idx])
     }
 
-    pub fn listings_for_route<'a>(
-        &'a self,
-        route: &'a VenueRoute,
-    ) -> impl Iterator<Item = &'a ListingInfo> {
-        self.listings.iter().filter(move |l| &l.key.route == route)
+    pub fn listings_for_route(&self, route: &VenueRoute) -> &[ListingInfo] {
+        self.route_ranges
+            .get(route)
+            .map_or(&[], |range| &self.listings[range.clone()])
+    }
+
+    pub fn listings_for_venue(&self, venue: VenueId) -> &[ListingInfo] {
+        &self.listings[self.venue_ranges[venue as usize].clone()]
     }
 
     pub fn is_route_loaded(&self, route: &VenueRoute) -> bool {
         self.scope(route).is_some()
+    }
+
+    pub fn filter_iter(
+        &self,
+        capability: Option<CapabilityId>,
+        kind: Option<InstrumentKind>,
+        venue: Option<VenueId>,
+    ) -> impl Iterator<Item = &ListingInfo> {
+        let base = match venue {
+            Some(v) => self.listings_for_venue(v),
+            None => &self.listings,
+        };
+        base.iter().filter(move |l| {
+            capability.is_none_or(|c| l.capabilities.contains(c))
+                && kind.is_none_or(|k| l.kind() == k)
+        })
     }
 
     pub fn filter(
@@ -375,13 +548,6 @@ impl CatalogSnapshot {
         kind: Option<InstrumentKind>,
         venue: Option<VenueId>,
     ) -> Vec<&ListingInfo> {
-        self.listings
-            .iter()
-            .filter(|l| {
-                capability.is_none_or(|c| l.capabilities.contains(c))
-                    && kind.is_none_or(|k| l.kind() == k)
-                    && venue.is_none_or(|v| l.key.route.venue == v)
-            })
-            .collect()
+        self.filter_iter(capability, kind, venue).collect()
     }
 }

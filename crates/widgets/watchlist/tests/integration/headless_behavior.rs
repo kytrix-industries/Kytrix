@@ -2205,7 +2205,7 @@ fn hover_card_12_single_line_rows_no_overflow_and_left_anchored_range() {
     let mut perp = perp_entry(&rig.binance_perp, "BTC", "USDT", "USDT", "BTCUSDT");
     perp.quantity_kind = QuantityKind::Contracts;
     let mut micro_spot = spot_entry(&rig.binance_spot, "SHIB", "USDT", "SHIBUSDT");
-    micro_spot.price_tick = dec("0.00000001");
+    micro_spot.set_price_tick(dec("0.00000001"));
     let perp_key = perp.key.clone();
     let micro_key = micro_spot.key.clone();
 

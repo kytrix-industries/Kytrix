@@ -122,7 +122,7 @@ pub struct PostDisplayParts<'a> {
 }
 
 pub fn post_display_parts(post: &XPost) -> PostDisplayParts<'_> {
-    match &post.reference {
+    match post.reference.as_deref() {
         Some(XPostReference::Repost(rep)) => PostDisplayParts {
             is_repost: true,
             reposter_user_id: Some(post.content.x_user_id),

@@ -5,7 +5,7 @@ use config::secret::{SecretKey, SecretStore};
 use data_core::download::BoxFuture;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
-    header::{AUTHORIZATION, CONTENT_TYPE},
+    header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
 };
 use kytrix_model::{
     error::KytrixError,
@@ -26,7 +26,6 @@ use transport::{
     hub::TransportHub,
 };
 use url::form_urlencoded;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -42,8 +41,33 @@ pub const MAX_OAUTH_BODY_BYTES: usize = 16_384;
 pub const MAX_OAUTH_SECRET_BYTES: usize = 2_560;
 pub const DEFAULT_EARLY_REFRESH_SECS: u64 = 30;
 pub const WS_RENEWAL_EARLY_REFRESH_SECS: u64 = 90;
+pub const DEFAULT_REVOKE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_DPOP_NONCE_LEN: usize = 256;
+const HEADER_DPOP: HeaderName = HeaderName::from_static("dpop");
+const HEADER_DPOP_NONCE: HeaderName = HeaderName::from_static("dpop-nonce");
 
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[derive(Clone)]
+pub struct AuthClientOptions {
+    pub clock: ClockFn,
+    pub attempt_ttl: Duration,
+    pub conn_read_timeout: Duration,
+    pub revoke_timeout: Duration,
+    pub bind_addr: SmolStr,
+}
+
+impl Default for AuthClientOptions {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(unix_now_secs),
+            attempt_ttl: DEFAULT_ATTEMPT_TTL,
+            conn_read_timeout: DEFAULT_CONN_READ_TIMEOUT,
+            revoke_timeout: DEFAULT_REVOKE_TIMEOUT,
+            bind_addr: SmolStr::new_static("127.0.0.1:0"),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "state")]
@@ -78,8 +102,10 @@ struct TokenResponseDto {
 }
 
 #[derive(Deserialize)]
-struct ApiErrorEnvelope {
-    error: ApiErrorDetail,
+#[serde(untagged)]
+enum ParsedApiError {
+    Envelope { error: ApiErrorDetail },
+    FlatOAuth { error: SmolStr },
 }
 
 #[derive(Deserialize)]
@@ -87,6 +113,41 @@ struct ApiErrorDetail {
     code: SmolStr,
     #[serde(default)]
     message: SmolStr,
+}
+
+impl ParsedApiError {
+    fn is_invalidation(&self) -> bool {
+        match self {
+            Self::Envelope { error } => matches!(
+                error.code.as_str(),
+                "INVALID_GRANT" | "TOKEN_REUSE_DETECTED" | "USER_DISABLED"
+            ),
+            Self::FlatOAuth { error } => matches!(
+                error.as_str(),
+                "invalid_grant" | "INVALID_GRANT" | "TOKEN_REUSE_DETECTED" | "USER_DISABLED"
+            ),
+        }
+    }
+
+    fn is_use_dpop_nonce(&self) -> bool {
+        match self {
+            Self::Envelope { error } => error.code.eq_ignore_ascii_case("use_dpop_nonce"),
+            Self::FlatOAuth { error } => error.eq_ignore_ascii_case("use_dpop_nonce"),
+        }
+    }
+
+    fn into_protocol_reason(self) -> SmolStr {
+        match self {
+            Self::Envelope { error } => {
+                if error.message.is_empty() {
+                    error.code
+                } else {
+                    format_smolstr!("{}: {}", error.code, error.message)
+                }
+            }
+            Self::FlatOAuth { error } => error,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -120,6 +181,18 @@ enum InnerState {
     Invalidated,
 }
 
+#[derive(Default)]
+struct PendingLoginSlot {
+    next_id: u64,
+    active: Option<(u64, CancellationToken)>,
+}
+
+#[derive(Default)]
+struct DpopNonceCache {
+    token_endpoint: Option<SmolStr>,
+    api_endpoint: Option<SmolStr>,
+}
+
 struct AuthShared {
     endpoints: KytrixEndpoints,
     transport: Arc<TransportHub>,
@@ -128,11 +201,13 @@ struct AuthShared {
     clock: ClockFn,
     attempt_ttl: Duration,
     conn_read_timeout: Duration,
+    revoke_timeout: Duration,
     bind_addr: SmolStr,
     state: RwLock<InnerState>,
     session_tx: watch::Sender<AuthSessionState>,
     refresh_gate: Mutex<()>,
-    pending_login: parking_lot::Mutex<Option<CancellationToken>>,
+    pending_login: parking_lot::Mutex<PendingLoginSlot>,
+    dpop_nonces: parking_lot::Mutex<DpopNonceCache>,
 }
 
 #[derive(Clone)]
@@ -147,6 +222,22 @@ impl AuthClient {
         secrets: Arc<dyn SecretStore>,
         runtime: Handle,
     ) -> Self {
+        Self::with_options(
+            endpoints,
+            transport,
+            secrets,
+            runtime,
+            AuthClientOptions::default(),
+        )
+    }
+
+    pub fn with_options(
+        endpoints: KytrixEndpoints,
+        transport: Arc<TransportHub>,
+        secrets: Arc<dyn SecretStore>,
+        runtime: Handle,
+        options: AuthClientOptions,
+    ) -> Self {
         let (session_tx, _) = watch::channel(AuthSessionState::SignedOut);
         Self {
             shared: Arc::new(AuthShared {
@@ -154,40 +245,18 @@ impl AuthClient {
                 transport,
                 secrets,
                 runtime,
-                clock: Arc::new(unix_now_secs),
-                attempt_ttl: DEFAULT_ATTEMPT_TTL,
-                conn_read_timeout: DEFAULT_CONN_READ_TIMEOUT,
-                bind_addr: SmolStr::new_static("127.0.0.1:0"),
+                clock: options.clock,
+                attempt_ttl: options.attempt_ttl,
+                conn_read_timeout: options.conn_read_timeout,
+                revoke_timeout: options.revoke_timeout,
+                bind_addr: options.bind_addr,
                 state: RwLock::new(InnerState::SignedOut),
                 session_tx,
                 refresh_gate: Mutex::new(()),
-                pending_login: parking_lot::Mutex::new(None),
+                pending_login: parking_lot::Mutex::new(PendingLoginSlot::default()),
+                dpop_nonces: parking_lot::Mutex::new(DpopNonceCache::default()),
             }),
         }
-    }
-
-    pub fn with_clock(mut self, clock: ClockFn) -> Self {
-        let shared = Arc::get_mut(&mut self.shared).expect("unique auth client during setup");
-        shared.clock = clock;
-        self
-    }
-
-    pub fn with_loopback_timeouts(
-        mut self,
-        attempt_ttl: Duration,
-        conn_read_timeout: Duration,
-    ) -> Self {
-        let shared = Arc::get_mut(&mut self.shared).expect("unique auth client during setup");
-        shared.attempt_ttl = attempt_ttl;
-        shared.conn_read_timeout = conn_read_timeout;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_bind_addr(mut self, addr: impl Into<SmolStr>) -> Self {
-        let shared = Arc::get_mut(&mut self.shared).expect("unique auth client during setup");
-        shared.bind_addr = addr.into();
-        self
     }
 
     pub fn endpoints(&self) -> &KytrixEndpoints {
@@ -202,7 +271,7 @@ impl AuthClient {
     }
 
     pub fn cancel_pending_login(&self) {
-        if let Some(cancel) = self.shared.pending_login.lock().take() {
+        if let Some((_, cancel)) = self.shared.pending_login.lock().active.take() {
             cancel.cancel();
         }
     }
@@ -347,6 +416,24 @@ impl AuthClient {
             .set_terminal_state(InnerState::Invalidated, AuthSessionState::Invalidated);
     }
 
+    pub async fn invalidate_session_for_user(&self, expected_user_id: &str) -> bool {
+        let _guard = self.shared.refresh_gate.lock().await;
+        let matches = matches!(
+            &*self.shared.state.read(),
+            InnerState::Active(creds) if creds.user_id == expected_user_id
+        );
+        if !matches {
+            return false;
+        }
+        let _ = self
+            .shared
+            .persist_record(&PersistedAuthRecord::Invalidated)
+            .await;
+        self.shared
+            .set_terminal_state(InnerState::Invalidated, AuthSessionState::Invalidated);
+        true
+    }
+
     pub(crate) fn clear_cached_access_token(&self) {
         if let InnerState::Active(creds) = &mut *self.shared.state.write() {
             creds.access = None;
@@ -383,6 +470,35 @@ impl AuthShared {
         let _ = self.session_tx.send_replace(session);
     }
 
+    fn token_dpop_nonce(&self) -> Option<SmolStr> {
+        self.dpop_nonces.lock().token_endpoint.clone()
+    }
+
+    fn set_token_dpop_nonce(&self, nonce: SmolStr) {
+        self.dpop_nonces.lock().token_endpoint = Some(nonce);
+    }
+
+    fn api_dpop_nonce(&self) -> Option<SmolStr> {
+        self.dpop_nonces.lock().api_endpoint.clone()
+    }
+
+    fn set_api_dpop_nonce(&self, nonce: SmolStr) {
+        self.dpop_nonces.lock().api_endpoint = Some(nonce);
+    }
+
+    fn clear_dpop_nonces(&self) {
+        let mut guard = self.dpop_nonces.lock();
+        guard.token_endpoint = None;
+        guard.api_endpoint = None;
+    }
+
+    fn clear_pending_login_if_matches(&self, attempt_id: u64) {
+        let mut slot = self.pending_login.lock();
+        if matches!(slot.active, Some((id, _)) if id == attempt_id) {
+            slot.active = None;
+        }
+    }
+
     async fn persist_record(&self, record: &PersistedAuthRecord) -> Result<(), KytrixError> {
         let json = Zeroizing::new(
             serde_json::to_string(record).expect("valid persisted auth record json"),
@@ -402,12 +518,17 @@ impl AuthShared {
         redirect_uri: SmolStr,
         code_verifier: Zeroizing<String>,
         dpop_key: DpopKey,
+        cancel: CancellationToken,
     ) -> Result<AccountIdentity, KytrixError> {
+        if cancel.is_cancelled() {
+            return Err(KytrixError::Cancelled);
+        }
         let _guard = self.refresh_gate.lock().await;
-        let token_url = self.endpoints.oauth_token_url();
-        let now = (self.clock)();
-        let dpop_proof = dpop_key.sign_proof("POST", token_url.as_str(), None, None, now);
+        if cancel.is_cancelled() {
+            return Err(KytrixError::Cancelled);
+        }
 
+        let token_url = self.endpoints.oauth_token_url();
         let form_body = Zeroizing::new(
             form_urlencoded::Serializer::new(String::new())
                 .append_pair("grant_type", "authorization_code")
@@ -418,45 +539,80 @@ impl AuthShared {
                 .finish(),
         );
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-        headers.insert(
-            HeaderName::from_static("dpop"),
-            HeaderValue::from_str(&dpop_proof).expect("valid ascii dpop header"),
-        );
+        let mut nonce = self.token_dpop_nonce();
+        let mut retried_nonce = false;
+        let (validated, request_started_at) = loop {
+            if cancel.is_cancelled() {
+                return Err(KytrixError::Cancelled);
+            }
+            let request_started_at = (self.clock)();
+            let dpop_proof = dpop_key.sign_proof(
+                "POST",
+                token_url.as_str(),
+                None,
+                nonce.as_deref(),
+                request_started_at,
+            );
 
-        let cancel = self.transport.lifecycle().token();
-        let response = self
-            .transport
-            .http()
-            .send(
-                HttpRequest {
-                    route_key: ROUTE_KEY_KYTRIX,
-                    method: Method::POST,
-                    url: token_url,
-                    profile: HttpProfile::api(),
-                    headers,
-                    body: Some(Bytes::copy_from_slice(form_body.as_bytes())),
-                },
-                &cancel,
-            )
-            .await
-            .map_err(map_transport_error)?;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            );
+            headers.insert(HEADER_DPOP, sensitive_header_value(&dpop_proof));
 
-        let status = response.status;
-        let body = response
-            .read_bytes_limited(MAX_OAUTH_BODY_BYTES, &cancel)
-            .await
-            .map_err(map_transport_error)?;
+            let response = self
+                .transport
+                .http()
+                .send(
+                    HttpRequest {
+                        route_key: ROUTE_KEY_KYTRIX,
+                        method: Method::POST,
+                        url: token_url.clone(),
+                        profile: HttpProfile::api(),
+                        headers,
+                        body: Some(Bytes::copy_from_slice(form_body.as_bytes())),
+                    },
+                    &cancel,
+                )
+                .await
+                .map_err(map_transport_error)?;
 
-        if status != StatusCode::OK {
-            return Err(map_api_error_status(status, &body));
+            let status = response.status;
+            let next_nonce = extract_dpop_nonce(response.headers());
+            let www_auth_nonce = header_requests_dpop_nonce(response.headers());
+            if let Some(ref fresh) = next_nonce {
+                self.set_token_dpop_nonce(fresh.clone());
+            }
+
+            let body = response
+                .read_bytes_limited(MAX_OAUTH_BODY_BYTES, &cancel)
+                .await
+                .map_err(map_transport_error)?;
+
+            if status == StatusCode::OK {
+                break (parse_token_response(&body)?, request_started_at);
+            }
+
+            let parsed_err = parse_api_error(&body);
+            let is_nonce_challenge = !retried_nonce
+                && (status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED)
+                && (www_auth_nonce
+                    || parsed_err
+                        .as_ref()
+                        .is_some_and(ParsedApiError::is_use_dpop_nonce));
+            if is_nonce_challenge && let Some(fresh) = next_nonce {
+                nonce = Some(fresh);
+                retried_nonce = true;
+                continue;
+            }
+            return Err(map_api_error_status(status, parsed_err));
+        };
+
+        if cancel.is_cancelled() {
+            return Err(KytrixError::Cancelled);
         }
 
-        let validated = parse_token_response(&body)?;
         let record = PersistedAuthRecord::Active {
             user_id: validated.identity.user_id.clone(),
             refresh_token: validated.refresh_token.clone(),
@@ -464,9 +620,8 @@ impl AuthShared {
         };
         self.persist_record(&record).await?;
 
-        let now = (self.clock)();
-        let expires_at_secs =
-            now.saturating_add(i64::try_from(validated.expires_in).unwrap_or(i64::MAX));
+        let expires_at_secs = request_started_at
+            .saturating_add(i64::try_from(validated.expires_in).unwrap_or(i64::MAX));
         let identity = validated.identity;
         *self.state.write() = InnerState::Active(Box::new(ActiveCredentials {
             user_id: identity.user_id.clone(),
@@ -489,6 +644,11 @@ impl AuthShared {
         prior_refresh_token: Zeroizing<String>,
         dpop_key: DpopKey,
     ) -> Result<(Zeroizing<String>, DpopKey, SmolStr), KytrixError> {
+        let cancel = self.transport.lifecycle().token();
+        if cancel.is_cancelled() {
+            return Err(KytrixError::Closed);
+        }
+
         let prior_record = PersistedAuthRecord::Active {
             user_id: prior_user_id.clone(),
             refresh_token: prior_refresh_token.clone(),
@@ -499,9 +659,6 @@ impl AuthShared {
             .await?;
 
         let token_url = self.endpoints.oauth_token_url();
-        let now = (self.clock)();
-        let dpop_proof = dpop_key.sign_proof("POST", token_url.as_str(), None, None, now);
-
         let form_body = Zeroizing::new(
             form_urlencoded::Serializer::new(String::new())
                 .append_pair("grant_type", "refresh_token")
@@ -510,59 +667,96 @@ impl AuthShared {
                 .finish(),
         );
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-        headers.insert(
-            HeaderName::from_static("dpop"),
-            HeaderValue::from_str(&dpop_proof).expect("valid ascii dpop header"),
-        );
+        let mut nonce = self.token_dpop_nonce();
+        let mut retried_nonce = false;
+        let (status, body, request_started_at) = loop {
+            let request_started_at = (self.clock)();
+            let dpop_proof = dpop_key.sign_proof(
+                "POST",
+                token_url.as_str(),
+                None,
+                nonce.as_deref(),
+                request_started_at,
+            );
 
-        let cancel = self.transport.lifecycle().token();
-        let send_res = self
-            .transport
-            .http()
-            .send(
-                HttpRequest {
-                    route_key: ROUTE_KEY_KYTRIX,
-                    method: Method::POST,
-                    url: token_url,
-                    profile: HttpProfile::api(),
-                    headers,
-                    body: Some(Bytes::copy_from_slice(form_body.as_bytes())),
-                },
-                &cancel,
-            )
-            .await;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            );
+            headers.insert(HEADER_DPOP, sensitive_header_value(&dpop_proof));
 
-        let response = match send_res {
-            Ok(resp) => resp,
-            Err(err) => {
-                if is_replay_safe_transport_error(&err)
-                    && self.persist_record(&prior_record).await.is_ok()
-                {
-                    return Err(map_transport_error(err));
+            let send_res = self
+                .transport
+                .http()
+                .send(
+                    HttpRequest {
+                        route_key: ROUTE_KEY_KYTRIX,
+                        method: Method::POST,
+                        url: token_url.clone(),
+                        profile: HttpProfile::api(),
+                        headers,
+                        body: Some(Bytes::copy_from_slice(form_body.as_bytes())),
+                    },
+                    &cancel,
+                )
+                .await;
+
+            let response = match send_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if is_replay_safe_transport_error(&err)
+                        && self.persist_record(&prior_record).await.is_ok()
+                    {
+                        return Err(map_transport_error(err));
+                    }
+                    self.set_terminal_state(
+                        InnerState::RefreshOutcomeUnknown,
+                        AuthSessionState::RefreshOutcomeUnknown,
+                    );
+                    return Err(KytrixError::Authentication);
                 }
+            };
+
+            let status = response.status;
+            let next_nonce = extract_dpop_nonce(response.headers());
+            let www_auth_nonce = header_requests_dpop_nonce(response.headers());
+            if let Some(ref fresh) = next_nonce {
+                self.set_token_dpop_nonce(fresh.clone());
+            }
+
+            let Ok(body) = response
+                .read_bytes_limited(MAX_OAUTH_BODY_BYTES, &cancel)
+                .await
+            else {
                 self.set_terminal_state(
                     InnerState::RefreshOutcomeUnknown,
                     AuthSessionState::RefreshOutcomeUnknown,
                 );
                 return Err(KytrixError::Authentication);
-            }
-        };
+            };
 
-        let status = response.status;
-        let Ok(body) = response
-            .read_bytes_limited(MAX_OAUTH_BODY_BYTES, &cancel)
-            .await
-        else {
-            self.set_terminal_state(
-                InnerState::RefreshOutcomeUnknown,
-                AuthSessionState::RefreshOutcomeUnknown,
-            );
-            return Err(KytrixError::Authentication);
+            if status == StatusCode::OK {
+                break (status, body, request_started_at);
+            }
+
+            if !retried_nonce
+                && (status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED)
+                && let Some(fresh) = next_nonce
+            {
+                let parsed_err = parse_api_error(&body);
+                if www_auth_nonce
+                    || parsed_err
+                        .as_ref()
+                        .is_some_and(ParsedApiError::is_use_dpop_nonce)
+                {
+                    nonce = Some(fresh);
+                    retried_nonce = true;
+                    continue;
+                }
+            }
+
+            break (status, body, request_started_at);
         };
 
         if status == StatusCode::OK {
@@ -592,9 +786,8 @@ impl AuthShared {
                 return Err(KytrixError::Authentication);
             }
 
-            let now = (self.clock)();
-            let expires_at_secs =
-                now.saturating_add(i64::try_from(validated.expires_in).unwrap_or(i64::MAX));
+            let expires_at_secs = request_started_at
+                .saturating_add(i64::try_from(validated.expires_in).unwrap_or(i64::MAX));
             let access_token = validated.access_token.clone();
             let identity = validated.identity;
             *self.state.write() = InnerState::Active(Box::new(ActiveCredentials {
@@ -621,14 +814,18 @@ impl AuthShared {
             return Err(KytrixError::Authentication);
         }
 
-        if is_invalidation_error(&body) {
+        let parsed_err = parse_api_error(&body);
+        if parsed_err
+            .as_ref()
+            .is_some_and(ParsedApiError::is_invalidation)
+        {
             let _ = self.persist_record(&PersistedAuthRecord::Invalidated).await;
             self.set_terminal_state(InnerState::Invalidated, AuthSessionState::Invalidated);
             return Err(KytrixError::Authentication);
         }
 
         if self.persist_record(&prior_record).await.is_ok() {
-            return Err(map_api_error_status(status, &body));
+            return Err(map_api_error_status(status, parsed_err));
         }
 
         self.set_terminal_state(
@@ -653,6 +850,10 @@ impl AuthShared {
             HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
         let cancel = self.transport.lifecycle().token();
+        let profile = HttpProfile {
+            request_timeout: Some(self.revoke_timeout),
+            ..HttpProfile::api()
+        };
         let _ = self
             .transport
             .http()
@@ -661,7 +862,7 @@ impl AuthShared {
                     route_key: ROUTE_KEY_KYTRIX,
                     method: Method::POST,
                     url: revoke_url,
-                    profile: HttpProfile::api(),
+                    profile,
                     headers,
                     body: Some(Bytes::copy_from_slice(form_body.as_bytes())),
                 },
@@ -706,14 +907,20 @@ impl KytrixAuthService for AuthClient {
             );
 
             let cancel = self.shared.transport.lifecycle().token().child_token();
-            *self.shared.pending_login.lock() = Some(cancel.clone());
+            let attempt_id = {
+                let mut slot = self.shared.pending_login.lock();
+                slot.next_id = slot.next_id.wrapping_add(1);
+                let id = slot.next_id;
+                slot.active = Some((id, cancel.clone()));
+                id
+            };
 
             let shared = Arc::clone(&self.shared);
             let state = pkce.state;
             let code_verifier = pkce.code_verifier;
             let (tx, rx) = oneshot::channel();
             self.shared.runtime.spawn(async move {
-                let outcome = match loopback.wait_for_callback(state, cancel).await {
+                let outcome = match loopback.wait_for_callback(state, cancel.clone()).await {
                     Ok(code) => {
                         shared
                             .exchange_authorization_code(
@@ -721,11 +928,13 @@ impl KytrixAuthService for AuthClient {
                                 redirect_uri,
                                 code_verifier,
                                 dpop_key,
+                                cancel,
                             )
                             .await
                     }
                     Err(err) => Err(err),
                 };
+                shared.clear_pending_login_if_matches(attempt_id);
                 let _ = tx.send(outcome);
             });
             let completion: LoginCompletion =
@@ -745,94 +954,169 @@ impl KytrixAuthService for AuthClient {
 
     fn dashboard_handoff_url(&self) -> BoxFuture<'_, Result<SmolStr, KytrixError>> {
         Box::pin(async move {
-            let (access_token, dpop_key) = self.access_token(DEFAULT_EARLY_REFRESH_SECS).await?;
             let url = self.shared.endpoints.dashboard_handoff_url();
-            let now = (self.shared.clock)();
-            let proof =
-                dpop_key.sign_proof("POST", url.as_str(), Some(access_token.as_str()), None, now);
-            let auth_header = Zeroizing::new(format!("DPoP {}", access_token.as_str()));
-
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(auth_header.as_str()).expect("valid ascii auth header"),
-            );
-            headers.insert(
-                HeaderName::from_static("dpop"),
-                HeaderValue::from_str(&proof).expect("valid ascii dpop header"),
-            );
-
             let cancel = self.shared.transport.lifecycle().token();
-            let response = self
-                .shared
-                .transport
-                .http()
-                .send(
-                    HttpRequest {
-                        route_key: ROUTE_KEY_KYTRIX,
-                        method: Method::POST,
-                        url,
-                        profile: HttpProfile::api(),
-                        headers,
-                        body: None,
-                    },
-                    &cancel,
-                )
-                .await
-                .map_err(map_transport_error)?;
+            let mut nonce = self.shared.api_dpop_nonce();
+            let mut retried_nonce = false;
+            let mut retried_refresh = false;
 
-            let status = response.status;
-            let body = response
-                .read_bytes_limited(MAX_OAUTH_BODY_BYTES, &cancel)
-                .await
-                .map_err(map_transport_error)?;
+            loop {
+                let (access_token, dpop_key, user_id) = self
+                    .access_token_with_user(DEFAULT_EARLY_REFRESH_SECS)
+                    .await?;
+                let now = (self.shared.clock)();
+                let proof = dpop_key.sign_proof(
+                    "POST",
+                    url.as_str(),
+                    Some(access_token.as_str()),
+                    nonce.as_deref(),
+                    now,
+                );
+                let auth_header = Zeroizing::new(format!("DPoP {}", access_token.as_str()));
 
-            if status != StatusCode::OK {
-                if is_invalidation_error(&body) {
-                    self.invalidate_session().await;
+                let mut headers = HeaderMap::new();
+                headers.insert(AUTHORIZATION, sensitive_header_value(auth_header.as_str()));
+                headers.insert(HEADER_DPOP, sensitive_header_value(&proof));
+
+                let response = self
+                    .shared
+                    .transport
+                    .http()
+                    .send(
+                        HttpRequest {
+                            route_key: ROUTE_KEY_KYTRIX,
+                            method: Method::POST,
+                            url: url.clone(),
+                            profile: HttpProfile::api(),
+                            headers,
+                            body: None,
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .map_err(map_transport_error)?;
+
+                let status = response.status;
+                let next_nonce = extract_dpop_nonce(response.headers());
+                let www_auth_nonce = header_requests_dpop_nonce(response.headers());
+                if let Some(ref fresh) = next_nonce {
+                    self.shared.set_api_dpop_nonce(fresh.clone());
+                }
+
+                let body = response
+                    .read_bytes_limited(MAX_OAUTH_BODY_BYTES, &cancel)
+                    .await
+                    .map_err(map_transport_error)?;
+
+                if status == StatusCode::OK {
+                    let dto: DashboardHandoffResponseDto =
+                        serde_json::from_slice(&body).map_err(|_| KytrixError::Protocol {
+                            reason: SmolStr::new_static("invalid dashboard handoff response"),
+                        })?;
+
+                    if !is_valid_handoff_code(dto.code.as_str()) {
+                        return Err(KytrixError::Protocol {
+                            reason: SmolStr::new_static("invalid dashboard handoff code"),
+                        });
+                    }
+
+                    return Ok(self
+                        .shared
+                        .endpoints
+                        .dashboard_url_with_code(dto.code.as_str()));
+                }
+
+                let parsed_err = parse_api_error(&body);
+                if parsed_err
+                    .as_ref()
+                    .is_some_and(ParsedApiError::is_invalidation)
+                {
+                    let _ = self.invalidate_session_for_user(user_id.as_str()).await;
                     return Err(KytrixError::Authentication);
                 }
-                return Err(map_api_error_status(status, &body));
+
+                if !retried_nonce
+                    && (status == StatusCode::UNAUTHORIZED || status == StatusCode::BAD_REQUEST)
+                    && (www_auth_nonce
+                        || parsed_err
+                            .as_ref()
+                            .is_some_and(ParsedApiError::is_use_dpop_nonce))
+                    && let Some(fresh) = next_nonce
+                {
+                    nonce = Some(fresh);
+                    retried_nonce = true;
+                    continue;
+                }
+
+                if status == StatusCode::UNAUTHORIZED && !retried_refresh {
+                    self.clear_cached_access_token();
+                    retried_refresh = true;
+                    continue;
+                }
+
+                return Err(map_api_error_status(status, parsed_err));
             }
-
-            let dto: DashboardHandoffResponseDto =
-                serde_json::from_slice(&body).map_err(|_| KytrixError::Protocol {
-                    reason: SmolStr::new_static("invalid dashboard handoff response"),
-                })?;
-
-            if !is_valid_handoff_code(dto.code.as_str()) {
-                return Err(KytrixError::Protocol {
-                    reason: SmolStr::new_static("invalid dashboard handoff code"),
-                });
-            }
-
-            Ok(self
-                .shared
-                .endpoints
-                .dashboard_url_with_code(dto.code.as_str()))
         })
     }
 
     fn sign_out(&self) -> BoxFuture<'_, Result<(), KytrixError>> {
         Box::pin(async move {
             self.cancel_pending_login();
-            let _guard = self.shared.refresh_gate.lock().await;
-            let prior_token = match &*self.shared.state.read() {
-                InnerState::Active(creds) => Some(creds.refresh_token.clone()),
-                _ => None,
+            let prior_token = {
+                let _guard = self.shared.refresh_gate.lock().await;
+                let prior_token = match &*self.shared.state.read() {
+                    InnerState::Active(creds) => Some(creds.refresh_token.clone()),
+                    _ => None,
+                };
+                self.shared.clear_dpop_nonces();
+                self.shared
+                    .set_terminal_state(InnerState::SignedOut, AuthSessionState::SignedOut);
+                self.shared
+                    .secrets
+                    .delete(&SecretKey::KytrixOAuth)
+                    .await
+                    .map_err(|_| KytrixError::Authentication)?;
+                prior_token
             };
             if let Some(token) = prior_token {
-                self.shared.revoke_refresh_token(token).await;
+                let shared = Arc::clone(&self.shared);
+                self.shared.runtime.spawn(async move {
+                    shared.revoke_refresh_token(token).await;
+                });
             }
-            self.shared
-                .set_terminal_state(InnerState::SignedOut, AuthSessionState::SignedOut);
-            self.shared
-                .secrets
-                .delete(&SecretKey::KytrixOAuth)
-                .await
-                .map_err(|_| KytrixError::Authentication)
+            Ok(())
         })
     }
+}
+
+pub(crate) fn sensitive_header_value(raw: &str) -> HeaderValue {
+    let mut val = HeaderValue::from_str(raw).expect("valid ascii auth header");
+    val.set_sensitive(true);
+    val
+}
+
+fn extract_dpop_nonce(headers: &HeaderMap) -> Option<SmolStr> {
+    let raw = headers.get(&HEADER_DPOP_NONCE)?.to_str().ok()?.trim();
+    if raw.is_empty()
+        || raw.len() > MAX_DPOP_NONCE_LEN
+        || !raw.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    Some(SmolStr::new(raw))
+}
+
+fn header_requests_dpop_nonce(headers: &HeaderMap) -> bool {
+    headers.get_all(WWW_AUTHENTICATE).iter().any(|val| {
+        val.to_str().ok().is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("dpop") && lower.contains("use_dpop_nonce")
+        })
+    })
+}
+
+fn parse_api_error(body: &[u8]) -> Option<ParsedApiError> {
+    serde_json::from_slice::<ParsedApiError>(body).ok()
 }
 
 fn decode_persisted_record(raw: &str) -> Option<PersistedAuthRecord> {
@@ -843,12 +1127,20 @@ fn decode_persisted_record(raw: &str) -> Option<PersistedAuthRecord> {
 }
 
 pub(crate) fn is_valid_lowercase_uuid(raw: &str) -> bool {
-    if raw.len() != 36 {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
         return false;
     }
-    Uuid::parse_str(raw)
-        .ok()
-        .is_some_and(|u| u.hyphenated().to_string() == raw)
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn is_valid_handoff_code(raw: &str) -> bool {
@@ -856,17 +1148,6 @@ pub(crate) fn is_valid_handoff_code(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn is_invalidation_error(body: &[u8]) -> bool {
-    serde_json::from_slice::<ApiErrorEnvelope>(body)
-        .ok()
-        .is_some_and(|env| {
-            matches!(
-                env.error.code.as_str(),
-                "INVALID_GRANT" | "TOKEN_REUSE_DETECTED" | "USER_DISABLED"
-            )
-        })
 }
 
 fn parse_token_response(body: &[u8]) -> Result<ValidatedToken, KytrixError> {
@@ -924,14 +1205,14 @@ fn parse_token_response(body: &[u8]) -> Result<ValidatedToken, KytrixError> {
 }
 
 pub(crate) fn is_replay_safe_transport_error(err: &TransportError) -> bool {
-    err.is_connect_only() || matches!(err, TransportError::Closed)
+    err.is_connect_only()
 }
 
-fn map_api_error_status(status: StatusCode, body: &[u8]) -> KytrixError {
-    if is_invalidation_error(body) {
-        return KytrixError::Authentication;
-    }
-    if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(body) {
+fn map_api_error_status(status: StatusCode, parsed: Option<ParsedApiError>) -> KytrixError {
+    if let Some(env) = parsed {
+        if env.is_invalidation() {
+            return KytrixError::Authentication;
+        }
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return KytrixError::Authentication;
         }
@@ -942,11 +1223,7 @@ fn map_api_error_status(status: StatusCode, body: &[u8]) -> KytrixError {
             return KytrixError::UpstreamUnavailable;
         }
         return KytrixError::Protocol {
-            reason: if env.error.message.is_empty() {
-                env.error.code
-            } else {
-                format_smolstr!("{}: {}", env.error.code, env.error.message)
-            },
+            reason: env.into_protocol_reason(),
         };
     }
     map_non_ok_status(status)

@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use data_core::{decimal::Decimal, time::UnixMillis};
 use market_model::{
     error::VenueLoadState,
-    instrument::{Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind},
+    instrument::{Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{Candle, EquitySnapshot, EquityTradeStatus, Ticker},
     memory::InMemoryMarketHub,
     ports::{CatalogReader, MarketDataSource},
@@ -37,21 +37,18 @@ fn spot_listing(venue: VenueId, scope: &'static str, base: &str, quote: &str) ->
         disambiguator: None,
     };
     let key = instrument.listing_key(route);
-    ListingInfo {
+    ListingInfo::new(
         key,
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(format!("{base}{quote}")),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::EMPTY
+        SmolStr::new(format!("{base}{quote}")),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::EMPTY
             .with(CapabilityId::Tickers)
             .with(CapabilityId::AllTickers)
             .with(CapabilityId::Candlesticks),
-    }
+    )
 }
 
 fn make_candles(base_ts: i64, start_price: i64, count: usize) -> Vec<Candle> {

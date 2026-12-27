@@ -20,6 +20,8 @@ const HEADER_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const HEADER_TIMESTAMP: HeaderName = HeaderName::from_static("x-timestamp");
 const HEADER_API_SIGNATURE: HeaderName = HeaderName::from_static("x-api-signature");
 const SIGNED_HEADERS: &str = "authorization;x-api-key;x-timestamp";
+const SIG_HEADER_PREFIX: &[u8] =
+    b"HMAC-SHA256 SignedHeaders=authorization;x-api-key;x-timestamp, Signature=";
 const SOCKET_TOKEN_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 pub struct SocketToken {
@@ -44,6 +46,25 @@ struct SocketTokenData {
     online: u32,
 }
 
+fn format_i64_ascii(value: i64, buf: &mut [u8; 24]) -> &str {
+    let negative = value < 0;
+    let mut mag = value.unsigned_abs();
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    if negative {
+        idx -= 1;
+        buf[idx] = b'-';
+    }
+    std::str::from_utf8(&buf[idx..]).expect("ascii timestamp")
+}
+
 pub fn sign_request(
     method: &Method,
     path: &str,
@@ -52,64 +73,70 @@ pub fn sign_request(
     creds: &LongbridgeCredentials,
     timestamp_secs: i64,
 ) -> Result<HeaderMap, MarketError> {
-    let ts_str = format_smolstr!("{timestamp_secs}");
-    let body_hash = if body.is_empty() {
-        String::new()
+    let mut ts_buf = [0u8; 24];
+    let ts_str = format_i64_ascii(timestamp_secs, &mut ts_buf);
+
+    let mut body_hash_hex = [0u8; 40];
+    let body_hash_slice: &[u8] = if body.is_empty() {
+        &[]
     } else {
-        const_hex::encode(Sha1::digest(body))
+        const_hex::encode_to_slice(Sha1::digest(body), &mut body_hash_hex)
+            .expect("sha1 hex fits 40 bytes");
+        &body_hash_hex
     };
 
-    let mut canonical = Zeroizing::new(String::with_capacity(
-        method.as_str().len()
-            + path.len()
-            + query.len()
-            + creds.access_token.len()
-            + creds.app_key.len()
-            + ts_str.len()
-            + body_hash.len()
-            + 96,
-    ));
-    canonical.push_str(method.as_str());
-    canonical.push('|');
-    canonical.push_str(path);
-    canonical.push('|');
-    canonical.push_str(query);
-    canonical.push_str("|authorization:");
-    canonical.push_str(creds.access_token.as_str());
-    canonical.push_str("\nx-api-key:");
-    canonical.push_str(creds.app_key.as_str());
-    canonical.push_str("\nx-timestamp:");
-    canonical.push_str(ts_str.as_str());
-    canonical.push_str("\n|");
-    canonical.push_str(SIGNED_HEADERS);
-    canonical.push('|');
-    canonical.push_str(&body_hash);
+    let mut canonical_hasher = Sha1::new();
+    canonical_hasher.update(method.as_str().as_bytes());
+    canonical_hasher.update(b"|");
+    canonical_hasher.update(path.as_bytes());
+    canonical_hasher.update(b"|");
+    canonical_hasher.update(query.as_bytes());
+    canonical_hasher.update(b"|authorization:");
+    canonical_hasher.update(creds.access_token.as_bytes());
+    canonical_hasher.update(b"\nx-api-key:");
+    canonical_hasher.update(creds.app_key.as_bytes());
+    canonical_hasher.update(b"\nx-timestamp:");
+    canonical_hasher.update(ts_str.as_bytes());
+    canonical_hasher.update(b"\n|");
+    canonical_hasher.update(SIGNED_HEADERS.as_bytes());
+    canonical_hasher.update(b"|");
+    canonical_hasher.update(body_hash_slice);
 
-    let canonical_sha1 = const_hex::encode(Sha1::digest(canonical.as_bytes()));
-    let sign_payload = format!("HMAC-SHA256|{canonical_sha1}");
+    let mut canonical_sha1_hex = Zeroizing::new([0u8; 40]);
+    const_hex::encode_to_slice(canonical_hasher.finalize(), &mut *canonical_sha1_hex)
+        .expect("sha1 hex fits 40 bytes");
+
     let mut mac = Hmac::<Sha256>::new_from_slice(creds.app_secret.as_bytes())
         .expect("hmac-sha256 accepts any key size");
-    mac.update(sign_payload.as_bytes());
-    let signature_hex = const_hex::encode(mac.finalize().into_bytes());
-    let signature_header =
-        format!("HMAC-SHA256 SignedHeaders={SIGNED_HEADERS}, Signature={signature_hex}");
+    mac.update(b"HMAC-SHA256|");
+    mac.update(canonical_sha1_hex.as_slice());
 
-    let auth_value = HeaderValue::from_str(creds.access_token.as_str())
+    let mut sig_hex = Zeroizing::new([0u8; 64]);
+    const_hex::encode_to_slice(mac.finalize().into_bytes(), &mut *sig_hex)
+        .expect("sha256 hex fits 64 bytes");
+
+    let mut sig_header_buf = Zeroizing::new([0u8; SIG_HEADER_PREFIX.len() + 64]);
+    sig_header_buf[..SIG_HEADER_PREFIX.len()].copy_from_slice(SIG_HEADER_PREFIX);
+    sig_header_buf[SIG_HEADER_PREFIX.len()..].copy_from_slice(sig_hex.as_slice());
+
+    let mut auth_value = HeaderValue::from_str(creds.access_token.as_str())
         .map_err(|_| MarketError::CredentialsRequired(VenueId::Longbridge))?;
-    let key_value = HeaderValue::from_str(creds.app_key.as_str())
+    auth_value.set_sensitive(true);
+    let mut key_value = HeaderValue::from_str(creds.app_key.as_str())
         .map_err(|_| MarketError::CredentialsRequired(VenueId::Longbridge))?;
+    key_value.set_sensitive(true);
+    let mut sig_value =
+        HeaderValue::from_bytes(sig_header_buf.as_slice()).expect("signature is ascii");
+    sig_value.set_sensitive(true);
 
     let mut headers = creds.base_headers();
     headers.insert(HEADER_AUTHORIZATION, auth_value);
     headers.insert(HEADER_API_KEY, key_value);
     headers.insert(
         HEADER_TIMESTAMP,
-        HeaderValue::from_str(ts_str.as_str()).expect("timestamp is ascii"),
+        HeaderValue::from_str(ts_str).expect("timestamp is ascii"),
     );
-    headers.insert(
-        HEADER_API_SIGNATURE,
-        HeaderValue::from_str(&signature_header).expect("signature is ascii"),
-    );
+    headers.insert(HEADER_API_SIGNATURE, sig_value);
     Ok(headers)
 }
 
@@ -164,11 +191,13 @@ pub(crate) async fn fetch_socket_token(
         .read_bytes_limited(SOCKET_TOKEN_MAX_BODY_BYTES, cancel)
         .await
         .map_err(map_transport_error)?;
+    let raw_buf = Zeroizing::new(Vec::from(raw));
 
     let envelope: SocketTokenEnvelope =
-        serde_json::from_slice(&raw).map_err(|_| MarketError::Protocol {
+        serde_json::from_slice(&raw_buf).map_err(|_| MarketError::Protocol {
             reason: SmolStr::new_static("invalid socket token json"),
         })?;
+    drop(raw_buf);
 
     if envelope.code != 0 {
         let reason = match envelope.message {

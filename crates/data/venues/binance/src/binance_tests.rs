@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use config::{
     hub::VenuesSnapshot,
@@ -35,7 +36,6 @@ use market_runtime::{
     adapter::{MarketFeedAdapter, PerpStatsAdapter, VenueAdapter, VenueContext, VenueProbeTarget},
     ws_pool::{ReconnectPolicy, WsConnectionPool},
 };
-use parking_lot::RwLock;
 use proptest::prelude::*;
 use smol_str::SmolStr;
 use tokio::{
@@ -47,31 +47,36 @@ use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
-    ws::WsMessage,
+    ws::{Utf8Bytes, WsMessage},
 };
 use url::Url;
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
     adapter::BinanceAdapter,
-    dto::{CurrentOpenInterestDto, FundingInfoDto, KlineRowDto, PremiumIndexDto, RestTickerDto},
+    dto::{
+        CurrentOpenInterestDto, FundingInfoDto, KlineRowDto, LevelList, NonNegDecimal,
+        OptNonNegDecimal, OptNonNegOrEmptyDecimal, OptSignedOrEmptyDecimal, PositiveDecimal,
+        PremiumIndexDto, RestTickerDto,
+    },
     endpoints::{
         BINANCE_ROUTE_KEY, BinanceEndpoints, BinanceScope, CatalogIndex, WsChannelKind,
         binance_interval, depth_request_limit, lowercase_symbol, normalize_cold_start_symbol,
         resolve_http_origin, resolve_listing, resolve_ws_endpoint,
     },
     http::{
-        map_http_error, map_transport_error, parse_levels, parse_opt_decimal_or_empty,
-        parse_opt_non_negative, parse_opt_non_negative_or_empty, parse_req_non_negative,
-        parse_req_positive, sort_levels,
+        BinanceRateLimits, ensure_sorted_levels, map_http_error, map_transport_error,
+        parse_http_date_millis, parse_retry_after,
     },
     rest::{
         DEFAULT_FUNDING_INTERVAL_HOURS, PERP_OI_TOP_LIMIT, build_perp_snapshot, map_listing_status,
-        parse_candle_row, parse_ticker,
+        parse_candle_row, parse_exchange_info_catalog, parse_rest_depth, parse_rest_klines,
+        parse_ticker,
     },
     ws::{
-        DepthAction, DepthSyncEngine, build_ws_command, parse_ws_depth, parse_ws_force_order,
-        parse_ws_kline, parse_ws_ticker, parse_ws_trade,
+        BinanceWsControlPacer, DepthAction, DepthSyncEngine, binance_ws_matches_filter,
+        build_ws_batch_command, build_ws_command, is_ws_error_for_sub, parse_ws_depth,
+        parse_ws_force_order, parse_ws_kline, parse_ws_ticker, parse_ws_trade,
     },
 };
 
@@ -562,7 +567,7 @@ fn symbol_normalization_and_catalog_index() {
     assert_eq!(lowercase_symbol("BTCUSDT").as_str(), "btcusdt");
 
     let bad_venue = VenueRoute::new_static(VenueId::Okx, BINANCE_SPOT);
-    let catalog = RwLock::new(CatalogIndex::default());
+    let catalog = ArcSwap::from_pointee(CatalogIndex::default());
     assert!(resolve_listing(&ListingKey::new(bad_venue, "BTC/USDT"), &catalog).is_err());
     assert!(resolve_listing(&ListingKey::new(spot_route(), ""), &catalog).is_err());
     assert!(resolve_listing(&ListingKey::new(spot_route(), "BTCUSDT"), &catalog).is_err());
@@ -575,7 +580,7 @@ fn symbol_normalization_and_catalog_index() {
             .is_ok_and(|(s, sym)| s == BinanceScope::UsdMPerp && sym == "BTCUSDT")
     );
     {
-        let mut idx = catalog.write();
+        let mut idx = CatalogIndex::with_capacities(4, 4);
         let halted_perp = ListingKey::new(perp_route(), "OLD/USDT:USDT");
         idx.insert(spot_btc(), "btcusdt", true);
         idx.insert(perp_btc(), "btcusdt", true);
@@ -599,6 +604,7 @@ fn symbol_normalization_and_catalog_index() {
         assert_eq!(idx.resolve_active_native(&perp_route(), "OLDUSDT"), None);
         assert_eq!(idx.resolve_native(&spot_route(), "UNKNOWN"), None);
         assert_eq!(idx.resolve_active_native(&perp_route(), "UNKNOWN"), None);
+        catalog.store(Arc::new(idx));
     }
     assert!(
         resolve_listing(&spot_btc(), &catalog)
@@ -735,30 +741,23 @@ fn rest_dto_and_decimal_parsing() {
     let exact_boundary_row: KlineRowDto =
         serde_json::from_slice(br#"[1700000000000,"10","12","9","11","5",1700000059999,"55",10]"#)
             .unwrap();
-    assert!(
-        parse_candle_row(exact_boundary_row, 1_700_000_059_999)
-            .unwrap()
-            .is_closed
-    );
+    assert!(parse_candle_row(exact_boundary_row, 1_700_000_059_999).is_closed);
     let open_candle_row: KlineRowDto =
         serde_json::from_slice(br#"[1700000000000,"10","12","9","11","5",1700000059999,"55",10]"#)
             .unwrap();
-    assert!(
-        !parse_candle_row(open_candle_row, 1_700_000_059_998)
-            .unwrap()
-            .is_closed
-    );
+    assert!(!parse_candle_row(open_candle_row, 1_700_000_059_998).is_closed);
+    assert!(!parse_candle_row(short_row, 1_800_000_000_000).is_closed);
 
     for bad_kline in [
         br#"[1700000000000,"bad","1","1","1","1"]"#.as_slice(),
+        br#"[1700000000000,"0","1","1","1","1"]"#.as_slice(),
         br#"[1700000000000,"1","bad","1","1","1"]"#.as_slice(),
         br#"[1700000000000,"1","1","bad","1","1"]"#.as_slice(),
         br#"[1700000000000,"1","1","1","bad","1"]"#.as_slice(),
         br#"[1700000000000,"1","1","1","1","bad"]"#.as_slice(),
         br#"[1700000000000,"1","1","1","1","1",1700000059999,"bad"]"#.as_slice(),
     ] {
-        let row: KlineRowDto = serde_json::from_slice(bad_kline).unwrap();
-        assert!(parse_candle_row(row, 1_800_000_000_000).is_err());
+        assert!(serde_json::from_slice::<KlineRowDto>(bad_kline).is_err());
     }
 
     for bad_ticker in [
@@ -769,78 +768,113 @@ fn rest_dto_and_decimal_parsing() {
         r#"{"symbol":"BTCUSDT","openPrice":"1","lastPrice":"1","volume":"bad"}"#,
         r#"{"symbol":"BTCUSDT","openPrice":"1","lastPrice":"1","volume":"1","quoteVolume":"bad"}"#,
     ] {
-        let dto: RestTickerDto = serde_json::from_str(bad_ticker).unwrap();
-        assert!(parse_ticker(spot_btc(), dto).is_err());
+        assert!(serde_json::from_str::<RestTickerDto<'_>>(bad_ticker).is_err());
     }
 
-    assert!(parse_req_non_negative("1.5", "v").is_ok());
-    assert!(parse_req_non_negative("-1", "v").is_err());
-    assert!(parse_req_positive("1.5", "p").is_ok());
-    assert!(parse_req_positive("0", "p").is_err());
-    assert_eq!(parse_opt_non_negative(None, "o").unwrap(), None);
+    assert!(serde_json::from_str::<NonNegDecimal>(r#""1.5""#).is_ok());
+    assert!(serde_json::from_str::<NonNegDecimal>(r#""-1""#).is_err());
+    assert!(serde_json::from_str::<PositiveDecimal>(r#""1.5""#).is_ok());
+    assert!(serde_json::from_str::<PositiveDecimal>(r#""0""#).is_err());
     assert_eq!(
-        parse_opt_non_negative(Some("2.5"), "o").unwrap(),
+        serde_json::from_str::<OptNonNegDecimal>("null").unwrap().0,
+        None
+    );
+    assert_eq!(
+        serde_json::from_str::<OptNonNegDecimal>(r#""2.5""#)
+            .unwrap()
+            .0,
         Some(Decimal::new(25, 1))
     );
-    assert!(parse_opt_non_negative(Some("bad"), "o").is_err());
+    assert!(serde_json::from_str::<OptNonNegDecimal>(r#""bad""#).is_err());
 
-    assert_eq!(parse_opt_non_negative_or_empty(None, "m").unwrap(), None);
     assert_eq!(
-        parse_opt_non_negative_or_empty(Some(""), "m").unwrap(),
+        serde_json::from_str::<OptNonNegOrEmptyDecimal>("null")
+            .unwrap()
+            .0,
         None
     );
     assert_eq!(
-        parse_opt_non_negative_or_empty(Some("   "), "m").unwrap(),
+        serde_json::from_str::<OptNonNegOrEmptyDecimal>(r#""""#)
+            .unwrap()
+            .0,
         None
     );
     assert_eq!(
-        parse_opt_non_negative_or_empty(Some("0"), "m").unwrap(),
+        serde_json::from_str::<OptNonNegOrEmptyDecimal>(r#""   ""#)
+            .unwrap()
+            .0,
+        None
+    );
+    assert_eq!(
+        serde_json::from_str::<OptNonNegOrEmptyDecimal>(r#""0""#)
+            .unwrap()
+            .0,
         Some(Decimal::ZERO)
     );
     assert_eq!(
-        parse_opt_non_negative_or_empty(Some("12.5"), "m").unwrap(),
+        serde_json::from_str::<OptNonNegOrEmptyDecimal>(r#""12.5""#)
+            .unwrap()
+            .0,
         Some(Decimal::new(125, 1))
     );
-    assert!(parse_opt_non_negative_or_empty(Some("-1"), "m").is_err());
-    assert!(parse_opt_non_negative_or_empty(Some("bad"), "m").is_err());
+    assert!(serde_json::from_str::<OptNonNegOrEmptyDecimal>(r#""-1""#).is_err());
+    assert!(serde_json::from_str::<OptNonNegOrEmptyDecimal>(r#""bad""#).is_err());
 
-    assert_eq!(parse_opt_decimal_or_empty(None, "f").unwrap(), None);
-    assert_eq!(parse_opt_decimal_or_empty(Some(""), "f").unwrap(), None);
-    assert_eq!(parse_opt_decimal_or_empty(Some("  "), "f").unwrap(), None);
     assert_eq!(
-        parse_opt_decimal_or_empty(Some("-0.00038246"), "f").unwrap(),
+        serde_json::from_str::<OptSignedOrEmptyDecimal>("null")
+            .unwrap()
+            .0,
+        None
+    );
+    assert_eq!(
+        serde_json::from_str::<OptSignedOrEmptyDecimal>(r#""""#)
+            .unwrap()
+            .0,
+        None
+    );
+    assert_eq!(
+        serde_json::from_str::<OptSignedOrEmptyDecimal>(r#""  ""#)
+            .unwrap()
+            .0,
+        None
+    );
+    assert_eq!(
+        serde_json::from_str::<OptSignedOrEmptyDecimal>(r#""-0.00038246""#)
+            .unwrap()
+            .0,
         Some(Decimal::new(-38246, 8))
     );
     assert_eq!(
-        parse_opt_decimal_or_empty(Some("0.0001"), "f").unwrap(),
+        serde_json::from_str::<OptSignedOrEmptyDecimal>(r#""0.0001""#)
+            .unwrap()
+            .0,
         Some(Decimal::new(1, 4))
     );
     assert_eq!(
-        parse_opt_decimal_or_empty(Some("0"), "f").unwrap(),
+        serde_json::from_str::<OptSignedOrEmptyDecimal>(r#""0""#)
+            .unwrap()
+            .0,
         Some(Decimal::ZERO)
     );
-    assert!(parse_opt_decimal_or_empty(Some("bad"), "f").is_err());
+    assert!(serde_json::from_str::<OptSignedOrEmptyDecimal>(r#""bad""#).is_err());
 
-    let raw_levels = vec![
-        [SmolStr::new_static("100"), SmolStr::new_static("0")],
-        [SmolStr::new_static("101"), SmolStr::new_static("2")],
-    ];
-    assert_eq!(parse_levels(&raw_levels, true).unwrap().len(), 1);
-    assert_eq!(parse_levels(&raw_levels, false).unwrap().len(), 2);
-    assert!(
-        parse_levels(
-            &[[SmolStr::new_static("0"), SmolStr::new_static("1")]],
-            true
-        )
-        .is_err()
+    let raw_levels_json = r#"[["100","0"],["101","2"]]"#;
+    assert_eq!(
+        serde_json::from_str::<LevelList<true>>(raw_levels_json)
+            .unwrap()
+            .0
+            .len(),
+        1
     );
-    assert!(
-        parse_levels(
-            &[[SmolStr::new_static("10"), SmolStr::new_static("-1")]],
-            true
-        )
-        .is_err()
+    assert_eq!(
+        serde_json::from_str::<LevelList<false>>(raw_levels_json)
+            .unwrap()
+            .0
+            .len(),
+        2
     );
+    assert!(serde_json::from_str::<LevelList<true>>(r#"[["0","1"]]"#).is_err());
+    assert!(serde_json::from_str::<LevelList<true>>(r#"[["10","-1"]]"#).is_err());
 
     let mut bids = vec![
         OrderBookLevel {
@@ -862,15 +896,22 @@ fn rest_dto_and_decimal_parsing() {
             quantity: Decimal::ONE,
         },
     ];
-    sort_levels(&mut bids, &mut asks);
+    ensure_sorted_levels(&mut bids, &mut asks);
     assert_eq!(bids[0].price, Decimal::new(100, 0));
     assert_eq!(asks[0].price, Decimal::new(101, 0));
 
     let cmd = build_ws_command("SUBSCRIBE", "btcusdt@kline_1m", 7);
     assert_eq!(
         cmd,
-        WsMessage::Text(SmolStr::new_static(
+        WsMessage::Text(Utf8Bytes::from_static(
             r#"{"method":"SUBSCRIBE","params":["btcusdt@kline_1m"],"id":7}"#
+        ))
+    );
+    let batch_cmd = build_ws_batch_command("SUBSCRIBE", &["btcusdt@aggTrade", "ethusdt@ticker"], 8);
+    assert_eq!(
+        batch_cmd,
+        WsMessage::Text(Utf8Bytes::from_static(
+            r#"{"method":"SUBSCRIBE","params":["btcusdt@aggTrade","ethusdt@ticker"],"id":8}"#
         ))
     );
 }
@@ -1025,36 +1066,41 @@ fn ws_payload_decoding_and_malformed_frames() {
     }
 
     let p_route = perp_route();
-    let eth_perp = ListingKey::new(p_route.clone(), "ETH/USDT:USDT");
+    let eth_perp = ListingKey::new(p_route, "ETH/USDT:USDT");
     let mut fo_index = CatalogIndex::default();
     fo_index.insert(perp_btc(), "BTCUSDT", true);
     fo_index.insert(eth_perp.clone(), "ETHUSDT", true);
     let fo_sell = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"BTCUSDT","S":"SELL","p":"49500","q":"1.2","T":1700000000000}}}"#;
     let fo_buy = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"ETHUSDT","S":"BUY","p":"3000","q":"2","T":1700000000001}}}"#;
     let fo_unindexed = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"SOLUSDT","S":"BUY","p":"150","q":"3","T":1700000000002}}}"#;
-    let parsed_sell = parse_ws_force_order(fo_sell, &p_route, &fo_index).unwrap();
+    let parsed_sell = parse_ws_force_order(fo_sell, &fo_index).unwrap();
     assert_eq!(parsed_sell.position_side, PositionSide::Long);
     assert_eq!(parsed_sell.listing, perp_btc());
-    let parsed_buy = parse_ws_force_order(fo_buy, &p_route, &fo_index).unwrap();
+    let parsed_buy = parse_ws_force_order(fo_buy, &fo_index).unwrap();
     assert_eq!(parsed_buy.position_side, PositionSide::Short);
     assert_eq!(parsed_buy.listing, eth_perp);
-    assert!(parse_ws_force_order(fo_unindexed, &p_route, &fo_index).is_none());
+    assert!(parse_ws_force_order(fo_unindexed, &fo_index).is_none());
+    let fo_exec = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1700000000000,"o":{"s":"BTCUSDT","S":"SELL","p":"49000","ap":"49450.5","q":"2.0","l":"0.5","z":"1.25","T":1700000000000}}}"#;
+    let parsed_exec = parse_ws_force_order(fo_exec, &fo_index).unwrap();
+    assert_eq!(parsed_exec.price, Decimal::new(494505, 1));
+    assert_eq!(parsed_exec.quantity, Decimal::new(125, 2));
     for bad in [
         r#"{"result":null}"#,
         r#"{"stream":"!forceOrder@arr","data":{"e":"other","o":{"s":"BTCUSDT","S":"SELL","p":"1","q":"1","T":1}}}"#,
         r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","o":{"s":"","S":"SELL","p":"1","q":"1","T":1}}}"#,
         r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","o":{"s":"BTCUSDT","S":"HOLD","p":"1","q":"1","T":1}}}"#,
         r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","o":{"s":"BTCUSDT","S":"SELL","p":"0","q":"1","T":1}}}"#,
+        r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","o":{"s":"BTCUSDT","S":"SELL","p":"1","q":"0","T":1}}}"#,
         r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","o":{"s":"BTCUSDT","S":"SELL","p":"1","q":"-1","T":1}}}"#,
     ] {
-        assert!(parse_ws_force_order(bad, &p_route, &fo_index).is_none());
+        assert!(parse_ws_force_order(bad, &fo_index).is_none());
     }
 
     let valid_depth = r#"{"e":"depthUpdate","E":1700000000000,"s":"BTCUSDT","U":101,"u":102,"b":[["100","1"],["101","2"]],"a":[["103","1"],["102","0"]]}"#;
     let du = parse_ws_depth(BinanceScope::Spot, valid_depth, "BTCUSDT", &listing).unwrap();
-    assert_eq!(du.bids[0].price, Decimal::new(101, 0));
-    assert_eq!(du.asks[0].price, Decimal::new(102, 0));
-    assert_eq!(du.asks[0].quantity, Decimal::ZERO);
+    assert_eq!(du.bids.len(), 2);
+    assert_eq!(du.asks.len(), 2);
+    assert_eq!(du.asks[1].quantity, Decimal::ZERO);
     assert!(
         parse_ws_depth(
             BinanceScope::Spot,
@@ -1216,7 +1262,7 @@ proptest! {
             r#"[{open_ts},"{open_dec}","{open_dec}","{close_dec}","{close_dec}","{vol_dec}",{close_ts}]"#
         );
         let row: KlineRowDto = serde_json::from_str(&json).unwrap();
-        let candle = parse_candle_row(row, now_ts).unwrap();
+        let candle = parse_candle_row(row, now_ts);
         prop_assert_eq!(candle.open_time.as_i64(), open_ts);
         prop_assert_eq!(candle.open, open_dec);
         prop_assert_eq!(candle.close, close_dec);
@@ -1226,8 +1272,8 @@ proptest! {
         let ticker_json = format!(
             r#"{{"symbol":"BTCUSDT","openPrice":"{open_dec}","lastPrice":"{close_dec}","volume":"{vol_dec}","closeTime":{close_ts}}}"#
         );
-        let dto: RestTickerDto = serde_json::from_str(&ticker_json).unwrap();
-        let ticker = parse_ticker(spot_btc(), dto).unwrap();
+        let dto: RestTickerDto<'_> = serde_json::from_str(&ticker_json).unwrap();
+        let ticker = parse_ticker(spot_btc(), &dto);
         prop_assert_eq!(ticker.open, open_dec);
         prop_assert_eq!(ticker.last, close_dec);
         prop_assert_eq!(ticker.volume, vol_dec);
@@ -1239,25 +1285,33 @@ proptest! {
         raw_bids in proptest::collection::vec((1u64..=100_000u64, 0u64..=1_000u64), 0..24),
         raw_asks in proptest::collection::vec((1u64..=100_000u64, 0u64..=1_000u64), 0..24),
     ) {
-        let bid_pairs: Vec<[SmolStr; 2]> = raw_bids
-            .iter()
-            .map(|(p, q)| [SmolStr::new(p.to_string()), SmolStr::new(q.to_string())])
-            .collect();
-        let ask_pairs: Vec<[SmolStr; 2]> = raw_asks
-            .iter()
-            .map(|(p, q)| [SmolStr::new(p.to_string()), SmolStr::new(q.to_string())])
-            .collect();
-        let mut bids_kept = parse_levels(&bid_pairs, false).unwrap();
-        let mut asks_kept = parse_levels(&ask_pairs, false).unwrap();
+        let bids_json = format!(
+            "[{}]",
+            raw_bids
+                .iter()
+                .map(|(p, q)| format!(r#"["{p}","{q}"]"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let asks_json = format!(
+            "[{}]",
+            raw_asks
+                .iter()
+                .map(|(p, q)| format!(r#"["{p}","{q}"]"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut bids_kept = serde_json::from_str::<LevelList<false>>(&bids_json).unwrap().0;
+        let mut asks_kept = serde_json::from_str::<LevelList<false>>(&asks_json).unwrap().0;
         prop_assert_eq!(bids_kept.len(), raw_bids.len());
         prop_assert_eq!(asks_kept.len(), raw_asks.len());
 
-        let bids_nz = parse_levels(&bid_pairs, true).unwrap();
-        let asks_nz = parse_levels(&ask_pairs, true).unwrap();
+        let bids_nz = serde_json::from_str::<LevelList<true>>(&bids_json).unwrap().0;
+        let asks_nz = serde_json::from_str::<LevelList<true>>(&asks_json).unwrap().0;
         prop_assert!(bids_nz.iter().all(|l| !l.quantity.is_zero()));
         prop_assert!(asks_nz.iter().all(|l| !l.quantity.is_zero()));
 
-        sort_levels(&mut bids_kept, &mut asks_kept);
+        ensure_sorted_levels(&mut bids_kept, &mut asks_kept);
         for pair in bids_kept.windows(2) {
             prop_assert!(pair[0].price >= pair[1].price);
         }
@@ -1529,7 +1583,7 @@ async fn rest_catalog_and_market_feed_loopback() {
     assert!(spot_candles[0].is_closed);
     assert_eq!(spot_candles[0].quote_volume, Decimal::new(6260000, 1));
     assert!(!spot_candles[1].is_closed);
-    assert!(spot_candles[2].is_closed);
+    assert!(!spot_candles[2].is_closed);
     assert_eq!(spot_candles[2].quote_volume, Decimal::ZERO);
     assert!(last_query.lock().unwrap().contains("limit=1000"));
     assert!(
@@ -1935,47 +1989,32 @@ async fn rest_perp_stats_loopback_and_fault_matrix() {
             .open_interest(&ctx, q_spot.clone())
             .await
             .unwrap_err(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::OpenInterest,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::OpenInterest)
     );
     assert_eq!(
         adapter
             .top_trader_account_ratio(&ctx, q_spot.clone())
             .await
             .unwrap_err(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::TopTraderAccountRatio,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::TopTraderAccountRatio)
     );
     assert_eq!(
         adapter
             .top_trader_position_ratio(&ctx, q_spot.clone())
             .await
             .unwrap_err(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::TopTraderPositionRatio,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::TopTraderPositionRatio)
     );
     assert_eq!(
         adapter
             .long_short_account_ratio(&ctx, q_spot.clone())
             .await
             .unwrap_err(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::LongShortAccountRatio,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::LongShortAccountRatio)
     );
     assert_eq!(
         adapter.taker_volume(&ctx, q_spot).await.unwrap_err(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::TakerVolume,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::TakerVolume)
     );
 
     bad_mode.store(1, Ordering::SeqCst);
@@ -2065,13 +2104,16 @@ async fn ws_market_streams_fault_matrix_and_reconnect() {
             .await,
         Err(MarketError::InvalidRequest { .. })
     ));
-    assert!(matches!(
-        adapter.subscribe_force_orders(&ctx, spot_route()).await,
-        Err(MarketError::UnsupportedCapability {
-            capability: CapabilityId::ForceOrder,
-            ..
-        })
-    ));
+    assert_eq!(
+        adapter
+            .subscribe_force_orders(&ctx, spot_route())
+            .await
+            .err(),
+        Some(MarketError::unsupported_capability(
+            spot_route(),
+            CapabilityId::ForceOrder
+        ))
+    );
 
     let mut candle_stream = adapter
         .subscribe_candles(&ctx, spot_btc(), TimeFrame::Minute1, Adjustment::None)
@@ -2850,7 +2892,7 @@ async fn probe_target_resolves_configured_and_override_endpoints() {
 
 #[test]
 fn perp_snapshot_dto_deserialization_and_builder() {
-    let full_premium: PremiumIndexDto = serde_json::from_str(
+    let full_premium: PremiumIndexDto<'_> = serde_json::from_str(
         r#"{
             "symbol":"BTCUSDT",
             "markPrice":"50100.25",
@@ -2863,48 +2905,49 @@ fn perp_snapshot_dto_deserialization_and_builder() {
         }"#,
     )
     .unwrap();
-    assert_eq!(full_premium.symbol.as_str(), "BTCUSDT");
-    assert_eq!(full_premium.mark_price.as_deref(), Some("50100.25"));
-    assert_eq!(full_premium.index_price.as_deref(), Some("50095.50"));
+    assert_eq!(full_premium.symbol.as_ref(), "BTCUSDT");
+    assert_eq!(full_premium.mark_price.0, Some(Decimal::new(5010025, 2)));
+    assert_eq!(full_premium.index_price.0, Some(Decimal::new(5009550, 2)));
     assert_eq!(
-        full_premium.last_funding_rate.as_deref(),
-        Some("-0.00038246")
+        full_premium.last_funding_rate.0,
+        Some(Decimal::new(-38246, 8))
     );
     assert_eq!(
         full_premium.next_funding_time,
         Some(UnixMillis::new(1_700_006_400_000).unwrap())
     );
 
-    let minimal_premium: PremiumIndexDto = serde_json::from_str(r#"{"symbol":"ETHUSDT"}"#).unwrap();
-    assert_eq!(minimal_premium.symbol.as_str(), "ETHUSDT");
-    assert!(minimal_premium.mark_price.is_none());
-    assert!(minimal_premium.index_price.is_none());
-    assert!(minimal_premium.last_funding_rate.is_none());
+    let minimal_premium: PremiumIndexDto<'_> =
+        serde_json::from_str(r#"{"symbol":"ETHUSDT"}"#).unwrap();
+    assert_eq!(minimal_premium.symbol.as_ref(), "ETHUSDT");
+    assert!(minimal_premium.mark_price.0.is_none());
+    assert!(minimal_premium.index_price.0.is_none());
+    assert!(minimal_premium.last_funding_rate.0.is_none());
     assert!(minimal_premium.next_funding_time.is_none());
 
-    let empty_premium: PremiumIndexDto = serde_json::from_str(
+    let empty_premium: PremiumIndexDto<'_> = serde_json::from_str(
         r#"{"symbol":"SOLUSDT","markPrice":"","indexPrice":" ","lastFundingRate":"","nextFundingTime":0}"#,
     )
     .unwrap();
 
-    let fi_4h: FundingInfoDto =
+    let fi_4h: FundingInfoDto<'_> =
         serde_json::from_str(r#"{"symbol":"ETHUSDT","fundingIntervalHours":4,"disclaimer":false}"#)
             .unwrap();
-    assert_eq!(fi_4h.symbol.as_str(), "ETHUSDT");
+    assert_eq!(fi_4h.symbol.as_ref(), "ETHUSDT");
     assert_eq!(fi_4h.funding_interval_hours, Some(4));
 
-    let fi_missing: FundingInfoDto = serde_json::from_str(r#"{"symbol":"BTCUSDT"}"#).unwrap();
+    let fi_missing: FundingInfoDto<'_> = serde_json::from_str(r#"{"symbol":"BTCUSDT"}"#).unwrap();
     assert_eq!(fi_missing.funding_interval_hours, None);
 
     let oi_dto: CurrentOpenInterestDto = serde_json::from_str(
         r#"{"openInterest":"10659.509","symbol":"BTCUSDT","time":1589437530011}"#,
     )
     .unwrap();
-    assert_eq!(oi_dto.open_interest.as_str(), "10659.509");
+    assert_eq!(oi_dto.open_interest.0, Decimal::new(10659509, 3));
 
     let ticker_json = r#"{"symbol":"BTCUSDT","openPrice":"49000","highPrice":"51000","lowPrice":"48500","lastPrice":"50200","volume":"1234.5","quoteVolume":"61725000","closeTime":1700000009000}"#;
-    let ticker_dto: RestTickerDto = serde_json::from_str(ticker_json).unwrap();
-    let snap = build_perp_snapshot(perp_btc(), ticker_dto, Some(&full_premium), Some(4)).unwrap();
+    let ticker_dto: RestTickerDto<'_> = serde_json::from_str(ticker_json).unwrap();
+    let snap = build_perp_snapshot(perp_btc(), &ticker_dto, Some(&full_premium), Some(4));
     assert_eq!(snap.listing, perp_btc());
     assert_eq!(snap.timestamp.as_i64(), 1_700_000_009_000);
     assert_eq!(snap.open, Decimal::new(49000, 0));
@@ -2924,8 +2967,7 @@ fn perp_snapshot_dto_deserialization_and_builder() {
     assert!(snap.open_interest.is_none());
     assert!(snap.open_interest_notional.is_none());
 
-    let ticker_no_premium: RestTickerDto = serde_json::from_str(ticker_json).unwrap();
-    let snap_default = build_perp_snapshot(perp_btc(), ticker_no_premium, None, None).unwrap();
+    let snap_default = build_perp_snapshot(perp_btc(), &ticker_dto, None, None);
     assert!(snap_default.mark_price.is_none());
     assert!(snap_default.index_price.is_none());
     assert!(snap_default.funding_rate.is_none());
@@ -2935,35 +2977,26 @@ fn perp_snapshot_dto_deserialization_and_builder() {
         Some(DEFAULT_FUNDING_INTERVAL_HOURS)
     );
 
-    let ticker_empty_premium: RestTickerDto = serde_json::from_str(ticker_json).unwrap();
-    let snap_empty =
-        build_perp_snapshot(perp_btc(), ticker_empty_premium, Some(&empty_premium), None).unwrap();
+    let snap_empty = build_perp_snapshot(perp_btc(), &ticker_dto, Some(&empty_premium), None);
     assert!(snap_empty.mark_price.is_none());
     assert!(snap_empty.index_price.is_none());
     assert!(snap_empty.funding_rate.is_none());
     assert!(snap_empty.next_funding_time.is_none());
     assert_eq!(snap_empty.funding_interval_hours, Some(8));
 
-    let bad_ticker: RestTickerDto = serde_json::from_str(
-        r#"{"symbol":"BTCUSDT","openPrice":"bad","lastPrice":"1","volume":"1"}"#,
-    )
-    .unwrap();
-    assert!(matches!(
-        build_perp_snapshot(perp_btc(), bad_ticker, None, None),
-        Err(MarketError::Protocol { .. })
-    ));
+    assert!(
+        serde_json::from_str::<RestTickerDto<'_>>(
+            r#"{"symbol":"BTCUSDT","openPrice":"bad","lastPrice":"1","volume":"1"}"#,
+        )
+        .is_err()
+    );
 
     for bad_premium_json in [
         r#"{"symbol":"BTCUSDT","markPrice":"-1","indexPrice":"1","lastFundingRate":"0"}"#,
         r#"{"symbol":"BTCUSDT","markPrice":"1","indexPrice":"bad","lastFundingRate":"0"}"#,
         r#"{"symbol":"BTCUSDT","markPrice":"1","indexPrice":"1","lastFundingRate":"bad"}"#,
     ] {
-        let dto: RestTickerDto = serde_json::from_str(ticker_json).unwrap();
-        let bad_premium: PremiumIndexDto = serde_json::from_str(bad_premium_json).unwrap();
-        assert!(matches!(
-            build_perp_snapshot(perp_btc(), dto, Some(&bad_premium), None),
-            Err(MarketError::Protocol { .. })
-        ));
+        assert!(serde_json::from_str::<PremiumIndexDto<'_>>(bad_premium_json).is_err());
     }
 }
 
@@ -3092,10 +3125,7 @@ async fn rest_all_perp_snapshots_merge_faults_and_spot_rejection() {
             .all_perp_snapshots(&ctx, spot_route())
             .await
             .unwrap_err(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::PerpSnapshots,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::PerpSnapshots)
     );
     assert!(matches!(
         adapter
@@ -3460,4 +3490,1096 @@ async fn rest_all_perp_snapshots_top_50_cap_bounded_concurrency_and_partial_oi_f
     assert!(sym10_idx < sym11_idx);
     assert_eq!(snapshots[sym10_idx].funding_interval_hours, Some(4));
     assert_eq!(snapshots[sym11_idx].funding_interval_hours, Some(8));
+}
+
+#[test]
+fn binance_ws_filter_error_parsing_and_rate_limit_classification() {
+    assert_eq!(
+        map_http_error(
+            StatusCode::BAD_REQUEST,
+            br#"{"code":-1015,"msg":"Too many new orders"}"#
+        ),
+        MarketError::RateLimited
+    );
+    for client_code in [-1013, -1014, -1020, -1021, -1022] {
+        let body = format!(r#"{{"code":{client_code},"msg":"client err"}}"#);
+        assert!(matches!(
+            map_http_error(StatusCode::BAD_REQUEST, body.as_bytes()),
+            MarketError::InvalidRequest { .. }
+        ));
+    }
+    for retryable_code in [-1000, -1001, -1006, -1007, -1008, -1016] {
+        let body = format!(r#"{{"code":{retryable_code},"msg":"server err"}}"#);
+        assert!(matches!(
+            map_http_error(StatusCode::BAD_REQUEST, body.as_bytes()),
+            MarketError::Network {
+                retryable: true,
+                ..
+            }
+        ));
+    }
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("5"),
+    );
+    assert_eq!(
+        parse_retry_after(&headers, Duration::from_secs(60)),
+        Some(Duration::from_secs(5))
+    );
+    headers.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("999"),
+    );
+    assert_eq!(
+        parse_retry_after(&headers, Duration::from_secs(60)),
+        Some(Duration::from_secs(60))
+    );
+    headers.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("0"),
+    );
+    assert_eq!(parse_retry_after(&headers, Duration::from_secs(60)), None);
+    headers.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+    );
+    assert_eq!(parse_retry_after(&headers, Duration::from_secs(60)), None);
+    assert_eq!(
+        parse_http_date_millis("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(784_111_777_000)
+    );
+    assert_eq!(
+        parse_http_date_millis("Mon, 01 Jan 2024 00:00:00 GMT"),
+        Some(1_704_067_200_000)
+    );
+    for month in [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ] {
+        let s = format!("Mon, 01 {month} 2024 12:34:56 GMT");
+        assert!(parse_http_date_millis(&s).is_some());
+    }
+    assert_eq!(parse_http_date_millis("invalid"), None);
+    assert_eq!(
+        parse_http_date_millis("Mon, 01 Foo 2024 12:34:56 GMT"),
+        None
+    );
+    assert_eq!(
+        parse_http_date_millis("Mon, 01 Jan 2024 25:00:00 GMT"),
+        None
+    );
+
+    let limits = BinanceRateLimits::default();
+    assert!(limits.check(BinanceScope::Spot, 1000).is_ok());
+    let mut ra = http::HeaderMap::new();
+    ra.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("2"),
+    );
+    limits.record_retry_after(BinanceScope::Spot, &ra, 1000);
+    assert_eq!(
+        limits.check(BinanceScope::Spot, 2999),
+        Err(MarketError::RateLimited)
+    );
+    assert!(limits.check(BinanceScope::Spot, 3000).is_ok());
+    assert!(limits.check(BinanceScope::UsdMPerp, 1500).is_ok());
+    limits.clear();
+    assert!(limits.check(BinanceScope::Spot, 1500).is_ok());
+
+    let pacer = BinanceWsControlPacer::default();
+    let t0 = 10_000u64;
+    for _ in 0..4 {
+        assert_eq!(pacer.compute_wait_ms(BinanceScope::Spot, t0), 0);
+    }
+    assert!(pacer.compute_wait_ms(BinanceScope::Spot, t0) > 0);
+    pacer.reset();
+    assert_eq!(pacer.compute_wait_ms(BinanceScope::Spot, t0), 0);
+    for _ in 0..8 {
+        assert_eq!(pacer.compute_wait_ms(BinanceScope::UsdMPerp, t0), 0);
+    }
+    assert!(pacer.compute_wait_ms(BinanceScope::UsdMPerp, t0) > 0);
+
+    assert!(is_ws_error_for_sub(
+        r#"{"code":2,"msg":"Invalid request","id":7}"#,
+        7
+    ));
+    assert!(is_ws_error_for_sub(
+        r#"{"error":{"code":3,"msg":"Bad"},"id":7}"#,
+        7
+    ));
+    assert!(!is_ws_error_for_sub(
+        r#"{"code":2,"msg":"Invalid request","id":8}"#,
+        7
+    ));
+    assert!(!is_ws_error_for_sub(r#"{"result":null,"id":7}"#, 7));
+    assert!(!is_ws_error_for_sub("not json", 7));
+
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":2,"b":[],"a":[]}"#,
+        "btcusdt@depth@100ms",
+        "depthUpdate",
+        Some("BTCUSDT"),
+        1
+    ));
+    assert!(!binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"e":"depthUpdate","E":1,"s":"ETHUSDT","U":1,"u":2,"b":[["1","1"]],"a":[]}"#,
+        "btcusdt@depth@100ms",
+        "depthUpdate",
+        Some("BTCUSDT"),
+        1
+    ));
+    assert!(!binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"e":"aggTrade","E":1,"s":"BTCUSDT"}"#,
+        "btcusdt@depth@100ms",
+        "depthUpdate",
+        Some("BTCUSDT"),
+        1
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"s":"BTCUSDT","e":"aggTrade","a":1}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"code":2,"msg":"bad","id":9}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        9
+    ));
+    assert!(!binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"result":null,"id":9}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        9
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::UsdMPerp,
+        r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate"}}"#,
+        "btcusdt@depth@100ms",
+        "depthUpdate",
+        Some("BTCUSDT"),
+        1
+    ));
+    assert!(!binance_ws_matches_filter(
+        BinanceScope::UsdMPerp,
+        r#"{"stream":"ethusdt@depth@100ms","data":{"e":"depthUpdate"}}"#,
+        "btcusdt@depth@100ms",
+        "depthUpdate",
+        Some("BTCUSDT"),
+        1
+    ));
+    assert!(!binance_ws_matches_filter(
+        BinanceScope::UsdMPerp,
+        "[]",
+        "btcusdt@depth@100ms",
+        "depthUpdate",
+        Some("BTCUSDT"),
+        1
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"e":"kline","k":{"s":"BTCUSDT","i":"1m"}}"#,
+        "btcusdt@kline_1m",
+        "kline",
+        Some("BTCUSDT"),
+        1
+    ));
+
+    let mut max_spot = DepthSyncEngine::new(BinanceScope::Spot, u64::MAX);
+    assert!(matches!(
+        max_spot.apply(dummy_update(u64::MAX, u64::MAX, None)),
+        DepthAction::Ignore
+    ));
+    let mut overflow_spot = DepthSyncEngine::new(BinanceScope::Spot, u64::MAX - 1);
+    assert!(matches!(
+        overflow_spot.apply(dummy_update(u64::MAX, u64::MAX, None)),
+        DepthAction::Emit(_)
+    ));
+    assert!(matches!(
+        overflow_spot.apply(dummy_update(u64::MAX, u64::MAX, None)),
+        DepthAction::Ignore
+    ));
+    let mut inverted = DepthSyncEngine::new(BinanceScope::Spot, 100);
+    assert!(matches!(
+        inverted.apply(dummy_update(105, 102, None)),
+        DepthAction::Resync(_)
+    ));
+
+    let escaped = build_ws_command("SUBSCRIBE", r#"a"b\c"#, 5);
+    assert_eq!(
+        escaped,
+        WsMessage::Text(Utf8Bytes::from_static(
+            r#"{"method":"SUBSCRIBE","params":["a\"b\\c"],"id":5}"#
+        ))
+    );
+
+    let spot_info = br#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}]}"#;
+    let perp_info = br#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001"}]}]}"#;
+    let (loaded, idx) = parse_exchange_info_catalog(spot_info, perp_info).unwrap();
+    assert_eq!(loaded.listings.len(), 2);
+    assert_eq!(
+        idx.resolve_native(&spot_route(), "btcusdt"),
+        Some(spot_btc())
+    );
+    let klines = parse_rest_klines(
+        br#"[[1700000000000,"10","12","9","11","5",1700000059999,"55"]]"#,
+        1_700_000_060_000,
+    )
+    .unwrap();
+    assert_eq!(klines.len(), 1);
+    assert!(klines[0].is_closed);
+    let snap = parse_rest_depth(
+        spot_btc(),
+        5,
+        br#"{"lastUpdateId":10,"bids":[["100","1"]],"asks":[["101","1"]]}"#,
+        UnixMillis::new(1_700_000_000_000).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap.timestamp.as_i64(), 1_700_000_000_000);
+}
+
+proptest! {
+    #[test]
+    fn proptest_depth_sync_arbitrary_sequences_strictly_contiguous(
+        snap_seq in 0u64..=1_000u64,
+        is_perp in any::<bool>(),
+        steps in proptest::collection::vec(
+            (0u64..=1_500u64, 0u64..=50u64, proptest::option::of(0u64..=1_500u64)),
+            1..48
+        ),
+    ) {
+        let scope = if is_perp {
+            BinanceScope::UsdMPerp
+        } else {
+            BinanceScope::Spot
+        };
+        let mut eng = DepthSyncEngine::new(scope, snap_seq);
+        let mut last_emitted: Option<u64> = None;
+        for (first, span, pu) in steps {
+            let last = first.saturating_add(span);
+            let upd = dummy_update(first, last, pu);
+            match eng.apply(upd) {
+                DepthAction::Ignore => {}
+                DepthAction::Emit(emitted) => {
+                    prop_assert!(emitted.first_sequence <= emitted.last_sequence);
+                    if let Some(prev) = last_emitted {
+                        prop_assert!(emitted.last_sequence > prev);
+                        match scope {
+                            BinanceScope::Spot => {
+                                prop_assert_eq!(prev.checked_add(1), Some(emitted.first_sequence));
+                            }
+                            BinanceScope::UsdMPerp => {
+                                prop_assert_eq!(emitted.previous_sequence, Some(prev));
+                            }
+                        }
+                    } else {
+                        match scope {
+                            BinanceScope::Spot => {
+                                prop_assert!(emitted.last_sequence > snap_seq);
+                                prop_assert!(emitted.first_sequence <= snap_seq.saturating_add(1));
+                            }
+                            BinanceScope::UsdMPerp => {
+                                prop_assert!(emitted.last_sequence >= snap_seq);
+                                prop_assert!(
+                                    emitted.first_sequence <= snap_seq
+                                        || emitted.previous_sequence == Some(snap_seq)
+                                );
+                            }
+                        }
+                    }
+                    last_emitted = Some(emitted.last_sequence);
+                }
+                DepthAction::Resync(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn proptest_ws_parsers_never_panic_on_arbitrary_payloads(
+        raw in "\\PC{0,256}",
+        is_perp in any::<bool>(),
+    ) {
+        let scope = if is_perp {
+            BinanceScope::UsdMPerp
+        } else {
+            BinanceScope::Spot
+        };
+        let key = spot_btc();
+        let idx = CatalogIndex::default();
+        let _ = binance_ws_matches_filter(
+            scope,
+            &raw,
+            "btcusdt@depth@100ms",
+            "depthUpdate",
+            Some("BTCUSDT"),
+            1,
+        );
+        let _ = parse_ws_kline(scope, &raw, "BTCUSDT", "1m");
+        let _ = parse_ws_trade(scope, &raw, "BTCUSDT");
+        let _ = parse_ws_ticker(scope, &raw, "BTCUSDT", &key);
+        let _ = parse_ws_depth(scope, &raw, "BTCUSDT", &key);
+        let _ = parse_ws_force_order(&raw, &idx);
+        let _ = is_ws_error_for_sub(&raw, 1);
+    }
+
+    #[test]
+    fn proptest_scientific_and_extreme_decimals_ws_trade(
+        exp in -20i32..=-1i32,
+        coeff in 1u64..=9999u64,
+    ) {
+        let px = format!("{coeff}e{exp}");
+        let msg = format!(
+            r#"{{"e":"aggTrade","a":1,"s":"BTCUSDT","p":"{px}","q":"1e-4","T":1700000000000,"m":false}}"#
+        );
+        let trade = parse_ws_trade(BinanceScope::Spot, &msg, "BTCUSDT");
+        prop_assert!(trade.is_some());
+        for bad in ["NaN", "Infinity", "-Infinity", "-0.0", "0", "1e-40", "1e40"] {
+            let bad_msg = format!(
+                r#"{{"e":"aggTrade","a":1,"s":"BTCUSDT","p":"{bad}","q":"1","T":1700000000000,"m":false}}"#
+            );
+            prop_assert!(parse_ws_trade(BinanceScope::Spot, &bad_msg, "BTCUSDT").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_ws_session_refcount_isolation_and_error_close() {
+    let harness = spawn_ws_server(|_, _| (StatusCode::NOT_FOUND, String::new())).await;
+    let base_http = format!("http://{}", harness.addr);
+    let base_ws = format!("ws://{}", harness.addr);
+    let adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        spot_http: SmolStr::new(&base_http),
+        perp_http: SmolStr::new(&base_http),
+        spot_ws: SmolStr::new(&base_ws),
+        perp_ws: SmolStr::new(&base_ws),
+    });
+    let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
+
+    let sub_a = adapter.subscribe_trades(&ctx, spot_btc()).await.unwrap();
+    let mut sub_b = adapter.subscribe_trades(&ctx, spot_btc()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let sub_count = harness
+        .received_commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, body)| {
+            p == "/ws" && body.contains("SUBSCRIBE") && body.contains("btcusdt@aggTrade")
+        })
+        .count();
+    assert_eq!(sub_count, 1);
+
+    drop(sub_a);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let unsub_after_first = harness
+        .received_commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, body)| {
+            p == "/ws" && body.contains("UNSUBSCRIBE") && body.contains("btcusdt@aggTrade")
+        })
+        .count();
+    assert_eq!(unsub_after_first, 0);
+
+    harness.send(
+        "/ws",
+        ServerDirective::Text(
+            r#"{"e":"aggTrade","a":555,"s":"BTCUSDT","p":"51000","q":"0.5","T":1700000000500,"m":false}"#
+                .to_owned(),
+        ),
+    );
+    let mut got_trade_on_b = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !got_trade_on_b {
+        if let Ok(Some(StreamEvent::Item(t))) =
+            tokio::time::timeout(Duration::from_millis(200), sub_b.recv()).await
+            && t.id == 555
+        {
+            got_trade_on_b = true;
+        }
+    }
+    assert!(got_trade_on_b);
+
+    drop(sub_b);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let unsub_after_last = harness
+        .received_commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, body)| {
+            p == "/ws" && body.contains("UNSUBSCRIBE") && body.contains("btcusdt@aggTrade")
+        })
+        .count();
+    assert_eq!(unsub_after_last, 1);
+
+    let mut err_sub = adapter
+        .subscribe_trades(&ctx, ListingKey::new(spot_route(), "ETH/USDT"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let eth_sub_cmd = harness
+        .received_commands
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(_, body)| body.contains("ethusdt@aggTrade") && body.contains("SUBSCRIBE"))
+        .map(|(_, b)| b.clone())
+        .unwrap();
+    let parsed_id = eth_sub_cmd
+        .split("\"id\":")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches('}')
+        .parse::<u64>()
+        .unwrap();
+    harness.send(
+        "/ws",
+        ServerDirective::Text(format!(
+            r#"{{"code":2,"msg":"Invalid stream","id":{parsed_id}}}"#
+        )),
+    );
+    let mut saw_protocol_close = false;
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < close_deadline {
+        match tokio::time::timeout(Duration::from_millis(200), err_sub.recv()).await {
+            Ok(Some(StreamEvent::Status(StreamState::Closed(StreamCloseReason::Protocol)))) => {
+                saw_protocol_close = true;
+            }
+            Ok(None) => break,
+            _ => {}
+        }
+    }
+    assert!(saw_protocol_close);
+}
+
+#[tokio::test]
+async fn order_book_resync_preserves_pending_retries_transient_and_unsubs_on_initial_fail() {
+    let depth_calls = Arc::new(AtomicU32::new(0));
+    let depth_calls_clone = Arc::clone(&depth_calls);
+    let harness = spawn_ws_server(move |path, _| match path {
+        "/api/v3/depth" => {
+            let n = depth_calls_clone.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => (StatusCode::INTERNAL_SERVER_ERROR, "init fail".to_owned()),
+                1 => (
+                    StatusCode::OK,
+                    r#"{"lastUpdateId":100,"bids":[["50000","1"]],"asks":[["50001","1"]]}"#
+                        .to_owned(),
+                ),
+                2 => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "transient resync err".to_owned(),
+                ),
+                3 => (
+                    StatusCode::OK,
+                    r#"{"lastUpdateId":108,"bids":[["50000","1"]],"asks":[["50001","1"]]}"#
+                        .to_owned(),
+                ),
+                _ => (
+                    StatusCode::OK,
+                    r#"{"lastUpdateId":110,"bids":[["50000","2"]],"asks":[["50001","1"]]}"#
+                        .to_owned(),
+                ),
+            }
+        }
+        _ => (StatusCode::NOT_FOUND, String::new()),
+    })
+    .await;
+    let base_http = format!("http://{}", harness.addr);
+    let base_ws = format!("ws://{}", harness.addr);
+    let adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        spot_http: SmolStr::new(&base_http),
+        perp_http: SmolStr::new(&base_http),
+        spot_ws: SmolStr::new(&base_ws),
+        perp_ws: SmolStr::new(&base_ws),
+    });
+    let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
+
+    assert!(
+        adapter
+            .subscribe_order_book(&ctx, spot_btc(), 10)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        harness
+            .received_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, b)| b.contains("UNSUBSCRIBE") && b.contains("btcusdt@depth@100ms"))
+    );
+
+    let mut book = adapter
+        .subscribe_order_book(&ctx, spot_btc(), 10)
+        .await
+        .unwrap();
+    let mut got_init = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !got_init {
+        if let Ok(Some(StreamEvent::Item(u))) =
+            tokio::time::timeout(Duration::from_millis(200), book.recv()).await
+            && u.is_snapshot
+            && u.last_sequence == 100
+        {
+            got_init = true;
+        }
+    }
+    assert!(got_init);
+
+    harness.send(
+        "/ws",
+        ServerDirective::Text(
+            r#"{"e":"depthUpdate","E":1700000000100,"s":"BTCUSDT","U":110,"u":112,"b":[["50000","3"]],"a":[]}"#
+                .to_owned(),
+        ),
+    );
+    let mut saw_snap_110 = false;
+    let mut saw_replayed_112 = false;
+    let r_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < r_deadline && !(saw_snap_110 && saw_replayed_112) {
+        if let Ok(Some(StreamEvent::Item(u))) =
+            tokio::time::timeout(Duration::from_millis(250), book.recv()).await
+        {
+            if u.is_snapshot && u.last_sequence == 110 {
+                saw_snap_110 = true;
+            } else if !u.is_snapshot && u.last_sequence == 112 {
+                saw_replayed_112 = true;
+            }
+        }
+    }
+    assert!(saw_snap_110);
+    assert!(saw_replayed_112);
+    drop(book);
+}
+
+#[tokio::test]
+async fn perp_oi_fanout_aborts_immediately_on_429_and_retry_after_enforces_cooldown() {
+    let oi_hits = Arc::new(AtomicU32::new(0));
+    let oi_hits_clone = Arc::clone(&oi_hits);
+    let symbols: Vec<String> = (0..30)
+        .map(|i| {
+            format!(
+                r#"{{"symbol":"TOK{i:02}USDT","status":"TRADING","baseAsset":"TOK{i:02}","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{{"filterType":"PRICE_FILTER","tickSize":"0.01"}},{{"filterType":"LOT_SIZE","stepSize":"0.01"}}]}}"#
+            )
+        })
+        .collect();
+    let tickers: Vec<String> = (0..30)
+        .map(|i| {
+            let qv = (i + 1) * 1_000_000;
+            format!(
+                r#"{{"symbol":"TOK{i:02}USDT","openPrice":"10","lastPrice":"11","volume":"100","quoteVolume":"{qv}","closeTime":1700000000000}}"#
+            )
+        })
+        .collect();
+    let ex_body = Arc::new(format!(r#"{{"symbols":[{}]}}"#, symbols.join(",")));
+    let tk_body = Arc::new(format!("[{}]", tickers.join(",")));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ex_c = Arc::clone(&ex_body);
+    let tk_c = Arc::clone(&tk_body);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let ex = Arc::clone(&ex_c);
+            let tk = Arc::clone(&tk_c);
+            let hits = Arc::clone(&oi_hits_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let ex = Arc::clone(&ex);
+                            let tk = Arc::clone(&tk);
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let resp = match path.as_str() {
+                                    "/api/v3/exchangeInfo" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(r#"{"symbols":[]}"#.to_owned())
+                                        .unwrap(),
+                                    "/fapi/v1/exchangeInfo" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body((*ex).clone())
+                                        .unwrap(),
+                                    "/fapi/v1/ticker/24hr" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body((*tk).clone())
+                                        .unwrap(),
+                                    "/fapi/v1/premiumIndex" | "/fapi/v1/fundingInfo" => {
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body("[]".to_owned())
+                                            .unwrap()
+                                    }
+                                    "/fapi/v1/openInterest" => {
+                                        hits.fetch_add(1, Ordering::SeqCst);
+                                        Response::builder()
+                                            .status(StatusCode::TOO_MANY_REQUESTS)
+                                            .header(http::header::RETRY_AFTER, "60")
+                                            .body(String::new())
+                                            .unwrap()
+                                    }
+                                    _ => Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(String::new())
+                                        .unwrap(),
+                                };
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let adapter = BinanceAdapter::with_endpoints(BinanceEndpoints {
+        spot_http: SmolStr::new(&base),
+        perp_http: SmolStr::new(&base),
+        spot_ws: SmolStr::new(format!("ws://{addr}")),
+        perp_ws: SmolStr::new(format!("ws://{addr}")),
+    });
+    let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
+    let _ = adapter
+        .load_catalog(&ctx, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        adapter
+            .all_perp_snapshots(&ctx, perp_route())
+            .await
+            .unwrap_err(),
+        MarketError::RateLimited
+    );
+    let hits = oi_hits.load(Ordering::SeqCst);
+    assert!(
+        hits <= 8,
+        "expected OI fan-out to abort on 429, got hits={hits}"
+    );
+
+    assert_eq!(
+        adapter.ticker(&ctx, perp_btc()).await.unwrap_err(),
+        MarketError::RateLimited
+    );
+    adapter.disconnect();
+}
+
+#[tokio::test]
+async fn dto_visitors_ws_filter_pacer_and_resync_buffer_fault_coverage() {
+    use std::collections::VecDeque;
+
+    use crate::{
+        http::parse_http_date_millis,
+        rest::parse_rest_klines,
+        ws::{MAX_SYNC_BUFFER, push_sync_buffer},
+    };
+
+    assert!(parse_rest_klines(b"[[]]", 1_700_000_000_000).is_err());
+    assert!(parse_rest_klines(b"[[1700000000000]]", 1_700_000_000_000).is_err());
+    assert!(parse_rest_klines(b"[[1700000000000,123]]", 1_700_000_000_000).is_err());
+    assert!(parse_rest_klines(b"{\"not\":\"seq\"}", 1_700_000_000_000).is_err());
+    assert!(
+        parse_ws_depth(
+            BinanceScope::Spot,
+            r#"{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":1,"b":[[]],"a":[]}"#,
+            "BTCUSDT",
+            &spot_btc()
+        )
+        .is_none()
+    );
+    assert!(
+        parse_ws_depth(
+            BinanceScope::Spot,
+            r#"{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":1,"b":["bad"],"a":[]}"#,
+            "BTCUSDT",
+            &spot_btc()
+        )
+        .is_none()
+    );
+    assert!(
+        parse_ws_depth(
+            BinanceScope::Spot,
+            r#"{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":1,"b":"bad","a":[]}"#,
+            "BTCUSDT",
+            &spot_btc()
+        )
+        .is_none()
+    );
+    assert!(
+        parse_ws_depth(
+            BinanceScope::Spot,
+            r#"{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":1,"b":[["100","1","extra"]],"a":[]}"#,
+            "BTCUSDT",
+            &spot_btc()
+        )
+        .is_some()
+    );
+
+    let mut fo_catalog = CatalogIndex::with_capacities(2, 2);
+    fo_catalog.insert(perp_btc(), "BTCUSDT", true);
+    let escaped_env = r#"{"extra":1,"stream":"!forceOrder\u0040arr","data":{"e":"forceOrder","o":{"s":"BTCUSDT","S":"BUY","p":"50000","q":"2","l":"0.75","T":1700000000000}}}"#;
+    let fo_escaped = parse_ws_force_order(escaped_env, &fo_catalog).unwrap();
+    assert_eq!(fo_escaped.price, Decimal::from_str_exact("50000").unwrap());
+    assert_eq!(
+        fo_escaped.quantity,
+        Decimal::from_str_exact("0.75").unwrap()
+    );
+    let reversed_mismatch = r#"{"data":{"e":"forceOrder","o":{"s":"BTCUSDT","S":"BUY","p":"50000","q":"2","T":1700000000000}},"stream":"other@arr"}"#;
+    assert!(parse_ws_force_order(reversed_mismatch, &fo_catalog).is_none());
+    let forward_mismatch = r#"{"stream":"other@arr","data":{"broken":true}}"#;
+    assert!(parse_ws_force_order(forward_mismatch, &fo_catalog).is_none());
+    let non_string_key_env = r#"{"stream":123,"data":{}}"#;
+    assert!(parse_ws_force_order(non_string_key_env, &fo_catalog).is_none());
+    let non_map_env = r#"[1,2,3]"#;
+    assert!(parse_ws_force_order(non_map_env, &fo_catalog).is_none());
+
+    assert!(parse_http_date_millis("not-a-date").is_none());
+    assert!(parse_http_date_millis("Wed, 99 Oct 2025 07:28:00 GMT").is_none());
+    assert!(parse_http_date_millis("Wed, 21 Xyz 2025 07:28:00 GMT").is_none());
+    assert!(parse_http_date_millis("Wed, 21 Oct 2025 25:00:00 GMT").is_none());
+    assert!(parse_http_date_millis("Wed, 21 Oct 2025 07:28:00 UTC").is_none());
+    assert!(parse_http_date_millis("Wed, 21 Oct abcd 07:28:00 GMT").is_none());
+    assert!(parse_http_date_millis("Wed, ab Oct 2025 07:28:00 GMT").is_none());
+    let limits = BinanceRateLimits::default();
+    let mut ra_date = http::HeaderMap::new();
+    ra_date.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("Wed, 21 Oct 2099 07:28:00 GMT"),
+    );
+    limits.record_retry_after(BinanceScope::Spot, &ra_date, 1_700_000_000_000);
+    assert_eq!(
+        limits.check(BinanceScope::Spot, 1_700_000_000_500),
+        Err(MarketError::RateLimited)
+    );
+    let mut ra_past = http::HeaderMap::new();
+    ra_past.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+    );
+    limits.clear();
+    limits.record_retry_after(BinanceScope::Spot, &ra_past, 1_700_000_000_000);
+    assert!(limits.check(BinanceScope::Spot, 1_700_000_000_500).is_ok());
+
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        " \t\n { \"e\" : \"aggTrade\" , \"nested\" : {\"a\":\"x\\\"y\",\"b\":[1,{\"c\":2}]} , \"s\" : \"BTCUSDT\" } ",
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"e":"aggTrade","s":"BTC\"USDT"}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"\u0065":"aggTrade"}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::UsdMPerp,
+        r#"{"stream":"btc\"usdt@aggTrade"}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(!binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"code":-1,"id":99999999999999999999999999}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(!binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"code":-1,"id":"not-num"}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{123:456}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"e":123}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"e":"aggTrade","s":123}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"a":"unterminated"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"a":{"unclosed":true"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"e":"aggTrade" "missing_colon"}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+    assert!(!binance_ws_matches_filter(
+        BinanceScope::Spot,
+        r#"{"a":true}"#,
+        "btcusdt@aggTrade",
+        "aggTrade",
+        Some("BTCUSDT"),
+        1,
+    ));
+
+    let pacer = BinanceWsControlPacer::default();
+    let cancel = CancellationToken::new();
+    for _ in 0..4 {
+        pacer.acquire(BinanceScope::Spot, &cancel).await.unwrap();
+    }
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        pacer.acquire(BinanceScope::Spot, &cancelled).await,
+        Err(MarketError::Cancelled)
+    );
+    pacer.acquire(BinanceScope::Spot, &cancel).await.unwrap();
+
+    let mut q = VecDeque::new();
+    let sample_upd = OrderBookUpdate {
+        listing: spot_btc(),
+        is_snapshot: false,
+        first_sequence: 1,
+        last_sequence: 1,
+        previous_sequence: None,
+        timestamp: UnixMillis::ZERO,
+        bids: Vec::new(),
+        asks: Vec::new(),
+    };
+    for _ in 0..MAX_SYNC_BUFFER {
+        assert!(push_sync_buffer(&mut q, sample_upd.clone()));
+    }
+    assert!(!push_sync_buffer(&mut q, sample_upd));
+    assert!(q.is_empty());
+
+    let depth_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let depth_calls_clone = Arc::clone(&depth_calls);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = http_listener.accept().await else {
+                break;
+            };
+            let calls = Arc::clone(&depth_calls_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |_req: Request<Incoming>| {
+                            let calls = Arc::clone(&calls);
+                            async move {
+                                let n = calls.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                                let body = match n {
+                                    0 => r#"{"lastUpdateId":100,"bids":[["100","1"]],"asks":[["101","1"]]}"#,
+                                    1 => r#"{"lastUpdateId":105,"bids":[["100","1"]],"asks":[["101","1"]]}"#,
+                                    _ => r#"{"lastUpdateId":200,"bids":[["100","2"]],"asks":[["101","2"]]}"#,
+                                };
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(body.to_owned())
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let harness = spawn_ws_server(|_, _| (StatusCode::NOT_FOUND, String::new())).await;
+    let endpoints = BinanceEndpoints {
+        spot_http: SmolStr::new(format!("http://{http_addr}")),
+        perp_http: SmolStr::new(format!("http://{http_addr}")),
+        spot_ws: SmolStr::new(format!("ws://{}", harness.addr)),
+        perp_ws: SmolStr::new(format!("ws://{}", harness.addr)),
+    };
+    let adapter = BinanceAdapter::with_endpoints(endpoints);
+    let ctx = make_ctx(VenueSettings::default(), fast_reconnect());
+
+    let init_book_fut = adapter.subscribe_order_book(&ctx, spot_btc(), 10);
+    tokio::pin!(init_book_fut);
+    let mut book = loop {
+        tokio::select! {
+            res = &mut init_book_fut => break res.unwrap(),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                harness.send(
+                    "/ws",
+                    ServerDirective::Text(
+                        r#"{"e":"depthUpdate","E":1700000000001,"s":"BTCUSDT","U":101,"u":102,"b":[["100","3"]],"a":[]}"#
+                            .to_owned(),
+                    ),
+                );
+            }
+        }
+    };
+
+    let mut saw_snap_100 = false;
+    let mut saw_delta_102 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_delta_102 {
+        if let Ok(Some(StreamEvent::Item(u))) =
+            tokio::time::timeout(Duration::from_millis(200), book.recv()).await
+        {
+            if u.is_snapshot && u.last_sequence == 100 {
+                saw_snap_100 = true;
+            } else if !u.is_snapshot && u.last_sequence == 102 {
+                saw_delta_102 = true;
+            }
+        }
+    }
+    assert!(saw_snap_100 && saw_delta_102);
+
+    harness.send(
+        "/ws",
+        ServerDirective::Text(
+            r#"{"e":"depthUpdate","E":1700000000002,"s":"BTCUSDT","U":201,"u":202,"b":[["100","4"]],"a":[]}"#
+                .to_owned(),
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    harness.send(
+        "/ws",
+        ServerDirective::Text(
+            r#"{"e":"depthUpdate","E":1700000000003,"s":"BTCUSDT","U":203,"u":204,"b":[["100","5"]],"a":[]}"#
+                .to_owned(),
+        ),
+    );
+
+    let mut saw_snap_200 = false;
+    let mut saw_delta_204 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_delta_204 {
+        if let Ok(Some(StreamEvent::Item(u))) =
+            tokio::time::timeout(Duration::from_millis(300), book.recv()).await
+        {
+            if u.is_snapshot && u.last_sequence == 200 {
+                saw_snap_200 = true;
+            } else if !u.is_snapshot && u.last_sequence == 204 {
+                saw_delta_204 = true;
+            }
+        }
+    }
+    assert!(saw_snap_200 && saw_delta_204);
+
+    for i in 0..300u64 {
+        let seq = 205 + i;
+        harness.send(
+            "/ws",
+            ServerDirective::Text(format!(
+                r#"{{"e":"depthUpdate","E":1700000000100,"s":"BTCUSDT","U":{seq},"u":{seq},"b":[["100","6"]],"a":[]}}"#
+            )),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut saw_bp_gap = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !saw_bp_gap {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), book.recv()).await
+            && matches!(ev, StreamEvent::GapDetected)
+        {
+            saw_bp_gap = true;
+        }
+    }
+    assert!(saw_bp_gap);
+
+    let sub_req = harness
+        .received_commands
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, body)| p == "/ws" && body.contains("btcusdt@depth@100ms"))
+        .map(|(_, body)| body.clone())
+        .unwrap();
+    let sub_id = serde_json::from_str::<serde_json::Value>(&sub_req).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    harness.send(
+        "/ws",
+        ServerDirective::Text(format!(r#"{{"code":2,"msg":"err","id":{sub_id}}}"#)),
+    );
+    let mut saw_proto = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), book.recv()).await {
+            Ok(Some(StreamEvent::Status(StreamState::Closed(StreamCloseReason::Protocol)))) => {
+                saw_proto = true;
+                break;
+            }
+            Ok(None) => break,
+            _ => {}
+        }
+    }
+    assert!(saw_proto);
 }

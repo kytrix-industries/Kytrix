@@ -9,7 +9,8 @@ use kytrix_model::{
     domains::{
         CalendarDate, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries,
         CryptoFearAndGreedSeries, FearAndGreedHistoryPoint,
-        FearAndGreedSnapshot as ModelFearAndGreedSnapshot, UsStocksFearAndGreedSeries,
+        FearAndGreedSnapshot as ModelFearAndGreedSnapshot, FiniteF64, OptFiniteF64,
+        UsStocksFearAndGreedSeries,
     },
     error::KytrixError,
     memory::InMemoryKytrixHub,
@@ -102,22 +103,21 @@ fn entitled() -> SessionEntitlements {
 }
 
 fn spot_listing(route: VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route, symbol),
-        instrument: Instrument::Spot {
+    ListingInfo::new(
+        ListingKey::new(route, symbol),
+        Instrument::Spot {
             base: SmolStr::new(base),
             quote: SmolStr::new(quote),
             disambiguator: None,
         },
-        status: ListingStatus::Trading,
-        description: Some(SmolStr::new(format!("{base}/{quote}"))),
-        native_symbol: SmolStr::new(symbol),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-    }
+        SmolStr::new(symbol),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::bit(CapabilityId::Candlesticks),
+    )
+    .with_status(ListingStatus::Trading)
+    .with_description(Some(SmolStr::new(format!("{base}/{quote}"))))
 }
 
 fn make_series_snap(
@@ -142,13 +142,13 @@ fn make_series_snap(
                 .map(|&kind| CnnIndicatorSeries {
                     kind,
                     current_score_bps: 5000,
-                    latest_value: Some(120.0),
+                    latest_value: OptFiniteF64::some(120.0).expect("finite"),
                     history: pts
                         .iter()
                         .map(|&(d, _)| CnnIndicatorPoint {
                             date: day_date(d),
-                            value: 120.0,
-                            reference: Some(115.0),
+                            value: FiniteF64::new(120.0).expect("finite"),
+                            reference: OptFiniteF64::some(115.0).expect("finite"),
                         })
                         .collect(),
                     updated_at_ms: ts_ms(i64::from(END_DAY) * MS_PER_DAY),

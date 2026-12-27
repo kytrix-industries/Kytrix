@@ -9,6 +9,8 @@ pub enum SecretError {
     Unavailable { reason: SmolStr },
     #[error("secret store io error: {reason}")]
     Io { reason: SmolStr },
+    #[error("invalid secret key: {reason}")]
+    InvalidKey { reason: SmolStr },
     #[error("secret exceeds maximum size of {limit} bytes (got {actual} bytes)")]
     TooLarge { actual: usize, limit: usize },
     #[error("secret store worker join error: {0}")]
@@ -31,6 +33,8 @@ pub enum ConfigError {
     InvalidProxyName { name: SmolStr },
     #[error("proxy `{name}` host cannot be empty")]
     EmptyProxyHost { name: SmolStr },
+    #[error("proxy `{name}` has invalid host `{host}`")]
+    InvalidProxyHost { name: SmolStr, host: SmolStr },
     #[error("proxy `{name}` port cannot be zero")]
     ZeroProxyPort { name: SmolStr },
     #[error("unknown proxy `{name}`")]
@@ -41,6 +45,12 @@ pub enum ConfigError {
     InvalidAudioVolume { field: &'static str, value: u8 },
     #[error("invalid audio cue override for `{cue_id}`")]
     InvalidAudioCueOverride { cue_id: SmolStr },
+    #[error("too many entries for `{field}` ({actual}, maximum {max})")]
+    TooManyEntries {
+        field: &'static str,
+        actual: usize,
+        max: usize,
+    },
     #[error("secret error: {0}")]
     Secret(#[from] SecretError),
     #[error("too many pinned markets ({actual}, maximum {max})")]
@@ -49,6 +59,4 @@ pub enum ConfigError {
     DuplicatePinnedMarket { mic: SmolStr },
     #[error("invalid market MIC `{mic}`")]
     InvalidMarketMic { mic: SmolStr },
-    #[error("debounced store is closed")]
-    Closed,
 }

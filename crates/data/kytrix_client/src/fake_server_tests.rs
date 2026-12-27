@@ -147,6 +147,7 @@ pub struct FakeServerState {
     pub calendar_if_none_match: Vec<Option<String>>,
     pub media_routes: AHashMap<SmolStr, FakeHttpReply>,
     pub revoke_requests: Vec<SmolStr>,
+    pub revoke_delay: Duration,
     pub token_requests: Vec<RecordedHttpRequest>,
     pub handoff_requests: Vec<RecordedHttpRequest>,
     pub ws_reject_connect_count: usize,
@@ -173,6 +174,7 @@ impl Default for FakeServerState {
             calendar_if_none_match: Vec::new(),
             media_routes: AHashMap::new(),
             revoke_requests: Vec::new(),
+            revoke_delay: Duration::ZERO,
             token_requests: Vec::new(),
             handoff_requests: Vec::new(),
             ws_reject_connect_count: 0,
@@ -487,7 +489,13 @@ async fn handle_http(
         "/oauth/revoke" => {
             let mut st = state.lock();
             st.revoke_requests.push(path);
-            FakeHttpReply::status_body(StatusCode::OK, Bytes::new())
+            let delay = st.revoke_delay;
+            FakeHttpReply {
+                status: StatusCode::OK,
+                headers: Vec::new(),
+                body: Bytes::new(),
+                delay,
+            }
         }
         "/v1/account/dashboard-handoff" => {
             let mut st = state.lock();

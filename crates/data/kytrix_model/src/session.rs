@@ -103,7 +103,7 @@ pub struct PlanFeatures {
     pub x_feed: u32,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SessionEntitlements {
     pub revision: u64,
     pub plan: PlanCode,

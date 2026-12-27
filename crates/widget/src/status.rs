@@ -118,9 +118,13 @@ fn format_venue_load_error(err: &MarketError, lang: &LanguageState) -> SmolStr {
             )
             .unwrap_or_else(|| SmolStr::new(err.to_string()))
         }
-        MarketError::UnsupportedCapability { route, capability } => {
-            let route_s = format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
-            let cap_s = format_smolstr!("{capability:?}");
+        MarketError::UnsupportedCapability(details) => {
+            let route_s = format_smolstr!(
+                "{}:{}",
+                details.route.venue.as_str(),
+                details.route.scope.as_str()
+            );
+            let cap_s = format_smolstr!("{:?}", details.capability);
             tr.try_format(
                 "error.market.unsupported_capability",
                 &[("capability", &cap_s), ("route", &route_s)],

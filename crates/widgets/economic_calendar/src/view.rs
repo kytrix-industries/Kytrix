@@ -932,9 +932,9 @@ impl RowHoverCardDom {
                 }
             }
 
-            let local_str =
-                format_local_datetime(event.raw.date, event.raw.seconds_of_day, zone, tr);
-            let utc_str = format_utc_datetime(event.raw.date, event.raw.seconds_of_day, tr);
+            let secs = event.raw.seconds_of_day.map(|s| s.as_u32());
+            let local_str = format_local_datetime(event.raw.date, secs, zone, tr);
+            let utc_str = format_utc_datetime(event.raw.date, secs, tr);
             window.set_text_paint_only(
                 self.time_local,
                 t!(tr, "widget.economic_calendar.local_time", time = local_str),
@@ -946,18 +946,15 @@ impl RowHoverCardDom {
 
             let act = event
                 .raw
-                .actual
-                .as_ref()
+                .actual()
                 .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
             let fc = event
                 .raw
-                .forecast
-                .as_ref()
+                .forecast()
                 .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
             let prev = event
                 .raw
-                .previous
-                .as_ref()
+                .previous()
                 .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
             let sup = event
                 .surprise_display
@@ -975,9 +972,9 @@ impl RowHoverCardDom {
             window.set_text_paint_only(self.val_forecast, fc);
             window.set_text_paint_only(self.val_previous, prev);
 
-            let rev_vis = event.raw.revised_previous.is_some();
-            if let Some(initial) = event.raw.revised_previous.as_ref() {
-                let rev_txt = match event.raw.previous.as_ref() {
+            let rev_vis = event.raw.revised_previous().is_some();
+            if let Some(initial) = event.raw.revised_previous() {
+                let rev_txt = match event.raw.previous() {
                     Some(cur) => format_revision_diff(initial, cur),
                     None => format_revised_from(initial, tr),
                 };
@@ -4837,8 +4834,7 @@ fn sync_wide_slot_cells(
 
     let act_text = ev
         .raw
-        .actual
-        .as_ref()
+        .actual()
         .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
     if force || slot.cache.actual_text != act_text || slot.cache.beat_outcome != ev.beat_outcome {
         slot.cache.actual_text = act_text.clone();
@@ -4864,8 +4860,7 @@ fn sync_wide_slot_cells(
 
     let fc_text = ev
         .raw
-        .forecast
-        .as_ref()
+        .forecast()
         .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
     if force || slot.cache.forecast_text != fc_text {
         slot.cache.forecast_text = fc_text.clone();
@@ -4874,8 +4869,7 @@ fn sync_wide_slot_cells(
 
     let prev_text = ev
         .raw
-        .previous
-        .as_ref()
+        .previous()
         .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
     if force || slot.cache.previous_text != prev_text {
         slot.cache.previous_text = prev_text.clone();
@@ -4969,7 +4963,7 @@ fn sync_narrow_slot_cells(
         .update_node(window, slot.n_pin_icon, col);
     }
 
-    let act_text = ev.raw.actual.as_ref().map_or_else(
+    let act_text = ev.raw.actual().map_or_else(
         || SmolStr::new_static("A:--"),
         |v| format_smolstr!("A:{}", v.display),
     );
@@ -4981,7 +4975,7 @@ fn sync_narrow_slot_cells(
     }
     slot.cache.beat_outcome = ev.beat_outcome;
 
-    let fc_text = ev.raw.forecast.as_ref().map_or_else(
+    let fc_text = ev.raw.forecast().map_or_else(
         || SmolStr::new_static("F:--"),
         |v| format_smolstr!("F:{}", v.display),
     );
@@ -4990,7 +4984,7 @@ fn sync_narrow_slot_cells(
         window.set_text_paint_only(slot.n_forecast_text, fc_text);
     }
 
-    let prev_text = ev.raw.previous.as_ref().map_or_else(
+    let prev_text = ev.raw.previous().map_or_else(
         || SmolStr::new_static("P:--"),
         |v| format_smolstr!("P:{}", v.display),
     );

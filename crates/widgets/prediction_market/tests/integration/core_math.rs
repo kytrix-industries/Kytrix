@@ -231,7 +231,6 @@ fn binary_overround_works_when_mutually_exclusive_true_and_closed_excluded() {
 
     let mut closed_multi = make_multi_outcome_event("ev-closed-ov", 3);
     for m in &mut closed_multi.markets {
-        m.open = false;
         m.status = PredictionMarketStatus::Resolved;
     }
     let mut closed_idx = OutcomesIndex::default();

@@ -5,7 +5,7 @@ use data_core::{decimal::Decimal, time::UnixMillis};
 use market_model::{
     instrument::{CatalogSnapshot, InstrumentKind, ListingInfo, ListingKey, QuantityKind},
     market::{ForceOrder, PositionSide},
-    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting},
+    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting_mask},
 };
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
@@ -100,12 +100,12 @@ impl InternedListing {
         let unified_symbol = info.unified_symbol();
         let matches_symbol_filter =
             selected_symbols.is_empty() || selected_symbols.contains(&unified_symbol);
-        let price_decimals = if info.price_tick > Decimal::ZERO {
+        let price_decimals = if info.price_tick() > Decimal::ZERO {
             info.price_decimals()
         } else {
             2
         };
-        let qty_decimals = if info.qty_step > Decimal::ZERO {
+        let qty_decimals = if info.qty_step() > Decimal::ZERO {
             info.qty_decimals()
         } else {
             3
@@ -1113,7 +1113,9 @@ impl LiquidationsEngine {
         Self {
             listings: Vec::with_capacity(256),
             listing_index: AHashMap::with_capacity(256),
-            available_venues: venues_supporting(CapabilityId::ForceOrder),
+            available_venues: venues_supporting_mask(CapabilityId::ForceOrder)
+                .iter()
+                .collect(),
             catalog_symbols: Vec::new(),
             venue_mask: VenueMask::ALL,
             selected_symbols: AHashSet::new(),
@@ -1285,7 +1287,9 @@ impl LiquidationsEngine {
 
     pub fn reconcile_catalog(&mut self, snapshot: &CatalogSnapshot) -> bool {
         let routes = discover_force_order_routes(snapshot);
-        self.available_venues = venues_supporting(CapabilityId::ForceOrder);
+        self.available_venues = venues_supporting_mask(CapabilityId::ForceOrder)
+            .iter()
+            .collect();
 
         let mut symbol_masks: AHashMap<SmolStr, VenueMask> = AHashMap::with_capacity(256);
         let mut terms_changed = false;

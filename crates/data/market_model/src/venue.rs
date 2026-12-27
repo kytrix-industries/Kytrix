@@ -1,7 +1,18 @@
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Sub};
+use std::{
+    fmt,
+    iter::FusedIterator,
+    ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Sub},
+};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use smol_str::SmolStr;
+
+const _: () = assert!(std::mem::size_of::<VenueId>() == 1);
+const _: () = assert!(std::mem::size_of::<VenueMask>() == 1);
+const _: () = assert!(std::mem::size_of::<CapabilityId>() == 1);
+const _: () = assert!(std::mem::size_of::<CapabilitySet>() == 4);
+const _: () = assert!(VenueId::ALL.len() <= 8);
+const _: () = assert!(CapabilityId::ALL.len() <= 32);
 
 pub const BINANCE_SPOT: &str = "spot";
 pub const BINANCE_USD_M_PERP: &str = "usd-m-perp";
@@ -62,6 +73,32 @@ impl VenueId {
         }
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct VenueMaskIter(u8);
+
+impl Iterator for VenueMaskIter {
+    type Item = VenueId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0 == 0 {
+            return None;
+        }
+        let idx = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(VenueId::ALL[idx])
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.0.count_ones() as usize;
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for VenueMaskIter {}
+impl FusedIterator for VenueMaskIter {}
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -137,8 +174,8 @@ impl VenueMask {
         Self(self.0 & !other.0)
     }
 
-    pub fn iter(self) -> impl Iterator<Item = VenueId> {
-        VenueId::ALL.into_iter().filter(move |&v| self.contains(v))
+    pub const fn iter(self) -> VenueMaskIter {
+        VenueMaskIter(self.0)
     }
 }
 
@@ -204,10 +241,23 @@ impl<'a> FromIterator<&'a VenueId> for VenueMask {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+fn is_valid_venue_scope(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct VenueScope(SmolStr);
 
 impl VenueScope {
+    pub fn try_new(value: impl Into<SmolStr>) -> Option<Self> {
+        let s = value.into();
+        if is_valid_venue_scope(s.as_str()) {
+            Some(Self(s))
+        } else {
+            None
+        }
+    }
+
     pub fn new(value: impl Into<SmolStr>) -> Self {
         Self(value.into())
     }
@@ -218,6 +268,26 @@ impl VenueScope {
 
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+}
+
+struct VenueScopeVisitor;
+
+impl de::Visitor<'_> for VenueScopeVisitor {
+    type Value = VenueScope;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a non-empty printable ASCII venue scope")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        VenueScope::try_new(v).ok_or_else(|| E::custom("invalid venue scope"))
+    }
+}
+
+impl<'de> Deserialize<'de> for VenueScope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(VenueScopeVisitor)
     }
 }
 
@@ -282,11 +352,69 @@ pub enum CapabilityId {
     BatchEquitySnapshots = 16,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+impl CapabilityId {
+    pub const ALL: [Self; 17] = [
+        Self::Candlesticks,
+        Self::OrderBook,
+        Self::MarketTrade,
+        Self::ForceOrder,
+        Self::Tickers,
+        Self::AllTickers,
+        Self::OpenInterest,
+        Self::TopTraderAccountRatio,
+        Self::TopTraderPositionRatio,
+        Self::LongShortAccountRatio,
+        Self::TakerVolume,
+        Self::PredictionEvents,
+        Self::PredictionOrderBook,
+        Self::Wallet,
+        Self::PredictionTrades,
+        Self::PerpSnapshots,
+        Self::BatchEquitySnapshots,
+    ];
+}
+
+#[derive(Clone, Debug)]
+pub struct CapabilitySetIter(u32);
+
+impl Iterator for CapabilitySetIter {
+    type Item = CapabilityId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0 == 0 {
+            return None;
+        }
+        let idx = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(CapabilityId::ALL[idx])
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.0.count_ones() as usize;
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for CapabilitySetIter {}
+impl FusedIterator for CapabilitySetIter {}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CapabilitySet(u32);
 
 impl CapabilitySet {
     pub const EMPTY: Self = Self(0);
+    pub const ALL: Self = Self((1u32 << CapabilityId::ALL.len()) - 1);
+
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
 
     pub const fn bit(cap: CapabilityId) -> Self {
         Self(1u32 << (cap as u8))
@@ -296,16 +424,100 @@ impl CapabilitySet {
         Self(self.0 | other.0)
     }
 
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
     pub const fn with(self, cap: CapabilityId) -> Self {
         Self(self.0 | (1u32 << (cap as u8)))
+    }
+
+    pub const fn without(self, cap: CapabilityId) -> Self {
+        Self(self.0 & !(1u32 << (cap as u8)))
+    }
+
+    pub const fn insert(&mut self, cap: CapabilityId) {
+        self.0 |= 1u32 << (cap as u8);
+    }
+
+    pub const fn remove(&mut self, cap: CapabilityId) {
+        self.0 &= !(1u32 << (cap as u8));
     }
 
     pub const fn contains(self, cap: CapabilityId) -> bool {
         (self.0 & (1u32 << (cap as u8))) != 0
     }
 
+    pub const fn contains_all(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub const fn iter(self) -> CapabilitySetIter {
+        CapabilitySetIter(self.0)
+    }
+}
+
+impl From<CapabilityId> for CapabilitySet {
+    fn from(cap: CapabilityId) -> Self {
+        Self::bit(cap)
+    }
+}
+
+impl BitOr for CapabilitySet {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for CapabilitySet {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for CapabilitySet {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        self.intersection(rhs)
+    }
+}
+
+impl BitAndAssign for CapabilitySet {
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl Sub for CapabilitySet {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self::Output {
+        self.difference(rhs)
+    }
+}
+
+impl FromIterator<CapabilityId> for CapabilitySet {
+    fn from_iter<T: IntoIterator<Item = CapabilityId>>(iter: T) -> Self {
+        let mut set = Self::EMPTY;
+        for cap in iter {
+            set.insert(cap);
+        }
+        set
     }
 }
 
@@ -469,15 +681,21 @@ pub const fn venue_requires_credentials(id: VenueId) -> bool {
     venue_descriptor(id).requires_credentials_to_load
 }
 
-pub fn venues_supporting(cap: CapabilityId) -> Vec<VenueId> {
-    VenueId::ALL
-        .iter()
-        .copied()
-        .filter(|&id| {
-            venue_descriptor(id)
-                .scopes
-                .iter()
-                .any(|s| s.capabilities.contains(cap))
-        })
-        .collect()
+pub const fn venues_supporting_mask(cap: CapabilityId) -> VenueMask {
+    let mut mask = VenueMask::EMPTY;
+    let mut i = 0;
+    while i < VenueId::ALL.len() {
+        let venue = VenueId::ALL[i];
+        let scopes = venue_descriptor(venue).scopes;
+        let mut j = 0;
+        while j < scopes.len() {
+            if scopes[j].capabilities.contains(cap) {
+                mask = mask.with(venue);
+                break;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    mask
 }

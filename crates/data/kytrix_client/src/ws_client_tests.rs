@@ -10,6 +10,7 @@ use bytes::Bytes;
 use config::secret::{InMemorySecretStore, SecretStore};
 use data_core::{
     address::SolanaAddress,
+    decimal::Decimal,
     download::BoxFuture,
     stream::{StreamCloseReason, StreamEvent, StreamState},
     ws_metrics::{WsConnectionState, WsMetricKind},
@@ -44,7 +45,10 @@ use transport::{
 use url::Url;
 
 use crate::{
-    auth::{dpop::random_b64url_32, service::AuthClient},
+    auth::{
+        dpop::random_b64url_32,
+        service::{AuthClient, AuthClientOptions},
+    },
     endpoints::ROUTE_KEY_KYTRIX,
     fake_server_tests::{FakeKytrixServer, WsAction, default_ws_action},
     wire::{
@@ -54,7 +58,7 @@ use crate::{
     ws::{
         client::KytrixClient,
         protocol::{DEFAULT_PING_INTERVAL, DEFAULT_PONG_TIMEOUT, KytrixClientConfig},
-        session::{WsSocket, compute_reconnect_delay},
+        session::{LiveSocket, WsSocket, compute_reconnect_delay},
     },
 };
 
@@ -188,9 +192,12 @@ fn ping_interval_and_reconnect_backoff_helpers() {
     let cfg = KytrixClientConfig::default();
     assert_eq!(cfg.ping_interval, DEFAULT_PING_INTERVAL);
     assert_eq!(cfg.pong_timeout, DEFAULT_PONG_TIMEOUT);
-    assert_eq!(compute_reconnect_delay(&cfg, 1), cfg.reconnect_base);
-    assert_eq!(compute_reconnect_delay(&cfg, 2), cfg.reconnect_base * 2);
-    assert_eq!(compute_reconnect_delay(&cfg, 100), cfg.reconnect_max);
+    let d1 = compute_reconnect_delay(&cfg, 1);
+    assert!(d1 >= cfg.reconnect_base && d1 <= Duration::from_millis(300));
+    let d2 = compute_reconnect_delay(&cfg, 2);
+    assert!(d2 >= Duration::from_millis(400) && d2 <= Duration::from_millis(600));
+    let d100 = compute_reconnect_delay(&cfg, 100);
+    assert!(d100 >= Duration::from_millis(6400) && d100 <= cfg.reconnect_max);
 }
 
 proptest! {
@@ -258,7 +265,7 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
             .await
             .expect("entitlements update")
             .unwrap();
-        let ent = ent_rx.borrow().clone().expect("entitlements populated");
+        let ent = (*ent_rx.borrow()).expect("entitlements populated");
         assert_eq!(ent.plan, PlanCode::Pro);
         assert!(ent.features.crypto_etf);
         if let AuthSessionState::SignedIn(id) = auth.session_state() {
@@ -628,13 +635,15 @@ fn ws_client_all_domains_rpcs_subscriptions_and_idle_grace() {
         let eth_item = next_item(&mut eth_tx_stream).await;
         assert_eq!(eth_item.token_symbol.as_str(), "ETH");
         assert_eq!(
-            eth_item.token_address.as_deref(),
-            Some("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")
+            eth_item.token_address.map(|a| a.to_smol_str()),
+            Some(SmolStr::new_static(
+                "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            ))
         );
         assert_eq!(eth_item.token_decimals, Some(18));
         assert_eq!(eth_item.asset_kind, WalletAssetKind::Erc20);
         assert_eq!(eth_item.tx_kind, WalletTxKind::Swap);
-        assert_eq!(eth_item.usd_value, Some(3_000.0));
+        assert_eq!(eth_item.usd_value, Some(Decimal::from(3_000)));
         let sol_item = next_item(&mut sol_tx_stream).await;
         assert_eq!(sol_item.token_symbol.as_str(), "SOL");
         assert_eq!(sol_item.token_decimals, Some(9));
@@ -981,15 +990,16 @@ fn ws_client_heartbeat_reconnect_auth_challenge_and_invalidations() {
         };
         let transport = plaintext_transport();
         let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
-        let auth = Arc::new(
-            AuthClient::new(
-                server.endpoints(),
-                Arc::clone(&transport),
-                secrets,
-                test_handle(),
-            )
-            .with_clock(Arc::clone(&clock)),
-        );
+        let auth = Arc::new(AuthClient::with_options(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+            AuthClientOptions {
+                clock: Arc::clone(&clock),
+                ..AuthClientOptions::default()
+            },
+        ));
         sign_in(&auth).await;
 
         let reauth_attempts = Arc::new(AtomicUsize::new(0));
@@ -1209,6 +1219,7 @@ impl WsSocket for FaultyWsSocket {
             match mode {
                 FaultMode::Write => Err(TransportError::WebSocketIo {
                     reason: SmolStr::new_static("injected write failure"),
+                    is_timeout: false,
                 }),
                 FaultMode::Read | FaultMode::Ping => Ok(()),
             }
@@ -1225,6 +1236,7 @@ impl WsSocket for FaultyWsSocket {
             match mode {
                 FaultMode::Ping => Err(TransportError::WebSocketIo {
                     reason: SmolStr::new_static("injected ping write failure"),
+                    is_timeout: false,
                 }),
                 FaultMode::Write | FaultMode::Read => Ok(()),
             }
@@ -1240,6 +1252,7 @@ impl WsSocket for FaultyWsSocket {
             match mode {
                 FaultMode::Read => Err(TransportError::WebSocketIo {
                     reason: SmolStr::new_static("injected read failure"),
+                    is_timeout: false,
                 }),
                 FaultMode::Write | FaultMode::Ping => std::future::pending().await,
             }
@@ -1276,9 +1289,9 @@ fn ws_client_injected_socket_write_read_and_ping_errors() {
             clock.clone(),
             Arc::new(|_, _, _| {
                 Box::pin(async {
-                    Ok(Box::new(FaultyWsSocket {
+                    Ok(LiveSocket::Mock(Box::new(FaultyWsSocket {
                         mode: FaultMode::Write,
-                    }) as Box<dyn WsSocket>)
+                    })))
                 })
             }),
         );
@@ -1297,9 +1310,9 @@ fn ws_client_injected_socket_write_read_and_ping_errors() {
             clock.clone(),
             Arc::new(|_, _, _| {
                 Box::pin(async {
-                    Ok(Box::new(FaultyWsSocket {
+                    Ok(LiveSocket::Mock(Box::new(FaultyWsSocket {
                         mode: FaultMode::Read,
-                    }) as Box<dyn WsSocket>)
+                    })))
                 })
             }),
         );
@@ -1323,9 +1336,9 @@ fn ws_client_injected_socket_write_read_and_ping_errors() {
             clock,
             Arc::new(|_, _, _| {
                 Box::pin(async {
-                    Ok(Box::new(FaultyWsSocket {
+                    Ok(LiveSocket::Mock(Box::new(FaultyWsSocket {
                         mode: FaultMode::Ping,
-                    }) as Box<dyn WsSocket>)
+                    })))
                 })
             }),
         );
@@ -1413,11 +1426,11 @@ fn probe_test_connector() -> (
             let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
             let (ping_tx, ping_rx) = mpsc::unbounded_channel();
             let _ = conn_tx.send((incoming_tx.clone(), ping_rx));
-            Ok(Box::new(ProbeTestWsSocket {
+            Ok(LiveSocket::Mock(Box::new(ProbeTestWsSocket {
                 incoming_tx,
                 incoming_rx,
                 ping_tx,
-            }) as Box<dyn WsSocket>)
+            })))
         })
     });
     (connector, conn_rx)
@@ -2026,12 +2039,12 @@ fn ws_client_inflight_dial_abort_and_post_dial_route_race() {
                             .expect("initial route");
                         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
                         let _ = first_tx_slot.send(incoming_tx.clone());
-                        Ok(Box::new(AutoReplyTrackingWsSocket {
+                        Ok(LiveSocket::Mock(Box::new(AutoReplyTrackingWsSocket {
                             route,
                             closed: Arc::new(AtomicBool::new(false)),
                             incoming_tx,
                             incoming_rx,
-                        }) as Box<dyn WsSocket>)
+                        })))
                     } else {
                         struct DialAbortGuard {
                             cancel: CancellationToken,
@@ -2083,7 +2096,7 @@ fn ws_client_inflight_dial_abort_and_post_dial_route_race() {
             .expect("first tx timeout")
             .expect("first tx");
 
-        let _ = first_tx.send(WsMessage::Close);
+        let _ = first_tx.send(WsMessage::Close(None));
         tokio::time::timeout(Duration::from_secs(2), dial_started.notified())
             .await
             .expect("stalled dial started");
@@ -2162,12 +2175,12 @@ fn ws_client_inflight_dial_abort_and_post_dial_route_race() {
                                 .clone()
                                 .with_override(ROUTE_KEY_KYTRIX, ProxyRule::Direct),
                         );
-                        Ok(Box::new(AutoReplyTrackingWsSocket {
+                        Ok(LiveSocket::Mock(Box::new(AutoReplyTrackingWsSocket {
                             route,
                             closed: meta_closed,
                             incoming_tx,
                             incoming_rx,
-                        }) as Box<dyn WsSocket>)
+                        })))
                     } else {
                         transport
                             .router()
@@ -2179,11 +2192,11 @@ fn ws_client_inflight_dial_abort_and_post_dial_route_race() {
                                     auth: None,
                                 }),
                             ));
-                        Ok(Box::new(TrackingWsSocket {
+                        Ok(LiveSocket::Mock(Box::new(TrackingWsSocket {
                             route,
                             closed: stale_closed,
                             incoming_rx,
-                        }) as Box<dyn WsSocket>)
+                        })))
                     }
                 })
             })
@@ -2257,7 +2270,7 @@ fn ws_client_256_symbol_replay_plus_live_tick_burst_without_backpressure_gap() {
     test_rt().block_on(async {
         let server = FakeKytrixServer::start(test_handle()).await;
         server.state().lock().ws_send_session_state_on_connect = Some(sample_session_state(
-            "99999999-2222-3333-4444-555555555555",
+            "11111111-2222-3333-4444-555555555555",
             "Replay Burst",
             wire::PlanCode::Pro,
         ));
@@ -2359,6 +2372,1029 @@ fn ws_client_256_symbol_replay_plus_live_tick_burst_without_backpressure_gap() {
 
         drop(sub_2);
         drop(sub_1);
+        client.shutdown();
+    });
+}
+
+#[test]
+fn ws_client_p0_p1_p2_race_recovery_and_hardening_invariants() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let transport = plaintext_transport();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clock: crate::auth::service::ClockFn = {
+            let c = Arc::clone(&clock_val);
+            Arc::new(move || c.load(Ordering::SeqCst))
+        };
+        let auth = Arc::new(AuthClient::with_options(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+            AuthClientOptions {
+                clock: Arc::clone(&clock),
+                ..AuthClientOptions::default()
+            },
+        ));
+        sign_in(&auth).await;
+
+        let flood_dial_entered = Arc::new(Notify::new());
+        let flood_connector: crate::ws::session::WsConnectFn = {
+            let dial_entered = Arc::clone(&flood_dial_entered);
+            Arc::new(move |_url, _headers, cancel| {
+                let dial_entered = Arc::clone(&dial_entered);
+                Box::pin(async move {
+                    dial_entered.notify_one();
+                    cancel.cancelled().await;
+                    Err(TransportError::Cancelled)
+                })
+            })
+        };
+        let flood_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::clone(&clock),
+            flood_connector,
+        );
+        let pending_call = {
+            let c = flood_client.clone();
+            test_handle().spawn(async move { c.x_selections().await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), flood_dial_entered.notified())
+            .await
+            .expect("flood dial entered");
+        let rate_limited_hit = Arc::new(AtomicBool::new(false));
+        let rate_limited_notify = Arc::new(Notify::new());
+        let rate_limited_wait = rate_limited_notify.notified();
+        tokio::pin!(rate_limited_wait);
+        let mut flood_tasks = Vec::new();
+        for _ in 0..300 {
+            let c = flood_client.clone();
+            let hit = Arc::clone(&rate_limited_hit);
+            let notify = Arc::clone(&rate_limited_notify);
+            flood_tasks.push(test_handle().spawn(async move {
+                let res = c.x_selections().await;
+                if matches!(res, Err(KytrixError::RateLimited)) {
+                    hit.store(true, Ordering::SeqCst);
+                    notify.notify_waiters();
+                }
+                res
+            }));
+        }
+        if !rate_limited_hit.load(Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(5), rate_limited_wait)
+                .await
+                .expect("rate limited observed before shutdown");
+        }
+        flood_client.shutdown();
+        let _ = pending_call.await;
+        let mut rate_limited_seen = false;
+        for t in flood_tasks {
+            if matches!(t.await.unwrap(), Err(KytrixError::RateLimited)) {
+                rate_limited_seen = true;
+            }
+        }
+        assert!(rate_limited_seen);
+
+        let drop_attempt = Arc::new(AtomicUsize::new(0));
+        let drop_dial_entered = Arc::new(Notify::new());
+        let drop_dial_cancelled = Arc::new(AtomicBool::new(false));
+        let drop_dial_cancelled_notify = Arc::new(Notify::new());
+        let (drop_tx_slot, mut drop_tx_rx) =
+            mpsc::unbounded_channel::<mpsc::UnboundedSender<WsMessage>>();
+        let drop_connector: crate::ws::session::WsConnectFn = {
+            let transport = Arc::clone(&transport);
+            let drop_attempt = Arc::clone(&drop_attempt);
+            let drop_dial_entered = Arc::clone(&drop_dial_entered);
+            let drop_dial_cancelled = Arc::clone(&drop_dial_cancelled);
+            let drop_dial_cancelled_notify = Arc::clone(&drop_dial_cancelled_notify);
+            Arc::new(move |url, _headers, cancel| {
+                let transport = Arc::clone(&transport);
+                let drop_attempt = Arc::clone(&drop_attempt);
+                let drop_dial_entered = Arc::clone(&drop_dial_entered);
+                let drop_dial_cancelled = Arc::clone(&drop_dial_cancelled);
+                let drop_dial_cancelled_notify = Arc::clone(&drop_dial_cancelled_notify);
+                let drop_tx_slot = drop_tx_slot.clone();
+                Box::pin(async move {
+                    if drop_attempt.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let route = transport
+                            .router()
+                            .resolve(&ROUTE_KEY_KYTRIX, &url)
+                            .expect("drop test route");
+                        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+                        let _ = drop_tx_slot.send(incoming_tx.clone());
+                        Ok(LiveSocket::Mock(Box::new(AutoReplyTrackingWsSocket {
+                            route,
+                            closed: Arc::new(AtomicBool::new(false)),
+                            incoming_tx,
+                            incoming_rx,
+                        })))
+                    } else {
+                        struct DropCancelGuard {
+                            cancel: CancellationToken,
+                            cancelled: Arc<AtomicBool>,
+                            notify: Arc<Notify>,
+                        }
+
+                        impl Drop for DropCancelGuard {
+                            fn drop(&mut self) {
+                                if self.cancel.is_cancelled() {
+                                    self.cancelled.store(true, Ordering::SeqCst);
+                                    self.notify.notify_one();
+                                }
+                            }
+                        }
+
+                        let _guard = DropCancelGuard {
+                            cancel: cancel.clone(),
+                            cancelled: Arc::clone(&drop_dial_cancelled),
+                            notify: Arc::clone(&drop_dial_cancelled_notify),
+                        };
+                        drop_dial_entered.notify_one();
+                        cancel.cancelled().await;
+                        Err(TransportError::Cancelled)
+                    }
+                })
+            })
+        };
+        let drop_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                reconnect_base: Duration::from_millis(10),
+                reconnect_max: Duration::from_millis(20),
+                ..KytrixClientConfig::default()
+            },
+            Arc::clone(&clock),
+            drop_connector,
+        );
+        let _drop_news = drop_client.subscribe_news().await.expect("sub drop news");
+        let drop_tx = tokio::time::timeout(Duration::from_secs(1), drop_tx_rx.recv())
+            .await
+            .expect("drop tx")
+            .unwrap();
+        let _ = drop_tx.send(WsMessage::Close(None));
+        tokio::time::timeout(Duration::from_secs(1), drop_dial_entered.notified())
+            .await
+            .expect("reconnect dial entered");
+        drop(drop_client);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            drop_dial_cancelled_notify.notified(),
+        )
+        .await
+        .expect("drop cancels inflight dial");
+        assert!(drop_dial_cancelled.load(Ordering::SeqCst));
+
+        let signout_dial_entered = Arc::new(Notify::new());
+        let signout_dial_aborted = Arc::new(AtomicBool::new(false));
+        let signout_connector: crate::ws::session::WsConnectFn = {
+            let entered = Arc::clone(&signout_dial_entered);
+            let aborted = Arc::clone(&signout_dial_aborted);
+            Arc::new(move |_url, _headers, cancel| {
+                let entered = Arc::clone(&entered);
+                let aborted = Arc::clone(&aborted);
+                Box::pin(async move {
+                    struct SignoutCancelGuard {
+                        cancel: CancellationToken,
+                        aborted: Arc<AtomicBool>,
+                    }
+
+                    impl Drop for SignoutCancelGuard {
+                        fn drop(&mut self) {
+                            if self.cancel.is_cancelled() {
+                                self.aborted.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+
+                    let _guard = SignoutCancelGuard {
+                        cancel: cancel.clone(),
+                        aborted: Arc::clone(&aborted),
+                    };
+                    entered.notify_one();
+                    cancel.cancelled().await;
+                    Err(TransportError::Cancelled)
+                })
+            })
+        };
+        let signout_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::clone(&clock),
+            signout_connector,
+        );
+        let call_during_signout = {
+            let c = signout_client.clone();
+            test_handle().spawn(async move { c.x_selections().await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), signout_dial_entered.notified())
+            .await
+            .expect("signout dial entered");
+        auth.sign_out().await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(1), call_during_signout)
+            .await
+            .expect("signout aborts dial promptly")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            KytrixError::NotSignedIn | KytrixError::Authentication | KytrixError::Cancelled
+        ));
+        assert!(signout_dial_aborted.load(Ordering::SeqCst));
+        signout_client.shutdown();
+
+        sign_in(&auth).await;
+        let client = KytrixClient::with_config_and_clock(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                reconnect_base: Duration::from_millis(20),
+                reconnect_max: Duration::from_millis(60),
+                auth_retry_delay: Duration::from_millis(20),
+                auth_grace_period: Duration::from_millis(100),
+                stream_capacity: 2,
+                ..KytrixClientConfig::default()
+            },
+            Arc::clone(&clock),
+        );
+
+        let too_many_codes: Vec<SmolStr> =
+            (0..257).map(|i| SmolStr::new(format!("SYM_{i}"))).collect();
+        let conns_before_too_many = server.ws_connection_count();
+        assert!(matches!(
+            client.subscribe_market_indices(too_many_codes).await,
+            Err(KytrixError::InvalidArgument { .. })
+        ));
+        assert_eq!(server.ws_connection_count(), conns_before_too_many);
+
+        let recorded_topics = Arc::new(parking_lot::Mutex::new(Vec::<Vec<wire::Topic>>::new()));
+        let reject_ndx = Arc::new(AtomicBool::new(true));
+        server.state().lock().ws_handler = Some({
+            let recorded_topics = Arc::clone(&recorded_topics);
+            let reject_ndx = Arc::clone(&reject_ndx);
+            Arc::new(move |req| match req.request {
+                wire::ClientRequest::SetSubscriptions { topics } => {
+                    recorded_topics.lock().push(topics.clone());
+                    let mut accepted = Vec::new();
+                    let mut rejected = Vec::new();
+                    for t in topics {
+                        if reject_ndx.load(Ordering::SeqCst)
+                            && matches!(&t, wire::Topic::MarketIndex(c) if c == "NDX")
+                        {
+                            rejected.push(wire::RejectedTopic {
+                                topic: t,
+                                error: wire::ErrorCode::QuotaExceeded,
+                            });
+                        } else {
+                            accepted.push(t);
+                        }
+                    }
+                    WsAction::Reply(Ok(wire::ResponsePayload::SubscriptionsAck {
+                        accepted,
+                        rejected,
+                    }))
+                }
+                _ => default_ws_action(req),
+            })
+        });
+
+        let partial_err = client
+            .subscribe_market_indices(vec![SmolStr::new_static("SPX"), SmolStr::new_static("NDX")])
+            .await
+            .err();
+        assert_eq!(partial_err, Some(KytrixError::QuotaExceeded));
+        let resync_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while recorded_topics.lock().last().is_none_or(|t| !t.is_empty())
+            && tokio::time::Instant::now() < resync_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(recorded_topics.lock().last().cloned(), Some(Vec::new()));
+
+        reject_ndx.store(false, Ordering::SeqCst);
+        let spx_sub = client
+            .subscribe_market_indices(vec![SmolStr::new_static("SPX")])
+            .await
+            .expect("sub SPX");
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::MarketIndexQuote(
+            wire::MarketIndexQuote {
+                code: "UNSUBSCRIBED".to_owned(),
+                last_price: 999.0,
+                open_price: 990.0,
+                high_price: 1000.0,
+                low_price: 980.0,
+                prev_close_price: 990.0,
+                change_pct: 0.9,
+                is_trading: true,
+                timestamp_ms: 1_750_000_000_000,
+            },
+        )));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut unsub_check = client
+            .subscribe_market_indices(vec![SmolStr::new_static("UNSUBSCRIBED")])
+            .await
+            .expect("sub UNSUBSCRIBED");
+        let replayed = tokio::time::timeout(Duration::from_millis(60), unsub_check.recv()).await;
+        assert!(
+            !matches!(replayed, Ok(Some(StreamEvent::Item(_)))),
+            "unsubscribed quote must not pollute ReplayCache"
+        );
+        drop(unsub_check);
+        drop(spx_sub);
+
+        let mut news_gap = client.subscribe_news().await.expect("sub news for gap");
+        for i in 0..8 {
+            server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::News(
+                wire::NewsEvent::Item(wire::NewsItem {
+                    id: format!("gap-{i}"),
+                    kind: wire::NewsKind::Crypto,
+                    channel: None,
+                    title: None,
+                    content: format!("body-{i}"),
+                    url: None,
+                    published_at_ms: 1_750_000_000_000 + i * 1_000,
+                }),
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut saw_gap = false;
+        let mut saw_resync_snapshot = false;
+        let gap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < gap_deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(150), news_gap.recv()).await
+            {
+                match ev {
+                    StreamEvent::GapDetected => saw_gap = true,
+                    StreamEvent::Item(NewsEvent::Snapshot(items))
+                        if saw_gap && items.iter().any(|it| it.id == "gap-7") =>
+                    {
+                        saw_resync_snapshot = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_gap);
+        assert!(saw_resync_snapshot);
+
+        let mut ent_rx = client.subscribe_entitlements();
+        server.push_server_frame(wire::ServerFrame::SessionState(wire::SessionState {
+            revision: 10,
+            ..sample_session_state(
+                "11111111-2222-3333-4444-555555555555",
+                "Alice Rev10",
+                wire::PlanCode::Pro,
+            )
+        }));
+        tokio::time::timeout(Duration::from_secs(1), ent_rx.changed())
+            .await
+            .expect("rev 10")
+            .unwrap();
+        assert_eq!(ent_rx.borrow().unwrap().revision, 10);
+
+        server.push_server_frame(wire::ServerFrame::SessionState(wire::SessionState {
+            revision: 3,
+            ..sample_session_state(
+                "11111111-2222-3333-4444-555555555555",
+                "Stale Rev3",
+                wire::PlanCode::Free,
+            )
+        }));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(ent_rx.borrow().unwrap().revision, 10);
+
+        let conns_before_mismatch = server.ws_connection_count();
+        server.push_server_frame(wire::ServerFrame::SessionState(wire::SessionState {
+            revision: 11,
+            ..sample_session_state(
+                "99999999-2222-3333-4444-555555555555",
+                "Wrong User",
+                wire::PlanCode::Free,
+            )
+        }));
+        let mismatch_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.ws_connection_count() <= conns_before_mismatch {
+            assert!(tokio::time::Instant::now() < mismatch_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ent_rx.borrow().unwrap().revision, 10);
+
+        let conns_before_max_challenge = server.ws_connection_count();
+        server.push_server_frame(wire::ServerFrame::AuthChallenge {
+            nonce: "huge-ttl-nonce".to_owned(),
+            expires_at_ms: i64::MAX,
+        });
+        let max_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while server.ws_connection_count() <= conns_before_max_challenge {
+            assert!(tokio::time::Instant::now() < max_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let reauth_tokens = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        server.state().lock().ws_handler = Some({
+            let reauth_tokens = Arc::clone(&reauth_tokens);
+            Arc::new(move |req| match req.request {
+                wire::ClientRequest::Reauthenticate { access_token, .. } => {
+                    let mut list = reauth_tokens.lock();
+                    list.push(access_token);
+                    if list.len() == 1 {
+                        WsAction::Reply(Err(wire::ErrorCode::Unauthorized))
+                    } else {
+                        WsAction::Reply(Ok(wire::ResponsePayload::Ack))
+                    }
+                }
+                _ => default_ws_action(req),
+            })
+        });
+        server.push_server_frame(wire::ServerFrame::AuthChallenge {
+            nonce: "force-refresh-nonce".to_owned(),
+            expires_at_ms: 1_700_000_060_000,
+        });
+        let reauth_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while reauth_tokens.lock().len() < 2 {
+            assert!(tokio::time::Instant::now() < reauth_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let list = reauth_tokens.lock();
+            assert_ne!(list[0], list[1]);
+        }
+
+        server.state().lock().ws_handler = None;
+        let rpc_client = KytrixClient::with_config_and_clock(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                reconnect_base: Duration::from_secs(10),
+                reconnect_max: Duration::from_secs(10),
+                ..KytrixClientConfig::default()
+            },
+            Arc::clone(&clock),
+        );
+        let mut sub_during_backoff = rpc_client.subscribe_news().await.expect("sub backoff");
+        server.close_ws_connections();
+        let saw_reconnecting = loop {
+            match tokio::time::timeout(Duration::from_secs(1), sub_during_backoff.recv())
+                .await
+                .expect("wait reconnecting")
+            {
+                Some(StreamEvent::Status(StreamState::Reconnecting { .. })) => break true,
+                Some(_) => continue,
+                None => break false,
+            }
+        };
+        assert!(saw_reconnecting);
+        let _ = rpc_client
+            .x_selections()
+            .await
+            .expect("rpc reconnects during backoff");
+        let saw_live_again = loop {
+            match tokio::time::timeout(Duration::from_secs(1), sub_during_backoff.recv())
+                .await
+                .expect("wait live after rpc")
+            {
+                Some(StreamEvent::Status(StreamState::Live)) => break true,
+                Some(_) => continue,
+                None => break false,
+            }
+        };
+        assert!(saw_live_again);
+
+        drop(news_gap);
+        drop(sub_during_backoff);
+        rpc_client.shutdown();
+        client.shutdown();
+    });
+}
+
+#[test]
+fn ws_client_session_edge_races_timeouts_fanout_and_gapped_pruning() {
+    test_rt().block_on(async {
+        let server = FakeKytrixServer::start(test_handle()).await;
+        let transport = plaintext_transport();
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+        let clock_val = Arc::new(AtomicI64::new(1_700_000_000));
+        let clock: crate::auth::service::ClockFn = {
+            let c = Arc::clone(&clock_val);
+            Arc::new(move || c.load(Ordering::SeqCst))
+        };
+        let auth = Arc::new(AuthClient::with_options(
+            server.endpoints(),
+            Arc::clone(&transport),
+            secrets,
+            test_handle(),
+            AuthClientOptions {
+                clock: Arc::clone(&clock),
+                ..AuthClientOptions::default()
+            },
+        ));
+        sign_in(&auth).await;
+
+        let switch_dial_entered = Arc::new(Notify::new());
+        let switch_aborted = Arc::new(AtomicBool::new(false));
+        let switch_connector: crate::ws::session::WsConnectFn = {
+            let entered = Arc::clone(&switch_dial_entered);
+            let aborted = Arc::clone(&switch_aborted);
+            Arc::new(move |_url, _headers, cancel| {
+                let entered = Arc::clone(&entered);
+                let aborted = Arc::clone(&aborted);
+                Box::pin(async move {
+                    struct Guard {
+                        cancel: CancellationToken,
+                        aborted: Arc<AtomicBool>,
+                    }
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            if self.cancel.is_cancelled() {
+                                self.aborted.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    let _g = Guard {
+                        cancel: cancel.clone(),
+                        aborted,
+                    };
+                    entered.notify_one();
+                    cancel.cancelled().await;
+                    Err(TransportError::Cancelled)
+                })
+            })
+        };
+        let switch_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::clone(&clock),
+            switch_connector,
+        );
+        let switch_call = {
+            let c = switch_client.clone();
+            test_handle().spawn(async move { c.x_selections().await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), switch_dial_entered.notified())
+            .await
+            .expect("switch dial entered");
+        server.state().lock().default_user_id =
+            SmolStr::new_static("99999999-2222-3333-4444-555555555555");
+        sign_in(&auth).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), switch_call)
+                .await
+                .expect("account switch aborts dial")
+                .unwrap(),
+            Err(KytrixError::AccountChanged)
+        );
+        assert!(switch_aborted.load(Ordering::SeqCst));
+        switch_client.shutdown();
+
+        server.state().lock().default_user_id =
+            SmolStr::new_static("11111111-2222-3333-4444-555555555555");
+        sign_in(&auth).await;
+        let post_signout_closed = Arc::new(AtomicBool::new(false));
+        let post_signout_connector: crate::ws::session::WsConnectFn = {
+            let transport = Arc::clone(&transport);
+            let auth = Arc::clone(&auth);
+            let closed = Arc::clone(&post_signout_closed);
+            Arc::new(move |url, _headers, _cancel| {
+                let transport = Arc::clone(&transport);
+                let auth = Arc::clone(&auth);
+                let closed = Arc::clone(&closed);
+                Box::pin(async move {
+                    let route = transport
+                        .router()
+                        .resolve(&ROUTE_KEY_KYTRIX, &url)
+                        .unwrap();
+                    let (_tx, rx) = mpsc::unbounded_channel();
+                    let _ = auth.sign_out().await;
+                    Ok(LiveSocket::Mock(Box::new(TrackingWsSocket {
+                        route,
+                        closed,
+                        incoming_rx: rx,
+                    })))
+                })
+            })
+        };
+        let post_signout_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::clone(&clock),
+            post_signout_connector,
+        );
+        assert!(matches!(
+            post_signout_client.x_selections().await,
+            Err(KytrixError::Authentication | KytrixError::NotSignedIn)
+        ));
+        post_signout_client.shutdown();
+
+        sign_in(&auth).await;
+        let post_switch_closed = Arc::new(AtomicBool::new(false));
+        let post_switch_connector: crate::ws::session::WsConnectFn = {
+            let transport = Arc::clone(&transport);
+            let auth = Arc::clone(&auth);
+            let server_state = Arc::clone(server.state());
+            let closed = Arc::clone(&post_switch_closed);
+            Arc::new(move |url, _headers, _cancel| {
+                let transport = Arc::clone(&transport);
+                let auth = Arc::clone(&auth);
+                let server_state = Arc::clone(&server_state);
+                let closed = Arc::clone(&closed);
+                Box::pin(async move {
+                    let route = transport
+                        .router()
+                        .resolve(&ROUTE_KEY_KYTRIX, &url)
+                        .unwrap();
+                    let (_tx, rx) = mpsc::unbounded_channel();
+                    server_state.lock().default_user_id =
+                        SmolStr::new_static("99999999-2222-3333-4444-555555555555");
+                    sign_in(&auth).await;
+                    Ok(LiveSocket::Mock(Box::new(TrackingWsSocket {
+                        route,
+                        closed,
+                        incoming_rx: rx,
+                    })))
+                })
+            })
+        };
+        let post_switch_client = KytrixClient::with_connector(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::clone(&clock),
+            post_switch_connector,
+        );
+        assert_eq!(
+            post_switch_client.x_selections().await,
+            Err(KytrixError::AccountChanged)
+        );
+        post_switch_client.shutdown();
+
+        server.state().lock().default_user_id =
+            SmolStr::new_static("11111111-2222-3333-4444-555555555555");
+        sign_in(&auth).await;
+        clock_val.fetch_add(1_000, Ordering::SeqCst);
+        server
+            .state()
+            .lock()
+            .token_responses
+            .push_back(crate::fake_server_tests::FakeHttpReply {
+                status: http::StatusCode::OK,
+                headers: vec![(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                )],
+                body: Bytes::from_static(
+                    br#"{"access_token":"slow_tok","token_type":"DPoP","expires_in":600,"refresh_token":"slow_rt","scope":"realtime","kytrix_user_id":"11111111-2222-3333-4444-555555555555","kytrix_display_name":"Slow","kytrix_plan_code":"pro","kytrix_identities":[]}"#,
+                ),
+                delay: Duration::from_millis(200),
+            });
+        let tok_race_client = KytrixClient::with_config_and_clock(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig::default(),
+            Arc::clone(&clock),
+        );
+        let tok_race_call = {
+            let c = tok_race_client.clone();
+            test_handle().spawn(async move { c.x_selections().await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        auth.sign_out().await.unwrap();
+        assert!(matches!(
+            tok_race_call.await.unwrap(),
+            Err(KytrixError::Authentication | KytrixError::NotSignedIn)
+        ));
+        tok_race_client.shutdown();
+
+        sign_in(&auth).await;
+        let client = KytrixClient::with_config_and_clock(
+            Arc::clone(&auth),
+            Arc::clone(&transport),
+            server.endpoints(),
+            test_handle(),
+            KytrixClientConfig {
+                operation_timeout: Duration::from_millis(90),
+                reconnect_base: Duration::from_millis(20),
+                reconnect_max: Duration::from_millis(40),
+                auth_retry_delay: Duration::from_millis(25),
+                auth_grace_period: Duration::from_millis(80),
+                max_pending_rpcs: 2,
+                stream_capacity: 2,
+                ..KytrixClientConfig::default()
+            },
+            Arc::clone(&clock),
+        );
+
+        let _ = client.x_selections().await.expect("connect");
+        server.push_server_frame(wire::ServerFrame::Response {
+            id: 999_999,
+            result: Ok(wire::ResponsePayload::Ack),
+        });
+        for unsolicited in [
+            wire::PushEvent::News(wire::NewsEvent::Item(wire::NewsItem {
+                id: "u-n".to_owned(),
+                kind: wire::NewsKind::General,
+                channel: None,
+                title: None,
+                content: "u".to_owned(),
+                url: None,
+                published_at_ms: 1_750_000_000_000,
+            })),
+            wire::PushEvent::MarketIndicesCatalog(wire::MarketIndicesCatalog {
+                revision: 1,
+                categories: Vec::new(),
+                indices: Vec::new(),
+            }),
+            wire::PushEvent::MarketIndexIntraday(wire::MarketIndexIntradaySeries {
+                code: "NOPE".to_owned(),
+                prev_close_price: 100.0,
+                is_previous_session: false,
+                points: Vec::new(),
+            }),
+            wire::PushEvent::CryptoEtf(wire::CryptoEtfSnapshot {
+                assets: Vec::new(),
+                updated_at_ms: 1_750_000_000_000,
+            }),
+            wire::PushEvent::EconomicCalendar(wire::EconomicCalendarSnapshot {
+                window_start: wire::CalendarDate {
+                    year: 2026,
+                    month: 3,
+                    day: 1,
+                },
+                window_end: wire::CalendarDate {
+                    year: 2026,
+                    month: 3,
+                    day: 1,
+                },
+                events: Vec::new(),
+                updated_at_ms: 1_750_000_000_000,
+            }),
+            wire::PushEvent::FearAndGreed(wire::FearAndGreedSnapshot {
+                crypto: None,
+                us_stocks: None,
+                updated_at_ms: 1_750_000_000_000,
+            }),
+            wire::PushEvent::WalletTransfer(wire::WalletTransfer {
+                chain: wire::WalletChain::Ethereum,
+                event_id: "u-e".to_owned(),
+                tx_hash: "0x1".to_owned(),
+                from_address: None,
+                to_address: None,
+                amount: "1".to_owned(),
+                token_symbol: "ETH".to_owned(),
+                token_address: None,
+                token_decimals: None,
+                asset_kind: wire::WalletAssetKind::Native,
+                tx_kind: wire::WalletTxKind::Transfer,
+                usd_value: None,
+                timestamp_ms: 1_750_000_000_000,
+            }),
+            wire::PushEvent::XFeed(wire::XFeedEvent::Profile(sample_x_profile(10, "alice"))),
+        ] {
+            server.push_server_frame(wire::ServerFrame::Push(unsolicited));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut etf_a = client.subscribe_crypto_etf().await.expect("etf a");
+        let etf_b = client.subscribe_crypto_etf().await.expect("etf b");
+        let mut idx_a = client
+            .subscribe_market_indices(vec![SmolStr::new_static("SPX")])
+            .await
+            .expect("idx a");
+        let idx_b = client
+            .subscribe_market_indices(vec![SmolStr::new_static("SPX")])
+            .await
+            .expect("idx b");
+        for i in 0..5 {
+            server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::CryptoEtf(
+                wire::CryptoEtfSnapshot {
+                    assets: Vec::new(),
+                    updated_at_ms: 1_750_000_000_000 + i,
+                },
+            )));
+            server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::MarketIndexQuote(
+                wire::MarketIndexQuote {
+                    code: "SPX".to_owned(),
+                    last_price: 5000.0 + i as f64,
+                    open_price: 5000.0,
+                    high_price: 5010.0,
+                    low_price: 4990.0,
+                    prev_close_price: 5000.0,
+                    change_pct: 0.0,
+                    is_trading: true,
+                    timestamp_ms: 1_750_000_000_000 + i,
+                },
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(etf_b);
+        drop(idx_b);
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(20), etf_a.recv()).await
+        {
+        }
+        server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::CryptoEtf(
+            wire::CryptoEtfSnapshot {
+                assets: Vec::new(),
+                updated_at_ms: 1_750_000_009_000,
+            },
+        )));
+        let _ = next_item(&mut etf_a).await;
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(20), idx_a.recv()).await
+        {
+        }
+
+        let x_gap = client.subscribe_x().await.expect("x gap");
+        let news_gap_drop = client.subscribe_news().await.expect("news gap drop");
+        for i in 0..6 {
+            server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::XFeed(
+                wire::XFeedEvent::Profile(sample_x_profile(100 + i, "alice")),
+            )));
+            server.push_server_frame(wire::ServerFrame::Push(wire::PushEvent::News(
+                wire::NewsEvent::Item(wire::NewsItem {
+                    id: format!("drop-gap-{i}"),
+                    kind: wire::NewsKind::General,
+                    channel: None,
+                    title: None,
+                    content: "drop".to_owned(),
+                    url: None,
+                    published_at_ms: 1_750_000_000_000 + i as i64,
+                }),
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(x_gap);
+        drop(news_gap_drop);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        drop(etf_a);
+        drop(idx_a);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let all_subs = (
+            client.subscribe_crypto_etf().await.unwrap(),
+            client.subscribe_market_indices_catalog().await.unwrap(),
+            client.subscribe_economic_calendar().await.unwrap(),
+            client.subscribe_fear_and_greed().await.unwrap(),
+            client.subscribe_news().await.unwrap(),
+            client
+                .subscribe_market_indices(vec![SmolStr::new_static("SPX")])
+                .await
+                .unwrap(),
+            client
+                .subscribe_wallet_transfers(WalletChain::Ethereum)
+                .await
+                .unwrap(),
+            client
+                .subscribe_wallet_transfers(WalletChain::Solana)
+                .await
+                .unwrap(),
+            client.subscribe_x().await.unwrap(),
+        );
+        auth.sign_out().await.unwrap();
+        let mut s_news = all_subs.4;
+        assert_eq!(
+            wait_for_close_reason(&mut s_news).await,
+            StreamCloseReason::Authentication
+        );
+        drop(all_subs.0);
+        drop(all_subs.1);
+        drop(all_subs.2);
+        drop(all_subs.3);
+        drop(all_subs.5);
+        drop(all_subs.6);
+        drop(all_subs.7);
+        drop(all_subs.8);
+
+        sign_in(&auth).await;
+        let mut news_rej = client.subscribe_news().await.unwrap();
+        let mut x_rej = client.subscribe_x().await.unwrap();
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::SetSubscriptions { topics } => {
+                let rejected = topics
+                    .into_iter()
+                    .map(|t| wire::RejectedTopic {
+                        topic: t,
+                        error: wire::ErrorCode::FeatureNotEntitled,
+                    })
+                    .collect();
+                WsAction::Reply(Ok(wire::ResponsePayload::SubscriptionsAck {
+                    accepted: Vec::new(),
+                    rejected,
+                }))
+            }
+            _ => default_ws_action(req),
+        }));
+        server.close_ws_connections();
+        assert_eq!(
+            wait_for_close_reason(&mut news_rej).await,
+            StreamCloseReason::EntitlementRequired
+        );
+        assert_eq!(
+            wait_for_close_reason(&mut x_rej).await,
+            StreamCloseReason::EntitlementRequired
+        );
+
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::SetSubscriptions { .. } => {
+                WsAction::Reply(Err(wire::ErrorCode::Unauthorized))
+            }
+            _ => default_ws_action(req),
+        }));
+        assert_eq!(
+            client.subscribe_news().await.err(),
+            Some(KytrixError::Authentication)
+        );
+
+        server.state().lock().ws_handler = None;
+        let keep = client.subscribe_news().await.unwrap();
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::SetSubscriptions { .. } => WsAction::Ignore,
+            _ => default_ws_action(req),
+        }));
+        assert_eq!(client.subscribe_x().await.err(), Some(KytrixError::Timeout));
+
+        server.state().lock().ws_handler = Some(Arc::new(|_| WsAction::Ignore));
+        let (r1, r2, s3) = tokio::join!(
+            client.x_selections(),
+            client.x_selections(),
+            client.subscribe_crypto_etf(),
+        );
+        let _ = (r1, r2);
+        assert!(matches!(
+            s3.err(),
+            Some(KytrixError::RateLimited | KytrixError::Timeout)
+        ));
+
+        server.state().lock().ws_handler = Some(Arc::new(|req| match req.request {
+            wire::ClientRequest::Reauthenticate { .. } => WsAction::Ignore,
+            _ => default_ws_action(req),
+        }));
+        server.push_server_frame(wire::ServerFrame::AuthChallenge {
+            nonce: "timeout-reauth-nonce".to_owned(),
+            expires_at_ms: clock_val.load(Ordering::SeqCst) * 1_000 + 250,
+        });
+        tokio::time::sleep(Duration::from_millis(140)).await;
+
+        server.state().lock().ws_handler = None;
+        let _ = client.x_selections().await;
+        server
+            .state()
+            .lock()
+            .token_responses
+            .push_back(crate::fake_server_tests::FakeHttpReply::status_body(
+                http::StatusCode::TOO_MANY_REQUESTS,
+                Bytes::new(),
+            ));
+        clock_val.fetch_add(1_000, Ordering::SeqCst);
+        server.push_server_frame(wire::ServerFrame::AuthChallenge {
+            nonce: "ratelimited-reauth".to_owned(),
+            expires_at_ms: clock_val.load(Ordering::SeqCst) * 1_000 + 400,
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        server
+            .state()
+            .lock()
+            .token_responses
+            .push_back(crate::fake_server_tests::FakeHttpReply::status_body(
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                Bytes::new(),
+            ));
+        clock_val.fetch_add(1_000, Ordering::SeqCst);
+        let mut watch_fatal = client.subscribe_news().await.unwrap();
+        server.push_server_frame(wire::ServerFrame::AuthChallenge {
+            nonce: "fatal-reauth".to_owned(),
+            expires_at_ms: clock_val.load(Ordering::SeqCst) * 1_000 + 400,
+        });
+        assert_eq!(
+            wait_for_close_reason(&mut watch_fatal).await,
+            StreamCloseReason::Authentication
+        );
+
+        drop(keep);
         client.shutdown();
     });
 }

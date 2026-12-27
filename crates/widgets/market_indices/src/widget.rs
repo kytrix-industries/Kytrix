@@ -929,12 +929,16 @@ impl Widget for MarketIndicesWidget {
                     }
                 }
                 ViewAction::BodyResized(w) => {
-                    if w.is_finite() && w > 1.0 && (self.root.body_w() - w).abs() > 0.5 {
+                    let prev_w = self.root.body_w();
+                    if w.is_finite() && w > 1.0 && (prev_w - w).abs() > 0.5 {
                         self.root.set_body_w(w);
-                        if self.reconcile_inspector_presentation(w) {
+                        let inspector_changed = self.reconcile_inspector_presentation(w);
+                        if inspector_changed {
                             need_inspector_sync = true;
                         }
-                        need_full_sync = true;
+                        if inspector_changed || self.root.chrome().needs_width_sync(prev_w, w) {
+                            need_full_sync = true;
+                        }
                     }
                 }
                 ViewAction::ToggleCategoryCollapse(cat) => {
@@ -1169,29 +1173,19 @@ impl Widget for MarketIndicesWidget {
                 }
                 ViewAction::MoveDrag(pos) => {
                     if let Some(mut drag) = self.root.drag_state() {
-                        let next_target = match drag.kind {
-                            DragSurfaceKind::Grid => self.root.grid().target_vis_pos_from_point(
-                                ctx.ui.window,
-                                &self.engine,
-                                drag.band_idx,
-                                self.root.grid_scroll_px(),
-                                pos,
-                            ),
-                            DragSurfaceKind::Table => self.root.table().target_vis_pos_from_point(
-                                ctx.ui.window,
-                                &self.engine,
-                                drag.band_idx,
-                                self.root.table_scroll_px(),
-                                pos,
-                            ),
-                        };
-                        if let Some(tgt) = next_target {
-                            drag.target_vis_pos = tgt;
-                            self.root.set_drag_state(Some(drag));
-                        }
                         match drag.kind {
                             DragSurfaceKind::Grid => {
                                 let sp = self.root.grid_scroll_px();
+                                if let Some(tgt) = self.root.grid().target_vis_pos_from_point(
+                                    ctx.ui.window,
+                                    &self.engine,
+                                    drag.band_idx,
+                                    sp,
+                                    pos,
+                                ) {
+                                    drag.target_vis_pos = tgt;
+                                    self.root.set_drag_state(Some(drag));
+                                }
                                 self.root.grid_mut().sync_drag_indicator(
                                     ctx.ui.window,
                                     Some(&self.engine),
@@ -1206,17 +1200,20 @@ impl Widget for MarketIndicesWidget {
                             }
                             DragSurfaceKind::Table => {
                                 let sp = self.root.table_scroll_px();
-                                self.root.table_mut().sync_drag_indicator(
+                                let next_tgt = self.root.table_mut().move_drag_indicator(
                                     ctx.ui.window,
-                                    Some(&self.engine),
-                                    Some((
-                                        drag.source,
-                                        drag.band_idx,
-                                        drag.source_vis_pos,
-                                        drag.target_vis_pos,
-                                        sp,
-                                    )),
+                                    &self.engine,
+                                    drag.source,
+                                    drag.band_idx,
+                                    drag.source_vis_pos,
+                                    drag.target_vis_pos,
+                                    sp,
+                                    pos,
                                 );
+                                if next_tgt != drag.target_vis_pos {
+                                    drag.target_vis_pos = next_tgt;
+                                    self.root.set_drag_state(Some(drag));
+                                }
                             }
                         }
                     }
@@ -1310,7 +1307,9 @@ impl Widget for MarketIndicesWidget {
                     self.root.compare_mut().clear_hover(ctx.ui.window);
                 }
                 ViewAction::ComparePlotResized => {
-                    need_live_sync = true;
+                    if self.engine.config.view == MarketIndicesView::Compare {
+                        need_live_sync = true;
+                    }
                 }
                 ViewAction::SelectorRail(rail) => {
                     if let Some(draft) = &mut self.selector_draft {
@@ -1421,10 +1420,9 @@ impl Widget for MarketIndicesWidget {
         self.actions_scratch = actions;
 
         let suppressed = self.is_preview_suppressed(ctx);
-        let theme = ctx.ui.theme.clone();
         self.root.preview_card_mut().poll_debounce(
             ctx.ui.window,
-            &theme,
+            &ctx.ui.theme,
             &ctx.host.language,
             &self.engine,
             current_tz,
@@ -1499,14 +1497,14 @@ impl Widget for MarketIndicesWidget {
                 let body_w = self.root.body_w();
                 self.root.chrome_mut().sync_footer_only(
                     ctx.ui.window,
-                    &theme,
+                    &ctx.ui.theme,
                     &ctx.host.language,
                     &self.engine,
                     body_w,
                 );
                 self.root.preview_card_mut().refresh_if_visible(
                     ctx.ui.window,
-                    &theme,
+                    &ctx.ui.theme,
                     &ctx.host.language,
                     &self.engine,
                     current_tz,

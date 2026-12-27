@@ -47,6 +47,7 @@ use venue_kalshi::adapter::KalshiAdapter;
 use venue_longbridge::adapter::LongbridgeAdapter;
 use venue_okx::adapter::OkxAdapter;
 use venue_polymarket::adapter::PolymarketAdapter;
+use zeroize::Zeroizing;
 
 use crate::{
     app::ai_runtime::SwappableLocalTranslator,
@@ -272,12 +273,13 @@ pub async fn build_proxy_table(
     settings: &NetworkSettings,
     secrets: &dyn SecretStore,
 ) -> ProxyTable {
-    let mut passwords: AHashMap<SmolStr, SmolStr> = AHashMap::with_capacity(settings.proxies.len());
+    let mut passwords: AHashMap<SmolStr, Zeroizing<String>> =
+        AHashMap::with_capacity(settings.proxies.len());
     for (name, cfg) in &settings.proxies {
         if cfg.has_password
             && let Ok(Some(pw)) = secrets.get(&SecretKey::ProxyPassword(name.clone())).await
         {
-            passwords.insert(name.clone(), SmolStr::new(pw.as_str()));
+            passwords.insert(name.clone(), pw);
         }
     }
 
@@ -296,7 +298,7 @@ pub async fn build_proxy_table(
 fn resolve_rule(
     route: &ProxyRoute,
     settings: &NetworkSettings,
-    passwords: &AHashMap<SmolStr, SmolStr>,
+    passwords: &AHashMap<SmolStr, Zeroizing<String>>,
 ) -> ProxyRule {
     match route {
         ProxyRoute::Direct => ProxyRule::Direct,
@@ -305,9 +307,11 @@ fn resolve_rule(
             let Some(cfg) = settings.proxies.get(name) else {
                 return ProxyRule::Direct;
             };
-            let auth = cfg.username.as_ref().map(|user| ProxyAuth {
-                username: user.clone(),
-                password: passwords.get(name).cloned().unwrap_or_default(),
+            let auth = cfg.username.as_ref().map(|user| {
+                ProxyAuth::from_zeroizing(
+                    user.clone(),
+                    passwords.get(name).cloned().unwrap_or_default(),
+                )
             });
             match cfg.protocol {
                 ProxyProtocol::Http => ProxyRule::Http(ProxyEndpoint {

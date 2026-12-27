@@ -1755,6 +1755,7 @@ fn titlebar_command_input_survives_background_ws_updater_and_avatar_events() {
         ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.0-setup.exe").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let manifest = ReleaseManifest {

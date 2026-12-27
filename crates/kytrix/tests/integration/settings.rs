@@ -7,9 +7,9 @@ use config::{
     },
     secret::{SecretKey, SecretStore},
 };
-use data_core::download::{
-    BoxFuture, DownloadManager, LocalTranslationService, LocalTranslationStatus, LocalTranslator,
-    ReleaseFormat, ReleaseManifest, ReleasePlatformAsset,
+use data_core::{
+    download::{BoxFuture, DownloadManager, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset},
+    translation::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
 };
 use i18n::{locale::Locale, translate::Translate};
 use jiff::Timestamp;
@@ -171,8 +171,8 @@ fn settings_search_live_theme_proxy_venues_and_account() {
             assert_eq!(ep.port, 1080);
             assert!(ep.resolve_dns_at_remote);
             let auth = ep.auth.as_ref().expect("auth");
-            assert_eq!(auth.username.as_str(), "alice");
-            assert_eq!(auth.password.as_str(), "s3cr3t");
+            assert_eq!(auth.username(), "alice");
+            assert_eq!(auth.password(), "s3cr3t");
         }
         other => panic!("expected socks5 proxy rule, got {other:?}"),
     }
@@ -390,6 +390,7 @@ fn settings_modal_retained_shell_and_about_spinner() {
         ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.0-setup.exe").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let manifest = ReleaseManifest {
@@ -951,10 +952,7 @@ fn password_only_proxy_save_bumps_network_secrets_and_propagates_to_router() {
     let okx_before = router.resolve(&okx_key, &okx_url).expect("okx before");
     match &bn_before.proxy {
         transport::proxy::router::ResolvedProxy::Http(ep) => {
-            assert_eq!(
-                ep.auth.as_ref().map(|a| a.password.as_str()),
-                Some("old-pw")
-            );
+            assert_eq!(ep.auth.as_ref().map(|a| a.password()), Some("old-pw"));
         }
         other => panic!("expected http proxy, got {other:?}"),
     }
@@ -1053,10 +1051,7 @@ fn password_only_proxy_save_bumps_network_secrets_and_propagates_to_router() {
     assert_eq!(okx_after.route_generation, okx_before.route_generation);
     match &bn_after.proxy {
         transport::proxy::router::ResolvedProxy::Http(ep) => {
-            assert_eq!(
-                ep.auth.as_ref().map(|a| a.password.as_str()),
-                Some("old-pw-v2")
-            );
+            assert_eq!(ep.auth.as_ref().map(|a| a.password()), Some("old-pw-v2"));
         }
         other => panic!("expected http proxy, got {other:?}"),
     }

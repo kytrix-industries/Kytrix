@@ -1,11 +1,11 @@
 use std::{
-    fmt,
+    fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
     thread::{self, JoinHandle},
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, Guard};
 use parking_lot::{Condvar, Mutex};
 use smol_str::SmolStr;
 use tokio::sync::watch;
@@ -14,7 +14,7 @@ use crate::{
     error::ConfigError,
     schema::{AppConfig, AudioSettings, NetworkSettings, VenueSettings},
     secret::SecretStore,
-    storage::{RecoveryInfo, load_or_recover, save_atomic},
+    storage::{RecoveryInfo, load_or_recover_validated, save_atomic},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,15 +53,29 @@ struct PersistState {
     pending: Option<(u64, Arc<AppConfig>)>,
     enqueued_seq: u64,
     completed_seq: u64,
-    last_error: Option<ConfigError>,
+    last_error: Option<SmolStr>,
     shutdown: bool,
+    worker_exited: bool,
 }
 
 struct PersistShared {
+    path: PathBuf,
     state: Mutex<PersistState>,
     cv_work: Condvar,
     cv_done: Condvar,
     error_tx: watch::Sender<Option<PersistError>>,
+}
+
+struct WorkerExitGuard {
+    shared: Arc<PersistShared>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut state = self.shared.state.lock();
+        state.worker_exited = true;
+        self.shared.cv_done.notify_all();
+    }
 }
 
 struct PersistWriter {
@@ -73,22 +87,23 @@ impl PersistWriter {
     fn spawn(path: PathBuf) -> Result<Self, ConfigError> {
         let (error_tx, _) = watch::channel(None);
         let shared = Arc::new(PersistShared {
+            path: path.clone(),
             state: Mutex::new(PersistState {
                 pending: None,
                 enqueued_seq: 0,
                 completed_seq: 0,
                 last_error: None,
                 shutdown: false,
+                worker_exited: false,
             }),
             cv_work: Condvar::new(),
             cv_done: Condvar::new(),
             error_tx,
         });
         let worker_shared = Arc::clone(&shared);
-        let worker_path = path.clone();
         let handle = thread::Builder::new()
             .name("kytrix-config-writer".to_owned())
-            .spawn(move || run_persist_worker(worker_path, worker_shared))
+            .spawn(move || run_persist_worker(worker_shared))
             .map_err(|source| ConfigError::Io { path, source })?;
         Ok(Self {
             shared,
@@ -107,11 +122,20 @@ impl PersistWriter {
     fn flush(&self) -> Result<(), ConfigError> {
         let mut state = self.shared.state.lock();
         let target = state.enqueued_seq;
-        while state.completed_seq < target {
+        while state.completed_seq < target && !state.worker_exited {
             self.shared.cv_done.wait(&mut state);
         }
-        match state.last_error.take() {
-            Some(err) => Err(err),
+        if state.completed_seq < target {
+            return Err(ConfigError::Io {
+                path: self.shared.path.clone(),
+                source: io::Error::other("config persist worker exited unexpectedly"),
+            });
+        }
+        match &state.last_error {
+            Some(msg) => Err(ConfigError::Io {
+                path: self.shared.path.clone(),
+                source: io::Error::other(msg.as_str()),
+            }),
             None => Ok(()),
         }
     }
@@ -130,7 +154,10 @@ impl Drop for PersistWriter {
     }
 }
 
-fn run_persist_worker(path: PathBuf, shared: Arc<PersistShared>) {
+fn run_persist_worker(shared: Arc<PersistShared>) {
+    let _exit_guard = WorkerExitGuard {
+        shared: Arc::clone(&shared),
+    };
     loop {
         let item = {
             let mut state = shared.state.lock();
@@ -144,24 +171,31 @@ fn run_persist_worker(path: PathBuf, shared: Arc<PersistShared>) {
         };
 
         let (seq, snapshot) = item;
-        let result = save_atomic(&path, snapshot.as_ref());
-
-        let mut state = shared.state.lock();
-        state.completed_seq = seq;
-        match result {
+        let result = save_atomic(&shared.path, snapshot.as_ref());
+        let formatted_err = match result {
             Ok(()) => {
-                state.last_error = None;
                 if shared.error_tx.borrow().is_some() {
                     let _ = shared.error_tx.send(None);
                 }
+                None
             }
             Err(err) => {
-                log::error!("failed to persist config at {}: {err}", path.display());
+                log::error!(
+                    "failed to persist config at {}: {err}",
+                    shared.path.display()
+                );
                 let message = SmolStr::new(err.to_string());
-                state.last_error = Some(err);
-                let _ = shared.error_tx.send(Some(PersistError { seq, message }));
+                let _ = shared.error_tx.send(Some(PersistError {
+                    seq,
+                    message: message.clone(),
+                }));
+                Some(message)
             }
-        }
+        };
+
+        let mut state = shared.state.lock();
+        state.completed_seq = seq;
+        state.last_error = formatted_err;
         shared.cv_done.notify_all();
     }
 }
@@ -193,8 +227,8 @@ impl ConfigHub {
         path: PathBuf,
         secrets: Arc<dyn SecretStore>,
     ) -> Result<(Self, Option<RecoveryInfo>), ConfigError> {
-        let (config, recovery) = load_or_recover::<AppConfig>(&path)?;
-        config.validate()?;
+        let (config, recovery) =
+            load_or_recover_validated::<AppConfig, _>(&path, |cfg| cfg.validate())?;
         let writer = PersistWriter::spawn(path.clone())?;
 
         let shared = Arc::new(config);
@@ -245,6 +279,12 @@ impl ConfigHub {
         Ok((hub, recovery))
     }
 
+    #[inline]
+    pub fn load(&self) -> Guard<Arc<AppConfig>> {
+        self.current.load()
+    }
+
+    #[inline]
     pub fn current(&self) -> Arc<AppConfig> {
         self.current.load_full()
     }
@@ -266,6 +306,9 @@ impl ConfigHub {
         let mut candidate = (*previous).clone();
         mutate(&mut candidate)?;
         candidate.validate()?;
+        if candidate == *previous {
+            return Ok(previous);
+        }
 
         let network_changed = candidate.network != previous.network;
         let venues_changed = candidate.venues != previous.venues;

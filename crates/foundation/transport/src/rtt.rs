@@ -9,6 +9,8 @@ pub struct RttFilter {
     last_sample_at: Option<Instant>,
 }
 
+const _: () = assert!(std::mem::size_of::<RttFilter>() <= 56);
+
 impl Default for RttFilter {
     fn default() -> Self {
         Self::new()
@@ -181,7 +183,7 @@ pub struct WsRttUpdate {
 struct InflightPing {
     token: [u8; 8],
     sent_at: Instant,
-    deadline: Instant,
+    deadline: Option<Instant>,
     saw_other_frame: bool,
 }
 
@@ -213,7 +215,7 @@ impl WsRttProber {
             inflight: None,
             fallback_inflight: false,
             consecutive_active_timeouts: 0,
-            next_probe_at: Some(now + config.initial_delay),
+            next_probe_at: now.checked_add(config.initial_delay),
             prev_published_rtt: None,
         }
     }
@@ -227,11 +229,14 @@ impl WsRttProber {
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        let probe_deadline = self.inflight.map(|p| p.deadline).or(self.next_probe_at);
+        let probe_deadline = self
+            .inflight
+            .and_then(|p| p.deadline)
+            .or(self.next_probe_at);
         let stale_deadline = if self.prev_published_rtt.is_some() {
             self.filter
                 .last_sample_at()
-                .map(|t| t + self.config.stale_after)
+                .and_then(|t| t.checked_add(self.config.stale_after))
         } else {
             None
         };
@@ -252,24 +257,25 @@ impl WsRttProber {
         self.inflight = Some(InflightPing {
             token,
             sent_at,
-            deadline: sent_at + self.config.pong_timeout,
+            deadline: sent_at.checked_add(self.config.pong_timeout),
             saw_other_frame: false,
         });
         self.next_probe_at = None;
     }
 
+    pub fn on_ping_send_failed(&mut self, now: Instant) {
+        if self.inflight.is_none() && self.next_probe_at.is_none() && !self.fallback_inflight {
+            let delay = self.jittered(self.config.probe_interval);
+            self.next_probe_at = now.checked_add(delay);
+        }
+    }
+
     pub fn on_pong(&mut self, payload: &[u8], now: Instant) -> WsRttUpdate {
         let Some(inflight) = self.inflight else {
-            return WsRttUpdate {
-                rtt_ms: self.prev_published_rtt,
-                changed: false,
-            };
+            return self.check_stale(now);
         };
         if payload.len() != 8 || payload != inflight.token {
-            return WsRttUpdate {
-                rtt_ms: self.prev_published_rtt,
-                changed: false,
-            };
+            return self.check_stale(now);
         }
 
         self.inflight = None;
@@ -280,7 +286,7 @@ impl WsRttProber {
             .unwrap_or(u32::MAX);
         let next_rtt = Some(self.filter.push(sample_ms, now));
         let delay = self.jittered(self.config.probe_interval);
-        self.next_probe_at = Some(now + delay);
+        self.next_probe_at = now.checked_add(delay);
 
         let changed = self.prev_published_rtt != next_rtt;
         self.prev_published_rtt = next_rtt;
@@ -294,7 +300,10 @@ impl WsRttProber {
         let update = self.check_stale(now);
 
         if let Some(inflight) = self.inflight {
-            if now < inflight.deadline {
+            let Some(deadline) = inflight.deadline else {
+                return (WsRttAction::None, update);
+            };
+            if now < deadline {
                 return (WsRttAction::None, update);
             }
             self.inflight = None;
@@ -336,10 +345,13 @@ impl WsRttProber {
     }
 
     pub fn on_fallback_rtt(&mut self, sample_ms: u32, now: Instant) -> WsRttUpdate {
+        if !self.fallback_inflight {
+            return self.check_stale(now);
+        }
         self.fallback_inflight = false;
         let next_rtt = Some(self.filter.push(sample_ms, now));
         let delay = self.jittered(self.config.fallback_interval);
-        self.next_probe_at = Some(now + delay);
+        self.next_probe_at = now.checked_add(delay);
 
         let changed = self.prev_published_rtt != next_rtt;
         self.prev_published_rtt = next_rtt;
@@ -350,9 +362,12 @@ impl WsRttProber {
     }
 
     pub fn on_fallback_failed(&mut self, now: Instant) -> WsRttUpdate {
+        if !self.fallback_inflight {
+            return self.check_stale(now);
+        }
         self.fallback_inflight = false;
         let delay = self.jittered(self.config.fallback_interval);
-        self.next_probe_at = Some(now + delay);
+        self.next_probe_at = now.checked_add(delay);
         self.check_stale(now)
     }
 
@@ -365,7 +380,7 @@ impl WsRttProber {
         self.prev_published_rtt = None;
         self.conn_tag = self.conn_tag.wrapping_add(1);
         self.seq = 1;
-        self.next_probe_at = Some(now + self.config.initial_delay);
+        self.next_probe_at = now.checked_add(self.config.initial_delay);
     }
 
     fn check_stale(&mut self, now: Instant) -> WsRttUpdate {
@@ -401,15 +416,24 @@ impl WsRttProber {
 
     fn jittered(&mut self, base: Duration) -> Duration {
         let pct = u128::from(self.config.jitter_pct.min(50));
-        if pct == 0 {
+        if pct == 0 || base.is_zero() {
             return base;
         }
-        let base_ms = base.as_millis();
-        let min_ms = base_ms * (100 - pct) / 100;
-        let max_ms = base_ms * (100 + pct) / 100;
-        let span = max_ms - min_ms + 1;
+        let base_us = base.as_micros();
+        if base_us > 0 {
+            let min_us = base_us.saturating_mul(100 - pct) / 100;
+            let max_us = base_us.saturating_mul(100 + pct) / 100;
+            let span = max_us.saturating_sub(min_us).saturating_add(1);
+            let offset = u128::from(self.next_u64()) % span;
+            let us = u64::try_from(min_us.saturating_add(offset)).unwrap_or(u64::MAX);
+            return Duration::from_micros(us);
+        }
+        let base_ns = base.as_nanos();
+        let min_ns = base_ns.saturating_mul(100 - pct) / 100;
+        let max_ns = base_ns.saturating_mul(100 + pct) / 100;
+        let span = max_ns.saturating_sub(min_ns).saturating_add(1);
         let offset = u128::from(self.next_u64()) % span;
-        let ms = u64::try_from(min_ms + offset).unwrap_or(u64::MAX);
-        Duration::from_millis(ms)
+        let ns = u64::try_from(min_ns.saturating_add(offset)).unwrap_or(u64::MAX);
+        Duration::from_nanos(ns)
     }
 }

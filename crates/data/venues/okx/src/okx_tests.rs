@@ -1,12 +1,14 @@
 use std::{
+    borrow::Cow,
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use config::{
     hub::VenuesSnapshot,
@@ -37,7 +39,6 @@ use market_runtime::{
     hub::MarketHub,
     ws_pool::{KeepaliveSpec, ReconnectPolicy, WsConnectionPool},
 };
-use parking_lot::RwLock;
 use proptest::prelude::*;
 use smol_str::SmolStr;
 use tokio::{
@@ -49,37 +50,40 @@ use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
-    ws::WsMessage,
+    ws::{Utf8Bytes, WsMessage},
 };
 use url::Url;
 use yawc::frame::{Frame, OpCode};
 
 use crate::{
-    adapter::OkxAdapter,
+    adapter::{OkxAdapter, build_candles_url, decode_candles_for_scope},
     dto::{
-        OkxFundingRateDto, OkxInstrumentDto, OkxLiquidationDetailDto, OkxLiquidationDto,
-        OkxMarkPriceDto, OkxPublicOpenInterestDto, OkxRestBookDto, OkxTickerDto, OkxTradeDto,
-        OkxWsBookDto,
+        OkxBookAction, OkxBookLevels, OkxFundingRateDto, OkxInstrumentDto, OkxLiquidationDetailDto,
+        OkxLiquidationDto, OkxMarkPriceDto, OkxOpenInterestWire, OkxPublicOpenInterestDto,
+        OkxRatioWire, OkxRestBookWire, OkxSpotCandleWire, OkxSwapCandleWire, OkxTakerVolumeWire,
+        OkxTickerDto, OkxTradeWire, OkxWsBookWire, StrUnixMillis,
     },
     endpoints::{
         CatalogIndex, OKX_EU_HTTP, OKX_EU_WS, OKX_GLOBAL_HTTP, OKX_GLOBAL_WS,
-        OKX_ORDER_BOOK_MAX_DEPTH, OKX_ROUTE_KEY, OKX_US_AU_HTTP, OKX_US_AU_WS, OkxEndpoints,
-        OkxScope, okx_bar, okx_heartbeat, okx_stats_period, parse_scope, require_swap_scope,
-        resolve_listing_inst_id, resolve_swap_inst_id, scope_capabilities, validate_adjustment,
-        validate_depth,
+        OKX_HEARTBEAT_RESPONSE_TIMEOUT, OKX_ORDER_BOOK_MAX_DEPTH, OKX_ROUTE_KEY, OKX_US_AU_HTTP,
+        OKX_US_AU_WS, OkxEndpoints, OkxScope, okx_bar, okx_heartbeat, okx_stats_period,
+        parse_scope, require_swap_scope, resolve_listing_inst_id, resolve_swap_inst_id,
+        scope_capabilities, validate_adjustment, validate_depth,
     },
     http::{
-        decode_okx_envelope, fetch_okx_body, map_okx_code, map_transport_error, validate_okx_http,
+        OkxRateLimits, decode_okx_response, fetch_okx_body_with_profile, map_okx_code,
+        map_transport_error, parse_http_date_millis, standard_http_profile, validate_okx_http,
     },
     parse::{
-        compute_funding_interval_hours, parse_book_levels, parse_candle, parse_funding_rate,
-        parse_instrument, parse_liquidation, parse_mark_price, parse_open_interest_row,
-        parse_perp_snapshot, parse_public_open_interest, parse_ratio_row, parse_rest_book,
-        parse_taker_volume_row, parse_ticker, parse_trade, parse_ws_book,
+        compute_funding_interval_hours, ensure_ascending_by_key, parse_candle_slice,
+        parse_funding_rate, parse_instrument, parse_liquidation, parse_mark_price,
+        parse_perp_snapshot, parse_public_open_interest, parse_rest_book, parse_ticker,
+        parse_ws_book,
     },
     ws::{
-        BookPumpConfig, BookStep, OkxBookTracker, OkxTextAction, OkxWsFilter, OkxWsTarget,
-        classify_ws_text, connect_ws, drive_book_stream, drive_text_stream, subscribe_session,
+        BookPumpConfig, BookStep, OkxBookTracker, OkxWsDecode, OkxWsFilter, OkxWsTarget,
+        TextFrameControl, connect_ws, decode_okx_ws_push, drive_book_stream, drive_text_stream,
+        okx_ws_matches_filter, subscribe_session,
     },
 };
 
@@ -144,41 +148,45 @@ fn s(val: &str) -> SmolStr {
     SmolStr::new(val)
 }
 
+fn c(val: &'static str) -> Cow<'static, str> {
+    Cow::Borrowed(val)
+}
+
 fn d(val: &str) -> Decimal {
     Decimal::from_str_exact(val).unwrap()
 }
 
-fn base_spot_instrument() -> OkxInstrumentDto {
+fn base_spot_instrument() -> OkxInstrumentDto<'static> {
     OkxInstrumentDto {
-        inst_id: s("BTC-USDT"),
-        base_ccy: s("BTC"),
-        quote_ccy: s("USDT"),
-        settle_ccy: s(""),
-        tick_sz: s("0.1"),
-        lot_sz: s("0.0001"),
-        ct_val: s(""),
-        ct_mult: s(""),
-        ct_type: s(""),
-        uly: s(""),
-        inst_family: s(""),
-        state: s("live"),
+        inst_id: c("BTC-USDT"),
+        base_ccy: c("BTC"),
+        quote_ccy: c("USDT"),
+        settle_ccy: c(""),
+        tick_sz: c("0.1"),
+        lot_sz: c("0.0001"),
+        ct_val: c(""),
+        ct_mult: c(""),
+        ct_type: c(""),
+        uly: c(""),
+        inst_family: c(""),
+        state: c("live"),
     }
 }
 
-fn base_swap_instrument() -> OkxInstrumentDto {
+fn base_swap_instrument() -> OkxInstrumentDto<'static> {
     OkxInstrumentDto {
-        inst_id: s("BTC-USDT-SWAP"),
-        base_ccy: s(""),
-        quote_ccy: s(""),
-        settle_ccy: s("USDT"),
-        tick_sz: s("0.1"),
-        lot_sz: s("0.01"),
-        ct_val: s("0.01"),
-        ct_mult: s("1"),
-        ct_type: s("linear"),
-        uly: s("BTC-USDT"),
-        inst_family: s("BTC-USDT"),
-        state: s("live"),
+        inst_id: c("BTC-USDT-SWAP"),
+        base_ccy: c(""),
+        quote_ccy: c(""),
+        settle_ccy: c("USDT"),
+        tick_sz: c("0.1"),
+        lot_sz: c("0.01"),
+        ct_val: c("0.01"),
+        ct_mult: c("1"),
+        ct_type: c("linear"),
+        uly: c("BTC-USDT"),
+        inst_family: c("BTC-USDT"),
+        state: c("live"),
     }
 }
 
@@ -215,7 +223,7 @@ async fn spawn_okx_http_server(
                                         StatusCode::OK,
                                         r#"{"code":"0","msg":"","data":[
                                             {"instId":"BTC-USDT","baseCcy":"BTC","quoteCcy":"USDT","settleCcy":"","tickSz":"0.1","lotSz":"0.0001","state":"live"},
-                                            {"instId":"DEAD-USDT","baseCcy":"DEAD","quoteCcy":"USDT","tickSz":"0.1","lotSz":"0.0001","state":"suspend"}
+                                            {"instId":"TEST-USDT","baseCcy":"TEST","quoteCcy":"USDT","tickSz":"0.1","lotSz":"0.0001","state":"test"}
                                         ]}"#,
                                     ),
                                     "/api/v5/public/instruments" if query.contains("instType=SWAP") => (
@@ -223,7 +231,7 @@ async fn spawn_okx_http_server(
                                         r#"{"code":"0","msg":"","data":[
                                             {"instId":"BTC-USDT-SWAP","settleCcy":"USDT","tickSz":"0.1","lotSz":"0.01","ctVal":"0.01","ctMult":"1","ctType":"linear","uly":"BTC-USDT","instFamily":"BTC-USDT","state":"live"},
                                             {"instId":"BTC-USD-SWAP","settleCcy":"BTC","tickSz":"0.1","lotSz":"1","ctVal":"100","ctMult":"1","ctType":"inverse","uly":"BTC-USD","instFamily":"","state":"live"},
-                                            {"instId":"BAD-SWAP","settleCcy":"USDT","tickSz":"0.1","lotSz":"1","ctVal":"1","ctMult":"2","ctType":"linear","uly":"BAD-USDT","instFamily":"BAD-USDT","state":"live"}
+                                            {"instId":"BAD-SWAP","settleCcy":"USDT","tickSz":"0.1","lotSz":"1","ctVal":"1","ctMult":"1","ctType":"quanto","uly":"BAD-USDT","instFamily":"BAD-USDT","state":"live"}
                                         ]}"#,
                                     ),
                                     "/api/v5/market/candles" => {
@@ -642,10 +650,10 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
     assert!(require_swap_scope(&swap, CapabilityId::ForceOrder).is_ok());
     assert_eq!(
         require_swap_scope(&spot, CapabilityId::ForceOrder),
-        Err(MarketError::UnsupportedCapability {
-            route: spot.clone(),
-            capability: CapabilityId::ForceOrder,
-        })
+        Err(MarketError::unsupported_capability(
+            spot.clone(),
+            CapabilityId::ForceOrder,
+        ))
     );
     assert!(require_swap_scope(&wrong_venue, CapabilityId::ForceOrder).is_err());
 
@@ -721,7 +729,12 @@ async fn endpoints_regions_routes_timeframes_and_validators() {
     let hb: KeepaliveSpec = okx_heartbeat();
     assert_eq!(hb.interval, Duration::from_secs(20));
     assert!(!hb.send_while_active);
-    assert_eq!(hb.payload, WsMessage::Text(SmolStr::new_static("ping")));
+    assert_eq!(hb.payload, WsMessage::Text(Utf8Bytes::from_static("ping")));
+    assert_eq!(
+        hb.expect_response,
+        Some(WsMessage::Text(Utf8Bytes::from_static("pong")))
+    );
+    assert_eq!(hb.response_timeout, Some(OKX_HEARTBEAT_RESPONSE_TIMEOUT));
 }
 
 #[test]
@@ -730,13 +743,21 @@ fn symbol_resolution_and_catalog_index() {
     let swap = swap_route();
     let wrong_venue = VenueRoute::new_static(VenueId::Binance, OKX_SPOT);
 
-    let empty_catalog = RwLock::new(CatalogIndex::default());
+    let empty_catalog = ArcSwap::from_pointee(CatalogIndex::default());
     assert!(
         resolve_listing_inst_id(&empty_catalog, &spot_listing("BTC/USDT"))
             .is_ok_and(|(sc, id)| matches!(sc, OkxScope::Spot) && id == "BTC-USDT")
     );
     assert!(
+        resolve_listing_inst_id(&empty_catalog, &spot_listing("btc/usdt"))
+            .is_ok_and(|(sc, id)| matches!(sc, OkxScope::Spot) && id == "BTC-USDT")
+    );
+    assert!(
         resolve_listing_inst_id(&empty_catalog, &swap_listing("BTC/USDT:USDT"))
+            .is_ok_and(|(sc, id)| matches!(sc, OkxScope::Swap) && id == "BTC-USDT-SWAP")
+    );
+    assert!(
+        resolve_listing_inst_id(&empty_catalog, &swap_listing("btc/usdt:usdt"))
             .is_ok_and(|(sc, id)| matches!(sc, OkxScope::Swap) && id == "BTC-USDT-SWAP")
     );
     assert!(
@@ -796,21 +817,22 @@ fn symbol_resolution_and_catalog_index() {
         .is_err()
     );
 
-    let spot_info = parse_instrument(OkxScope::Spot, &spot, base_spot_instrument()).unwrap();
-    let swap_info = parse_instrument(OkxScope::Swap, &swap, base_swap_instrument()).unwrap();
-    let populated_catalog = RwLock::new(CatalogIndex::from_listings(&[spot_info, swap_info]));
+    let spot_info = parse_instrument(OkxScope::Spot, &spot, &base_spot_instrument()).unwrap();
+    let swap_info = parse_instrument(OkxScope::Swap, &swap, &base_swap_instrument()).unwrap();
+    let populated_catalog =
+        ArcSwap::from_pointee(CatalogIndex::from_listings(&[spot_info, swap_info]));
     assert_eq!(
-        populated_catalog.read().resolve_listing(&spot, "BTC-USDT"),
+        populated_catalog.load().resolve_listing(&spot, "BTC-USDT"),
         Some(spot_listing("BTC/USDT"))
     );
     assert_eq!(
         populated_catalog
-            .read()
+            .load()
             .resolve_listing(&swap, "BTC-USDT-SWAP"),
         Some(swap_listing("BTC/USDT:USDT"))
     );
     assert_eq!(
-        populated_catalog.read().resolve_listing(&spot, "UNKNOWN"),
+        populated_catalog.load().resolve_listing(&spot, "UNKNOWN"),
         None
     );
     assert!(
@@ -882,13 +904,37 @@ fn http_envelope_and_error_mapping() {
     );
     assert!(validate_okx_http(StatusCode::OK, br#"{"code":"0","data":["ok"]}"#).is_ok());
     assert!(matches!(
-        decode_okx_envelope::<SmolStr>(br#"{"code":"0","data":"not-array"}"#),
+        decode_okx_response::<SmolStr>(br#"{"code":"0","data":"not-array"}"#),
         Err(MarketError::Protocol { .. })
     ));
     assert_eq!(
-        decode_okx_envelope::<SmolStr>(br#"{"code":"0","data":["ok"]}"#).unwrap(),
+        decode_okx_response::<SmolStr>(br#"{"code":"0","data":["ok"]}"#).unwrap(),
         vec![s("ok")]
     );
+    assert_eq!(
+        decode_okx_response::<SmolStr>(br#"{"data":["ok"],"code":"0"}"#).unwrap(),
+        vec![s("ok")]
+    );
+    assert!(matches!(
+        decode_okx_response::<SmolStr>(br#"{"data":"bad","code":"0"}"#),
+        Err(MarketError::Protocol { .. })
+    ));
+    assert_eq!(
+        decode_okx_response::<SmolStr>(br#"{"code":"50040","msg":"busy","data":"skip"}"#),
+        Err(MarketError::RateLimited)
+    );
+    assert!(matches!(
+        decode_okx_response::<SmolStr>(br#"{"msg":"missing code"}"#),
+        Err(MarketError::Protocol { .. })
+    ));
+    assert_eq!(
+        decode_okx_response::<SmolStr>(br#"{"code":"0"}"#).unwrap(),
+        Vec::<SmolStr>::new()
+    );
+    assert!(matches!(
+        decode_okx_response::<SmolStr>(br#"{"code":"0","data":[]} trailing"#),
+        Err(MarketError::Protocol { .. })
+    ));
     for retryable_code in ["50001", "50004", "50005", "50013", "50026"] {
         assert!(matches!(
             map_okx_code(retryable_code, "temporary"),
@@ -899,15 +945,25 @@ fn http_envelope_and_error_mapping() {
         ));
     }
     assert_eq!(
+        map_okx_code("50040", "too frequent"),
+        MarketError::RateLimited
+    );
+    assert_eq!(
         map_okx_code("51000", ""),
-        MarketError::Protocol {
+        MarketError::InvalidRequest {
             reason: SmolStr::new_static("okx error 51000"),
         }
     );
     assert_eq!(
         map_okx_code("51000", "bad param"),
-        MarketError::Protocol {
+        MarketError::InvalidRequest {
             reason: SmolStr::new_static("okx error 51000: bad param"),
+        }
+    );
+    assert_eq!(
+        map_okx_code("60099", "unexpected"),
+        MarketError::Protocol {
+            reason: SmolStr::new_static("okx error 60099: unexpected"),
         }
     );
 
@@ -941,7 +997,7 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     let spot = spot_route();
     let swap = swap_route();
 
-    let live_spot = parse_instrument(OkxScope::Spot, &spot, base_spot_instrument()).unwrap();
+    let live_spot = parse_instrument(OkxScope::Spot, &spot, &base_spot_instrument()).unwrap();
     assert_eq!(live_spot.kind(), InstrumentKind::Spot);
     assert_eq!(live_spot.status, ListingStatus::Trading);
     assert_eq!(live_spot.settle(), None);
@@ -952,31 +1008,49 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     assert_eq!(live_spot.quantity_kind, QuantityKind::BaseUnits);
     assert_eq!(live_spot.contract_size, None);
 
-    let mut bad = base_spot_instrument();
-    bad.state = s("suspend");
-    assert!(parse_instrument(OkxScope::Spot, &spot, bad).is_none());
+    let mut halted = base_spot_instrument();
+    halted.state = c("suspend");
+    assert_eq!(
+        parse_instrument(OkxScope::Spot, &spot, &halted)
+            .unwrap()
+            .status,
+        ListingStatus::Halted
+    );
+
+    let mut preopen = base_spot_instrument();
+    preopen.state = c("preopen");
+    assert_eq!(
+        parse_instrument(OkxScope::Spot, &spot, &preopen)
+            .unwrap()
+            .status,
+        ListingStatus::Scheduled
+    );
 
     let mut bad = base_spot_instrument();
-    bad.inst_id = s("");
-    assert!(parse_instrument(OkxScope::Spot, &spot, bad).is_none());
+    bad.state = c("test");
+    assert!(parse_instrument(OkxScope::Spot, &spot, &bad).is_none());
 
     let mut bad = base_spot_instrument();
-    bad.tick_sz = s("0");
-    assert!(parse_instrument(OkxScope::Spot, &spot, bad).is_none());
+    bad.inst_id = c("");
+    assert!(parse_instrument(OkxScope::Spot, &spot, &bad).is_none());
 
     let mut bad = base_spot_instrument();
-    bad.lot_sz = s("-1");
-    assert!(parse_instrument(OkxScope::Spot, &spot, bad).is_none());
+    bad.tick_sz = c("0");
+    assert!(parse_instrument(OkxScope::Spot, &spot, &bad).is_none());
 
     let mut bad = base_spot_instrument();
-    bad.base_ccy = s("");
-    assert!(parse_instrument(OkxScope::Spot, &spot, bad).is_none());
+    bad.lot_sz = c("-1");
+    assert!(parse_instrument(OkxScope::Spot, &spot, &bad).is_none());
 
     let mut bad = base_spot_instrument();
-    bad.quote_ccy = s("");
-    assert!(parse_instrument(OkxScope::Spot, &spot, bad).is_none());
+    bad.base_ccy = c("");
+    assert!(parse_instrument(OkxScope::Spot, &spot, &bad).is_none());
 
-    let live_swap = parse_instrument(OkxScope::Swap, &swap, base_swap_instrument()).unwrap();
+    let mut bad = base_spot_instrument();
+    bad.quote_ccy = c("");
+    assert!(parse_instrument(OkxScope::Spot, &spot, &bad).is_none());
+
+    let live_swap = parse_instrument(OkxScope::Swap, &swap, &base_swap_instrument()).unwrap();
     assert_eq!(live_swap.kind(), InstrumentKind::Perpetual);
     assert_eq!(live_swap.settle(), Some("USDT"));
     assert_eq!(live_swap.description, None);
@@ -986,13 +1060,19 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     assert_eq!(live_swap.contract_size, Some(d("0.01")));
     assert_eq!(live_swap.quantity_kind, QuantityKind::Contracts);
 
+    let mut mult_swap = base_swap_instrument();
+    mult_swap.ct_val = c("0.5");
+    mult_swap.ct_mult = c("4");
+    let mult_parsed = parse_instrument(OkxScope::Swap, &swap, &mult_swap).unwrap();
+    assert_eq!(mult_parsed.contract_size, Some(d("2.0")));
+
     let mut inv_swap = base_swap_instrument();
-    inv_swap.inst_id = s("BTC-USD-SWAP");
-    inv_swap.settle_ccy = s("BTC");
-    inv_swap.ct_type = s("inverse");
-    inv_swap.inst_family = s("");
-    inv_swap.uly = s("BTC-USD");
-    let inv_parsed = parse_instrument(OkxScope::Swap, &swap, inv_swap).unwrap();
+    inv_swap.inst_id = c("BTC-USD-SWAP");
+    inv_swap.settle_ccy = c("BTC");
+    inv_swap.ct_type = c("inverse");
+    inv_swap.inst_family = c("");
+    inv_swap.uly = c("BTC-USD");
+    let inv_parsed = parse_instrument(OkxScope::Swap, &swap, &inv_swap).unwrap();
     assert_eq!(inv_parsed.base(), "BTC");
     assert_eq!(inv_parsed.quote(), "USD");
     assert_eq!(inv_parsed.settle(), Some("BTC"));
@@ -1000,351 +1080,240 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     assert_eq!(inv_parsed.unified_symbol(), "BTC/USD:BTC");
 
     let mut bad = base_swap_instrument();
-    bad.ct_type = s("quanto");
-    assert!(parse_instrument(OkxScope::Swap, &swap, bad).is_none());
+    bad.ct_type = c("quanto");
+    assert!(parse_instrument(OkxScope::Swap, &swap, &bad).is_none());
 
     let mut bad = base_swap_instrument();
-    bad.ct_mult = s("2");
-    assert!(parse_instrument(OkxScope::Swap, &swap, bad).is_none());
+    bad.ct_mult = c("0");
+    assert!(parse_instrument(OkxScope::Swap, &swap, &bad).is_none());
 
     let mut bad = base_swap_instrument();
-    bad.settle_ccy = s("");
-    assert!(parse_instrument(OkxScope::Swap, &swap, bad).is_none());
+    bad.settle_ccy = c("");
+    assert!(parse_instrument(OkxScope::Swap, &swap, &bad).is_none());
 
     let mut bad = base_swap_instrument();
-    bad.ct_val = s("0");
-    assert!(parse_instrument(OkxScope::Swap, &swap, bad).is_none());
+    bad.ct_val = c("0");
+    assert!(parse_instrument(OkxScope::Swap, &swap, &bad).is_none());
 
     let mut bad = base_swap_instrument();
-    bad.inst_family = s("BTCUSDT");
-    assert!(parse_instrument(OkxScope::Swap, &swap, bad).is_none());
+    bad.inst_family = c("BTCUSDT");
+    assert!(parse_instrument(OkxScope::Swap, &swap, &bad).is_none());
 
     let mut bad = base_swap_instrument();
-    bad.inst_family = s("-USDT");
-    assert!(parse_instrument(OkxScope::Swap, &swap, bad).is_none());
+    bad.inst_family = c("-USDT");
+    assert!(parse_instrument(OkxScope::Swap, &swap, &bad).is_none());
 
     let mut bad = base_swap_instrument();
-    bad.inst_family = s("BTC-");
-    assert!(parse_instrument(OkxScope::Swap, &swap, bad).is_none());
+    bad.inst_family = c("BTC-");
+    assert!(parse_instrument(OkxScope::Swap, &swap, &bad).is_none());
 
-    let c1 = parse_candle(&[
-        s("1700000000000"),
-        s("100"),
-        s("105"),
-        s("99"),
-        s("102"),
-        s("12.5"),
-        s("1250"),
-        s("1260"),
-        s("1"),
-    ])
+    let c1 = parse_candle_slice(
+        OkxScope::Spot,
+        &[
+            "1700000000000",
+            "100",
+            "105",
+            "99",
+            "102",
+            "12.5",
+            "1250",
+            "1260",
+            "1",
+        ],
+    )
     .unwrap();
     assert_eq!(c1.quote_volume, d("1260"));
     assert!(c1.is_closed);
 
-    let c2 = parse_candle(&[
-        s("1700000060000"),
-        s("102"),
-        s("104"),
-        s("101"),
-        s("103"),
-        s("5"),
-        s("515"),
-        s(""),
-        s("0"),
-    ])
+    let c2 = parse_candle_slice(
+        OkxScope::Spot,
+        &[
+            "1700000060000",
+            "102",
+            "104",
+            "101",
+            "103",
+            "5",
+            "515",
+            "",
+            "0",
+        ],
+    )
     .unwrap();
     assert_eq!(c2.quote_volume, d("515"));
     assert!(!c2.is_closed);
 
+    let c_swap_empty_qv = parse_candle_slice(
+        OkxScope::Swap,
+        &[
+            "1700000060000",
+            "100",
+            "105",
+            "99",
+            "103",
+            "500",
+            "5",
+            "",
+            "1",
+        ],
+    )
+    .unwrap();
+    assert_eq!(c_swap_empty_qv.quote_volume, d("515"));
+
+    let c_swap_wire: OkxSwapCandleWire = serde_json::from_str(
+        r#"["1700000060000","100","105","99","103","500","5","","1","extra_col"]"#,
+    )
+    .unwrap();
+    assert_eq!(c_swap_wire.0.quote_volume, d("515"));
+    assert!(c_swap_wire.0.is_closed);
+
+    assert!(parse_candle_slice(OkxScope::Spot, &["1700000000000"]).is_err());
     for bad_row in [
-        [
-            s("-5"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s(""),
-            s("1"),
-        ],
-        [
-            s("1700000000000"),
-            s("0"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s(""),
-            s("1"),
-        ],
-        [
-            s("1700000000000"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("-1"),
-            s("1"),
-            s(""),
-            s("1"),
-        ],
-        [
-            s("1700000000000"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("-5"),
-            s("1"),
-        ],
-        [
-            s("1700000000000"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("-1"),
-            s(""),
-            s("1"),
-        ],
-        [
-            s("1700000000000"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s("1"),
-            s(""),
-            s("2"),
-        ],
+        ["-5", "1", "1", "1", "1", "1", "1", "", "1"],
+        ["1700000000000", "0", "1", "1", "1", "1", "1", "", "1"],
+        ["1700000000000", "1", "1", "1", "1", "-1", "1", "", "1"],
+        ["1700000000000", "1", "1", "1", "1", "1", "1", "-5", "1"],
+        ["1700000000000", "1", "1", "1", "1", "1", "-1", "", "1"],
+        ["1700000000000", "1", "1", "1", "1", "1", "1", "", "2"],
     ] {
-        assert!(parse_candle(&bad_row).is_err());
+        assert!(parse_candle_slice(OkxScope::Spot, &bad_row).is_err());
     }
 
-    assert_eq!(
-        parse_book_levels(&[[s("100"), s("0"), s("0"), s("0")]])
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(parse_book_levels(&[[s("0"), s("1"), s("0"), s("1")]]).is_err());
-    assert!(parse_book_levels(&[[s("100"), s("-1"), s("0"), s("1")]]).is_err());
+    let lvls: OkxBookLevels =
+        serde_json::from_str(r#"[["100","0","0","0","future_col"]]"#).unwrap();
+    assert_eq!(lvls.0.len(), 1);
+    assert!(serde_json::from_str::<OkxBookLevels>(r#"[["0","1","0","1"]]"#).is_err());
+    assert!(serde_json::from_str::<OkxBookLevels>(r#"[["100","-1","0","1"]]"#).is_err());
+    assert!(serde_json::from_str::<OkxBookLevels>(r#"[[]]"#).is_err());
 
-    let rest_book = OkxRestBookDto {
-        seq_id: 10,
-        ts: s("1700000000000"),
-        bids: vec![[s("100"), s("2"), s("0"), s("1")]],
-        asks: vec![[s("101"), s("3"), s("0"), s("1")]],
-    };
+    let rest_book: OkxRestBookWire = serde_json::from_str(
+        r#"{"seqId":10,"ts":"1700000000000","bids":[["100","2","0","1"]],"asks":[["101","3","0","1"]]}"#,
+    )
+    .unwrap();
     assert_eq!(
-        parse_rest_book(spot_listing("BTC/USDT"), &rest_book)
-            .unwrap()
-            .sequence,
+        parse_rest_book(spot_listing("BTC/USDT"), rest_book).sequence,
         10
     );
     assert!(
-        parse_rest_book(
-            spot_listing("BTC/USDT"),
-            &OkxRestBookDto {
-                seq_id: 1,
-                ts: s("bad"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            }
+        serde_json::from_str::<OkxRestBookWire>(r#"{"seqId":1,"ts":"bad","bids":[],"asks":[]}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<OkxRestBookWire>(
+            r#"{"seqId":1,"ts":"1000","bids":[["bad","1","0","1"]],"asks":[]}"#
         )
         .is_err()
     );
     assert!(
-        parse_rest_book(
-            spot_listing("BTC/USDT"),
-            &OkxRestBookDto {
-                seq_id: 1,
-                ts: s("1000"),
-                bids: vec![[s("bad"), s("1"), s("0"), s("1")]],
-                asks: Vec::new(),
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        parse_rest_book(
-            spot_listing("BTC/USDT"),
-            &OkxRestBookDto {
-                seq_id: 1,
-                ts: s("1000"),
-                bids: Vec::new(),
-                asks: vec![[s("bad"), s("1"), s("0"), s("1")]],
-            }
+        serde_json::from_str::<OkxRestBookWire>(
+            r#"{"seqId":1,"ts":"1000","bids":[],"asks":[["bad","1","0","1"]]}"#
         )
         .is_err()
     );
 
-    let ws_book = OkxWsBookDto {
-        seq_id: 11,
-        prev_seq_id: Some(-1),
-        ts: s("1700000000000"),
-        bids: vec![[s("100"), s("1"), s("0"), s("1")]],
-        asks: vec![[s("101"), s("1"), s("0"), s("1")]],
-    };
-    let parsed_ws_book = parse_ws_book(spot_listing("BTC/USDT"), true, &ws_book).unwrap();
+    let ws_book: OkxWsBookWire = serde_json::from_str(
+        r#"{"seqId":11,"prevSeqId":-1,"ts":"1700000000000","bids":[["100","1","0","1"]],"asks":[["101","1","0","1"]]}"#,
+    )
+    .unwrap();
+    let parsed_ws_book = parse_ws_book(spot_listing("BTC/USDT"), true, ws_book);
     assert_eq!(parsed_ws_book.previous_sequence, None);
     assert!(
-        parse_ws_book(
-            spot_listing("BTC/USDT"),
-            false,
-            &OkxWsBookDto {
-                seq_id: 1,
-                prev_seq_id: Some(0),
-                ts: s("bad"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        parse_ws_book(
-            spot_listing("BTC/USDT"),
-            false,
-            &OkxWsBookDto {
-                seq_id: 1,
-                prev_seq_id: Some(0),
-                ts: s("1000"),
-                bids: vec![[s("bad"), s("1"), s("0"), s("1")]],
-                asks: Vec::new(),
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        parse_ws_book(
-            spot_listing("BTC/USDT"),
-            false,
-            &OkxWsBookDto {
-                seq_id: 1,
-                prev_seq_id: Some(0),
-                ts: s("1000"),
-                bids: Vec::new(),
-                asks: vec![[s("bad"), s("1"), s("0"), s("1")]],
-            }
+        serde_json::from_str::<OkxWsBookWire>(
+            r#"{"seqId":1,"prevSeqId":0,"ts":"bad","bids":[],"asks":[]}"#
         )
         .is_err()
     );
 
-    let t_buy = parse_trade(&OkxTradeDto {
-        trade_id: s("1"),
-        ts: s("1700000000000"),
-        px: s("100"),
-        sz: s("0.5"),
-        side: s("buy"),
-    })
-    .unwrap();
+    let t_buy = serde_json::from_str::<OkxTradeWire>(
+        r#"{"tradeId":"1","ts":"1700000000000","px":"100","sz":"0.5","side":"buy"}"#,
+    )
+    .unwrap()
+    .into_market_trade();
     assert_eq!(t_buy.side, TradeSide::Buy);
-    let t_sell = parse_trade(&OkxTradeDto {
-        trade_id: s("2"),
-        ts: s("1700000001000"),
-        px: s("100"),
-        sz: s("0.5"),
-        side: s("sell"),
-    })
-    .unwrap();
+    let t_sell = serde_json::from_str::<OkxTradeWire>(
+        r#"{"tradeId":"2","ts":"1700000001000","px":"100","sz":"0.5","side":"sell"}"#,
+    )
+    .unwrap()
+    .into_market_trade();
     assert_eq!(t_sell.side, TradeSide::Sell);
-    for bad_trade in [
-        OkxTradeDto {
-            trade_id: s("abc"),
-            ts: s("1000"),
-            px: s("1"),
-            sz: s("1"),
-            side: s("buy"),
-        },
-        OkxTradeDto {
-            trade_id: s("1"),
-            ts: s("bad"),
-            px: s("1"),
-            sz: s("1"),
-            side: s("buy"),
-        },
-        OkxTradeDto {
-            trade_id: s("1"),
-            ts: s("1000"),
-            px: s("1"),
-            sz: s("1"),
-            side: s("other"),
-        },
-        OkxTradeDto {
-            trade_id: s("1"),
-            ts: s("1000"),
-            px: s("0"),
-            sz: s("1"),
-            side: s("buy"),
-        },
-        OkxTradeDto {
-            trade_id: s("1"),
-            ts: s("1000"),
-            px: s("1"),
-            sz: s("0"),
-            side: s("buy"),
-        },
+    for bad_trade_json in [
+        r#"{"tradeId":"abc","ts":"1000","px":"1","sz":"1","side":"buy"}"#,
+        r#"{"tradeId":"1","ts":"bad","px":"1","sz":"1","side":"buy"}"#,
+        r#"{"tradeId":"1","ts":"1000","px":"1","sz":"1","side":"other"}"#,
+        r#"{"tradeId":"1","ts":"1000","px":"0","sz":"1","side":"buy"}"#,
+        r#"{"tradeId":"1","ts":"1000","px":"1","sz":"0","side":"buy"}"#,
     ] {
-        assert!(parse_trade(&bad_trade).is_err());
+        assert!(serde_json::from_str::<OkxTradeWire>(bad_trade_json).is_err());
     }
 
     let make_ticker = || OkxTickerDto {
-        inst_id: s("BTC-USDT"),
-        ts: s("1700000000000"),
-        open_24h: s("100"),
-        high_24h: s("110"),
-        low_24h: s("90"),
-        last: s("105"),
-        vol_24h: s("50"),
-        vol_ccy_24h: s("5250"),
+        inst_id: c("BTC-USDT"),
+        ts: c("1700000000000"),
+        open_24h: c("100"),
+        high_24h: c("110"),
+        low_24h: c("90"),
+        last: c("105"),
+        vol_24h: c("50"),
+        vol_ccy_24h: c("5250"),
     };
-    let tk_spot = parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), make_ticker()).unwrap();
+    let tk_spot = parse_ticker(
+        OkxScope::Spot,
+        spot_listing("BTC/USDT"),
+        None,
+        &make_ticker(),
+    )
+    .unwrap();
     assert_eq!(tk_spot.listing, spot_listing("BTC/USDT"));
     assert_eq!(tk_spot.quote_volume, Some(d("5250")));
-    let tk_swap =
-        parse_ticker(OkxScope::Swap, swap_listing("BTC/USDT:USDT"), make_ticker()).unwrap();
+    let tk_swap = parse_ticker(
+        OkxScope::Swap,
+        swap_listing("BTC/USDT:USDT"),
+        None,
+        &make_ticker(),
+    )
+    .unwrap();
     assert_eq!(tk_swap.listing, swap_listing("BTC/USDT:USDT"));
     assert_eq!(tk_swap.quote_volume, Some(d("551250")));
+    let tk_inverse = parse_ticker(
+        OkxScope::Swap,
+        swap_listing("BTC/USD:BTC"),
+        Some(d("100")),
+        &make_ticker(),
+    )
+    .unwrap();
+    assert_eq!(tk_inverse.quote_volume, Some(d("5000")));
 
     let mut tk_bad = make_ticker();
-    tk_bad.inst_id = s("");
-    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
+    tk_bad.inst_id = c("");
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &tk_bad).is_err());
     let mut tk_bad = make_ticker();
-    tk_bad.ts = s("bad");
-    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
+    tk_bad.ts = c("bad");
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &tk_bad).is_err());
     let mut tk_bad = make_ticker();
-    tk_bad.open_24h = s("0");
-    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
+    tk_bad.open_24h = c("0");
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &tk_bad).is_err());
     let mut tk_bad = make_ticker();
-    tk_bad.high_24h = s("0");
-    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
+    tk_bad.high_24h = c("0");
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &tk_bad).is_err());
     let mut tk_bad = make_ticker();
-    tk_bad.low_24h = s("0");
-    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
+    tk_bad.low_24h = c("0");
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &tk_bad).is_err());
     let mut tk_bad = make_ticker();
-    tk_bad.last = s("0");
-    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
+    tk_bad.last = c("0");
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &tk_bad).is_err());
     let mut tk_bad = make_ticker();
-    tk_bad.vol_24h = s("-1");
-    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
+    tk_bad.vol_24h = c("-1");
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &tk_bad).is_err());
     let mut tk_bad = make_ticker();
-    tk_bad.vol_ccy_24h = s("-1");
-    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), tk_bad).is_err());
+    tk_bad.vol_ccy_24h = c("-1");
+    assert!(parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &tk_bad).is_err());
 
     let swap_key = swap_listing("BTC/USDT:USDT");
     assert!(
         parse_liquidation(
             &swap_key,
             &OkxLiquidationDto {
-                inst_id: s(""),
+                inst_id: c(""),
                 details: Vec::new(),
             }
         )
@@ -1353,63 +1322,63 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     let liqs = parse_liquidation(
         &swap_key,
         &OkxLiquidationDto {
-            inst_id: s("BTC-USDT-SWAP"),
+            inst_id: c("BTC-USDT-SWAP"),
             details: vec![
                 OkxLiquidationDetailDto {
-                    pos_side: s("long"),
-                    side: s(""),
-                    bk_px: s("50000"),
-                    sz: s("2"),
-                    ts: s("1700000000000"),
+                    pos_side: c("long"),
+                    side: c(""),
+                    bk_px: c("50000"),
+                    sz: c("2"),
+                    ts: c("1700000000000"),
                 },
                 OkxLiquidationDetailDto {
-                    pos_side: s("short"),
-                    side: s(""),
-                    bk_px: s("51000"),
-                    sz: s("3"),
-                    ts: s("1700000001000"),
+                    pos_side: c("short"),
+                    side: c(""),
+                    bk_px: c("51000"),
+                    sz: c("3"),
+                    ts: c("1700000001000"),
                 },
                 OkxLiquidationDetailDto {
-                    pos_side: s("net"),
-                    side: s("sell"),
-                    bk_px: s("50500"),
-                    sz: s("1"),
-                    ts: s("1700000002000"),
+                    pos_side: c("net"),
+                    side: c("sell"),
+                    bk_px: c("50500"),
+                    sz: c("1"),
+                    ts: c("1700000002000"),
                 },
                 OkxLiquidationDetailDto {
-                    pos_side: s("net"),
-                    side: s("buy"),
-                    bk_px: s("50600"),
-                    sz: s("1"),
-                    ts: s("1700000003000"),
+                    pos_side: c("net"),
+                    side: c("buy"),
+                    bk_px: c("50600"),
+                    sz: c("1"),
+                    ts: c("1700000003000"),
                 },
                 OkxLiquidationDetailDto {
-                    pos_side: s("unknown"),
-                    side: s(""),
-                    bk_px: s("50000"),
-                    sz: s("1"),
-                    ts: s("1700000004000"),
+                    pos_side: c("unknown"),
+                    side: c(""),
+                    bk_px: c("50000"),
+                    sz: c("1"),
+                    ts: c("1700000004000"),
                 },
                 OkxLiquidationDetailDto {
-                    pos_side: s("long"),
-                    side: s(""),
-                    bk_px: s("0"),
-                    sz: s("1"),
-                    ts: s("1700000004000"),
+                    pos_side: c("long"),
+                    side: c(""),
+                    bk_px: c("0"),
+                    sz: c("1"),
+                    ts: c("1700000004000"),
                 },
                 OkxLiquidationDetailDto {
-                    pos_side: s("long"),
-                    side: s(""),
-                    bk_px: s("50000"),
-                    sz: s("0"),
-                    ts: s("1700000004000"),
+                    pos_side: c("long"),
+                    side: c(""),
+                    bk_px: c("50000"),
+                    sz: c("0"),
+                    ts: c("1700000004000"),
                 },
                 OkxLiquidationDetailDto {
-                    pos_side: s("long"),
-                    side: s(""),
-                    bk_px: s("50000"),
-                    sz: s("1"),
-                    ts: s("bad"),
+                    pos_side: c("long"),
+                    side: c(""),
+                    bk_px: c("50000"),
+                    sz: c("1"),
+                    ts: c("bad"),
                 },
             ],
         },
@@ -1421,76 +1390,91 @@ fn parsing_all_domain_types_and_malformed_inputs() {
     assert_eq!(liqs[2].position_side, PositionSide::Long);
     assert_eq!(liqs[3].position_side, PositionSide::Short);
 
-    let oi =
-        parse_open_interest_row(&[s("1700000000000"), s("100"), s("1.5"), s("75000")]).unwrap();
+    let oi = serde_json::from_str::<OkxOpenInterestWire>(
+        r#"["1700000000000","100","1.5","75000","extra"]"#,
+    )
+    .unwrap()
+    .0;
     assert_eq!(oi.quantity, d("1.5"));
     assert_eq!(oi.notional, Some(d("75000")));
     let oi_no_usd =
-        parse_open_interest_row(&[s("1700000000000"), s("100"), s("1.5"), s("")]).unwrap();
+        serde_json::from_str::<OkxOpenInterestWire>(r#"["1700000000000","100","1.5",""]"#)
+            .unwrap()
+            .0;
     assert_eq!(oi_no_usd.notional, None);
-    assert!(parse_open_interest_row(&[s("bad"), s("1"), s("1"), s("1")]).is_err());
-    assert!(parse_open_interest_row(&[s("1000"), s("1"), s("-1"), s("1")]).is_err());
-    assert!(parse_open_interest_row(&[s("1000"), s("1"), s("1"), s("-1")]).is_err());
+    assert!(serde_json::from_str::<OkxOpenInterestWire>(r#"["bad","1","1","1"]"#).is_err());
+    assert!(serde_json::from_str::<OkxOpenInterestWire>(r#"["1000","1","-1","1"]"#).is_err());
+    assert!(serde_json::from_str::<OkxOpenInterestWire>(r#"["1000","1","1","-1"]"#).is_err());
 
     assert_eq!(
-        parse_ratio_row(&[s("1700000000000"), s("1.23")])
+        serde_json::from_str::<OkxRatioWire>(r#"["1700000000000","1.23","extra"]"#)
             .unwrap()
+            .0
             .ratio,
         d("1.23")
     );
-    assert!(parse_ratio_row(&[s("bad"), s("1")]).is_err());
-    assert!(parse_ratio_row(&[s("1000"), s("-1")]).is_err());
+    assert!(serde_json::from_str::<OkxRatioWire>(r#"["bad","1"]"#).is_err());
+    assert!(serde_json::from_str::<OkxRatioWire>(r#"["1000","-1"]"#).is_err());
 
-    let tv = parse_taker_volume_row(&[s("1700000000000"), s("33.5"), s("77.25")]).unwrap();
+    let tv =
+        serde_json::from_str::<OkxTakerVolumeWire>(r#"["1700000000000","33.5","77.25","extra"]"#)
+            .unwrap()
+            .0;
     assert_eq!(tv.sell_volume, d("33.5"));
     assert_eq!(tv.buy_volume, d("77.25"));
-    assert!(parse_taker_volume_row(&[s("bad"), s("1"), s("2")]).is_err());
-    assert!(parse_taker_volume_row(&[s("1000"), s("-1"), s("2")]).is_err());
-    assert!(parse_taker_volume_row(&[s("1000"), s("1"), s("-2")]).is_err());
+    assert!(serde_json::from_str::<OkxTakerVolumeWire>(r#"["bad","1","2"]"#).is_err());
+    assert!(serde_json::from_str::<OkxTakerVolumeWire>(r#"["1000","-1","2"]"#).is_err());
+    assert!(serde_json::from_str::<OkxTakerVolumeWire>(r#"["1000","1","-2"]"#).is_err());
 }
 
 proptest! {
     #[test]
     fn proptest_symbol_resolution_and_catalog_roundtrip(
-        base in "[A-Z0-9]{1,8}",
-        quote in "[A-Z0-9]{1,8}",
-        settle in "[A-Z0-9]{1,8}",
+        base in "[a-zA-Z0-9]{1,8}",
+        quote in "[a-zA-Z0-9]{1,8}",
+        settle in "[a-zA-Z0-9]{1,8}",
         tick_m in 1i64..=100i64,
         lot_m in 1i64..=100i64,
     ) {
-        let catalog = RwLock::new(CatalogIndex::default());
+        let catalog = ArcSwap::from_pointee(CatalogIndex::default());
+        let base_up = base.to_ascii_uppercase();
+        let quote_up = quote.to_ascii_uppercase();
+
         let spot_key = spot_listing(&format!("{base}/{quote}"));
         let (_, spot_id) = resolve_listing_inst_id(&catalog, &spot_key).unwrap();
-        let expected_spot = format!("{base}-{quote}");
+        let expected_spot = format!("{base_up}-{quote_up}");
         prop_assert_eq!(spot_id.as_str(), expected_spot.as_str());
 
         let swap_key = swap_listing(&format!("{base}/{quote}:{settle}"));
         let (_, swap_id) = resolve_listing_inst_id(&catalog, &swap_key).unwrap();
-        let expected_swap = format!("{base}-{quote}-SWAP");
+        let expected_swap = format!("{base_up}-{quote_up}-SWAP");
         prop_assert_eq!(swap_id.as_str(), expected_swap.as_str());
 
         let tick = Decimal::from_i128_with_scale(i128::from(tick_m), 2);
         let lot = Decimal::from_i128_with_scale(i128::from(lot_m), 3);
+        let tick_s = tick.to_string();
+        let lot_s = lot.to_string();
+        let upper_spot_key = spot_listing(&format!("{base_up}/{quote_up}"));
         let info = parse_instrument(
             OkxScope::Spot,
             &spot_route(),
-            OkxInstrumentDto {
-                inst_id: spot_id.clone(),
-                base_ccy: SmolStr::new(&base),
-                quote_ccy: SmolStr::new(&quote),
-                settle_ccy: s(""),
-                tick_sz: SmolStr::new(tick.to_string()),
-                lot_sz: SmolStr::new(lot.to_string()),
-                ct_val: s(""),
-                ct_mult: s(""),
-                ct_type: s(""),
-                uly: s(""),
-                inst_family: s(""),
-                state: s("live"),
+            &OkxInstrumentDto {
+                inst_id: Cow::Borrowed(spot_id.as_str()),
+                base_ccy: Cow::Borrowed(base_up.as_str()),
+                quote_ccy: Cow::Borrowed(quote_up.as_str()),
+                settle_ccy: c(""),
+                tick_sz: Cow::Borrowed(tick_s.as_str()),
+                lot_sz: Cow::Borrowed(lot_s.as_str()),
+                ct_val: c(""),
+                ct_mult: c(""),
+                ct_type: c(""),
+                uly: c(""),
+                inst_family: c(""),
+                state: c("live"),
             },
         ).unwrap();
-        let populated = RwLock::new(CatalogIndex::from_listings(&[info]));
-        prop_assert_eq!(populated.read().resolve_listing(&spot_route(), &spot_id), Some(spot_key));
+        let populated = ArcSwap::from_pointee(CatalogIndex::from_listings(&[info]));
+        prop_assert_eq!(populated.load().resolve_listing(&spot_route(), &spot_id), Some(upper_spot_key));
     }
 
     #[test]
@@ -1521,46 +1505,47 @@ proptest! {
         let vol = Decimal::from_i128_with_scale(i128::from(vol_m), scale);
         let qvol = Decimal::from_i128_with_scale(i128::from(qvol_m), scale);
         let confirm_flag = if confirmed { "1" } else { "0" };
+        let ts_s = ts.to_string();
+        let px_s = px.to_string();
+        let vol_s = vol.to_string();
+        let qvol_s = qvol.to_string();
         let row = [
-            SmolStr::new(ts.to_string()),
-            SmolStr::new(px.to_string()),
-            SmolStr::new(px.to_string()),
-            SmolStr::new(px.to_string()),
-            SmolStr::new(px.to_string()),
-            SmolStr::new(vol.to_string()),
-            SmolStr::new(qvol.to_string()),
-            s(""),
-            SmolStr::new(confirm_flag),
+            ts_s.as_str(),
+            px_s.as_str(),
+            px_s.as_str(),
+            px_s.as_str(),
+            px_s.as_str(),
+            vol_s.as_str(),
+            qvol_s.as_str(),
+            "",
+            confirm_flag,
         ];
-        let candle = parse_candle(&row).unwrap();
+        let candle = parse_candle_slice(OkxScope::Spot, &row).unwrap();
         prop_assert_eq!(candle.open_time.as_i64(), ts);
         prop_assert_eq!(candle.close, px);
         prop_assert_eq!(candle.quote_volume, qvol);
         prop_assert_eq!(candle.is_closed, confirmed);
 
+        let swap_candle = parse_candle_slice(OkxScope::Swap, &row).unwrap();
+        prop_assert_eq!(
+            swap_candle.quote_volume,
+            qvol.checked_mul(px).unwrap_or(Decimal::ZERO)
+        );
+
         let dto = OkxTickerDto {
-            inst_id: s("BTC-USDT"),
-            ts: SmolStr::new(ts.to_string()),
-            open_24h: SmolStr::new(px.to_string()),
-            high_24h: s(""),
-            low_24h: s(""),
-            last: SmolStr::new(px.to_string()),
-            vol_24h: SmolStr::new(vol.to_string()),
-            vol_ccy_24h: SmolStr::new(qvol.to_string()),
+            inst_id: c("BTC-USDT"),
+            ts: Cow::Borrowed(ts_s.as_str()),
+            open_24h: Cow::Borrowed(px_s.as_str()),
+            high_24h: c(""),
+            low_24h: c(""),
+            last: Cow::Borrowed(px_s.as_str()),
+            vol_24h: Cow::Borrowed(vol_s.as_str()),
+            vol_ccy_24h: Cow::Borrowed(qvol_s.as_str()),
         };
-        let spot_tk = parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), OkxTickerDto {
-            inst_id: dto.inst_id.clone(),
-            ts: dto.ts.clone(),
-            open_24h: dto.open_24h.clone(),
-            high_24h: dto.high_24h.clone(),
-            low_24h: dto.low_24h.clone(),
-            last: dto.last.clone(),
-            vol_24h: dto.vol_24h.clone(),
-            vol_ccy_24h: dto.vol_ccy_24h.clone(),
-        }).unwrap();
+        let spot_tk = parse_ticker(OkxScope::Spot, spot_listing("BTC/USDT"), None, &dto).unwrap();
         prop_assert_eq!(spot_tk.quote_volume, Some(qvol));
 
-        let swap_tk = parse_ticker(OkxScope::Swap, swap_listing("BTC/USDT:USDT"), dto).unwrap();
+        let swap_tk = parse_ticker(OkxScope::Swap, swap_listing("BTC/USDT:USDT"), None, &dto).unwrap();
         prop_assert_eq!(swap_tk.quote_volume, px.checked_mul(qvol));
     }
 
@@ -1572,71 +1557,147 @@ proptest! {
     ) {
         let key = spot_listing("BTC/USDT");
         let mut tracker = OkxBookTracker::new(false);
+        let mk_wire = |seq_id: u64, prev_seq_id: Option<i64>, with_bid: bool| OkxWsBookWire {
+            seq_id,
+            prev_seq_id,
+            ts: StrUnixMillis(UnixMillis::new(1000).unwrap()),
+            bids: OkxBookLevels(if with_bid {
+                vec![market_model::market::OrderBookLevel {
+                    price: d("100"),
+                    quantity: d("1"),
+                }]
+            } else {
+                Vec::new()
+            }),
+            asks: OkxBookLevels(Vec::new()),
+        };
+
         let pre_snap = tracker.apply(
             &key,
-            Some("update"),
-            &OkxWsBookDto {
-                seq_id: snap_seq,
-                prev_seq_id: Some(snap_seq as i64 - 1),
-                ts: s("1000"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            },
+            Some(OkxBookAction::Update),
+            mk_wire(snap_seq, Some(snap_seq as i64 - 1), false),
         );
         prop_assert!(matches!(pre_snap, BookStep::Ignore));
 
         let snap_step = tracker.apply(
             &key,
-            Some("snapshot"),
-            &OkxWsBookDto {
-                seq_id: snap_seq,
-                prev_seq_id: Some(-1),
-                ts: s("1000"),
-                bids: vec![[s("100"), s("1"), s("0"), s("1")]],
-                asks: Vec::new(),
-            },
+            Some(OkxBookAction::Snapshot),
+            mk_wire(snap_seq, Some(-1), true),
         );
         prop_assert!(matches!(snap_step, BookStep::Emit(u) if u.is_snapshot && u.last_sequence == snap_seq));
 
         let noop_step = tracker.apply(
             &key,
-            Some("update"),
-            &OkxWsBookDto {
-                seq_id: snap_seq,
-                prev_seq_id: Some(snap_seq as i64),
-                ts: s("1001"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            },
+            Some(OkxBookAction::Update),
+            mk_wire(snap_seq, Some(snap_seq as i64), false),
         );
         prop_assert!(matches!(noop_step, BookStep::Ignore));
 
         let next_seq = snap_seq + delta1;
         let emit_step = tracker.apply(
             &key,
-            Some("update"),
-            &OkxWsBookDto {
-                seq_id: next_seq,
-                prev_seq_id: Some(snap_seq as i64),
-                ts: s("1002"),
-                bids: vec![[s("100"), s("2"), s("0"), s("1")]],
-                asks: Vec::new(),
-            },
+            Some(OkxBookAction::Update),
+            mk_wire(next_seq, Some(snap_seq as i64), true),
         );
         prop_assert!(matches!(emit_step, BookStep::Emit(u) if !u.is_snapshot && u.last_sequence == next_seq));
 
         let gap_step = tracker.apply(
             &key,
-            Some("update"),
-            &OkxWsBookDto {
-                seq_id: next_seq + gap,
-                prev_seq_id: Some((next_seq + gap - 1) as i64),
-                ts: s("1003"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            },
+            Some(OkxBookAction::Update),
+            mk_wire(next_seq + gap, Some((next_seq + gap - 1) as i64), false),
         );
         prop_assert!(matches!(gap_step, BookStep::ResyncGap));
+    }
+
+    #[test]
+    fn proptest_book_tracker_arbitrary_sequences_strictly_monotonic(
+        snap_seq in 100u64..=1_000_000u64,
+        steps in prop::collection::vec((0u64..=100u64, 0u64..=100u64, any::<bool>(), any::<bool>()), 1..40),
+    ) {
+        let key = spot_listing("BTC/USDT");
+        let mut tracker = OkxBookTracker::new(false);
+        let mk_wire = |seq_id: u64, prev_seq_id: Option<i64>, with_bid: bool| OkxWsBookWire {
+            seq_id,
+            prev_seq_id,
+            ts: StrUnixMillis(UnixMillis::new(1000).unwrap()),
+            bids: OkxBookLevels(if with_bid {
+                vec![market_model::market::OrderBookLevel {
+                    price: d("100"),
+                    quantity: d("1"),
+                }]
+            } else {
+                Vec::new()
+            }),
+            asks: OkxBookLevels(Vec::new()),
+        };
+
+        let mut last_seq = match tracker.apply(
+            &key,
+            Some(OkxBookAction::Snapshot),
+            mk_wire(snap_seq, Some(-1), true),
+        ) {
+            BookStep::Emit(u) => u.last_sequence,
+            _ => unreachable!(),
+        };
+        let mut synced = true;
+
+        for (prev_off, seq_off, is_snap, with_bid) in steps {
+            let seq = snap_seq.saturating_sub(50).saturating_add(seq_off);
+            let prev = snap_seq.saturating_sub(50).saturating_add(prev_off);
+            let action = if is_snap {
+                Some(OkxBookAction::Snapshot)
+            } else {
+                Some(OkxBookAction::Update)
+            };
+            match tracker.apply(&key, action, mk_wire(seq, Some(prev as i64), with_bid)) {
+                BookStep::Emit(u) => {
+                    if u.is_snapshot {
+                        last_seq = u.last_sequence;
+                        synced = true;
+                    } else {
+                        prop_assert!(synced);
+                        prop_assert_eq!(u.previous_sequence, Some(last_seq));
+                        prop_assert!(u.last_sequence > last_seq);
+                        last_seq = u.last_sequence;
+                    }
+                }
+                BookStep::Ignore => {}
+                BookStep::ResyncGap => {
+                    synced = false;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proptest_ws_and_rest_decoders_never_panic_on_arbitrary_and_scientific(
+        raw in "\\PC{0,256}",
+        coeff in 1u64..=9999u64,
+        exp in -20i32..=-1i32,
+    ) {
+        let flt = OkxWsFilter::Instrument {
+            channel: s("trades"),
+            inst_id: s("BTC-USDT"),
+        };
+        let _ = okx_ws_matches_filter(&raw, 1, &flt);
+        let _ = decode_okx_ws_push::<OkxTradeWire>(&raw, 1, &flt);
+        let _ = decode_okx_ws_push::<OkxWsBookWire>(&raw, 1, &flt);
+        let _ = decode_okx_ws_push::<OkxSpotCandleWire>(&raw, 1, &flt);
+        let _ = decode_okx_response::<OkxTradeWire>(raw.as_bytes());
+        let _ = decode_candles_for_scope(OkxScope::Spot, raw.as_bytes());
+
+        let px = format!("{coeff}e{exp}");
+        let valid_trade = format!(
+            r#"{{"tradeId":"7","ts":"1700000000000","px":"{px}","sz":"1e-4","side":"buy"}}"#
+        );
+        prop_assert!(serde_json::from_str::<OkxTradeWire>(&valid_trade).is_ok());
+
+        for bad in ["NaN", "Infinity", "-Infinity", "-0.0", "0", "1e-40", "1e40"] {
+            let bad_trade = format!(
+                r#"{{"tradeId":"7","ts":"1700000000000","px":"{bad}","sz":"1","side":"buy"}}"#
+            );
+            prop_assert!(serde_json::from_str::<OkxTradeWire>(&bad_trade).is_err());
+        }
     }
 }
 
@@ -1652,98 +1713,105 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
     };
 
     assert!(matches!(
-        classify_ws_text("pong", "1", &inst_filter),
-        OkxTextAction::Ignore
+        decode_okx_ws_push::<OkxTradeWire>("pong", 1, &inst_filter),
+        OkxWsDecode::Ignore
     ));
     assert!(matches!(
-        classify_ws_text("not-json", "1", &inst_filter),
-        OkxTextAction::Ignore
+        decode_okx_ws_push::<OkxTradeWire>("not-json", 1, &inst_filter),
+        OkxWsDecode::Ignore
     ));
     assert!(matches!(
-        classify_ws_text(r#"{"event":"subscribe","id":"1"}"#, "1", &inst_filter),
-        OkxTextAction::Ignore
+        decode_okx_ws_push::<OkxTradeWire>(r#"{"event":"subscribe","id":"1"}"#, 1, &inst_filter),
+        OkxWsDecode::Ignore
     ));
     assert!(matches!(
-        classify_ws_text(
+        decode_okx_ws_push::<OkxTradeWire>(
             r#"{"event":"error","id":"2","code":"60012"}"#,
-            "1",
+            1,
             &inst_filter
         ),
-        OkxTextAction::Ignore
+        OkxWsDecode::Ignore
     ));
     assert!(matches!(
-        classify_ws_text(
+        decode_okx_ws_push::<OkxTradeWire>(
             r#"{"event":"error","id":"1","code":"60012"}"#,
-            "1",
+            1,
             &inst_filter
         ),
-        OkxTextAction::ProtocolError
+        OkxWsDecode::ProtocolError
     ));
     assert!(matches!(
-        classify_ws_text(
+        decode_okx_ws_push::<OkxTradeWire>(
             r#"{"arg":{"channel":"trades","instId":"BTC-USDT"},"data":[]}"#,
-            "1",
+            1,
             &inst_filter,
         ),
-        OkxTextAction::Payload
+        OkxWsDecode::Payload { .. }
     ));
     assert!(matches!(
-        classify_ws_text(
+        decode_okx_ws_push::<OkxTradeWire>(
+            r#"{"data":[],"arg":{"channel":"trades","instId":"BTC-USDT"}}"#,
+            1,
+            &inst_filter,
+        ),
+        OkxWsDecode::Payload { .. }
+    ));
+    assert!(matches!(
+        decode_okx_ws_push::<OkxTradeWire>(
+            r#"{"data":"bad","arg":{"channel":"trades","instId":"BTC-USDT"}}"#,
+            1,
+            &inst_filter,
+        ),
+        OkxWsDecode::MatchedParseError
+    ));
+    assert!(matches!(
+        decode_okx_ws_push::<OkxTradeWire>(
             r#"{"arg":{"channel":"trades","instId":"ETH-USDT"},"data":[]}"#,
-            "1",
+            1,
             &inst_filter,
         ),
-        OkxTextAction::Ignore
+        OkxWsDecode::Ignore
     ));
     assert!(matches!(
-        classify_ws_text(r#"{"data":[]}"#, "1", &inst_filter),
-        OkxTextAction::Ignore
+        decode_okx_ws_push::<OkxTradeWire>(r#"{"data":[]}"#, 1, &inst_filter),
+        OkxWsDecode::Ignore
     ));
     assert!(matches!(
-        classify_ws_text(
+        decode_okx_ws_push::<OkxLiquidationDto<'_>>(
             r#"{"arg":{"channel":"liquidation-orders","instType":"SWAP"},"data":[]}"#,
-            "1",
+            1,
             &type_filter,
         ),
-        OkxTextAction::Payload
+        OkxWsDecode::Payload { .. }
     ));
     assert!(matches!(
-        classify_ws_text(
+        decode_okx_ws_push::<OkxLiquidationDto<'_>>(
             r#"{"arg":{"channel":"liquidation-orders","instType":"FUTURES"},"data":[]}"#,
-            "1",
+            1,
             &type_filter,
         ),
-        OkxTextAction::Ignore
+        OkxWsDecode::Ignore
     ));
 
     let key = spot_listing("BTC/USDT");
+    let mk_wire = |seq_id: u64, prev_seq_id: Option<i64>, with_bid: bool| OkxWsBookWire {
+        seq_id,
+        prev_seq_id,
+        ts: StrUnixMillis(UnixMillis::new(1000).unwrap()),
+        bids: OkxBookLevels(if with_bid {
+            vec![market_model::market::OrderBookLevel {
+                price: d("100"),
+                quantity: d("1"),
+            }]
+        } else {
+            Vec::new()
+        }),
+        asks: OkxBookLevels(Vec::new()),
+    };
+
     let mut b5 = OkxBookTracker::new(true);
     assert!(matches!(
-        b5.apply(
-            &key,
-            None,
-            &OkxWsBookDto {
-                seq_id: 1,
-                prev_seq_id: None,
-                ts: s("bad"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            }
-        ),
-        BookStep::Ignore
-    ));
-    assert!(matches!(
-        b5.apply(
-            &key,
-            None,
-            &OkxWsBookDto {
-                seq_id: 5,
-                prev_seq_id: None,
-                ts: s("1000"),
-                bids: vec![[s("100"), s("1"), s("0"), s("1")]],
-                asks: Vec::new(),
-            }
-        ),
+        b5.apply(&key, None, mk_wire(5, None, true)),
         BookStep::Emit(u) if u.is_snapshot && u.last_sequence == 5
     ));
 
@@ -1751,79 +1819,84 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
     assert!(matches!(
         books.apply(
             &key,
-            Some("update"),
-            &OkxWsBookDto {
-                seq_id: 9,
-                prev_seq_id: Some(8),
-                ts: s("1000"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            }
+            Some(OkxBookAction::Update),
+            mk_wire(9, Some(8), false)
         ),
         BookStep::Ignore
     ));
     assert!(matches!(
-        books.apply(
-            &key,
-            Some("snapshot"),
-            &OkxWsBookDto {
-                seq_id: 10,
-                prev_seq_id: Some(-1),
-                ts: s("1000"),
-                bids: vec![[s("100"), s("1"), s("0"), s("1")]],
-                asks: Vec::new(),
-            }
-        ),
+        books.apply(&key, Some(OkxBookAction::Snapshot), mk_wire(10, Some(-1), true)),
         BookStep::Emit(u) if u.is_snapshot
     ));
     assert!(matches!(
         books.apply(
             &key,
-            Some("update"),
-            &OkxWsBookDto {
-                seq_id: 10,
-                prev_seq_id: Some(10),
-                ts: s("1001"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            }
+            Some(OkxBookAction::Update),
+            mk_wire(10, Some(10), false)
         ),
         BookStep::Ignore
     ));
     assert!(matches!(
         books.apply(
             &key,
-            Some("update"),
-            &OkxWsBookDto {
-                seq_id: 11,
-                prev_seq_id: Some(10),
-                ts: s("1002"),
-                bids: vec![[s("100"), s("2"), s("0"), s("1")]],
-                asks: Vec::new(),
-            }
+            Some(OkxBookAction::Update),
+            mk_wire(10, Some(10), true)
         ),
+        BookStep::ResyncGap
+    ));
+    assert!(matches!(
+        books.apply(&key, Some(OkxBookAction::Snapshot), mk_wire(10, Some(-1), true)),
+        BookStep::Emit(u) if u.is_snapshot
+    ));
+    assert!(matches!(
+        books.apply(&key, Some(OkxBookAction::Update), mk_wire(11, Some(10), true)),
         BookStep::Emit(u) if !u.is_snapshot && u.previous_sequence == Some(10)
     ));
     assert!(matches!(
         books.apply(
             &key,
-            Some("update"),
-            &OkxWsBookDto {
-                seq_id: 15,
-                prev_seq_id: Some(14),
-                ts: s("1003"),
-                bids: Vec::new(),
-                asks: Vec::new(),
-            }
+            Some(OkxBookAction::Update),
+            mk_wire(3, Some(11), true)
+        ),
+        BookStep::ResyncGap
+    ));
+    assert!(matches!(
+        books.apply(
+            &key,
+            Some(OkxBookAction::Snapshot),
+            mk_wire((i64::MAX as u64) + 5, Some(-1), true)
+        ),
+        BookStep::Emit(u) if u.is_snapshot && u.last_sequence == (i64::MAX as u64) + 5
+    ));
+    assert!(matches!(
+        books.apply(
+            &key,
+            Some(OkxBookAction::Update),
+            mk_wire((i64::MAX as u64) + 6, Some(10), false)
         ),
         BookStep::ResyncGap
     ));
     books.reset();
 
-    fn test_item_parser(_: &str) -> Vec<u32> {
-        vec![42]
+    fn test_handler(
+        text: &str,
+        sub_id: u64,
+        filter: &OkxWsFilter,
+        producer: &data_core::stream::StreamProducer<u32>,
+    ) -> TextFrameControl {
+        match decode_okx_ws_push::<serde::de::IgnoredAny>(text, sub_id, filter) {
+            OkxWsDecode::Ignore => TextFrameControl::Continue,
+            OkxWsDecode::ProtocolError => TextFrameControl::ProtocolError,
+            OkxWsDecode::MatchedParseError => {
+                producer.mark_gap();
+                TextFrameControl::Continue
+            }
+            OkxWsDecode::Payload { .. } => {
+                let _ = producer.try_push(42);
+                TextFrameControl::Continue
+            }
+        }
     }
-    let parser: fn(&str) -> Vec<u32> = test_item_parser;
 
     let (raw_tx, raw_rx) = data_stream_channel(16);
     let (out_tx, mut out_rx) = data_stream_channel::<u32>(16);
@@ -1831,7 +1904,13 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
         channel: s("trades"),
         inst_id: s("BTC-USDT"),
     };
-    let h1 = tokio::spawn(drive_text_stream(raw_rx, out_tx, s("7"), f1, parser));
+    let h1 = tokio::spawn(drive_text_stream(
+        raw_rx,
+        out_tx,
+        Arc::new(AtomicU64::new(7)),
+        f1,
+        test_handler,
+    ));
     raw_tx.set_state(StreamState::Live);
     let mut saw_live = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -1844,8 +1923,8 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
     }
     assert!(saw_live);
     let _ = raw_tx.try_push(WsMessage::Binary(Bytes::from_static(b"bin")));
-    let _ = raw_tx.try_push(WsMessage::Text(s("pong")));
-    let _ = raw_tx.try_push(WsMessage::Text(s(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static("pong")));
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"arg":{"channel":"trades","instId":"BTC-USDT"},"data":[]}"#,
     )));
     assert_eq!(next_item(&mut out_rx).await, 42);
@@ -1873,7 +1952,13 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
         channel: s("trades"),
         inst_id: s("BTC-USDT"),
     };
-    let h2 = tokio::spawn(drive_text_stream(raw_rx, out_tx, s("8"), f2, parser));
+    let h2 = tokio::spawn(drive_text_stream(
+        raw_rx,
+        out_tx,
+        Arc::new(AtomicU64::new(8)),
+        f2,
+        test_handler,
+    ));
     raw_tx.close(StreamCloseReason::Cancelled);
     h2.await.unwrap();
     assert_eq!(
@@ -1887,8 +1972,16 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
         channel: s("trades"),
         inst_id: s("BTC-USDT"),
     };
-    let h3 = tokio::spawn(drive_text_stream(raw_rx, out_tx, s("9"), f3, parser));
-    let _ = raw_tx.try_push(WsMessage::Text(s(r#"{"event":"error","id":"9"}"#)));
+    let h3 = tokio::spawn(drive_text_stream(
+        raw_rx,
+        out_tx,
+        Arc::new(AtomicU64::new(9)),
+        f3,
+        test_handler,
+    ));
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
+        r#"{"event":"error","id":"9"}"#,
+    )));
     h3.await.unwrap();
     assert_eq!(
         out_rx.state(),
@@ -1901,9 +1994,20 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
         channel: s("trades"),
         inst_id: s("BTC-USDT"),
     };
-    let h4 = tokio::spawn(drive_text_stream(raw_rx, out_tx, s("13"), f4, parser));
-    drop(out_rx);
+    let cancel_out = out_tx.cancel_token();
+    let h4 = tokio::spawn(drive_text_stream(
+        raw_rx,
+        out_tx,
+        Arc::new(AtomicU64::new(13)),
+        f4,
+        test_handler,
+    ));
+    cancel_out.cancel();
     h4.await.unwrap();
+    assert_eq!(
+        out_rx.state(),
+        StreamState::Closed(StreamCloseReason::Cancelled)
+    );
     drop(raw_tx_cancel);
 
     let (raw_tx, raw_rx) = data_stream_channel(16);
@@ -1917,25 +2021,25 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
         out_tx,
         BookPumpConfig {
             session: None,
-            sub_id: s("10"),
+            active_sub_id: Arc::new(AtomicU64::new(10)),
+            next_ws_id: Arc::new(AtomicU64::new(20)),
             listing: key.clone(),
             filter: bf1,
             tracker: OkxBookTracker::new(false),
-            unsub_msg: WsMessage::Text(s("unsub")),
-            resub_msg: WsMessage::Text(s("sub")),
         },
     ));
     raw_tx.set_state(StreamState::Live);
     let _ = raw_tx.try_push(WsMessage::Binary(Bytes::from_static(b"b")));
-    let _ = raw_tx.try_push(WsMessage::Text(s("pong")));
-    let _ = raw_tx.try_push(WsMessage::Text(s(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static("pong")));
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"data":"bad"}"#,
     )));
-    let _ = raw_tx.try_push(WsMessage::Text(s(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":[{"seqId":10,"prevSeqId":-1,"ts":"1000","bids":[],"asks":[]}]}"#,
     )));
     assert_eq!(next_item(&mut out_rx).await.last_sequence, 10);
-    let _ = raw_tx.try_push(WsMessage::Text(s(
+    assert_eq!(out_rx.state(), StreamState::Live);
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"seqId":15,"prevSeqId":14,"ts":"1001","bids":[],"asks":[]}]}"#,
     )));
     let mut saw_resync_gap = false;
@@ -1977,12 +2081,11 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
         out_tx,
         BookPumpConfig {
             session: None,
-            sub_id: s("11"),
+            active_sub_id: Arc::new(AtomicU64::new(11)),
+            next_ws_id: Arc::new(AtomicU64::new(20)),
             listing: key.clone(),
             filter: bf2,
             tracker: OkxBookTracker::new(false),
-            unsub_msg: WsMessage::Text(s("u")),
-            resub_msg: WsMessage::Text(s("s")),
         },
     ));
     raw_tx.close(StreamCloseReason::Cancelled);
@@ -2003,20 +2106,48 @@ async fn ws_classification_book_tracker_and_pump_edge_cases() {
         out_tx,
         BookPumpConfig {
             session: None,
-            sub_id: s("12"),
-            listing: key,
+            active_sub_id: Arc::new(AtomicU64::new(12)),
+            next_ws_id: Arc::new(AtomicU64::new(20)),
+            listing: key.clone(),
             filter: bf3,
             tracker: OkxBookTracker::new(false),
-            unsub_msg: WsMessage::Text(s("u")),
-            resub_msg: WsMessage::Text(s("s")),
         },
     ));
-    let _ = raw_tx.try_push(WsMessage::Text(s(r#"{"event":"error","id":"12"}"#)));
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
+        r#"{"event":"error","id":"12"}"#,
+    )));
     hb3.await.unwrap();
     assert_eq!(
         out_rx.state(),
         StreamState::Closed(StreamCloseReason::Protocol)
     );
+
+    let (raw_tx_c, raw_rx) = data_stream_channel(16);
+    let (out_tx, out_rx) = data_stream_channel(16);
+    let bf4 = OkxWsFilter::Instrument {
+        channel: s("books"),
+        inst_id: s("BTC-USDT"),
+    };
+    let cancel_book = out_tx.cancel_token();
+    let hb4 = tokio::spawn(drive_book_stream(
+        raw_rx,
+        out_tx,
+        BookPumpConfig {
+            session: None,
+            active_sub_id: Arc::new(AtomicU64::new(14)),
+            next_ws_id: Arc::new(AtomicU64::new(20)),
+            listing: key,
+            filter: bf4,
+            tracker: OkxBookTracker::new(false),
+        },
+    ));
+    cancel_book.cancel();
+    hb4.await.unwrap();
+    assert_eq!(
+        out_rx.state(),
+        StreamState::Closed(StreamCloseReason::Cancelled)
+    );
+    drop(raw_tx_c);
 }
 
 #[tokio::test]
@@ -2060,8 +2191,16 @@ async fn rest_end_to_end_and_fault_matrix_loopback() {
 
     let trunc_addr = spawn_truncated_http_server().await;
     let trunc_url = url::Url::parse(&format!("http://{trunc_addr}/trunc")).unwrap();
+    let trunc_limits = OkxRateLimits::default();
     assert!(matches!(
-        fetch_okx_body(&ctx, trunc_url, &cancel).await,
+        fetch_okx_body_with_profile(
+            &ctx,
+            trunc_url,
+            standard_http_profile(),
+            &cancel,
+            &trunc_limits
+        )
+        .await,
         Err(MarketError::Network { .. })
     ));
 
@@ -2368,7 +2507,7 @@ async fn rest_end_to_end_and_fault_matrix_loopback() {
             .ticker(&ctx, spot_listing("MISSING/USDT"))
             .await
             .unwrap_err(),
-        MarketError::ListingNotFound(spot_listing("MISSING/USDT"))
+        MarketError::listing_not_found(spot_listing("MISSING/USDT"))
     );
     assert!(adapter.ticker(&ctx, spot_listing("")).await.is_err());
     assert!(
@@ -2432,7 +2571,7 @@ async fn rest_end_to_end_and_fault_matrix_loopback() {
             .unwrap()
             .is_empty()
     );
-    assert!(matches!(
+    assert_eq!(
         adapter
             .open_interest(
                 &ctx,
@@ -2442,12 +2581,10 @@ async fn rest_end_to_end_and_fault_matrix_loopback() {
                     limit: 5,
                 },
             )
-            .await,
-        Err(MarketError::UnsupportedCapability {
-            capability: CapabilityId::OpenInterest,
-            ..
-        })
-    ));
+            .await
+            .unwrap_err(),
+        MarketError::unsupported_capability(spot_route(), CapabilityId::OpenInterest)
+    );
     assert!(
         adapter
             .open_interest(
@@ -2543,7 +2680,7 @@ async fn rest_end_to_end_and_fault_matrix_loopback() {
             .unwrap()
             .is_empty()
     );
-    assert!(matches!(
+    assert_eq!(
         adapter
             .long_short_account_ratio(
                 &ctx,
@@ -2553,12 +2690,10 @@ async fn rest_end_to_end_and_fault_matrix_loopback() {
                     limit: 5,
                 },
             )
-            .await,
-        Err(MarketError::UnsupportedCapability {
-            capability: CapabilityId::LongShortAccountRatio,
-            ..
-        })
-    ));
+            .await
+            .unwrap_err(),
+        MarketError::unsupported_capability(spot_route(), CapabilityId::LongShortAccountRatio)
+    );
     assert!(
         adapter
             .long_short_account_ratio(
@@ -2632,7 +2767,7 @@ async fn rest_end_to_end_and_fault_matrix_loopback() {
             .unwrap()
             .is_empty()
     );
-    assert!(matches!(
+    assert_eq!(
         adapter
             .taker_volume(
                 &ctx,
@@ -2642,12 +2777,10 @@ async fn rest_end_to_end_and_fault_matrix_loopback() {
                     limit: 5,
                 },
             )
-            .await,
-        Err(MarketError::UnsupportedCapability {
-            capability: CapabilityId::TakerVolume,
-            ..
-        })
-    ));
+            .await
+            .unwrap_err(),
+        MarketError::unsupported_capability(spot_route(), CapabilityId::TakerVolume)
+    );
     assert!(
         adapter
             .taker_volume(
@@ -2966,10 +3099,7 @@ async fn ws_end_to_end_fault_matrix_and_resync_loopback() {
             .await
             .err()
             .unwrap(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::ForceOrder,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::ForceOrder)
     );
     assert!(
         bad_adapter
@@ -3050,7 +3180,8 @@ async fn ws_end_to_end_fault_matrix_and_resync_loopback() {
     assert_eq!(
         subscribe_session(
             session,
-            &s("99"),
+            99,
+            100,
             &OkxWsFilter::Instrument {
                 channel: s("trades"),
                 inst_id: s("BTC-USDT"),
@@ -3194,26 +3325,40 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
 
     let spot = spot_route();
     let swap = swap_route();
-    let spot_info = parse_instrument(OkxScope::Spot, &spot, base_spot_instrument()).unwrap();
-    let usdt_swap_info = parse_instrument(OkxScope::Swap, &swap, base_swap_instrument()).unwrap();
+    let spot_info = parse_instrument(OkxScope::Spot, &spot, &base_spot_instrument()).unwrap();
+    let usdt_swap_info = parse_instrument(OkxScope::Swap, &swap, &base_swap_instrument()).unwrap();
 
     let mut usdc_swap_dto = base_swap_instrument();
-    usdc_swap_dto.inst_id = s("ETH-USDC-SWAP");
-    usdc_swap_dto.settle_ccy = s("USDC");
-    usdc_swap_dto.uly = s("ETH-USDC");
-    usdc_swap_dto.inst_family = s("ETH-USDC");
-    let usdc_swap_info = parse_instrument(OkxScope::Swap, &swap, usdc_swap_dto).unwrap();
+    usdc_swap_dto.inst_id = c("ETH-USDC-SWAP");
+    usdc_swap_dto.settle_ccy = c("USDC");
+    usdc_swap_dto.uly = c("ETH-USDC");
+    usdc_swap_dto.inst_family = c("ETH-USDC");
+    let usdc_swap_info = parse_instrument(OkxScope::Swap, &swap, &usdc_swap_dto).unwrap();
 
     let mut inv_swap_dto = base_swap_instrument();
-    inv_swap_dto.inst_id = s("BTC-USD-SWAP");
-    inv_swap_dto.settle_ccy = s("BTC");
-    inv_swap_dto.ct_type = s("inverse");
-    inv_swap_dto.uly = s("BTC-USD");
-    inv_swap_dto.inst_family = s("");
-    let inv_swap_info = parse_instrument(OkxScope::Swap, &swap, inv_swap_dto).unwrap();
+    inv_swap_dto.inst_id = c("BTC-USD-SWAP");
+    inv_swap_dto.settle_ccy = c("BTC");
+    inv_swap_dto.ct_type = c("inverse");
+    inv_swap_dto.uly = c("BTC-USD");
+    inv_swap_dto.inst_family = c("");
+    let inv_swap_info = parse_instrument(OkxScope::Swap, &swap, &inv_swap_dto).unwrap();
 
-    let catalog =
-        CatalogIndex::from_listings(&[spot_info, usdt_swap_info, usdc_swap_info, inv_swap_info]);
+    let mut mismatch_settle_dto = base_swap_instrument();
+    mismatch_settle_dto.inst_id = c("SOL-USDT-BTC-SWAP");
+    mismatch_settle_dto.settle_ccy = c("BTC");
+    mismatch_settle_dto.ct_type = c("inverse");
+    mismatch_settle_dto.uly = c("SOL-USDT");
+    mismatch_settle_dto.inst_family = c("SOL-USDT");
+    let mismatch_settle_info =
+        parse_instrument(OkxScope::Swap, &swap, &mismatch_settle_dto).unwrap();
+
+    let catalog = CatalogIndex::from_listings(&[
+        spot_info,
+        usdt_swap_info,
+        usdc_swap_info,
+        inv_swap_info,
+        mismatch_settle_info,
+    ]);
     assert_eq!(
         catalog.resolve_linear_perp_listing(&swap, "BTC-USDT-SWAP"),
         Some(swap_listing("BTC/USDT:USDT"))
@@ -3230,10 +3375,19 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
         catalog.resolve_linear_perp_listing(&swap, "BTC-USD-SWAP"),
         None
     );
+    assert_eq!(
+        catalog.resolve_linear_perp_listing(&swap, "SOL-USDT-BTC-SWAP"),
+        None
+    );
+    assert_eq!(
+        catalog.swap_inverse_contract_size("BTC-USD-SWAP"),
+        Some(d("0.01"))
+    );
+    assert_eq!(catalog.swap_inverse_contract_size("BTC-USDT-SWAP"), None);
     assert_eq!(catalog.resolve_linear_perp_listing(&spot, "BTC-USDT"), None);
     assert_eq!(catalog.resolve_linear_perp_listing(&swap, "UNKNOWN"), None);
 
-    let oi_dto: OkxPublicOpenInterestDto = serde_json::from_str(
+    let oi_dto: OkxPublicOpenInterestDto<'_> = serde_json::from_str(
         r#"{"instType":"SWAP","instId":"BTC-USDT-SWAP","oi":"5000","oiCcy":"50.25","oiUsd":"2562750.5","ts":"1700000000000"}"#,
     )
     .unwrap();
@@ -3241,13 +3395,13 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
     assert_eq!(oi_parsed.quantity, Some(d("50.25")));
     assert_eq!(oi_parsed.notional, Some(d("2562750.5")));
 
-    let oi_partial: OkxPublicOpenInterestDto =
+    let oi_partial: OkxPublicOpenInterestDto<'_> =
         serde_json::from_str(r#"{"instId":"SOL-USDT-SWAP","oiCcy":"0","oiUsd":""}"#).unwrap();
     let oi_partial_parsed = parse_public_open_interest(&oi_partial);
     assert_eq!(oi_partial_parsed.quantity, Some(d("0")));
     assert_eq!(oi_partial_parsed.notional, None);
 
-    let oi_invalid: OkxPublicOpenInterestDto =
+    let oi_invalid: OkxPublicOpenInterestDto<'_> =
         serde_json::from_str(r#"{"instId":"BAD-USDT-SWAP","oiCcy":"-1","oiUsd":"bad"}"#).unwrap();
     let oi_invalid_parsed = parse_public_open_interest(&oi_invalid);
     assert_eq!(oi_invalid_parsed.quantity, None);
@@ -3257,23 +3411,41 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
     let t_1h = UnixMillis::new(1_700_003_600_000).unwrap();
     let t_4h = UnixMillis::new(1_700_014_400_000).unwrap();
     let t_8h = UnixMillis::new(1_700_028_800_000).unwrap();
+    let t_8h_minus_1ms = UnixMillis::new(1_700_028_799_999).unwrap();
+    let t_8h_plus_1ms = UnixMillis::new(1_700_028_800_001).unwrap();
     let t_24h = UnixMillis::new(1_700_086_400_000).unwrap();
     let t_25h = UnixMillis::new(1_700_090_000_000).unwrap();
-    let t_sub_1h = UnixMillis::new(1_700_003_599_999).unwrap();
+    let t_sub_1h_jitter = UnixMillis::new(1_700_003_599_999).unwrap();
+    let t_sub_half_h = UnixMillis::new(1_700_001_799_999).unwrap();
 
     assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_1h)), 1);
     assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_4h)), 4);
     assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_8h)), 8);
+    assert_eq!(
+        compute_funding_interval_hours(Some(t0), Some(t_8h_minus_1ms)),
+        8
+    );
+    assert_eq!(
+        compute_funding_interval_hours(Some(t0), Some(t_8h_plus_1ms)),
+        8
+    );
     assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_24h)), 24);
     assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_25h)), 8);
-    assert_eq!(compute_funding_interval_hours(Some(t0), Some(t_sub_1h)), 8);
+    assert_eq!(
+        compute_funding_interval_hours(Some(t0), Some(t_sub_1h_jitter)),
+        1
+    );
+    assert_eq!(
+        compute_funding_interval_hours(Some(t0), Some(t_sub_half_h)),
+        8
+    );
     assert_eq!(compute_funding_interval_hours(Some(t_4h), Some(t0)), 8);
     assert_eq!(compute_funding_interval_hours(Some(t0), Some(t0)), 8);
     assert_eq!(compute_funding_interval_hours(None, Some(t_8h)), 8);
     assert_eq!(compute_funding_interval_hours(Some(t0), None), 8);
     assert_eq!(compute_funding_interval_hours(None, None), 8);
 
-    let fr_pos: OkxFundingRateDto = serde_json::from_str(
+    let fr_pos: OkxFundingRateDto<'_> = serde_json::from_str(
         r#"{"instType":"SWAP","instId":"BTC-USDT-SWAP","fundingRate":"0.0001","fundingTime":"1700000000000","nextFundingTime":"1700028800000"}"#,
     )
     .unwrap();
@@ -3282,7 +3454,7 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
     assert_eq!(fr_pos_parsed.interval_hours, 8);
     assert_eq!(fr_pos_parsed.next_funding_time, Some(t0));
 
-    let fr_neg_sci: OkxFundingRateDto = serde_json::from_str(
+    let fr_neg_sci: OkxFundingRateDto<'_> = serde_json::from_str(
         r#"{"instId":"ETH-USDC-SWAP","fundingRate":"-1.5e-4","fundingTime":"1700000000000","nextFundingTime":"1700014400000"}"#,
     )
     .unwrap();
@@ -3291,7 +3463,7 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
     assert_eq!(fr_neg_parsed.interval_hours, 4);
     assert_eq!(fr_neg_parsed.next_funding_time, Some(t0));
 
-    let fr_only_next: OkxFundingRateDto = serde_json::from_str(
+    let fr_only_next: OkxFundingRateDto<'_> = serde_json::from_str(
         r#"{"instId":"SOL-USDT-SWAP","fundingRate":"","fundingTime":"","nextFundingTime":"1700028800000"}"#,
     )
     .unwrap();
@@ -3300,14 +3472,14 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
     assert_eq!(fr_only_next_parsed.interval_hours, 8);
     assert_eq!(fr_only_next_parsed.next_funding_time, Some(t_8h));
 
-    let fr_empty: OkxFundingRateDto =
+    let fr_empty: OkxFundingRateDto<'_> =
         serde_json::from_str(r#"{"instId":"DOGE-USDT-SWAP"}"#).unwrap();
     let fr_empty_parsed = parse_funding_rate(&fr_empty);
     assert_eq!(fr_empty_parsed.rate, None);
     assert_eq!(fr_empty_parsed.interval_hours, 8);
     assert_eq!(fr_empty_parsed.next_funding_time, None);
 
-    let mp_ok: OkxMarkPriceDto = serde_json::from_str(
+    let mp_ok: OkxMarkPriceDto<'_> = serde_json::from_str(
         r#"{"instType":"SWAP","instId":"BTC-USDT-SWAP","markPx":"51250.5","ts":"1700000000000"}"#,
     )
     .unwrap();
@@ -3315,21 +3487,21 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
 
     for bad_mp in ["", "0", "-10", "bad"] {
         let dto = OkxMarkPriceDto {
-            inst_id: s("BTC-USDT-SWAP"),
-            mark_px: s(bad_mp),
+            inst_id: c("BTC-USDT-SWAP"),
+            mark_px: c(bad_mp),
         };
         assert_eq!(parse_mark_price(&dto), None);
     }
 
     let ticker_dto = OkxTickerDto {
-        inst_id: s("BTC-USDT-SWAP"),
-        ts: s("1700000000000"),
-        open_24h: s("50000"),
-        high_24h: s("52000"),
-        low_24h: s("49000"),
-        last: s("51000"),
-        vol_24h: s("1000"),
-        vol_ccy_24h: s("10"),
+        inst_id: c("BTC-USDT-SWAP"),
+        ts: c("1700000000000"),
+        open_24h: c("50000"),
+        high_24h: c("52000"),
+        low_24h: c("49000"),
+        last: c("51000"),
+        vol_24h: c("1000"),
+        vol_ccy_24h: c("10"),
     };
     let full = parse_perp_snapshot(
         swap_listing("BTC/USDT:USDT"),
@@ -3367,7 +3539,7 @@ fn perp_snapshot_dto_parsing_funding_intervals_and_linear_filtering() {
     assert_eq!(sparse.open_interest_notional, None);
 
     let mut broken_ticker = ticker_dto;
-    broken_ticker.ts = s("invalid");
+    broken_ticker.ts = c("invalid");
     assert!(
         parse_perp_snapshot(
             swap_listing("BTC/USDT:USDT"),
@@ -3385,10 +3557,14 @@ proptest! {
     fn proptest_funding_interval_hours_bounds(
         base_ms in 0i64..=4_000_000_000_000i64,
         valid_hours in 1u8..=24u8,
+        jitter_ms in -10_000i64..=10_000i64,
         invalid_hours in 25i64..=200i64,
     ) {
         let current = UnixMillis::new(base_ms).unwrap();
-        let next_valid = UnixMillis::new(base_ms + i64::from(valid_hours) * 3_600_000).unwrap();
+        let next_valid = UnixMillis::new(
+            base_ms + i64::from(valid_hours) * 3_600_000 + jitter_ms
+        )
+        .unwrap();
         prop_assert_eq!(
             compute_funding_interval_hours(Some(current), Some(next_valid)),
             valid_hours
@@ -3549,10 +3725,7 @@ async fn all_perp_snapshots_end_to_end_filtering_joins_and_errors() {
             .all_perp_snapshots(&ctx, spot_route())
             .await
             .unwrap_err(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::PerpSnapshots,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::PerpSnapshots)
     );
     assert!(
         adapter
@@ -3699,9 +3872,626 @@ async fn all_perp_snapshots_end_to_end_filtering_joins_and_errors() {
     assert_eq!(hub_snaps, snapshots);
     assert_eq!(
         hub.all_perp_snapshots(spot_route()).await.unwrap_err(),
-        MarketError::UnsupportedCapability {
-            route: spot_route(),
-            capability: CapabilityId::PerpSnapshots,
-        }
+        MarketError::unsupported_capability(spot_route(), CapabilityId::PerpSnapshots)
     );
+}
+
+#[tokio::test]
+async fn shared_ws_refcount_backpressure_resync_and_sub_id_isolation() {
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let (ws_addr, push_tx) = spawn_okx_ws_server(Arc::clone(&frames)).await;
+    let endpoints = OkxEndpoints::new(format!("http://{ws_addr}"), format!("ws://{ws_addr}"));
+    let adapter = OkxAdapter::with_endpoints(endpoints);
+    let (ctx, _tx, _transport) = test_context(OkxRegion::Global);
+
+    let sub_a = adapter
+        .subscribe_trades(&ctx, spot_listing("BTC/USDT"))
+        .await
+        .unwrap();
+    let mut sub_b = adapter
+        .subscribe_trades(&ctx, spot_listing("BTC/USDT"))
+        .await
+        .unwrap();
+    wait_for_frame(&frames, "/ws/v5/public", r#""channel":"trades""#).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let sub_count = frames
+        .lock()
+        .await
+        .iter()
+        .filter(|(p, m)| p == "/ws/v5/public" && m.contains(r#""op":"subscribe""#))
+        .count();
+    assert_eq!(sub_count, 1);
+
+    drop(sub_a);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let unsub_after_first = frames
+        .lock()
+        .await
+        .iter()
+        .filter(|(p, m)| p == "/ws/v5/public" && m.contains(r#""op":"unsubscribe""#))
+        .count();
+    assert_eq!(unsub_after_first, 0);
+
+    push_tx
+        .send((
+            "/ws/v5/public".to_owned(),
+            Frame::text(
+                r#"{"arg":{"channel":"trades","instId":"BTC-USDT"},"data":[{"tradeId":"901","ts":"1700000000100","px":"60000","sz":"0.5","side":"buy"}]}"#,
+            ),
+        ))
+        .unwrap();
+    assert_eq!(next_item(&mut sub_b).await.id, 901);
+
+    let sub_frame_json = frames
+        .lock()
+        .await
+        .iter()
+        .find(|(p, m)| p == "/ws/v5/public" && m.contains(r#""op":"subscribe""#))
+        .map(|(_, m)| m.clone())
+        .unwrap();
+    let parsed_sub: serde_json::Value = serde_json::from_str(&sub_frame_json).unwrap();
+    let sub_id_val: u64 = parsed_sub["id"].as_str().unwrap().parse().unwrap();
+    let unsub_id_val = sub_id_val + 1;
+    push_tx
+        .send((
+            "/ws/v5/public".to_owned(),
+            Frame::text(format!(
+                r#"{{"event":"error","id":"{unsub_id_val}","code":"60018","msg":"not subscribed"}}"#
+            )),
+        ))
+        .unwrap();
+    push_tx
+        .send((
+            "/ws/v5/public".to_owned(),
+            Frame::text(
+                r#"{"arg":{"channel":"trades","instId":"BTC-USDT"},"data":[{"tradeId":"902","ts":"1700000000200","px":"60001","sz":"0.25","side":"sell"}]}"#,
+            ),
+        ))
+        .unwrap();
+    assert_eq!(next_item(&mut sub_b).await.id, 902);
+
+    drop(sub_b);
+    wait_for_frame(&frames, "/ws/v5/public", r#""op":"unsubscribe""#).await;
+
+    frames.lock().await.clear();
+    let mut book = adapter
+        .subscribe_order_book(&ctx, spot_listing("BTC/USDT"), 50)
+        .await
+        .unwrap();
+    wait_for_frame(&frames, "/ws/v5/public", r#""channel":"books""#).await;
+
+    push_tx
+        .send((
+            "/ws/v5/public".to_owned(),
+            Frame::text(
+                r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":[{"seqId":500,"prevSeqId":-1,"ts":"1700000000000","bids":[["100","1","0","1"]],"asks":[]}]}"#,
+            ),
+        ))
+        .unwrap();
+    assert_eq!(next_item(&mut book).await.last_sequence, 500);
+
+    push_tx
+        .send((
+            "/ws/v5/public".to_owned(),
+            Frame::text(
+                r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"seqId":20,"prevSeqId":500,"ts":"1700000000100","bids":[["100","2","0","1"]],"asks":[]}]}"#,
+            ),
+        ))
+        .unwrap();
+    wait_for_frame(&frames, "/ws/v5/public", r#""op":"unsubscribe""#).await;
+    let resub_count = frames
+        .lock()
+        .await
+        .iter()
+        .filter(|(p, m)| p == "/ws/v5/public" && m.contains(r#""op":"subscribe""#))
+        .count();
+    assert!(resub_count >= 2);
+
+    push_tx
+        .send((
+            "/ws/v5/public".to_owned(),
+            Frame::text(
+                r#"{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":[{"seqId":600,"prevSeqId":-1,"ts":"1700000000200","bids":[["100","3","0","1"]],"asks":[]}]}"#,
+            ),
+        ))
+        .unwrap();
+    assert_eq!(next_item(&mut book).await.last_sequence, 600);
+    assert_eq!(book.state(), StreamState::Live);
+
+    frames.lock().await.clear();
+    for i in 1..=300u64 {
+        let prev = 599 + i;
+        let seq = 600 + i;
+        let _ = push_tx.send((
+            "/ws/v5/public".to_owned(),
+            Frame::text(format!(
+                r#"{{"arg":{{"channel":"books","instId":"BTC-USDT"}},"action":"update","data":[{{"seqId":{seq},"prevSeqId":{prev},"ts":"1700000000300","bids":[["100","4","0","1"]],"asks":[]}}]}}"#
+            )),
+        ));
+    }
+    wait_for_frame(&frames, "/ws/v5/public", r#""op":"unsubscribe""#).await;
+    wait_for_frame(&frames, "/ws/v5/public", r#""op":"subscribe""#).await;
+    drop(book);
+}
+
+#[tokio::test]
+async fn rest_partial_history_candles_zero_start_rate_limit_and_disconnect_race() {
+    let base = Url::parse("https://openapi.okx.com").unwrap();
+    let zero_url = build_candles_url(
+        &base,
+        "/api/v5/market/candles",
+        "BTC-USDT",
+        "1m",
+        10,
+        Some(UnixMillis::ZERO),
+        None,
+    );
+    assert!(!zero_url.as_str().contains("before="));
+
+    let mut asc = vec![1i64, 2, 3];
+    ensure_ascending_by_key(&mut asc, |&x| x);
+    assert_eq!(asc, vec![1, 2, 3]);
+    let mut desc = vec![3i64, 2, 1];
+    ensure_ascending_by_key(&mut desc, |&x| x);
+    assert_eq!(desc, vec![1, 2, 3]);
+    let mut mixed = vec![2i64, 5, 1, 4];
+    ensure_ascending_by_key(&mut mixed, |&x| x);
+    assert_eq!(mixed, vec![1, 2, 4, 5]);
+    let mut single = vec![7i64];
+    ensure_ascending_by_key(&mut single, |&x| x);
+    assert_eq!(single, vec![7]);
+
+    assert!(parse_http_date_millis("bad").is_none());
+    assert!(parse_http_date_millis("Wed, 99 Oct 2025 07:28:00 GMT").is_none());
+    assert!(parse_http_date_millis("Wed, 21 Xyz 2025 07:28:00 GMT").is_none());
+    assert!(parse_http_date_millis("Wed, 21 Oct 2025 25:00:00 GMT").is_none());
+    assert!(parse_http_date_millis("Wed, 21 Oct 2025 07:28:00 UTC").is_none());
+    assert!(parse_http_date_millis("Wed, 21 Oct abcd 07:28:00 GMT").is_none());
+    assert!(parse_http_date_millis("Wed, ab Oct 2025 07:28:00 GMT").is_none());
+
+    let limits = OkxRateLimits::default();
+    let mut hdr = http::HeaderMap::new();
+    hdr.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("5"),
+    );
+    limits.record_retry_after(&hdr, 1_000);
+    assert_eq!(limits.check(5_999), Err(MarketError::RateLimited));
+    assert!(limits.check(6_000).is_ok());
+    limits.clear();
+    assert!(limits.check(2_000).is_ok());
+
+    let mut hdr_date = http::HeaderMap::new();
+    hdr_date.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("Wed, 21 Oct 2099 07:28:00 GMT"),
+    );
+    limits.record_retry_after(&hdr_date, 1_700_000_000_000);
+    assert_eq!(
+        limits.check(1_700_000_000_500),
+        Err(MarketError::RateLimited)
+    );
+    limits.clear();
+
+    let flt = OkxWsFilter::Instrument {
+        channel: s("books"),
+        inst_id: s("BTC-USDT"),
+    };
+    assert!(okx_ws_matches_filter(
+        " { \"extra\" : [1, {\"k\":\"v\\\"x\"}] , \"arg\" : { \"channel\" : \"books\" , \"instId\" : \"BTC-USDT\" , \"extra\" : 1 } } ",
+        1,
+        &flt
+    ));
+    assert!(okx_ws_matches_filter(
+        r#"{"id":"7","event":"error"}"#,
+        7,
+        &flt
+    ));
+    assert!(!okx_ws_matches_filter(
+        r#"{"id":"8","event":"error"}"#,
+        7,
+        &flt
+    ));
+    assert!(!okx_ws_matches_filter(
+        r#"{"event":"subscribe","id":"7"}"#,
+        7,
+        &flt
+    ));
+    assert!(!okx_ws_matches_filter(
+        r#"{"id":123,"other":true}"#,
+        7,
+        &flt
+    ));
+    assert!(okx_ws_matches_filter(r#"{"\u0065vent":"error"}"#, 7, &flt));
+    assert!(okx_ws_matches_filter(r#"{123:456}"#, 7, &flt));
+    assert!(okx_ws_matches_filter(r#"{"arg":"not-obj"}"#, 7, &flt));
+    assert!(okx_ws_matches_filter(
+        r#"{"arg":{"channel":"books\"x"}}"#,
+        7,
+        &flt
+    ));
+    assert!(okx_ws_matches_filter(
+        r#"{"arg":{"\u0063hannel":"books"}}"#,
+        7,
+        &flt
+    ));
+    assert!(okx_ws_matches_filter(
+        r#"{"arg":{"channel":"books" "bad"}}"#,
+        7,
+        &flt
+    ));
+    assert!(okx_ws_matches_filter(r#"{"a":"unterminated"#, 7, &flt));
+    assert!(okx_ws_matches_filter(r#"{"a":{"unclosed":1"#, 7, &flt));
+    let type_flt = OkxWsFilter::InstType {
+        channel: s("liquidation-orders"),
+        inst_type: "SWAP",
+    };
+    assert!(okx_ws_matches_filter(
+        r#"{"arg":{"channel":"liquidation-orders","instType":"SWAP"}}"#,
+        1,
+        &type_flt
+    ));
+    let escaped_req = OkxWsFilter::Instrument {
+        channel: s("books"),
+        inst_id: s("BTC\"\\USDT"),
+    }
+    .to_request(0, "subscribe");
+    assert!(
+        matches!(escaped_req, WsMessage::Text(t) if t.as_str().contains(r#"\"id\":\"0\""#) || t.as_str().contains(r#""id":"0""#))
+    );
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_clone = Arc::clone(&mode);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let m = Arc::clone(&mode_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let m = Arc::clone(&m);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let query = req.uri().query().unwrap_or("").to_owned();
+                                let cur = m.load(Ordering::SeqCst);
+                                let resp = match path.as_str() {
+                                    "/api/v5/public/instruments" if query == "instType=SPOT" => {
+                                        if cur == 3 {
+                                            tokio::time::sleep(Duration::from_millis(80)).await;
+                                        }
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(
+                                                r#"{"code":"0","msg":"","data":[{"instId":"BTC-USDT","baseCcy":"BTC","quoteCcy":"USDT","tickSz":"0.1","lotSz":"0.0001","state":"live"}]}"#
+                                                    .to_owned(),
+                                            )
+                                            .unwrap()
+                                    }
+                                    "/api/v5/public/instruments" if query == "instType=SWAP" => {
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(
+                                                r#"{"code":"0","msg":"","data":[{"instId":"BTC-USD-SWAP","settleCcy":"BTC","tickSz":"0.1","lotSz":"1","ctVal":"100","ctMult":"1","ctType":"inverse","uly":"BTC-USD","instFamily":"BTC-USD","state":"live"}]}"#
+                                                    .to_owned(),
+                                            )
+                                            .unwrap()
+                                    }
+                                    "/api/v5/market/candles" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(
+                                            r#"{"code":"0","msg":"","data":[["1700000120000","102","105","101","104","10","1040","1040","1"],["1700000060000","101","103","100","102","10","1020","1020","1"]]}"#
+                                                .to_owned(),
+                                        )
+                                        .unwrap(),
+                                    "/api/v5/market/history-candles" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(
+                                            r#"{"code":"0","msg":"","data":[["1700000060000","101","103","100","102","10","1020","1020","1"],["1700000000000","100","102","99","101","10","1010","1010","1"]]}"#
+                                                .to_owned(),
+                                        )
+                                        .unwrap(),
+                                    "/api/v5/market/ticker" => {
+                                        if cur == 1 {
+                                            Response::builder()
+                                                .status(StatusCode::TOO_MANY_REQUESTS)
+                                                .header(http::header::RETRY_AFTER, "60")
+                                                .body(r#"{"code":"50011","msg":"rate"}"#.to_owned())
+                                                .unwrap()
+                                        } else {
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(
+                                                    r#"{"code":"0","msg":"","data":[{"instId":"BTC-USD-SWAP","ts":"1700000000000","open24h":"50000","last":"51000","vol24h":"250","volCcy24h":"0.5"}]}"#
+                                                        .to_owned(),
+                                                )
+                                                .unwrap()
+                                        }
+                                    }
+                                    "/api/v5/market/tickers" => Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(
+                                            r#"{"code":"0","msg":"","data":[{"instId":"BTC-USDT","ts":"bad","open24h":"100","last":"105","vol24h":"1","volCcy24h":"100"}]}"#
+                                                .to_owned(),
+                                        )
+                                        .unwrap(),
+                                    _ => Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(String::new())
+                                        .unwrap(),
+                                };
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let endpoints = OkxEndpoints::new(format!("http://{addr}"), format!("ws://{addr}"));
+    let adapter = OkxAdapter::with_endpoints(endpoints);
+    let (ctx, _tx, _transport) = test_context(OkxRegion::Global);
+    let cancel = CancellationToken::new();
+    adapter.load_catalog(&ctx, &cancel).await.unwrap();
+
+    let merged = adapter
+        .candles(
+            &ctx,
+            CandleQuery {
+                listing: spot_listing("BTC/USDT"),
+                timeframe: TimeFrame::Minute1,
+                adjustment: Adjustment::None,
+                start: UnixMillis::new(1_700_000_000_000),
+                end: UnixMillis::new(1_700_000_120_000),
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0].open_time.as_i64(), 1_700_000_000_000);
+    assert_eq!(merged[1].open_time.as_i64(), 1_700_000_060_000);
+    assert_eq!(merged[2].open_time.as_i64(), 1_700_000_120_000);
+
+    let inv_tk = adapter
+        .ticker(&ctx, swap_listing("BTC/USD:BTC"))
+        .await
+        .unwrap();
+    assert_eq!(inv_tk.quote_volume, Some(d("25000")));
+
+    assert!(matches!(
+        adapter.all_tickers(&ctx, spot_route()).await,
+        Err(MarketError::Protocol { .. })
+    ));
+
+    mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        adapter
+            .ticker(&ctx, swap_listing("BTC/USD:BTC"))
+            .await
+            .unwrap_err(),
+        MarketError::RateLimited
+    );
+    mode.store(0, Ordering::SeqCst);
+    assert_eq!(
+        adapter
+            .ticker(&ctx, swap_listing("BTC/USD:BTC"))
+            .await
+            .unwrap_err(),
+        MarketError::RateLimited
+    );
+    adapter.disconnect();
+
+    mode.store(3, Ordering::SeqCst);
+    let adapter = Arc::new(adapter);
+    let adapter_for_load = Arc::clone(&adapter);
+    let ctx_for_load = ctx.clone();
+    let load_task = tokio::spawn(async move {
+        let tok = CancellationToken::new();
+        adapter_for_load.load_catalog(&ctx_for_load, &tok).await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    adapter.disconnect();
+    assert_eq!(
+        load_task.await.unwrap().unwrap_err(),
+        MarketError::Cancelled
+    );
+    assert!(
+        adapter
+            .all_tickers(&ctx, spot_route())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn dto_error_paths_swap_ws_candles_and_closed_session_resync() {
+    use crate::{
+        adapter::build_perp_snapshots_from_bodies,
+        dto::{OptStrNonNegDecimal, StrNonNegDecimal, StrPositiveDecimal, StrU64, TradeSideWire},
+    };
+
+    assert!(serde_json::from_str::<StrPositiveDecimal>("123").is_err());
+    assert!(serde_json::from_str::<StrNonNegDecimal>("123").is_err());
+    assert!(serde_json::from_str::<OptStrNonNegDecimal>("123").is_err());
+    assert_eq!(
+        serde_json::from_str::<OptStrNonNegDecimal>("null")
+            .unwrap()
+            .0,
+        None
+    );
+    assert!(serde_json::from_str::<StrUnixMillis>("123").is_err());
+    assert!(serde_json::from_str::<StrU64>("123").is_err());
+    assert!(serde_json::from_str::<TradeSideWire>("123").is_err());
+    assert!(serde_json::from_str::<OkxBookLevels>("123").is_err());
+    assert!(serde_json::from_str::<OkxBookLevels>("[123]").is_err());
+    assert!(serde_json::from_str::<OkxSpotCandleWire>("123").is_err());
+    assert!(serde_json::from_str::<OkxSwapCandleWire>("123").is_err());
+    assert!(
+        serde_json::from_str::<OkxSwapCandleWire>(
+            r#"["1700000000000","1","1","1","1","1","1","","2"]"#
+        )
+        .is_err()
+    );
+    assert!(serde_json::from_str::<OkxOpenInterestWire>("123").is_err());
+    assert!(serde_json::from_str::<OkxRatioWire>("123").is_err());
+    assert!(serde_json::from_str::<OkxTakerVolumeWire>("123").is_err());
+
+    assert!(decode_okx_response::<SmolStr>(br#"{"code":123}"#).is_err());
+    assert_eq!(
+        decode_okx_response::<SmolStr>(br#"{"code":"0","msg":"a\"b","extra":1,"data":["x"]}"#)
+            .unwrap(),
+        vec![s("x")]
+    );
+    let swap_candles = decode_candles_for_scope(
+        OkxScope::Swap,
+        br#"{"code":"0","data":[["1700000000000","100","105","99","103","10","5","","1"]]}"#,
+    )
+    .unwrap();
+    assert_eq!(swap_candles.len(), 1);
+    assert_eq!(swap_candles[0].quote_volume, d("515"));
+
+    let swap = swap_route();
+    let swap_info = parse_instrument(OkxScope::Swap, &swap, &base_swap_instrument()).unwrap();
+    let cat = CatalogIndex::from_listings(&[swap_info]);
+    let all_bad_snaps = build_perp_snapshots_from_bodies(
+        &cat,
+        &swap,
+        br#"{"code":"0","data":[{"instId":"BTC-USDT-SWAP","ts":"bad","open24h":"1","last":"1","vol24h":"1","volCcy24h":"1"}]}"#,
+        br#"{"code":"0","data":[]}"#,
+        br#"{"code":"0","data":[]}"#,
+        br#"{"code":"0","data":[]}"#,
+    );
+    assert!(matches!(all_bad_snaps, Err(MarketError::Protocol { .. })));
+
+    let empty_cat = ArcSwap::from_pointee(CatalogIndex::default());
+    let long_base = "a".repeat(40);
+    let long_quote = "b".repeat(30);
+    let (_, long_inst) = resolve_listing_inst_id(
+        &empty_cat,
+        &spot_listing(&format!("{long_base}/{long_quote}")),
+    )
+    .unwrap();
+    assert_eq!(
+        long_inst.as_str(),
+        format!("{}-{}", "A".repeat(40), "B".repeat(30))
+    );
+
+    for month in [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ] {
+        let dt = format!("Wed, 15 {month} 2025 12:30:45 GMT");
+        assert!(parse_http_date_millis(&dt).is_some());
+    }
+    let mut empty_ra = http::HeaderMap::new();
+    empty_ra.insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static(""),
+    );
+    let lim = OkxRateLimits::default();
+    lim.record_retry_after(&empty_ra, 1000);
+    assert!(lim.check(1000).is_ok());
+
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let (ws_addr, push_tx) = spawn_okx_ws_server(Arc::clone(&frames)).await;
+    let endpoints = OkxEndpoints::new(format!("http://{ws_addr}"), format!("ws://{ws_addr}"));
+    let adapter = OkxAdapter::with_endpoints(endpoints.clone());
+    let (ctx, _tx, _transport) = test_context(OkxRegion::Global);
+
+    let mut swap_c_stream = adapter
+        .subscribe_candles(
+            &ctx,
+            swap_listing("BTC/USDT:USDT"),
+            TimeFrame::Minute1,
+            Adjustment::None,
+        )
+        .await
+        .unwrap();
+    wait_for_frame(&frames, "/ws/v5/business", r#""instId":"BTC-USDT-SWAP""#).await;
+    push_tx
+        .send((
+            "/ws/v5/business".to_owned(),
+            Frame::text(r#"{"arg":{"channel":"candle1m","instId":"BTC-USDT-SWAP"},"data":"bad"}"#),
+        ))
+        .unwrap();
+    push_tx
+        .send((
+            "/ws/v5/business".to_owned(),
+            Frame::text(
+                r#"{"arg":{"channel":"candle1m","instId":"BTC-USDT-SWAP"},"data":[["1700000000000","100","105","99","103","10","5","","1"]]}"#,
+            ),
+        ))
+        .unwrap();
+    let sc = next_item(&mut swap_c_stream).await;
+    assert_eq!(sc.quote_volume, d("515"));
+    drop(swap_c_stream);
+
+    let session = connect_ws(&ctx, &endpoints, OkxWsTarget::Public)
+        .await
+        .unwrap();
+    session.close();
+    let (raw_tx, raw_rx) = data_stream_channel(16);
+    let (out_tx, out_rx) = data_stream_channel(16);
+    let h_closed = tokio::spawn(drive_book_stream(
+        raw_rx,
+        out_tx,
+        BookPumpConfig {
+            session: Some(session),
+            active_sub_id: Arc::new(AtomicU64::new(1)),
+            next_ws_id: Arc::new(AtomicU64::new(2)),
+            listing: spot_listing("BTC/USDT"),
+            filter: OkxWsFilter::Instrument {
+                channel: s("books"),
+                inst_id: s("BTC-USDT"),
+            },
+            tracker: OkxBookTracker::new(false),
+        },
+    ));
+    raw_tx.mark_gap();
+    h_closed.await.unwrap();
+    assert_eq!(
+        out_rx.state(),
+        StreamState::Closed(StreamCloseReason::ResyncFailed)
+    );
+    drop(raw_tx);
+
+    let (raw_tx, raw_rx) = data_stream_channel(16);
+    let (out_tx, mut out_rx) = data_stream_channel(16);
+    let h_b5 = tokio::spawn(drive_book_stream(
+        raw_rx,
+        out_tx,
+        BookPumpConfig {
+            session: None,
+            active_sub_id: Arc::new(AtomicU64::new(1)),
+            next_ws_id: Arc::new(AtomicU64::new(2)),
+            listing: spot_listing("BTC/USDT"),
+            filter: OkxWsFilter::Instrument {
+                channel: s("books5"),
+                inst_id: s("BTC-USDT"),
+            },
+            tracker: OkxBookTracker::new(true),
+        },
+    ));
+    raw_tx.mark_gap();
+    let mut saw_b5_gap = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !saw_b5_gap {
+        if let Ok(Some(StreamEvent::GapDetected)) =
+            tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await
+        {
+            saw_b5_gap = true;
+        }
+    }
+    assert!(saw_b5_gap);
+    drop(raw_tx);
+    h_b5.await.unwrap();
 }

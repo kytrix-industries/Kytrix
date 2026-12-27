@@ -12,9 +12,10 @@ use audio::{
 use data_core::time::UnixMillis;
 use kytrix_model::{
     domains::{
-        CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
-        CalendarMetricValue, CalendarPolarity, EconomicCalendarDetail, EconomicCalendarRange,
-        EconomicCalendarSnapshot,
+        AsciiCode8, AsciiCode16, CalendarCategory, CalendarDate, CalendarEvent,
+        CalendarEventMetrics, CalendarHistoryPoint, CalendarImportance, CalendarMetricValue,
+        CalendarPolarity, EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot,
+        OptFiniteF64, SecondOfDay,
     },
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
@@ -57,7 +58,7 @@ fn ts(ms: i64) -> UnixMillis {
 fn metric(display: &str, numeric: Option<f64>, unit: Option<&str>) -> CalendarMetricValue {
     CalendarMetricValue {
         display: SmolStr::new(display),
-        numeric,
+        numeric: OptFiniteF64::from_option(numeric).expect("finite metric"),
         unit: unit.map(SmolStr::new),
     }
 }
@@ -157,24 +158,26 @@ fn make_4k_events(today: CalendarDate) -> Vec<CalendarEvent> {
             event_id: format_smolstr!("ev_{i:04}"),
             series_id: Some(format_smolstr!("ser_{:03}", i % 256)),
             date: ev_day,
-            seconds_of_day: secs,
-            country_code: SmolStr::new_static(cc),
-            currency: Some(SmolStr::new_static(cur)),
+            seconds_of_day: secs.and_then(SecondOfDay::new),
+            country_code: AsciiCode16::new_static(cc),
+            currency: Some(AsciiCode8::new_static(cur)),
             category: cat,
             name: format_smolstr!("{base_name} #{i:04}"),
             importance: imp,
             reference: Some(SmolStr::new_static("May")),
-            actual,
-            forecast: Some(metric(&format!("{fc_val:.1}%"), Some(fc_val), Some("%"))),
-            previous: Some(metric(
-                &format!("{prev_val:.1}%"),
-                Some(prev_val),
-                Some("%"),
-            )),
-            revised_previous: (i % 19 == 0).then(|| {
-                let rv = prev_val - 0.1;
-                metric(&format!("{rv:.1}%"), Some(rv), Some("%"))
-            }),
+            metrics: CalendarEventMetrics {
+                actual,
+                forecast: Some(metric(&format!("{fc_val:.1}%"), Some(fc_val), Some("%"))),
+                previous: Some(metric(
+                    &format!("{prev_val:.1}%"),
+                    Some(prev_val),
+                    Some("%"),
+                )),
+                revised_previous: (i % 19 == 0).then(|| {
+                    let rv = prev_val - 0.1;
+                    metric(&format!("{rv:.1}%"), Some(rv), Some("%"))
+                }),
+            },
             polarity: match i % 3 {
                 0 => CalendarPolarity::HigherIsStronger,
                 1 => CalendarPolarity::LowerIsStronger,
@@ -340,9 +343,9 @@ fn main() {
         let mut events_updated = events_4k.clone();
         let mut mod_indices = Vec::with_capacity(5);
         for (idx, ev) in events_updated.iter_mut().enumerate() {
-            if ev.actual.is_none() {
-                ev.actual = Some(metric("3.4%", Some(3.4), Some("%")));
-                ev.revised_previous = Some(metric("2.7%", Some(2.7), Some("%")));
+            if ev.actual().is_none() {
+                ev.metrics.actual = Some(metric("3.4%", Some(3.4), Some("%")));
+                ev.metrics.revised_previous = Some(metric("2.7%", Some(2.7), Some("%")));
                 mod_indices.push(idx);
                 if mod_indices.len() == 5 {
                     break;
@@ -522,7 +525,7 @@ fn main() {
             let val = 3.0 + (flash_seq as f64) * 0.05;
             for ev in &mut base_flash_events {
                 if ev.event_id == target_eid {
-                    ev.actual = Some(metric(&format!("{val:.2}%"), Some(val), Some("%")));
+                    ev.metrics.actual = Some(metric(&format!("{val:.2}%"), Some(val), Some("%")));
                     break;
                 }
             }
@@ -975,36 +978,40 @@ fn main() {
                 event_id: SmolStr::new_static("ev_wrap_short"),
                 series_id: Some(SmolStr::new_static("ser_ws")),
                 date: today,
-                seconds_of_day: Some(12 * 3_600 + 600),
-                country_code: SmolStr::new_static("US"),
-                currency: Some(SmolStr::new_static("USD")),
+                seconds_of_day: SecondOfDay::new(12 * 3_600 + 600),
+                country_code: AsciiCode16::new_static("US"),
+                currency: Some(AsciiCode8::new_static("USD")),
                 category: CalendarCategory::Inflation,
                 name: SmolStr::new_static("US CPI"),
                 importance: CalendarImportance::High,
                 reference: Some(SmolStr::new_static("May")),
-                actual: None,
-                forecast: Some(metric("3.1%", Some(3.1), Some("%"))),
-                previous: Some(metric("3.0%", Some(3.0), Some("%"))),
-                revised_previous: None,
+                metrics: CalendarEventMetrics {
+                    actual: None,
+                    forecast: Some(metric("3.1%", Some(3.1), Some("%"))),
+                    previous: Some(metric("3.0%", Some(3.0), Some("%"))),
+                    revised_previous: None,
+                },
                 polarity: CalendarPolarity::HigherIsStronger,
             },
             CalendarEvent {
                 event_id: SmolStr::new_static("ev_wrap_long"),
                 series_id: Some(SmolStr::new_static("ser_wl")),
                 date: today,
-                seconds_of_day: Some(12 * 3_600 + 1_200),
-                country_code: SmolStr::new_static("EU"),
-                currency: Some(SmolStr::new_static("EUR")),
+                seconds_of_day: SecondOfDay::new(12 * 3_600 + 1_200),
+                country_code: AsciiCode16::new_static("EU"),
+                currency: Some(AsciiCode8::new_static("EUR")),
                 category: CalendarCategory::Unspecified,
                 name: SmolStr::new_static(
                     "Eurozone Harmonised Index of Consumer Prices Flash Core Estimate Excluding Food Energy Alcohol and Tobacco YoY",
                 ),
                 importance: CalendarImportance::Medium,
                 reference: Some(SmolStr::new_static("May")),
-                actual: None,
-                forecast: Some(metric("2.6%", Some(2.6), Some("%"))),
-                previous: Some(metric("2.5%", Some(2.5), Some("%"))),
-                revised_previous: None,
+                metrics: CalendarEventMetrics {
+                    actual: None,
+                    forecast: Some(metric("2.6%", Some(2.6), Some("%"))),
+                    previous: Some(metric("2.5%", Some(2.5), Some("%"))),
+                    revised_previous: None,
+                },
                 polarity: CalendarPolarity::HigherIsStronger,
             },
         ];

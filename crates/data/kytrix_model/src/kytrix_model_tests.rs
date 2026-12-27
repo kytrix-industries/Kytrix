@@ -1,7 +1,14 @@
-use std::{cmp::Ordering, collections::HashSet, future::Future, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use data_core::{
+    address::{EvmAddress, SolanaAddress, WalletAddress},
+    decimal::Decimal,
     error::LocalizedError,
     stream::{PushOutcome, StreamEvent, StreamState},
     time::UnixMillis,
@@ -12,21 +19,22 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domains::{
-        CalendarCategory, CalendarDate, CalendarEvent, CalendarHistoryPoint, CalendarImportance,
-        CalendarMetricValue, CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint,
-        CnnIndicatorSeries, CryptoEtfSnapshot, CryptoFearAndGreedSeries,
-        DEFAULT_CALENDAR_HISTORY_LIMIT, EconomicCalendarDetail, EconomicCalendarRange,
-        EconomicCalendarSnapshot, EtfAsset, EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint,
-        FearAndGreedSnapshot, LocalizedLabel, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS,
+        AsciiCode8, AsciiCode16, CalendarCategory, CalendarDate, CalendarEvent,
+        CalendarEventMetrics, CalendarHistoryPoint, CalendarImportance, CalendarMetricValue,
+        CalendarPolarity, CnnIndicatorKind, CnnIndicatorPoint, CnnIndicatorSeries,
+        CryptoEtfSnapshot, CryptoFearAndGreedSeries, DEFAULT_CALENDAR_HISTORY_LIMIT,
+        EconomicCalendarDetail, EconomicCalendarRange, EconomicCalendarSnapshot, EtfAsset,
+        EtfAssetTable, EtfFlowRow, FearAndGreedHistoryPoint, FearAndGreedSnapshot, FiniteF64,
+        LocalizedLabel, MAX_CALENDAR_HISTORY_LIMIT, MAX_CALENDAR_RANGE_DAYS,
         MAX_INDEX_CURRENCY_LEN, MAX_INDEX_INTRADAY_POINTS, MAX_INDEX_MARKET_ID_LEN,
         MAX_INDEX_PRICE_DECIMALS, MAX_X_HANDLE_OR_URL_LEN, MAX_X_SELECTIONS, MAX_X_USERNAME_LEN,
         MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition, MarketIndexEvent,
         MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
-        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, UsStocksFearAndGreedSeries,
-        WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind, XFeedEvent,
-        XMedia, XPost, XPostContent, XPostReference, XPostsBatch, XRepostedPost, XSelection,
-        XSelectionStatus, XTextSegment, XUserProfile, compare_calendar_events,
-        compare_wallet_selections, parse_x_handle_or_url,
+        MarketIndicesCatalog, NewsEvent, NewsItem, NewsKind, OptFiniteF64, SecondOfDay,
+        UsStocksFearAndGreedSeries, WalletAssetKind, WalletChain, WalletSelection, WalletTransfer,
+        WalletTxKind, XFeedEvent, XMedia, XPost, XPostContent, XPostReference, XPostsBatch,
+        XRepostedPost, XSelection, XSelectionStatus, XTextSegment, XUserProfile,
+        compare_calendar_events, compare_wallet_selections, parse_x_handle_or_url,
     },
     error::{KytrixError, MutationOutcome, MutationUnknown},
     memory::{InMemoryKytrixHub, InMemoryKytrixState},
@@ -37,12 +45,161 @@ use crate::{
     },
 };
 
+const ETH_ADDR_A: &str = "0x000000000000000000000000000000000000000a";
+const ETH_ADDR_B: &str = "0x000000000000000000000000000000000000000b";
+const ETH_ADDR_C: &str = "0x000000000000000000000000000000000000000c";
+const ETH_USDC: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+const SOL_ADDR_A: &str = "So11111111111111111111111111111111111111112";
+const SOL_ADDR_B: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+fn evm_wallet(raw: &str) -> WalletAddress {
+    WalletAddress::Evm(EvmAddress::parse(raw).unwrap())
+}
+
+fn sol_wallet(raw: &str) -> WalletAddress {
+    WalletAddress::Solana(SolanaAddress::parse(raw).unwrap())
+}
+
+fn ff(v: f64) -> FiniteF64 {
+    FiniteF64::new(v).unwrap()
+}
+
+fn of(v: f64) -> OptFiniteF64 {
+    OptFiniteF64::some(v).unwrap()
+}
+
 fn block_on<F: Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(fut)
+}
+
+#[test]
+fn compact_value_types_validation_ordering_and_serde_contracts() {
+    let c8 = AsciiCode8::new_static("USD");
+    assert_eq!(c8.as_str(), "USD");
+    assert_eq!(&*c8, "USD");
+    assert_eq!(c8.as_ref(), "USD");
+    assert_eq!(c8, "USD");
+    assert_eq!(format!("{c8}"), "USD");
+    assert_eq!(format!("{c8:?}"), "\"USD\"");
+    assert_eq!(AsciiCode8::new(""), None);
+    assert_eq!(AsciiCode8::new("123456789"), None);
+    assert_eq!(AsciiCode8::new("US\x01"), None);
+    assert_eq!(AsciiCode8::new("US\x7f"), None);
+    let c8_eur = AsciiCode8::new("EUR").unwrap();
+    assert!(c8_eur < c8);
+    assert_eq!(c8_eur.partial_cmp(&c8), Some(Ordering::Less));
+    let mut map8 = HashMap::new();
+    map8.insert(c8, 1u8);
+    assert_eq!(map8.get(&c8), Some(&1));
+    assert_eq!(
+        serde_json::from_str::<AsciiCode8>(&serde_json::to_string(&c8).unwrap()).unwrap(),
+        c8
+    );
+    assert!(serde_json::from_str::<AsciiCode8>("\"123456789\"").is_err());
+    assert!(serde_json::from_str::<AsciiCode8>("123").is_err());
+
+    let c16 = AsciiCode16::new_static("XNYS");
+    assert_eq!(c16.as_str(), "XNYS");
+    assert_eq!(&*c16, "XNYS");
+    assert_eq!(c16.as_ref(), "XNYS");
+    assert_eq!(c16, "XNYS");
+    assert_eq!(format!("{c16}"), "XNYS");
+    assert_eq!(format!("{c16:?}"), "\"XNYS\"");
+    assert_eq!(AsciiCode16::new(""), None);
+    assert_eq!(AsciiCode16::new("12345678901234567"), None);
+    assert_eq!(AsciiCode16::new("US\n"), None);
+    let c16_a = AsciiCode16::new("FX").unwrap();
+    assert!(c16_a < c16);
+    assert_eq!(c16_a.partial_cmp(&c16), Some(Ordering::Less));
+    let mut map16 = HashMap::new();
+    map16.insert(c16, 2u8);
+    assert_eq!(map16.get(&c16), Some(&2));
+    assert_eq!(
+        serde_json::from_str::<AsciiCode16>(&serde_json::to_string(&c16).unwrap()).unwrap(),
+        c16
+    );
+    assert!(serde_json::from_str::<AsciiCode16>("\"\"").is_err());
+    assert!(serde_json::from_str::<AsciiCode16>("42").is_err());
+
+    let sod0 = SecondOfDay::new(0).unwrap();
+    let sod_max = SecondOfDay::new(86_399).unwrap();
+    assert_eq!(sod0.as_u32(), 0);
+    assert_eq!(sod_max.as_u32(), 86_399);
+    assert_eq!(SecondOfDay::new(86_400), None);
+    assert_eq!(
+        serde_json::from_str::<SecondOfDay>(&serde_json::to_string(&sod_max).unwrap()).unwrap(),
+        sod_max
+    );
+    assert!(serde_json::from_str::<SecondOfDay>("86400").is_err());
+
+    assert_eq!(FiniteF64::default(), FiniteF64::ZERO);
+    assert_eq!(FiniteF64::new(-0.0).unwrap(), FiniteF64::ZERO);
+    assert_eq!(FiniteF64::new(f64::NAN), None);
+    assert_eq!(FiniteF64::new(f64::INFINITY), None);
+    assert_eq!(FiniteF64::new(f64::NEG_INFINITY), None);
+    let f1 = ff(1.5);
+    let f2 = ff(2.5);
+    assert_eq!(f1.get(), 1.5);
+    assert!(f1 < f2);
+    assert_eq!(f1.partial_cmp(&f2), Some(Ordering::Less));
+    let mut fmap = HashMap::new();
+    fmap.insert(f1, 1);
+    assert_eq!(fmap.get(&f1), Some(&1));
+    assert_eq!(
+        serde_json::from_str::<FiniteF64>(&serde_json::to_string(&f1).unwrap()).unwrap(),
+        f1
+    );
+    assert!(serde_json::from_str::<FiniteF64>("null").is_err());
+
+    assert_eq!(OptFiniteF64::default(), OptFiniteF64::NONE);
+    assert!(OptFiniteF64::NONE.is_none());
+    assert!(!OptFiniteF64::NONE.is_some());
+    assert_eq!(OptFiniteF64::NONE.get(), None);
+    assert_eq!(OptFiniteF64::some(-0.0).unwrap().get(), Some(0.0));
+    assert_eq!(OptFiniteF64::some(f64::NAN), None);
+    assert_eq!(OptFiniteF64::from_option(None), Some(OptFiniteF64::NONE));
+    assert_eq!(OptFiniteF64::from_option(Some(f64::INFINITY)), None);
+    let o1 = of(3.25);
+    assert!(o1.is_some());
+    assert!(!o1.is_none());
+    assert_eq!(o1.get(), Some(3.25));
+    assert_ne!(o1, OptFiniteF64::NONE);
+    assert_eq!(OptFiniteF64::NONE, OptFiniteF64::NONE);
+    let mut omap = HashMap::new();
+    omap.insert(o1, 1);
+    omap.insert(OptFiniteF64::NONE, 2);
+    assert_eq!(omap.get(&o1), Some(&1));
+    assert_eq!(omap.get(&OptFiniteF64::NONE), Some(&2));
+    assert_eq!(
+        serde_json::from_str::<OptFiniteF64>(&serde_json::to_string(&o1).unwrap()).unwrap(),
+        o1
+    );
+    assert_eq!(
+        serde_json::from_str::<OptFiniteF64>(&serde_json::to_string(&OptFiniteF64::NONE).unwrap())
+            .unwrap(),
+        OptFiniteF64::NONE
+    );
+
+    assert!(CalendarDate::is_leap_year(2024));
+    assert!(!CalendarDate::is_leap_year(2026));
+    assert_eq!(CalendarDate::days_in_month(2024, 2), 29);
+    let valid_date = CalendarDate {
+        year: 2026,
+        month: 3,
+        day: 15,
+    };
+    assert_eq!(
+        serde_json::from_str::<CalendarDate>(&serde_json::to_string(&valid_date).unwrap()).unwrap(),
+        valid_date
+    );
+    assert!(serde_json::from_str::<CalendarDate>(r#"{"year":2026,"month":2,"day":29}"#).is_err());
+    assert!(serde_json::from_str::<CalendarDate>(r#"{"year":1969,"month":12,"day":31}"#).is_err());
+
+    assert!(CalendarEventMetrics::default().is_empty());
 }
 
 #[test]
@@ -266,7 +423,8 @@ fn session_identity_and_entitlement_state_machines() {
         },
         next_change_at: Some(UnixMillis::new(1_700_000_000_000).unwrap()),
     };
-    assert_eq!(ent.features.x_feed, 25);
+    let ent_copy = ent;
+    assert_eq!(ent_copy.features.x_feed, 25);
     assert_eq!(SessionEntitlements::default().revision, 0);
 
     let states = [
@@ -293,20 +451,20 @@ proptest! {
         t1 in 0i64..1_000_000,
         t2 in 0i64..1_000_000,
         t3 in 0i64..1_000_000,
-        a1 in "[a-z0-9]{1,8}",
-        a2 in "[a-z0-9]{1,8}",
-        a3 in "[a-z0-9]{1,8}",
+        a1 in any::<[u8; 20]>(),
+        a2 in any::<[u8; 20]>(),
+        a3 in any::<[u8; 20]>(),
     ) {
         let w1 = WalletSelection {
-            address: SmolStr::new(a1),
+            address: WalletAddress::Evm(EvmAddress::from_bytes(a1)),
             created_at_ms: UnixMillis::new(t1).unwrap(),
         };
         let w2 = WalletSelection {
-            address: SmolStr::new(a2),
+            address: WalletAddress::Evm(EvmAddress::from_bytes(a2)),
             created_at_ms: UnixMillis::new(t2).unwrap(),
         };
         let w3 = WalletSelection {
-            address: SmolStr::new(a3),
+            address: WalletAddress::Evm(EvmAddress::from_bytes(a3)),
             created_at_ms: UnixMillis::new(t3).unwrap(),
         };
 
@@ -325,6 +483,80 @@ proptest! {
             prop_assert_eq!(o12, Ordering::Greater);
         } else {
             prop_assert_eq!(o12, w1.address.cmp(&w2.address));
+        }
+    }
+
+    #[test]
+    fn calendar_date_epoch_days_monotonic_and_antisymmetric(
+        y1 in 1970i16..=2100,
+        m1 in 1u8..=12,
+        d1 in 1u8..=31,
+        y2 in 1970i16..=2100,
+        m2 in 1u8..=12,
+        d2 in 1u8..=31,
+    ) {
+        let a = CalendarDate { year: y1, month: m1, day: d1 };
+        let b = CalendarDate { year: y2, month: m2, day: d2 };
+        if a.is_valid() && b.is_valid() {
+            let da = a.to_epoch_days().unwrap();
+            let db = b.to_epoch_days().unwrap();
+            prop_assert_eq!(a.cmp(&b), da.cmp(&db));
+            prop_assert_eq!(a.days_until(b), Some(db - da));
+            prop_assert_eq!(b.days_until(a), Some(da - db));
+        }
+    }
+
+    #[test]
+    fn parse_x_handle_or_url_never_panics_and_idempotent(raw in "\\PC{0,300}") {
+        if let Ok(handle) = parse_x_handle_or_url(&raw) {
+            prop_assert!(!handle.is_empty());
+            prop_assert!(handle.len() <= MAX_X_USERNAME_LEN);
+            prop_assert!(!handle.is_heap_allocated());
+            prop_assert!(handle.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+            prop_assert_eq!(parse_x_handle_or_url(handle.as_str()), Ok(handle));
+        }
+    }
+
+    #[test]
+    fn compare_calendar_events_total_order_laws(
+        d1 in 1u8..=28,
+        d2 in 1u8..=28,
+        d3 in 1u8..=28,
+        s1 in prop::option::of(0u32..86_400),
+        s2 in prop::option::of(0u32..86_400),
+        s3 in prop::option::of(0u32..86_400),
+        i1 in 0u8..4,
+        i2 in 0u8..4,
+        i3 in 0u8..4,
+    ) {
+        let mk = |day: u8, sec: Option<u32>, imp: u8, id: &'static str| CalendarEvent {
+            event_id: SmolStr::new_static(id),
+            series_id: None,
+            date: CalendarDate { year: 2026, month: 5, day },
+            seconds_of_day: sec.and_then(SecondOfDay::new),
+            country_code: AsciiCode16::new_static("US"),
+            currency: Some(AsciiCode8::new_static("USD")),
+            category: CalendarCategory::Inflation,
+            name: SmolStr::new_static("CPI"),
+            importance: match imp {
+                0 => CalendarImportance::Unspecified,
+                1 => CalendarImportance::Low,
+                2 => CalendarImportance::Medium,
+                _ => CalendarImportance::High,
+            },
+            reference: None,
+            metrics: CalendarEventMetrics::default(),
+            polarity: CalendarPolarity::Neutral,
+        };
+        let e1 = mk(d1, s1, i1, "a");
+        let e2 = mk(d2, s2, i2, "b");
+        let e3 = mk(d3, s3, i3, "c");
+
+        prop_assert_eq!(compare_calendar_events(&e1, &e1), Ordering::Equal);
+        let o12 = compare_calendar_events(&e1, &e2);
+        prop_assert_eq!(o12, compare_calendar_events(&e2, &e1).reverse());
+        if o12 == Ordering::Less && compare_calendar_events(&e2, &e3) == Ordering::Less {
+            prop_assert_eq!(compare_calendar_events(&e1, &e3), Ordering::Less);
         }
     }
 }
@@ -405,8 +637,8 @@ fn domain_models_news_indices_etf_and_calendar() {
         name: label,
         asset_class: MarketIndexAssetClass::EquityIndex,
         price_decimals: 2,
-        market_id: Some(SmolStr::new_static("XNYS")),
-        currency: Some(SmolStr::new_static("USD")),
+        market_id: Some(AsciiCode16::new_static("XNYS")),
+        currency: Some(AsciiCode8::new_static("USD")),
         featured: true,
     };
     let catalog = MarketIndicesCatalog {
@@ -419,22 +651,22 @@ fn domain_models_news_indices_etf_and_calendar() {
 
     let quote = MarketIndexQuote {
         code: SmolStr::new_static("SPX"),
-        last_price: 5000.25,
-        open_price: 4990.0,
-        high_price: 5010.5,
-        low_price: 4980.0,
-        prev_close_price: 4995.0,
-        change_pct: 0.1051,
+        last_price: ff(5000.25),
+        open_price: ff(4990.0),
+        high_price: ff(5010.5),
+        low_price: ff(4980.0),
+        prev_close_price: ff(4995.0),
+        change_pct: ff(0.1051),
         is_trading: true,
         timestamp_ms: UnixMillis::ZERO,
     };
     let index_intraday = MarketIndexIntradaySeries {
         code: SmolStr::new_static("SPX"),
-        prev_close_price: 4995.0,
+        prev_close_price: ff(4995.0),
         is_previous_session: false,
         points: vec![MarketIndexIntradayPoint {
             timestamp_ms: UnixMillis::ZERO,
-            price: 5000.25,
+            price: ff(5000.25),
         }],
     };
     assert_ne!(
@@ -459,8 +691,8 @@ fn domain_models_news_indices_etf_and_calendar() {
             tickers: vec![SmolStr::new_static("IBIT")],
             rows: vec![EtfFlowRow {
                 date,
-                values: vec![Some(123.45)],
-                total: Some(123.45),
+                values: vec![of(123.45)],
+                total: of(123.45),
             }],
         }],
         updated_at_ms: UnixMillis::ZERO,
@@ -618,7 +850,7 @@ fn domain_models_news_indices_etf_and_calendar() {
 
     let metric = |display: &str, numeric: f64, unit: &str| CalendarMetricValue {
         display: SmolStr::new(display),
-        numeric: Some(numeric),
+        numeric: of(numeric),
         unit: Some(SmolStr::new(unit)),
     };
 
@@ -626,36 +858,42 @@ fn domain_models_news_indices_etf_and_calendar() {
         event_id: SmolStr::new_static("ev-cpi-1"),
         series_id: Some(SmolStr::new_static("us-cpi-yoy")),
         date,
-        seconds_of_day: Some(3600),
-        country_code: SmolStr::new_static("US"),
-        currency: Some(SmolStr::new_static("USD")),
+        seconds_of_day: SecondOfDay::new(3600),
+        country_code: AsciiCode16::new_static("US"),
+        currency: Some(AsciiCode8::new_static("USD")),
         category: CalendarCategory::Inflation,
         name: SmolStr::new_static("CPI"),
         importance: CalendarImportance::High,
         reference: Some(SmolStr::new_static("Nov")),
-        actual: Some(metric("2.7%", 2.7, "%")),
-        forecast: Some(metric("2.6%", 2.6, "%")),
-        previous: Some(metric("2.5%", 2.5, "%")),
-        revised_previous: Some(metric("2.4%", 2.4, "%")),
+        metrics: CalendarEventMetrics {
+            actual: Some(metric("2.7%", 2.7, "%")),
+            forecast: Some(metric("2.6%", 2.6, "%")),
+            previous: Some(metric("2.5%", 2.5, "%")),
+            revised_previous: Some(metric("2.4%", 2.4, "%")),
+        },
         polarity: CalendarPolarity::HigherIsStronger,
     };
+    assert_eq!(cal_ev.actual().unwrap().display.as_str(), "2.7%");
+    assert_eq!(cal_ev.forecast().unwrap().display.as_str(), "2.6%");
+    assert_eq!(cal_ev.previous().unwrap().display.as_str(), "2.5%");
+    assert_eq!(cal_ev.revised_previous().unwrap().display.as_str(), "2.4%");
+    assert!(!cal_ev.metrics.is_empty());
+
     let cal_all_day = CalendarEvent {
         event_id: SmolStr::new_static("ev-holiday-1"),
         series_id: None,
         date,
         seconds_of_day: None,
-        country_code: SmolStr::new_static("JP"),
+        country_code: AsciiCode16::new_static("JP"),
         currency: None,
         category: CalendarCategory::Holiday,
         name: SmolStr::new_static("Bank Holiday"),
         importance: CalendarImportance::Low,
         reference: None,
-        actual: None,
-        forecast: None,
-        previous: None,
-        revised_previous: None,
+        metrics: CalendarEventMetrics::default(),
         polarity: CalendarPolarity::Neutral,
     };
+    assert!(cal_all_day.actual().is_none());
     assert_eq!(
         compare_calendar_events(&cal_all_day, &cal_ev),
         Ordering::Less
@@ -729,11 +967,11 @@ fn domain_models_news_indices_etf_and_calendar() {
             indicators: vec![CnnIndicatorSeries {
                 kind: CnnIndicatorKind::MarketMomentumSp500,
                 current_score_bps: 5200,
-                latest_value: Some(5900.0),
+                latest_value: of(5900.0),
                 history: vec![CnnIndicatorPoint {
                     date,
-                    value: 5900.0,
-                    reference: Some(5750.0),
+                    value: ff(5900.0),
+                    reference: of(5750.0),
                 }],
                 updated_at_ms: UnixMillis::ZERO,
             }],
@@ -758,15 +996,15 @@ fn wallet_ordering_and_x_curated_feed_models() {
     assert_eq!(wc_set.len(), 2);
 
     let ws1 = WalletSelection {
-        address: SmolStr::new_static("0xa"),
+        address: evm_wallet(ETH_ADDR_A),
         created_at_ms: UnixMillis::new(10).unwrap(),
     };
     let ws2 = WalletSelection {
-        address: SmolStr::new_static("0xb"),
+        address: evm_wallet(ETH_ADDR_B),
         created_at_ms: UnixMillis::new(10).unwrap(),
     };
     let ws3 = WalletSelection {
-        address: SmolStr::new_static("0xc"),
+        address: evm_wallet(ETH_ADDR_C),
         created_at_ms: UnixMillis::new(20).unwrap(),
     };
     assert_eq!(compare_wallet_selections(&ws1, &ws2), Ordering::Less);
@@ -817,17 +1055,15 @@ fn wallet_ordering_and_x_curated_feed_models() {
         chain: WalletChain::Ethereum,
         event_id: SmolStr::new_static("ev1"),
         tx_hash: SmolStr::new_static("0xdeadbeef"),
-        from_address: Some(SmolStr::new_static("0xa")),
-        to_address: Some(SmolStr::new_static("0xb")),
-        amount: SmolStr::new_static("1.5"),
+        from_address: Some(evm_wallet(ETH_ADDR_A)),
+        to_address: Some(evm_wallet(ETH_ADDR_B)),
+        amount: Decimal::new(15, 1),
         token_symbol: SmolStr::new_static("ETH"),
-        token_address: Some(SmolStr::new_static(
-            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
-        )),
+        token_address: Some(evm_wallet(ETH_USDC)),
         token_decimals: Some(18),
         asset_kind: WalletAssetKind::Native,
         tx_kind: WalletTxKind::Transfer,
-        usd_value: Some(3_750.5),
+        usd_value: Some(Decimal::new(37_505, 1)),
         timestamp_ms: UnixMillis::ZERO,
     };
     let transfer_clone = transfer.clone();
@@ -836,7 +1072,7 @@ fn wallet_ordering_and_x_curated_feed_models() {
     assert_eq!(transfer.token_decimals, Some(18));
     assert_eq!(transfer.asset_kind, WalletAssetKind::Native);
     assert_eq!(transfer.tx_kind, WalletTxKind::Transfer);
-    assert_eq!(transfer.usd_value, Some(3_750.5));
+    assert_eq!(transfer.usd_value, Some(Decimal::new(37_505, 1)));
     assert!(transfer.token_address.is_some());
     let mut different_transfer = transfer.clone();
     different_transfer.usd_value = None;
@@ -923,10 +1159,10 @@ fn wallet_ordering_and_x_curated_feed_models() {
         is_self_thread: true,
         is_backfill: false,
         stage: 1,
-        reference: Some(XPostReference::Repost(XRepostedPost {
+        reference: Some(Box::new(XPostReference::Repost(XRepostedPost {
             content: inner_content.clone(),
             quote: Some(inner_content.clone()),
-        })),
+        }))),
     };
     assert_eq!(post_repost.canonical_root_id(), 3);
     assert!(!post_repost.is_edited());
@@ -943,7 +1179,7 @@ fn wallet_ordering_and_x_curated_feed_models() {
         is_self_thread: false,
         is_backfill: true,
         stage: 2,
-        reference: Some(XPostReference::Quote(inner_content)),
+        reference: Some(Box::new(XPostReference::Quote(inner_content))),
     };
     assert_eq!(post_edited.canonical_root_id(), 4);
     assert!(post_edited.is_edited());
@@ -1053,8 +1289,14 @@ fn wallet_ordering_and_x_curated_feed_models() {
         "",
         "   ",
         "@",
+        "@@alice",
+        "https://x.com///alice",
+        "https://x.com/ alice",
+        "x.com//alice",
+        "x.com/ alice",
         "alice\n",
         "alice\t",
+        "alice\u{0085}",
         "sixteen_char_id1",
         "bad-char",
         "bad.char",
@@ -1085,6 +1327,12 @@ fn wallet_ordering_and_x_curated_feed_models() {
 
 #[test]
 fn in_memory_kytrix_hub_auth_and_entitlements() {
+    let custom = InMemoryKytrixHub::with_portal_url(SmolStr::new_static("https://custom.local"));
+    assert_eq!(
+        KytrixAuthService::account_portal_url(&custom),
+        "https://custom.local"
+    );
+
     let hub = InMemoryKytrixHub::default();
     assert_eq!(hub.session_state(), AuthSessionState::SignedOut);
     assert_eq!(
@@ -1147,7 +1395,7 @@ fn in_memory_kytrix_hub_auth_and_entitlements() {
         },
         next_change_at: None,
     };
-    hub.set_entitlements(Some(ent.clone()));
+    hub.set_entitlements(Some(ent));
     assert!(block_on(ent_rx.changed()).is_ok());
     assert_eq!(*ent_rx.borrow(), Some(ent));
 
@@ -1244,7 +1492,7 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
             indicators: vec![CnnIndicatorSeries {
                 kind: CnnIndicatorKind::MarketVolatilityVix,
                 current_score_bps: 4100,
-                latest_value: Some(19.5),
+                latest_value: of(19.5),
                 history: Vec::new(),
                 updated_at_ms: UnixMillis::new(350).unwrap(),
             }],
@@ -1288,14 +1536,25 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         Ok(XPostsBatch::default())
     );
 
+    assert!(matches!(
+        block_on(hub.add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("bad-eth"))),
+        MutationOutcome::Rejected(KytrixError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        block_on(hub.remove_wallet_selection(WalletChain::Solana, SmolStr::new_static("bad-sol"))),
+        MutationOutcome::Rejected(KytrixError::InvalidArgument { .. })
+    ));
+
     let eth_added =
-        block_on(hub.add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("0xabc")));
+        block_on(hub.add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static(ETH_ADDR_A)));
     assert!(matches!(eth_added, MutationOutcome::Confirmed(ref v) if v.len() == 1));
-    let eth_dup =
-        block_on(hub.add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("0xabc")));
+    let eth_dup = block_on(hub.add_wallet_selection(
+        WalletChain::Ethereum,
+        SmolStr::new(ETH_ADDR_A.to_ascii_uppercase()),
+    ));
     assert!(matches!(eth_dup, MutationOutcome::Confirmed(ref v) if v.len() == 1));
     let sol_added =
-        block_on(hub.add_wallet_selection(WalletChain::Solana, SmolStr::new_static("So111")));
+        block_on(hub.add_wallet_selection(WalletChain::Solana, SmolStr::new_static(SOL_ADDR_A)));
     assert!(matches!(sol_added, MutationOutcome::Confirmed(ref v) if v.len() == 1));
 
     assert_eq!(
@@ -1311,11 +1570,13 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         1
     );
     assert_eq!(
-        block_on(hub.remove_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("0xabc"))),
+        block_on(
+            hub.remove_wallet_selection(WalletChain::Ethereum, SmolStr::new_static(ETH_ADDR_A))
+        ),
         MutationOutcome::Confirmed(Vec::new())
     );
     assert_eq!(
-        block_on(hub.remove_wallet_selection(WalletChain::Solana, SmolStr::new_static("So111"))),
+        block_on(hub.remove_wallet_selection(WalletChain::Solana, SmolStr::new_static(SOL_ADDR_A))),
         MutationOutcome::Confirmed(Vec::new())
     );
 
@@ -1449,22 +1710,22 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         block_on(hub.wallet_selections(WalletChain::Solana)),
         Err(KytrixError::NotSignedIn)
     );
-    assert!(matches!(
-        block_on(hub.add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static("0x1"))),
-        MutationOutcome::Confirmed(_)
-    ));
     assert_eq!(
-        block_on(hub.remove_wallet_selection(WalletChain::Solana, SmolStr::new_static("s1"))),
-        MutationOutcome::Confirmed(Vec::new())
+        block_on(hub.add_wallet_selection(WalletChain::Ethereum, SmolStr::new_static(ETH_ADDR_A))),
+        MutationOutcome::Rejected(KytrixError::NotSignedIn)
+    );
+    assert_eq!(
+        block_on(hub.remove_wallet_selection(WalletChain::Solana, SmolStr::new_static(SOL_ADDR_A))),
+        MutationOutcome::Rejected(KytrixError::NotSignedIn)
     );
     assert_eq!(block_on(hub.x_selections()), Err(KytrixError::NotSignedIn));
-    assert!(matches!(
+    assert_eq!(
         block_on(hub.add_x_selection(99)),
-        MutationOutcome::Confirmed(_)
-    ));
+        MutationOutcome::Rejected(KytrixError::NotSignedIn)
+    );
     assert_eq!(
         block_on(hub.remove_x_selection(99)),
-        MutationOutcome::Confirmed(Vec::new())
+        MutationOutcome::Rejected(KytrixError::NotSignedIn)
     );
     assert_eq!(
         block_on(hub.resolve_x_handle(SmolStr::new_static("@alice"))),
@@ -1497,12 +1758,12 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     });
     let index_quote = MarketIndexQuote {
         code: SmolStr::new_static("SPX"),
-        last_price: 5000.0,
-        open_price: 5000.0,
-        high_price: 5000.0,
-        low_price: 5000.0,
-        prev_close_price: 5000.0,
-        change_pct: 0.0,
+        last_price: ff(5000.0),
+        open_price: ff(5000.0),
+        high_price: ff(5000.0),
+        low_price: ff(5000.0),
+        prev_close_price: ff(5000.0),
+        change_pct: ff(0.0),
         is_trading: true,
         timestamp_ms: UnixMillis::ZERO,
     };
@@ -1510,15 +1771,15 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         chain: WalletChain::Ethereum,
         event_id: SmolStr::new_static("e1"),
         tx_hash: SmolStr::new_static("0xdeadbeef"),
-        from_address: Some(SmolStr::new_static("0x1")),
-        to_address: Some(SmolStr::new_static("0x2")),
-        amount: SmolStr::new_static("1"),
+        from_address: Some(evm_wallet(ETH_ADDR_A)),
+        to_address: Some(evm_wallet(ETH_ADDR_B)),
+        amount: Decimal::ONE,
         token_symbol: SmolStr::new_static("ETH"),
         token_address: None,
         token_decimals: Some(18),
         asset_kind: WalletAssetKind::Native,
         tx_kind: WalletTxKind::Transfer,
-        usd_value: Some(2_500.0),
+        usd_value: Some(Decimal::new(2500, 0)),
         timestamp_ms: UnixMillis::ZERO,
     };
     let sol_transfer = WalletTransfer {
@@ -1526,8 +1787,8 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         event_id: SmolStr::new_static("s1"),
         tx_hash: SmolStr::new_static("5sig"),
         from_address: None,
-        to_address: Some(SmolStr::new_static("So2")),
-        amount: SmolStr::new_static("2"),
+        to_address: Some(sol_wallet(SOL_ADDR_B)),
+        amount: Decimal::new(2, 0),
         token_symbol: SmolStr::new_static("SOL"),
         token_address: None,
         token_decimals: Some(9),
@@ -1557,7 +1818,9 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
     {
         let st = hub.state.read();
         st.news_producers[0].try_push(news_event.clone());
-        st.index_producers[0].try_push(MarketIndexEvent::Quote(index_quote.clone()));
+        st.index_producers[0]
+            .producer
+            .try_push(MarketIndexEvent::Quote(index_quote.clone()));
         st.eth_producers[0].try_push(eth_transfer.clone());
         st.sol_producers[0].try_push(sol_transfer.clone());
         st.x_producers[0].try_push(x_event.clone());
@@ -1591,11 +1854,21 @@ fn in_memory_kytrix_hub_data_streams_mutations_and_media() {
         block_on(hub.fetch("https://cdn.example.com/missing.png", true, &cancel)),
         Err(KytrixError::NotFound)
     );
-    block_on(hub.evict(media_url));
+    cancel.cancel();
     assert_eq!(
         block_on(hub.fetch(media_url, false, &cancel)),
+        Err(KytrixError::Cancelled)
+    );
+    let fresh_cancel = CancellationToken::new();
+    block_on(hub.evict(media_url));
+    assert_eq!(
+        block_on(hub.fetch(media_url, false, &fresh_cancel)),
         Err(KytrixError::NotFound)
     );
+
+    drop(news_stream);
+    let _news2 = block_on(hub.subscribe_news()).unwrap();
+    assert_eq!(hub.state.read().news_producers.len(), 1);
     let _ = InMemoryKytrixState::default();
 }
 
@@ -1632,17 +1905,14 @@ fn in_memory_kytrix_hub_calendar_range_detail_and_guards() {
         event_id: SmolStr::new_static("ev-1"),
         series_id: Some(SmolStr::new_static("s-1")),
         date: d2,
-        seconds_of_day: Some(45_000),
-        country_code: SmolStr::new_static("US"),
-        currency: Some(SmolStr::new_static("USD")),
+        seconds_of_day: SecondOfDay::new(45_000),
+        country_code: AsciiCode16::new_static("US"),
+        currency: Some(AsciiCode8::new_static("USD")),
         category: CalendarCategory::Inflation,
         name: SmolStr::new_static("CPI"),
         importance: CalendarImportance::High,
         reference: None,
-        actual: None,
-        forecast: None,
-        previous: None,
-        revised_previous: None,
+        metrics: CalendarEventMetrics::default(),
         polarity: CalendarPolarity::HigherIsStronger,
     };
     let ev_all_day = CalendarEvent {
@@ -1650,16 +1920,13 @@ fn in_memory_kytrix_hub_calendar_range_detail_and_guards() {
         series_id: None,
         date: d2,
         seconds_of_day: None,
-        country_code: SmolStr::new_static("JP"),
-        currency: Some(SmolStr::new_static("JPY")),
+        country_code: AsciiCode16::new_static("JP"),
+        currency: Some(AsciiCode8::new_static("JPY")),
         category: CalendarCategory::Holiday,
         name: SmolStr::new_static("Holiday"),
         importance: CalendarImportance::Low,
         reference: None,
-        actual: None,
-        forecast: None,
-        previous: None,
-        revised_previous: None,
+        metrics: CalendarEventMetrics::default(),
         polarity: CalendarPolarity::Neutral,
     };
     let ev_outside = CalendarEvent {
@@ -1969,7 +2236,7 @@ fn in_memory_kytrix_hub_concurrent_readers_writers_and_stream_backpressure() {
 }
 
 #[test]
-fn in_memory_kytrix_hub_market_index_replay_and_publish_helpers() {
+fn in_memory_kytrix_hub_market_index_replay_filtering_and_publish_helpers() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1985,22 +2252,22 @@ fn in_memory_kytrix_hub_market_index_replay_and_publish_helpers() {
             let ts = UnixMillis::new(1_750_000_000_000 + (i as i64) * 1_000).unwrap();
             hub.publish_market_index_quote(MarketIndexQuote {
                 code: code.clone(),
-                last_price: 100.0 + (i as f64),
-                open_price: 100.0,
-                high_price: 101.0 + (i as f64),
-                low_price: 99.0,
-                prev_close_price: 100.0,
-                change_pct: 0.5,
+                last_price: ff(100.0 + (i as f64)),
+                open_price: ff(100.0),
+                high_price: ff(101.0 + (i as f64)),
+                low_price: ff(99.0),
+                prev_close_price: ff(100.0),
+                change_pct: ff(0.5),
                 is_trading: true,
                 timestamp_ms: ts,
             });
             hub.publish_market_index_intraday(MarketIndexIntradaySeries {
                 code: code.clone(),
-                prev_close_price: 100.0,
+                prev_close_price: ff(100.0),
                 is_previous_session: false,
                 points: vec![MarketIndexIntradayPoint {
                     timestamp_ms: ts,
-                    price: 100.0 + (i as f64),
+                    price: ff(100.0 + (i as f64)),
                 }],
             });
         }
@@ -2027,6 +2294,13 @@ fn in_memory_kytrix_hub_market_index_replay_and_publish_helpers() {
             );
         }
 
+        let mut only_one_stream = hub
+            .subscribe_market_indices(vec![SmolStr::new_static("IDX001")])
+            .await
+            .unwrap();
+        let _ = only_one_stream.recv().await;
+        let _ = only_one_stream.recv().await;
+
         let dead_stream = hub
             .subscribe_market_indices(vec![SmolStr::new_static("IDX000")])
             .await
@@ -2035,21 +2309,21 @@ fn in_memory_kytrix_hub_market_index_replay_and_publish_helpers() {
 
         let live_intraday = MarketIndexIntradaySeries {
             code: SmolStr::new_static("IDX000"),
-            prev_close_price: 100.0,
+            prev_close_price: ff(100.0),
             is_previous_session: true,
             points: vec![MarketIndexIntradayPoint {
                 timestamp_ms: UnixMillis::new(1_750_000_999_000).unwrap(),
-                price: 105.0,
+                price: ff(105.0),
             }],
         };
         let live_quote = MarketIndexQuote {
             code: SmolStr::new_static("IDX000"),
-            last_price: 105.0,
-            open_price: 100.0,
-            high_price: 106.0,
-            low_price: 99.5,
-            prev_close_price: 100.0,
-            change_pct: 5.0,
+            last_price: ff(105.0),
+            open_price: ff(100.0),
+            high_price: ff(106.0),
+            low_price: ff(99.5),
+            prev_close_price: ff(100.0),
+            change_pct: ff(5.0),
             is_trading: false,
             timestamp_ms: UnixMillis::new(1_750_000_999_000).unwrap(),
         };
@@ -2064,6 +2338,23 @@ fn in_memory_kytrix_hub_market_index_replay_and_publish_helpers() {
             full_stream.recv().await,
             Some(StreamEvent::Item(MarketIndexEvent::Quote(live_quote)))
         );
-        assert_eq!(hub.state.read().index_producers.len(), 1);
+
+        let quote_for_one = MarketIndexQuote {
+            code: SmolStr::new_static("IDX001"),
+            last_price: ff(200.0),
+            open_price: ff(199.0),
+            high_price: ff(201.0),
+            low_price: ff(198.0),
+            prev_close_price: ff(199.0),
+            change_pct: ff(0.5),
+            is_trading: true,
+            timestamp_ms: UnixMillis::new(1_750_001_000_000).unwrap(),
+        };
+        hub.publish_market_index_quote(quote_for_one.clone());
+        assert_eq!(
+            only_one_stream.recv().await,
+            Some(StreamEvent::Item(MarketIndexEvent::Quote(quote_for_one)))
+        );
+        assert_eq!(hub.state.read().index_producers.len(), 2);
     });
 }

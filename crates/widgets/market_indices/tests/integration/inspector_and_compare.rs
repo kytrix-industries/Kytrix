@@ -474,29 +474,29 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
     let pct_pts = vec![
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS - 120_000),
-            price: 100.0,
+            price: crate::fixtures::fin(100.0),
         },
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS - 60_000),
-            price: 120.0,
+            price: crate::fixtures::fin(120.0),
         },
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS),
-            price: 99.9,
+            price: crate::fixtures::fin(99.9),
         },
     ];
     let bps_pts = vec![
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS - 120_000),
-            price: 4.00,
+            price: crate::fixtures::fin(4.00),
         },
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS - 60_000),
-            price: 4.01,
+            price: crate::fixtures::fin(4.01),
         },
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS),
-            price: 3.60,
+            price: crate::fixtures::fin(3.60),
         },
     ];
     let asym_inputs = [
@@ -541,21 +541,21 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
     let rev_pct_pts = vec![
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS - 60_000),
-            price: 100.1,
+            price: crate::fixtures::fin(100.1),
         },
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS),
-            price: 80.0,
+            price: crate::fixtures::fin(80.0),
         },
     ];
     let rev_bps_pts = vec![
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS - 60_000),
-            price: 4.40,
+            price: crate::fixtures::fin(4.40),
         },
         MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS),
-            price: 3.99,
+            price: crate::fixtures::fin(3.99),
         },
     ];
     let rev_inputs = [
@@ -676,12 +676,12 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("BNEG"),
-        last_price: -4.750,
-        open_price: -5.130,
-        high_price: -4.550,
-        low_price: -5.400,
-        prev_close_price: -5.250,
-        change_pct: (0.500 / 5.250) * 100.0,
+        last_price: crate::fixtures::fin(-4.750),
+        open_price: crate::fixtures::fin(-5.130),
+        high_price: crate::fixtures::fin(-4.550),
+        low_price: crate::fixtures::fin(-5.400),
+        prev_close_price: crate::fixtures::fin(-5.250),
+        change_pct: crate::fixtures::fin((0.500 / 5.250) * 100.0),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });
@@ -712,17 +712,17 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
     hub.publish_market_index_quote(make_quote("EQ1PT", 5000.0, 4950.0, true, DEFAULT_NOW_MS));
     hub.publish_market_index_intraday(MarketIndexIntradaySeries {
         code: SmolStr::new_static("EQ1PT"),
-        prev_close_price: 4950.0,
+        prev_close_price: crate::fixtures::fin(4950.0),
         is_previous_session: false,
         points: vec![MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS),
-            price: 5000.0,
+            price: crate::fixtures::fin(5000.0),
         }],
     });
     hub.publish_market_index_quote(make_quote("EQ0PT", 3000.0, 3000.0, true, DEFAULT_NOW_MS));
     hub.publish_market_index_intraday(MarketIndexIntradaySeries {
         code: SmolStr::new_static("EQ0PT"),
-        prev_close_price: 3000.0,
+        prev_close_price: crate::fixtures::fin(3000.0),
         is_previous_session: false,
         points: Vec::new(),
     });
@@ -754,25 +754,20 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
     assert_contains_text(h.window(), "0.0 bps");
     assert_contains_text(h.window(), "1,250.500%");
 
-    hub.publish_market_index_quote(MarketIndexQuote {
-        code: SmolStr::new_static("BNEG"),
-        last_price: f64::NAN,
-        open_price: f64::INFINITY,
-        high_price: f64::NEG_INFINITY,
-        low_price: f64::NAN,
-        prev_close_price: f64::NAN,
-        change_pct: f64::NAN,
-        is_trading: true,
-        timestamp_ms: ts(DEFAULT_NOW_MS + 1_000),
-    });
+    assert_eq!(kytrix_model::domains::FiniteF64::new(f64::NAN), None);
+    assert_eq!(kytrix_model::domains::FiniteF64::new(f64::INFINITY), None);
+    assert_eq!(
+        kytrix_model::domains::FiniteF64::new(f64::NEG_INFINITY),
+        None
+    );
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("EQ1PT"),
-        last_price: 5010.0,
-        open_price: f64::NAN,
-        high_price: f64::INFINITY,
-        low_price: f64::NEG_INFINITY,
-        prev_close_price: f64::NAN,
-        change_pct: f64::NAN,
+        last_price: crate::fixtures::fin(5010.0),
+        open_price: crate::fixtures::fin(0.0),
+        high_price: crate::fixtures::fin(0.0),
+        low_price: crate::fixtures::fin(0.0),
+        prev_close_price: crate::fixtures::fin(0.0),
+        change_pct: crate::fixtures::fin(0.0),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS + 1_000),
     });
@@ -1216,7 +1211,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
         hub.publish_market_index_quote(make_quote("SPX", price, 5500.0, true, ts_ms));
         hub.publish_market_index_intraday(MarketIndexIntradaySeries {
             code: SmolStr::new_static("SPX"),
-            prev_close_price: 5500.0,
+            prev_close_price: crate::fixtures::fin(5500.0),
             is_previous_session: false,
             points: {
                 let mut pts = make_intraday(
@@ -1230,7 +1225,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
                 .points;
                 pts.push(MarketIndexIntradayPoint {
                     timestamp_ms: ts(ts_ms),
-                    price,
+                    price: crate::fixtures::fin(price),
                 });
                 pts
             },
@@ -1301,7 +1296,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
         hub.publish_market_index_quote(make_quote("SPX", price, 5500.0, true, ts_ms));
         hub.publish_market_index_intraday(MarketIndexIntradaySeries {
             code: SmolStr::new_static("SPX"),
-            prev_close_price: 5500.0,
+            prev_close_price: crate::fixtures::fin(5500.0),
             is_previous_session: false,
             points: {
                 let mut pts = make_intraday(
@@ -1315,7 +1310,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
                 .points;
                 pts.push(MarketIndexIntradayPoint {
                     timestamp_ms: ts(ts_ms),
-                    price,
+                    price: crate::fixtures::fin(price),
                 });
                 pts
             },

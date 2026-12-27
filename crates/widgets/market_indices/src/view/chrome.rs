@@ -153,6 +153,23 @@ pub struct ChromeDom {
     last_quota_locale: Locale,
     last_gainer_visible: bool,
     last_loser_visible: bool,
+    last_view: Option<MarketIndicesView>,
+    last_status_idx: Option<usize>,
+    last_dir_idx: Option<usize>,
+    last_is_wide: Option<bool>,
+    last_reset_visible: Option<bool>,
+    last_group_visible: Option<bool>,
+    last_group_by_category: Option<bool>,
+    last_collapse_visible: Option<bool>,
+    last_all_collapsed: Option<bool>,
+    last_heatmap_visible: Option<bool>,
+    last_heatmap_sizing: Option<HeatmapSizing>,
+    last_compare_visible: Option<bool>,
+    last_compare_axis: Option<CompareAxis>,
+    last_overflow_filter_count: Option<usize>,
+    last_overflow_active: Option<bool>,
+    last_cat_fp: u64,
+    last_cat_selected: Option<usize>,
 }
 
 impl ChromeDom {
@@ -622,6 +639,23 @@ impl ChromeDom {
             last_quota_locale: lang.current(),
             last_gainer_visible: false,
             last_loser_visible: false,
+            last_view: None,
+            last_status_idx: None,
+            last_dir_idx: None,
+            last_is_wide: None,
+            last_reset_visible: None,
+            last_group_visible: None,
+            last_group_by_category: None,
+            last_collapse_visible: None,
+            last_all_collapsed: None,
+            last_heatmap_visible: None,
+            last_heatmap_sizing: None,
+            last_compare_visible: None,
+            last_compare_axis: None,
+            last_overflow_filter_count: None,
+            last_overflow_active: None,
+            last_cat_fp: 0,
+            last_cat_selected: None,
         }
     }
 
@@ -661,6 +695,27 @@ impl ChromeDom {
         self.footer_root
     }
 
+    pub fn needs_width_sync(&self, prev_w: f32, next_w: f32) -> bool {
+        if next_w >= WIDE_TOOLBAR_BREAKPOINT_PX && self.overflow_popover.is_some() {
+            return true;
+        }
+        let prev_wide = prev_w <= 1.0 || prev_w >= WIDE_TOOLBAR_BREAKPOINT_PX;
+        let next_wide = next_w <= 1.0 || next_w >= WIDE_TOOLBAR_BREAKPOINT_PX;
+        let prev_narrow = prev_w > 1.0 && prev_w < NARROW_TOOLBAR_BREAKPOINT_PX;
+        let next_narrow = next_w > 1.0 && next_w < NARROW_TOOLBAR_BREAKPOINT_PX;
+        let prev_icon_only = prev_w > 1.0 && prev_w < ICON_ONLY_CHOOSE_BREAKPOINT_PX;
+        let next_icon_only = next_w > 1.0 && next_w < ICON_ONLY_CHOOSE_BREAKPOINT_PX;
+        let prev_gainer = prev_w <= 1.0 || prev_w >= GAINER_PILL_BREAKPOINT_PX;
+        let next_gainer = next_w <= 1.0 || next_w >= GAINER_PILL_BREAKPOINT_PX;
+        let prev_loser = prev_w <= 1.0 || prev_w >= LOSER_PILL_BREAKPOINT_PX;
+        let next_loser = next_w <= 1.0 || next_w >= LOSER_PILL_BREAKPOINT_PX;
+        prev_wide != next_wide
+            || prev_narrow != next_narrow
+            || prev_icon_only != next_icon_only
+            || prev_gainer != next_gainer
+            || prev_loser != next_loser
+    }
+
     pub fn sync(
         &mut self,
         ctx: &mut UiContext<'_>,
@@ -672,8 +727,11 @@ impl ChromeDom {
         let locale_changed = self.cached_locale != locale;
         let view = engine.config.view;
 
-        self.tab_bar
-            .set_active(ctx.window, view_index(view), &ctx.theme);
+        if self.last_view != Some(view) {
+            self.last_view = Some(view);
+            self.tab_bar
+                .set_active(ctx.window, view_index(view), &ctx.theme);
+        }
 
         if body_w >= WIDE_TOOLBAR_BREAKPOINT_PX && self.overflow_popover.is_some() {
             self.dismiss_overflow_popover(ctx.window, &ctx.theme);
@@ -720,84 +778,123 @@ impl ChromeDom {
             .iter()
             .position(|&s| s == engine.status_filter())
             .unwrap_or(0);
-        self.status_select
-            .set_selected(ctx.window, Some(status_idx), &ctx.theme);
+        if self.last_status_idx != Some(status_idx) {
+            self.last_status_idx = Some(status_idx);
+            self.status_select
+                .set_selected(ctx.window, Some(status_idx), &ctx.theme);
+        }
 
         let dir_idx = DirectionFilter::ALL
             .iter()
             .position(|&d| d == engine.direction_filter())
             .unwrap_or(0);
-        self.direction_select
-            .set_selected(ctx.window, Some(dir_idx), &ctx.theme);
+        if self.last_dir_idx != Some(dir_idx) {
+            self.last_dir_idx = Some(dir_idx);
+            self.direction_select
+                .set_selected(ctx.window, Some(dir_idx), &ctx.theme);
+        }
 
         let has_active_filter = engine.has_active_filter();
-        let _ = ctx
-            .window
-            .set_layout_style(self.category_slot, slot_row_layout(is_wide));
-        let _ = ctx
-            .window
-            .set_layout_style(self.status_slot, slot_row_layout(is_wide));
-        let _ = ctx
-            .window
-            .set_layout_style(self.direction_slot, slot_row_layout(is_wide));
-        let _ = ctx.window.set_layout_style(
-            self.reset_filter_slot,
-            slot_row_layout(is_wide && has_active_filter),
-        );
+        if self.last_is_wide != Some(is_wide) {
+            self.last_is_wide = Some(is_wide);
+            let _ = ctx
+                .window
+                .set_layout_style(self.category_slot, slot_row_layout(is_wide));
+            let _ = ctx
+                .window
+                .set_layout_style(self.status_slot, slot_row_layout(is_wide));
+            let _ = ctx
+                .window
+                .set_layout_style(self.direction_slot, slot_row_layout(is_wide));
+        }
+        let show_reset = is_wide && has_active_filter;
+        if self.last_reset_visible != Some(show_reset) {
+            self.last_reset_visible = Some(show_reset);
+            let _ = ctx
+                .window
+                .set_layout_style(self.reset_filter_slot, slot_row_layout(show_reset));
+        }
 
         let show_group_inline = !is_narrow && view != MarketIndicesView::Compare;
-        let _ = ctx
-            .window
-            .set_layout_style(self.group_slot, slot_row_layout(show_group_inline));
-        self.group_seg.set_selected(
-            ctx.window,
-            usize::from(!engine.config.group_by_category),
-            &ctx.theme,
-        );
+        if self.last_group_visible != Some(show_group_inline) {
+            self.last_group_visible = Some(show_group_inline);
+            let _ = ctx
+                .window
+                .set_layout_style(self.group_slot, slot_row_layout(show_group_inline));
+        }
+        if self.last_group_by_category != Some(engine.config.group_by_category) {
+            self.last_group_by_category = Some(engine.config.group_by_category);
+            self.group_seg.set_selected(
+                ctx.window,
+                usize::from(!engine.config.group_by_category),
+                &ctx.theme,
+            );
+        }
 
         let show_collapse_inline = !is_narrow
             && matches!(view, MarketIndicesView::Grid | MarketIndicesView::Table)
             && engine.config.group_by_category;
-        let _ = ctx
-            .window
-            .set_layout_style(self.collapse_slot, slot_row_layout(show_collapse_inline));
+        if self.last_collapse_visible != Some(show_collapse_inline) {
+            self.last_collapse_visible = Some(show_collapse_inline);
+            let _ = ctx
+                .window
+                .set_layout_style(self.collapse_slot, slot_row_layout(show_collapse_inline));
+        }
         let all_collapsed = engine.are_all_categories_collapsed();
         let collapse_icon = if all_collapsed {
             IconName::ArrowsOutLineVertical
         } else {
             IconName::ArrowsInLineVertical
         };
-        let collapse_tip = lang.text(if all_collapsed {
-            "widget.market_indices.expand_all"
-        } else {
-            "widget.market_indices.collapse_all"
-        });
-        self.collapse_btn
-            .set_icon(ctx.window, collapse_icon, &ctx.theme);
-        ctx.window
-            .set_a11y_label(self.collapse_btn.root(), collapse_tip.clone());
-        ctx.window
-            .set_tooltip(self.collapse_btn.root(), Some(collapse_tip.clone()));
+        let collapse_changed = self.last_all_collapsed != Some(all_collapsed) || locale_changed;
+        let mut collapse_tip_cache = None;
+        if collapse_changed {
+            self.last_all_collapsed = Some(all_collapsed);
+            let collapse_tip = lang.text(if all_collapsed {
+                "widget.market_indices.expand_all"
+            } else {
+                "widget.market_indices.collapse_all"
+            });
+            self.collapse_btn
+                .set_icon(ctx.window, collapse_icon, &ctx.theme);
+            ctx.window
+                .set_a11y_label(self.collapse_btn.root(), collapse_tip.clone());
+            ctx.window
+                .set_tooltip(self.collapse_btn.root(), Some(collapse_tip.clone()));
+            collapse_tip_cache = Some(collapse_tip);
+        }
 
-        let _ = ctx.window.set_layout_style(
-            self.heatmap_sizing_slot,
-            slot_row_layout(view == MarketIndicesView::Heatmap),
-        );
-        self.heatmap_sizing_seg.set_selected(
-            ctx.window,
-            heatmap_sizing_index(engine.config.heatmap_sizing),
-            &ctx.theme,
-        );
+        let show_heatmap = view == MarketIndicesView::Heatmap;
+        if self.last_heatmap_visible != Some(show_heatmap) {
+            self.last_heatmap_visible = Some(show_heatmap);
+            let _ = ctx
+                .window
+                .set_layout_style(self.heatmap_sizing_slot, slot_row_layout(show_heatmap));
+        }
+        if self.last_heatmap_sizing != Some(engine.config.heatmap_sizing) {
+            self.last_heatmap_sizing = Some(engine.config.heatmap_sizing);
+            self.heatmap_sizing_seg.set_selected(
+                ctx.window,
+                heatmap_sizing_index(engine.config.heatmap_sizing),
+                &ctx.theme,
+            );
+        }
 
-        let _ = ctx.window.set_layout_style(
-            self.compare_axis_slot,
-            slot_row_layout(view == MarketIndicesView::Compare),
-        );
-        self.compare_axis_seg.set_selected(
-            ctx.window,
-            compare_axis_index(engine.config.compare_axis),
-            &ctx.theme,
-        );
+        let show_compare = view == MarketIndicesView::Compare;
+        if self.last_compare_visible != Some(show_compare) {
+            self.last_compare_visible = Some(show_compare);
+            let _ = ctx
+                .window
+                .set_layout_style(self.compare_axis_slot, slot_row_layout(show_compare));
+        }
+        if self.last_compare_axis != Some(engine.config.compare_axis) {
+            self.last_compare_axis = Some(engine.config.compare_axis);
+            self.compare_axis_seg.set_selected(
+                ctx.window,
+                compare_axis_index(engine.config.compare_axis),
+                &ctx.theme,
+            );
+        }
 
         let show_overflow = !is_wide;
         if self.last_overflow_visible != show_overflow {
@@ -807,14 +904,18 @@ impl ChromeDom {
                 .set_layout_style(self.overflow_slot, slot_row_layout(show_overflow));
         }
         let filter_count = engine.active_filter_count();
-        let badge_lbl = (filter_count > 0).then(|| format_smolstr!("{filter_count}"));
-        self.overflow_btn
-            .set_inline_label(ctx.window, badge_lbl, &ctx.theme);
-        self.overflow_btn.set_active(
-            ctx.window,
-            self.overflow_popover.is_some() || filter_count > 0,
-            &ctx.theme,
-        );
+        if self.last_overflow_filter_count != Some(filter_count) {
+            self.last_overflow_filter_count = Some(filter_count);
+            let badge_lbl = (filter_count > 0).then(|| format_smolstr!("{filter_count}"));
+            self.overflow_btn
+                .set_inline_label(ctx.window, badge_lbl, &ctx.theme);
+        }
+        let overflow_active = self.overflow_popover.is_some() || filter_count > 0;
+        if self.last_overflow_active != Some(overflow_active) {
+            self.last_overflow_active = Some(overflow_active);
+            self.overflow_btn
+                .set_active(ctx.window, overflow_active, &ctx.theme);
+        }
 
         if let Some(pop) = self.overflow_popover.as_mut() {
             if let Some(cat_sel) = pop.nested_selects.first_mut() {
@@ -832,7 +933,14 @@ impl ChromeDom {
                 sw.set_checked(ctx.window, engine.config.group_by_category, &ctx.theme);
             }
             if let Some(btn) = pop.collapse_btn.as_mut() {
-                btn.set_label(ctx.window, collapse_tip);
+                let tip = collapse_tip_cache.unwrap_or_else(|| {
+                    lang.text(if all_collapsed {
+                        "widget.market_indices.expand_all"
+                    } else {
+                        "widget.market_indices.collapse_all"
+                    })
+                });
+                btn.set_label(ctx.window, tip);
                 btn.set_icon(ctx.window, collapse_icon, &ctx.theme);
             }
         }
@@ -1418,6 +1526,23 @@ impl ChromeDom {
         self.last_quota_active = usize::MAX;
         self.last_quota_footer_limit = u32::MAX;
         self.last_quota_overflow = usize::MAX;
+        self.last_view = None;
+        self.last_status_idx = None;
+        self.last_dir_idx = None;
+        self.last_is_wide = None;
+        self.last_reset_visible = None;
+        self.last_group_visible = None;
+        self.last_group_by_category = None;
+        self.last_collapse_visible = None;
+        self.last_all_collapsed = None;
+        self.last_heatmap_visible = None;
+        self.last_heatmap_sizing = None;
+        self.last_compare_visible = None;
+        self.last_compare_axis = None;
+        self.last_overflow_filter_count = None;
+        self.last_overflow_active = None;
+        self.last_cat_fp = 0;
+        self.last_cat_selected = None;
         self.sync(ctx, lang, engine, body_w);
     }
 
@@ -1429,10 +1554,12 @@ impl ChromeDom {
         engine: &MarketIndicesEngine,
         force_options: bool,
     ) {
-        let (opts, codes) = build_category_options(lang, engine);
-        let cat_changed = *self.category_codes.borrow() != codes;
+        let fp = category_options_fingerprint(lang.current(), engine);
         let selected = engine.category_filter().map_or(0, |c| usize::from(c.0) + 1);
-        if force_options || cat_changed {
+        if force_options || self.last_cat_fp != fp {
+            self.last_cat_fp = fp;
+            self.last_cat_selected = Some(selected);
+            let (opts, codes) = build_category_options(lang, engine);
             *self.category_codes.borrow_mut() = codes;
             self.category_select
                 .set_options(window, opts, Some(selected), theme);
@@ -1440,7 +1567,8 @@ impl ChromeDom {
                 self.category_select.root(),
                 Some(lang.text("widget.market_indices.category")),
             );
-        } else {
+        } else if self.last_cat_selected != Some(selected) {
+            self.last_cat_selected = Some(selected);
             self.category_select
                 .set_selected(window, Some(selected), theme);
         }
@@ -1679,6 +1807,31 @@ fn footer_pill_style(theme: &Theme, color: Color) -> TextStyle {
     ts.overflow = TextOverflow::Ellipsis;
     ts.max_lines = Some(1);
     ts
+}
+
+fn category_options_fingerprint(locale: Locale, engine: &MarketIndicesEngine) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mix = |acc: u64, val: u64| (acc ^ val).wrapping_mul(0x100000001b3);
+    h = mix(h, u64::from(locale == Locale::ZhCn));
+    let cats = engine.categories();
+    h = mix(h, cats.len() as u64);
+    let is_zh = locale == Locale::ZhCn;
+    for cat in cats {
+        for &b in cat.code.as_bytes() {
+            h = mix(h, u64::from(b));
+        }
+        h = mix(h, 0xff);
+        let label = if is_zh && !cat.name.zh.is_empty() {
+            cat.name.zh.as_str()
+        } else {
+            cat.name.en.as_str()
+        };
+        for &b in label.as_bytes() {
+            h = mix(h, u64::from(b));
+        }
+        h = mix(h, 0xfe);
+    }
+    h.max(1)
 }
 
 fn build_category_options(

@@ -14,8 +14,7 @@ use i18n::locale::Locale;
 use market_model::{
     error::MarketError,
     instrument::{
-        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-        QuantityKind,
+        CatalogSnapshot, Instrument, InstrumentSelection, ListingInfo, ListingKey, QuantityKind,
     },
     market::{
         Adjustment, Candle, CandleQuery, ForceOrder, LongShortRatioPoint, MarketTrade,
@@ -452,18 +451,15 @@ pub fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> 
         quote: SmolStr::new(quote),
         disambiguator: None,
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: dec("0.01"),
-        qty_step: dec("0.001"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: TICKER_CAPS,
-    }
+        SmolStr::new(symbol),
+        dec("0.01"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        TICKER_CAPS,
+    )
 }
 
 pub fn perp_entry(
@@ -478,18 +474,15 @@ pub fn perp_entry(
         quote: SmolStr::new(quote),
         settle: SmolStr::new(settle),
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: dec("0.01"),
-        qty_step: dec("0.001"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: TICKER_CAPS,
-    }
+        SmolStr::new(symbol),
+        dec("0.01"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        TICKER_CAPS,
+    )
 }
 
 pub fn us_entry(route: &VenueRoute, symbol: &str, name: &str) -> ListingInfo {
@@ -499,18 +492,16 @@ pub fn us_entry(route: &VenueRoute, symbol: &str, name: &str) -> ListingInfo {
         quote: SmolStr::new_static("USD"),
         disambiguator: None,
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: Some(SmolStr::new(name)),
-        native_symbol: SmolStr::new(symbol),
-        price_tick: dec("0.01"),
-        qty_step: Decimal::ONE,
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: TICKER_CAPS,
-    }
+        SmolStr::new(symbol),
+        dec("0.01"),
+        Decimal::ONE,
+        QuantityKind::BaseUnits,
+        TICKER_CAPS,
+    )
+    .with_description(Some(SmolStr::new(name)))
 }
 
 pub struct TickerSpec<'a> {

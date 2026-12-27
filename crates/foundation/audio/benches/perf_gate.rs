@@ -14,7 +14,7 @@ use audio::{
     types::{AudioPolicyConfig, AudioPriority, CueRoute, PlayRequest, SoundCueId},
 };
 use crossbeam_queue::ArrayQueue;
-use platform_audio::api::{NullAudioBackend, RenderStatus};
+use platform_audio::api::{MemoryAudioBackend, RenderStatus};
 
 struct PerfMetric {
     name: &'static str,
@@ -315,14 +315,15 @@ fn seed_voices(
     voice_count: usize,
     preset_idx: u16,
 ) {
-    shared_gains.trigger_stop_all();
+    let stop_gen = shared_gains.trigger_stop_all();
     let mut prime = [0.0f32; 256];
     let _ = mixer.render_interleaved(&mut prime, 48_000);
     for _ in 0..voice_count {
         let _ = cmd_rx.push(PlayRequest {
+            stop_generation: stop_gen,
+            gain: 0.25,
             preset_idx,
             priority: AudioPriority::High,
-            gain: 0.25,
         });
     }
     let status = mixer.render_interleaved(&mut prime, 48_000);
@@ -342,47 +343,91 @@ fn main() {
         .max_by_key(|&i| master.clip(i).map_or(0, |c| c.samples.len()))
         .unwrap_or(0) as u16;
 
-    let cues = vec![
-        (
-            SoundCueId::new("news.alert"),
-            CueRoute {
-                preset_idx: default_idx,
-                priority: AudioPriority::High,
-            },
-        ),
-        (
-            SoundCueId::new("calendar.live"),
-            CueRoute {
-                preset_idx: secondary_idx,
-                priority: AudioPriority::High,
-            },
-        ),
-        (
-            SoundCueId::new("ui.longest"),
-            CueRoute {
-                preset_idx: longest_preset_idx,
-                priority: AudioPriority::Normal,
-            },
-        ),
+    let production_cue_ids = [
+        "news.alert",
+        "calendar.live",
+        "calendar.major",
+        "calendar.pinned",
+        "audio.cue.liq_long",
+        "audio.cue.liq_short",
+        "audio.cue.wallet_in",
+        "audio.cue.wallet_out",
+        "audio.cue.wallet_in_whale",
+        "audio.cue.wallet_out_whale",
+        "audio.cue.hl_fill",
+        "audio.cue.hl_deposit",
+        "audio.cue.hl_withdraw",
+        "audio.cue.x_post",
+        "audio.cue.x_breaking",
+        "widget.prediction_market.cue.whale_trade",
+        "widget.prediction_market.cue.resolved",
+        "ui.confirm",
+        "ui.tap",
+        "ui.longest",
     ];
+    let cues: Vec<(SoundCueId, CueRoute)> = production_cue_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let preset_idx = match i {
+                0 => default_idx,
+                1 => secondary_idx,
+                19 => longest_preset_idx,
+                _ => (i % master.len()) as u16,
+            };
+            (
+                SoundCueId::new(id),
+                CueRoute {
+                    preset_idx,
+                    priority: AudioPriority::High,
+                },
+            )
+        })
+        .collect();
 
-    let hub = AudioHub::new(
-        Arc::new(NullAudioBackend),
-        cues,
-        AudioPolicyConfig::default(),
-    )
-    .unwrap();
+    let backend = Arc::new(MemoryAudioBackend::new());
+    let controller = backend.controller();
+    let hub = AudioHub::new(backend, cues, AudioPolicyConfig::default()).unwrap();
 
-    suite.measure_batched_us("audio_play_cue_hot_us", 128, 64, 1.5, || {
-        let ok = hub.play_cue(black_box("news.alert"));
-        black_box(ok);
-    });
+    suite.measure_prepared_batch_us(
+        "audio_play_cue_hot_us",
+        128,
+        64,
+        1.5,
+        (&hub, &controller, 0usize),
+        |(_, ctrl, _)| {
+            let _ = ctrl.pump_frames(128);
+        },
+        |(h, _, idx)| {
+            let cue = production_cue_ids[*idx % production_cue_ids.len()];
+            *idx = idx.wrapping_add(1);
+            let ok = h.play_cue(black_box(cue));
+            assert!(ok);
+            black_box(ok);
+        },
+    );
+
+    suite.measure_prepared_batch_us(
+        "audio_play_preset_hot_us",
+        128,
+        64,
+        1.5,
+        (&hub, &controller),
+        |(_, ctrl)| {
+            let _ = ctrl.pump_frames(128);
+        },
+        |(h, _)| {
+            let ok = h.play_preset(black_box(DEFAULT_PRESET), AudioPriority::High);
+            assert!(ok);
+            black_box(ok);
+        },
+    );
 
     let bank = prepare_bank_for_rate(&master, 48_000);
 
     let cmd_rx_silent = Arc::new(ArrayQueue::new(64));
     let bank_rx_silent = Arc::new(ArrayQueue::new(4));
-    let reclaim_tx_silent = Arc::new(ArrayQueue::new(8));
+    let reclaim_tx_silent = Arc::new(ArrayQueue::new(16));
     let gains_silent = Arc::new(SharedGains::new(1.0, 1.0, false));
     let active_silent = Arc::new(AtomicUsize::new(0));
     let mut mixer_silent = RtMixer::new(
@@ -401,7 +446,7 @@ fn main() {
 
     let cmd_rx_8 = Arc::new(ArrayQueue::new(64));
     let bank_rx_8 = Arc::new(ArrayQueue::new(4));
-    let reclaim_tx_8 = Arc::new(ArrayQueue::new(8));
+    let reclaim_tx_8 = Arc::new(ArrayQueue::new(16));
     let gains_8 = Arc::new(SharedGains::new(1.0, 1.0, false));
     let active_8 = Arc::new(AtomicUsize::new(0));
     let mut mixer_8 = RtMixer::new(
@@ -426,9 +471,42 @@ fn main() {
         },
     );
 
+    let cmd_rx_ramp = Arc::new(ArrayQueue::new(64));
+    let bank_rx_ramp = Arc::new(ArrayQueue::new(4));
+    let reclaim_tx_ramp = Arc::new(ArrayQueue::new(16));
+    let gains_ramp = Arc::new(SharedGains::new(1.0, 1.0, false));
+    let active_ramp = Arc::new(AtomicUsize::new(0));
+    let mut mixer_ramp = RtMixer::new(
+        Arc::clone(&bank),
+        Arc::clone(&cmd_rx_ramp),
+        bank_rx_ramp,
+        reclaim_tx_ramp,
+        Arc::clone(&gains_ramp),
+        active_ramp,
+    );
+    let mut out_ramp = [0.0f32; 256];
+    suite.measure_prepared_batch_us(
+        "audio_render_128f_8_voices_gain_ramp_us",
+        16,
+        48,
+        35.0,
+        (&mut mixer_ramp, &mut out_ramp, false),
+        |(mixer, _, flip)| {
+            *flip = !*flip;
+            let target = if *flip { 0.25 } else { 1.0 };
+            gains_ramp.set_gains(target, 1.0, false);
+            seed_voices(mixer, &cmd_rx_ramp, &gains_ramp, 8, longest_preset_idx);
+            gains_ramp.set_gains(if *flip { 1.0 } else { 0.25 }, 1.0, false);
+        },
+        |(mixer, out, _)| {
+            let status = mixer.render_interleaved(black_box(*out), 48_000);
+            black_box(status);
+        },
+    );
+
     let cmd_rx_32 = Arc::new(ArrayQueue::new(64));
     let bank_rx_32 = Arc::new(ArrayQueue::new(4));
-    let reclaim_tx_32 = Arc::new(ArrayQueue::new(8));
+    let reclaim_tx_32 = Arc::new(ArrayQueue::new(16));
     let gains_32 = Arc::new(SharedGains::new(1.0, 1.0, false));
     let active_32 = Arc::new(AtomicUsize::new(0));
     let mut mixer_32 = RtMixer::new(
@@ -475,6 +553,11 @@ fn main() {
 
     suite.measure_batched_us("audio_prepare_bank_48k_zero_copy_us", 64, 48, 2.0, || {
         let snap = prepare_bank_for_rate(black_box(&master), 48_000);
+        black_box(snap);
+    });
+
+    suite.measure_batched_us("audio_prepare_bank_44k_resample_us", 2, 8, 25_000.0, || {
+        let snap = prepare_bank_for_rate(black_box(&master), 44_100);
         black_box(snap);
     });
 

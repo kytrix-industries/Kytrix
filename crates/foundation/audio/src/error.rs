@@ -14,6 +14,8 @@ pub enum AudioError {
     InvalidChannelCount(u16),
     #[error("unknown sound preset: {0}")]
     UnknownPreset(SmolStr),
+    #[error("failed to spawn audio control thread: {0}")]
+    ControlThreadSpawn(String),
     #[error(transparent)]
     Platform(#[from] AudioPlatformError),
 }

@@ -1,5 +1,8 @@
-use ahash::{AHashMap, AHashSet};
+use std::{borrow::Cow, fmt};
+
+use ahash::AHashMap;
 use data_core::{decimal::Decimal, time::UnixMillis};
+use futures::future::try_join_all;
 use market_model::{
     error::MarketError,
     market::{OrderBookLevel, TradeSide},
@@ -9,12 +12,20 @@ use market_model::{
     },
 };
 use market_runtime::adapter::VenueContext;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::value::RawValue;
 use smol_str::{SmolStr, format_smolstr};
+use url::Url;
 
 use crate::{
     adapter::validate_predict_route,
-    http_client::{WireId, WireNumber, WireTimestamp, build_url, get_json, post_json},
+    http_client::{
+        WireId, WireNumber, WireTimestamp, extend_url, get_bytes, get_json, parse_raw_decimal,
+        post_bytes,
+    },
 };
 
 const MAX_HISTORY_BATCH_SIZE: usize = 20;
@@ -24,14 +35,14 @@ const SECS_HOUR_6: i64 = 21_600;
 const SECS_DAY_1: i64 = 86_400;
 const SECS_WEEK_1: i64 = 604_800;
 
-pub(crate) struct HistoryWindow {
+pub struct HistoryWindow {
     pub fidelity: u32,
     pub interval: Option<&'static str>,
     pub start_ts: Option<i64>,
     pub end_ts: Option<i64>,
 }
 
-pub(crate) fn history_window(range: PredictionRange, now_secs: i64) -> HistoryWindow {
+pub fn history_window(range: PredictionRange, now_secs: i64) -> HistoryWindow {
     match range {
         PredictionRange::Hour1 => HistoryWindow {
             fidelity: 1,
@@ -87,21 +98,135 @@ struct BatchPricesHistoryRequest<'a> {
 }
 
 #[derive(Deserialize)]
-struct PriceHistoryPointDto {
+struct PriceHistoryPointDto<'a> {
     #[serde(rename = "t")]
     timestamp_secs: i64,
-    #[serde(rename = "p")]
-    price: WireNumber,
+    #[serde(borrow, rename = "p")]
+    price: &'a RawValue,
+}
+
+struct HistoryPointsVisitor;
+
+impl<'de> Visitor<'de> for HistoryPointsVisitor {
+    type Value = Vec<PredictionPricePoint>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence of price history points")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut points = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        let mut is_sorted_unique = true;
+        let mut prev_ts: Option<UnixMillis> = None;
+        while let Some(pt) = seq.next_element::<PriceHistoryPointDto<'de>>()? {
+            let Some(timestamp) = UnixMillis::from_secs(pt.timestamp_secs) else {
+                continue;
+            };
+            let Some(probability) =
+                parse_raw_decimal(pt.price).filter(|p| *p >= Decimal::ZERO && *p <= Decimal::ONE)
+            else {
+                continue;
+            };
+            if let Some(prev) = prev_ts
+                && timestamp <= prev
+            {
+                is_sorted_unique = false;
+            }
+            prev_ts = Some(timestamp);
+            points.push(PredictionPricePoint {
+                timestamp,
+                probability,
+            });
+        }
+        if !is_sorted_unique {
+            points.sort_unstable_by_key(|pt| pt.timestamp);
+            points.dedup_by_key(|pt| pt.timestamp);
+        }
+        Ok(points)
+    }
+}
+
+struct HistoryPointsSeq(Vec<PredictionPricePoint>);
+
+impl<'de> Deserialize<'de> for HistoryPointsSeq {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(HistoryPointsVisitor).map(Self)
+    }
+}
+
+struct HistoryMapSeed<'a> {
+    out: &'a mut AHashMap<SmolStr, Vec<PredictionPricePoint>>,
+}
+
+impl<'de> DeserializeSeed<'de> for HistoryMapSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct MapVisitor<'a> {
+            out: &'a mut AHashMap<SmolStr, Vec<PredictionPricePoint>>,
+        }
+
+        impl<'de> Visitor<'de> for MapVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of token id to price history points")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                if let Some(hint) = map.size_hint() {
+                    self.out.reserve(hint);
+                }
+                while let Some((asset_id, HistoryPointsSeq(points))) =
+                    map.next_entry::<SmolStr, HistoryPointsSeq>()?
+                {
+                    self.out.insert(asset_id, points);
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_map(MapVisitor { out: self.out })
+    }
+}
+
+struct BatchHistoryResponseSeed<'a> {
+    out: &'a mut AHashMap<SmolStr, Vec<PredictionPricePoint>>,
+}
+
+impl<'de> DeserializeSeed<'de> for BatchHistoryResponseSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct RespVisitor<'a> {
+            out: &'a mut AHashMap<SmolStr, Vec<PredictionPricePoint>>,
+        }
+
+        impl<'de> Visitor<'de> for RespVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a batch prices history response object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "history" {
+                        map.next_value_seed(HistoryMapSeed { out: self.out })?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_map(RespVisitor { out: self.out })
+    }
 }
 
 #[derive(Deserialize)]
-struct BatchPricesHistoryResponse {
-    #[serde(default, rename = "history")]
-    history: AHashMap<SmolStr, Vec<PriceHistoryPointDto>>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ClobBookLevelDto {
+pub struct ClobBookLevelDto {
     #[serde(rename = "price")]
     pub price: WireNumber,
     #[serde(rename = "size")]
@@ -123,30 +248,30 @@ struct ClobBookResponse {
 }
 
 #[derive(Deserialize)]
-struct DataApiTradeDto {
+struct DataApiTradeDto<'a> {
     #[serde(default, rename = "id")]
     id: Option<WireId>,
-    #[serde(default, rename = "transactionHash")]
-    transaction_hash: Option<SmolStr>,
-    #[serde(default, rename = "asset")]
-    asset: Option<SmolStr>,
-    #[serde(default, rename = "asset_id")]
-    asset_id: Option<SmolStr>,
-    #[serde(default, rename = "conditionId")]
-    condition_id: Option<SmolStr>,
-    #[serde(default, rename = "market")]
-    market: Option<SmolStr>,
-    #[serde(default, rename = "price")]
-    price: Option<WireNumber>,
-    #[serde(default, rename = "size")]
-    size: Option<WireNumber>,
-    #[serde(default, rename = "side")]
-    side: Option<SmolStr>,
+    #[serde(default, borrow, rename = "transactionHash")]
+    transaction_hash: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "asset")]
+    asset: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "asset_id")]
+    asset_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "conditionId")]
+    condition_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "market")]
+    market: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "price")]
+    price: Option<&'a RawValue>,
+    #[serde(default, borrow, rename = "size")]
+    size: Option<&'a RawValue>,
+    #[serde(default, borrow, rename = "side")]
+    side: Option<Cow<'a, str>>,
     #[serde(default, rename = "timestamp")]
     timestamp: Option<WireTimestamp>,
 }
 
-pub(crate) fn parse_trade_side(raw: Option<&str>) -> Option<TradeSide> {
+pub fn parse_trade_side(raw: Option<&str>) -> Option<TradeSide> {
     let trimmed = raw?.trim();
     if trimmed.eq_ignore_ascii_case("buy") {
         Some(TradeSide::Buy)
@@ -157,7 +282,7 @@ pub(crate) fn parse_trade_side(raw: Option<&str>) -> Option<TradeSide> {
     }
 }
 
-pub(crate) fn validate_leg_token<'a>(
+pub fn validate_leg_token<'a>(
     event: &PredictionEventRef,
     leg: &'a PredictionLegRef,
 ) -> Result<&'a str, MarketError> {
@@ -172,13 +297,14 @@ pub(crate) fn validate_leg_token<'a>(
     Ok(token)
 }
 
-pub(crate) fn parse_snapshot_levels(
-    raw: &[ClobBookLevelDto],
-    descending: bool,
-) -> Vec<OrderBookLevel> {
+pub fn parse_snapshot_levels(raw: &[ClobBookLevelDto], descending: bool) -> Vec<OrderBookLevel> {
     let mut levels = Vec::with_capacity(raw.len());
     for entry in raw {
-        let Some(price) = entry.price.to_decimal().filter(|p| !p.is_sign_negative()) else {
+        let Some(price) = entry
+            .price
+            .to_decimal()
+            .filter(|p| *p >= Decimal::ZERO && *p <= Decimal::ONE)
+        else {
             continue;
         };
         let Some(quantity) = entry.size.to_decimal().filter(|q| *q > Decimal::ZERO) else {
@@ -187,16 +313,41 @@ pub(crate) fn parse_snapshot_levels(
         levels.push(OrderBookLevel { price, quantity });
     }
     if descending {
-        levels.sort_by_key(|level| std::cmp::Reverse(level.price));
+        levels.sort_unstable_by_key(|level| std::cmp::Reverse(level.price));
     } else {
-        levels.sort_by_key(|level| level.price);
+        levels.sort_unstable_by_key(|level| level.price);
     }
     levels
 }
 
+fn decode_batch_history_into(
+    bytes: &[u8],
+    points_by_token: &mut AHashMap<SmolStr, Vec<PredictionPricePoint>>,
+) -> Result<(), MarketError> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    BatchHistoryResponseSeed {
+        out: points_by_token,
+    }
+    .deserialize(&mut de)
+    .map_err(|err| MarketError::Protocol {
+        reason: SmolStr::new(err.to_string()),
+    })?;
+    de.end().map_err(|err| MarketError::Protocol {
+        reason: SmolStr::new(err.to_string()),
+    })
+}
+
+pub fn decode_batch_history_json(
+    bytes: &[u8],
+) -> Result<AHashMap<SmolStr, Vec<PredictionPricePoint>>, MarketError> {
+    let mut out = AHashMap::new();
+    decode_batch_history_into(bytes, &mut out)?;
+    Ok(out)
+}
+
 pub(crate) async fn fetch_prediction_series(
     ctx: &VenueContext,
-    clob_http: &str,
+    clob_url: &Url,
     event: PredictionEventRef,
     legs: Vec<PredictionLegRef>,
     range: PredictionRange,
@@ -206,7 +357,7 @@ pub(crate) async fn fetch_prediction_series(
         return Ok(Vec::new());
     }
 
-    let mut seen = AHashSet::with_capacity(legs.len());
+    let mut token_uses: AHashMap<SmolStr, usize> = AHashMap::with_capacity(legs.len());
     let mut unique_tokens = Vec::with_capacity(legs.len());
     for leg in &legs {
         validate_predict_route(&leg.market.event.route)?;
@@ -217,19 +368,22 @@ pub(crate) async fn fetch_prediction_series(
             });
         }
         let token_id = SmolStr::new(token);
-        if seen.insert(token_id.clone()) {
+        let count = token_uses.entry(token_id.clone()).or_insert(0);
+        if *count == 0 {
             unique_tokens.push(token_id);
         }
+        *count += 1;
     }
 
     let now_secs = jiff::Timestamp::now().as_second();
     let window = history_window(range, now_secs);
-    let url = build_url(clob_http, &["batch-prices-history"], &[])?;
+    let url = extend_url(clob_url, &["batch-prices-history"], &[]);
 
     let mut points_by_token: AHashMap<SmolStr, Vec<PredictionPricePoint>> =
         AHashMap::with_capacity(unique_tokens.len());
 
-    for chunk in unique_tokens.chunks(MAX_HISTORY_BATCH_SIZE) {
+    let futs = unique_tokens.chunks(MAX_HISTORY_BATCH_SIZE).map(|chunk| {
+        let req_url = url.clone();
         let payload = BatchPricesHistoryRequest {
             markets: chunk,
             fidelity: window.fidelity,
@@ -237,34 +391,26 @@ pub(crate) async fn fetch_prediction_series(
             start_ts: window.start_ts,
             end_ts: window.end_ts,
         };
-        let resp: BatchPricesHistoryResponse = post_json(ctx, url.clone(), &payload).await?;
-        for (asset_id, raw_points) in resp.history {
-            let mut points = Vec::with_capacity(raw_points.len());
-            for pt in raw_points {
-                let Some(timestamp) = UnixMillis::from_secs(pt.timestamp_secs) else {
-                    continue;
-                };
-                let Some(probability) = pt.price.to_decimal().filter(|p| !p.is_sign_negative())
-                else {
-                    continue;
-                };
-                points.push(PredictionPricePoint {
-                    timestamp,
-                    probability,
-                });
-            }
-            points.sort_by_key(|pt| pt.timestamp);
-            points_by_token.insert(asset_id, points);
-        }
+        async move { post_bytes(ctx, req_url, &payload).await }
+    });
+    let responses = try_join_all(futs).await?;
+    for body in responses {
+        decode_batch_history_into(&body, &mut points_by_token)?;
     }
 
     let series = legs
         .into_iter()
         .map(|leg| {
-            let points = points_by_token
-                .get(leg.leg_id.trim())
-                .cloned()
-                .unwrap_or_default();
+            let token = leg.leg_id.trim();
+            let remaining = token_uses.get_mut(token).map(|c| {
+                *c = c.saturating_sub(1);
+                *c
+            });
+            let points = if remaining == Some(0) {
+                points_by_token.remove(token).unwrap_or_default()
+            } else {
+                points_by_token.get(token).cloned().unwrap_or_default()
+            };
             PredictionSeries { leg, points }
         })
         .collect();
@@ -273,26 +419,25 @@ pub(crate) async fn fetch_prediction_series(
 
 pub(crate) async fn fetch_prediction_order_book(
     ctx: &VenueContext,
-    clob_http: &str,
+    clob_url: &Url,
     event: PredictionEventRef,
     leg: PredictionLegRef,
 ) -> Result<PredictionOrderBook, MarketError> {
     let token = validate_leg_token(&event, &leg)?;
 
-    let url = build_url(clob_http, &["book"], &[("token_id", token)])?;
+    let url = extend_url(clob_url, &["book"], &[("token_id", token)]);
     let resp: ClobBookResponse = get_json(ctx, url, true).await?;
 
     let timestamp = resp
         .timestamp
-        .as_ref()
         .and_then(WireTimestamp::to_unix_millis)
         .ok_or_else(|| MarketError::Protocol {
             reason: SmolStr::new_static("missing or invalid polymarket order book timestamp"),
         })?;
-    let tick_size = match resp.tick_size.as_ref() {
+    let tick_size = match resp.tick_size {
         Some(raw) => raw
             .to_decimal()
-            .filter(|d| *d > Decimal::ZERO)
+            .filter(|d| *d > Decimal::ZERO && *d <= Decimal::ONE)
             .ok_or_else(|| MarketError::Protocol {
                 reason: SmolStr::new_static("invalid polymarket order book tick size"),
             })?,
@@ -300,9 +445,8 @@ pub(crate) async fn fetch_prediction_order_book(
     };
     let last_trade_price = resp
         .last_trade_price
-        .as_ref()
         .and_then(WireNumber::to_decimal)
-        .filter(|p| !p.is_sign_negative());
+        .filter(|p| *p >= Decimal::ZERO && *p <= Decimal::ONE);
     let bids = parse_snapshot_levels(&resp.bids, true);
     let asks = parse_snapshot_levels(&resp.asks, false);
 
@@ -316,25 +460,12 @@ pub(crate) async fn fetch_prediction_order_book(
     })
 }
 
-pub(crate) async fn fetch_prediction_trades(
-    ctx: &VenueContext,
-    data_http: &str,
-    event: PredictionEventRef,
-    leg: PredictionLegRef,
-    limit: usize,
-) -> Result<Vec<PredictionTrade>, MarketError> {
-    let token = validate_leg_token(&event, &leg)?;
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let effective_limit = limit.min(MAX_TRADES_LIMIT);
-    let limit_str = format_smolstr!("{effective_limit}");
-    let url = build_url(
-        data_http,
-        &["trades"],
-        &[("asset", token), ("limit", limit_str.as_str())],
-    )?;
-    let raw: Vec<DataApiTradeDto> = get_json(ctx, url, false).await?;
+fn decode_trades_dtos<'a>(
+    raw: Vec<DataApiTradeDto<'a>>,
+    token: &str,
+    leg: &PredictionLegRef,
+    effective_limit: usize,
+) -> Vec<PredictionTrade> {
     let market_id = leg.market.market_id.trim();
     let check_condition_id = market_id
         .get(..2)
@@ -365,16 +496,14 @@ pub(crate) async fn fetch_prediction_trades(
         }
         let Some(price) = item
             .price
-            .as_ref()
-            .and_then(WireNumber::to_decimal)
+            .and_then(parse_raw_decimal)
             .filter(|p| !p.is_sign_negative())
         else {
             continue;
         };
         let Some(size) = item
             .size
-            .as_ref()
-            .and_then(WireNumber::to_decimal)
+            .and_then(parse_raw_decimal)
             .filter(|s| *s > Decimal::ZERO)
         else {
             continue;
@@ -385,11 +514,7 @@ pub(crate) async fn fetch_prediction_trades(
         let Some(side) = parse_trade_side(item.side.as_deref()) else {
             continue;
         };
-        let Some(timestamp) = item
-            .timestamp
-            .as_ref()
-            .and_then(WireTimestamp::to_trade_unix_millis)
-        else {
+        let Some(timestamp) = item.timestamp.and_then(WireTimestamp::to_trade_unix_millis) else {
             continue;
         };
         let trade_id = item
@@ -419,5 +544,45 @@ pub(crate) async fn fetch_prediction_trades(
     }
     trades.sort_by_key(|t| std::cmp::Reverse(t.timestamp));
     trades.truncate(effective_limit);
-    Ok(trades)
+    trades
+}
+
+pub fn decode_trades_json(
+    bytes: &[u8],
+    leg: &PredictionLegRef,
+    limit: usize,
+) -> Result<Vec<PredictionTrade>, MarketError> {
+    let raw: Vec<DataApiTradeDto<'_>> =
+        serde_json::from_slice(bytes).map_err(|err| MarketError::Protocol {
+            reason: SmolStr::new(err.to_string()),
+        })?;
+    let effective_limit = limit.min(MAX_TRADES_LIMIT);
+    Ok(decode_trades_dtos(
+        raw,
+        leg.leg_id.trim(),
+        leg,
+        effective_limit,
+    ))
+}
+
+pub(crate) async fn fetch_prediction_trades(
+    ctx: &VenueContext,
+    data_url: &Url,
+    event: PredictionEventRef,
+    leg: PredictionLegRef,
+    limit: usize,
+) -> Result<Vec<PredictionTrade>, MarketError> {
+    let token = validate_leg_token(&event, &leg)?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let effective_limit = limit.min(MAX_TRADES_LIMIT);
+    let limit_str = format_smolstr!("{effective_limit}");
+    let url = extend_url(
+        data_url,
+        &["trades"],
+        &[("asset", token), ("limit", limit_str.as_str())],
+    );
+    let body = get_bytes(ctx, url, false).await?;
+    decode_trades_json(&body, &leg, effective_limit)
 }

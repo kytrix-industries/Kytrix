@@ -557,7 +557,7 @@ fn update_cached_sparkline(
         } else {
             ((i as f64 * (pts.len() - 1) as f64) / (sample_count - 1) as f64).round() as usize
         };
-        let price = pts[src_idx.min(pts.len() - 1)].price;
+        let price = pts[src_idx.min(pts.len() - 1)].price.get();
         let u = if sample_count <= 1 {
             0.5
         } else {
@@ -743,7 +743,8 @@ pub fn solve_compare_y_axes(series: &[CompareSeriesInput<'_>]) -> CompareYAxisMo
 
     for s in series {
         for pt in s.points {
-            let Some(val) = normalized_compare_val(pt.price, s.prev_close_price, s.asset_class)
+            let Some(val) =
+                normalized_compare_val(pt.price.get(), s.prev_close_price, s.asset_class)
             else {
                 continue;
             };
@@ -949,7 +950,8 @@ pub fn build_compare_base_into(
         slot.values.reserve(s.points.len());
 
         for pt in s.points {
-            let Some(val) = normalized_compare_val(pt.price, s.prev_close_price, s.asset_class)
+            let Some(val) =
+                normalized_compare_val(pt.price.get(), s.prev_close_price, s.asset_class)
             else {
                 continue;
             };
@@ -1299,10 +1301,9 @@ pub fn build_inspector_base_into(
     let mut min_p = f64::INFINITY;
     let mut max_p = f64::NEG_INFINITY;
     for pt in points {
-        if pt.price.is_finite() {
-            min_p = min_p.min(pt.price);
-            max_p = max_p.max(pt.price);
-        }
+        let price = pt.price.get();
+        min_p = min_p.min(price);
+        max_p = max_p.max(price);
     }
     if has_prev {
         min_p = min_p.min(prev_close);
@@ -1354,9 +1355,7 @@ pub fn build_inspector_base_into(
             ((i as f64 * (points.len() - 1) as f64) / (sample_count - 1) as f64).round() as usize
         };
         let pt = points[src_idx.min(points.len() - 1)];
-        if !pt.price.is_finite() {
-            continue;
-        }
+        let price = pt.price.get();
         let ms = pt.timestamp_ms.as_i64();
         let sx = if use_time_x {
             let norm = clamp_f64((ms - t0) as f64 / span_ms, 0.0, 1.0) as f32;
@@ -1364,10 +1363,10 @@ pub fn build_inspector_base_into(
         } else {
             plot.index_to_x(i, sample_count)
         };
-        let sy = plot.value_to_y(pt.price, y_scale.min, y_scale.max);
+        let sy = plot.value_to_y(price, y_scale.min, y_scale.max);
         out_data.screen_pts.push(LogicalPoint::new(px(sx), px(sy)));
         out_data.timestamps_ms.push(ms);
-        out_data.prices.push(pt.price);
+        out_data.prices.push(price);
     }
 
     let line_col = if is_prev_session {

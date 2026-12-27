@@ -14,6 +14,7 @@ pub const ENVELOPE_DOMAIN_PREFIX: &[u8] = b"kytrix-publish-envelope:v1\0";
 pub const CALENDAR_ARTIFACT_PATH: &str = "calendar/v1/calendar.json";
 const ENVELOPE_VERSION_V1: u32 = 1;
 const SIGNATURE_RAW_LEN: usize = 64;
+const SIGNATURE_B64_LEN: usize = 86;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenedEnvelope<T> {
@@ -23,10 +24,13 @@ pub struct OpenedEnvelope<T> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EnvelopeHeader<'a> {
     envelope_version: u32,
-    artifact: SmolStr,
-    key_id: SmolStr,
+    #[serde(borrow)]
+    artifact: Cow<'a, str>,
+    #[serde(borrow)]
+    key_id: Cow<'a, str>,
     revision: u64,
     #[serde(borrow)]
     payload: &'a RawValue,
@@ -55,10 +59,10 @@ pub fn open_signed_envelope<T: DeserializeOwned>(
         });
     }
 
-    if header.artifact != expected_artifact {
+    if header.artifact.as_ref() != expected_artifact {
         return Err(PublishOpenError::ArtifactMismatch {
             expected: SmolStr::new(expected_artifact),
-            actual: header.artifact,
+            actual: SmolStr::new(header.artifact.as_ref()),
         });
     }
 
@@ -69,19 +73,23 @@ pub fn open_signed_envelope<T: DeserializeOwned>(
         });
     }
 
-    let Some(verifying_key) = keyring.lookup(header.key_id.as_str()) else {
+    let Some(verifying_key) = keyring.lookup(header.key_id.as_ref()) else {
         return Err(PublishOpenError::UnknownKeyId {
-            key_id: header.key_id,
+            key_id: SmolStr::new(header.key_id.as_ref()),
         });
     };
 
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(header.signature.as_bytes())
-        .map_err(|_| PublishOpenError::InvalidSignatureEncoding)?;
-    if sig_bytes.len() != SIGNATURE_RAW_LEN {
+    if header.signature.len() != SIGNATURE_B64_LEN {
         return Err(PublishOpenError::InvalidSignatureEncoding);
     }
-    let signature = Signature::from_slice(&sig_bytes)
+    let mut sig_buf = [0u8; 66];
+    let decoded_len = URL_SAFE_NO_PAD
+        .decode_slice(header.signature.as_bytes(), &mut sig_buf)
+        .map_err(|_| PublishOpenError::InvalidSignatureEncoding)?;
+    if decoded_len != SIGNATURE_RAW_LEN {
+        return Err(PublishOpenError::InvalidSignatureEncoding);
+    }
+    let signature = Signature::from_slice(&sig_buf[..SIGNATURE_RAW_LEN])
         .map_err(|_| PublishOpenError::InvalidSignatureEncoding)?;
 
     verifying_key
@@ -104,7 +112,7 @@ pub fn open_signed_envelope<T: DeserializeOwned>(
     let payload: T = serde_json::from_str(header.payload.get())?;
 
     Ok(OpenedEnvelope {
-        key_id: header.key_id,
+        key_id: SmolStr::new(header.key_id.as_ref()),
         revision: header.revision,
         payload,
     })

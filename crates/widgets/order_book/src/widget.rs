@@ -690,10 +690,13 @@ impl OrderBookBody {
                         let market = lang.text(venue.display_name_key());
                         tr.format(key, &[("market", &market)])
                     }
-                    MarketError::UnsupportedCapability { route, capability } => {
-                        let route_s =
-                            format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
-                        let cap_s = format_smolstr!("{capability:?}");
+                    MarketError::UnsupportedCapability(details) => {
+                        let route_s = format_smolstr!(
+                            "{}:{}",
+                            details.route.venue.as_str(),
+                            details.route.scope.as_str()
+                        );
+                        let cap_s = format_smolstr!("{:?}", details.capability);
                         tr.format(key, &[("capability", &cap_s), ("route", &route_s)])
                     }
                     MarketError::Network { reason, .. } => tr.format(key, &[("cause", reason)]),
@@ -744,7 +747,7 @@ impl InstrumentTabBehavior for OrderBookBody {
         if let Some(catalog) = ctx.host.service::<dyn CatalogReader>() {
             if matches!(
                 catalog.order_book_depth(&selection.listing.route),
-                Err(MarketError::UnsupportedCapability { .. })
+                Err(MarketError::UnsupportedCapability(_))
             ) {
                 return false;
             }
@@ -776,7 +779,7 @@ impl InstrumentTabBehavior for OrderBookBody {
         let catalog = ctx.host.service::<dyn CatalogReader>();
         let price_tick = catalog
             .as_ref()
-            .and_then(|c| c.snapshot().get(&selection.listing).map(|i| i.price_tick));
+            .and_then(|c| c.snapshot().get(&selection.listing).map(|i| i.price_tick()));
         if config.normalize(price_tick) {
             self.sanitized_dirty.set(true);
         }

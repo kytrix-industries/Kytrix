@@ -597,6 +597,7 @@ pub struct MarketIndicesEngine {
     sort_dirty: bool,
     projection_dirty: bool,
     projection_version: u64,
+    data_version: u64,
 }
 
 impl MarketIndicesEngine {
@@ -634,11 +635,20 @@ impl MarketIndicesEngine {
             sort_dirty: true,
             projection_dirty: false,
             projection_version: 0,
+            data_version: 0,
         }
     }
 
     pub const fn projection_version(&self) -> u64 {
         self.projection_version
+    }
+
+    pub const fn data_version(&self) -> u64 {
+        self.data_version
+    }
+
+    fn bump_data_version(&mut self) {
+        self.data_version = self.data_version.wrapping_add(1).max(1);
     }
 
     pub fn mark_projection_dirty(&mut self) {
@@ -847,8 +857,8 @@ impl MarketIndicesEngine {
                 name: def.name.clone(),
                 asset_class: def.asset_class,
                 price_decimals: def.price_decimals,
-                market_id: def.market_id.clone(),
-                currency: def.currency.clone(),
+                market_id: def.market_id.map(|m| SmolStr::new(m.as_str())),
+                currency: def.currency.map(|c| SmolStr::new(c.as_str())),
                 featured: def.featured,
                 selected: false,
                 pinned: false,
@@ -905,6 +915,7 @@ impl MarketIndicesEngine {
         self.compare_last_rank_by_topic.fill(usize::MAX);
         self.compare_sort_dirty = true;
         self.sort_dirty = true;
+        self.bump_data_version();
     }
 
     pub fn snapshot_warm(&self, account_id: Option<SmolStr>) -> crate::model::MarketIndicesWarm {
@@ -968,6 +979,7 @@ impl MarketIndicesEngine {
                 rec.in_compare = true;
             }
         }
+        self.bump_data_version();
     }
 
     pub fn recompute_quota(&mut self) -> bool {
@@ -995,6 +1007,7 @@ impl MarketIndicesEngine {
 
         let changed = self.active_codes != next_active;
         self.active_codes = next_active;
+        self.bump_data_version();
         changed
     }
 
@@ -1018,11 +1031,14 @@ impl MarketIndicesEngine {
         }
 
         rec.intraday.push_quote(&computed, rec.asset_class);
-        rec.session = self
-            .calendar_cache
-            .resolve(rec.market_id.as_deref(), Some(quote.is_trading));
+        if !rec.session.has_calendar {
+            rec.session = self
+                .calendar_cache
+                .resolve(rec.market_id.as_deref(), Some(quote.is_trading));
+        }
         rec.quote = Some(computed);
         rec.raw_quote = Some(quote);
+        self.bump_data_version();
         Some(idx)
     }
 
@@ -1030,6 +1046,7 @@ impl MarketIndicesEngine {
         let &idx = self.code_to_topic.get(series.code.as_str())?;
         let rec = &mut self.topics[idx.0 as usize];
         rec.intraday.apply_series(&series);
+        self.bump_data_version();
         Some(idx)
     }
 
@@ -1043,6 +1060,7 @@ impl MarketIndicesEngine {
                 .calendar_cache
                 .resolve(rec.market_id.as_deref(), quote_trading);
         }
+        self.bump_data_version();
         true
     }
 

@@ -2,6 +2,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 use proptest::prelude::*;
@@ -11,19 +12,22 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    address::{AddressError, EvmAddress, SolanaAddress},
+    address::{AddressError, EvmAddress, EvmTxHash, SolanaAddress, WalletAddress},
     decimal::{
-        Decimal, decimal_ceil_to_tick, decimal_floor_to_tick, format_decimal_places, parse_decimal,
-        parse_non_negative_decimal, parse_positive_decimal,
+        Decimal, MAX_FORMAT_DECIMAL_PLACES, decimal_ceil_to_tick, decimal_floor_to_tick,
+        format_decimal_places, parse_decimal, parse_non_negative_decimal, parse_positive_decimal,
     },
     download::{
         BoxFuture, DownloadFailure, DownloadId, DownloadRequest, DownloadStatus, DownloadTask,
-        LocalTranslationService, LocalTranslationStatus, LocalTranslator, ReleaseFetchError,
-        ReleaseFormat, ReleaseManifest,
+        ReleaseFetchError, ReleaseFormat, ReleaseManifest, ReleasePlatformAsset,
     },
     error::LocalizedError,
     stream::{PushOutcome, StreamCloseReason, StreamEvent, StreamState, data_stream_channel},
-    time::UnixMillis,
+    time::{
+        UnixMillis, days_in_month, is_leap_year, is_valid_ymd, ymd_to_epoch_days,
+        ymd_to_epoch_days_unchecked,
+    },
+    translation::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
     ws_metrics::{WsConnectionMetrics, WsConnectionState, WsMetricKind},
 };
 
@@ -35,9 +39,26 @@ fn decimal_parse_and_sign_filter_edge_cases() {
     assert_eq!(parse_decimal("-98.765"), Some(Decimal::new(-98765, 3)));
     assert_eq!(parse_decimal("1.25e-2"), Some(Decimal::new(125, 4)));
     assert_eq!(parse_decimal("1.25E2"), Some(Decimal::new(125, 0)));
+    assert_eq!(parse_decimal("1.25e+2"), Some(Decimal::new(125, 0)));
+    assert_eq!(parse_decimal("0e10"), Some(Decimal::ZERO));
+    assert_eq!(parse_decimal("-0e-5"), Some(Decimal::ZERO));
+    assert_eq!(
+        parse_decimal("0.00001e30"),
+        Some(Decimal::from_i128_with_scale(
+            10_000_000_000_000_000_000_000_000,
+            0
+        ))
+    );
+    assert_eq!(parse_decimal("1000e-29"), Some(Decimal::new(1, 26)));
+    assert_eq!(parse_decimal("1.00000000000000000000000000009"), None);
+    assert_eq!(parse_decimal("1.00000000000000000000000000009e0"), None);
     assert_eq!(parse_decimal("nope"), None);
     assert_eq!(parse_decimal("1.2.3"), None);
     assert_eq!(parse_decimal("1e"), None);
+    assert_eq!(parse_decimal("1e+"), None);
+    assert_eq!(parse_decimal("1e-"), None);
+    assert_eq!(parse_decimal("1e1a"), None);
+    assert_eq!(parse_decimal("1e999999999999999999999999"), None);
 
     assert_eq!(parse_non_negative_decimal("0"), Some(Decimal::ZERO));
     assert_eq!(parse_non_negative_decimal("0.00"), Some(Decimal::ZERO));
@@ -52,7 +73,7 @@ fn decimal_parse_and_sign_filter_edge_cases() {
 }
 
 #[test]
-fn decimal_tick_rounding_and_formatting_boundaries() {
+fn decimal_tick_rounding_exactness_and_formatting_boundaries() {
     let tick = Decimal::new(25, 2);
     let price = Decimal::new(1037, 2);
     assert_eq!(
@@ -80,6 +101,39 @@ fn decimal_tick_rounding_and_formatting_boundaries() {
         Some(Decimal::new(-1025, 2))
     );
 
+    let three = Decimal::from(3);
+    let below_three = Decimal::from_str_exact("2.9999999999999999999999999999").unwrap();
+    let above_three = Decimal::from_str_exact("3.0000000000000000000000000001").unwrap();
+    assert_eq!(
+        decimal_floor_to_tick(below_three, three),
+        Some(Decimal::ZERO)
+    );
+    assert_eq!(decimal_ceil_to_tick(below_three, three), Some(three));
+    assert_eq!(decimal_floor_to_tick(above_three, three), Some(three));
+    assert_eq!(
+        decimal_ceil_to_tick(above_three, three),
+        Some(Decimal::from(6))
+    );
+
+    let big_near_mult = Decimal::from_i128_with_scale(29_999_999_999_999_999_999_999_999_999, 0);
+    assert_eq!(
+        decimal_floor_to_tick(big_near_mult, three),
+        Some(Decimal::from_i128_with_scale(
+            29_999_999_999_999_999_999_999_999_997,
+            0
+        ))
+    );
+
+    let eleven = Decimal::from(11);
+    let max_floor_11 = decimal_floor_to_tick(Decimal::MAX, eleven).unwrap();
+    assert!(max_floor_11 <= Decimal::MAX);
+    assert_eq!(max_floor_11 % eleven, Decimal::ZERO);
+    assert_eq!(Decimal::MAX - max_floor_11, Decimal::from(8));
+    assert_eq!(decimal_ceil_to_tick(Decimal::MAX, eleven), None);
+
+    let max_exact_5 = decimal_ceil_to_tick(Decimal::MAX, Decimal::from(5));
+    assert_eq!(max_exact_5, Some(Decimal::MAX));
+
     assert_eq!(decimal_floor_to_tick(price, Decimal::ZERO), None);
     assert_eq!(decimal_ceil_to_tick(price, Decimal::ZERO), None);
     assert_eq!(decimal_floor_to_tick(price, Decimal::new(-1, 2)), None);
@@ -106,6 +160,14 @@ fn decimal_tick_rounding_and_formatting_boundaries() {
         "12"
     );
     assert_eq!(format_decimal_places(Decimal::ZERO, 4).as_str(), "0.0000");
+
+    let mut neg_zero = Decimal::ZERO;
+    neg_zero.set_sign_negative(true);
+    assert_eq!(format_decimal_places(neg_zero, 2).as_str(), "0.00");
+    assert_eq!(
+        format_decimal_places(Decimal::new(-1, 3), 2).as_str(),
+        "0.00"
+    );
 
     let max_zero_scale = format_decimal_places(Decimal::MAX, 0);
     assert_eq!(parse_decimal(max_zero_scale.as_str()), Some(Decimal::MAX));
@@ -140,6 +202,10 @@ fn decimal_tick_rounding_and_formatting_boundaries() {
         min_40.as_str(),
         format!("{}.{}", Decimal::MIN, "0".repeat(40))
     );
+
+    let capped = format_decimal_places(Decimal::ONE, u32::MAX);
+    let (_, frac) = capped.as_str().split_once('.').unwrap();
+    assert_eq!(frac.len(), MAX_FORMAT_DECIMAL_PLACES as usize);
 }
 
 proptest! {
@@ -171,26 +237,30 @@ proptest! {
     }
 
     #[test]
-    fn decimal_tick_rounding_invariants(
-        mantissa in -10_000_000i64..=10_000_000i64,
-        scale in 0u32..=6u32,
+    fn decimal_tick_rounding_invariants_full_scale(
+        mantissa in -10_000_000_000_i128..=10_000_000_000_i128,
+        scale in 0u32..=28u32,
         tick_mantissa in 1i64..=10_000i64,
-        tick_scale in 0u32..=4u32,
+        tick_scale in 0u32..=12u32,
     ) {
-        let value = Decimal::from_i128_with_scale(i128::from(mantissa), scale);
+        let value = Decimal::from_i128_with_scale(mantissa, scale);
         let tick = Decimal::from_i128_with_scale(i128::from(tick_mantissa), tick_scale);
 
-        let floored = decimal_floor_to_tick(value, tick).unwrap();
-        let ceiled = decimal_ceil_to_tick(value, tick).unwrap();
-
-        prop_assert!(floored <= value);
-        prop_assert!(value <= ceiled);
-        prop_assert!(ceiled - floored <= tick);
-
-        if let Some(exact) = value.checked_mul(Decimal::from(1)) {
-            let multiple = decimal_floor_to_tick(exact, tick).unwrap();
-            prop_assert_eq!(decimal_floor_to_tick(multiple, tick), Some(multiple));
-            prop_assert_eq!(decimal_ceil_to_tick(multiple, tick), Some(multiple));
+        if let Some(floored) = decimal_floor_to_tick(value, tick) {
+            prop_assert!(floored <= value);
+            if let Some(next) = floored.checked_add(tick) {
+                prop_assert!(value < next);
+            }
+            prop_assert_eq!(decimal_floor_to_tick(floored, tick), Some(floored));
+            prop_assert_eq!(decimal_ceil_to_tick(floored, tick), Some(floored));
+        }
+        if let Some(ceiled) = decimal_ceil_to_tick(value, tick) {
+            prop_assert!(value <= ceiled);
+            if let Some(prev) = ceiled.checked_sub(tick) {
+                prop_assert!(prev < value);
+            }
+            prop_assert_eq!(decimal_floor_to_tick(ceiled, tick), Some(ceiled));
+            prop_assert_eq!(decimal_ceil_to_tick(ceiled, tick), Some(ceiled));
         }
     }
 
@@ -198,7 +268,7 @@ proptest! {
     fn decimal_format_places_precision_and_roundtrip(
         mantissa in -1_000_000_000i64..=1_000_000_000i64,
         scale in 0u32..=8u32,
-        places in 0u32..=36u32,
+        places in 0u32..=40u32,
     ) {
         let value = Decimal::from_i128_with_scale(i128::from(mantissa), scale);
         let formatted = format_decimal_places(value, places);
@@ -216,11 +286,14 @@ proptest! {
 }
 
 #[test]
-fn unix_millis_constructors_saturation_and_serde() {
+fn unix_millis_and_gregorian_calendar_helpers() {
     assert_eq!(UnixMillis::default(), UnixMillis::ZERO);
     assert!(UnixMillis::now().as_i64() > 0);
     assert_eq!(UnixMillis::new(-1), None);
     assert_eq!(UnixMillis::new(0), Some(UnixMillis::ZERO));
+    assert_eq!(UnixMillis::from_u128_saturating(0), UnixMillis::ZERO);
+    assert_eq!(UnixMillis::from_u128_saturating(u128::MAX), UnixMillis::MAX);
+    assert_eq!(UnixMillis::MAX.as_i64(), i64::MAX);
 
     let ts = UnixMillis::new(1_700_000_000_000).unwrap();
     assert_eq!(ts.as_i64(), 1_700_000_000_000);
@@ -256,6 +329,27 @@ fn unix_millis_constructors_saturation_and_serde() {
     assert_eq!(serde_json::from_str::<UnixMillis>(&json).unwrap(), ts);
     assert!(serde_json::from_str::<UnixMillis>("-5").is_err());
     assert!(serde_json::from_str::<UnixMillis>("\"bad\"").is_err());
+
+    assert!(is_leap_year(2000));
+    assert!(is_leap_year(2024));
+    assert!(!is_leap_year(1900));
+    assert!(!is_leap_year(2026));
+    assert!(!is_leap_year(2100));
+    assert_eq!(days_in_month(2024, 2), 29);
+    assert_eq!(days_in_month(2026, 2), 28);
+    assert_eq!(days_in_month(2026, 4), 30);
+    assert_eq!(days_in_month(2026, 12), 31);
+    assert_eq!(days_in_month(2026, 0), 0);
+    assert_eq!(days_in_month(2026, 13), 0);
+    assert!(is_valid_ymd(2024, 2, 29));
+    assert!(!is_valid_ymd(2026, 2, 29));
+    assert!(!is_valid_ymd(2026, 4, 31));
+    assert!(!is_valid_ymd(2026, 1, 0));
+    assert_eq!(ymd_to_epoch_days(1970, 1, 1), Some(0));
+    assert_eq!(ymd_to_epoch_days(1970, 1, 2), Some(1));
+    assert_eq!(ymd_to_epoch_days(1969, 12, 31), Some(-1));
+    assert_eq!(ymd_to_epoch_days(2026, 2, 29), None);
+    assert_eq!(ymd_to_epoch_days_unchecked(2024, 2, 29), 19_782);
 }
 
 proptest! {
@@ -283,10 +377,27 @@ proptest! {
         let json = serde_json::to_string(&ts).unwrap();
         prop_assert_eq!(serde_json::from_str::<UnixMillis>(&json).unwrap(), ts);
     }
+
+    #[test]
+    fn gregorian_epoch_days_monotonicity(
+        y1 in 1970i32..=2100,
+        m1 in 1u8..=12,
+        d1 in 1u8..=31,
+        y2 in 1970i32..=2100,
+        m2 in 1u8..=12,
+        d2 in 1u8..=31,
+    ) {
+        let v1 = ymd_to_epoch_days(y1, m1, d1);
+        let v2 = ymd_to_epoch_days(y2, m2, d2);
+        prop_assert_eq!(v1.is_some(), is_valid_ymd(y1, m1, d1));
+        if let (Some(e1), Some(e2)) = (v1, v2) {
+            prop_assert_eq!(e1.cmp(&e2), (y1, m1, d1).cmp(&(y2, m2, d2)));
+        }
+    }
 }
 
 #[test]
-fn evm_and_solana_address_edge_cases() {
+fn evm_solana_tx_hash_and_wallet_address_edge_cases() {
     let evm_str = "0x0123456789abcdef0123456789abcdef01234567";
     let evm = EvmAddress::parse(evm_str).unwrap();
     assert_eq!(evm.to_hex().as_str(), evm_str);
@@ -361,6 +472,14 @@ fn evm_and_solana_address_edge_cases() {
         SolanaAddress::parse("1111"),
         Err(AddressError::InvalidSolanaAddress)
     );
+    assert_eq!(
+        SolanaAddress::parse("22222222222222222222222222222222"),
+        Err(AddressError::InvalidSolanaAddress)
+    );
+    assert_eq!(
+        SolanaAddress::parse("JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFJ"),
+        Err(AddressError::InvalidSolanaAddress)
+    );
 
     let mut sol_set = HashSet::new();
     sol_set.insert(sol);
@@ -377,6 +496,77 @@ fn evm_and_solana_address_edge_cases() {
     );
     assert!(serde_json::from_str::<SolanaAddress>("\"bad\"").is_err());
     assert!(serde_json::from_str::<SolanaAddress>("123").is_err());
+
+    let tx_str = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let tx = EvmTxHash::parse(tx_str).unwrap();
+    assert_eq!(tx.to_hex().as_str(), tx_str);
+    assert_eq!(tx.to_string(), tx_str);
+    assert_eq!(format!("{tx:?}"), tx_str);
+    assert_eq!(EvmTxHash::from_bytes(*tx.as_bytes()), tx);
+    assert_eq!(
+        EvmTxHash::parse_case_insensitive(
+            " 0X0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef "
+        )
+        .unwrap(),
+        tx
+    );
+    assert_eq!(
+        EvmTxHash::parse("missing"),
+        Err(AddressError::InvalidEvmTxHash)
+    );
+    assert_eq!(
+        EvmTxHash::parse("0x1234"),
+        Err(AddressError::InvalidEvmTxHash)
+    );
+    assert_eq!(
+        EvmTxHash::parse("0x0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"),
+        Err(AddressError::InvalidEvmTxHash)
+    );
+    assert_eq!(
+        EvmTxHash::parse_case_insensitive("no-prefix"),
+        Err(AddressError::InvalidEvmTxHash)
+    );
+    assert_eq!(
+        EvmTxHash::parse_case_insensitive("0xzzzz"),
+        Err(AddressError::InvalidEvmTxHash)
+    );
+    assert!(tx > EvmTxHash::ZERO);
+    let tx_json = serde_json::to_string(&tx).unwrap();
+    assert_eq!(serde_json::from_str::<EvmTxHash>(&tx_json).unwrap(), tx);
+    assert!(serde_json::from_str::<EvmTxHash>("\"bad\"").is_err());
+    assert!(serde_json::from_str::<EvmTxHash>("123").is_err());
+
+    let w_evm = WalletAddress::parse_evm(evm_str).unwrap();
+    let w_evm_ci =
+        WalletAddress::parse_evm_case_insensitive(" 0X0123456789ABCDEF0123456789abcdef01234567 ")
+            .unwrap();
+    assert_eq!(w_evm, w_evm_ci);
+    assert_eq!(w_evm.as_evm(), Some(evm));
+    assert_eq!(w_evm.as_solana(), None);
+    assert_eq!(w_evm.to_smol_str().as_str(), evm_str);
+    assert_eq!(w_evm.to_string(), evm_str);
+    assert_eq!(format!("{w_evm:?}"), evm_str);
+
+    let w_sol = WalletAddress::parse_solana(sol_str.as_str()).unwrap();
+    assert_eq!(w_sol.as_solana(), Some(sol));
+    assert_eq!(w_sol.as_evm(), None);
+    assert_eq!(w_sol.to_smol_str().as_str(), sol_str.as_str());
+    assert_eq!(w_sol.to_string(), sol_str.as_str());
+    assert_eq!(format!("{w_sol:?}"), sol_str.as_str());
+
+    let w_evm_json = serde_json::to_string(&w_evm).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WalletAddress>(&w_evm_json).unwrap(),
+        w_evm
+    );
+    let w_sol_json = serde_json::to_string(&w_sol).unwrap();
+    assert_eq!(
+        serde_json::from_str::<WalletAddress>(&w_sol_json).unwrap(),
+        w_sol
+    );
+    assert!(serde_json::from_str::<WalletAddress>("\"0xbad\"").is_err());
+    assert!(serde_json::from_str::<WalletAddress>("\"bad\"").is_err());
+    assert!(serde_json::from_str::<WalletAddress>("42").is_err());
 }
 
 proptest! {
@@ -410,7 +600,7 @@ proptest! {
             prop_assert_eq!(EvmAddress::parse(&raw), Err(AddressError::InvalidEvmAddress));
         }
 
-        let trimmed = raw.trim();
+        let trimmed = raw.trim_ascii();
         let is_valid_ci = trimmed.len() == 42
             && (trimmed.starts_with("0x") || trimmed.starts_with("0X"))
             && trimmed.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit);
@@ -430,7 +620,7 @@ proptest! {
         prop_assert_eq!(addr_a.cmp(&addr_b), a.cmp(&b));
 
         let b58 = addr_a.to_base58();
-        prop_assert!(!b58.is_empty() && b58.len() <= 44);
+        prop_assert!((32..=44).contains(&b58.len()));
         prop_assert_eq!(SolanaAddress::parse(b58.as_str()), Ok(addr_a));
 
         let json = serde_json::to_string(&addr_a).unwrap();
@@ -438,11 +628,27 @@ proptest! {
     }
 
     #[test]
-    fn solana_address_rejects_malformed_inputs(raw in "[0OIl+/=]{1,48}|.{45,64}") {
+    fn solana_address_rejects_malformed_inputs(raw in "[0OIl+/=]{1,48}|.{45,64}|[1-9A-HJ-NP-Za-km-z]{1,31}") {
         prop_assert_eq!(
             SolanaAddress::parse(&raw),
             Err(AddressError::InvalidSolanaAddress)
         );
+    }
+
+    #[test]
+    fn evm_tx_hash_roundtrip_and_ordering(a in any::<[u8; 32]>(), b in any::<[u8; 32]>()) {
+        let h_a = EvmTxHash::from_bytes(a);
+        let h_b = EvmTxHash::from_bytes(b);
+        prop_assert_eq!(h_a.as_bytes(), &a);
+        prop_assert_eq!(h_a.cmp(&h_b), a.cmp(&b));
+
+        let hex = h_a.to_hex();
+        prop_assert_eq!(hex.len(), 66);
+        prop_assert_eq!(EvmTxHash::parse(hex.as_str()), Ok(h_a));
+        let mixed = format!(" 0X{} ", hex[2..].to_ascii_uppercase());
+        prop_assert_eq!(EvmTxHash::parse_case_insensitive(&mixed), Ok(h_a));
+        let json = serde_json::to_string(&h_a).unwrap();
+        prop_assert_eq!(serde_json::from_str::<EvmTxHash>(&json).unwrap(), h_a);
     }
 }
 
@@ -450,8 +656,6 @@ proptest! {
 async fn data_stream_backpressure_gap_and_close_draining() {
     let (prod, mut stream) = data_stream_channel::<u32>(0);
     assert_eq!(stream.state(), StreamState::Connecting);
-    let state_rx = stream.subscribe_state();
-    assert_eq!(*state_rx.borrow(), StreamState::Connecting);
     assert!(!prod.is_closed());
     assert!(!prod.cancel_token().is_cancelled());
 
@@ -570,7 +774,7 @@ async fn data_stream_gap_followed_by_status_or_close_is_not_swallowed() {
 }
 
 #[tokio::test]
-async fn data_stream_cancel_and_drop_close_producer() {
+async fn data_stream_cancel_drop_and_concurrent_close_race() {
     let (prod_cancel, stream_cancel) = data_stream_channel::<u32>(1);
     stream_cancel.cancel();
     assert!(prod_cancel.is_closed());
@@ -583,6 +787,57 @@ async fn data_stream_cancel_and_drop_close_producer() {
     assert!(cancel_before.is_cancelled());
     assert!(prod_drop.is_closed());
     assert_eq!(prod_drop.try_push(1), PushOutcome::Closed);
+
+    let (prod_select, mut stream_select) = data_stream_channel::<u32>(2);
+    let (tx_abort, rx_abort) = tokio::sync::oneshot::channel::<()>();
+    let _ = tx_abort.send(());
+    tokio::select! {
+        biased;
+        _ = rx_abort => {}
+        _ = stream_select.recv() => panic!("expected abort arm first"),
+    }
+    prod_select.set_state(StreamState::Live);
+    assert_eq!(
+        stream_select.recv().await,
+        Some(StreamEvent::Status(StreamState::Live))
+    );
+
+    for _ in 0..32 {
+        let (prod, stream) = data_stream_channel::<u32>(16);
+        let prod = Arc::new(prod);
+        let p2 = Arc::clone(&prod);
+        let pusher = tokio::spawn(async move {
+            for i in 0..128u32 {
+                match p2.try_push(i) {
+                    PushOutcome::Delivered | PushOutcome::BackpressureGap => {}
+                    PushOutcome::Closed => break,
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+        drop(stream);
+        pusher.await.unwrap();
+        assert_eq!(prod.try_push(999), PushOutcome::Closed);
+    }
+
+    let (prod_order, mut stream_order) = data_stream_channel::<u32>(4);
+    let consumer = tokio::spawn(async move {
+        let mut saw_resyncing_status = false;
+        while let Some(ev) = stream_order.recv().await {
+            if matches!(ev, StreamEvent::Status(StreamState::Resyncing)) {
+                saw_resyncing_status = true;
+            }
+        }
+        saw_resyncing_status
+    });
+    for _ in 0..200 {
+        prod_order.set_state(StreamState::Live);
+        prod_order.mark_gap();
+        prod_order.set_state(StreamState::Live);
+        tokio::task::yield_now().await;
+    }
+    prod_order.close(StreamCloseReason::Completed);
+    assert!(!consumer.await.unwrap());
 }
 
 #[test]
@@ -590,6 +845,7 @@ fn localized_error_keys_and_display_are_complete_and_unique() {
     let address_errors = [
         AddressError::InvalidEvmAddress,
         AddressError::InvalidSolanaAddress,
+        AddressError::InvalidEvmTxHash,
     ];
     let stream_reasons = [
         StreamCloseReason::Completed,
@@ -652,7 +908,7 @@ fn localized_error_keys_and_display_are_complete_and_unique() {
         assert!(seen_keys.insert(err.i18n_key()));
     }
 
-    assert_eq!(seen_keys.len(), 28);
+    assert_eq!(seen_keys.len(), 29);
 }
 
 #[test]
@@ -692,8 +948,9 @@ fn download_task_and_release_manifest_state_transitions() {
         status: DownloadStatus::Downloading,
         downloaded_bytes: 0,
         total_bytes: Some(100),
-        mb_per_second: 0.0,
+        bytes_per_second: 1_048_576 * 2,
     };
+    assert!((task.mb_per_second() - 2.0).abs() < 1e-9);
 
     for next_status in [
         DownloadStatus::Pausing,
@@ -708,38 +965,65 @@ fn download_task_and_release_manifest_state_transitions() {
         assert_ne!(task, prev);
     }
 
-    let manifest_json = r#"{
+    let digest_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let manifest_json = format!(
+        r#"{{
         "version": "1.2.0",
-        "notes": { "en": "English", "zh-CN": "中文" },
+        "notes": {{ "en": "English", "zh-CN": "中文", "zh": "通用中文", "de": "   " }},
         "pub_date": "2026-01-01T00:00:00Z",
-        "platforms": {
-            "windows-x86_64": { "url": "https://example.com/a.exe", "format": "nsis" },
-            "macos-aarch64": { "url": "https://example.com/a.app", "format": "app" },
-            "linux-x86_64": { "url": "https://example.com/a.AppImage", "format": "appimage" }
-        }
-    }"#;
-    let manifest: ReleaseManifest = serde_json::from_str(manifest_json).unwrap();
+        "platforms": {{
+            "windows-x86_64": {{ "url": "https://example.com/a.exe", "format": "nsis", "sha256": "{digest_hex}" }},
+            "macos-aarch64": {{ "url": "https://example.com/a.app", "format": "app", "sha256": null }},
+            "linux-x86_64": {{ "url": "https://example.com/a.AppImage", "format": "appimage" }}
+        }}
+    }}"#
+    );
+    let manifest: ReleaseManifest = serde_json::from_str(&manifest_json).unwrap();
     assert_eq!(manifest.version, Version::new(1, 2, 0));
     assert_eq!(manifest.note_for("zh-CN"), Some("中文"));
+    assert_eq!(manifest.note_for("zh-Hans-TW"), Some("通用中文"));
+    assert_eq!(manifest.note_for("de"), Some("English"));
     assert_eq!(manifest.note_for("fr"), Some("English"));
     assert_eq!(
         manifest.asset_for("windows-x86_64").unwrap().format,
         ReleaseFormat::Nsis
     );
+    assert!(
+        manifest
+            .asset_for("windows-x86_64")
+            .unwrap()
+            .sha256
+            .is_some()
+    );
     assert_eq!(
         manifest.asset_for("macos-aarch64").unwrap().format,
         ReleaseFormat::App
     );
+    assert_eq!(manifest.asset_for("macos-aarch64").unwrap().sha256, None);
     assert_eq!(
         manifest.asset_for("linux-x86_64").unwrap().format,
         ReleaseFormat::AppImage
     );
+    assert_eq!(manifest.asset_for("linux-x86_64").unwrap().sha256, None);
     assert_eq!(manifest.asset_for("unknown"), None);
 
     let rt = serde_json::to_string(&manifest).unwrap();
     assert_eq!(
         serde_json::from_str::<ReleaseManifest>(&rt).unwrap(),
         manifest
+    );
+
+    assert!(
+        serde_json::from_str::<ReleasePlatformAsset>(
+            r#"{"url":"https://example.com/a.exe","format":"nsis","sha256":"not-hex"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<ReleasePlatformAsset>(
+            r#"{"url":"https://example.com/a.exe","format":"nsis","sha256":123}"#
+        )
+        .is_err()
     );
 
     let empty_manifest = ReleaseManifest {

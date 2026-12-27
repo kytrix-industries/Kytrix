@@ -5,7 +5,11 @@ use audio::{
     hub::AudioHub,
     types::{AudioPolicyConfig, CueRoute},
 };
-use data_core::time::UnixMillis;
+use data_core::{
+    address::WalletAddress,
+    decimal::{Decimal, parse_decimal},
+    time::UnixMillis,
+};
 use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::{
     domains::{WalletAssetKind, WalletChain, WalletSelection, WalletTransfer, WalletTxKind},
@@ -65,6 +69,21 @@ fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms.max(0)).expect("ts")
 }
 
+fn eth_addr(raw: &str) -> WalletAddress {
+    WalletAddress::parse_evm_case_insensitive(raw).expect("eth addr")
+}
+
+fn sol_addr(raw: &str) -> WalletAddress {
+    WalletAddress::parse_solana(raw).expect("sol addr")
+}
+
+fn chain_addr(chain: WalletChain, raw: &str) -> WalletAddress {
+    match chain {
+        WalletChain::Ethereum => eth_addr(raw),
+        WalletChain::Solana => sol_addr(raw),
+    }
+}
+
 fn make_transfer(
     chain: WalletChain,
     event_id: &str,
@@ -79,16 +98,16 @@ fn make_transfer(
         chain,
         event_id: SmolStr::new(event_id),
         tx_hash: SmolStr::new(format!("tx_{event_id}")),
-        from_address: from.map(SmolStr::new),
-        to_address: to.map(SmolStr::new),
+        from_address: from.map(|a| chain_addr(chain, a)),
+        to_address: to.map(|a| chain_addr(chain, a)),
         token_symbol: SmolStr::new(symbol),
-        token_address: Some(SmolStr::new(match chain {
-            WalletChain::Ethereum => "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
-            WalletChain::Solana => SOL_OTHER,
-        })),
+        token_address: Some(match chain {
+            WalletChain::Ethereum => eth_addr("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+            WalletChain::Solana => sol_addr(SOL_OTHER),
+        }),
         token_decimals: Some(6),
-        amount: SmolStr::new(amount),
-        usd_value,
+        amount: parse_decimal(amount).expect("amount"),
+        usd_value: usd_value.map(|v| Decimal::try_from(v).expect("usd")),
         asset_kind: match chain {
             WalletChain::Ethereum => WalletAssetKind::Erc20,
             WalletChain::Solana => WalletAssetKind::Spl,
@@ -254,14 +273,14 @@ fn descriptor_contract_and_standard_ui_gates() {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
         st.sol_selections
             .as_mut()
             .expect("sol_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(SOL_WATCHED),
+                address: sol_addr(SOL_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -327,7 +346,7 @@ fn logged_out_and_partial_entitlement_degradation() {
             .as_mut()
             .expect("sol_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(SOL_WATCHED),
+                address: sol_addr(SOL_WATCHED),
                 created_at_ms: ts(NOW_MS - 1_000),
             });
     }
@@ -338,6 +357,13 @@ fn logged_out_and_partial_entitlement_degradation() {
         Some("acct_partial_sol"),
         (960.0, 640.0),
     );
+    h_partial_sol.pump_until(Duration::from_secs(3), |_| {
+        hub.state
+            .read()
+            .sol_producers
+            .iter()
+            .any(|p| !p.is_closed())
+    });
     h_partial_sol.pump_until_idle(50);
     assert_contains_text(h_partial_sol.window(), "ETH monitoring is unavailable");
     push_live(
@@ -363,7 +389,7 @@ fn logged_out_and_partial_entitlement_degradation() {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 1_000),
             });
     }
@@ -374,6 +400,13 @@ fn logged_out_and_partial_entitlement_degradation() {
         Some("acct_partial_eth"),
         (960.0, 640.0),
     );
+    h_partial_eth.pump_until(Duration::from_secs(3), |_| {
+        hub.state
+            .read()
+            .eth_producers
+            .iter()
+            .any(|p| !p.is_closed())
+    });
     h_partial_eth.pump_until_idle(50);
     assert_contains_text(h_partial_eth.window(), "SOL monitoring is unavailable");
     push_live(
@@ -794,7 +827,7 @@ fn live_whale_fires_audio_cue_and_batched_toast() {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -895,14 +928,14 @@ fn headless_stress_500_burst_scroll_filter_search_resize_dialog_esc_unmount() {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
         st.sol_selections
             .as_mut()
             .expect("sol_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(SOL_WATCHED),
+                address: sol_addr(SOL_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -1120,7 +1153,7 @@ fn min_size_320x220_and_ctrl_f_after_popover_escape() {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -1242,14 +1275,14 @@ fn dual_chain_out_of_order_burst_preserves_scroll_anchor_and_missed_count() {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
         st.sol_selections
             .as_mut()
             .expect("sol_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(SOL_WATCHED),
+                address: sol_addr(SOL_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -1360,7 +1393,7 @@ fn filter_button_square_when_zero_expands_with_count_and_restores() {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -1604,7 +1637,7 @@ fn reminder_popover_dual_switches_icon_state_disabled_coupling_and_mutual_exclus
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -1849,14 +1882,14 @@ fn toolbar_progressive_overflow_hiding_priority_hysteresis_and_state_preservatio
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
         st.sol_selections
             .as_mut()
             .expect("sol_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(SOL_WATCHED),
+                address: sol_addr(SOL_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -2380,14 +2413,14 @@ fn toolbar_overflow_dpi_scaling_and_rapid_focus_blur_restore() {
             .as_mut()
             .expect("eth_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(ETH_WATCHED),
+                address: eth_addr(ETH_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
         st.sol_selections
             .as_mut()
             .expect("sol_selections")
             .push(WalletSelection {
-                address: SmolStr::new_static(SOL_WATCHED),
+                address: sol_addr(SOL_WATCHED),
                 created_at_ms: ts(NOW_MS - 10_000),
             });
     }
@@ -2399,6 +2432,11 @@ fn toolbar_overflow_dpi_scaling_and_rapid_focus_blur_restore() {
         Some("acct_dpi_rapid"),
         (1280.0, 760.0),
     );
+    h.pump_until(Duration::from_secs(3), |_| {
+        let st = hub.state.read();
+        st.eth_producers.iter().any(|p| !p.is_closed())
+            && st.sol_producers.iter().any(|p| !p.is_closed())
+    });
     h.pump_until_idle(60);
     push_live(
         &hub,

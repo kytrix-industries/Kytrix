@@ -299,10 +299,7 @@ impl InfoBarView {
                 .markets
                 .iter()
                 .all(|m| m.status == PredictionMarketStatus::Resolved);
-        let any_open = ev
-            .markets
-            .iter()
-            .any(|m| m.open && m.status == PredictionMarketStatus::Open);
+        let any_open = ev.markets.iter().any(|m| m.is_open());
         let status_code = if all_resolved {
             2u8
         } else if any_open {

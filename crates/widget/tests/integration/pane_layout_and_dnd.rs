@@ -3,7 +3,12 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use i18n::{catalog::I18n, locale::Locale, translate::Translate};
+use i18n::{
+    catalog::{I18n, StaticEntry},
+    locale::Locale,
+    template::StaticTemplate,
+    translate::Translate,
+};
 use market_model::{
     instrument::{InstrumentSelection, ListingKey},
     venue::{CapabilityId, VenueId, VenueRoute},
@@ -49,9 +54,35 @@ use widget::{
     warm_cache::WorkspaceWarmCache,
 };
 
+const TEST_ENTRIES: &[StaticEntry] = &[
+    StaticEntry {
+        key: "widget.empty.hint",
+        template: StaticTemplate::Static("Choose a widget"),
+    },
+    StaticEntry {
+        key: "widget.empty.title",
+        template: StaticTemplate::Static("Empty Pane"),
+    },
+    StaticEntry {
+        key: "widget.mock.candle",
+        template: StaticTemplate::Static("Candlestick"),
+    },
+    StaticEntry {
+        key: "widget.mock.note",
+        template: StaticTemplate::Static("Notes"),
+    },
+    StaticEntry {
+        key: "widget.tab.new",
+        template: StaticTemplate::Static("New Tab"),
+    },
+    StaticEntry {
+        key: "window.pane.select_widget",
+        template: StaticTemplate::Static("Select Widget"),
+    },
+];
+
 fn test_translate() -> Translate {
-    let yaml = "widget:\n  empty:\n    title: Empty Pane\n    hint: Choose a widget\n  tab:\n    new: New Tab\n  mock:\n    candle: Candlestick\n    note: Notes\nwindow:\n  pane:\n    select_widget: Select Widget\n";
-    let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
+    let i18n = I18n::from_static(TEST_ENTRIES, TEST_ENTRIES);
     Translate::new(Arc::new(i18n), Locale::En)
 }
 

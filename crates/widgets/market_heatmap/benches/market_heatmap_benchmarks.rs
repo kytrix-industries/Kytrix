@@ -4,7 +4,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use data_core::{decimal::Decimal, time::UnixMillis};
 use kytrix_model::calendar::MarketSessionKind;
 use market_model::{
-    instrument::{Instrument, ListingInfo, ListingStatus, QuantityKind},
+    instrument::{Instrument, ListingInfo, QuantityKind},
     market::{EquitySnapshot, EquityTradeStatus, PerpMarketSnapshot, Ticker},
     venue::{
         BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP,
@@ -68,18 +68,15 @@ fn build_route_answer(
             };
             let key = instrument.listing_key(route.clone());
             let native_symbol = format_smolstr!("{base}{quote_str}");
-            listings.push(ListingInfo {
-                key: key.clone(),
+            listings.push(ListingInfo::new(
+                key.clone(),
                 instrument,
-                status: ListingStatus::Trading,
-                description: None,
                 native_symbol,
-                price_tick: Decimal::new(1, 2),
-                qty_step: Decimal::new(1, 3),
-                contract_size: None,
-                quantity_kind: QuantityKind::BaseUnits,
-                capabilities: caps,
-            });
+                Decimal::new(1, 2),
+                Decimal::new(1, 3),
+                QuantityKind::BaseUnits,
+                caps,
+            ));
             let open = Decimal::new(10_000 + ((i % 250) as i64) * 17, 2);
             let delta = ((i % 19) as i64) - 9;
             let last = open + Decimal::new(delta * 13, 2);
@@ -133,18 +130,15 @@ fn build_perp_route_answer(
         };
         let qvol = Decimal::from(((base_count - i) as u64) * scale * 2);
         let oi = Decimal::from(((base_count - i) as u64) * scale);
-        listings.push(ListingInfo {
-            key: key.clone(),
+        listings.push(ListingInfo::new(
+            key.clone(),
             instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: format_smolstr!("{base}USDT"),
-            price_tick: Decimal::new(1, 2),
-            qty_step: Decimal::new(1, 3),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+            format_smolstr!("{base}USDT"),
+            Decimal::new(1, 2),
+            Decimal::new(1, 3),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
         snapshots.push(PerpMarketSnapshot {
             listing: key,
             timestamp: ts,

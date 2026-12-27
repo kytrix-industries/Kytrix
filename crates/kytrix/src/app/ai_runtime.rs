@@ -1,7 +1,8 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use data_core::download::{
-    BoxFuture, LocalTranslationService, LocalTranslationStatus, LocalTranslator,
+use data_core::{
+    download::BoxFuture,
+    translation::{LocalTranslationService, LocalTranslationStatus, LocalTranslator},
 };
 use parking_lot::RwLock;
 use smol_str::SmolStr;

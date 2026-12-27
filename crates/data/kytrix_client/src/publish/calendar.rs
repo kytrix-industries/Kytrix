@@ -6,6 +6,7 @@ use std::{
 };
 
 use data_core::time::UnixMillis;
+use futures::FutureExt;
 use http::{
     HeaderMap, HeaderValue, Method, StatusCode,
     header::{ETAG, IF_NONE_MATCH},
@@ -30,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use transport::{
     http::{HttpProfile, HttpRequest},
     hub::TransportHub,
+    proxy::router::RouteCheck,
 };
 use uuid::Uuid;
 
@@ -53,6 +55,8 @@ pub(crate) type ClockFn = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 struct CacheMeta {
     etag: Option<String>,
     synced_at_ms: Option<i64>,
+    #[serde(default)]
+    revision: Option<u64>,
 }
 
 enum FetchOutcome {
@@ -245,6 +249,7 @@ impl CalendarActor {
     }
 
     async fn load_l1_cache(&self) -> Option<String> {
+        sweep_orphan_tmp_files(&self.cache_dir).await;
         let cal_path = self.cache_dir.join(CALENDAR_FILE_NAME);
         let meta_path = self.cache_dir.join(META_FILE_NAME);
 
@@ -265,6 +270,7 @@ impl CalendarActor {
         };
 
         let meta = read_cache_meta(&meta_path).await;
+        let meta_matches_revision = meta.revision == Some(opened.revision);
 
         if opened.revision > baseline_rev {
             let Ok(compiled) = CompiledMarketCalendar::compile(opened.revision, opened.payload)
@@ -281,7 +287,11 @@ impl CalendarActor {
             );
         }
 
-        meta.etag
+        if meta_matches_revision {
+            meta.etag
+        } else {
+            None
+        }
     }
 
     async fn fetch_once(
@@ -318,7 +328,7 @@ impl CalendarActor {
             .map_err(|err| SmolStr::new(err.to_string()))?;
 
         let response_etag = response
-            .headers
+            .headers()
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
@@ -393,6 +403,7 @@ impl CalendarActor {
                 let meta = CacheMeta {
                     etag: etag.clone(),
                     synced_at_ms: Some(synced_at_ms.as_i64()),
+                    revision: Some(current_revision),
                 };
                 let _ = write_cache_meta(&self.cache_dir, &meta).await;
                 self.publish_not_modified(synced_at_ms);
@@ -405,18 +416,25 @@ impl CalendarActor {
                 new_etag,
                 synced_at_ms,
             }) => {
-                *etag = new_etag;
-                let meta = CacheMeta {
-                    etag: etag.clone(),
-                    synced_at_ms: Some(synced_at_ms.as_i64()),
-                };
-                let _ = write_atomic(
+                let new_revision = calendar.revision();
+                let persisted = write_atomic(
                     &self.cache_dir,
                     &self.cache_dir.join(CALENDAR_FILE_NAME),
                     &raw_bytes,
                 )
-                .await;
-                let _ = write_cache_meta(&self.cache_dir, &meta).await;
+                .await
+                .is_ok();
+                if persisted {
+                    *etag = new_etag;
+                    let meta = CacheMeta {
+                        etag: etag.clone(),
+                        synced_at_ms: Some(synced_at_ms.as_i64()),
+                        revision: Some(new_revision),
+                    };
+                    let _ = write_cache_meta(&self.cache_dir, &meta).await;
+                } else {
+                    *etag = new_etag;
+                }
                 self.publish_calendar(
                     calendar,
                     CalendarSourceTier::RemoteFresh,
@@ -435,6 +453,7 @@ impl CalendarActor {
                 let meta = CacheMeta {
                     etag: etag.clone(),
                     synced_at_ms: Some(synced_at_ms.as_i64()),
+                    revision: Some(current_revision),
                 };
                 let _ = write_cache_meta(&self.cache_dir, &meta).await;
                 self.publish_not_modified(synced_at_ms);
@@ -456,20 +475,28 @@ impl CalendarActor {
 enum LoopTrigger {
     Immediate,
     Scheduled,
+    Noop,
     Cancelled,
 }
 
 async fn run_actor(actor: CalendarActor) {
     let mut etag = actor.load_l1_cache().await;
+    let calendar_url = actor.endpoints.market_calendar_url();
     let mut periodic = tokio::time::interval_at(
         tokio::time::Instant::now() + PERIODIC_REFRESH_INTERVAL,
         PERIODIC_REFRESH_INTERVAL,
     );
     periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut route_rx = actor.transport.router().subscribe();
+    let mut last_route = actor
+        .transport
+        .router()
+        .resolve(&ROUTE_KEY_KYTRIX, &calendar_url)
+        .ok();
     let mut failure_streak = 0u32;
     let mut next_retry: Option<tokio::time::Instant> = None;
 
+    let _ = actor.refresh_notify.notified().now_or_never();
     actor
         .run_fetch_cycle(&mut etag, &mut failure_streak, &mut next_retry)
         .await;
@@ -496,7 +523,41 @@ async fn run_actor(actor: CalendarActor) {
                 if changed.is_err() {
                     LoopTrigger::Cancelled
                 } else {
-                    LoopTrigger::Immediate
+                    let _ = route_rx.borrow_and_update();
+                    match &last_route {
+                        Some(active) => match actor.transport.router().check_route(
+                            &ROUTE_KEY_KYTRIX,
+                            &calendar_url,
+                            active,
+                        ) {
+                            RouteCheck::Unchanged => LoopTrigger::Noop,
+                            RouteCheck::MetadataUpdated(next) => {
+                                last_route = Some(next);
+                                LoopTrigger::Noop
+                            }
+                            RouteCheck::Changed => {
+                                last_route = actor
+                                    .transport
+                                    .router()
+                                    .resolve(&ROUTE_KEY_KYTRIX, &calendar_url)
+                                    .ok();
+                                LoopTrigger::Immediate
+                            }
+                        },
+                        None => {
+                            let next = actor
+                                .transport
+                                .router()
+                                .resolve(&ROUTE_KEY_KYTRIX, &calendar_url)
+                                .ok();
+                            if next.is_some() {
+                                last_route = next;
+                                LoopTrigger::Immediate
+                            } else {
+                                LoopTrigger::Noop
+                            }
+                        }
+                    }
                 }
             }
             _ = &mut retry_sleep => LoopTrigger::Scheduled,
@@ -506,6 +567,7 @@ async fn run_actor(actor: CalendarActor) {
 
         match trigger {
             LoopTrigger::Cancelled => break,
+            LoopTrigger::Noop => {}
             LoopTrigger::Immediate => {
                 actor
                     .run_fetch_cycle(&mut etag, &mut failure_streak, &mut next_retry)
@@ -554,6 +616,18 @@ pub(crate) fn duration_until_next_utc_rollover(now: Timestamp) -> Duration {
 
 fn timestamp_to_unix_millis(ts: Timestamp) -> UnixMillis {
     UnixMillis::new(ts.as_millisecond()).unwrap_or(UnixMillis::ZERO)
+}
+
+async fn sweep_orphan_tmp_files(dir: &Path) {
+    let Ok(mut read_dir) = fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = read_dir.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+            let _ = fs::remove_file(&path).await;
+        }
+    }
 }
 
 async fn read_cache_meta(path: &Path) -> CacheMeta {

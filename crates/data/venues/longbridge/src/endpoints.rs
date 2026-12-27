@@ -84,10 +84,10 @@ pub(crate) fn validate_us_route(
     if route.venue == VenueId::Longbridge && route.scope.as_str() == LONGBRIDGE_US {
         Ok(())
     } else {
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
+        Err(MarketError::unsupported_capability(
+            route.clone(),
             capability,
-        })
+        ))
     }
 }
 
@@ -104,18 +104,25 @@ pub(crate) fn normalize_us_listing_symbol(raw: &str) -> Result<SmolStr, MarketEr
 }
 
 pub(crate) fn normalize_ticker_code(raw: &str) -> Option<SmolStr> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let bytes = raw.trim().as_bytes();
+    if bytes.is_empty() {
         return None;
     }
-    let mut out = String::with_capacity(trimmed.len());
+    let mut stack_buf = [0u8; 23];
+    let mut heap_buf = Vec::new();
+    let out: &mut [u8] = if bytes.len() <= stack_buf.len() {
+        &mut stack_buf[..bytes.len()]
+    } else {
+        heap_buf.resize(bytes.len(), 0);
+        &mut heap_buf
+    };
     let mut prev_dot = true;
-    for b in trimmed.bytes() {
+    for (dst, &b) in out.iter_mut().zip(bytes) {
         if b.is_ascii_alphanumeric() {
-            out.push((b as char).to_ascii_uppercase());
+            *dst = b.to_ascii_uppercase();
             prev_dot = false;
         } else if (b == b'.' || b == b'-') && !prev_dot {
-            out.push('.');
+            *dst = b'.';
             prev_dot = true;
         } else {
             return None;
@@ -124,7 +131,8 @@ pub(crate) fn normalize_ticker_code(raw: &str) -> Option<SmolStr> {
     if prev_dot {
         return None;
     }
-    Some(SmolStr::new(out))
+    let s = std::str::from_utf8(out).expect("ascii ticker");
+    Some(SmolStr::new(s))
 }
 
 pub(crate) fn map_transport_error(err: TransportError) -> MarketError {

@@ -4,6 +4,7 @@ use data_core::time::UnixMillis;
 use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EtfAsset as ModelEtfAsset, EtfAssetTable, EtfFlowRow,
+        OptFiniteF64,
     },
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
@@ -54,12 +55,12 @@ fn build_stress_snapshot(days: usize, issuers: usize, extra_day: bool) -> Crypto
             let phase = (d as f64) * 0.13 + (f as f64) * 0.47;
             let v = phase.sin() * 65.0 + if f == 0 { 25.0 } else { -3.0 };
             total += v;
-            vals.push(Some(v));
+            vals.push(OptFiniteF64::some(v).expect("finite"));
         }
         rows.push(EtfFlowRow {
             date: cal_date,
             values: vals,
-            total: Some(total),
+            total: OptFiniteF64::some(total).expect("finite"),
         });
     }
     CryptoEtfSnapshot {

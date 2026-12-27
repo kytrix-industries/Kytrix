@@ -789,9 +789,9 @@ fn us_stocks_universes_sizing_session_extended_rvol_sectors_drilldown_and_search
         Some("3000000000000"),
         Some("1.50"),
     );
-    aapl.pre_market = Some(make_ext_quote(100, "202", Some("200")));
-    aapl.post_market = Some(make_ext_quote(300, "210", Some("200")));
-    aapl.overnight = Some(make_ext_quote(200, "204", Some("200")));
+    aapl.pre_market = Some(Box::new(make_ext_quote(100, "202", Some("200"))));
+    aapl.post_market = Some(Box::new(make_ext_quote(300, "210", Some("200"))));
+    aapl.overnight = Some(Box::new(make_ext_quote(200, "204", Some("200"))));
 
     let msft = make_equity_snap(
         "MSFT",

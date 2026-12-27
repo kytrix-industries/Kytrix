@@ -4,14 +4,13 @@ use data_core::time::UnixMillis;
 use kytrix_model::{
     calendar::{
         CalendarCoverage, CompiledMarketCalendar, DayOverride, DayOverrideKind,
-        LocalizedLabel as CalLabel, MARKET_CALENDAR_SCHEMA_VERSION, MarketCalendarDocument,
-        MarketCalendarEntry, MarketCalendarState, MarketGroup, MarketSessionKind, SessionWindow,
-        WeeklySchedule,
+        MARKET_CALENDAR_SCHEMA_VERSION, MarketCalendarDocument, MarketCalendarEntry,
+        MarketCalendarState, MarketGroup, MarketSessionKind, SessionWindow, WeeklySchedule,
     },
     domains::{
-        LocalizedLabel, MarketIndexAssetClass, MarketIndexCategory, MarketIndexDefinition,
-        MarketIndexIntradayPoint, MarketIndexIntradaySeries, MarketIndexQuote,
-        MarketIndicesCatalog,
+        AsciiCode8, AsciiCode16, FiniteF64, LocalizedLabel, MarketIndexAssetClass,
+        MarketIndexCategory, MarketIndexDefinition, MarketIndexIntradayPoint,
+        MarketIndexIntradaySeries, MarketIndexQuote, MarketIndicesCatalog,
     },
     memory::InMemoryKytrixHub,
     ports::{KytrixDataSource, MarketCalendarSource},
@@ -43,6 +42,10 @@ pub const DEFAULT_NOW_MS: i64 = 1_778_682_600_000;
 
 pub fn ts(ms: i64) -> UnixMillis {
     UnixMillis::new(ms).expect("valid unix millis")
+}
+
+pub fn fin(v: f64) -> FiniteF64 {
+    FiniteF64::new(v).expect("finite f64")
 }
 
 pub fn entitled_session(limit: u32) -> SessionEntitlements {
@@ -93,8 +96,8 @@ pub fn def(
         },
         asset_class,
         price_decimals,
-        market_id: market_id.map(SmolStr::new),
-        currency: currency.map(SmolStr::new),
+        market_id: market_id.map(|m| AsciiCode16::new(m).expect("market_id")),
+        currency: currency.map(|c| AsciiCode8::new(c).expect("currency")),
         featured,
     }
 }
@@ -258,8 +261,8 @@ pub fn large_catalog(count: usize) -> MarketIndicesCatalog {
             } else {
                 2
             },
-            market_id: Some(SmolStr::new_static(mic)),
-            currency: Some(SmolStr::new_static("USD")),
+            market_id: Some(AsciiCode16::new_static(mic)),
+            currency: Some(AsciiCode8::new_static("USD")),
             featured: i < 6 || i % 16 == 0,
         });
     }
@@ -302,12 +305,12 @@ pub fn make_quote(
     let lo = last_price.min(prev_close_price) - delta.abs().max(0.5) * 0.3;
     MarketIndexQuote {
         code: SmolStr::new(code),
-        last_price,
-        open_price: prev_close_price,
-        high_price: hi,
-        low_price: lo,
-        prev_close_price,
-        change_pct,
+        last_price: fin(last_price),
+        open_price: fin(prev_close_price),
+        high_price: fin(hi),
+        low_price: fin(lo),
+        prev_close_price: fin(prev_close_price),
+        change_pct: fin(change_pct),
         is_trading,
         timestamp_ms: ts(timestamp_ms),
     }
@@ -332,12 +335,12 @@ pub fn make_intraday(
         let price = prev_close_price * (1.0 + (total_pct * 0.01) * frac + wave);
         points.push(MarketIndexIntradayPoint {
             timestamp_ms: ts(start_ms + i as i64 * 120_000),
-            price,
+            price: fin(price),
         });
     }
     MarketIndexIntradaySeries {
         code: SmolStr::new(code),
-        prev_close_price,
+        prev_close_price: fin(prev_close_price),
         is_previous_session,
         points,
     }
@@ -360,12 +363,12 @@ pub fn make_intraday_bond_bps(
         let delta_yield = (delta_bps / 100.0) * frac;
         points.push(MarketIndexIntradayPoint {
             timestamp_ms: ts(start_ms + i as i64 * 300_000),
-            price: prev_close_price + delta_yield,
+            price: fin(prev_close_price + delta_yield),
         });
     }
     MarketIndexIntradaySeries {
         code: SmolStr::new(code),
-        prev_close_price,
+        prev_close_price: fin(prev_close_price),
         is_previous_session: false,
         points,
     }
@@ -386,8 +389,8 @@ pub fn seed_sample_quotes(hub: &InMemoryKytrixHub, now_ms: i64) {
     ];
     for q in quotes {
         let code = q.code.clone();
-        let prev = q.prev_close_price;
-        let pct = q.change_pct;
+        let prev = q.prev_close_price.get();
+        let pct = q.change_pct.get();
         hub.publish_market_index_quote(q);
         if code == "US10Y" || code == "DE10Y" {
             hub.publish_market_index_intraday(make_intraday_bond_bps(
@@ -455,7 +458,7 @@ pub fn build_custom_calendar_state(
         vec![DayOverride {
             date: SmolStr::new_static("2026-05-13"),
             kind: DayOverrideKind::Holiday,
-            reason: CalLabel {
+            reason: LocalizedLabel {
                 en: SmolStr::new_static("Market Holiday"),
                 zh: SmolStr::new_static("假日休市"),
             },

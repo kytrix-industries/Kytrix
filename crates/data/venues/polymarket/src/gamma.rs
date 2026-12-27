@@ -1,3 +1,5 @@
+use std::fmt;
+
 use ahash::AHashSet;
 use data_core::decimal::Decimal;
 use market_model::{
@@ -10,76 +12,138 @@ use market_model::{
     venue::{POLYMARKET_PREDICT, VenueId, VenueRoute},
 };
 use market_runtime::adapter::VenueContext;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, SeqAccess, Visitor},
+};
 use smol_str::{SmolStr, format_smolstr};
+use url::Url;
 
 use crate::{
     adapter::validate_predict_route,
     categories::{all_categories, classify_tags, resolve_category_filter},
-    http_client::{
-        WireId, WireNumber, build_url, extend_url, get_json, parse_base_url, parse_iso_timestamp,
-    },
+    http_client::{WireId, WireNumber, extend_url, get_json, parse_iso_timestamp},
 };
 
 const DEFAULT_PAGE_SIZE: usize = 20;
 const MAX_PAGE_SIZE: usize = 100;
+pub const MAX_CHILD_EVENT_PAGES: usize = 32;
+pub const MAX_EVENT_MARKETS: usize = 2_048;
 
 #[derive(Deserialize)]
-pub(crate) struct GammaTagDto {
+pub struct GammaTagDto {
     #[serde(default, rename = "id")]
     pub id: Option<WireId>,
     #[serde(default, rename = "slug")]
     pub slug: Option<SmolStr>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum StringListField {
-    List(Vec<SmolStr>),
-    Encoded(String),
+    Parsed(Vec<SmolStr>),
+    Malformed,
 }
 
 impl StringListField {
-    fn parse_into_vec(&self) -> Result<Vec<SmolStr>, MarketError> {
+    fn into_vec(self) -> Result<Vec<SmolStr>, MarketError> {
         match self {
-            Self::List(items) => Ok(items.clone()),
-            Self::Encoded(raw) => {
-                if raw.trim().is_empty() {
-                    return Ok(Vec::new());
-                }
-                serde_json::from_str::<Vec<SmolStr>>(raw).map_err(|_| MarketError::Protocol {
-                    reason: SmolStr::new_static("malformed polymarket stringified string array"),
-                })
-            }
+            Self::Parsed(items) => Ok(items),
+            Self::Malformed => Err(MarketError::Protocol {
+                reason: SmolStr::new_static("malformed polymarket stringified string array"),
+            }),
         }
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
+struct StringListFieldVisitor;
+
+impl<'de> Visitor<'de> for StringListFieldVisitor {
+    type Value = StringListField;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON array of strings or a JSON-encoded string array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(item) = seq.next_element::<SmolStr>()? {
+            out.push(item);
+        }
+        Ok(StringListField::Parsed(out))
+    }
+
+    fn visit_str<E: de::Error>(self, raw: &str) -> Result<Self::Value, E> {
+        if raw.trim().is_empty() {
+            return Ok(StringListField::Parsed(Vec::new()));
+        }
+        match serde_json::from_str::<Vec<SmolStr>>(raw) {
+            Ok(items) => Ok(StringListField::Parsed(items)),
+            Err(_) => Ok(StringListField::Malformed),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StringListField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StringListFieldVisitor)
+    }
+}
+
 enum DecimalListField {
-    List(Vec<WireNumber>),
-    Encoded(String),
+    Parsed(Vec<Option<Decimal>>),
+    Malformed,
 }
 
 impl DecimalListField {
-    fn parse_into_vec(&self) -> Result<Vec<Option<Decimal>>, MarketError> {
+    fn into_vec(self) -> Result<Vec<Option<Decimal>>, MarketError> {
         match self {
-            Self::List(items) => Ok(items.iter().map(WireNumber::to_decimal).collect()),
-            Self::Encoded(raw) => {
-                if raw.trim().is_empty() {
-                    return Ok(Vec::new());
-                }
-                let parsed = serde_json::from_str::<Vec<WireNumber>>(raw).map_err(|_| {
-                    MarketError::Protocol {
-                        reason: SmolStr::new_static(
-                            "malformed polymarket stringified decimal array",
-                        ),
-                    }
-                })?;
-                Ok(parsed.iter().map(WireNumber::to_decimal).collect())
-            }
+            Self::Parsed(items) => Ok(items),
+            Self::Malformed => Err(MarketError::Protocol {
+                reason: SmolStr::new_static("malformed polymarket stringified decimal array"),
+            }),
         }
+    }
+}
+
+fn valid_unit_probability(value: Decimal) -> Option<Decimal> {
+    (value >= Decimal::ZERO && value <= Decimal::ONE).then_some(value)
+}
+
+struct DecimalListFieldVisitor;
+
+impl<'de> Visitor<'de> for DecimalListFieldVisitor {
+    type Value = DecimalListField;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON array of numbers or a JSON-encoded number array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(item) = seq.next_element::<WireNumber>()? {
+            out.push(item.to_decimal().and_then(valid_unit_probability));
+        }
+        Ok(DecimalListField::Parsed(out))
+    }
+
+    fn visit_str<E: de::Error>(self, raw: &str) -> Result<Self::Value, E> {
+        if raw.trim().is_empty() {
+            return Ok(DecimalListField::Parsed(Vec::new()));
+        }
+        match serde_json::from_str::<Vec<WireNumber>>(raw) {
+            Ok(items) => Ok(DecimalListField::Parsed(
+                items
+                    .into_iter()
+                    .map(|n| n.to_decimal().and_then(valid_unit_probability))
+                    .collect(),
+            )),
+            Err(_) => Ok(DecimalListField::Malformed),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DecimalListField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(DecimalListFieldVisitor)
     }
 }
 
@@ -171,9 +235,24 @@ struct GammaPublicSearchResponse {
     pagination: Option<GammaSearchPaginationDto>,
 }
 
+pub fn decode_events_page_json(bytes: &[u8]) -> Result<Vec<PredictionEventCard>, MarketError> {
+    let resp: GammaEventsKeysetResponse =
+        serde_json::from_slice(bytes).map_err(|err| MarketError::Protocol {
+            reason: SmolStr::new(err.to_string()),
+        })?;
+    let route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
+    let mut events = Vec::with_capacity(resp.events.len());
+    for raw in resp.events {
+        if let Some(card) = map_event_card(&route, raw)? {
+            events.push(card);
+        }
+    }
+    Ok(events)
+}
+
 pub(crate) async fn fetch_events_page(
     ctx: &VenueContext,
-    gamma_http: &str,
+    base_url: &Url,
     query: PredictionEventsQuery,
 ) -> Result<PredictionEventsPage, MarketError> {
     if query.venue != VenueId::Polymarket {
@@ -205,12 +284,21 @@ pub(crate) async fn fetch_events_page(
         if let Some(cat) = category_filter {
             params.push(("events_tag", cat.key));
         }
-        let url = build_url(gamma_http, &["public-search"], &params)?;
+        let url = extend_url(base_url, &["public-search"], &params);
         let resp: GammaPublicSearchResponse = get_json(ctx, url, false).await?;
         let has_more = resp.pagination.is_some_and(|p| p.has_more) && !resp.events.is_empty();
-        let next = has_more.then(|| format_smolstr!("{}", page + 1));
+        let next = if has_more {
+            page.checked_add(1).map(|n| format_smolstr!("{n}"))
+        } else {
+            None
+        };
         (resp.events, next)
     } else {
+        let input_cursor = query
+            .cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
         let mut params: Vec<(&str, &str)> = Vec::with_capacity(6);
         params.push(("closed", "false"));
         params.push(("order", "volume24hr"));
@@ -219,17 +307,19 @@ pub(crate) async fn fetch_events_page(
         if let Some(cat) = category_filter {
             params.push(("tag_id", cat.tag_id));
         }
-        if let Some(cursor) = query
-            .cursor
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-        {
+        if let Some(cursor) = input_cursor {
             params.push(("after_cursor", cursor));
         }
-        let url = build_url(gamma_http, &["events", "keyset"], &params)?;
+        let url = extend_url(base_url, &["events", "keyset"], &params);
         let resp: GammaEventsKeysetResponse = get_json(ctx, url, false).await?;
-        let next = resp.next_cursor.filter(|c| !c.trim().is_empty());
+        let next = if resp.events.is_empty() {
+            None
+        } else {
+            resp.next_cursor.filter(|c| {
+                let trimmed = c.trim();
+                !trimmed.is_empty() && Some(trimmed) != input_cursor
+            })
+        };
         (resp.events, next)
     };
 
@@ -250,7 +340,7 @@ pub(crate) async fn fetch_events_page(
 
 pub(crate) async fn fetch_event_detail(
     ctx: &VenueContext,
-    gamma_http: &str,
+    base_url: &Url,
     event: PredictionEventRef,
 ) -> Result<PredictionEventDetail, MarketError> {
     validate_predict_route(&event.route)?;
@@ -261,9 +351,22 @@ pub(crate) async fn fetch_event_detail(
         });
     }
 
-    let base_url = parse_base_url(gamma_http)?;
-    let detail_url = extend_url(&base_url, &["events", event_id], &[]);
-    let parent: GammaEventDto = get_json(ctx, detail_url, false).await?;
+    let detail_url = extend_url(base_url, &["events", event_id], &[]);
+    let first_child_url = extend_url(
+        base_url,
+        &["events", "keyset"],
+        &[
+            ("parent_event_id", event_id),
+            ("include_children", "true"),
+            ("limit", "100"),
+        ],
+    );
+
+    let (parent_res, first_child_res) = tokio::join!(
+        get_json::<GammaEventDto>(ctx, detail_url, false),
+        get_json::<GammaEventsKeysetResponse>(ctx, first_child_url, false),
+    );
+    let parent = parent_res?;
     let parent_id = parent.id.to_smol_str();
     let parent_title = event_display_title(&parent, &parent_id);
 
@@ -274,25 +377,20 @@ pub(crate) async fn fetch_event_detail(
         &parent_id,
         &parent_title,
         true,
-        &parent.markets,
+        parent.markets,
         &mut seen_markets,
         &mut markets,
     )?;
 
-    let mut after_cursor: Option<SmolStr> = None;
+    let mut current_page = first_child_res?;
     let mut seen_cursors: AHashSet<SmolStr> = AHashSet::new();
+    let mut page_count = 1usize;
     loop {
-        let mut params: Vec<(&str, &str)> = Vec::with_capacity(4);
-        params.push(("parent_event_id", event_id));
-        params.push(("include_children", "true"));
-        params.push(("limit", "100"));
-        if let Some(cursor) = after_cursor.as_deref() {
-            params.push(("after_cursor", cursor));
-        }
-        let child_url = extend_url(&base_url, &["events", "keyset"], &params);
-        let resp: GammaEventsKeysetResponse = get_json(ctx, child_url, false).await?;
-        let fetched_empty = resp.events.is_empty();
-        for child in resp.events {
+        let fetched_empty = current_page.events.is_empty();
+        for child in current_page.events {
+            if markets.len() >= MAX_EVENT_MARKETS {
+                break;
+            }
             let child_id = child.id.to_smol_str();
             let child_title = event_display_title(&child, &child_id);
             append_event_markets(
@@ -300,18 +398,30 @@ pub(crate) async fn fetch_event_detail(
                 &child_id,
                 &child_title,
                 false,
-                &child.markets,
+                child.markets,
                 &mut seen_markets,
                 &mut markets,
             )?;
         }
-        let next = resp.next_cursor.filter(|c| !c.trim().is_empty());
-        match next {
-            Some(cursor) if !fetched_empty && seen_cursors.insert(cursor.clone()) => {
-                after_cursor = Some(cursor);
-            }
-            _ => break,
+        if markets.len() >= MAX_EVENT_MARKETS || page_count >= MAX_CHILD_EVENT_PAGES {
+            break;
         }
+        let next = current_page.next_cursor.filter(|c| !c.trim().is_empty());
+        let Some(cursor) = next.filter(|c| !fetched_empty && seen_cursors.insert(c.clone())) else {
+            break;
+        };
+        let child_url = extend_url(
+            base_url,
+            &["events", "keyset"],
+            &[
+                ("parent_event_id", event_id),
+                ("include_children", "true"),
+                ("limit", "100"),
+                ("after_cursor", cursor.as_str()),
+            ],
+        );
+        current_page = get_json(ctx, child_url, false).await?;
+        page_count += 1;
     }
 
     Ok(PredictionEventDetail {
@@ -320,9 +430,9 @@ pub(crate) async fn fetch_event_detail(
         description: trimmed_non_empty(parent.description.as_deref()),
         resolution_source: trimmed_non_empty(parent.resolution_source.as_deref()),
         mutually_exclusive: parent.neg_risk,
-        volume: parent.volume.as_ref().and_then(WireNumber::to_decimal),
-        volume_24h: parent.volume24hr.as_ref().and_then(WireNumber::to_decimal),
-        liquidity: parent.liquidity.as_ref().and_then(WireNumber::to_decimal),
+        volume: parent.volume.and_then(WireNumber::to_decimal),
+        volume_24h: parent.volume24hr.and_then(WireNumber::to_decimal),
+        liquidity: parent.liquidity.and_then(WireNumber::to_decimal),
         end_time: parent.end_date.as_deref().and_then(parse_iso_timestamp),
         markets,
     })
@@ -399,32 +509,32 @@ fn is_supported_version(version: Option<&str>) -> bool {
     }
 }
 
-fn extract_market_tokens(market: &GammaMarketDto) -> Result<Option<Vec<SmolStr>>, MarketError> {
+fn take_market_tokens(market: &mut GammaMarketDto) -> Result<Option<Vec<SmolStr>>, MarketError> {
     let field = match market.version.as_deref().map(str::trim) {
-        None => market.clob_token_ids.as_ref(),
-        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("v1") => market.clob_token_ids.as_ref(),
-        Some(v) if v.eq_ignore_ascii_case("v2") => market.position_ids.as_ref(),
+        None => market.clob_token_ids.take(),
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("v1") => market.clob_token_ids.take(),
+        Some(v) if v.eq_ignore_ascii_case("v2") => market.position_ids.take(),
         Some(_) => return Ok(None),
     };
     let tokens = match field {
-        Some(list) => list.parse_into_vec()?,
+        Some(list) => list.into_vec()?,
         None => Vec::new(),
     };
     Ok(Some(tokens))
 }
 
-fn parse_outcomes(field: Option<&StringListField>) -> Result<Vec<SmolStr>, MarketError> {
+fn take_outcomes(field: Option<StringListField>) -> Result<Vec<SmolStr>, MarketError> {
     match field {
-        Some(list) => list.parse_into_vec(),
+        Some(list) => list.into_vec(),
         None => Ok(Vec::new()),
     }
 }
 
-fn parse_outcome_prices(
-    field: Option<&DecimalListField>,
+fn take_outcome_prices(
+    field: Option<DecimalListField>,
 ) -> Result<Vec<Option<Decimal>>, MarketError> {
     match field {
-        Some(list) => list.parse_into_vec(),
+        Some(list) => list.into_vec(),
         None => Ok(Vec::new()),
     }
 }
@@ -439,14 +549,13 @@ fn map_event_card(
     }
     let title = event_display_title(&raw, &event_id);
     let category = classify_tags(&raw.tags);
-    let options = extract_event_options(&raw.markets)?;
     let volume = raw
         .volume
-        .as_ref()
         .and_then(WireNumber::to_decimal)
-        .or_else(|| raw.volume24hr.as_ref().and_then(WireNumber::to_decimal));
-    let liquidity = raw.liquidity.as_ref().and_then(WireNumber::to_decimal);
+        .or_else(|| raw.volume24hr.and_then(WireNumber::to_decimal));
+    let liquidity = raw.liquidity.and_then(WireNumber::to_decimal);
     let end_time = raw.end_date.as_deref().and_then(parse_iso_timestamp);
+    let options = extract_event_options(raw.markets)?;
     Ok(Some(PredictionEventCard {
         event: PredictionEventRef {
             route: route.clone(),
@@ -462,51 +571,56 @@ fn map_event_card(
 }
 
 fn extract_event_options(
-    markets: &[GammaMarketDto],
+    markets: Vec<GammaMarketDto>,
 ) -> Result<Vec<PredictionOptionSummary>, MarketError> {
-    let supported: Vec<&GammaMarketDto> = markets
-        .iter()
+    let mut supported: Vec<GammaMarketDto> = markets
+        .into_iter()
         .filter(|m| is_supported_version(m.version.as_deref()))
         .collect();
     if supported.is_empty() {
         return Ok(Vec::new());
     }
     if supported.len() == 1 {
-        let single = supported[0];
-        let outcomes = parse_outcomes(single.outcomes.as_ref())?;
-        let prices = parse_outcome_prices(single.outcome_prices.as_ref())?;
+        let single = supported.pop().expect("single supported market");
+        let outcomes = take_outcomes(single.outcomes)?;
+        let prices = take_outcome_prices(single.outcome_prices)?;
         let options = outcomes
             .into_iter()
             .enumerate()
-            .map(|(idx, label)| PredictionOptionSummary {
-                label,
-                probability: prices.get(idx).copied().flatten(),
+            .map(|(idx, raw_label)| {
+                let trimmed = raw_label.trim();
+                let label = if trimmed.is_empty() {
+                    format_smolstr!("Outcome {}", idx + 1)
+                } else if trimmed.len() == raw_label.len() {
+                    raw_label
+                } else {
+                    SmolStr::new(trimmed)
+                };
+                PredictionOptionSummary {
+                    label,
+                    probability: prices.get(idx).copied().flatten(),
+                }
             })
             .collect();
         return Ok(options);
     }
 
-    let open_only: Vec<&GammaMarketDto> = supported
-        .iter()
-        .copied()
-        .filter(|m| is_market_open(m))
-        .collect();
-    let chosen = if open_only.is_empty() {
-        &supported
-    } else {
-        &open_only
-    };
-    let mut options = Vec::with_capacity(chosen.len());
-    for market in chosen {
-        let outcomes = parse_outcomes(market.outcomes.as_ref())?;
-        let prices = parse_outcome_prices(market.outcome_prices.as_ref())?;
+    let has_open = supported.iter().any(is_market_open);
+    let mut options = Vec::with_capacity(supported.len());
+    for market in supported {
+        if has_open && !is_market_open(&market) {
+            continue;
+        }
+        let market_id = market.id.to_smol_str();
+        let label = market_display_label(&market, &market_id);
+        let outcomes = take_outcomes(market.outcomes)?;
+        let prices = take_outcome_prices(market.outcome_prices)?;
         let primary_idx = outcomes
             .iter()
             .position(|o| o.trim().eq_ignore_ascii_case("yes"))
             .unwrap_or(0);
-        let market_id = market.id.to_smol_str();
         options.push(PredictionOptionSummary {
-            label: market_display_label(market, &market_id),
+            label,
             probability: prices.get(primary_idx).copied().flatten(),
         });
     }
@@ -519,23 +633,34 @@ fn append_event_markets(
     group_key: &SmolStr,
     group_label: &SmolStr,
     headline: bool,
-    raw_markets: &[GammaMarketDto],
+    raw_markets: Vec<GammaMarketDto>,
     seen_markets: &mut AHashSet<SmolStr>,
     out: &mut Vec<PredictionMarket>,
 ) -> Result<(), MarketError> {
-    for raw in raw_markets {
-        let Some(tokens) = extract_market_tokens(raw)? else {
+    for mut raw in raw_markets {
+        if out.len() >= MAX_EVENT_MARKETS {
+            break;
+        }
+        let Some(tokens) = take_market_tokens(&mut raw)? else {
             continue;
         };
         let market_id = raw.id.to_smol_str();
         if market_id.trim().is_empty() || !seen_markets.insert(market_id.clone()) {
             continue;
         }
-        let outcomes = parse_outcomes(raw.outcomes.as_ref())?;
-        let outcome_prices = parse_outcome_prices(raw.outcome_prices.as_ref())?;
+        let status = resolve_market_status(&raw);
+        let label = market_display_label(&raw, &market_id);
+        let volume = raw.volume.and_then(WireNumber::to_decimal);
+        let volume_24h = raw.volume24hr.and_then(WireNumber::to_decimal);
+        let liquidity = raw.liquidity.and_then(WireNumber::to_decimal);
+        let end_time = raw.end_date.as_deref().and_then(parse_iso_timestamp);
+        let description = trimmed_non_empty(raw.description.as_deref());
+        let condition_id = trimmed_non_empty(raw.condition_id.as_deref());
+        let outcomes = take_outcomes(raw.outcomes)?;
+        let outcome_prices = take_outcome_prices(raw.outcome_prices)?;
         let market_ref = PredictionMarketRef {
             event: event.clone(),
-            market_id: market_id.clone(),
+            market_id,
         };
         let mut legs = Vec::with_capacity(tokens.len());
         for (idx, token_id) in tokens.into_iter().enumerate() {
@@ -566,8 +691,6 @@ fn append_event_markets(
             .find(|l| l.label.eq_ignore_ascii_case("yes"))
             .or_else(|| legs.first())
             .map(|l| l.leg.clone());
-        let status = resolve_market_status(raw);
-        let open = status == PredictionMarketStatus::Open;
         let resolved_outcome = if status == PredictionMarketStatus::Resolved {
             legs.iter()
                 .find(|l| l.probability == Some(Decimal::ONE))
@@ -577,19 +700,18 @@ fn append_event_markets(
         };
         out.push(PredictionMarket {
             market: market_ref,
-            label: market_display_label(raw, &market_id),
+            label,
             group_key: group_key.clone(),
             group_label: group_label.clone(),
-            open,
             status,
             resolved_outcome,
             headline,
-            volume: raw.volume.as_ref().and_then(WireNumber::to_decimal),
-            volume_24h: raw.volume24hr.as_ref().and_then(WireNumber::to_decimal),
-            liquidity: raw.liquidity.as_ref().and_then(WireNumber::to_decimal),
-            end_time: raw.end_date.as_deref().and_then(parse_iso_timestamp),
-            description: trimmed_non_empty(raw.description.as_deref()),
-            condition_id: trimmed_non_empty(raw.condition_id.as_deref()),
+            volume,
+            volume_24h,
+            liquidity,
+            end_time,
+            description,
+            condition_id,
             legs,
             default_leg,
         });

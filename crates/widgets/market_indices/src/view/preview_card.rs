@@ -421,7 +421,9 @@ impl PreviewCardDom {
     ) -> bool {
         if suppressed {
             let was_open = self.handle.is_visible() || self.pending_topic.is_some();
-            self.hide(window, theme);
+            if was_open || self.active_topic.is_some() {
+                self.hide(window, theme);
+            }
             return was_open;
         }
         if self.handle.is_visible() {

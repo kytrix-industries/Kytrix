@@ -8,8 +8,13 @@ edition.workspace = true
 i18n.workspace = true
 
 [build-dependencies]
+i18n.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
+
+[[bench]]
+name = "perf_gate"
+harness = false
 
 [lints]
 workspace = true

@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv6Addr},
+    path::PathBuf,
+};
 
 use i18n::locale::Locale;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -7,6 +11,12 @@ use time::UtcOffset;
 use url::Url;
 
 use crate::error::ConfigError;
+
+pub const MAX_PROXIES: usize = 256;
+pub const MAX_ROUTE_OVERRIDES: usize = 256;
+pub const MAX_AUDIO_CUE_OVERRIDES: usize = 256;
+pub const MAX_PROXY_HOST_LEN: usize = 255;
+pub const MAX_AUDIO_ID_LEN: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MarketColorScheme {
@@ -114,6 +124,20 @@ pub struct NetworkSettings {
 
 impl NetworkSettings {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.proxies.len() > MAX_PROXIES {
+            return Err(ConfigError::TooManyEntries {
+                field: "network.proxies",
+                actual: self.proxies.len(),
+                max: MAX_PROXIES,
+            });
+        }
+        if self.route_overrides.len() > MAX_ROUTE_OVERRIDES {
+            return Err(ConfigError::TooManyEntries {
+                field: "network.route_overrides",
+                actual: self.route_overrides.len(),
+                max: MAX_ROUTE_OVERRIDES,
+            });
+        }
         for (name, cfg) in &self.proxies {
             validate_proxy_entry(name, cfg)?;
         }
@@ -130,6 +154,13 @@ impl NetworkSettings {
         cfg: NamedProxyConfig,
     ) -> Result<(), ConfigError> {
         validate_proxy_entry(&name, &cfg)?;
+        if !self.proxies.contains_key(&name) && self.proxies.len() >= MAX_PROXIES {
+            return Err(ConfigError::TooManyEntries {
+                field: "network.proxies",
+                actual: self.proxies.len() + 1,
+                max: MAX_PROXIES,
+            });
+        }
         self.proxies.insert(name, cfg);
         Ok(())
     }
@@ -170,6 +201,30 @@ impl NetworkSettings {
     }
 }
 
+pub fn is_valid_proxy_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > MAX_PROXY_HOST_LEN {
+        return false;
+    }
+    if host
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
 fn validate_proxy_entry(name: &str, cfg: &NamedProxyConfig) -> Result<(), ConfigError> {
     if !is_valid_proxy_name(name) {
         return Err(ConfigError::InvalidProxyName {
@@ -179,6 +234,12 @@ fn validate_proxy_entry(name: &str, cfg: &NamedProxyConfig) -> Result<(), Config
     if cfg.host.trim().is_empty() {
         return Err(ConfigError::EmptyProxyHost {
             name: SmolStr::new(name),
+        });
+    }
+    if !is_valid_proxy_host(cfg.host.as_str()) {
+        return Err(ConfigError::InvalidProxyHost {
+            name: SmolStr::new(name),
+            host: cfg.host.clone(),
         });
     }
     if cfg.port == 0 {
@@ -335,6 +396,14 @@ pub fn validate_pinned_markets(mics: &[SmolStr]) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn is_valid_audio_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_AUDIO_ID_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
@@ -365,8 +434,17 @@ impl AudioSettings {
                 return Err(ConfigError::InvalidAudioVolume { field, value });
             }
         }
+        if self.cue_overrides.len() > MAX_AUDIO_CUE_OVERRIDES {
+            return Err(ConfigError::TooManyEntries {
+                field: "audio.cue_overrides",
+                actual: self.cue_overrides.len(),
+                max: MAX_AUDIO_CUE_OVERRIDES,
+            });
+        }
         for (cue_id, preset_id) in &self.cue_overrides {
-            if cue_id.trim().is_empty() || preset_id.trim().is_empty() {
+            if !is_valid_audio_identifier(cue_id.as_str())
+                || !is_valid_audio_identifier(preset_id.as_str())
+            {
                 return Err(ConfigError::InvalidAudioCueOverride {
                     cue_id: cue_id.clone(),
                 });

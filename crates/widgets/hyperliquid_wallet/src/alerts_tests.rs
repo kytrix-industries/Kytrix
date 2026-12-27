@@ -1,4 +1,8 @@
-use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+    time::UnixMillis,
+};
 use i18n::{locale::Locale, translate::Translate};
 use i18n_locales::catalog::embedded;
 use market_model::{
@@ -39,7 +43,7 @@ fn sample_fill(notional_qty: i64, dir: HyperliquidFillDirection, liq: bool) -> H
         ),
         tid: 1,
         oid: 1,
-        hash: SmolStr::new_static("0x1"),
+        hash: Some(EvmTxHash::from_bytes([1; 32])),
         timestamp: UnixMillis::new(1_750_000_000_000).expect("ts"),
         side: TradeSide::Buy,
         quantity: Decimal::from(notional_qty),
@@ -190,7 +194,7 @@ fn prioritizes_liquidation_throttles_sound_and_applies_privacy_mask() {
 
     let transfer = HyperliquidLedgerEvent {
         address: entry.address,
-        hash: SmolStr::new_static("0xabc"),
+        hash: Some(EvmTxHash::from_bytes([0xab; 32])),
         kind: SmolStr::new_static("deposit"),
         asset: Some(SmolStr::new_static("USDC")),
         amount: Some(Decimal::from(250_000)),
@@ -228,7 +232,7 @@ fn ledger_liquidation_alerts_even_when_large_transfer_disabled() {
 
     let liq_ledger = HyperliquidLedgerEvent {
         address: entry.address,
-        hash: SmolStr::new_static("0xliq"),
+        hash: Some(EvmTxHash::from_bytes([0x11; 32])),
         kind: SmolStr::new_static("liquidation"),
         asset: Some(SmolStr::new_static("USDC")),
         amount: Some(Decimal::from(120_000)),
@@ -238,7 +242,7 @@ fn ledger_liquidation_alerts_even_when_large_transfer_disabled() {
     };
     let transfer_ledger = HyperliquidLedgerEvent {
         address: entry.address,
-        hash: SmolStr::new_static("0xdep"),
+        hash: Some(EvmTxHash::from_bytes([0x22; 32])),
         kind: SmolStr::new_static("deposit"),
         asset: Some(SmolStr::new_static("USDC")),
         amount: Some(Decimal::from(200_000)),

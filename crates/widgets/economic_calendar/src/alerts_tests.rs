@@ -2,8 +2,9 @@ use data_core::time::UnixMillis;
 use i18n::{locale::Locale, translate::Translate};
 use i18n_locales::catalog::embedded;
 use kytrix_model::domains::{
-    CalendarCategory, CalendarDate, CalendarEvent, CalendarImportance, CalendarMetricValue,
-    CalendarPolarity, EconomicCalendarSnapshot,
+    AsciiCode8, AsciiCode16, CalendarCategory, CalendarDate, CalendarEvent, CalendarEventMetrics,
+    CalendarImportance, CalendarMetricValue, CalendarPolarity, EconomicCalendarSnapshot,
+    OptFiniteF64, SecondOfDay,
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -24,7 +25,7 @@ fn test_translate() -> Translate {
 fn metric(display: &str, numeric: Option<f64>) -> CalendarMetricValue {
     CalendarMetricValue {
         display: SmolStr::new(display),
-        numeric,
+        numeric: OptFiniteF64::from_option(numeric).expect("finite metric"),
         unit: Some(SmolStr::new_static("%")),
     }
 }
@@ -40,17 +41,19 @@ fn make_event(
         event_id: SmolStr::new(id),
         series_id: Some(SmolStr::new(format!("ser_{id}"))),
         date,
-        seconds_of_day: Some(secs),
-        country_code: SmolStr::new_static("US"),
-        currency: Some(SmolStr::new_static("USD")),
+        seconds_of_day: SecondOfDay::new(secs),
+        country_code: AsciiCode16::new_static("US"),
+        currency: Some(AsciiCode8::new_static("USD")),
         category: CalendarCategory::Inflation,
         name: SmolStr::new(format!("Indicator {id}")),
         importance: imp,
         reference: Some(SmolStr::new_static("May")),
-        actual,
-        forecast: Some(metric("3.0%", Some(3.0))),
-        previous: Some(metric("2.9%", Some(2.9))),
-        revised_previous: None,
+        metrics: CalendarEventMetrics {
+            actual,
+            forecast: Some(metric("3.0%", Some(3.0))),
+            previous: Some(metric("2.9%", Some(2.9))),
+            revised_previous: None,
+        },
         polarity: CalendarPolarity::HigherIsStronger,
     }
 }
@@ -264,7 +267,7 @@ fn same_minute_batch_aggregates_five_releases_into_one_toast_and_one_chime() {
     let landed_events: Vec<CalendarEvent> = base_events
         .into_iter()
         .map(|mut ev| {
-            ev.actual = Some(metric("3.5%", Some(3.5)));
+            ev.metrics.actual = Some(metric("3.5%", Some(3.5)));
             ev
         })
         .collect();

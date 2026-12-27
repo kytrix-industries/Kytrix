@@ -80,12 +80,13 @@ use zeroize::Zeroizing;
 
 use crate::{
     adapter::{
-        LongbridgeAdapter, map_trade_status, parse_candlestick, parse_equity_snapshot,
-        parse_extended_hours_quote, parse_push_quote, parse_security_quote, parse_trade,
+        LongbridgeAdapter, map_trade_status, merge_equity_snapshots, parse_candlestick,
+        parse_equity_snapshot, parse_extended_hours_quote, parse_push_quote, parse_security_quote,
+        parse_trade,
     },
     auth::{fetch_socket_token, sign_request},
     candle_synth::{
-        CandleSynthesizer, MarketCalendar, TradeEffect, UsSession, adjustment_to_proto,
+        CandleEmit, CandleSynthesizer, MarketCalendar, TradeEffect, UsSession, adjustment_to_proto,
         bucket_open_time_ms, classify_us_trade_type, format_ny_offset_query, format_yyyymmdd,
         parse_yyyymmdd, timeframe_to_period,
     },
@@ -100,13 +101,15 @@ use crate::{
         normalize_us_listing_symbol, validate_us_route,
     },
     protocol::{
-        DecodedFrame, FLAG_GZIP, FLAG_VERIFY, MAX_BODY_BYTES, PACKET_TYPE_PUSH,
+        DecodedFrame, FLAG_GZIP, FLAG_RESERVED_MASK, FLAG_VERIFY, MAX_BODY_BYTES, PACKET_TYPE_PUSH,
         PACKET_TYPE_REQUEST, PACKET_TYPE_RESPONSE, VERIFY_TAIL_BYTES, decode_frame,
-        decode_frame_with_limit, encode_request, encode_request_with_limit, map_proto_error,
+        decode_frame_bytes, decode_frame_bytes_into, decode_frame_with_limit, encode_proto_request,
+        encode_proto_request_with_limit, encode_request, encode_request_with_limit,
+        map_proto_error, peek_proto_symbol,
     },
     session::{
-        CommandRateLimiter, LONGBRIDGE_METRIC_ID, QuoteSession, UserQuoteProfile,
-        decode_close_reason, handshake_rpc,
+        CommandRateLimiter, LONGBRIDGE_METRIC_ID, PushDelivery, QuoteSession, UserQuoteProfile,
+        decode_close_reason, encode_timeout_ms, handshake_rpc,
     },
 };
 
@@ -1269,7 +1272,6 @@ async fn handle_data_rpc(
             let _ = ws.send(Frame::ping(Bytes::from_static(b"hi"))).await;
             let _ = ws.send(Frame::pong(Bytes::from_static(b"ok"))).await;
             let _ = ws.send(Frame::text("note")).await;
-            let _ = ws.send(Frame::binary(Bytes::from_static(&[0xFF]))).await;
             let stray_req = encode_request(1, 777, 1000, &[]).unwrap();
             let _ = ws.send(Frame::binary(stray_req)).await;
 
@@ -1502,14 +1504,14 @@ fn route_validation_and_symbol_normalization() {
             &VenueRoute::new_static(VenueId::Binance, LONGBRIDGE_US),
             CapabilityId::Candlesticks
         ),
-        Err(MarketError::UnsupportedCapability { .. })
+        Err(MarketError::UnsupportedCapability(_))
     ));
     assert!(matches!(
         validate_us_route(
             &VenueRoute::new_static(VenueId::Longbridge, "hk"),
             CapabilityId::Candlesticks
         ),
-        Err(MarketError::UnsupportedCapability { .. })
+        Err(MarketError::UnsupportedCapability(_))
     ));
 
     assert_eq!(normalize_us_listing_symbol("aapl/USD").unwrap(), "AAPL.US");
@@ -2590,6 +2592,7 @@ fn candle_synth_bucket_anchoring_and_timeframe_mappings() {
     let (d1, m1) = format_ny_offset_query(
         UnixMillis::from_secs(ny_ts(2026, 7, 2, 9, 45)).unwrap(),
         TimeFrame::Minute5,
+        false,
     )
     .unwrap();
     assert_eq!(d1, "20260702");
@@ -2597,11 +2600,14 @@ fn candle_synth_bucket_anchoring_and_timeframe_mappings() {
     let (d2, m2) = format_ny_offset_query(
         UnixMillis::from_secs(ny_ts(2026, 7, 2, 9, 45)).unwrap(),
         TimeFrame::Day1,
+        false,
     )
     .unwrap();
     assert_eq!(d2, "20260702");
     assert_eq!(m2, "");
-    assert!(format_ny_offset_query(UnixMillis::new(i64::MAX).unwrap(), TimeFrame::Day1).is_err());
+    assert!(
+        format_ny_offset_query(UnixMillis::new(i64::MAX).unwrap(), TimeFrame::Day1, false).is_err()
+    );
 }
 
 #[test]
@@ -2636,7 +2642,10 @@ fn candle_synth_quote_and_trade_aggregation_and_rollover() {
         Decimal::new(-5, 0),
     );
     assert_eq!(q_first.len(), 1);
-    assert_eq!(q_first[0].quote_volume, Decimal::ZERO);
+    let CandleEmit::Updated(q_first_c) = q_first else {
+        panic!("expected Updated");
+    };
+    assert_eq!(q_first_c.quote_volume, Decimal::ZERO);
     let q_second = q_synth.apply_quote(
         ny_ts(2026, 7, 2, 9, 30) + 15,
         Decimal::new(102, 0),
@@ -2644,9 +2653,12 @@ fn candle_synth_quote_and_trade_aggregation_and_rollover() {
         Decimal::new(510, 0),
     );
     assert_eq!(q_second.len(), 1);
-    assert_eq!(q_second[0].high, Decimal::new(102, 0));
-    assert_eq!(q_second[0].volume, Decimal::new(15, 0));
-    assert_eq!(q_second[0].quote_volume, Decimal::new(510, 0));
+    let CandleEmit::Updated(q_second_c) = q_second else {
+        panic!("expected Updated");
+    };
+    assert_eq!(q_second_c.high, Decimal::new(102, 0));
+    assert_eq!(q_second_c.volume, Decimal::new(15, 0));
+    assert_eq!(q_second_c.quote_volume, Decimal::new(510, 0));
 
     let mut t_synth = CandleSynthesizer::new(TimeFrame::Minute1, calendar.clone());
     assert!(
@@ -2702,7 +2714,10 @@ fn candle_synth_quote_and_trade_aggregation_and_rollover() {
         "",
     );
     assert_eq!(c1.len(), 1);
-    assert!(!c1[0].is_closed);
+    let CandleEmit::Updated(c1_c) = c1 else {
+        panic!("expected Updated");
+    };
+    assert!(!c1_c.is_closed);
     assert!(
         t_synth
             .apply_quote(
@@ -2721,8 +2736,11 @@ fn candle_synth_quote_and_trade_aggregation_and_rollover() {
         "I",
     );
     assert_eq!(c_vol_only.len(), 1);
-    assert_eq!(c_vol_only[0].high, Decimal::new(150, 0));
-    assert_eq!(c_vol_only[0].volume, Decimal::new(15, 0));
+    let CandleEmit::Updated(c_vol_only_c) = c_vol_only else {
+        panic!("expected Updated");
+    };
+    assert_eq!(c_vol_only_c.high, Decimal::new(150, 0));
+    assert_eq!(c_vol_only_c.volume, Decimal::new(15, 0));
 
     assert!(
         t_synth
@@ -2752,10 +2770,17 @@ fn candle_synth_quote_and_trade_aggregation_and_rollover() {
         "A",
     );
     assert_eq!(rolled.len(), 2);
-    assert!(rolled[0].is_closed);
-    assert_eq!(rolled[0].volume, Decimal::new(15, 0));
-    assert!(!rolled[1].is_closed);
-    assert_eq!(rolled[1].open, Decimal::new(152, 0));
+    let CandleEmit::Rolled {
+        closed: rolled_closed,
+        opened: rolled_opened,
+    } = rolled
+    else {
+        panic!("expected Rolled");
+    };
+    assert!(rolled_closed.is_closed);
+    assert_eq!(rolled_closed.volume, Decimal::new(15, 0));
+    assert!(!rolled_opened.is_closed);
+    assert_eq!(rolled_opened.open, Decimal::new(152, 0));
 
     let mut bad_tf_synth = CandleSynthesizer::new(TimeFrame::Second1, calendar);
     assert!(
@@ -2789,6 +2814,7 @@ proptest! {
         let max_ts = ny_ts(2026, 7, 2, 15, 59);
         let mut last_bucket: Option<UnixMillis> = None;
         let mut last_closed_open: Option<UnixMillis> = None;
+        let mut seen_non_ignored_trade = false;
 
         for (step, price_cents, qty, kind_idx) in deltas {
             cur_ts = (cur_ts + i64::from(step)).min(max_ts);
@@ -2805,6 +2831,9 @@ proptest! {
                 3 => "I",
                 _ => "M",
             };
+            if trade_type != "M" {
+                seen_non_ignored_trade = true;
+            }
             let price = Decimal::new(price_cents, 2);
             let vol = Decimal::from(qty);
             let emitted = synth.apply_trade(cur_ts, price, vol, trade_type);
@@ -2820,7 +2849,9 @@ proptest! {
                     last_closed_open = Some(candle.open_time);
                 }
             }
-            prop_assert!(synth.apply_quote(cur_ts, price, vol, price * vol).is_empty());
+            if seen_non_ignored_trade {
+                prop_assert!(synth.apply_quote(cur_ts, price, vol, price * vol).is_empty());
+            }
         }
     }
 }
@@ -3212,13 +3243,13 @@ async fn session_rpc_timeout_cancellation_liveness_and_close_push() {
     let sess_rl = QuoteSession::connect(&ctx, &base_ep, 1, LongbridgeRegion::Global, &cancel)
         .await
         .unwrap();
+    let empty_req = MultiSecurityRequest::default();
     let _ = sess_rl
-        .rpc(
+        .rpc_proto(
             QuoteCommand::QuerySecurityQuote as u8,
             &MultiSecurityRequest {
                 symbol: vec!["AAPL.US".to_owned()],
-            }
-            .encode_to_vec(),
+            },
             &cancel,
         )
         .await
@@ -3233,14 +3264,24 @@ async fn session_rpc_timeout_cancellation_liveness_and_close_push() {
         });
     assert_eq!(
         sess_rl
-            .rpc(QuoteCommand::QuerySecurityQuote as u8, &[], &rl_cancel)
+            .rpc_proto(
+                QuoteCommand::QuerySecurityQuote as u8,
+                &empty_req,
+                &rl_cancel
+            )
             .await,
         Err(MarketError::Cancelled)
     );
-    let oversized = vec![0u8; MAX_BODY_BYTES + 1];
+    let oversized_req = SecurityRequest {
+        symbol: "A".repeat(MAX_BODY_BYTES + 1),
+    };
     assert!(matches!(
         sess_rl
-            .rpc(QuoteCommand::QueryCandlestick as u8, &oversized, &cancel)
+            .rpc_proto(
+                QuoteCommand::QueryCandlestick as u8,
+                &oversized_req,
+                &cancel
+            )
             .await,
         Err(MarketError::InvalidRequest { .. })
     ));
@@ -3263,7 +3304,7 @@ async fn session_rpc_timeout_cancellation_liveness_and_close_push() {
     *ws_mode.lock() = WsServerMode::ClosePushOnRpc;
     assert!(matches!(
         sess_close_push
-            .rpc(QuoteCommand::QuerySecurityQuote as u8, &[], &cancel)
+            .rpc_proto(QuoteCommand::QuerySecurityQuote as u8, &empty_req, &cancel)
             .await,
         Err(MarketError::Network { .. })
     ));
@@ -3271,7 +3312,7 @@ async fn session_rpc_timeout_cancellation_liveness_and_close_push() {
     while rx_push.recv().await.is_some() {}
     assert_eq!(
         sess_close_push
-            .rpc(QuoteCommand::QuerySecurityQuote as u8, &[], &cancel)
+            .rpc_proto(QuoteCommand::QuerySecurityQuote as u8, &empty_req, &cancel)
             .await,
         Err(MarketError::ServiceClosed)
     );
@@ -3300,7 +3341,7 @@ async fn session_rpc_timeout_cancellation_liveness_and_close_push() {
     *ws_mode.lock() = WsServerMode::HangOnRpc;
     assert_eq!(
         sess_live
-            .rpc(QuoteCommand::QuerySecurityQuote as u8, &[], &cancel)
+            .rpc_proto(QuoteCommand::QuerySecurityQuote as u8, &empty_req, &cancel)
             .await,
         Err(MarketError::Timeout)
     );
@@ -3312,7 +3353,7 @@ async fn session_rpc_timeout_cancellation_liveness_and_close_push() {
     *ws_mode.lock() = WsServerMode::HangOnRpc;
     assert_eq!(
         sess_rpc_to
-            .rpc(QuoteCommand::QuerySecurityQuote as u8, &[], &cancel)
+            .rpc_proto(QuoteCommand::QuerySecurityQuote as u8, &empty_req, &cancel)
             .await,
         Err(MarketError::Timeout)
     );
@@ -3327,7 +3368,11 @@ async fn session_rpc_timeout_cancellation_liveness_and_close_push() {
         });
     assert_eq!(
         sess_rpc_to
-            .rpc(QuoteCommand::QuerySecurityQuote as u8, &[], &rpc_cancel)
+            .rpc_proto(
+                QuoteCommand::QuerySecurityQuote as u8,
+                &empty_req,
+                &rpc_cancel
+            )
             .await,
         Err(MarketError::Cancelled)
     );
@@ -3434,20 +3479,20 @@ async fn adapter_capabilities_routes_and_unsupported_endpoints() {
         Some(MarketError::Cancelled)
     );
 
-    assert!(matches!(
-        adapter.subscribe_force_orders(&ctx, us_route()).await,
-        Err(MarketError::UnsupportedCapability {
-            capability: CapabilityId::ForceOrder,
-            ..
-        })
-    ));
-    assert!(matches!(
-        adapter.all_tickers(&ctx, us_route()).await,
-        Err(MarketError::UnsupportedCapability {
-            capability: CapabilityId::AllTickers,
-            ..
-        })
-    ));
+    assert_eq!(
+        adapter.subscribe_force_orders(&ctx, us_route()).await.err(),
+        Some(MarketError::unsupported_capability(
+            us_route(),
+            CapabilityId::ForceOrder,
+        ))
+    );
+    assert_eq!(
+        adapter.all_tickers(&ctx, us_route()).await.err(),
+        Some(MarketError::unsupported_capability(
+            us_route(),
+            CapabilityId::AllTickers,
+        ))
+    );
 
     let bad_route_key = ListingKey::new(wrong_route, "AAPL/USD");
     let bad_sym_key = ListingKey::new(us_route(), "AAPL");
@@ -3778,43 +3823,55 @@ fn adapter_proto_field_parser_edge_cases() {
     let good_ts = ny_ts(2026, 7, 2, 10, 0);
 
     assert!(
-        parse_candlestick(&Candlestick {
-            timestamp: -1,
-            ..Candlestick::default()
-        })
+        parse_candlestick(
+            &Candlestick {
+                timestamp: -1,
+                ..Candlestick::default()
+            },
+            None,
+        )
         .is_none()
     );
     assert!(
-        parse_candlestick(&Candlestick {
-            timestamp: good_ts,
-            open: "10".to_owned(),
-            high: "bad".to_owned(),
-            low: "9".to_owned(),
-            close: "10".to_owned(),
-            ..Candlestick::default()
-        })
+        parse_candlestick(
+            &Candlestick {
+                timestamp: good_ts,
+                open: "10".to_owned(),
+                high: "bad".to_owned(),
+                low: "9".to_owned(),
+                close: "10".to_owned(),
+                ..Candlestick::default()
+            },
+            None,
+        )
         .is_none()
     );
     assert!(
-        parse_candlestick(&Candlestick {
-            timestamp: good_ts,
-            open: "10".to_owned(),
-            high: "11".to_owned(),
-            low: "bad".to_owned(),
-            close: "10".to_owned(),
-            ..Candlestick::default()
-        })
+        parse_candlestick(
+            &Candlestick {
+                timestamp: good_ts,
+                open: "10".to_owned(),
+                high: "11".to_owned(),
+                low: "bad".to_owned(),
+                close: "10".to_owned(),
+                ..Candlestick::default()
+            },
+            None,
+        )
         .is_none()
     );
     assert!(
-        parse_candlestick(&Candlestick {
-            timestamp: good_ts,
-            open: "10".to_owned(),
-            high: "11".to_owned(),
-            low: "9".to_owned(),
-            close: "bad".to_owned(),
-            ..Candlestick::default()
-        })
+        parse_candlestick(
+            &Candlestick {
+                timestamp: good_ts,
+                open: "10".to_owned(),
+                high: "11".to_owned(),
+                low: "9".to_owned(),
+                close: "bad".to_owned(),
+                ..Candlestick::default()
+            },
+            None,
+        )
         .is_none()
     );
     assert!(
@@ -5055,7 +5112,11 @@ async fn session_fallback_prober_dead_connection_and_stale_expiry() {
     .unwrap();
     assert_eq!(
         sess_dead
-            .rpc(QuoteCommand::QuerySecurityQuote as u8, &[], &cancel)
+            .rpc_proto(
+                QuoteCommand::QuerySecurityQuote as u8,
+                &MultiSecurityRequest::default(),
+                &cancel
+            )
             .await,
         Err(MarketError::Timeout)
     );
@@ -5874,10 +5935,10 @@ async fn batch_equity_snapshots_merges_quotes_calc_index_chunks_over_500_and_err
         adapter
             .batch_equity_snapshots(&ctx, vec![ListingKey::new(wrong_route.clone(), "BTC/USDT")])
             .await,
-        Err(MarketError::UnsupportedCapability {
-            route: wrong_route,
-            capability: CapabilityId::BatchEquitySnapshots,
-        })
+        Err(MarketError::unsupported_capability(
+            wrong_route,
+            CapabilityId::BatchEquitySnapshots,
+        ))
     );
 
     assert!(matches!(
@@ -5938,9 +5999,18 @@ async fn batch_equity_snapshots_merges_quotes_calc_index_chunks_over_500_and_err
     assert_eq!(ext_snap.last, Decimal::new(15000, 2));
     assert_eq!(ext_snap.volume, Decimal::new(1000, 0));
     assert_eq!(ext_snap.turnover, Some(Decimal::new(150000, 0)));
-    assert_eq!(ext_snap.pre_market.unwrap().last, Decimal::new(14950, 2));
-    assert_eq!(ext_snap.post_market.unwrap().last, Decimal::new(15200, 2));
-    assert_eq!(ext_snap.overnight.unwrap().last, Decimal::new(15300, 2));
+    assert_eq!(
+        ext_snap.pre_market.as_deref().unwrap().last,
+        Decimal::new(14950, 2)
+    );
+    assert_eq!(
+        ext_snap.post_market.as_deref().unwrap().last,
+        Decimal::new(15200, 2)
+    );
+    assert_eq!(
+        ext_snap.overnight.as_deref().unwrap().last,
+        Decimal::new(15300, 2)
+    );
 
     let noprev_snap = snaps.iter().find(|s| s.listing == noprev).unwrap();
     assert_eq!(noprev_snap.prev_close, None);
@@ -5998,4 +6068,1600 @@ async fn batch_equity_snapshots_merges_quotes_calc_index_chunks_over_500_and_err
     );
 
     adapter.disconnect();
+}
+
+struct HangingSecretStore;
+
+impl SecretStore for HangingSecretStore {
+    fn get(&self, _key: &SecretKey) -> SecretFuture<'_, Option<Zeroizing<String>>> {
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            Ok(None)
+        })
+    }
+
+    fn set(&self, _key: &SecretKey, _value: Zeroizing<String>) -> SecretFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete(&self, _key: &SecretKey) -> SecretFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn utc_ts(year: i16, month: i8, day: i8, hour: i8, min: i8, sec: i8) -> i64 {
+    jiff::civil::Date::new(year, month, day)
+        .unwrap()
+        .at(hour, min, sec, 0)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp()
+        .as_second()
+}
+
+#[test]
+fn endpoints_long_ticker_and_websocket_io_timeout_mapping() {
+    let long_valid = "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234/USD";
+    assert_eq!(
+        normalize_us_listing_symbol(long_valid).unwrap(),
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234.US"
+    );
+    let long_with_dash = "ABCDEFGHIJKLMNOPQRSTUVWX-B/USD";
+    assert_eq!(
+        normalize_us_listing_symbol(long_with_dash).unwrap(),
+        "ABCDEFGHIJKLMNOPQRSTUVWX.B.US"
+    );
+    assert!(normalize_us_listing_symbol("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234-/USD").is_err());
+    assert!(normalize_us_listing_symbol("ABCDEFGHIJKLMNOPQRSTUVWXYZ1234$/USD").is_err());
+
+    assert_eq!(
+        map_transport_error(TransportError::WebSocketIo {
+            reason: SmolStr::new_static("write timed out"),
+            is_timeout: true,
+        }),
+        MarketError::Timeout
+    );
+    assert!(matches!(
+        map_transport_error(TransportError::WebSocketIo {
+            reason: SmolStr::new_static("broken pipe"),
+            is_timeout: false,
+        }),
+        MarketError::Network {
+            retryable: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn auth_sign_request_marks_secrets_sensitive_and_handles_negative_timestamps() {
+    let creds = make_creds("us_");
+    for ts in [0i64, -1, -1_700_000_123, i64::MIN] {
+        let headers =
+            sign_request(&Method::POST, "/v1/test", "a=1", b"payload", &creds, ts).unwrap();
+        assert!(headers.get("authorization").unwrap().is_sensitive());
+        assert!(headers.get("x-api-key").unwrap().is_sensitive());
+        assert!(headers.get("x-api-signature").unwrap().is_sensitive());
+        assert!(!headers.get("x-timestamp").unwrap().is_sensitive());
+        assert_eq!(
+            headers.get("x-timestamp").unwrap().to_str().unwrap(),
+            ts.to_string()
+        );
+        assert_eq!(
+            headers.get("x-api-signature").unwrap().to_str().unwrap(),
+            compute_expected_signature(&Method::POST, "/v1/test", "a=1", b"payload", &creds, ts)
+        );
+    }
+}
+
+#[test]
+fn protocol_bytes_zero_copy_gzip_bomb_reserved_flags_and_peek_symbol() {
+    let req = MultiSecurityRequest {
+        symbol: vec!["AAPL.US".to_owned(), "MSFT.US".to_owned()],
+    };
+    let encoded_proto = encode_proto_request(19, 42, 15_000, &req).unwrap();
+    let decoded_proto = decode_frame_bytes(encoded_proto).unwrap();
+    assert_eq!(
+        decoded_proto,
+        DecodedFrame::Request {
+            cmd: 19,
+            req_id: 42,
+            timeout_ms: 15_000,
+            body: Bytes::from(req.encode_to_vec()),
+        }
+    );
+    assert!(matches!(
+        encode_proto_request_with_limit(19, 42, 15_000, &req, 4),
+        Err(MarketError::InvalidRequest { .. })
+    ));
+
+    let mut inflate_buf = Vec::new();
+    let resp_gz = encode_response_frame(FLAG_GZIP | FLAG_VERIFY, 19, 77, 0, b"response-body");
+    assert_eq!(
+        decode_frame_bytes_into(resp_gz, &mut inflate_buf, MAX_BODY_BYTES).unwrap(),
+        DecodedFrame::Response {
+            cmd: 19,
+            req_id: 77,
+            status: 0,
+            body: Bytes::from_static(b"response-body"),
+        }
+    );
+    let resp_plain = encode_response_frame(0, 19, 78, 0, b"plain-resp");
+    assert!(matches!(
+        decode_frame_bytes_into(resp_plain, &mut inflate_buf, 4),
+        Err(MarketError::Protocol { .. })
+    ));
+
+    for bad_flag in [0x40u8, 0x80u8, FLAG_RESERVED_MASK] {
+        let frame = encode_push_frame(bad_flag, QuoteCommand::PushQuoteData as u8, b"abc");
+        assert!(matches!(
+            decode_frame(&frame),
+            Err(MarketError::Protocol { .. })
+        ));
+        assert!(matches!(
+            decode_frame_bytes(frame),
+            Err(MarketError::Protocol { .. })
+        ));
+    }
+
+    let bomb_raw = vec![0u8; MAX_BODY_BYTES + 4 * 1024 * 1024];
+    let bomb_frame = encode_push_frame(FLAG_GZIP, QuoteCommand::PushQuoteData as u8, &bomb_raw);
+    assert!(bomb_frame.len() < 64 * 1024);
+    assert!(matches!(
+        decode_frame_bytes(bomb_frame.clone()),
+        Err(MarketError::Protocol { .. })
+    ));
+    assert!(matches!(
+        decode_frame_bytes_into(bomb_frame, &mut inflate_buf, MAX_BODY_BYTES),
+        Err(MarketError::Protocol { .. })
+    ));
+
+    let pq = PushQuote {
+        symbol: "NVDA.US".to_owned(),
+        sequence: 100,
+        last_done: "140.50".to_owned(),
+        ..PushQuote::default()
+    };
+    assert_eq!(peek_proto_symbol(&pq.encode_to_vec()), Some("NVDA.US"));
+    let pd = PushDepth {
+        symbol: "BRK.B.US".to_owned(),
+        sequence: 5,
+        ..PushDepth::default()
+    };
+    assert_eq!(peek_proto_symbol(&pd.encode_to_vec()), Some("BRK.B.US"));
+    let pt = PushTrade {
+        symbol: "TSLA.US".to_owned(),
+        sequence: 9,
+        ..PushTrade::default()
+    };
+    assert_eq!(peek_proto_symbol(&pt.encode_to_vec()), Some("TSLA.US"));
+
+    let mut out_of_order = Vec::new();
+    out_of_order.extend_from_slice(&[0x10, 0xAC, 0x02]);
+    out_of_order.extend_from_slice(&[0x19, 1, 2, 3, 4, 5, 6, 7, 8]);
+    out_of_order.extend_from_slice(&[0x25, 1, 2, 3, 4]);
+    out_of_order.extend_from_slice(&[0x1A, 3, b'x', b'y', b'z']);
+    out_of_order.extend_from_slice(&[0x0A, 7]);
+    out_of_order.extend_from_slice(b"AAPL.US");
+    assert_eq!(peek_proto_symbol(&out_of_order), Some("AAPL.US"));
+
+    assert_eq!(peek_proto_symbol(&[]), None);
+    assert_eq!(peek_proto_symbol(&[0x0A, 0]), None);
+    assert_eq!(peek_proto_symbol(&[0x0A, 2, 0xFF, 0xFE]), None);
+    assert_eq!(peek_proto_symbol(&[0x0A, 10, b'A']), None);
+    assert_eq!(peek_proto_symbol(&[0x19, 1, 2, 3]), None);
+    assert_eq!(peek_proto_symbol(&[0x25, 1, 2]), None);
+    assert_eq!(peek_proto_symbol(&[0x0B]), None);
+    assert_eq!(
+        peek_proto_symbol(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]),
+        None
+    );
+    assert_eq!(
+        peek_proto_symbol(&[
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01
+        ]),
+        None
+    );
+}
+
+proptest! {
+    #[test]
+    fn peek_proto_symbol_matches_push_quote_and_survives_arbitrary_bytes(
+        sym in "[A-Z0-9.]{1,16}",
+        seq in any::<i64>(),
+        fuzz in proptest::collection::vec(any::<u8>(), 0..=128),
+    ) {
+        let pq = PushQuote {
+            symbol: sym.clone(),
+            sequence: seq,
+            last_done: "123.45".to_owned(),
+            ..PushQuote::default()
+        };
+        let encoded = pq.encode_to_vec();
+        prop_assert_eq!(peek_proto_symbol(&encoded), Some(sym.as_str()));
+        let _ = peek_proto_symbol(&fuzz);
+    }
+}
+
+#[test]
+fn candle_synth_dst_spring_forward_and_fall_back_monotonic_without_blackout() {
+    let cal = MarketCalendar::default();
+
+    let spring_ts = [
+        utc_ts(2026, 3, 8, 6, 55, 0),
+        utc_ts(2026, 3, 8, 7, 5, 0),
+        utc_ts(2026, 3, 8, 8, 0, 0),
+        utc_ts(2026, 3, 8, 8, 30, 0),
+    ];
+    for tf in [
+        TimeFrame::Minute1,
+        TimeFrame::Minute5,
+        TimeFrame::Hour1,
+        TimeFrame::Hour4,
+    ] {
+        let buckets: Vec<UnixMillis> = spring_ts
+            .iter()
+            .map(|&ts| bucket_open_time_ms(ts, tf, &cal).unwrap())
+            .collect();
+        for pair in buckets.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "spring-forward non-monotonic for {tf:?}"
+            );
+        }
+        assert!(
+            buckets[1] < buckets[2],
+            "03:05 EDT must precede 04:00 EDT for {tf:?}"
+        );
+
+        let mut synth = CandleSynthesizer::new(tf, cal.clone());
+        let mut saw_pre_4am = false;
+        for (i, &ts) in spring_ts.iter().enumerate() {
+            let emitted = synth.apply_trade(ts, Decimal::new(100 + i as i64, 0), Decimal::ONE, "");
+            assert!(
+                !emitted.is_empty(),
+                "spring-forward dropped trade idx {i} for {tf:?}"
+            );
+            if i == 2 {
+                saw_pre_4am = true;
+            }
+        }
+        assert!(saw_pre_4am);
+    }
+    assert_eq!(
+        bucket_open_time_ms(spring_ts[1], TimeFrame::Minute1, &cal),
+        UnixMillis::from_secs(utc_ts(2026, 3, 8, 7, 5, 0))
+    );
+    assert_eq!(
+        bucket_open_time_ms(spring_ts[2], TimeFrame::Minute1, &cal),
+        UnixMillis::from_secs(utc_ts(2026, 3, 8, 8, 0, 0))
+    );
+
+    let fall_ts = [
+        utc_ts(2026, 11, 1, 4, 30, 0),
+        utc_ts(2026, 11, 1, 5, 30, 0),
+        utc_ts(2026, 11, 1, 6, 30, 0),
+        utc_ts(2026, 11, 1, 7, 30, 0),
+        utc_ts(2026, 11, 1, 8, 30, 0),
+        utc_ts(2026, 11, 1, 9, 0, 0),
+    ];
+    for tf in [
+        TimeFrame::Minute1,
+        TimeFrame::Minute5,
+        TimeFrame::Hour1,
+        TimeFrame::Hour4,
+    ] {
+        let buckets: Vec<UnixMillis> = fall_ts
+            .iter()
+            .map(|&ts| bucket_open_time_ms(ts, tf, &cal).unwrap())
+            .collect();
+        for pair in buckets.windows(2) {
+            assert!(pair[0] <= pair[1], "fall-back non-monotonic for {tf:?}");
+        }
+        let mut synth = CandleSynthesizer::new(tf, cal.clone());
+        for (i, &ts) in fall_ts.iter().enumerate() {
+            let emitted = synth.apply_trade(ts, Decimal::new(200 + i as i64, 0), Decimal::ONE, "");
+            assert!(
+                !emitted.is_empty(),
+                "fall-back dropped trade idx {i} for {tf:?}"
+            );
+        }
+    }
+    assert_ne!(
+        bucket_open_time_ms(fall_ts[1], TimeFrame::Minute1, &cal),
+        bucket_open_time_ms(fall_ts[2], TimeFrame::Minute1, &cal)
+    );
+    assert_eq!(
+        bucket_open_time_ms(fall_ts[2], TimeFrame::Minute1, &cal),
+        UnixMillis::from_secs(utc_ts(2026, 11, 1, 6, 30, 0))
+    );
+    assert_eq!(
+        bucket_open_time_ms(fall_ts[2], TimeFrame::Hour1, &cal),
+        UnixMillis::from_secs(utc_ts(2026, 11, 1, 6, 0, 0))
+    );
+}
+
+#[test]
+fn candle_synth_overflow_deferred_latch_quote_transition_live_calendar_and_offset_rounding() {
+    let shared_cal = Arc::new(arc_swap::ArcSwap::from_pointee(MarketCalendar::default()));
+    let mut synth =
+        CandleSynthesizer::with_shared_calendar(TimeFrame::Minute1, Arc::clone(&shared_cal));
+    let ts = ny_ts(2026, 7, 3, 18, 0);
+
+    assert!(
+        synth
+            .apply_trade(ts, Decimal::new(100, 0), Decimal::ONE, "M")
+            .is_empty()
+    );
+    assert!(
+        synth
+            .apply_trade(ts, Decimal::ZERO, Decimal::ONE, "")
+            .is_empty()
+    );
+    let q1 = synth.apply_quote(
+        ts,
+        Decimal::new(100, 0),
+        Decimal::new(10, 0),
+        Decimal::new(1000, 0),
+    );
+    assert_eq!(q1.len(), 1);
+
+    let t1 = synth.apply_trade(ts + 5, Decimal::new(101, 0), Decimal::new(4, 0), "");
+    let CandleEmit::Updated(c_trans) = t1 else {
+        panic!("expected Updated");
+    };
+    assert_eq!(c_trans.volume, Decimal::new(4, 0));
+    assert_eq!(c_trans.quote_volume, Decimal::new(404, 0));
+
+    let t2 = synth.apply_trade(ts + 10, Decimal::new(102, 0), Decimal::new(3, 0), "");
+    let CandleEmit::Updated(c_acc) = t2 else {
+        panic!("expected Updated");
+    };
+    assert_eq!(c_acc.volume, Decimal::new(7, 0));
+    assert_eq!(c_acc.quote_volume, Decimal::new(710, 0));
+
+    shared_cal.store(Arc::new(MarketCalendar::from_yyyymmdd(&[
+        "20260703".to_owned()
+    ])));
+    assert!(
+        synth
+            .apply_trade(ts + 15, Decimal::new(103, 0), Decimal::ONE, "")
+            .is_empty()
+    );
+
+    let mut overflow_synth = CandleSynthesizer::new(TimeFrame::Minute1, MarketCalendar::default());
+    let reg_ts = ny_ts(2026, 7, 2, 10, 0);
+    let e1 = overflow_synth.apply_trade(reg_ts, Decimal::MAX, Decimal::new(2, 0), "");
+    let CandleEmit::Updated(ov1) = e1 else {
+        panic!("expected Updated");
+    };
+    assert_eq!(ov1.quote_volume, Decimal::MAX);
+    let e2 = overflow_synth.apply_trade(reg_ts + 1, Decimal::MAX, Decimal::MAX, "");
+    let CandleEmit::Updated(ov2) = e2 else {
+        panic!("expected Updated");
+    };
+    assert_eq!(ov2.volume, Decimal::MAX);
+    assert_eq!(ov2.quote_volume, Decimal::MAX);
+
+    overflow_synth.reset();
+    let after_reset = overflow_synth.apply_trade(reg_ts + 2, Decimal::new(50, 0), Decimal::ONE, "");
+    let CandleEmit::Updated(c_reset) = after_reset else {
+        panic!("expected Updated");
+    };
+    assert_eq!(c_reset.volume, Decimal::ONE);
+    assert_eq!(c_reset.open, Decimal::new(50, 0));
+
+    let sec_ts = UnixMillis::from_secs(ny_ts(2026, 7, 2, 9, 36) + 15).unwrap();
+    assert_eq!(
+        format_ny_offset_query(sec_ts, TimeFrame::Minute1, false).unwrap(),
+        ("20260702".to_owned(), "0936".to_owned())
+    );
+    assert_eq!(
+        format_ny_offset_query(sec_ts, TimeFrame::Minute1, true).unwrap(),
+        ("20260702".to_owned(), "0937".to_owned())
+    );
+    let exact_min = UnixMillis::from_secs(ny_ts(2026, 7, 2, 9, 36)).unwrap();
+    assert_eq!(
+        format_ny_offset_query(exact_min, TimeFrame::Minute1, true).unwrap(),
+        ("20260702".to_owned(), "0936".to_owned())
+    );
+    let midnight_roll = UnixMillis::from_secs(ny_ts(2026, 7, 2, 23, 59) + 30).unwrap();
+    assert_eq!(
+        format_ny_offset_query(midnight_roll, TimeFrame::Minute1, true).unwrap(),
+        ("20260703".to_owned(), "0000".to_owned())
+    );
+    assert!(
+        format_ny_offset_query(UnixMillis::new(i64::MAX).unwrap(), TimeFrame::Minute1, true)
+            .is_err()
+    );
+}
+
+proptest! {
+    #[test]
+    fn candle_synth_dst_halfday_out_of_order_and_extreme_invariants(
+        day_idx in 0usize..3,
+        tf_idx in 0usize..5,
+        events in proptest::collection::vec((0i64..93_600, any::<bool>(), 1i64..=5_000, 0usize..5), 1..=32),
+    ) {
+        let base_ts = match day_idx {
+            0 => utc_ts(2026, 3, 8, 1, 0, 0),
+            1 => utc_ts(2026, 11, 1, 0, 0, 0),
+            _ => ny_ts(2026, 7, 3, 0, 0),
+        };
+        let tf = match tf_idx {
+            0 => TimeFrame::Minute1,
+            1 => TimeFrame::Minute5,
+            2 => TimeFrame::Hour1,
+            3 => TimeFrame::Hour4,
+            _ => TimeFrame::Day1,
+        };
+        let cal = MarketCalendar::from_yyyymmdd(&["20260703".to_owned()]);
+        let mut synth = CandleSynthesizer::new(tf, cal);
+        let mut last_closed: Option<UnixMillis> = None;
+        for (offset, extreme, qty, kind_idx) in events {
+            let ts = base_ts + offset;
+            let price = if extreme {
+                Decimal::MAX / Decimal::from(2)
+            } else {
+                Decimal::new(qty.max(1) * 100, 2)
+            };
+            let vol = if extreme { Decimal::MAX / Decimal::from(2) } else { Decimal::from(qty) };
+            let trade_type = match kind_idx {
+                0 => "",
+                1 => "A",
+                2 => "C",
+                3 => "I",
+                _ => "M",
+            };
+            for candle in synth.apply_trade(ts, price, vol, trade_type) {
+                prop_assert!(candle.low <= candle.open && candle.open <= candle.high);
+                prop_assert!(candle.low <= candle.close && candle.close <= candle.high);
+                prop_assert!(candle.volume >= Decimal::ZERO);
+                prop_assert!(candle.quote_volume >= Decimal::ZERO);
+                if candle.is_closed {
+                    if let Some(prev) = last_closed {
+                        prop_assert!(candle.open_time > prev);
+                    }
+                    last_closed = Some(candle.open_time);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_rate_limiter_precancel_refund_and_timeout_saturation() {
+    assert_eq!(encode_timeout_ms(Duration::ZERO), 1);
+    assert_eq!(encode_timeout_ms(Duration::from_secs(30)), 30_000);
+    assert_eq!(encode_timeout_ms(Duration::from_secs(120)), u16::MAX);
+
+    let limiter = CommandRateLimiter::from_profile(&[RateLimit {
+        command: 11,
+        limit: 2,
+        burst: 1,
+    }]);
+
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    assert_eq!(
+        limiter.acquire(11, &pre_cancelled).await,
+        Err(MarketError::Cancelled)
+    );
+
+    let ok_cancel = CancellationToken::new();
+    let t0 = std::time::Instant::now();
+    limiter.acquire(11, &ok_cancel).await.unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(200));
+
+    for _ in 0..5 {
+        let cancel_wait = CancellationToken::new();
+        let trigger = cancel_wait.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            trigger.cancel();
+        });
+        assert_eq!(
+            limiter.acquire(11, &cancel_wait).await,
+            Err(MarketError::Cancelled)
+        );
+    }
+
+    let t1 = std::time::Instant::now();
+    limiter.acquire(11, &ok_cancel).await.unwrap();
+    assert!(t1.elapsed() < Duration::from_millis(900));
+}
+
+#[tokio::test]
+async fn session_push_backpressure_gap_and_symbol_demux_isolation() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let shutdown = CancellationToken::new();
+    let burst_trigger = Arc::new(tokio::sync::Notify::new());
+    let burst_trigger_srv = Arc::clone(&burst_trigger);
+    let shutdown_srv = shutdown.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let io = TokioIo::new(stream);
+        let _ = http1::Builder::new()
+            .serve_connection(
+                io,
+                service_fn(move |mut req: Request<Incoming>| {
+                    let trigger = Arc::clone(&burst_trigger_srv);
+                    let cancel = shutdown_srv.clone();
+                    async move {
+                        let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                        tokio::spawn(async move {
+                            let Ok(mut ws) = fut.await else {
+                                return;
+                            };
+                            if !run_handshake_on_ws(&mut ws).await {
+                                return;
+                            }
+                            let ts = ny_ts(2026, 7, 2, 10, 0);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => break,
+                                    _ = trigger.notified() => {
+                                        for seq in 1..=320i64 {
+                                            let pq = PushQuote {
+                                                symbol: "BURST.US".to_owned(),
+                                                sequence: seq,
+                                                last_done: "150.00".to_owned(),
+                                                timestamp: ts,
+                                                current_volume: 1,
+                                                current_turnover: "150".to_owned(),
+                                                ..PushQuote::default()
+                                            };
+                                            let frame = encode_push_frame(
+                                                0,
+                                                QuoteCommand::PushQuoteData as u8,
+                                                &pq.encode_to_vec(),
+                                            );
+                                            if ws.send(Frame::binary(frame)).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        let lower_pq = PushQuote {
+                                            symbol: "s0.us".to_owned(),
+                                            sequence: 1,
+                                            last_done: "99.00".to_owned(),
+                                            timestamp: ts,
+                                            ..PushQuote::default()
+                                        };
+                                        let _ = ws
+                                            .send(Frame::binary(encode_push_frame(
+                                                0,
+                                                QuoteCommand::PushQuoteData as u8,
+                                                &lower_pq.encode_to_vec(),
+                                            )))
+                                            .await;
+                                        let long_lower_pq = PushQuote {
+                                            symbol: "abcdefghijklmnopqrstuvwxyz0123456.us".to_owned(),
+                                            sequence: 2,
+                                            last_done: "88.00".to_owned(),
+                                            timestamp: ts,
+                                            ..PushQuote::default()
+                                        };
+                                        let _ = ws
+                                            .send(Frame::binary(encode_push_frame(
+                                                0,
+                                                QuoteCommand::PushQuoteData as u8,
+                                                &long_lower_pq.encode_to_vec(),
+                                            )))
+                                            .await;
+                                        let no_sym_frame = encode_push_frame(
+                                            0,
+                                            QuoteCommand::PushQuoteData as u8,
+                                            &[],
+                                        );
+                                        let _ = ws.send(Frame::binary(no_sym_frame)).await;
+                                    }
+                                    next = ws.next() => {
+                                        let Some(frame) = next else {
+                                            break;
+                                        };
+                                        if frame.opcode() == OpCode::Close {
+                                            break;
+                                        }
+                                        if frame.opcode() != OpCode::Binary {
+                                            continue;
+                                        }
+                                        if let Ok(DecodedFrame::Request { cmd, req_id, .. }) =
+                                            decode_frame(&frame.into_payload())
+                                        {
+                                            let ack = encode_response_frame(0, cmd, req_id, 0, &[]);
+                                            let _ = ws.send(Frame::binary(ack)).await;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        Ok::<_, hyper::Error>(resp)
+                    }
+                }),
+            )
+            .with_upgrades()
+            .await;
+    });
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let cancel = CancellationToken::new();
+    let sess = QuoteSession::connect(&ctx, &endpoints, 1, LongbridgeRegion::Global, &cancel)
+        .await
+        .unwrap();
+
+    let (mut rx_burst, _g_burst) = sess
+        .subscribe_push(
+            SmolStr::new_static("BURST.US"),
+            vec![SubType::Quote as i32, SubType::Quote as i32],
+            vec![
+                QuoteCommand::PushQuoteData as u8,
+                QuoteCommand::PushQuoteData as u8,
+            ],
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let (mut rx_s0, _g_s0) = sess
+        .subscribe_push(
+            SmolStr::new_static("s0.us"),
+            vec![SubType::Quote as i32],
+            vec![QuoteCommand::PushQuoteData as u8],
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let (mut rx_long, _g_long) = sess
+        .subscribe_push(
+            SmolStr::new_static("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456.US"),
+            vec![SubType::Quote as i32],
+            vec![QuoteCommand::PushQuoteData as u8],
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let mut idle_rxs = Vec::new();
+    let mut idle_guards = Vec::new();
+    for idx in 1..=9usize {
+        let (rx, g) = sess
+            .subscribe_push(
+                SmolStr::new(format!("S{idx}.US")),
+                vec![SubType::Quote as i32],
+                vec![QuoteCommand::PushQuoteData as u8],
+                &cancel,
+            )
+            .await
+            .unwrap();
+        idle_rxs.push(rx);
+        idle_guards.push(g);
+    }
+
+    burst_trigger.notify_one();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let first = tokio::time::timeout(Duration::from_secs(2), rx_burst.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, PushDelivery::Gap);
+
+    let s0_msg = tokio::time::timeout(Duration::from_secs(2), rx_s0.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(s0_msg, PushDelivery::Frame(_, _)));
+
+    let long_msg = tokio::time::timeout(Duration::from_secs(2), rx_long.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(long_msg, PushDelivery::Frame(_, _)));
+
+    for rx in &mut idle_rxs {
+        let fallback_only = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let PushDelivery::Frame(_, body) = fallback_only else {
+            panic!("expected fallback frame only");
+        };
+        assert!(body.is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), rx.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    drop(idle_guards);
+    sess.close();
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn session_concurrent_subscribe_singleflight_leader_cancel_and_error() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let shutdown = CancellationToken::new();
+    let sub_seen = Arc::new(tokio::sync::Notify::new());
+    let sub_release = Arc::new(tokio::sync::Notify::new());
+    let fail_next_sub = Arc::new(AtomicBool::new(false));
+    let sub_count = Arc::new(AtomicU32::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let sub_seen_srv = Arc::clone(&sub_seen);
+    let sub_release_srv = Arc::clone(&sub_release);
+    let fail_next_srv = Arc::clone(&fail_next_sub);
+    let sub_count_srv = Arc::clone(&sub_count);
+    let shutdown_srv = shutdown.clone();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let io = TokioIo::new(stream);
+        let _ = http1::Builder::new()
+            .serve_connection(
+                io,
+                service_fn(move |mut req: Request<Incoming>| {
+                    let sub_seen = Arc::clone(&sub_seen_srv);
+                    let sub_release = Arc::clone(&sub_release_srv);
+                    let fail_next = Arc::clone(&fail_next_srv);
+                    let sub_count = Arc::clone(&sub_count_srv);
+                    let cancel = shutdown_srv.clone();
+                    async move {
+                        let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                        tokio::spawn(async move {
+                            let Ok(mut ws) = fut.await else {
+                                return;
+                            };
+                            if !run_handshake_on_ws(&mut ws).await {
+                                return;
+                            }
+                            while let Some(frame) = ws.next().await {
+                                if frame.opcode() == OpCode::Close {
+                                    break;
+                                }
+                                if frame.opcode() != OpCode::Binary {
+                                    continue;
+                                }
+                                let Ok(DecodedFrame::Request {
+                                    cmd, req_id, body, ..
+                                }) = decode_frame(&frame.into_payload())
+                                else {
+                                    continue;
+                                };
+                                if cmd == QuoteCommand::Subscribe as u8 {
+                                    let req =
+                                        longbridge_proto::quote::SubscribeRequest::decode(body)
+                                            .unwrap();
+                                    let idx = sub_count.fetch_add(1, Ordering::SeqCst);
+                                    sub_seen.notify_one();
+                                    if idx == 0 || idx == 2 {
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => return,
+                                            _ = sub_release.notified() => {}
+                                        }
+                                    }
+                                    if fail_next.swap(false, Ordering::AcqRel) {
+                                        let err = longbridge_proto::Error {
+                                            code: 301604,
+                                            msg: "sub denied".to_owned(),
+                                        };
+                                        let resp = encode_response_frame(
+                                            0,
+                                            cmd,
+                                            req_id,
+                                            1,
+                                            &err.encode_to_vec(),
+                                        );
+                                        let _ = ws.send(Frame::binary(resp)).await;
+                                    } else {
+                                        let resp = encode_response_frame(0, cmd, req_id, 0, &[]);
+                                        let _ = ws.send(Frame::binary(resp)).await;
+                                        let sym = req.symbol.first().cloned().unwrap_or_default();
+                                        let pq = PushQuote {
+                                            symbol: sym,
+                                            sequence: 1,
+                                            last_done: "155.00".to_owned(),
+                                            timestamp: ny_ts(2026, 7, 2, 10, 0),
+                                            ..PushQuote::default()
+                                        };
+                                        let _ = ws
+                                            .send(Frame::binary(encode_push_frame(
+                                                0,
+                                                QuoteCommand::PushQuoteData as u8,
+                                                &pq.encode_to_vec(),
+                                            )))
+                                            .await;
+                                    }
+                                } else {
+                                    let resp = encode_response_frame(0, cmd, req_id, 0, &[]);
+                                    let _ = ws.send(Frame::binary(resp)).await;
+                                }
+                            }
+                        });
+                        Ok::<_, hyper::Error>(resp)
+                    }
+                }),
+            )
+            .with_upgrades()
+            .await;
+    });
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let cancel = CancellationToken::new();
+    let sess = QuoteSession::connect(&ctx, &endpoints, 1, LongbridgeRegion::Global, &cancel)
+        .await
+        .unwrap();
+
+    let cancel_a = CancellationToken::new();
+    let s_a = Arc::clone(&sess);
+    let c_a = cancel_a.clone();
+    let task_a = tokio::spawn(async move {
+        s_a.subscribe_push(
+            SmolStr::new_static("AAPL.US"),
+            vec![SubType::Quote as i32],
+            vec![QuoteCommand::PushQuoteData as u8],
+            &c_a,
+        )
+        .await
+    });
+    sub_seen.notified().await;
+
+    let s_b = Arc::clone(&sess);
+    let c_b = cancel.clone();
+    let task_b = tokio::spawn(async move {
+        s_b.subscribe_push(
+            SmolStr::new_static("AAPL.US"),
+            vec![SubType::Quote as i32],
+            vec![QuoteCommand::PushQuoteData as u8],
+            &c_b,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    cancel_a.cancel();
+    assert_eq!(task_a.await.unwrap().err(), Some(MarketError::Cancelled));
+    sub_release.notify_one();
+
+    let (mut rx_b, guard_b) = tokio::time::timeout(Duration::from_secs(2), task_b)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(msg, PushDelivery::Frame(_, _)));
+    drop(guard_b);
+
+    fail_next_sub.store(true, Ordering::Release);
+    let s_c = Arc::clone(&sess);
+    let c_c = cancel.clone();
+    let task_c = tokio::spawn(async move {
+        s_c.subscribe_push(
+            SmolStr::new_static("MSFT.US"),
+            vec![SubType::Quote as i32],
+            vec![QuoteCommand::PushQuoteData as u8],
+            &c_c,
+        )
+        .await
+    });
+    sub_seen.notified().await;
+
+    let s_d = Arc::clone(&sess);
+    let c_d = cancel.clone();
+    let task_d = tokio::spawn(async move {
+        s_d.subscribe_push(
+            SmolStr::new_static("MSFT.US"),
+            vec![SubType::Quote as i32],
+            vec![QuoteCommand::PushQuoteData as u8],
+            &c_d,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    sub_release.notify_one();
+
+    assert!(matches!(
+        task_c.await.unwrap(),
+        Err(MarketError::Protocol { .. })
+    ));
+    assert!(matches!(
+        task_d.await.unwrap(),
+        Err(MarketError::Protocol { .. })
+    ));
+
+    let (mut rx_e, _g_e) = sess
+        .subscribe_push(
+            SmolStr::new_static("MSFT.US"),
+            vec![SubType::Quote as i32],
+            vec![QuoteCommand::PushQuoteData as u8],
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rx_e.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    sess.close();
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn session_drop_safe_rpc_cancel_malformed_actor_frame_and_gzip_bomb_propagation() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let shutdown = CancellationToken::new();
+    let send_corrupt = Arc::new(tokio::sync::Notify::new());
+    let send_bomb = Arc::new(AtomicBool::new(false));
+    let hold_first = Arc::new(AtomicBool::new(true));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let send_corrupt_srv = Arc::clone(&send_corrupt);
+    let send_bomb_srv = Arc::clone(&send_bomb);
+    let hold_first_srv = Arc::clone(&hold_first);
+    let shutdown_srv = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let send_corrupt = Arc::clone(&send_corrupt_srv);
+            let send_bomb = Arc::clone(&send_bomb_srv);
+            let hold_first = Arc::clone(&hold_first_srv);
+            let cancel = shutdown_srv.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let send_corrupt = Arc::clone(&send_corrupt);
+                            let send_bomb = Arc::clone(&send_bomb);
+                            let hold_first = Arc::clone(&hold_first);
+                            let cancel = cancel.clone();
+                            async move {
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let Ok(mut ws) = fut.await else {
+                                        return;
+                                    };
+                                    if !run_handshake_on_ws(&mut ws).await {
+                                        return;
+                                    }
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => break,
+                                            _ = send_corrupt.notified() => {
+                                                let frame = if send_bomb.load(Ordering::Acquire) {
+                                                    let zeros = vec![0u8; MAX_BODY_BYTES + 1024 * 1024];
+                                                    encode_push_frame(
+                                                        FLAG_GZIP,
+                                                        QuoteCommand::PushQuoteData as u8,
+                                                        &zeros,
+                                                    )
+                                                } else {
+                                                    Bytes::from_static(&[0xFF])
+                                                };
+                                                let _ = ws.send(Frame::binary(frame)).await;
+                                            }
+                                            next = ws.next() => {
+                                                let Some(frame) = next else {
+                                                    break;
+                                                };
+                                                if frame.opcode() == OpCode::Close {
+                                                    break;
+                                                }
+                                                if frame.opcode() != OpCode::Binary {
+                                                    continue;
+                                                }
+                                                if let Ok(DecodedFrame::Request { cmd, req_id, .. }) =
+                                                    decode_frame(&frame.into_payload())
+                                                {
+                                                    if cmd == QuoteCommand::QuerySecurityQuote as u8
+                                                        && hold_first.swap(false, Ordering::AcqRel)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let out = SecurityQuoteResponse::default();
+                                                    let ack = encode_response_frame(
+                                                        0,
+                                                        cmd,
+                                                        req_id,
+                                                        0,
+                                                        &out.encode_to_vec(),
+                                                    );
+                                                    let _ = ws.send(Frame::binary(ack)).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let cancel = CancellationToken::new();
+
+    let sess = QuoteSession::connect(&ctx, &endpoints, 1, LongbridgeRegion::Global, &cancel)
+        .await
+        .unwrap();
+    let req = MultiSecurityRequest {
+        symbol: vec!["AAPL.US".to_owned()],
+    };
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(25),
+            sess.rpc_proto(QuoteCommand::QuerySecurityQuote as u8, &req, &cancel),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        sess.rpc_proto(QuoteCommand::QuerySecurityQuote as u8, &req, &cancel)
+            .await
+            .is_ok()
+    );
+    sess.close();
+
+    let adapter = LongbridgeAdapter::with_endpoints(endpoints.clone());
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+    let mut s_malformed = adapter.subscribe_ticker(&ctx, key.clone()).await.unwrap();
+    send_corrupt.notify_waiters();
+    assert_eq!(
+        wait_closed(&mut s_malformed).await,
+        StreamCloseReason::Protocol
+    );
+
+    send_bomb.store(true, Ordering::Release);
+    let mut s_bomb = adapter.subscribe_ticker(&ctx, key).await.unwrap();
+    send_corrupt.notify_waiters();
+    assert_eq!(wait_closed(&mut s_bomb).await, StreamCloseReason::Protocol);
+
+    adapter.disconnect();
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn adapter_metric_gate_race_cancellable_calendar_creds_and_semantic_edge_cases() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let ws_mode = Arc::new(Mutex::new(WsServerMode::Normal));
+    let ws_log = Arc::new(WsServerLog::default());
+    let ws_addr = spawn_longbridge_ws_server(Arc::clone(&ws_mode), Arc::clone(&ws_log)).await;
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(5),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+
+    let (ctx_hang_creds, _) = build_context(Arc::new(HangingSecretStore), LongbridgeRegion::Global);
+    let cancel_cred = CancellationToken::new();
+    let trigger_cred = cancel_cred.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        trigger_cred.cancel();
+    });
+    assert_eq!(
+        QuoteSession::connect(
+            &ctx_hang_creds,
+            &endpoints,
+            1,
+            LongbridgeRegion::Global,
+            &cancel_cred
+        )
+        .await
+        .err(),
+        Some(MarketError::Cancelled)
+    );
+    let hang_adapter = LongbridgeAdapter::with_endpoints(endpoints.clone());
+    let cancel_cat = CancellationToken::new();
+    let trigger_cat = cancel_cat.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        trigger_cat.cancel();
+    });
+    assert_eq!(
+        hang_adapter
+            .load_catalog(&ctx_hang_creds, &cancel_cat)
+            .await
+            .err(),
+        Some(MarketError::Cancelled)
+    );
+
+    let zero_adapter = LongbridgeAdapter::with_endpoints(endpoints.clone());
+    let connects_before = ws_log.connect_count.load(Ordering::SeqCst);
+    assert_eq!(
+        zero_adapter
+            .candles(
+                &ctx,
+                CandleQuery {
+                    listing: key.clone(),
+                    timeframe: TimeFrame::Minute1,
+                    adjustment: Adjustment::None,
+                    start: None,
+                    end: None,
+                    limit: 0,
+                },
+            )
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        zero_adapter.trades(&ctx, key.clone(), 0).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(ws_log.connect_count.load(Ordering::SeqCst), connects_before);
+
+    let t_fwd_start = UnixMillis::from_secs(ny_ts(2026, 7, 2, 9, 30)).unwrap();
+    let fwd_one = zero_adapter
+        .candles(
+            &ctx,
+            CandleQuery {
+                listing: key.clone(),
+                timeframe: TimeFrame::Minute5,
+                adjustment: Adjustment::None,
+                start: Some(t_fwd_start),
+                end: None,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fwd_one.len(), 1);
+    assert_eq!(fwd_one[0].open_time, t_fwd_start);
+
+    let live_bar_ts = ny_ts(2026, 7, 2, 10, 0);
+    let live_bucket = UnixMillis::from_secs(live_bar_ts).unwrap();
+    let raw_bar = Candlestick {
+        open: "100".to_owned(),
+        high: "101".to_owned(),
+        low: "99".to_owned(),
+        close: "100.5".to_owned(),
+        volume: 100,
+        turnover: "10050".to_owned(),
+        timestamp: live_bar_ts,
+        trade_session: 0,
+    };
+    assert!(
+        !parse_candlestick(&raw_bar, Some(live_bucket))
+            .unwrap()
+            .is_closed
+    );
+    assert!(
+        parse_candlestick(&raw_bar, UnixMillis::from_secs(live_bar_ts + 60),)
+            .unwrap()
+            .is_closed
+    );
+
+    assert!(
+        parse_security_quote(
+            key.clone(),
+            &SecurityQuote {
+                symbol: "AAPL.US".to_owned(),
+                last_done: "-10.00".to_owned(),
+                timestamp: live_bar_ts,
+                ..SecurityQuote::default()
+            },
+        )
+        .is_none()
+    );
+    assert!(
+        parse_push_quote(
+            key.clone(),
+            &PushQuote {
+                symbol: "AAPL.US".to_owned(),
+                last_done: "-10.00".to_owned(),
+                timestamp: live_bar_ts,
+                ..PushQuote::default()
+            },
+        )
+        .is_none()
+    );
+
+    let mut trade_stream = zero_adapter
+        .subscribe_trades(&ctx, key.clone())
+        .await
+        .unwrap();
+    let live_t1 = next_item(&mut trade_stream).await;
+    let live_t2 = next_item(&mut trade_stream).await;
+    assert_ne!(live_t1.id & (1u64 << 63), 0);
+    assert_ne!(live_t2.id & (1u64 << 63), 0);
+    assert!(live_t2.id > live_t1.id);
+    drop(trade_stream);
+
+    let mut native_map = ahash::AHashMap::new();
+    native_map.insert(SmolStr::new_static("AAPL.US"), key.clone());
+    let merged = merge_equity_snapshots(
+        &native_map,
+        &[SecurityQuote {
+            symbol: "aapl.us".to_owned(),
+            last_done: "150.00".to_owned(),
+            timestamp: live_bar_ts,
+            ..SecurityQuote::default()
+        }],
+        &[SecurityCalcIndex {
+            symbol: "aapl.us".to_owned(),
+            volume_ratio: "1.25".to_owned(),
+            ..SecurityCalcIndex::default()
+        }],
+    );
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].volume_ratio, Some(Decimal::new(125, 2)));
+
+    let metrics_rx = ctx.ws_pool.subscribe_metrics();
+    let race_adapter = LongbridgeAdapter::with_endpoints(endpoints.clone());
+    let (stale_epoch, stale_ac) = race_adapter.current_epoch_and_token();
+    let fresh_1 = QuoteSession::connect(
+        &ctx,
+        &endpoints,
+        1,
+        LongbridgeRegion::Global,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    race_adapter.disconnect();
+    let _ = race_adapter.ticker(&ctx, key.clone()).await.unwrap();
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+    assert_eq!(
+        race_adapter
+            .commit_session(
+                &ctx,
+                stale_epoch,
+                &stale_ac,
+                &CancellationToken::new(),
+                Arc::clone(&fresh_1),
+            )
+            .err(),
+        Some(MarketError::Cancelled)
+    );
+    assert!(fresh_1.is_closed());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        metrics_rx
+            .borrow()
+            .iter()
+            .any(|m| m.id.as_str() == LONGBRIDGE_METRIC_ID)
+    );
+    race_adapter.disconnect();
+
+    *ws_mode.lock() = WsServerMode::Normal;
+    let cal_adapter = Arc::new(LongbridgeAdapter::with_endpoints(LongbridgeEndpoints {
+        rpc_timeout: Duration::from_secs(5),
+        ..endpoints
+    }));
+    let _ = cal_adapter.ticker(&ctx, key.clone()).await.unwrap();
+    *ws_mode.lock() = WsServerMode::HangOnRpc;
+
+    let ad1 = Arc::clone(&cal_adapter);
+    let ctx1 = ctx.clone();
+    let k1 = key.clone();
+    let t_holder = tokio::spawn(async move {
+        ad1.subscribe_candles(&ctx1, k1, TimeFrame::Minute1, Adjustment::None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let ad2 = Arc::clone(&cal_adapter);
+    let ctx2 = ctx.clone();
+    let k2 = key;
+    let t_waiter = tokio::spawn(async move {
+        ad2.subscribe_candles(&ctx2, k2, TimeFrame::Minute1, Adjustment::None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let t_disc = std::time::Instant::now();
+    cal_adapter.disconnect();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), t_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .err(),
+        Some(MarketError::Cancelled)
+    );
+    assert!(t_disc.elapsed() < Duration::from_secs(1));
+    let _ = tokio::time::timeout(Duration::from_secs(1), t_holder).await;
+
+    zero_adapter.disconnect();
+}
+
+#[tokio::test]
+async fn session_ws_write_error_fails_fast_and_adapter_backpressure_emits_gap() {
+    let http_state = Arc::new(Mutex::new(MockHttpState::default()));
+    let http_addr = spawn_http_server(Arc::clone(&http_state)).await;
+    let shutdown = CancellationToken::new();
+    let drop_ws = Arc::new(tokio::sync::Notify::new());
+    let burst_all = Arc::new(tokio::sync::Notify::new());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let drop_ws_srv = Arc::clone(&drop_ws);
+    let burst_all_srv = Arc::clone(&burst_all);
+    let shutdown_srv = shutdown.clone();
+    let conn_idx = Arc::new(AtomicU32::new(0));
+    let conn_idx_srv = Arc::clone(&conn_idx);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = conn_idx_srv.fetch_add(1, Ordering::SeqCst);
+            let drop_ws = Arc::clone(&drop_ws_srv);
+            let burst_all = Arc::clone(&burst_all_srv);
+            let cancel = shutdown_srv.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |mut req: Request<Incoming>| {
+                            let drop_ws = Arc::clone(&drop_ws);
+                            let burst_all = Arc::clone(&burst_all);
+                            let cancel = cancel.clone();
+                            async move {
+                                let (resp, fut) = yawc::WebSocket::upgrade(&mut req).unwrap();
+                                tokio::spawn(async move {
+                                    let Ok(mut ws) = fut.await else {
+                                        return;
+                                    };
+                                    if !run_handshake_on_ws(&mut ws).await {
+                                        return;
+                                    }
+                                    if idx == 0 {
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => {}
+                                            _ = drop_ws.notified() => {}
+                                        }
+                                        drop(ws);
+                                        return;
+                                    }
+                                    let ts = ny_ts(2026, 7, 2, 10, 0);
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => break,
+                                            _ = burst_all.notified() => {
+                                                for seq in 1..=300i64 {
+                                                    let pq = PushQuote {
+                                                        symbol: "AAPL.US".to_owned(),
+                                                        sequence: seq,
+                                                        last_done: "150.00".to_owned(),
+                                                        timestamp: ts,
+                                                        current_volume: 1,
+                                                        current_turnover: "150".to_owned(),
+                                                        ..PushQuote::default()
+                                                    };
+                                                    let _ = ws
+                                                        .send(Frame::binary(encode_push_frame(
+                                                            0,
+                                                            QuoteCommand::PushQuoteData as u8,
+                                                            &pq.encode_to_vec(),
+                                                        )))
+                                                        .await;
+                                                    let pd = PushDepth {
+                                                        symbol: "AAPL.US".to_owned(),
+                                                        sequence: seq,
+                                                        bid: vec![Depth {
+                                                            position: 1,
+                                                            price: "149.90".to_owned(),
+                                                            volume: 10,
+                                                            order_num: 1,
+                                                        }],
+                                                        ask: Vec::new(),
+                                                    };
+                                                    let _ = ws
+                                                        .send(Frame::binary(encode_push_frame(
+                                                            0,
+                                                            QuoteCommand::PushDepthData as u8,
+                                                            &pd.encode_to_vec(),
+                                                        )))
+                                                        .await;
+                                                    let pt = PushTrade {
+                                                        symbol: "AAPL.US".to_owned(),
+                                                        sequence: 0,
+                                                        trade: vec![Trade {
+                                                            price: "150.00".to_owned(),
+                                                            volume: 1,
+                                                            timestamp: ts,
+                                                            trade_type: String::new(),
+                                                            direction: 2,
+                                                            trade_session: 0,
+                                                        }],
+                                                    };
+                                                    let _ = ws
+                                                        .send(Frame::binary(encode_push_frame(
+                                                            0,
+                                                            QuoteCommand::PushTradeData as u8,
+                                                            &pt.encode_to_vec(),
+                                                        )))
+                                                        .await;
+                                                }
+                                            }
+                                            next = ws.next() => {
+                                                let Some(frame) = next else {
+                                                    break;
+                                                };
+                                                if frame.opcode() == OpCode::Close {
+                                                    break;
+                                                }
+                                                if frame.opcode() != OpCode::Binary {
+                                                    continue;
+                                                }
+                                                if let Ok(DecodedFrame::Request { cmd, req_id, .. }) =
+                                                    decode_frame(&frame.into_payload())
+                                                {
+                                                    let body = if cmd == QuoteCommand::QueryMarketTradeDay as u8 {
+                                                        MarketTradeDayResponse {
+                                                            trade_day: vec!["20260702".to_owned()],
+                                                            half_trade_day: Vec::new(),
+                                                        }
+                                                        .encode_to_vec()
+                                                    } else {
+                                                        Vec::new()
+                                                    };
+                                                    let ack = encode_response_frame(0, cmd, req_id, 0, &body);
+                                                    let _ = ws.send(Frame::binary(ack)).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }),
+                    )
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let secrets = populated_secrets("").await;
+    let (ctx, _) = build_context(secrets, LongbridgeRegion::Global);
+    let endpoints = LongbridgeEndpoints {
+        http_origin: SmolStr::new(format!("http://{http_addr}")),
+        ws_origin: SmolStr::new(format!("ws://{ws_addr}/v2")),
+        nasdaq_listed_url: SmolStr::new(format!("http://{http_addr}/nasdaqlisted.txt")),
+        other_listed_url: SmolStr::new(format!("http://{http_addr}/otherlisted.txt")),
+        heartbeat_interval: Duration::from_secs(30),
+        liveness_timeout: Duration::from_secs(30),
+        rpc_timeout: Duration::from_secs(30),
+    };
+    let cancel = CancellationToken::new();
+
+    let sess = QuoteSession::connect(&ctx, &endpoints, 1, LongbridgeRegion::Global, &cancel)
+        .await
+        .unwrap();
+    drop_ws.notify_one();
+    let t0 = std::time::Instant::now();
+    let big_req = SecurityRequest {
+        symbol: "A".repeat(2 * 1024 * 1024),
+    };
+    let err = sess
+        .rpc_proto(QuoteCommand::QueryDepth as u8, &big_req, &cancel)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            MarketError::Network { .. } | MarketError::ServiceClosed
+        ),
+        "expected fast network/closed failure, got {err:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    sess.close();
+
+    let adapter = LongbridgeAdapter::with_endpoints(endpoints);
+    let key = ListingKey::new(us_route(), "AAPL/USD");
+    let mut s_candles = adapter
+        .subscribe_candles(&ctx, key.clone(), TimeFrame::Minute1, Adjustment::None)
+        .await
+        .unwrap();
+    let mut s_book = adapter
+        .subscribe_order_book(&ctx, key.clone(), 5)
+        .await
+        .unwrap();
+    let mut s_trades = adapter.subscribe_trades(&ctx, key.clone()).await.unwrap();
+    let mut s_ticker = adapter.subscribe_ticker(&ctx, key).await.unwrap();
+
+    burst_all.notify_one();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    async fn assert_gap<T>(stream: &mut data_core::stream::DataStream<T>) {
+        let mut saw_gap = false;
+        for _ in 0..400 {
+            match tokio::time::timeout(Duration::from_secs(1), stream.recv()).await {
+                Ok(Some(StreamEvent::GapDetected)) => {
+                    saw_gap = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(
+            saw_gap,
+            "expected StreamEvent::GapDetected under backpressure"
+        );
+    }
+
+    assert_gap(&mut s_candles).await;
+    assert_gap(&mut s_book).await;
+    assert_gap(&mut s_trades).await;
+    assert_gap(&mut s_ticker).await;
+
+    adapter.disconnect();
+    shutdown.cancel();
 }

@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
+use std::{collections::BTreeMap, fmt, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use smol_str::SmolStr;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -10,6 +10,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::LocalizedError;
+
+const _: () = assert!(std::mem::size_of::<DownloadId>() == 16);
+const _: () = assert!(std::mem::size_of::<DownloadFailure>() <= 4);
+const _: () = assert!(std::mem::size_of::<DownloadStatus>() <= 4);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -95,10 +99,10 @@ pub struct DownloadRequest {
     pub route_key: SmolStr,
     pub expected_size: Option<u64>,
     pub expected_sha256: Option<[u8; 32]>,
-    pub max_bytes: usize,
+    pub max_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DownloadTask {
     pub id: DownloadId,
     pub url: Url,
@@ -106,7 +110,13 @@ pub struct DownloadTask {
     pub status: DownloadStatus,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
-    pub mb_per_second: f32,
+    pub bytes_per_second: u64,
+}
+
+impl DownloadTask {
+    pub fn mb_per_second(&self) -> f64 {
+        (self.bytes_per_second as f64) / 1_048_576.0
+    }
 }
 
 pub trait DownloadManager: Send + Sync {
@@ -128,10 +138,75 @@ pub enum ReleaseFormat {
     AppImage,
 }
 
+struct OptSha256HexVisitor;
+
+impl<'de> de::Visitor<'de> for OptSha256HexVisitor {
+    type Value = Option<[u8; 32]>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a 64-character hex sha256 digest or null")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(Sha256HexStrVisitor).map(Some)
+    }
+}
+
+struct Sha256HexStrVisitor;
+
+impl de::Visitor<'_> for Sha256HexStrVisitor {
+    type Value = [u8; 32];
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a 64-character hex sha256 digest")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        parse_sha256_hex(v).map_err(E::custom)
+    }
+}
+
+fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], &'static str> {
+    let mut out = [0u8; 32];
+    const_hex::decode_to_slice(raw.trim_ascii(), &mut out).map_err(|_| "invalid sha256 hex")?;
+    Ok(out)
+}
+
+fn serialize_opt_sha256_hex<S: Serializer>(
+    digest: &Option<[u8; 32]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match digest {
+        Some(bytes) => {
+            let mut buf = [0u8; 64];
+            let _ = const_hex::encode_to_slice(bytes, &mut buf);
+            serializer.serialize_some(std::str::from_utf8(&buf).unwrap_or(""))
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
+fn deserialize_opt_sha256_hex<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<[u8; 32]>, D::Error> {
+    deserializer.deserialize_option(OptSha256HexVisitor)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReleasePlatformAsset {
     pub url: Url,
     pub format: ReleaseFormat,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_sha256_hex",
+        deserialize_with = "deserialize_opt_sha256_hex"
+    )]
+    pub sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -145,11 +220,25 @@ pub struct ReleaseManifest {
 }
 
 impl ReleaseManifest {
-    pub fn note_for(&self, language_code: &str) -> Option<&str> {
+    fn non_empty_note(&self, key: &str) -> Option<&str> {
         self.notes
-            .get(language_code)
-            .or_else(|| self.notes.get("en"))
+            .get(key)
             .map(String::as_str)
+            .filter(|note| !note.trim().is_empty())
+    }
+
+    pub fn note_for(&self, language_code: &str) -> Option<&str> {
+        let mut candidate = language_code.trim();
+        while !candidate.is_empty() {
+            if let Some(note) = self.non_empty_note(candidate) {
+                return Some(note);
+            }
+            match candidate.rsplit_once('-') {
+                Some((prefix, _)) => candidate = prefix,
+                None => break,
+            }
+        }
+        self.non_empty_note("en")
     }
 
     pub fn asset_for(&self, platform: &str) -> Option<&ReleasePlatformAsset> {
@@ -189,40 +278,4 @@ pub trait ReleaseFetcher: Send + Sync {
         current_version: &'a Version,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Option<ReleaseManifest>, ReleaseFetchError>>;
-}
-
-pub trait LocalTranslator: Send + Sync {
-    fn is_build_supported(&self) -> bool {
-        true
-    }
-
-    fn is_model_loaded(&self) -> bool {
-        true
-    }
-
-    fn translate_batch<'a>(
-        &'a self,
-        target_language: &'a str,
-        items: Vec<(SmolStr, String)>,
-    ) -> BoxFuture<'a, Result<Vec<(SmolStr, String)>, SmolStr>>;
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum LocalTranslationStatus {
-    #[default]
-    Unavailable,
-    ModelNotLoaded,
-    Loading,
-    Ready,
-}
-
-impl LocalTranslationStatus {
-    pub const fn is_ready(self) -> bool {
-        matches!(self, Self::Ready)
-    }
-}
-
-pub trait LocalTranslationService: LocalTranslator {
-    fn status(&self) -> LocalTranslationStatus;
-    fn subscribe_status(&self) -> watch::Receiver<LocalTranslationStatus>;
 }

@@ -9,6 +9,7 @@ use i18n::{locale::Locale, translate::Translate};
 use kytrix_model::{
     domains::{
         CalendarDate, CryptoEtfSnapshot, EtfAsset as ModelEtfAsset, EtfAssetTable, EtfFlowRow,
+        OptFiniteF64,
     },
     memory::InMemoryKytrixHub,
     ports::KytrixDataSource,
@@ -68,19 +69,19 @@ fn make_model_etf_1000x16() -> CryptoEtfSnapshot {
         for ti in 0..16usize {
             let missing = day < 995 && ((day as usize * 7 + ti * 13) % 29 == 0);
             if missing {
-                values.push(None);
+                values.push(OptFiniteF64::NONE);
             } else {
                 let wave = ((day as f64) * 0.13 + (ti as f64) * 0.71).sin();
                 let bias = (16 - ti) as f64 * 2.5 - 12.0;
                 let v = wave * 95.0 + bias;
                 total += v;
-                values.push(Some(v));
+                values.push(OptFiniteF64::some(v).expect("finite"));
             }
         }
         rows.push(EtfFlowRow {
             date,
             values,
-            total: Some(total),
+            total: OptFiniteF64::some(total).expect("finite"),
         });
     }
 
@@ -866,10 +867,10 @@ fn run_perf_gate() {
         for f in 0..26usize {
             let v = ((d as f64) * 0.11 + (f as f64) * 0.53).sin() * 60.0 + ((26 - f) as f64);
             tot += v;
-            vals.push(Some(v));
+            vals.push(OptFiniteF64::some(v).expect("finite"));
         }
         row.values = vals;
-        row.total = Some(tot);
+        row.total = OptFiniteF64::some(tot).expect("finite");
     }
     {
         let mut st = hub.state.write();

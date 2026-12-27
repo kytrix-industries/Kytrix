@@ -424,9 +424,9 @@ fn localize_market_error(error: &MarketError, lang: &LanguageState) -> SmolStr {
             let market = venue_display_name(*venue, lang);
             lang.translate().format(key, &[("market", &market)])
         }
-        MarketError::UnsupportedCapability { route, capability } => {
-            let route_label = route_display_label(route, lang);
-            let cap_label = format_smolstr!("{capability:?}");
+        MarketError::UnsupportedCapability(details) => {
+            let route_label = route_display_label(&details.route, lang);
+            let cap_label = format_smolstr!("{:?}", details.capability);
             lang.translate()
                 .format(key, &[("capability", &cap_label), ("route", &route_label)])
         }
@@ -482,6 +482,7 @@ fn is_spot_readable_scope(snapshot: &CatalogSnapshot, scope: &ScopeDescriptor) -
     reads_all_tickers(scope)
         && snapshot
             .listings_for_route(&scope.route)
+            .iter()
             .any(|info| info.kind() == InstrumentKind::Spot && !info.status.is_terminal())
 }
 
@@ -491,6 +492,7 @@ fn is_perp_readable_scope(snapshot: &CatalogSnapshot, scope: &ScopeDescriptor) -
         && is_canonical_perp_route(&scope.route)
         && snapshot
             .listings_for_route(&scope.route)
+            .iter()
             .any(|info| info.kind() == InstrumentKind::Perpetual && !info.status.is_terminal())
 }
 
@@ -1530,25 +1532,27 @@ fn select_extended_quote(
     match session {
         MarketSessionKind::Pre => snap
             .pre_market
-            .as_ref()
-            .or(snap.overnight.as_ref())
-            .or(snap.post_market.as_ref()),
+            .as_deref()
+            .or(snap.overnight.as_deref())
+            .or(snap.post_market.as_deref()),
         MarketSessionKind::Post => snap
             .post_market
-            .as_ref()
-            .or(snap.overnight.as_ref())
-            .or(snap.pre_market.as_ref()),
+            .as_deref()
+            .or(snap.overnight.as_deref())
+            .or(snap.pre_market.as_deref()),
         MarketSessionKind::Overnight => snap
             .overnight
-            .as_ref()
-            .or(snap.post_market.as_ref())
-            .or(snap.pre_market.as_ref()),
-        MarketSessionKind::Open | MarketSessionKind::Closed | MarketSessionKind::Lunch => {
-            [&snap.pre_market, &snap.post_market, &snap.overnight]
-                .into_iter()
-                .flatten()
-                .max_by_key(|q| q.timestamp)
-        }
+            .as_deref()
+            .or(snap.post_market.as_deref())
+            .or(snap.pre_market.as_deref()),
+        MarketSessionKind::Open | MarketSessionKind::Closed | MarketSessionKind::Lunch => [
+            snap.pre_market.as_deref(),
+            snap.post_market.as_deref(),
+            snap.overnight.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|q| q.timestamp),
     }
 }
 

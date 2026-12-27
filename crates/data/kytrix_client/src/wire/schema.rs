@@ -1,7 +1,11 @@
-use std::{collections::HashSet, fmt};
+use std::fmt;
 
+use ahash::AHashSet;
+use kytrix_model::domains::CalendarDate as ModelCalendarDate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::media_cache::has_control_char;
 
 pub const WS_SUBPROTOCOL_V1: &str = "kytrix.v1";
 pub const MAX_CLIENT_WS_FRAME_BYTES: usize = 16 * 1024;
@@ -18,6 +22,7 @@ pub const MAX_DISPLAY_NAME_LEN: usize = 64;
 pub const MAX_LINKED_IDENTITIES: usize = 16;
 pub const MAX_DISPLAY_HANDLE_LEN: usize = 128;
 pub const MAX_NONCE_LEN: usize = 256;
+pub const MAX_AUTH_CHALLENGE_TTL_MS: i64 = 24 * 3600 * 1_000;
 pub const MAX_X_POSTS_LIMIT: u16 = 100;
 pub const DEFAULT_X_POSTS_LIMIT: u16 = 20;
 pub const MAX_X_POSTS: usize = 100;
@@ -25,6 +30,7 @@ pub const MAX_X_PROFILES: usize = 300;
 pub const MAX_X_SELECTIONS: usize = 5_000;
 pub const MAX_WALLET_SELECTIONS: usize = 5_000;
 pub const MAX_X_TEXT_SEGMENTS: usize = 1_000;
+pub const MAX_X_TEXT_SEGMENT_LEN: usize = 4_096;
 pub const MAX_X_MEDIA_ITEMS: usize = 4;
 pub const MAX_URL_LEN: usize = 2_048;
 pub const MAX_X_MEDIA_DIMENSION: u32 = 16_384;
@@ -45,6 +51,7 @@ pub const MAX_CALENDAR_SOURCE_LEN: usize = 128;
 pub const MAX_CALENDAR_DESC_LEN: usize = 4_096;
 pub const MAX_ETF_ASSETS: usize = 16;
 pub const MAX_ETF_TICKERS: usize = 64;
+pub const MAX_ETF_TICKER_LEN: usize = 32;
 pub const MAX_ETF_ROWS: usize = 16_384;
 pub const MAX_INDEX_CATEGORIES: usize = 256;
 pub const MAX_INDEX_DEFINITIONS: usize = 4_096;
@@ -56,7 +63,7 @@ pub const MAX_NEWS_ID_LEN: usize = 256;
 pub const MAX_NEWS_CHANNEL_LEN: usize = 128;
 pub const MAX_NEWS_TITLE_LEN: usize = 512;
 pub const MAX_NEWS_CONTENT_LEN: usize = 16_384;
-pub const MAX_X_USERNAME_LEN: usize = 32;
+pub const MAX_X_USERNAME_LEN: usize = kytrix_model::domains::MAX_X_USERNAME_LEN;
 pub const MAX_X_DESCRIPTION_LEN: usize = 1_024;
 pub const MAX_EVENT_ID_LEN: usize = 512;
 pub const MAX_TX_HASH_LEN: usize = 128;
@@ -352,7 +359,7 @@ impl ClientFrame {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
+#[derive(Clone, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
 pub enum ClientRequest {
     SetSubscriptions {
         topics: Vec<Topic>,
@@ -395,6 +402,69 @@ pub enum ClientRequest {
         series_id: Option<String>,
         history_limit: Option<u16>,
     },
+}
+
+impl fmt::Debug for ClientRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SetSubscriptions { topics } => f
+                .debug_struct("SetSubscriptions")
+                .field("topics", topics)
+                .finish(),
+            Self::Reauthenticate { .. } => f
+                .debug_struct("Reauthenticate")
+                .field("access_token", &"<redacted>")
+                .field("dpop_proof", &"<redacted>")
+                .finish(),
+            Self::ResolveXHandle { handle_or_url } => f
+                .debug_struct("ResolveXHandle")
+                .field("handle_or_url", handle_or_url)
+                .finish(),
+            Self::GetXPosts { x_user_id, limit } => f
+                .debug_struct("GetXPosts")
+                .field("x_user_id", x_user_id)
+                .field("limit", limit)
+                .finish(),
+            Self::ListXSelections => f.write_str("ListXSelections"),
+            Self::AddXSelection { x_user_id } => f
+                .debug_struct("AddXSelection")
+                .field("x_user_id", x_user_id)
+                .finish(),
+            Self::RemoveXSelection { x_user_id } => f
+                .debug_struct("RemoveXSelection")
+                .field("x_user_id", x_user_id)
+                .finish(),
+            Self::ListWalletSelections { chain } => f
+                .debug_struct("ListWalletSelections")
+                .field("chain", chain)
+                .finish(),
+            Self::AddWalletSelection { chain, address } => f
+                .debug_struct("AddWalletSelection")
+                .field("chain", chain)
+                .field("address", address)
+                .finish(),
+            Self::RemoveWalletSelection { chain, address } => f
+                .debug_struct("RemoveWalletSelection")
+                .field("chain", chain)
+                .field("address", address)
+                .finish(),
+            Self::GetEconomicCalendarRange { from, to } => f
+                .debug_struct("GetEconomicCalendarRange")
+                .field("from", from)
+                .field("to", to)
+                .finish(),
+            Self::GetEconomicCalendarDetail {
+                event_id,
+                series_id,
+                history_limit,
+            } => f
+                .debug_struct("GetEconomicCalendarDetail")
+                .field("event_id", event_id)
+                .field("series_id", series_id)
+                .field("history_limit", history_limit)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, bitcode::Encode, bitcode::Decode)]
@@ -1151,7 +1221,7 @@ pub fn validate_server_frame_bounds(frame: &ServerFrame) -> Result<(), WireError
 }
 
 pub(crate) fn deduplicate_topics(topics: &mut Vec<Topic>) {
-    let mut seen = HashSet::with_capacity(topics.len());
+    let mut seen = AHashSet::with_capacity(topics.len());
     topics.retain(|topic| seen.insert(topic.clone()));
 }
 
@@ -1170,14 +1240,6 @@ fn validate_topic(topic: &Topic) -> Result<(), WireError> {
         validate_index_code(code, "topic")?;
     }
     Ok(())
-}
-
-fn has_control_char(value: &str) -> bool {
-    if value.is_ascii() {
-        value.bytes().any(|b| b < 0x20 || b == 0x7f)
-    } else {
-        value.chars().any(char::is_control)
-    }
 }
 
 fn validate_bounded_no_ctrl(
@@ -1231,44 +1293,27 @@ fn validate_snowflake_id(id: u64, field: &'static str) -> Result<(), WireError> 
     Ok(())
 }
 
-pub fn is_valid_calendar_date(date: CalendarDate) -> bool {
-    if !(1970..=2100).contains(&date.year) || !(1..=12).contains(&date.month) {
-        return false;
+const fn to_model_date(date: CalendarDate) -> ModelCalendarDate {
+    ModelCalendarDate {
+        year: date.year,
+        month: date.month,
+        day: date.day,
     }
-    let is_leap = (date.year % 4 == 0 && date.year % 100 != 0) || date.year % 400 == 0;
-    let max_day = match date.month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return false,
-    };
-    (1..=max_day).contains(&date.day)
+}
+
+#[inline]
+pub fn is_valid_calendar_date(date: CalendarDate) -> bool {
+    if (1970..=2100).contains(&date.year)
+        && (1..=12).contains(&date.month)
+        && (1..=28).contains(&date.day)
+    {
+        return true;
+    }
+    to_model_date(date).is_valid()
 }
 
 pub fn calendar_days_between(from: CalendarDate, to: CalendarDate) -> Option<i64> {
-    if !is_valid_calendar_date(from) || !is_valid_calendar_date(to) {
-        return None;
-    }
-    let to_days = |date: CalendarDate| -> i64 {
-        let mut y = i64::from(date.year);
-        let m = i64::from(date.month);
-        let d = i64::from(date.day);
-        if m <= 2 {
-            y -= 1;
-        }
-        let era = y.div_euclid(400);
-        let yoe = y.rem_euclid(400);
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
-    };
-    Some(to_days(to) - to_days(from))
+    to_model_date(from).days_until(to_model_date(to))
 }
 
 fn validate_calendar_date(date: CalendarDate) -> Result<(), WireError> {
@@ -1502,7 +1547,17 @@ fn validate_news_item(item: &NewsItem) -> Result<(), WireError> {
 
 fn validate_x_user_profile(profile: &XUserProfile) -> Result<(), WireError> {
     validate_snowflake_id(profile.x_user_id, "x_user_id")?;
-    validate_bounded_len(&profile.username, 1, MAX_X_USERNAME_LEN, "username")?;
+    if profile.username.len() > MAX_X_USERNAME_LEN {
+        return Err(WireError::LimitExceeded("username"));
+    }
+    if profile.username.is_empty()
+        || profile
+            .username
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(WireError::InvalidField("username"));
+    }
     validate_bounded_len(
         &profile.display_name,
         0,
@@ -1552,6 +1607,9 @@ fn validate_x_media(media: &XMedia) -> Result<(), WireError> {
     if width > MAX_X_MEDIA_DIMENSION || height > MAX_X_MEDIA_DIMENSION {
         return Err(WireError::LimitExceeded("media_dimension"));
     }
+    if (width == 0) != (height == 0) {
+        return Err(WireError::InvalidField("media_dimension"));
+    }
     if u64::from(width) * u64::from(height) > MAX_X_MEDIA_PIXELS {
         return Err(WireError::LimitExceeded("media_pixels"));
     }
@@ -1568,6 +1626,7 @@ fn validate_x_post_content(content: &XPostContent) -> Result<(), WireError> {
         return Err(WireError::LimitExceeded("text_segments"));
     }
     for segment in &content.text_segments {
+        validate_bounded_len(&segment.text, 0, MAX_X_TEXT_SEGMENT_LEN, "text")?;
         if let Some(url) = &segment.url {
             validate_bounded_len(url, 0, MAX_URL_LEN, "url")?;
         }
@@ -1704,6 +1763,9 @@ fn validate_push_event(push: &PushEvent) -> Result<(), WireError> {
             for table in &snap.assets {
                 if table.tickers.len() > MAX_ETF_TICKERS {
                     return Err(WireError::LimitExceeded("tickers"));
+                }
+                for ticker in &table.tickers {
+                    validate_trimmed_non_empty_no_ctrl(ticker, MAX_ETF_TICKER_LEN, "ticker")?;
                 }
                 if table.rows.len() > MAX_ETF_ROWS {
                     return Err(WireError::LimitExceeded("rows"));

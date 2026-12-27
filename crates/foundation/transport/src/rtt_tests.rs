@@ -39,6 +39,31 @@ fn for_each_permutation_5<F: FnMut(&[u32; 5])>(items: [u32; 5], mut f: F) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ProberStep {
+    AdvanceMs(u32),
+    PollAndHandle { send_fails: bool },
+    NonPong,
+    PongValid,
+    PongInvalid,
+    FallbackOk(u32),
+    FallbackErr,
+    Reset,
+}
+
+fn prober_step_strategy() -> impl Strategy<Value = ProberStep> {
+    prop_oneof![
+        (0u32..20_000).prop_map(ProberStep::AdvanceMs),
+        any::<bool>().prop_map(|send_fails| ProberStep::PollAndHandle { send_fails }),
+        Just(ProberStep::NonPong),
+        Just(ProberStep::PongValid),
+        Just(ProberStep::PongInvalid),
+        (0u32..5_000).prop_map(ProberStep::FallbackOk),
+        Just(ProberStep::FallbackErr),
+        Just(ProberStep::Reset),
+    ]
+}
+
 proptest! {
     #[test]
     fn proptest_rtt_filter_matches_exact_sorted_median(
@@ -59,6 +84,104 @@ proptest! {
             prop_assert_eq!(actual, expected);
             prop_assert_eq!(filter.len(), history.len().min(5));
             prop_assert_eq!(filter.current(now, Duration::from_secs(45)), Some(expected));
+        }
+    }
+
+    #[test]
+    fn proptest_ws_rtt_prober_state_machine(
+        seed in any::<u64>(),
+        jitter_pct in 0u8..=100,
+        unsupported_threshold in 0u8..=4,
+        strict in any::<bool>(),
+        steps in prop::collection::vec(prober_step_strategy(), 1..60),
+    ) {
+        let cfg = WsRttConfig {
+            initial_delay: Duration::from_millis(50),
+            probe_interval: Duration::from_millis(500),
+            jitter_pct,
+            pong_timeout: Duration::from_millis(200),
+            unsupported_threshold,
+            stale_after: Duration::from_millis(1500),
+            fallback_interval: Duration::from_millis(800),
+            strict_rfc6455_liveness: strict,
+        };
+        let mut now = Instant::now();
+        let mut prober = WsRttProber::new(cfg, seed, now);
+        let mut last_token: Option<[u8; 8]> = None;
+        let mut fallback_pending = false;
+
+        for step in steps {
+            match step {
+                ProberStep::AdvanceMs(ms) => {
+                    now += Duration::from_millis(u64::from(ms));
+                }
+                ProberStep::PollAndHandle { send_fails } => {
+                    let (action, update) = prober.poll_action(now);
+                    prop_assert_eq!(update.rtt_ms, prober.current_rtt(now));
+                    match action {
+                        WsRttAction::None => {}
+                        WsRttAction::SendPing(tok) => {
+                            if send_fails {
+                                prober.on_ping_send_failed(now);
+                                prop_assert!(prober.next_deadline().is_some());
+                            } else {
+                                prober.mark_ping_sent(tok, now);
+                                last_token = Some(tok);
+                                prop_assert!(prober.next_deadline().is_some());
+                            }
+                        }
+                        WsRttAction::TriggerFallbackProbe => {
+                            prop_assert!(!strict);
+                            prop_assert_eq!(prober.capability(), WsRttCapability::Unsupported);
+                            fallback_pending = true;
+                        }
+                        WsRttAction::DeadConnection => {
+                            last_token = None;
+                        }
+                    }
+                }
+                ProberStep::NonPong => {
+                    prober.on_non_pong_frame();
+                }
+                ProberStep::PongValid => {
+                    if let Some(tok) = last_token.take() {
+                        let upd = prober.on_pong(&tok, now);
+                        prop_assert_eq!(upd.rtt_ms, prober.current_rtt(now));
+                    }
+                }
+                ProberStep::PongInvalid => {
+                    let upd = prober.on_pong(&[0xAA; 8], now);
+                    prop_assert_eq!(upd.rtt_ms, prober.current_rtt(now));
+                }
+                ProberStep::FallbackOk(sample) => {
+                    let prev_cap = prober.capability();
+                    let upd = prober.on_fallback_rtt(sample, now);
+                    if !fallback_pending {
+                        prop_assert_eq!(prober.capability(), prev_cap);
+                        prop_assert_eq!(upd.rtt_ms, prober.current_rtt(now));
+                    } else {
+                        fallback_pending = false;
+                        prop_assert_eq!(upd.rtt_ms, prober.current_rtt(now));
+                        prop_assert!(prober.next_deadline().is_some());
+                    }
+                }
+                ProberStep::FallbackErr => {
+                    let upd = prober.on_fallback_failed(now);
+                    if fallback_pending {
+                        fallback_pending = false;
+                        prop_assert!(prober.next_deadline().is_some());
+                    }
+                    prop_assert_eq!(upd.rtt_ms, prober.current_rtt(now));
+                }
+                ProberStep::Reset => {
+                    prober.reset(now);
+                    last_token = None;
+                    fallback_pending = false;
+                    prop_assert_eq!(prober.capability(), WsRttCapability::Unknown);
+                    prop_assert_eq!(prober.current_rtt(now), None);
+                    prop_assert!(prober.next_deadline().is_some());
+                }
+            }
         }
     }
 }
@@ -440,4 +563,119 @@ fn ws_rtt_prober_reset_jitter_bounds_and_deadlines() {
         .duration_since(t0 + Duration::from_millis(5));
     assert!(cl_wait >= Duration::from_millis(5000));
     assert!(cl_wait <= Duration::from_millis(15000));
+}
+
+#[test]
+fn ws_rtt_prober_overflow_sub_ms_jitter_stale_fallback_and_send_fail() {
+    let t0 = Instant::now();
+
+    let huge_cfg = WsRttConfig {
+        initial_delay: Duration::MAX,
+        probe_interval: Duration::MAX,
+        jitter_pct: 20,
+        pong_timeout: Duration::MAX,
+        unsupported_threshold: 1,
+        stale_after: Duration::MAX,
+        fallback_interval: Duration::MAX,
+        strict_rfc6455_liveness: false,
+    };
+    let mut huge = WsRttProber::new(huge_cfg, 9, t0);
+    assert_eq!(huge.next_deadline(), None);
+    huge.mark_ping_sent([1; 8], t0);
+    assert_eq!(huge.poll_action(t0).0, WsRttAction::None);
+    let _ = huge.on_pong(&[1; 8], t0 + Duration::from_millis(2));
+
+    let sub_ms_cfg = WsRttConfig {
+        probe_interval: Duration::from_micros(500),
+        jitter_pct: 20,
+        ..WsRttConfig::market_default()
+    };
+    let mut sub_ms = WsRttProber::new(sub_ms_cfg, 11, t0);
+    let WsRttAction::SendPing(tok) = sub_ms.poll_action(t0).0 else {
+        panic!("expected sub-ms ping");
+    };
+    sub_ms.mark_ping_sent(tok, t0);
+    let _ = sub_ms.on_pong(&tok, t0 + Duration::from_micros(50));
+    let wait_us = sub_ms
+        .next_deadline()
+        .unwrap()
+        .duration_since(t0 + Duration::from_micros(50));
+    assert!(wait_us >= Duration::from_micros(400));
+    assert!(wait_us <= Duration::from_micros(600));
+
+    let sub_us_cfg = WsRttConfig {
+        probe_interval: Duration::from_nanos(500),
+        jitter_pct: 20,
+        ..WsRttConfig::market_default()
+    };
+    let mut sub_us = WsRttProber::new(sub_us_cfg, 12, t0);
+    let WsRttAction::SendPing(tok_ns) = sub_us.poll_action(t0).0 else {
+        panic!("expected sub-us ping");
+    };
+    sub_us.mark_ping_sent(tok_ns, t0);
+    let _ = sub_us.on_pong(&tok_ns, t0);
+    let wait_ns = sub_us.next_deadline().unwrap().duration_since(t0);
+    assert!(wait_ns >= Duration::from_nanos(400));
+    assert!(wait_ns <= Duration::from_nanos(600));
+
+    let zero_base_cfg = WsRttConfig {
+        probe_interval: Duration::ZERO,
+        jitter_pct: 20,
+        ..WsRttConfig::market_default()
+    };
+    let mut zero_base = WsRttProber::new(zero_base_cfg, 13, t0);
+    let WsRttAction::SendPing(tok_z) = zero_base.poll_action(t0).0 else {
+        panic!("expected zero-base ping");
+    };
+    zero_base.mark_ping_sent(tok_z, t0);
+    let _ = zero_base.on_pong(&tok_z, t0);
+    assert_eq!(zero_base.next_deadline(), Some(t0));
+
+    let mut guarded = WsRttProber::new(WsRttConfig::market_default(), 77, t0);
+    assert_eq!(
+        guarded.on_fallback_rtt(99, t0),
+        WsRttUpdate {
+            rtt_ms: None,
+            changed: false
+        }
+    );
+    assert_eq!(guarded.current_rtt(t0), None);
+    assert_eq!(guarded.next_deadline(), Some(t0));
+    assert_eq!(
+        guarded.on_fallback_failed(t0),
+        WsRttUpdate {
+            rtt_ms: None,
+            changed: false
+        }
+    );
+    assert_eq!(guarded.next_deadline(), Some(t0));
+
+    let WsRttAction::SendPing(_) = guarded.poll_action(t0).0 else {
+        panic!("expected ping");
+    };
+    assert_eq!(guarded.next_deadline(), None);
+    guarded.on_ping_send_failed(t0);
+    assert!(guarded.next_deadline().is_some());
+
+    let t_retry = guarded.next_deadline().unwrap();
+    let WsRttAction::SendPing(tok_ok) = guarded.poll_action(t_retry).0 else {
+        panic!("expected ping after send fail recovery");
+    };
+    guarded.mark_ping_sent(tok_ok, t_retry);
+    let t_pong = t_retry + Duration::from_millis(10);
+    assert_eq!(
+        guarded.on_pong(&tok_ok, t_pong),
+        WsRttUpdate {
+            rtt_ms: Some(10),
+            changed: true
+        }
+    );
+    let t_stale = t_pong + WsRttConfig::market_default().stale_after;
+    assert_eq!(
+        guarded.on_pong(&[0; 8], t_stale),
+        WsRttUpdate {
+            rtt_ms: None,
+            changed: true
+        }
+    );
 }

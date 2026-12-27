@@ -1,4 +1,8 @@
-use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+    time::UnixMillis,
+};
 use i18n::{locale::Locale, translate::Translate};
 use i18n_locales::catalog::embedded;
 use market_model::{
@@ -255,7 +259,7 @@ fn daily_coin_timeline_and_treemap_charts_build_and_mask() {
         ),
         tid: 1,
         oid: 1,
-        hash: SmolStr::new_static("0x1"),
+        hash: Some(EvmTxHash::from_bytes([1; 32])),
         timestamp: UnixMillis::new(now - 10_000).expect("ts"),
         side: TradeSide::Buy,
         quantity: Decimal::from(2),
@@ -420,7 +424,7 @@ fn hover_builders_handle_negative_and_nan_plot_rects() {
         ),
         tid: 1,
         oid: 1,
-        hash: SmolStr::new_static("0x1"),
+        hash: Some(EvmTxHash::from_bytes([1; 32])),
         timestamp: UnixMillis::new(now - 10_000).expect("ts"),
         side: TradeSide::Buy,
         quantity: Decimal::from(2),

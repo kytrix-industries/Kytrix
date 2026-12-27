@@ -392,6 +392,7 @@ used_underscore_binding = "deny"
 too_many_arguments = "allow"
 redundant_clone = "deny"
 disallowed_methods = "deny"
+await_holding_lock = "forbid"
 type_complexity = "allow"
 large_enum_variant = "allow"
 

@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use arc_swap::ArcSwap;
 use data_core::{download::BoxFuture, stream::DataStream};
 use market_model::{
     error::MarketError,
@@ -18,7 +19,6 @@ use market_runtime::adapter::{
     HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
     PredictionAdapter, VenueAdapter, VenueContext, VenueProbeTarget,
 };
-use parking_lot::RwLock;
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -28,13 +28,18 @@ use crate::{
         BINANCE_ROUTE_KEY, BinanceEndpoints, BinanceScope, CatalogIndex, order_book_max_depth,
         supported_timeframes,
     },
-    rest, ws,
+    http::BinanceRateLimits,
+    rest,
+    ws::{self, BinanceWsControlPacer},
 };
 
 pub struct BinanceAdapter {
     endpoints: Option<BinanceEndpoints>,
     next_ws_id: AtomicU64,
-    catalog: Arc<RwLock<CatalogIndex>>,
+    catalog_epoch: AtomicU64,
+    catalog: Arc<ArcSwap<CatalogIndex>>,
+    rate_limits: Arc<BinanceRateLimits>,
+    ws_pacer: BinanceWsControlPacer,
 }
 
 impl Default for BinanceAdapter {
@@ -48,7 +53,10 @@ impl BinanceAdapter {
         Self {
             endpoints: None,
             next_ws_id: AtomicU64::new(0),
-            catalog: Arc::new(RwLock::new(CatalogIndex::default())),
+            catalog_epoch: AtomicU64::new(1),
+            catalog: Arc::new(ArcSwap::from_pointee(CatalogIndex::default())),
+            rate_limits: Arc::new(BinanceRateLimits::default()),
+            ws_pacer: BinanceWsControlPacer::default(),
         }
     }
 
@@ -56,7 +64,10 @@ impl BinanceAdapter {
         Self {
             endpoints: Some(endpoints),
             next_ws_id: AtomicU64::new(0),
-            catalog: Arc::new(RwLock::new(CatalogIndex::default())),
+            catalog_epoch: AtomicU64::new(1),
+            catalog: Arc::new(ArcSwap::from_pointee(CatalogIndex::default())),
+            rate_limits: Arc::new(BinanceRateLimits::default()),
+            ws_pacer: BinanceWsControlPacer::default(),
         }
     }
 }
@@ -89,12 +100,17 @@ impl VenueAdapter for BinanceAdapter {
             ctx,
             cancel,
             &self.catalog,
+            &self.catalog_epoch,
+            &self.rate_limits,
         ))
     }
 
     fn disconnect(&self) {
-        *self.catalog.write() = CatalogIndex::default();
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        self.catalog.store(Arc::new(CatalogIndex::default()));
         self.next_ws_id.store(0, Ordering::Relaxed);
+        self.rate_limits.clear();
+        self.ws_pacer.reset();
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
@@ -140,6 +156,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             ctx,
             query,
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -158,6 +175,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             adjustment,
             &self.next_ws_id,
             &self.catalog,
+            &self.ws_pacer,
         ))
     }
 
@@ -176,6 +194,7 @@ impl MarketFeedAdapter for BinanceAdapter {
                 depth,
                 &cancel,
                 &self.catalog,
+                &self.rate_limits,
             )
             .await
         })
@@ -194,6 +213,8 @@ impl MarketFeedAdapter for BinanceAdapter {
             depth,
             &self.next_ws_id,
             &self.catalog,
+            &self.rate_limits,
+            &self.ws_pacer,
         ))
     }
 
@@ -209,6 +230,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             listing,
             limit,
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -223,6 +245,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             listing,
             &self.next_ws_id,
             &self.catalog,
+            &self.ws_pacer,
         ))
     }
 
@@ -237,6 +260,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             route,
             &self.next_ws_id,
             Arc::clone(&self.catalog),
+            &self.ws_pacer,
         ))
     }
 
@@ -250,6 +274,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             ctx,
             listing,
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -263,6 +288,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             ctx,
             route,
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -276,6 +302,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             ctx,
             route,
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -290,6 +317,7 @@ impl MarketFeedAdapter for BinanceAdapter {
             listing,
             &self.next_ws_id,
             &self.catalog,
+            &self.ws_pacer,
         ))
     }
 }
@@ -305,6 +333,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             ctx,
             query,
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -320,6 +349,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             CapabilityId::TopTraderAccountRatio,
             "/futures/data/topLongShortAccountRatio",
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -335,6 +365,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             CapabilityId::TopTraderPositionRatio,
             "/futures/data/topLongShortPositionRatio",
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -350,6 +381,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             CapabilityId::LongShortAccountRatio,
             "/futures/data/globalLongShortAccountRatio",
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 
@@ -363,6 +395,7 @@ impl PerpStatsAdapter for BinanceAdapter {
             ctx,
             query,
             &self.catalog,
+            &self.rate_limits,
         ))
     }
 }

@@ -35,7 +35,7 @@ fn minimal_clean_workspace() -> TempDir {
 }
 
 #[test]
-fn clean_workspace_passes_all_eighteen_checks() {
+fn clean_workspace_passes_all_twenty_checks() {
     let dir = minimal_clean_workspace();
     audit::run(dir.path()).expect("clean workspace passes audit");
 }
@@ -1408,4 +1408,180 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
     );
     let err = audit::run(dir.path()).expect_err("frosted-backdrop-invariants violations must fail");
     assert!(matches!(err, AuditError::Violations { violations: 35 }));
+}
+
+#[test]
+fn data_hot_parser_invariants_allows_raw_value_tokio_io_arcswap_and_skips_tests() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/data/venues/kalshi/Cargo.toml",
+        "[package]\nname = \"venue_kalshi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/venues/kalshi/src/dto.rs",
+        concat!(
+            "use serde_json::value::RawValue;\n",
+            "use arc_swap::ArcSwap;\n",
+            "use tokio::{fs, time::sleep};\n",
+            "pub struct State { catalog: ArcSwap<CatalogIndex>, other: RwLock<OtherState> }\n",
+            "pub fn parse(raw: &RawValue) { let _ = (raw, fs::read, sleep); }\n",
+            "#[cfg(test)]\n",
+            "fn test_only_allowed() {\n",
+            "    let _ = serde_json::Value::Null;\n",
+            "    let _ = serde_json::from_value::<u32>(serde_json::Value::Null);\n",
+            "    let _: Option<RwLock<CatalogIndex>> = None;\n",
+            "    let _ = std::fs::read;\n",
+            "    std::thread::sleep(std::time::Duration::from_millis(1));\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/data/venues/kalshi/src/kalshi_tests.rs",
+        "pub fn test_helper() { let _ = (serde_json::Value::Null, serde_json::from_value::<u32>, std::fs::read, std::thread::sleep); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/config/Cargo.toml",
+        "[package]\nname = \"config\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/config/src/storage.rs",
+        "use std::fs;\npub fn load() { let _ = fs::read; }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/Cargo.toml",
+        "[package]\nname = \"kytrix_client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/src/ws/codec.rs",
+        "use tokio::fs;\npub fn ok() { let _ = fs::read; }\n",
+    );
+    audit::run(dir.path())
+        .expect("RawValue, ArcSwap, tokio::fs, L0 std::fs, and cfg(test) code pass");
+}
+
+#[test]
+fn data_hot_parser_invariants_rejects_serde_value_rwlock_catalog_and_blocking_io() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/data/venues/kalshi/Cargo.toml",
+        "[package]\nname = \"venue_kalshi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/venues/kalshi/src/ws.rs",
+        concat!(
+            "use serde_json::{self, Value};\n",
+            "use std::{fs, thread::{self, sleep}};\n",
+            "pub struct Bad {\n",
+            "    msg: Option<serde_json::Value>,\n",
+            "    cat_a: RwLock<CatalogIndex>,\n",
+            "    cat_b: Arc<parking_lot::RwLock<crate::catalog::CatalogIndex>>,\n",
+            "}\n",
+            "pub fn bad() {\n",
+            "    let _ = serde_json::from_value::<u32>(Value::Null);\n",
+            "    let _ = std::fs::read;\n",
+            "    std::thread::sleep(d);\n",
+            "    thread::sleep(d);\n",
+            "    let _ = (fs::read, sleep);\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/Cargo.toml",
+        "[package]\nname = \"kytrix_client\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/kytrix_client/src/ws/session.rs",
+        "pub fn bad_ws(v: serde_json::Value) { let _ = from_value::<u32>(v); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/market_runtime/Cargo.toml",
+        "[package]\nname = \"market_runtime\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/market_runtime/src/hub.rs",
+        "use std::thread::sleep;\npub fn bad_rt(v: serde_json::Value) { let _ = (v, sleep); }\n",
+    );
+
+    let err = audit::run(dir.path()).expect_err("data hot parser invariants must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 14 }));
+}
+
+#[test]
+fn foundation_data_hygiene_invariants_allows_parking_lot_tokio_sync_and_rejects_allow_and_std_locks()
+ {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/foundation/transport/Cargo.toml",
+        "[package]\nname = \"transport\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/transport/src/lib.rs",
+        concat!(
+            "use std::sync::Arc;\n",
+            "use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};\n",
+            "use parking_lot::{Mutex, RwLock};\n",
+            "pub fn ok() { let _ = (Arc::new(1), Mutex::new(1), RwLock::new(1), AsyncMutex::new(1), AsyncRwLock::new(1)); }\n",
+            "#[cfg(test)]\n",
+            "fn test_only_std_lock() { let _ = std::sync::Mutex::new(1); }\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/foundation/transport/src/transport_tests.rs",
+        "pub fn ok_test_std_lock() { let _ = (std::sync::Mutex::new(1), std::sync::RwLock::new(1)); }\n",
+    );
+    audit::run(dir.path())
+        .expect("parking_lot, tokio::sync, std::sync::Arc, and test-only std::sync locks pass");
+
+    write_file(
+        dir.path(),
+        "crates/foundation/transport/src/lib.rs",
+        concat!(
+            "#![allow(dead_code)]\n",
+            "use std::sync::{Arc, Mutex};\n",
+            "use std::{io, sync::{RwLock}};\n",
+            "#[allow(clippy::too_many_arguments)]\n",
+            "pub fn bad_fn() { let _ = (std::sync::Mutex::new(1), std::sync::RwLock::new(2), Arc::new(3), Mutex::new(4), RwLock::new(5), io::ErrorKind::Other); }\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/data/data_core/Cargo.toml",
+        "[package]\nname = \"data_core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/data_core/src/data_core_tests.rs",
+        "#[cfg_attr(test, allow(unused))]\n#[test]\nfn bad_allow_in_tests() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/data/data_core/benches/perf_gate.rs",
+        "#[allow(unused)]\nfn main() {}\n",
+    );
+
+    let err = audit::run(dir.path()).expect_err("foundation/data hygiene invariants must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 8 }));
+}
+
+#[test]
+fn live_workspace_passes_all_twenty_audit_checks() {
+    let xtask_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = xtask_dir.parent().expect("workspace root");
+    audit::run(root).expect("live repository passes all 20 audit checks");
 }

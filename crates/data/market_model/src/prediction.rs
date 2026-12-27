@@ -116,7 +116,6 @@ pub struct PredictionMarket {
     pub label: SmolStr,
     pub group_key: SmolStr,
     pub group_label: SmolStr,
-    pub open: bool,
     pub status: PredictionMarketStatus,
     pub resolved_outcome: Option<SmolStr>,
     pub headline: bool,
@@ -128,6 +127,12 @@ pub struct PredictionMarket {
     pub condition_id: Option<SmolStr>,
     pub legs: Vec<PredictionLeg>,
     pub default_leg: Option<PredictionLegRef>,
+}
+
+impl PredictionMarket {
+    pub const fn is_open(&self) -> bool {
+        matches!(self.status, PredictionMarketStatus::Open)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

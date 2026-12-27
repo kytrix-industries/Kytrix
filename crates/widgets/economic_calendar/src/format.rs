@@ -311,7 +311,8 @@ pub fn format_clipboard_summary(
     surprise_display: Option<&str>,
     translate: &Translate,
 ) -> SmolStr {
-    let (local_date, local_hhmm) = local_date_and_hhmm(event.date, event.seconds_of_day, zone);
+    let (local_date, local_hhmm) =
+        local_date_and_hhmm(event.date, event.seconds_of_day.map(|s| s.as_u32()), zone);
     let date_str = format_calendar_date(local_date);
     let time_str = format_hhmm(local_hhmm, translate);
     let tz_str = format_timezone_label(zone);
@@ -326,9 +327,9 @@ pub fn format_clipboard_summary(
     let actual_label = translate.text("widget.economic_calendar.actual");
     let forecast_label = translate.text("widget.economic_calendar.forecast");
     let previous_label = translate.text("widget.economic_calendar.previous");
-    let actual_val = event.actual.as_ref().map_or("--", |v| v.display.as_str());
-    let forecast_val = event.forecast.as_ref().map_or("--", |v| v.display.as_str());
-    let previous_val = event.previous.as_ref().map_or("--", |v| v.display.as_str());
+    let actual_val = event.actual().map_or("--", |v| v.display.as_str());
+    let forecast_val = event.forecast().map_or("--", |v| v.display.as_str());
+    let previous_val = event.previous().map_or("--", |v| v.display.as_str());
 
     let mut metrics = format!(
         "{actual_label}: {actual_val} | {forecast_label}: {forecast_val} | {previous_label}: {previous_val}"
@@ -337,7 +338,7 @@ pub fn format_clipboard_summary(
         let surprise_label = translate.text("widget.economic_calendar.surprise");
         metrics.push_str(&format!(" | {surprise_label}: {surprise}"));
     }
-    if let Some(initial) = event.revised_previous.as_ref() {
+    if let Some(initial) = event.revised_previous() {
         let rev = format_revised_from(initial, translate);
         metrics.push_str(&format!(" ({rev})"));
     }

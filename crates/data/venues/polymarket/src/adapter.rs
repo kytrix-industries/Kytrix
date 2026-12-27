@@ -22,13 +22,13 @@ use market_runtime::{
 };
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
-use transport::ws::WsMessage;
+use transport::ws::{Utf8Bytes, WsMessage};
 use url::Url;
 
 use crate::{
     clob::{fetch_prediction_order_book, fetch_prediction_series, fetch_prediction_trades},
     gamma::{fetch_event_detail, fetch_events_page},
-    http_client::POLYMARKET_ROUTE_KEY,
+    http_client::{POLYMARKET_ROUTE_KEY, parse_base_url},
     ws::{
         AssetRefTracker, WS_HEARTBEAT_INTERVAL, subscribe_order_book, subscribe_series,
         subscribe_trades,
@@ -61,6 +61,9 @@ impl Default for PolymarketEndpoints {
 
 pub struct PolymarketAdapter {
     endpoints: PolymarketEndpoints,
+    gamma_url: Result<Url, MarketError>,
+    clob_url: Result<Url, MarketError>,
+    data_url: Result<Url, MarketError>,
     heartbeat_interval: Duration,
     ws_assets: Arc<AssetRefTracker>,
 }
@@ -77,8 +80,14 @@ impl PolymarketAdapter {
     }
 
     pub fn with_endpoints(endpoints: PolymarketEndpoints) -> Self {
+        let gamma_url = parse_base_url(endpoints.gamma_http.as_str());
+        let clob_url = parse_base_url(endpoints.clob_http.as_str());
+        let data_url = parse_base_url(endpoints.data_http.as_str());
         Self {
             endpoints,
+            gamma_url,
+            clob_url,
+            data_url,
             heartbeat_interval: WS_HEARTBEAT_INTERVAL,
             ws_assets: Arc::new(AssetRefTracker::default()),
         }
@@ -89,11 +98,25 @@ impl PolymarketAdapter {
     }
 
     pub fn keepalive_spec(&self) -> KeepaliveSpec {
-        KeepaliveSpec {
-            interval: self.heartbeat_interval,
-            send_while_active: true,
-            payload: WsMessage::Text(SmolStr::new_static("PING")),
-        }
+        let timeout = self.heartbeat_interval.max(Duration::from_secs(10));
+        KeepaliveSpec::new(
+            self.heartbeat_interval,
+            true,
+            WsMessage::Text(Utf8Bytes::from_static("PING")),
+        )
+        .with_expected_response(WsMessage::Text(Utf8Bytes::from_static("PONG")), timeout)
+    }
+
+    fn gamma_base(&self) -> Result<&Url, MarketError> {
+        self.gamma_url.as_ref().map_err(Clone::clone)
+    }
+
+    fn clob_base(&self) -> Result<&Url, MarketError> {
+        self.clob_url.as_ref().map_err(Clone::clone)
+    }
+
+    fn data_base(&self) -> Result<&Url, MarketError> {
+        self.data_url.as_ref().map_err(Clone::clone)
     }
 
     #[cfg(test)]
@@ -103,7 +126,7 @@ impl PolymarketAdapter {
     }
 }
 
-pub(crate) fn validate_predict_route(route: &VenueRoute) -> Result<(), MarketError> {
+pub fn validate_predict_route(route: &VenueRoute) -> Result<(), MarketError> {
     if route.venue == VenueId::Polymarket && route.scope.as_str() == POLYMARKET_PREDICT {
         Ok(())
     } else {
@@ -159,24 +182,24 @@ impl VenueAdapter for PolymarketAdapter {
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
-            capability: CapabilityId::Candlesticks,
-        })
+        Err(MarketError::unsupported_capability(
+            route.clone(),
+            CapabilityId::Candlesticks,
+        ))
     }
 
     fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
-            capability: CapabilityId::Candlesticks,
-        })
+        Err(MarketError::unsupported_capability(
+            route.clone(),
+            CapabilityId::Candlesticks,
+        ))
     }
 
     fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
-        Err(MarketError::UnsupportedCapability {
-            route: route.clone(),
-            capability: CapabilityId::OrderBook,
-        })
+        Err(MarketError::unsupported_capability(
+            route.clone(),
+            CapabilityId::OrderBook,
+        ))
     }
 
     fn market_feed(&self) -> Option<&dyn MarketFeedAdapter> {
@@ -202,9 +225,10 @@ impl PredictionAdapter for PolymarketAdapter {
         ctx: &'a VenueContext,
         query: PredictionEventsQuery,
     ) -> BoxFuture<'a, Result<PredictionEventsPage, MarketError>> {
-        Box::pin(
-            async move { fetch_events_page(ctx, self.endpoints.gamma_http.as_str(), query).await },
-        )
+        Box::pin(async move {
+            let base = self.gamma_base()?;
+            fetch_events_page(ctx, base, query).await
+        })
     }
 
     fn prediction_event<'a>(
@@ -212,9 +236,10 @@ impl PredictionAdapter for PolymarketAdapter {
         ctx: &'a VenueContext,
         event: PredictionEventRef,
     ) -> BoxFuture<'a, Result<PredictionEventDetail, MarketError>> {
-        Box::pin(
-            async move { fetch_event_detail(ctx, self.endpoints.gamma_http.as_str(), event).await },
-        )
+        Box::pin(async move {
+            let base = self.gamma_base()?;
+            fetch_event_detail(ctx, base, event).await
+        })
     }
 
     fn prediction_series<'a>(
@@ -225,8 +250,8 @@ impl PredictionAdapter for PolymarketAdapter {
         range: PredictionRange,
     ) -> BoxFuture<'a, Result<Vec<PredictionSeries>, MarketError>> {
         Box::pin(async move {
-            fetch_prediction_series(ctx, self.endpoints.clob_http.as_str(), event, legs, range)
-                .await
+            let base = self.clob_base()?;
+            fetch_prediction_series(ctx, base, event, legs, range).await
         })
     }
 
@@ -257,7 +282,8 @@ impl PredictionAdapter for PolymarketAdapter {
         leg: PredictionLegRef,
     ) -> BoxFuture<'a, Result<PredictionOrderBook, MarketError>> {
         Box::pin(async move {
-            fetch_prediction_order_book(ctx, self.endpoints.clob_http.as_str(), event, leg).await
+            let base = self.clob_base()?;
+            fetch_prediction_order_book(ctx, base, event, leg).await
         })
     }
 
@@ -290,7 +316,8 @@ impl PredictionAdapter for PolymarketAdapter {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<PredictionTrade>, MarketError>> {
         Box::pin(async move {
-            fetch_prediction_trades(ctx, self.endpoints.data_http.as_str(), event, leg, limit).await
+            let base = self.data_base()?;
+            fetch_prediction_trades(ctx, base, event, leg, limit).await
         })
     }
 

@@ -1040,7 +1040,7 @@ impl OutcomesIndex {
                 group_key: market.group_key.clone(),
                 group_label: market.group_label.clone(),
                 status: market.status,
-                open: market.open,
+                open: market.is_open(),
                 prob,
                 no_prob,
                 change_24h: None,

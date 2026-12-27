@@ -6,9 +6,7 @@ use data_core::{
     time::UnixMillis,
 };
 use market_model::{
-    instrument::{
-        CatalogSnapshot, Instrument, ListingInfo, ListingKey, ListingStatus, QuantityKind,
-    },
+    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{ForceOrder, PositionSide},
     venue::{
         BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, OKX_SWAP, ScopeDescriptor, VenueId,
@@ -41,36 +39,33 @@ fn build_2k_catalog_snapshot() -> CatalogSnapshot {
             quote: SmolStr::new_static("USDT"),
             settle: SmolStr::new_static("USDT"),
         };
-        infos.push(ListingInfo {
-            key: b_inst.listing_key(bin_route.clone()),
-            instrument: b_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: format_smolstr!("{base}USDT"),
-            price_tick: dec("0.01"),
-            qty_step: dec("0.001"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+        infos.push(ListingInfo::new(
+            b_inst.listing_key(bin_route.clone()),
+            b_inst,
+            format_smolstr!("{base}USDT"),
+            dec("0.01"),
+            dec("0.001"),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
 
         let o_inst = Instrument::Perpetual {
             base: base.clone(),
             quote: SmolStr::new_static("USDT"),
             settle: SmolStr::new_static("USDT"),
         };
-        infos.push(ListingInfo {
-            key: o_inst.listing_key(okx_route.clone()),
-            instrument: o_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: format_smolstr!("{base}-USDT-SWAP"),
-            price_tick: dec("0.01"),
-            qty_step: dec("1"),
-            contract_size: Some(dec("0.01")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: caps,
-        });
+        infos.push(
+            ListingInfo::new(
+                o_inst.listing_key(okx_route.clone()),
+                o_inst,
+                format_smolstr!("{base}-USDT-SWAP"),
+                dec("0.01"),
+                dec("1"),
+                QuantityKind::Contracts,
+                caps,
+            )
+            .with_contract_size(Some(dec("0.01"))),
+        );
     }
     for i in 0..800usize {
         let base = format_smolstr!("USDC{i:04}");
@@ -79,18 +74,15 @@ fn build_2k_catalog_snapshot() -> CatalogSnapshot {
             quote: SmolStr::new_static("USDC"),
             settle: SmolStr::new_static("USDC"),
         };
-        infos.push(ListingInfo {
-            key: b_inst.listing_key(bin_route.clone()),
-            instrument: b_inst,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: format_smolstr!("{base}USDC"),
-            price_tick: dec("0.01"),
-            qty_step: dec("0.001"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+        infos.push(ListingInfo::new(
+            b_inst.listing_key(bin_route.clone()),
+            b_inst,
+            format_smolstr!("{base}USDC"),
+            dec("0.01"),
+            dec("0.001"),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
     }
     CatalogSnapshot::new(
         1,
@@ -135,18 +127,15 @@ fn seed_engine(count: usize) -> (LiquidationsEngine, Vec<ListingKey>) {
         };
         let b_key = b_instrument.listing_key(bin_route.clone());
         let b_sym = format_smolstr!("{coin}USDT");
-        infos.push(ListingInfo {
-            key: b_key.clone(),
-            instrument: b_instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: b_sym,
-            price_tick: dec("0.01"),
-            qty_step: dec("0.001"),
-            contract_size: None,
-            quantity_kind: QuantityKind::BaseUnits,
-            capabilities: caps,
-        });
+        infos.push(ListingInfo::new(
+            b_key.clone(),
+            b_instrument,
+            b_sym,
+            dec("0.01"),
+            dec("0.001"),
+            QuantityKind::BaseUnits,
+            caps,
+        ));
         keys.push(b_key);
 
         let o_instrument = Instrument::Perpetual {
@@ -156,18 +145,18 @@ fn seed_engine(count: usize) -> (LiquidationsEngine, Vec<ListingKey>) {
         };
         let o_key = o_instrument.listing_key(okx_route.clone());
         let o_sym = format_smolstr!("{coin}-USDT-SWAP");
-        infos.push(ListingInfo {
-            key: o_key.clone(),
-            instrument: o_instrument,
-            status: ListingStatus::Trading,
-            description: None,
-            native_symbol: o_sym,
-            price_tick: dec("0.01"),
-            qty_step: dec("1"),
-            contract_size: Some(dec("0.01")),
-            quantity_kind: QuantityKind::Contracts,
-            capabilities: caps,
-        });
+        infos.push(
+            ListingInfo::new(
+                o_key.clone(),
+                o_instrument,
+                o_sym,
+                dec("0.01"),
+                dec("1"),
+                QuantityKind::Contracts,
+                caps,
+            )
+            .with_contract_size(Some(dec("0.01"))),
+        );
         keys.push(o_key);
     }
 

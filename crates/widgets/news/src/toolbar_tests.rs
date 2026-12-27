@@ -1,4 +1,4 @@
-use data_core::download::LocalTranslationStatus;
+use data_core::translation::LocalTranslationStatus;
 use smol_str::SmolStr;
 use ui::kit::icon::IconName;
 

@@ -6,6 +6,8 @@ use thiserror::Error;
 pub const PRODUCTION_PUBLISH_KEY_ID: &str = "kytrix-pub-2026-01";
 pub const PRODUCTION_PUBLISH_PUBKEY_HEX: &str =
     "022b9340868c111198dff353383513bfc06f9b692cc9282f7e47ecd0ae88c266df";
+const SEC1_COMPRESSED_LEN: usize = 33;
+const SEC1_COMPRESSED_HEX_LEN: usize = SEC1_COMPRESSED_LEN * 2;
 
 #[derive(Clone, Debug)]
 pub struct TrustedPublishKey {
@@ -48,17 +50,19 @@ impl PublishKeyring {
     }
 
     pub fn from_hex_entries(entries: &[(&str, &str)]) -> Result<Self, PublishOpenError> {
-        let mut keys = Vec::with_capacity(entries.len());
+        let mut keys: Vec<TrustedPublishKey> = Vec::with_capacity(entries.len());
         for &(key_id, hex_str) in entries {
             let trimmed_id = key_id.trim();
-            if trimmed_id.is_empty() {
+            if trimmed_id.is_empty() || keys.iter().any(|k| k.key_id == trimmed_id) {
                 return Err(PublishOpenError::InvalidPublicKey);
             }
-            let bytes = const_hex::decode(hex_str.trim())
+            let trimmed_hex = hex_str.trim();
+            if trimmed_hex.len() != SEC1_COMPRESSED_HEX_LEN {
+                return Err(PublishOpenError::InvalidPublicKey);
+            }
+            let mut bytes = [0u8; SEC1_COMPRESSED_LEN];
+            const_hex::decode_to_slice(trimmed_hex, &mut bytes)
                 .map_err(|_| PublishOpenError::InvalidPublicKey)?;
-            if bytes.len() != 33 {
-                return Err(PublishOpenError::InvalidPublicKey);
-            }
             let verifying_key = VerifyingKey::from_sec1_bytes(&bytes)
                 .map_err(|_| PublishOpenError::InvalidPublicKey)?;
             keys.push(TrustedPublishKey {

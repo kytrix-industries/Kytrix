@@ -11,7 +11,7 @@ use crate::error::LocalAiError;
 
 pub type ModelDownloadSite = config::schema::DownloadSite;
 
-pub const MODEL_DOWNLOAD_MAX_BYTES: usize = 16 * 1024 * 1024 * 1024;
+pub const MODEL_DOWNLOAD_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub const MODEL_DOWNLOAD_ROUTE_KEY: &str = "model_download";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

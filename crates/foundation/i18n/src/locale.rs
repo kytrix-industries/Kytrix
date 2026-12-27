@@ -43,3 +43,15 @@ impl Locale {
         }
     }
 }
+
+impl TryFrom<u8> for Locale {
+    type Error = u8;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::En),
+            1 => Ok(Self::ZhCn),
+            other => Err(other),
+        }
+    }
+}

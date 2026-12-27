@@ -1095,11 +1095,11 @@ fn probe_5_empty_disconnected_zero_quote_and_single_point_intraday() {
     hub_zero.publish_market_index_quote(make_quote("SPX", 5540.0, 5500.0, true, DEFAULT_NOW_MS));
     hub_zero.publish_market_index_intraday(MarketIndexIntradaySeries {
         code: SmolStr::new_static("SPX"),
-        prev_close_price: 5500.0,
+        prev_close_price: crate::fixtures::fin(5500.0),
         is_previous_session: false,
         points: vec![MarketIndexIntradayPoint {
             timestamp_ms: ts(DEFAULT_NOW_MS),
-            price: 5540.0,
+            price: crate::fixtures::fin(5540.0),
         }],
     });
     wait_quote_ready(&mut h_zero, &pane_zero, "SPX");
@@ -1289,12 +1289,12 @@ fn probe_6_table_breakpoint_oscillation_818px_6digit_hl_and_range_bar_extremes()
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDX5D"),
-        last_price: 50_388.99,
-        open_price: 50_300.00,
-        high_price: 50_554.51,
-        low_price: 50_223.47,
-        prev_close_price: 50_250.00,
-        change_pct: 0.28,
+        last_price: crate::fixtures::fin(50_388.99),
+        open_price: crate::fixtures::fin(50_300.00),
+        high_price: crate::fixtures::fin(50_554.51),
+        low_price: crate::fixtures::fin(50_223.47),
+        prev_close_price: crate::fixtures::fin(50_250.00),
+        change_pct: crate::fixtures::fin(0.28),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });
@@ -1309,12 +1309,12 @@ fn probe_6_table_breakpoint_oscillation_818px_6digit_hl_and_range_bar_extremes()
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDX6D"),
-        last_price: 123_456.78,
-        open_price: 120_000.00,
-        high_price: 123_456.78,
-        low_price: 100_000.01,
-        prev_close_price: 121_000.00,
-        change_pct: 2.03,
+        last_price: crate::fixtures::fin(123_456.78),
+        open_price: crate::fixtures::fin(120_000.00),
+        high_price: crate::fixtures::fin(123_456.78),
+        low_price: crate::fixtures::fin(100_000.01),
+        prev_close_price: crate::fixtures::fin(121_000.00),
+        change_pct: crate::fixtures::fin(2.03),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });
@@ -1329,12 +1329,12 @@ fn probe_6_table_breakpoint_oscillation_818px_6digit_hl_and_range_bar_extremes()
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDXLO"),
-        last_price: 100_000.00,
-        open_price: 101_000.00,
-        high_price: 110_000.00,
-        low_price: 100_000.00,
-        prev_close_price: 101_000.00,
-        change_pct: -0.99,
+        last_price: crate::fixtures::fin(100_000.00),
+        open_price: crate::fixtures::fin(101_000.00),
+        high_price: crate::fixtures::fin(110_000.00),
+        low_price: crate::fixtures::fin(100_000.00),
+        prev_close_price: crate::fixtures::fin(101_000.00),
+        change_pct: crate::fixtures::fin(-0.99),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });
@@ -1349,24 +1349,24 @@ fn probe_6_table_breakpoint_oscillation_818px_6digit_hl_and_range_bar_extremes()
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDXFLAT"),
-        last_price: 1000.00,
-        open_price: 1000.00,
-        high_price: 1000.00,
-        low_price: 1000.00,
-        prev_close_price: 1000.00,
-        change_pct: 0.0,
+        last_price: crate::fixtures::fin(1000.00),
+        open_price: crate::fixtures::fin(1000.00),
+        high_price: crate::fixtures::fin(1000.00),
+        low_price: crate::fixtures::fin(1000.00),
+        prev_close_price: crate::fixtures::fin(1000.00),
+        change_pct: crate::fixtures::fin(0.0),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDXYLD"),
-        last_price: -0.150,
-        open_price: -0.200,
-        high_price: -0.100,
-        low_price: -0.250,
-        prev_close_price: -0.200,
-        change_pct: 25.0,
+        last_price: crate::fixtures::fin(-0.150),
+        open_price: crate::fixtures::fin(-0.200),
+        high_price: crate::fixtures::fin(-0.100),
+        low_price: crate::fixtures::fin(-0.250),
+        prev_close_price: crate::fixtures::fin(-0.200),
+        change_pct: crate::fixtures::fin(25.0),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS),
     });
@@ -1571,12 +1571,12 @@ fn probe_6_table_breakpoint_oscillation_818px_6digit_hl_and_range_bar_extremes()
 
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDX5D"),
-        last_price: 50_300.0,
-        open_price: 50_300.0,
-        high_price: 50_300.0,
-        low_price: 50_300.0,
-        prev_close_price: 50_250.0,
-        change_pct: 0.1,
+        last_price: crate::fixtures::fin(50_300.0),
+        open_price: crate::fixtures::fin(50_300.0),
+        high_price: crate::fixtures::fin(50_300.0),
+        low_price: crate::fixtures::fin(50_300.0),
+        prev_close_price: crate::fixtures::fin(50_250.0),
+        change_pct: crate::fixtures::fin(0.1),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS + 1000),
     });
@@ -1603,14 +1603,16 @@ fn probe_6_table_breakpoint_oscillation_818px_6digit_hl_and_range_bar_extremes()
             Some(1.0)
         );
     }
+    assert_eq!(kytrix_model::domains::FiniteF64::new(f64::NAN), None);
+    assert_eq!(kytrix_model::domains::FiniteF64::new(f64::INFINITY), None);
     hub.publish_market_index_quote(MarketIndexQuote {
         code: SmolStr::new_static("IDX5D"),
-        last_price: 50_500.0,
-        open_price: 50_300.0,
-        high_price: f64::NAN,
-        low_price: f64::INFINITY,
-        prev_close_price: 50_250.0,
-        change_pct: 0.5,
+        last_price: crate::fixtures::fin(50_500.0),
+        open_price: crate::fixtures::fin(50_300.0),
+        high_price: crate::fixtures::fin(50_400.0),
+        low_price: crate::fixtures::fin(50_600.0),
+        prev_close_price: crate::fixtures::fin(50_250.0),
+        change_pct: crate::fixtures::fin(0.5),
         is_trading: true,
         timestamp_ms: ts(DEFAULT_NOW_MS + 2000),
     });

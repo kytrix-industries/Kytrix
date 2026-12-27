@@ -6,9 +6,13 @@ use std::{
 
 use config::schema::MAX_PINNED_MARKETS;
 use i18n::{locale::Locale, translate::Translate};
-use kytrix_model::calendar::{
-    DayOverrideKind, LocalizedLabel, MarketCalendarState, MarketEvalSnapshot, MarketGroup,
-    MarketSessionKind, format_countdown_seconds, format_local_hhmm, market_name_i18n_key,
+use kytrix_model::{
+    calendar::{
+        CompiledMarketCalendar, DayOverrideKind, MarketCalendarState, MarketEvalSnapshot,
+        MarketGroup, MarketSessionKind, format_countdown_seconds, format_local_hhmm,
+        market_name_i18n_key,
+    },
+    domains::{AsciiCode8, AsciiCode16, LocalizedLabel},
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
@@ -52,7 +56,7 @@ pub struct SessionsPopoverInput<'a> {
 struct MarketRowNodes {
     row_node: NodeId,
     snap_idx: usize,
-    mic: SmolStr,
+    mic: AsciiCode16,
     status_badge: BadgeHandle,
     override_slot: NodeId,
     override_badge: Option<BadgeHandle>,
@@ -62,11 +66,11 @@ struct MarketRowNodes {
     last_status: MarketSessionKind,
     last_local_hour: u8,
     last_local_minute: u8,
-    last_tz_abbr: SmolStr,
+    last_tz_abbr: AsciiCode8,
     last_countdown_key: Option<(MarketSessionKind, u64)>,
     last_countdown_text: SmolStr,
     last_override_kind: Option<DayOverrideKind>,
-    last_override_reason: Option<LocalizedLabel>,
+    last_override_idx: Option<u16>,
     last_pinned: bool,
     last_pin_disabled: bool,
 }
@@ -391,8 +395,9 @@ impl SessionsPopover {
             let mut any_estimated = false;
             let mut tips = PinTips::default();
 
+            let calendar = input.calendar_state.calendar.as_ref();
             for row in &mut body.rows {
-                let Some(snap) = resolve_snapshot(input.snapshots, row.snap_idx, &row.mic) else {
+                let Some(snap) = resolve_snapshot(input.snapshots, row.snap_idx, row.mic) else {
                     continue;
                 };
                 if snap.is_estimated {
@@ -403,6 +408,7 @@ impl SessionsPopover {
                     theme,
                     row,
                     snap,
+                    calendar,
                     input.pinned_mics,
                     pin_limit_reached,
                     input.tr,
@@ -436,17 +442,17 @@ impl SessionsPopover {
     }
 }
 
-fn resolve_snapshot<'a>(
-    snapshots: &'a [MarketEvalSnapshot],
+fn resolve_snapshot(
+    snapshots: &[MarketEvalSnapshot],
     idx: usize,
-    mic: &SmolStr,
-) -> Option<&'a MarketEvalSnapshot> {
+    mic: AsciiCode16,
+) -> Option<&MarketEvalSnapshot> {
     if let Some(snap) = snapshots.get(idx)
-        && snap.mic == *mic
+        && snap.mic == mic
     {
         return Some(snap);
     }
-    snapshots.iter().find(|s| s.mic == *mic)
+    snapshots.iter().find(|s| s.mic == mic)
 }
 
 #[derive(Default)]
@@ -492,7 +498,7 @@ fn patch_row_pin_button(
     tr: &Translate,
     tips: &mut PinTips,
 ) -> bool {
-    let pinned = pinned_mics.contains(&row.mic);
+    let pinned = pinned_mics.iter().any(|m| m.as_str() == row.mic.as_str());
     let pin_disabled = !pinned && pin_limit_reached;
     if pinned == row.last_pinned && pin_disabled == row.last_pin_disabled {
         return false;
@@ -513,6 +519,7 @@ fn patch_market_row(
     theme: &Arc<Theme>,
     row: &mut MarketRowNodes,
     snap: &MarketEvalSnapshot,
+    calendar: &CompiledMarketCalendar,
     pinned_mics: &[SmolStr],
     pin_limit_reached: bool,
     tr: &Translate,
@@ -531,12 +538,13 @@ fn patch_market_row(
         mutated = true;
     }
 
-    if snap.override_kind != row.last_override_kind
-        || snap.override_reason != row.last_override_reason
-    {
+    if snap.override_kind != row.last_override_kind || snap.override_idx != row.last_override_idx {
+        let reason = snap
+            .override_idx
+            .and_then(|idx| calendar.override_reason(idx));
         match (snap.override_kind, &mut row.override_badge) {
             (Some(kind), Some(badge)) => {
-                let label = format_override_badge_label(kind, snap.override_reason.as_ref(), tr);
+                let label = format_override_badge_label(kind, reason, tr);
                 badge.set_content(window, label, override_badge_tone(kind), theme);
             }
             (Some(kind), None) => {
@@ -549,7 +557,7 @@ fn patch_market_row(
                         .min_width(px(0.0)),
                 );
                 let mut ctx = UiContext::new(window, Arc::clone(theme));
-                let label = format_override_badge_label(kind, snap.override_reason.as_ref(), tr);
+                let label = format_override_badge_label(kind, reason, tr);
                 let badge = Badge::new(label)
                     .tone(override_badge_tone(kind))
                     .truncate(true)
@@ -564,7 +572,7 @@ fn patch_market_row(
             }
         }
         row.last_override_kind = snap.override_kind;
-        row.last_override_reason = snap.override_reason.clone();
+        row.last_override_idx = snap.override_idx;
         mutated = true;
     }
 
@@ -575,7 +583,7 @@ fn patch_market_row(
         let _ = window.set_text(row.local_time_node, format_local_time_tz(snap));
         row.last_local_hour = snap.local_hour;
         row.last_local_minute = snap.local_minute;
-        row.last_tz_abbr = snap.tz_abbr.clone();
+        row.last_tz_abbr = snap.tz_abbr;
         mutated = true;
     }
 
@@ -759,6 +767,7 @@ fn mount_sessions_popover_body(
                 group_card,
                 snap_idx,
                 snap,
+                input.calendar_state.calendar.as_ref(),
                 input.pinned_mics,
                 pin_limit_reached,
                 tr,
@@ -815,6 +824,7 @@ fn mount_market_row(
     parent: NodeId,
     snap_idx: usize,
     snap: &MarketEvalSnapshot,
+    calendar: &CompiledMarketCalendar,
     pinned_mics: &[SmolStr],
     pin_limit_reached: bool,
     tr: &Translate,
@@ -856,7 +866,7 @@ fn mount_market_row(
         VisualStyle::default(),
     );
 
-    Badge::new(snap.mic.clone())
+    Badge::new(SmolStr::new(snap.mic.as_str()))
         .tone(BadgeTone::Neutral)
         .mono(true)
         .mount(ctx, top_left);
@@ -889,11 +899,11 @@ fn mount_market_row(
         .tone(session_badge_tone(snap.status))
         .mount(ctx, top_right);
 
-    let pinned = pinned_mics.contains(&snap.mic);
+    let pinned = pinned_mics.iter().any(|m| m.as_str() == snap.mic.as_str());
     let pin_disabled = !pinned && pin_limit_reached;
     let (pin_icon, pin_tip) = pin_button_spec(pinned, pin_disabled, tr);
     let q_pin = Rc::clone(actions);
-    let mic_for_cb = snap.mic.clone();
+    let mic_for_cb = SmolStr::new(snap.mic.as_str());
     let pin_btn = Button::icon(pin_icon, pin_tip.clone())
         .size(ControlSize::Xs)
         .style(ButtonStyle::TintOnly)
@@ -948,7 +958,10 @@ fn mount_market_row(
                 .min_width(px(0.0)),
             VisualStyle::default(),
         );
-        let label = format_override_badge_label(kind, snap.override_reason.as_ref(), tr);
+        let reason = snap
+            .override_idx
+            .and_then(|idx| calendar.override_reason(idx));
+        let label = format_override_badge_label(kind, reason, tr);
         let badge = Badge::new(label)
             .tone(override_badge_tone(kind))
             .truncate(true)
@@ -983,7 +996,7 @@ fn mount_market_row(
     MarketRowNodes {
         row_node: row,
         snap_idx,
-        mic: snap.mic.clone(),
+        mic: snap.mic,
         status_badge,
         override_slot,
         override_badge,
@@ -993,11 +1006,11 @@ fn mount_market_row(
         last_status: snap.status,
         last_local_hour: snap.local_hour,
         last_local_minute: snap.local_minute,
-        last_tz_abbr: snap.tz_abbr.clone(),
+        last_tz_abbr: snap.tz_abbr,
         last_countdown_key: countdown_key_val,
         last_countdown_text: countdown_text,
         last_override_kind: snap.override_kind,
-        last_override_reason: snap.override_reason.clone(),
+        last_override_idx: snap.override_idx,
         last_pinned: pinned,
         last_pin_disabled: pin_disabled,
     }

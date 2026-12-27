@@ -6,7 +6,7 @@ use kytrix_model::{calendar::MarketSessionKind, ports::MarketCalendarSource};
 use market_model::{
     instrument::InstrumentSelection,
     ports::{CatalogReader, MarketDataSource},
-    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting},
+    venue::{CapabilityId, VenueId, VenueMask, VenueRoute, venues_supporting_mask},
 };
 use smol_str::SmolStr;
 use ui::{
@@ -1072,15 +1072,17 @@ impl Widget for MarketHeatmapWidget {
             _ => None,
         };
 
-        let spot_venues = venues_supporting(CapabilityId::AllTickers);
-        let perp_venues = venues_supporting(CapabilityId::PerpSnapshots);
+        let spot_mask = venues_supporting_mask(CapabilityId::AllTickers);
+        let perp_mask = venues_supporting_mask(CapabilityId::PerpSnapshots);
+        let spot_venues: Vec<VenueId> = spot_mask.iter().collect();
+        let perp_venues: Vec<VenueId> = perp_mask.iter().collect();
 
         let mut config = init.config;
         config.normalize();
         let spot_before = config.spot.venues.len();
-        config.spot.venues.retain(|v| spot_venues.contains(v));
+        config.spot.venues.retain(|&v| spot_mask.contains(v));
         let perp_before = config.perps.venues.len();
-        config.perps.venues.retain(|v| perp_venues.contains(v));
+        config.perps.venues.retain(|&v| perp_mask.contains(v));
         let initial_config_dirty =
             config.spot.venues.len() != spot_before || config.perps.venues.len() != perp_before;
 

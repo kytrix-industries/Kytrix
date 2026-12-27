@@ -1,14 +1,16 @@
 use std::{
+    borrow::Cow,
     future::poll_fn,
     net::SocketAddr,
     pin::Pin,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
 
+use ahash::AHashMap;
 use aws_lc_rs::{
     encoding::AsDer,
     rsa::{KeyPair as RsaKeyPair, KeySize},
@@ -19,7 +21,7 @@ use bytes::{Bytes, BytesMut};
 use config::{
     hub::VenuesSnapshot,
     schema::VenueSettings,
-    secret::{InMemorySecretStore, SecretStore},
+    secret::{InMemorySecretStore, SecretFuture, SecretKey, SecretStore},
 };
 use data_core::{
     decimal::Decimal,
@@ -45,7 +47,7 @@ use market_model::{
 };
 use market_runtime::{
     adapter::{PredictionAdapter, VenueAdapter, VenueContext},
-    ws_pool::{ReconnectPolicy, WsConnectionPool},
+    ws_pool::{ReconnectPolicy, WsConnectHeaders, WsConnectionPool},
 };
 use parking_lot::Mutex;
 use proptest::prelude::*;
@@ -53,13 +55,13 @@ use smol_str::SmolStr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::watch,
+    sync::{Notify, watch},
 };
 use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
     hub::{TransportHub, TransportPolicy},
-    ws::WsMessage,
+    ws::{Utf8Bytes, WsMessage},
 };
 use yawc::frame::{Frame, OpCode};
 use zeroize::Zeroizing;
@@ -67,8 +69,8 @@ use zeroize::Zeroizing;
 use crate::{
     adapter::{KalshiAdapter, KalshiEndpoints},
     book::{
-        DeltaApplyOutcome, KalshiReciprocalBook, apply_ws_delta, apply_ws_snapshot,
-        book_from_rest_response, project_delta_update,
+        DeltaApplyOutcome, KalshiReciprocalBook, MAX_BOOK_LEVELS, apply_ws_delta,
+        apply_ws_snapshot, book_from_rest_response, project_delta_update,
     },
     credentials::{
         KALSHI_SECRET_VENUE, KalshiCredentialError, KalshiSigner, SLOT_API_KEY_ID,
@@ -80,17 +82,18 @@ use crate::{
         KalshiCandlestickDto, KalshiEventDto, KalshiLegSide, KalshiMarketDto, KalshiOrderbookFpDto,
         KalshiOrderbookResponse, KalshiTradeDto, WireScalar, WireTimestamp, WsOrderbookDeltaMsg,
         WsOrderbookSnapshotMsg, WsTickerMsg, all_categories, classify_category,
-        decode_trade_for_leg, kalshi_predict_route, map_event_card, map_event_detail,
-        normalize_market_status, parse_dollars, parse_fp, parse_kalshi_timestamp_iso,
-        parse_kalshi_ts_auto, validate_kalshi_route,
+        compute_yes_probability, contains_ascii_ignore_case, decode_trade_for_leg,
+        kalshi_predict_route, map_event_card, map_event_detail, normalize_market_status,
+        parse_dollars, parse_fp, parse_kalshi_timestamp_iso, parse_kalshi_ts_auto,
+        validate_kalshi_route,
     },
     http::{
         SeriesTickerCache, build_url, map_http_status, map_transport_error, parse_base_url,
         range_params,
     },
     ws::{
-        ChannelRefTracker, WsStreamSink, build_ws_headers, drive_ws_bridge, encode_subscribe,
-        encode_unsubscribe,
+        ChannelRefTracker, FrameAction, WsStreamSink, build_ws_headers, drive_ws_bridge,
+        encode_subscribe, encode_unsubscribe_sids, make_frame_filter,
     },
 };
 
@@ -400,6 +403,14 @@ fn rsa_key_normalization_and_pss_signing_verification() {
     let norm_escaped = normalize_rsa_pem(&escaped).unwrap();
     assert_eq!(norm_escaped.as_str(), canonical_pem.as_str());
 
+    let escaped_cr = canonical_pem.replace('\n', "\\r");
+    let norm_escaped_cr = normalize_rsa_pem(&escaped_cr).unwrap();
+    assert_eq!(norm_escaped_cr.as_str(), canonical_pem.as_str());
+
+    let bom_pem = format!("\u{FEFF}{canonical_pem}");
+    let norm_bom = normalize_rsa_pem(&bom_pem).unwrap();
+    assert_eq!(norm_bom.as_str(), canonical_pem.as_str());
+
     let norm_raw_b64 = normalize_rsa_pem(&raw_b64).unwrap();
     assert_eq!(norm_raw_b64.as_str(), canonical_pem.as_str());
 
@@ -411,8 +422,21 @@ fn rsa_key_normalization_and_pss_signing_verification() {
     let headers = signer
         .sign_headers("get", "/trade-api/v2/events?limit=20&status=open", ts)
         .unwrap();
+    assert!(headers.get("KALSHI-ACCESS-KEY").unwrap().is_sensitive());
+    assert!(
+        headers
+            .get("KALSHI-ACCESS-SIGNATURE")
+            .unwrap()
+            .is_sensitive()
+    );
     let verified_ts = verify_request_signature(&kp, &headers, "GET", "/trade-api/v2/events");
     assert_eq!(verified_ts, ts);
+
+    let long_path = format!("/trade-api/v2/markets/{}", "X".repeat(300));
+    let long_method = "CUSTOMLONGMETHODNAME";
+    let long_headers = signer.sign_headers(long_method, &long_path, -42).unwrap();
+    let verified_neg_ts = verify_request_signature(&kp, &long_headers, long_method, &long_path);
+    assert_eq!(verified_neg_ts, -42);
 
     let sig_bytes = STANDARD
         .decode(
@@ -433,6 +457,10 @@ fn rsa_key_normalization_and_pss_signing_verification() {
     assert_eq!(
         KalshiSigner::new(Zeroizing::new("   ".to_owned()), Arc::clone(&kp)).err(),
         Some(KalshiCredentialError::EmptyKeyId)
+    );
+    assert_eq!(
+        KalshiSigner::new(Zeroizing::new("bad\r\nkey".to_owned()), Arc::clone(&kp)).err(),
+        Some(KalshiCredentialError::InvalidKeyId)
     );
     assert_eq!(
         normalize_and_parse_rsa_key("   ").err(),
@@ -553,18 +581,18 @@ proptest! {
 
     #[test]
     fn prop_reciprocal_book_identities_and_delta_conservation(
-        yes_init in prop::collection::vec((1i64..=99, 1i64..=500), 1..=8),
-        no_init in prop::collection::vec((1i64..=99, 1i64..=500), 1..=8),
-        deltas in prop::collection::vec((prop::bool::ANY, 1i64..=99, -600i64..=600), 1..=12),
+        yes_init in prop::collection::vec((1i64..=9999, 1i64..=500), 1..=8),
+        no_init in prop::collection::vec((1i64..=9999, 1i64..=500), 1..=8),
+        deltas in prop::collection::vec((prop::bool::ANY, 1i64..=9999, -600i64..=600), 1..=12),
     ) {
         let mut book = KalshiReciprocalBook::new();
         let yes_pairs: Vec<(Decimal, Decimal)> = yes_init
             .iter()
-            .map(|&(p, q)| (Decimal::new(p, 2), Decimal::from(q)))
+            .map(|&(p, q)| (Decimal::new(p, 4), Decimal::from(q)))
             .collect();
         let no_pairs: Vec<(Decimal, Decimal)> = no_init
             .iter()
-            .map(|&(p, q)| (Decimal::new(p, 2), Decimal::from(q)))
+            .map(|&(p, q)| (Decimal::new(p, 4), Decimal::from(q)))
             .collect();
         book.replace_snapshot(yes_pairs, no_pairs, Some(1));
 
@@ -572,20 +600,20 @@ proptest! {
         let no_leg = leg_ref("EV", "MKT", "no");
 
         let mut seq = 1u64;
-        for &(is_yes, price_cents, delta_val) in &deltas {
+        for &(is_yes, price_bps, delta_val) in &deltas {
             seq += 1;
             let side = if is_yes {
                 KalshiLegSide::Yes
             } else {
                 KalshiLegSide::No
             };
-            let price = Decimal::new(price_cents, 2);
+            let price = Decimal::new(price_bps, 4);
             let delta = Decimal::from(delta_val);
 
             let prev_yes = book.project_for_leg(
                 KalshiLegSide::Yes,
                 yes_leg.clone(),
-                Decimal::new(1, 2),
+                Decimal::new(1, 4),
                 None,
                 UnixMillis::ZERO,
             );
@@ -605,14 +633,14 @@ proptest! {
             let next_yes = book.project_for_leg(
                 KalshiLegSide::Yes,
                 yes_leg.clone(),
-                Decimal::new(1, 2),
+                Decimal::new(1, 4),
                 None,
                 UnixMillis::ZERO,
             );
             let next_no = book.project_for_leg(
                 KalshiLegSide::No,
                 no_leg.clone(),
-                Decimal::new(1, 2),
+                Decimal::new(1, 4),
                 None,
                 UnixMillis::ZERO,
             );
@@ -651,6 +679,67 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn prop_ws_frame_arbitrary_json_never_panics(arbitrary in ".*") {
+        let (ob_p, _ob_r) = data_stream_channel(4);
+        let mut ob = WsStreamSink::OrderBook {
+            target_ticker: SmolStr::new_static("M1"),
+            target_side: KalshiLegSide::Yes,
+            book: KalshiReciprocalBook::new(),
+            active_sid: None,
+            needs_replace_emit: false,
+            producer: ob_p,
+        };
+        let _ = ob.handle_text(&arbitrary, None);
+
+        let (ser_p, _ser_r) = data_stream_channel(4);
+        let mut by_t = AHashMap::new();
+        by_t.insert(SmolStr::new_static("M1"), vec![0]);
+        let mut ser = WsStreamSink::Series {
+            legs: vec![(leg_ref("E", "M1", "yes"), KalshiLegSide::Yes)],
+            legs_by_ticker: by_t,
+            producer: ser_p,
+        };
+        let _ = ser.handle_text(&arbitrary, None);
+
+        let (tr_p, _tr_r) = data_stream_channel(4);
+        let mut tr = WsStreamSink::Trades {
+            target_ticker: SmolStr::new_static("M1"),
+            leg: leg_ref("E", "M1", "yes"),
+            side: KalshiLegSide::Yes,
+            producer: tr_p,
+        };
+        let _ = tr.handle_text(&arbitrary, None);
+    }
+
+    #[test]
+    fn prop_probability_and_seq_overflow_safety(
+        bid_raw in prop::option::of(prop_oneof![
+            Just(Decimal::MIN),
+            Just(Decimal::MAX),
+            (-1000i64..=2000).prop_map(|n| Decimal::new(n, 2)),
+        ]),
+        ask_raw in prop::option::of(prop_oneof![
+            Just(Decimal::MIN),
+            Just(Decimal::MAX),
+            (-1000i64..=2000).prop_map(|n| Decimal::new(n, 2)),
+        ]),
+        last_raw in prop::option::of(prop_oneof![
+            Just(Decimal::MIN),
+            Just(Decimal::MAX),
+            (-1000i64..=2000).prop_map(|n| Decimal::new(n, 2)),
+        ]),
+        start_seq in prop_oneof![Just(0u64), Just(u64::MAX - 1), Just(u64::MAX)],
+        next_seq in prop_oneof![Just(0u64), Just(1u64), Just(u64::MAX - 1), Just(u64::MAX)],
+    ) {
+        if let Some(prob) = compute_yes_probability(bid_raw, ask_raw, last_raw) {
+            prop_assert!(prob >= Decimal::ZERO && prob <= Decimal::ONE);
+        }
+        let mut book = KalshiReciprocalBook::new();
+        book.replace_snapshot([(dec("0.50"), Decimal::MAX)], [], Some(start_seq));
+        let _ = book.apply_delta(Some(next_seq), KalshiLegSide::Yes, dec("0.50"), Decimal::MAX);
+    }
 }
 
 #[test]
@@ -672,6 +761,10 @@ fn dto_book_and_http_helper_edge_cases() {
     assert!(KalshiLegSide::from_leg_id("YES").is_ok());
     assert!(KalshiLegSide::from_leg_id("No").is_ok());
     assert!(KalshiLegSide::from_leg_id("maybe").is_err());
+
+    assert!(contains_ascii_ignore_case("Hello", ""));
+    assert!(!contains_ascii_ignore_case("Hi", "Longer"));
+    assert!(contains_ascii_ignore_case("Fed Rate Cut", "rate"));
 
     assert_eq!(
         normalize_market_status(Some("open"), None),
@@ -752,21 +845,65 @@ fn dto_book_and_http_helper_edge_cases() {
         parse_kalshi_ts_auto(1_700_000_000_123).unwrap().as_i64(),
         1_700_000_000_123
     );
-    assert_eq!(WireScalar::Int(5).to_decimal(), Some(Decimal::from(5)));
-    assert_eq!(WireScalar::Float(0.25).to_decimal(), Some(dec("0.25")));
-    assert!(WireScalar::Float(f64::NAN).to_decimal().is_none());
+    assert_eq!(WireScalar::from_i64(5).to_decimal(), Some(Decimal::from(5)));
+    assert_eq!(WireScalar::from_f64(0.25).to_decimal(), Some(dec("0.25")));
+    assert!(WireScalar::from_f64(f64::NAN).to_decimal().is_none());
     assert_eq!(
-        WireTimestamp::Str(SmolStr::new_static("1700000000"))
+        WireScalar::from_decimal(Some(dec("0.5"))).to_decimal(),
+        Some(dec("0.5"))
+    );
+    let scalar_null: WireScalar = serde_json::from_str("null").unwrap();
+    assert_eq!(scalar_null.to_decimal(), None);
+    let scalar_neg: WireScalar = serde_json::from_str("-5").unwrap();
+    assert_eq!(scalar_neg.to_decimal(), Some(Decimal::from(-5)));
+    let scalar_f: WireScalar = serde_json::from_str("0.125").unwrap();
+    assert_eq!(scalar_f.to_decimal(), Some(dec("0.125")));
+
+    let ts_null: WireTimestamp = serde_json::from_str("null").unwrap();
+    assert_eq!(ts_null.to_unix_millis(), None);
+    let ts_neg: WireTimestamp = serde_json::from_str("-5").unwrap();
+    assert_eq!(ts_neg.to_unix_millis(), None);
+    assert_eq!(
+        WireTimestamp::from_str_raw("1700000000")
             .to_unix_millis()
             .unwrap()
             .as_i64(),
         1_700_000_000_000
     );
     assert_eq!(
-        WireTimestamp::Str(SmolStr::new_static("2026-01-02T00:00:00Z"))
+        WireTimestamp::from_str_raw("2026-01-02T00:00:00Z")
             .to_unix_millis()
             .unwrap(),
         parse_kalshi_timestamp_iso("2026-01-02T00:00:00Z").unwrap()
+    );
+
+    assert_eq!(
+        compute_yes_probability(Some(Decimal::ZERO), Some(Decimal::ZERO), Some(Decimal::ONE)),
+        Some(Decimal::ONE)
+    );
+    assert_eq!(
+        compute_yes_probability(Some(Decimal::ZERO), Some(Decimal::ZERO), None),
+        None
+    );
+    assert_eq!(
+        compute_yes_probability(Some(Decimal::ZERO), Some(dec("0.99")), Some(dec("0.95"))),
+        Some(dec("0.95"))
+    );
+    assert_eq!(
+        compute_yes_probability(Some(Decimal::ZERO), Some(dec("0.40")), None),
+        Some(dec("0.20"))
+    );
+    assert_eq!(
+        compute_yes_probability(Some(dec("0.55")), None, None),
+        Some(dec("0.55"))
+    );
+    assert_eq!(
+        compute_yes_probability(None, Some(dec("0.45")), None),
+        Some(dec("0.45"))
+    );
+    assert_eq!(
+        compute_yes_probability(Some(Decimal::MAX), Some(Decimal::MAX), None),
+        None
     );
 
     let trade_dto = KalshiTradeDto {
@@ -803,6 +940,28 @@ fn dto_book_and_http_helper_edge_cases() {
     assert_eq!(no_trade.price, dec("0.3800"));
     assert_eq!(no_trade.side, TradeSide::Buy);
 
+    let min_price_trade = KalshiTradeDto {
+        trade_id: Some(SmolStr::new_static("min-dec")),
+        ticker: Some(SmolStr::new_static("MKT-1")),
+        market_ticker: None,
+        count: Some(2),
+        count_fp: None,
+        yes_price: None,
+        yes_price_dollars: Some(SmolStr::new(Decimal::MIN.to_string())),
+        no_price: None,
+        no_price_dollars: None,
+        taker_side: Some(SmolStr::new_static("yes")),
+        created_time: None,
+        ts: Some(WireTimestamp::from_i64(1_700_000_000)),
+    };
+    let min_no_trade = decode_trade_for_leg(
+        &min_price_trade,
+        &leg_ref("EV-1", "MKT-1", "no"),
+        KalshiLegSide::No,
+    )
+    .unwrap();
+    assert_eq!(min_no_trade.price, Decimal::ONE);
+
     let fallback_trade_dto = KalshiTradeDto {
         trade_id: Some(SmolStr::new_static("")),
         ticker: None,
@@ -815,7 +974,7 @@ fn dto_book_and_http_helper_edge_cases() {
         no_price_dollars: None,
         taker_side: Some(SmolStr::new_static("yes")),
         created_time: None,
-        ts: Some(WireTimestamp::Int(1_700_000_000)),
+        ts: Some(WireTimestamp::from_i64(1_700_000_000)),
     };
     let fb_no = decode_trade_for_leg(
         &fallback_trade_dto,
@@ -860,6 +1019,23 @@ fn dto_book_and_http_helper_edge_cases() {
         }),
     };
     assert_eq!(candle_ask_only.yes_probability(), Some(dec("0.58")));
+    let candle_extreme = KalshiCandlestickDto {
+        end_period_ts: 1_700_000_000,
+        price: None,
+        yes_bid: Some(KalshiCandleOhlcDto {
+            close: None,
+            close_dollars: Some(SmolStr::new(Decimal::MAX.to_string())),
+            mean: None,
+            mean_dollars: None,
+        }),
+        yes_ask: Some(KalshiCandleOhlcDto {
+            close: None,
+            close_dollars: Some(SmolStr::new(Decimal::MAX.to_string())),
+            mean: None,
+            mean_dollars: None,
+        }),
+    };
+    assert_eq!(candle_extreme.yes_probability(), Some(Decimal::ONE));
     let candle_empty = KalshiCandlestickDto {
         end_period_ts: 1_700_000_000,
         price: None,
@@ -876,12 +1052,19 @@ fn dto_book_and_http_helper_edge_cases() {
     );
 
     let rest_fp: KalshiOrderbookResponse = serde_json::from_str(
-        r#"{"orderbook_fp":{"yes_dollars":[["0.55","10.0"],["1.20","5.0"],["bad","1.0"]],"no_dollars":[["0.40","20.0"],["0.41","-1.0"]]}}"#,
+        r#"{"orderbook_fp":{"yes_dollars":[["0.55","10.0"],["0.55","5.0"],["1.20","5.0"],["bad","1.0"]],"no_dollars":[["0.4025","20.0"],["0.41","-1.0"]]}}"#,
     )
     .unwrap();
     let parsed_fp = book_from_rest_response(&rest_fp);
-    assert_eq!(parsed_fp.yes_bids().get(&dec("0.55")), Some(&dec("10.0")));
-    assert_eq!(parsed_fp.no_bids().get(&dec("0.40")), Some(&dec("20.0")));
+    assert_eq!(
+        parsed_fp.bid_quantity(KalshiLegSide::Yes, dec("0.55")),
+        Some(dec("15.0"))
+    );
+    assert_eq!(
+        parsed_fp.bid_quantity(KalshiLegSide::No, dec("0.4025")),
+        Some(dec("20.0"))
+    );
+    assert_eq!(parsed_fp.inferred_tick_size(), dec("0.0001"));
 
     let rest_legacy: KalshiOrderbookResponse = serde_json::from_str(
         r#"{"orderbook":{"yes":[[52,15],[150,5],["bad",1]],"no":[[45,25],[45,-2]]}}"#,
@@ -889,12 +1072,12 @@ fn dto_book_and_http_helper_edge_cases() {
     .unwrap();
     let parsed_legacy = book_from_rest_response(&rest_legacy);
     assert_eq!(
-        parsed_legacy.yes_bids().get(&dec("0.52")),
-        Some(&Decimal::from(15))
+        parsed_legacy.bid_quantity(KalshiLegSide::Yes, dec("0.52")),
+        Some(Decimal::from(15))
     );
     assert_eq!(
-        parsed_legacy.no_bids().get(&dec("0.45")),
-        Some(&Decimal::from(25))
+        parsed_legacy.bid_quantity(KalshiLegSide::No, dec("0.45")),
+        Some(Decimal::from(25))
     );
 
     let rest_legacy_dollars: KalshiOrderbookResponse = serde_json::from_str(
@@ -903,8 +1086,22 @@ fn dto_book_and_http_helper_edge_cases() {
     .unwrap();
     let parsed_legacy_dollars = book_from_rest_response(&rest_legacy_dollars);
     assert_eq!(
-        parsed_legacy_dollars.yes_bids().get(&dec("0.51")),
-        Some(&Decimal::from(5))
+        parsed_legacy_dollars.bid_quantity(KalshiLegSide::Yes, dec("0.51")),
+        Some(Decimal::from(5))
+    );
+    let rest_mixed_1: KalshiOrderbookResponse =
+        serde_json::from_str(r#"{"orderbook":{"yes_dollars":[["0.51","5"]],"no":[[48,6]]}}"#)
+            .unwrap();
+    assert_eq!(
+        book_from_rest_response(&rest_mixed_1).bid_quantity(KalshiLegSide::No, dec("0.48")),
+        Some(Decimal::from(6))
+    );
+    let rest_mixed_2: KalshiOrderbookResponse =
+        serde_json::from_str(r#"{"orderbook":{"yes":[[51,5]],"no_dollars":[["0.48","6"]]}}"#)
+            .unwrap();
+    assert_eq!(
+        book_from_rest_response(&rest_mixed_2).bid_quantity(KalshiLegSide::Yes, dec("0.51")),
+        Some(Decimal::from(5))
     );
 
     let empty_rest = KalshiOrderbookResponse {
@@ -921,18 +1118,28 @@ fn dto_book_and_http_helper_edge_cases() {
     };
     assert!(book_from_rest_response(&none_rest).yes_bids().is_empty());
 
-    let snap_msg: WsOrderbookSnapshotMsg = serde_json::from_str(
+    let snap_msg: WsOrderbookSnapshotMsg<'_> = serde_json::from_str(
         r#"{"market_ticker":"M1","yes_dollars_fp":[["0.50","10"]],"no_dollars_fp":[["0.45","8"]]}"#,
     )
     .unwrap();
     apply_ws_snapshot(&mut book, &snap_msg, Some(1));
     assert_eq!(book.seq(), Some(1));
-    let snap_legacy_dollars: WsOrderbookSnapshotMsg = serde_json::from_str(
+    let snap_legacy_dollars: WsOrderbookSnapshotMsg<'_> = serde_json::from_str(
         r#"{"market_ticker":"M1","yes_dollars":[["0.51","4"]],"no_dollars":[["0.46","3"]]}"#,
     )
     .unwrap();
     apply_ws_snapshot(&mut book, &snap_legacy_dollars, None);
-    let snap_cents: WsOrderbookSnapshotMsg =
+    let snap_mixed_1: WsOrderbookSnapshotMsg<'_> = serde_json::from_str(
+        r#"{"market_ticker":"M1","yes_dollars":[["0.51","4"]],"no":[[46,3]]}"#,
+    )
+    .unwrap();
+    apply_ws_snapshot(&mut book, &snap_mixed_1, None);
+    let snap_mixed_2: WsOrderbookSnapshotMsg<'_> = serde_json::from_str(
+        r#"{"market_ticker":"M1","yes":[[51,4]],"no_dollars":[["0.46","3"]]}"#,
+    )
+    .unwrap();
+    apply_ws_snapshot(&mut book, &snap_mixed_2, None);
+    let snap_cents: WsOrderbookSnapshotMsg<'_> =
         serde_json::from_str(r#"{"market_ticker":"M1","yes":[[53,2]],"no":[[44,7]]}"#).unwrap();
     apply_ws_snapshot(&mut book, &snap_cents, None);
     assert_eq!(
@@ -958,12 +1165,12 @@ fn dto_book_and_http_helper_edge_cases() {
     apply_ws_snapshot(&mut book, &snap_msg, Some(1));
 
     let delta_stale = WsOrderbookDeltaMsg {
-        market_ticker: SmolStr::new_static("M1"),
+        market_ticker: Cow::Borrowed("M1"),
         price: None,
-        price_dollars: Some(SmolStr::new_static("0.50")),
+        price_dollars: Some(Cow::Borrowed("0.50")),
         delta: None,
-        delta_fp: Some(SmolStr::new_static("5")),
-        side: SmolStr::new_static("yes"),
+        delta_fp: Some(Cow::Borrowed("5")),
+        side: Cow::Borrowed("yes"),
         ts: None,
     };
     assert_eq!(
@@ -975,12 +1182,12 @@ fn dto_book_and_http_helper_edge_cases() {
         Some(DeltaApplyOutcome::GapDetected)
     );
     let delta_remove = WsOrderbookDeltaMsg {
-        market_ticker: SmolStr::new_static("M1"),
+        market_ticker: Cow::Borrowed("M1"),
         price: None,
-        price_dollars: Some(SmolStr::new_static("0.50")),
+        price_dollars: Some(Cow::Borrowed("0.50")),
         delta: None,
-        delta_fp: Some(SmolStr::new_static("-15")),
-        side: SmolStr::new_static("yes"),
+        delta_fp: Some(Cow::Borrowed("-15")),
+        side: Cow::Borrowed("yes"),
         ts: None,
     };
     assert_eq!(
@@ -992,6 +1199,39 @@ fn dto_book_and_http_helper_edge_cases() {
         })
     );
     assert!(book.yes_bids().is_empty());
+
+    let mut capped_book = KalshiReciprocalBook::new();
+    let many_levels =
+        (1..=(MAX_BOOK_LEVELS + 10)).map(|i| (Decimal::new(i as i64, 5), Decimal::ONE));
+    capped_book.replace_snapshot(many_levels, std::iter::empty(), Some(1));
+    assert_eq!(capped_book.yes_bids().len(), MAX_BOOK_LEVELS);
+    assert_eq!(
+        capped_book.apply_delta(Some(2), KalshiLegSide::Yes, Decimal::ZERO, Decimal::ONE),
+        DeltaApplyOutcome::Stale
+    );
+    assert_eq!(
+        capped_book.apply_delta(Some(2), KalshiLegSide::Yes, Decimal::ONE, Decimal::ONE),
+        DeltaApplyOutcome::Stale
+    );
+    assert_eq!(
+        capped_book.apply_delta(
+            Some(2),
+            KalshiLegSide::Yes,
+            Decimal::new(1, 5),
+            Decimal::ONE,
+        ),
+        DeltaApplyOutcome::Stale
+    );
+    assert!(matches!(
+        capped_book.apply_delta(
+            Some(3),
+            KalshiLegSide::Yes,
+            Decimal::new(99_999, 5),
+            Decimal::ONE,
+        ),
+        DeltaApplyOutcome::Applied { .. }
+    ));
+    assert_eq!(capped_book.yes_bids().len(), MAX_BOOK_LEVELS);
 
     assert!(parse_base_url("not a url").is_err());
     assert!(parse_base_url("mailto:test@example.com").is_err());
@@ -1005,10 +1245,10 @@ fn dto_book_and_http_helper_edge_cases() {
         map_http_status(StatusCode::UNAUTHORIZED, false),
         MarketError::CredentialsRequired(VenueId::Kalshi)
     );
-    assert_eq!(
+    assert!(matches!(
         map_http_status(StatusCode::FORBIDDEN, false),
-        MarketError::CredentialsRequired(VenueId::Kalshi)
-    );
+        MarketError::InvalidRequest { .. }
+    ));
     assert_eq!(
         map_http_status(StatusCode::TOO_MANY_REQUESTS, false),
         MarketError::RateLimited
@@ -1130,9 +1370,30 @@ fn dto_book_and_http_helper_edge_cases() {
         &[empty_ticker_mkt, raw_market],
     );
     assert_eq!(detail.markets.len(), 1);
+    assert!(detail.markets[0].headline);
     assert_eq!(detail.title.as_str(), "EV-X");
     assert_eq!(detail.mutually_exclusive, Some(true));
     assert!(detail.end_time.is_some());
+
+    let bounded_cache = SeriesTickerCache::with_capacity(2);
+    assert!(bounded_cache.is_empty());
+    let ev_cache: KalshiEventDto = serde_json::from_str(
+        r#"{"event_ticker":"E","series_ticker":"S1","markets":[{"ticker":"M1"},{"ticker":"M2"},{"ticker":"M3"}]}"#,
+    )
+    .unwrap();
+    bounded_cache.record_event(&ev_cache, &[]);
+    assert_eq!(bounded_cache.len(), 2);
+    assert!(bounded_cache.get("M1").is_none());
+    assert_eq!(bounded_cache.get("M2").as_deref(), Some("S1"));
+    assert_eq!(bounded_cache.get("M3").as_deref(), Some("S1"));
+    let ev_cache_update: KalshiEventDto = serde_json::from_str(
+        r#"{"event_ticker":"E","series_ticker":"S2","markets":[{"ticker":"M2"}]}"#,
+    )
+    .unwrap();
+    bounded_cache.record_event(&ev_cache_update, &[]);
+    assert_eq!(bounded_cache.get("M2").as_deref(), Some("S2"));
+    bounded_cache.clear();
+    assert!(bounded_cache.is_empty());
 }
 
 #[tokio::test]
@@ -1160,24 +1421,24 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
     let r = kalshi_route();
     assert_eq!(
         default_adapter.supported_timeframes(&r),
-        Err(MarketError::UnsupportedCapability {
-            route: r.clone(),
-            capability: CapabilityId::Candlesticks,
-        })
+        Err(MarketError::unsupported_capability(
+            r.clone(),
+            CapabilityId::Candlesticks,
+        ))
     );
     assert_eq!(
         default_adapter.supported_adjustments(&r),
-        Err(MarketError::UnsupportedCapability {
-            route: r.clone(),
-            capability: CapabilityId::Candlesticks,
-        })
+        Err(MarketError::unsupported_capability(
+            r.clone(),
+            CapabilityId::Candlesticks,
+        ))
     );
     assert_eq!(
         default_adapter.order_book_depth(&r),
-        Err(MarketError::UnsupportedCapability {
-            route: r,
-            capability: CapabilityId::OrderBook,
-        })
+        Err(MarketError::unsupported_capability(
+            r,
+            CapabilityId::OrderBook,
+        ))
     );
 
     assert_eq!(
@@ -1191,7 +1452,10 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
     let addr = spawn_http_server(Arc::new(move |path, query, headers, _body| {
         let cur_mode = mode_srv.load(Ordering::SeqCst);
         if cur_mode == 1 {
-            return (StatusCode::UNAUTHORIZED, "{\"error\":\"unauthorized\"}".to_owned());
+            return (
+                StatusCode::UNAUTHORIZED,
+                "{\"error\":\"unauthorized\"}".to_owned(),
+            );
         }
         verify_request_signature(&kp_srv, &headers, "GET", &path);
         if cur_mode == 2 && path.ends_with("/orderbook") {
@@ -1206,10 +1470,22 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
         if cur_mode == 5 {
             return (StatusCode::OK, "{not-valid-json".to_owned());
         }
+        if cur_mode == 6 {
+            return (
+                StatusCode::OK,
+                r#"{"events":[],"cursor":"loop-c"}"#.to_owned(),
+            );
+        }
+        let q = query.as_deref().unwrap_or("");
         match path.as_str() {
             "/trade-api/v2/portfolio/balance" => (
                 StatusCode::OK,
                 r#"{"balance":10000,"portfolio_value":12500}"#.to_owned(),
+            ),
+            "/trade-api/v2/events" if q.contains("cursor=same-c") => (
+                StatusCode::OK,
+                r#"{"events":[{"event_ticker":"KX1","title":"One","markets":[]}],"cursor":"same-c"}"#
+                    .to_owned(),
             ),
             "/trade-api/v2/events" => (
                 StatusCode::OK,
@@ -1275,26 +1551,36 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                 }"#
                 .to_owned(),
             ),
-            "/trade-api/v2/markets" if query.as_deref() == Some("event_ticker=KXFED-26") => (
-                StatusCode::OK,
-                r#"{
-                    "markets": [
-                        {
-                            "ticker": "KXFED-26-25BP",
-                            "series_ticker": "KXFED",
-                            "yes_sub_title": "25 bps",
-                            "status": "open",
-                            "yes_bid_dollars": "0.6000",
-                            "yes_ask_dollars": "0.6400",
-                            "volume_fp": "1200.50",
-                            "volume_24h_fp": "250.25",
-                            "liquidity_dollars": "450.00",
-                            "rules_primary": "Settles Yes if 25bp cut"
-                        }
-                    ]
-                }"#
-                .to_owned(),
-            ),
+            "/trade-api/v2/markets" if q.contains("event_ticker=KXFED-26") => {
+                if q.contains("cursor=mkt-p2") {
+                    (
+                        StatusCode::OK,
+                        r#"{"markets":[{"ticker":"KXFED-26-50BP","series_ticker":"KXFED","yes_sub_title":"50 bps","status":"open","yes_bid_dollars":"0.2000","yes_ask_dollars":"0.2400"}],"cursor":"mkt-p2"}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        r#"{
+                            "markets": [
+                                {
+                                    "ticker": "KXFED-26-25BP",
+                                    "series_ticker": "KXFED",
+                                    "yes_sub_title": "25 bps",
+                                    "status": "open",
+                                    "yes_bid_dollars": "0.6000",
+                                    "yes_ask_dollars": "0.6400",
+                                    "volume_fp": "1200.50",
+                                    "volume_24h_fp": "250.25",
+                                    "liquidity_dollars": "450.00",
+                                    "rules_primary": "Settles Yes if 25bp cut"
+                                }
+                            ],
+                            "cursor": "mkt-p2"
+                        }"#
+                        .to_owned(),
+                    )
+                }
+            }
             "/trade-api/v2/series/KXFED/markets/KXFED-26-25BP/candlesticks" => (
                 StatusCode::OK,
                 r#"{
@@ -1306,12 +1592,23 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                 }"#
                 .to_owned(),
             ),
-            "/trade-api/v2/markets/UNCACHED-MKT/candlesticks" => (
+            "/trade-api/v2/markets/candlesticks" => (
                 StatusCode::OK,
                 r#"{
-                    "ticker": "UNCACHED-MKT",
-                    "candlesticks": [
-                        {"end_period_ts": 1700000000, "price": {"mean_dollars": "0.4000"}}
+                    "markets": [
+                        {
+                            "market_ticker": "KXFED-26-25BP",
+                            "candlesticks": [
+                                {"end_period_ts": 1700000000, "price": {"close_dollars": "0.6100"}},
+                                {"end_period_ts": 1700003600, "yes_bid": {"close": 62}, "yes_ask": {"close": 64}}
+                            ]
+                        },
+                        {
+                            "market_ticker": "UNCACHED-MKT",
+                            "candlesticks": [
+                                {"end_period_ts": 1700000000, "price": {"mean_dollars": "0.4000"}}
+                            ]
+                        }
                     ]
                 }"#
                 .to_owned(),
@@ -1330,6 +1627,14 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
                 StatusCode::OK,
                 r#"{
                     "trades": [
+                        {
+                            "trade_id": "t-other",
+                            "ticker": "OTHER-MKT",
+                            "count_fp": "9.00",
+                            "yes_price_dollars": "0.5000",
+                            "taker_side": "yes",
+                            "created_time": "2026-03-01T12:05:00Z"
+                        },
                         {
                             "trade_id": "t-1",
                             "ticker": "KXFED-26-25BP",
@@ -1426,6 +1731,39 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
     assert_eq!(page.events[0].event.event_id.as_str(), "KXFED-26");
     assert_eq!(page.next_cursor.as_deref(), Some("next-p2"));
 
+    let self_loop_page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Kalshi,
+                category: None,
+                search: None,
+                cursor: Some(SmolStr::new_static("same-c")),
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_loop_page.next_cursor, None);
+
+    mode.store(6, Ordering::SeqCst);
+    let empty_cursor_page = adapter
+        .prediction_events(
+            &ctx,
+            PredictionEventsQuery {
+                venue: VenueId::Kalshi,
+                category: None,
+                search: None,
+                cursor: None,
+                page_size: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(empty_cursor_page.events.is_empty());
+    assert_eq!(empty_cursor_page.next_cursor, None);
+    mode.store(0, Ordering::SeqCst);
+
     let all_page = adapter
         .prediction_events(
             &ctx,
@@ -1474,8 +1812,10 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
         .prediction_event(&ctx, event_ref("KXFED-26"))
         .await
         .unwrap();
-    assert_eq!(detail.markets.len(), 1);
+    assert_eq!(detail.markets.len(), 2);
     assert_eq!(detail.markets[0].market.market_id.as_str(), "KXFED-26-25BP");
+    assert_eq!(detail.markets[1].market.market_id.as_str(), "KXFED-26-50BP");
+    assert!(detail.markets[0].is_open());
     assert_eq!(detail.markets[0].volume, Some(dec("1200.50")));
     assert_eq!(detail.markets[0].volume_24h, Some(dec("250.25")));
     assert_eq!(detail.markets[0].liquidity, Some(dec("450.00")));
@@ -1515,6 +1855,19 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
             .await
             .is_err()
     );
+
+    let single_cached = adapter
+        .prediction_series(
+            &ctx,
+            event_ref("KXFED-26"),
+            vec![leg_ref("KXFED-26", "KXFED-26-25BP", "yes")],
+            PredictionRange::Day1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_cached.len(), 1);
+    assert_eq!(single_cached[0].points[0].probability, dec("0.6100"));
+    assert_eq!(single_cached[0].points[1].probability, dec("0.63"));
 
     let series = adapter
         .prediction_series(
@@ -1607,6 +1960,18 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
         ]
     );
 
+    let zero_trades = adapter
+        .prediction_trades(
+            &ctx,
+            event_ref("KXFED-26"),
+            Vec::new(),
+            leg_ref("KXFED-26", "KXFED-26-25BP", "yes"),
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(zero_trades.is_empty());
+
     let yes_trades = adapter
         .prediction_trades(
             &ctx,
@@ -1618,10 +1983,12 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
         .await
         .unwrap();
     assert_eq!(yes_trades.len(), 2);
-    assert_eq!(yes_trades[0].price, dec("0.6200"));
-    assert_eq!(yes_trades[0].side, TradeSide::Buy);
-    assert_eq!(yes_trades[1].price, dec("0.6100"));
-    assert_eq!(yes_trades[1].side, TradeSide::Sell);
+    assert_eq!(yes_trades[0].trade_id.as_str(), "t-2");
+    assert_eq!(yes_trades[0].price, dec("0.6100"));
+    assert_eq!(yes_trades[0].side, TradeSide::Sell);
+    assert_eq!(yes_trades[1].trade_id.as_str(), "t-1");
+    assert_eq!(yes_trades[1].price, dec("0.6200"));
+    assert_eq!(yes_trades[1].side, TradeSide::Buy);
 
     let no_trades = adapter
         .prediction_trades(
@@ -1633,10 +2000,10 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
         )
         .await
         .unwrap();
-    assert_eq!(no_trades[0].price, dec("0.3800"));
-    assert_eq!(no_trades[0].side, TradeSide::Sell);
-    assert_eq!(no_trades[1].price, dec("0.3900"));
-    assert_eq!(no_trades[1].side, TradeSide::Buy);
+    assert_eq!(no_trades[0].price, dec("0.3900"));
+    assert_eq!(no_trades[0].side, TradeSide::Buy);
+    assert_eq!(no_trades[1].price, dec("0.3800"));
+    assert_eq!(no_trades[1].side, TradeSide::Sell);
 
     mode.store(2, Ordering::SeqCst);
     assert_eq!(
@@ -1715,6 +2082,15 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
         })
     ));
 
+    let bad_url_adapter = KalshiAdapter::with_endpoints(KalshiEndpoints {
+        http: SmolStr::new_static("://bad-url"),
+        ws: SmolStr::new_static("://bad-ws"),
+    });
+    assert!(matches!(
+        bad_url_adapter.load_catalog(&ctx, &cancel).await.err(),
+        Some(MarketError::InvalidRequest { .. })
+    ));
+
     let _ = venues_tx.send(Arc::new(VenuesSnapshot {
         generation: 2,
         longbridge_credentials_generation: 1,
@@ -1727,8 +2103,129 @@ async fn adapter_lifecycle_credentials_and_rest_fault_matrix() {
     assert!(cache.get("KXFED-26-25BP").is_none());
 }
 
+struct RotationSecretStore {
+    inner: InMemorySecretStore,
+    entered_get: Arc<Notify>,
+    release_get: Arc<Notify>,
+    armed: AtomicBool,
+}
+
+impl SecretStore for RotationSecretStore {
+    fn get(&self, key: &SecretKey) -> SecretFuture<'_, Option<Zeroizing<String>>> {
+        let key_owned = key.clone();
+        Box::pin(async move {
+            let val = self.inner.get(&key_owned).await?;
+            if key_owned == api_key_id_secret_key() && self.armed.swap(false, Ordering::AcqRel) {
+                self.entered_get.notify_one();
+                self.release_get.notified().await;
+            }
+            Ok(val)
+        })
+    }
+
+    fn set(&self, key: &SecretKey, value: Zeroizing<String>) -> SecretFuture<'_, ()> {
+        self.inner.set(key, value)
+    }
+
+    fn delete(&self, key: &SecretKey) -> SecretFuture<'_, ()> {
+        self.inner.delete(key)
+    }
+}
+
 #[tokio::test]
-async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
+async fn ensure_signer_does_not_poison_cache_across_credential_rotation() {
+    let (_kp1, _, pem1) = generate_rsa_2048_pkcs8_pem();
+    let (kp2, _, pem2) = generate_rsa_2048_pkcs8_pem();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let store = Arc::new(RotationSecretStore {
+        inner: InMemorySecretStore::default(),
+        entered_get: Arc::clone(&entered),
+        release_get: Arc::clone(&release),
+        armed: AtomicBool::new(true),
+    });
+    store_kalshi_creds(&store.inner, "key-gen-1", &pem1).await;
+
+    let seen_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = Arc::clone(&seen_keys);
+    let kp2_srv = Arc::clone(&kp2);
+    let addr = spawn_http_server(Arc::new(move |path, _query, headers, _body| {
+        let key = headers
+            .get("KALSHI-ACCESS-KEY")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        seen_srv.lock().push(key);
+        verify_request_signature(&kp2_srv, &headers, "GET", &path);
+        (StatusCode::OK, r#"{"events":[]}"#.to_owned())
+    }))
+    .await;
+
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let transport = Arc::new(TransportHub::new(TransportPolicy {
+        allow_plaintext: true,
+        ..TransportPolicy::default()
+    }));
+    let ws_pool = Arc::new(WsConnectionPool::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        ReconnectPolicy::default(),
+    ));
+    let (tx, venues_config) = watch::channel(Arc::new(VenuesSnapshot {
+        generation: 1,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 1,
+        settings: VenueSettings::default(),
+    }));
+    let ctx = VenueContext {
+        runtime: rt,
+        transport,
+        ws_pool,
+        venues_config,
+        secrets: Arc::clone(&store) as Arc<dyn SecretStore>,
+    };
+
+    let adapter = Arc::new(KalshiAdapter::with_endpoints(KalshiEndpoints {
+        http: SmolStr::new(format!("http://{addr}/trade-api/v2")),
+        ws: SmolStr::new(format!("ws://{addr}/trade-api/ws/v2")),
+    }));
+
+    let adapter_call = Arc::clone(&adapter);
+    let ctx_call = ctx.clone();
+    let req_task = tokio::spawn(async move {
+        adapter_call
+            .prediction_events(
+                &ctx_call,
+                PredictionEventsQuery {
+                    venue: VenueId::Kalshi,
+                    category: None,
+                    search: None,
+                    cursor: None,
+                    page_size: 5,
+                },
+            )
+            .await
+    });
+
+    entered.notified().await;
+    store_kalshi_creds(&store.inner, "key-gen-2", &pem2).await;
+    let _ = tx.send(Arc::new(VenuesSnapshot {
+        generation: 2,
+        longbridge_credentials_generation: 1,
+        kalshi_credentials_generation: 2,
+        settings: VenueSettings::default(),
+    }));
+    release.notify_one();
+
+    let page = req_task.await.unwrap().unwrap();
+    assert!(page.events.is_empty());
+    assert_eq!(seen_keys.lock().as_slice(), &["key-gen-2".to_owned()]);
+}
+
+#[tokio::test]
+async fn ws_streams_dynamic_reconnect_signing_sid_and_gap_resync() {
     let (kp, _, pem) = generate_rsa_2048_pkcs8_pem();
     let (ctx, secrets, _tx) = make_ctx(ReconnectPolicy {
         initial_delay: Duration::from_millis(10),
@@ -1749,15 +2246,9 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
             ],
             vec![
                 r#"{"type":"ticker","sid":1,"msg":{"market_ticker":"MKT-W1","price_dollars":"0.6000","ts":1700000002}}"#.to_owned(),
-                r#"{"type":"orderbook_snapshot","sid":2,"seq":1,"msg":{"market_ticker":"MKT-W1","yes_dollars_fp":[["0.5800","100.00"]],"no_dollars_fp":[["0.4000","50.00"]],"ts":1700000003}}"#.to_owned(),
-                r#"{"type":"orderbook_delta","sid":2,"seq":2,"msg":{"market_ticker":"MKT-W1","price_dollars":"0.5800","delta_fp":"-25.00","side":"yes","ts":1700000004}}"#.to_owned(),
-                r#"{"type":"trade","sid":3,"msg":{"trade_id":"tr-ws-1","market_ticker":"MKT-W1","yes_price_dollars":"0.5900","no_price_dollars":"0.4100","count_fp":"15.00","taker_side":"no","ts":1700000005}}"#.to_owned(),
-                r#"{"type":"orderbook_delta","sid":2,"seq":4,"msg":{"market_ticker":"MKT-W1","price_dollars":"0.5800","delta_fp":"10.00","side":"yes","ts":1700000006}}"#.to_owned(),
             ],
         ],
-        resubscribe_script: Mutex::new(Some(vec![
-            r#"{"type":"orderbook_snapshot","sid":4,"seq":10,"msg":{"market_ticker":"MKT-W1","yes_dollars_fp":[["0.6100","80.00"]],"no_dollars_fp":[],"ts":1700000007}}"#.to_owned(),
-        ])),
+        resubscribe_script: Mutex::new(None),
     });
     let ws_addr = spawn_ws_server(Arc::clone(&ws_state)).await;
 
@@ -1825,13 +2316,16 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
         drop_after_script: 0,
         scripts_per_conn: vec![vec![
             r#"{"type":"ok"}"#.to_owned(),
+            r#"{"id":1,"type":"subscribed","msg":{"channel":"orderbook_delta","sid":2}}"#.to_owned(),
             r#"{"type":"error","id":1,"msg":{"code":6,"msg":"Already subscribed"}}"#.to_owned(),
             r#"{"type":"orderbook_snapshot","sid":2,"seq":1,"msg":{"market_ticker":"MKT-W1","yes_dollars_fp":[["0.5800","100.00"]],"no_dollars_fp":[["0.4000","50.00"]],"ts":1700000003}}"#.to_owned(),
+            r#"{"type":"orderbook_delta","sid":999,"seq":99,"msg":{"market_ticker":"MKT-W1","price_dollars":"0.5800","delta_fp":"-99.00","side":"yes","ts":1700000004}}"#.to_owned(),
             r#"{"type":"orderbook_delta","sid":2,"seq":2,"msg":{"market_ticker":"MKT-W1","price_dollars":"0.5800","delta_fp":"-25.00","side":"yes","ts":1700000004}}"#.to_owned(),
             r#"{"type":"orderbook_delta","sid":2,"seq":4,"msg":{"market_ticker":"MKT-W1","price_dollars":"0.5800","delta_fp":"10.00","side":"yes","ts":1700000006}}"#.to_owned(),
             r#"{"type":"trade","sid":3,"msg":{"trade_id":"tr-ws-1","market_ticker":"MKT-W1","yes_price_dollars":"0.5900","no_price_dollars":"0.4100","count_fp":"15.00","taker_side":"no","ts":1700000005}}"#.to_owned(),
         ]],
         resubscribe_script: Mutex::new(Some(vec![
+            r#"{"type":"subscribed","msg":{"channel":"orderbook_delta","sid":4}}"#.to_owned(),
             r#"{"type":"orderbook_snapshot","sid":4,"seq":10,"msg":{"market_ticker":"MKT-W1","yes_dollars_fp":[["0.6100","80.00"]],"no_dollars_fp":[],"ts":1700000007}}"#.to_owned(),
         ])),
     });
@@ -1891,6 +2385,29 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
     assert!(live_saw_gap);
     assert!(live_ob_updates.len() >= 3);
 
+    let mut no_ob_stream = ob_adapter
+        .subscribe_prediction_order_book(
+            &ctx,
+            event_ref("EV-W1"),
+            Vec::new(),
+            leg_ref("EV-W1", "MKT-W1", "no"),
+        )
+        .await
+        .unwrap();
+    let cached_no_snap = tokio::time::timeout(Duration::from_secs(2), no_ob_stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        cached_no_snap,
+        StreamEvent::Item(items)
+            if matches!(
+                items.as_slice(),
+                [PredictionOrderBookUpdate::Replace { asks, .. }]
+                    if asks.first().is_some_and(|a| a.price == dec("0.3900"))
+            )
+    ));
+
     let mut live_trade = None;
     let tr_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < tr_deadline {
@@ -1907,6 +2424,7 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
 
     drop(series_stream);
     drop(ob_stream);
+    drop(no_ob_stream);
     drop(trade_stream);
 
     let unsub_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -1915,7 +2433,7 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
             .received_texts
             .lock()
             .iter()
-            .any(|t| t.contains("\"unsubscribe\""))
+            .any(|t| t.contains("\"unsubscribe\"") && t.contains("\"sids\""))
         {
             break;
         }
@@ -1926,7 +2444,7 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
             .received_texts
             .lock()
             .iter()
-            .any(|t| t.contains("\"unsubscribe\""))
+            .any(|t| t.contains("\"unsubscribe\"") && t.contains("\"sids\""))
     );
 
     assert!(
@@ -1971,35 +2489,42 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
     let (raw_tx, raw_rx) = data_stream_channel::<WsMessage>(16);
     let (ob_prod, mut ob_local_stream) = data_stream_channel::<Vec<PredictionOrderBookUpdate>>(16);
     let tracker = ChannelRefTracker::default();
+    let signer_slot = Arc::new(Mutex::new(Some((
+        1u64,
+        Arc::new(KalshiSigner::from_raw("k", &pem).unwrap()),
+    ))));
+    let signer_slot_ref = Arc::clone(&signer_slot);
     let sink = WsStreamSink::OrderBook {
         target_ticker: SmolStr::new_static("MKT-W1"),
         target_side: KalshiLegSide::Yes,
         book: KalshiReciprocalBook::new(),
+        active_sid: None,
+        needs_replace_emit: false,
         producer: ob_prod,
     };
     let bridge_handle = tokio::spawn(async move {
-        drive_ws_bridge(raw_rx, sink, None).await;
+        drive_ws_bridge(raw_rx, sink, None, Some(&signer_slot_ref)).await;
     });
 
     let _ = raw_tx.try_push(WsMessage::Binary(Bytes::from_static(b"bin")));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static("bad-json")));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static("bad-json")));
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"ticker","msg":{"market_ticker":"MKT-W1"}}"#,
     )));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"orderbook_snapshot","sid":2,"seq":1,"msg":{"market_ticker":"OTHER","yes_dollars_fp":[],"no_dollars_fp":[]}}"#,
     )));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"orderbook_snapshot","sid":2,"seq":1,"msg":{"market_ticker":"MKT-W1","yes_dollars_fp":[["0.5800","100.00"]],"no_dollars_fp":[["0.4000","50.00"]],"ts":1700000003}}"#,
     )));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"orderbook_delta","sid":2,"seq":2,"msg":{"market_ticker":"MKT-W1","price_dollars":"0.5800","delta_fp":"-25.00","side":"yes","ts":1700000004}}"#,
     )));
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"orderbook_delta","sid":2,"seq":4,"msg":{"market_ticker":"MKT-W1","price_dollars":"0.5800","delta_fp":"10.00","side":"yes","ts":1700000006}}"#,
     )));
     raw_tx.mark_gap();
-    let _ = raw_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = raw_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"error","id":1,"msg":{"code":401,"msg":"Unauthorized"}}"#,
     )));
 
@@ -2022,6 +2547,48 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
         )
     )));
     let _ = bridge_handle.await;
+    assert!(signer_slot.lock().is_none());
+
+    let (bp_prod, mut bp_rx) = data_stream_channel::<Vec<PredictionOrderBookUpdate>>(1);
+    let mut bp_sink = WsStreamSink::OrderBook {
+        target_ticker: SmolStr::new_static("MKT-BP"),
+        target_side: KalshiLegSide::Yes,
+        book: KalshiReciprocalBook::new(),
+        active_sid: None,
+        needs_replace_emit: false,
+        producer: bp_prod,
+    };
+    let _ = bp_sink.handle_text(
+        r#"{"type":"orderbook_snapshot","sid":5,"seq":1,"msg":{"market_ticker":"MKT-BP","yes_dollars_fp":[["0.5000","10.00"]],"no_dollars_fp":[]}}"#,
+        None,
+    );
+    let _ = bp_sink.handle_text(
+        r#"{"type":"orderbook_delta","sid":5,"seq":2,"msg":{"market_ticker":"MKT-BP","price_dollars":"0.5000","delta_fp":"5.00","side":"yes"}}"#,
+        None,
+    );
+    assert_eq!(bp_rx.recv().await, Some(StreamEvent::GapDetected));
+    let _ = bp_rx.recv().await;
+    let _ = bp_sink.handle_text(
+        r#"{"type":"orderbook_delta","sid":5,"seq":3,"msg":{"market_ticker":"MKT-BP","price_dollars":"0.5000","delta_fp":"2.00","side":"yes"}}"#,
+        None,
+    );
+    assert!(matches!(
+        bp_rx.recv().await,
+        Some(StreamEvent::Item(items))
+            if matches!(
+                items.as_slice(),
+                [PredictionOrderBookUpdate::Replace { bids, .. }]
+                    if bids[0].quantity == dec("17.00")
+            )
+    ));
+    drop(bp_rx);
+    assert!(matches!(
+        bp_sink.handle_text(
+            r#"{"type":"orderbook_delta","sid":5,"seq":4,"msg":{"market_ticker":"MKT-BP","price_dollars":"0.5000","delta_fp":"1.00","side":"yes"}}"#,
+            None,
+        ),
+        FrameAction::ConsumerClosed
+    ));
 
     let (t_tx, t_rx) = data_stream_channel::<WsMessage>(8);
     let (tr_prod, mut tr_local_stream) = data_stream_channel(8);
@@ -2032,17 +2599,17 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
         producer: tr_prod,
     };
     let tr_handle = tokio::spawn(async move {
-        drive_ws_bridge(t_rx, tr_sink, None).await;
+        drive_ws_bridge(t_rx, tr_sink, None, None).await;
     });
     t_tx.set_state(StreamState::Live);
     t_tx.mark_gap();
-    let _ = t_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = t_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"ticker","msg":{"market_ticker":"MKT-W1"}}"#,
     )));
-    let _ = t_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = t_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"trade","sid":3,"msg":{"trade_id":"tr-ws-1","market_ticker":"OTHER"}}"#,
     )));
-    let _ = t_tx.try_push(WsMessage::Text(SmolStr::new_static(
+    let _ = t_tx.try_push(WsMessage::Text(Utf8Bytes::from_static(
         r#"{"type":"trade","sid":3,"msg":{"trade_id":"tr-ws-1","market_ticker":"MKT-W1","yes_price_dollars":"0.5900","no_price_dollars":"0.4100","count_fp":"15.00","taker_side":"no","ts":1700000005}}"#,
     )));
     drop(t_tx);
@@ -2060,24 +2627,36 @@ async fn ws_streams_dynamic_reconnect_signing_and_gap_resync() {
     assert_eq!(trade.side, TradeSide::Buy);
     let _ = tr_handle.await;
 
-    let ep = tracker.acquire("ticker", &[SmolStr::new_static("A")]);
-    assert_eq!(
-        tracker.release(ep, "ticker", &[SmolStr::new_static("A")]),
-        vec![SmolStr::new_static("A")]
-    );
-    let ep2 = tracker.acquire("ticker", &[SmolStr::new_static("A")]);
+    let (ep, newly) = tracker.acquire("ticker", &[SmolStr::new_static("A")]);
+    assert_eq!(newly, vec![SmolStr::new_static("A")]);
+    tracker.record_pending_subscribe(10, "ticker", vec![SmolStr::new_static("A")]);
+    tracker.record_subscribed(Some(10), "ticker", 77);
+    assert_eq!(tracker.sid_for("ticker", "A"), Some(77));
+    let (sids, tickers_out) = tracker.release(ep, "ticker", &[SmolStr::new_static("A")]);
+    assert_eq!(sids, vec![77]);
+    assert_eq!(tickers_out, vec![SmolStr::new_static("A")]);
+    let (ep2, _) = tracker.acquire("ticker", &[SmolStr::new_static("A")]);
     tracker.clear();
-    assert!(
-        tracker
-            .release(ep2, "ticker", &[SmolStr::new_static("A")])
-            .is_empty()
-    );
+    let (sids2, tickers2) = tracker.release(ep2, "ticker", &[SmolStr::new_static("A")]);
+    assert!(sids2.is_empty());
+    assert!(tickers2.is_empty());
     let _ = encode_subscribe(1, "ticker", &[SmolStr::new_static("A")]);
-    let _ = encode_unsubscribe(2, "ticker", &[SmolStr::new_static("A")]);
+    let unsub_msg = encode_unsubscribe_sids(2, &[77]);
+    assert_eq!(
+        unsub_msg,
+        WsMessage::Text(Utf8Bytes::from_static(
+            r#"{"id":2,"cmd":"unsubscribe","params":{"sids":[77]}}"#
+        ))
+    );
 
     let signer = Arc::new(KalshiSigner::from_raw("k", &pem).unwrap());
     assert!(build_ws_headers(Arc::clone(&signer), "not-a-url").is_err());
-    assert!(build_ws_headers(signer, "ws://127.0.0.1:8080").is_ok());
+    let root_headers = build_ws_headers(signer, "ws://127.0.0.1:8080").unwrap();
+    let WsConnectHeaders::Dynamic(factory) = root_headers else {
+        panic!("expected dynamic ws headers");
+    };
+    let signed_root = factory().unwrap();
+    verify_request_signature(&kp, &signed_root, "GET", "/");
 
     ctx.ws_pool.close_all();
 }
@@ -2229,7 +2808,7 @@ fn gate2_probe_reciprocal_book_crossing_boundaries_and_overflow() {
             new_quantity: Decimal::ZERO,
         }
     );
-    assert!(!book.yes_bids().contains_key(&dec("0.33")));
+    assert!(book.bid_quantity(KalshiLegSide::Yes, dec("0.33")).is_none());
     assert_eq!(
         book.apply_delta(Some(13), KalshiLegSide::Yes, dec("-0.01"), Decimal::ONE),
         DeltaApplyOutcome::Stale
@@ -2252,7 +2831,7 @@ fn gate2_probe_reciprocal_book_crossing_boundaries_and_overflow() {
         no_price_dollars: None,
         taker_side: Some(SmolStr::new_static("yes")),
         created_time: None,
-        ts: Some(WireTimestamp::Int(1_700_000_000)),
+        ts: Some(WireTimestamp::from_i64(1_700_000_000)),
     };
     let overflow_res = decode_trade_for_leg(
         &trade_overflow,
@@ -2272,7 +2851,7 @@ fn gate2_probe_reciprocal_book_crossing_boundaries_and_overflow() {
         no_price_dollars: None,
         taker_side: Some(SmolStr::new_static("yes")),
         created_time: None,
-        ts: Some(WireTimestamp::Int(1_700_000_000)),
+        ts: Some(WireTimestamp::from_i64(1_700_000_000)),
     };
     let clamped_trade = decode_trade_for_leg(
         &trade_overflow_exact,
@@ -2292,17 +2871,35 @@ fn gate2_probe_ticker_wide_spread_and_trade_leg_conversions() {
     .unwrap();
     assert_eq!(market_wide.yes_probability(), Some(dec("0.7200")));
 
+    let market_unquoted: KalshiMarketDto = serde_json::from_str(
+        r#"{"ticker":"M1","yes_bid_dollars":"0.0000","yes_ask_dollars":"0.0000","last_price_dollars":"1.0000"}"#,
+    )
+    .unwrap();
+    assert_eq!(market_unquoted.yes_probability(), Some(Decimal::ONE));
+
     let ws_wide = WsTickerMsg {
-        market_ticker: SmolStr::new_static("M1"),
+        market_ticker: Cow::Borrowed("M1"),
         price: None,
-        price_dollars: Some(SmolStr::new_static("0.7200")),
+        price_dollars: Some(Cow::Borrowed("0.7200")),
         yes_bid: None,
-        yes_bid_dollars: Some(SmolStr::new_static("0.0000")),
+        yes_bid_dollars: Some(Cow::Borrowed("0.0000")),
         yes_ask: None,
-        yes_ask_dollars: Some(SmolStr::new_static("1.0000")),
+        yes_ask_dollars: Some(Cow::Borrowed("1.0000")),
         ts: None,
     };
     assert_eq!(ws_wide.yes_probability(), Some(dec("0.7200")));
+
+    let ws_unquoted = WsTickerMsg {
+        market_ticker: Cow::Borrowed("M1"),
+        price: None,
+        price_dollars: Some(Cow::Borrowed("0.8800")),
+        yes_bid: None,
+        yes_bid_dollars: Some(Cow::Borrowed("0.0000")),
+        yes_ask: None,
+        yes_ask_dollars: Some(Cow::Borrowed("0.0000")),
+        ts: None,
+    };
+    assert_eq!(ws_unquoted.yes_probability(), Some(dec("0.8800")));
 
     let yes_only_trade = KalshiTradeDto {
         trade_id: Some(SmolStr::new_static("t-y")),
@@ -2316,7 +2913,7 @@ fn gate2_probe_ticker_wide_spread_and_trade_leg_conversions() {
         no_price_dollars: None,
         taker_side: Some(SmolStr::new_static("YES")),
         created_time: None,
-        ts: Some(WireTimestamp::Int(1_700_000_000)),
+        ts: Some(WireTimestamp::from_i64(1_700_000_000)),
     };
     let y_tr = decode_trade_for_leg(
         &yes_only_trade,
@@ -2334,4 +2931,256 @@ fn gate2_probe_ticker_wide_spread_and_trade_leg_conversions() {
     .unwrap();
     assert_eq!(n_tr.price, Decimal::ZERO);
     assert_eq!(n_tr.side, TradeSide::Sell);
+}
+
+#[tokio::test]
+async fn ws_multi_ticker_series_auth_close_and_backpressure_paths() {
+    let filter_unknown = make_frame_filter("custom", &[SmolStr::new_static("M1")]);
+    assert!(!filter_unknown(&WsMessage::Ping(Bytes::new())));
+    assert!(filter_unknown(&WsMessage::Text(Utf8Bytes::from_static(
+        r#"{"type":"custom","msg":{"market_ticker":"M1"}}"#
+    ))));
+
+    let tracker = ChannelRefTracker::default();
+    let (_, _) = tracker.acquire("ticker", &[SmolStr::new_static("M1")]);
+    let (_, _) = tracker.acquire("trade", &[SmolStr::new_static("M1")]);
+    for i in 1..=270u64 {
+        tracker.record_pending_subscribe(i, "ticker", vec![SmolStr::new_static("M1")]);
+    }
+    tracker.record_subscribed(None, "ticker", 501);
+    tracker.record_subscribed(None, "trade", 502);
+    tracker.record_subscribed(None, "unknown", 503);
+    assert_eq!(tracker.sid_for("ticker", "M1"), Some(501));
+    assert_eq!(tracker.sid_for("trade", "M1"), Some(502));
+
+    let (_kp, _b64, pem) = generate_rsa_2048_pkcs8_pem();
+    let signer = KalshiSigner::from_raw("test-key", &pem).unwrap();
+    let signer_slot = Arc::new(Mutex::new(Some((0u64, Arc::new(signer)))));
+
+    let (tx_ser, rx_ser) = data_stream_channel(1);
+    let mut legs_by_ticker = AHashMap::new();
+    legs_by_ticker.insert(SmolStr::new_static("M1"), vec![0usize]);
+    let mut ser_sink = WsStreamSink::Series {
+        legs: vec![(leg_ref("E1", "M1", "yes"), KalshiLegSide::Yes)],
+        legs_by_ticker,
+        producer: tx_ser,
+    };
+    assert_eq!(
+        ser_sink.handle_text(r#"{"type":"ticker"}"#, None),
+        FrameAction::Continue
+    );
+    assert_eq!(
+        ser_sink.handle_text(r#"{"type":"trade","msg":{}}"#, None),
+        FrameAction::Continue
+    );
+    assert_eq!(
+        ser_sink.handle_text(r#"{"type":"ticker","msg":"bad"}"#, None),
+        FrameAction::Continue
+    );
+    assert_eq!(
+        ser_sink.handle_text(
+            r#"{"type":"ticker","msg":{"market_ticker":"OTHER","price_dollars":"0.5"}}"#,
+            None
+        ),
+        FrameAction::Continue
+    );
+    assert_eq!(
+        ser_sink.handle_text(r#"{"type":"ticker","msg":{"market_ticker":"M1"}}"#, None),
+        FrameAction::Continue
+    );
+    drop(rx_ser);
+    assert_eq!(
+        ser_sink.handle_text(
+            r#"{"type":"ticker","msg":{"market_ticker":"M1","price_dollars":"0.55","ts":1700000000}}"#,
+            None
+        ),
+        FrameAction::ConsumerClosed
+    );
+
+    let (tx_ob_bp, mut rx_ob_bp) = data_stream_channel(1);
+    let mut ob_sink = WsStreamSink::OrderBook {
+        target_ticker: SmolStr::new_static("M1"),
+        target_side: KalshiLegSide::Yes,
+        book: KalshiReciprocalBook::new(),
+        active_sid: None,
+        needs_replace_emit: false,
+        producer: tx_ob_bp,
+    };
+    assert_eq!(
+        ob_sink.handle_text(r#"{"type":"orderbook_snapshot","msg":"bad"}"#, None),
+        FrameAction::Continue
+    );
+    assert_eq!(
+        ob_sink.handle_text(r#"{"type":"orderbook_delta","msg":"bad"}"#, None),
+        FrameAction::Continue
+    );
+    assert_eq!(
+        ob_sink.handle_text(
+            r#"{"type":"orderbook_delta","msg":{"market_ticker":"OTHER","price_dollars":"0.5","delta_fp":"1","side":"yes"}}"#,
+            None
+        ),
+        FrameAction::Continue
+    );
+    let snap = r#"{"type":"orderbook_snapshot","sid":7,"seq":1,"msg":{"market_ticker":"M1","yes_dollars_fp":[["0.50","5"]],"no_dollars_fp":[]}}"#;
+    assert_eq!(ob_sink.handle_text(snap, None), FrameAction::Continue);
+    assert_eq!(ob_sink.handle_text(snap, None), FrameAction::Continue);
+    assert_eq!(
+        ob_sink.handle_text(
+            r#"{"type":"orderbook_delta","sid":7,"seq":1,"msg":{"market_ticker":"M1","price_dollars":"0.50","delta_fp":"1","side":"yes"}}"#,
+            None
+        ),
+        FrameAction::Continue
+    );
+    let _ = rx_ob_bp.recv().await;
+    drop(rx_ob_bp);
+    assert_eq!(ob_sink.handle_text(snap, None), FrameAction::ConsumerClosed);
+
+    let (tx_tr, rx_tr) = data_stream_channel(1);
+    let mut tr_sink = WsStreamSink::Trades {
+        target_ticker: SmolStr::new_static("M1"),
+        side: KalshiLegSide::Yes,
+        leg: leg_ref("E1", "M1", "yes"),
+        producer: tx_tr,
+    };
+    assert_eq!(
+        tr_sink.handle_text(r#"{"type":"trade","msg":"bad"}"#, None),
+        FrameAction::Continue
+    );
+    drop(rx_tr);
+    assert_eq!(
+        tr_sink.handle_text(
+            r#"{"type":"trade","msg":{"market_ticker":"M1","yes_price_dollars":"0.50","count_fp":"1","taker_side":"yes","ts":1700000000}}"#,
+            None
+        ),
+        FrameAction::ConsumerClosed
+    );
+
+    let (raw_tx_closed, raw_rx_closed) = data_stream_channel::<WsMessage>(4);
+    let (ser_tx_closed, mut ser_rx_closed) = data_stream_channel(4);
+    let mut lbt_c = AHashMap::new();
+    lbt_c.insert(SmolStr::new_static("M1"), vec![0usize]);
+    raw_tx_closed.close(StreamCloseReason::Authentication);
+    drive_ws_bridge(
+        raw_rx_closed,
+        WsStreamSink::Series {
+            legs: vec![(leg_ref("E1", "M1", "yes"), KalshiLegSide::Yes)],
+            legs_by_ticker: lbt_c,
+            producer: ser_tx_closed,
+        },
+        None,
+        None,
+    )
+    .await;
+    let ev_closed = ser_rx_closed.recv().await.unwrap();
+    assert_eq!(
+        ev_closed,
+        StreamEvent::Status(StreamState::Closed(StreamCloseReason::Authentication))
+    );
+
+    let ws_state = Arc::new(WsServerState {
+        connections: AtomicU32::new(0),
+        handshake_headers: Mutex::new(Vec::new()),
+        received_texts: Mutex::new(Vec::new()),
+        scripts_per_conn: vec![vec![
+            r#"{"type":"subscribed","id":1,"msg":{"channel":"ticker","sid":901}}"#.to_owned(),
+            r#"{"type":"ticker","sid":901,"msg":{"market_ticker":"M-MULTI-1","price_dollars":"0.61","ts":1700000010}}"#.to_owned(),
+            r#"{"type":"ticker","sid":901,"msg":{"market_ticker":"M-MULTI-2","price_dollars":"0.40","ts":1700000011}}"#.to_owned(),
+        ]],
+        resubscribe_script: Mutex::new(None),
+        drop_after_script: 0,
+    });
+    let ws_addr = spawn_ws_server(Arc::clone(&ws_state)).await;
+    let (ctx, secrets, _tx) = make_ctx(ReconnectPolicy::default());
+    store_kalshi_creds(&secrets, "multi-key", &pem).await;
+    let adapter = KalshiAdapter::with_endpoints(KalshiEndpoints {
+        http: SmolStr::new_static("http://127.0.0.1:1/trade-api/v2"),
+        ws: SmolStr::new(format!("ws://{ws_addr}/trade-api/ws/v2")),
+    });
+
+    let mut multi_stream = adapter
+        .subscribe_prediction_series(
+            &ctx,
+            event_ref("E-MULTI"),
+            vec![
+                leg_ref("E-MULTI", "M-MULTI-1", "yes"),
+                leg_ref("E-MULTI", "M-MULTI-2", "no"),
+            ],
+        )
+        .await
+        .unwrap();
+    let mut got_m1 = false;
+    let mut got_m2 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !(got_m1 && got_m2) {
+        if let Ok(Some(StreamEvent::Item(batch))) =
+            tokio::time::timeout(Duration::from_millis(250), multi_stream.recv()).await
+        {
+            for upd in batch {
+                if upd.leg.market.market_id.as_str() == "M-MULTI-1" {
+                    assert_eq!(upd.points[0].probability, dec("0.61"));
+                    got_m1 = true;
+                }
+                if upd.leg.market.market_id.as_str() == "M-MULTI-2" {
+                    assert_eq!(upd.points[0].probability, dec("0.60"));
+                    got_m2 = true;
+                }
+            }
+        }
+    }
+    assert!(got_m1 && got_m2);
+    drop(multi_stream);
+
+    let ws_state_auth = Arc::new(WsServerState {
+        connections: AtomicU32::new(0),
+        handshake_headers: Mutex::new(Vec::new()),
+        received_texts: Mutex::new(Vec::new()),
+        scripts_per_conn: vec![vec![]],
+        resubscribe_script: Mutex::new(None),
+        drop_after_script: 0,
+    });
+    let ws_auth_addr = spawn_ws_server(Arc::clone(&ws_state_auth)).await;
+    let session = ctx
+        .ws_pool
+        .get_or_connect(
+            market_runtime::ws_pool::WsConnKey {
+                venue: VenueId::Kalshi,
+                scope: SmolStr::new_static(KALSHI_PREDICT),
+                url: SmolStr::new(format!("ws://{ws_auth_addr}/trade-api/ws/v2")),
+            },
+            KALSHI_ROUTE_KEY,
+            HeaderMap::new(),
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (raw_tx_auth, raw_rx_auth) = data_stream_channel::<WsMessage>(4);
+    let (ob_tx_auth, mut ob_rx_auth) = data_stream_channel(4);
+    let _ = raw_tx_auth.try_push(WsMessage::Text(Utf8Bytes::from_static(
+        r#"{"type":"error","msg":{"code":401,"msg":"unauthorized"}}"#,
+    )));
+    drive_ws_bridge(
+        raw_rx_auth,
+        WsStreamSink::OrderBook {
+            target_ticker: SmolStr::new_static("M1"),
+            target_side: KalshiLegSide::Yes,
+            book: KalshiReciprocalBook::new(),
+            active_sid: None,
+            needs_replace_emit: false,
+            producer: ob_tx_auth,
+        },
+        Some((session.as_ref(), &tracker)),
+        Some(&signer_slot),
+    )
+    .await;
+    assert!(signer_slot.lock().is_none());
+    assert!(session.is_closed());
+    let auth_ev = ob_rx_auth.recv().await.unwrap();
+    assert_eq!(
+        auth_ev,
+        StreamEvent::Status(StreamState::Closed(StreamCloseReason::Authentication))
+    );
+
+    ctx.ws_pool.close_all();
+    ctx.transport.lifecycle().cancel();
 }

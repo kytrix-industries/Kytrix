@@ -7,7 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use i18n::{catalog::I18n, locale::Locale, translate::Translate};
+use i18n::{
+    catalog::{I18n, StaticEntry},
+    locale::Locale,
+    template::StaticTemplate,
+    translate::Translate,
+};
 use market_model::{
     instrument::{InstrumentSelection, ListingKey},
     venue::{CapabilityId, VenueId, VenueRoute},
@@ -45,9 +50,31 @@ use widget::{
     services::WidgetHost,
 };
 
+const TEST_ENTRIES: &[StaticEntry] = &[
+    StaticEntry {
+        key: "widget.empty.hint",
+        template: StaticTemplate::Static("Pick"),
+    },
+    StaticEntry {
+        key: "widget.empty.title",
+        template: StaticTemplate::Static("Empty"),
+    },
+    StaticEntry {
+        key: "widget.mock.candle",
+        template: StaticTemplate::Static("Candlestick"),
+    },
+    StaticEntry {
+        key: "widget.tab.new",
+        template: StaticTemplate::Static("New"),
+    },
+    StaticEntry {
+        key: "window.pane.select_widget",
+        template: StaticTemplate::Static("Select"),
+    },
+];
+
 fn test_translate() -> Translate {
-    let yaml = "widget:\n  empty:\n    title: Empty\n    hint: Pick\n  tab:\n    new: New\n  mock:\n    candle: Candlestick\nwindow:\n  pane:\n    select_widget: Select\n";
-    let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
+    let i18n = I18n::from_static(TEST_ENTRIES, TEST_ENTRIES);
     Translate::new(Arc::new(i18n), Locale::En)
 }
 

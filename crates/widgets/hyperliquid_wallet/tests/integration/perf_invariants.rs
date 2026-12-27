@@ -5,7 +5,6 @@ use market_model::{
     hyperliquid::{HyperliquidFillDirection, HyperliquidUserFill, HyperliquidWalletUpdate},
     market::TradeSide,
 };
-use smol_str::format_smolstr;
 use ui::{
     event::{InputKind, Modifiers},
     math::{LogicalPoint, px},
@@ -27,7 +26,7 @@ use widget_hyperliquid_wallet::{
 use crate::fixtures::{
     DEFAULT_NOW_MS, addr, btc_perp, dec, eth_perp, find_chart_box_by_title, hype_spot,
     make_test_audio_hub, make_wallet_harness, push_fast_prices, seed_10_wallets, seed_rich_wallet,
-    setup_hl_hub, ts, wait_until_wallets_loaded, widget_ref, xyz_sol_perp,
+    setup_hl_hub, ts, tx_hash, wait_until_wallets_loaded, widget_ref, xyz_sol_perp,
 };
 
 fn build_10_wallet_harness(
@@ -536,7 +535,7 @@ fn hl_live_feed_500_append_bounded_memory_zero_node_churn() {
                 listing: btc_perp(),
                 tid,
                 oid: tid,
-                hash: format_smolstr!("0x{:064x}", tid),
+                hash: Some(tx_hash(tid)),
                 timestamp: ts(DEFAULT_NOW_MS + tid as i64 * 10),
                 side: TradeSide::Buy,
                 quantity: dec(1.0),

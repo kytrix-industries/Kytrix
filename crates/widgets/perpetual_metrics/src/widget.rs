@@ -4,7 +4,7 @@ use market_model::{
     instrument::InstrumentSelection,
     market::StatisticsTimeFrame,
     ports::{CatalogReader, MarketDataSource},
-    venue::{VenueId, VenueMask, VenueRoute, venues_supporting},
+    venue::{VenueId, VenueMask, VenueRoute, venues_supporting_mask},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -1116,8 +1116,8 @@ impl<M: PerpetualMetric> InstrumentTabBehavior for PerpetualMetricsBody<M> {
         if !capability.accepts_venue(selection.listing.route.venue) {
             return false;
         }
-        if !venues_supporting(capability.required_capability)
-            .contains(&selection.listing.route.venue)
+        if !venues_supporting_mask(capability.required_capability)
+            .contains(selection.listing.route.venue)
         {
             return false;
         }

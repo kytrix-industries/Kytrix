@@ -1,3 +1,4 @@
+use proptest::prelude::*;
 use url::Url;
 
 use crate::endpoints::{CLIENT_ID, KytrixEndpoints, SCOPE};
@@ -88,6 +89,22 @@ fn development_endpoints_use_localhost_defaults_and_honor_overrides() {
         Some("not-a-url"),
     );
     assert_eq!(fallback, dev);
+
+    let non_base = KytrixEndpoints::development_with_overrides(
+        Some("data:text/plain,hello"),
+        Some("mailto:user@example.com"),
+        Some("http://localhost:8080/ws"),
+        Some("ftp://static.example.com"),
+    );
+    assert_eq!(non_base, dev);
+    assert_eq!(
+        non_base.oauth_token_url().as_str(),
+        "http://localhost:8080/oauth/token"
+    );
+    assert_eq!(
+        non_base.market_calendar_url().as_str(),
+        "http://localhost:8080/calendar/v1/calendar.json"
+    );
 }
 
 #[test]
@@ -128,11 +145,63 @@ fn authorize_url_omits_legacy_resource_param_and_includes_oauth_fields() {
 }
 
 #[test]
-fn ws_dpop_htu_maps_schemes_and_strips_query_and_fragment() {
+fn ws_dpop_htu_maps_schemes_and_strips_userinfo_query_and_fragment() {
     let mut ep = KytrixEndpoints::for_environment(false);
-    ep.ws_url = Url::parse("ws://127.0.0.1:9000/ws?foo=bar#frag").expect("ws url");
+    ep.ws_url = Url::parse("ws://user:secret@127.0.0.1:9000/ws?foo=bar#frag").expect("ws url");
     assert_eq!(ep.ws_dpop_htu().as_str(), "http://127.0.0.1:9000/ws");
+
+    ep.ws_url = Url::parse("wss://tok@api.kytrix.xyz/ws?x=1#y").expect("wss url");
+    assert_eq!(ep.ws_dpop_htu().as_str(), "https://api.kytrix.xyz/ws");
 
     ep.ws_url = Url::parse("https://api.kytrix.xyz/ws?foo=bar").expect("https url");
     assert_eq!(ep.ws_dpop_htu().as_str(), "https://api.kytrix.xyz/ws");
+}
+
+proptest! {
+    #[test]
+    fn proptest_dev_override_never_panics_on_join(
+        acc in ".*",
+        api in ".*",
+        ws in ".*",
+        stat in ".*",
+    ) {
+        let ep = KytrixEndpoints::development_with_overrides(
+            Some(acc.as_str()),
+            Some(api.as_str()),
+            Some(ws.as_str()),
+            Some(stat.as_str()),
+        );
+        let _ = ep.oauth_token_url();
+        let _ = ep.oauth_revoke_url();
+        let _ = ep.dashboard_handoff_url();
+        let _ = ep.dashboard_url_with_code("abc");
+        let _ = ep.authorize_url("http://127.0.0.1:1/oauth/callback", "s", "c", "j");
+        let _ = ep.market_calendar_url();
+        let htu = ep.ws_dpop_htu();
+        prop_assert!(!htu.contains('?'));
+        prop_assert!(!htu.contains('#'));
+    }
+
+    #[test]
+    fn proptest_ws_dpop_htu_canonicalization(
+        scheme in prop_oneof![Just("ws"), Just("wss")],
+        userinfo in prop_oneof![Just(""), Just("u@"), Just("u:p@")],
+        host in "[a-z][a-z0-9]{0,8}\\.example",
+        port in prop_oneof![Just(""), Just(":8443"), Just(":9000")],
+        path in "/[a-z0-9/_-]{1,16}",
+        query in prop_oneof![Just(""), Just("?a=1&b=2")],
+        frag in prop_oneof![Just(""), Just("#section")],
+    ) {
+        let raw = format!("{scheme}://{userinfo}{host}{port}{path}{query}{frag}");
+        let mut ep = KytrixEndpoints::for_environment(false);
+        ep.ws_url = Url::parse(&raw).unwrap();
+        let htu = ep.ws_dpop_htu();
+        let parsed = Url::parse(htu.as_str()).unwrap();
+        let expected_scheme = if scheme == "ws" { "http" } else { "https" };
+        prop_assert_eq!(parsed.scheme(), expected_scheme);
+        prop_assert_eq!(parsed.username(), "");
+        prop_assert_eq!(parsed.password(), None);
+        prop_assert_eq!(parsed.query(), None);
+        prop_assert_eq!(parsed.fragment(), None);
+    }
 }

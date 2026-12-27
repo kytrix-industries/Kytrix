@@ -44,8 +44,7 @@ use kytrix_model::{
 use market_model::{
     error::VenueLoadState,
     instrument::{
-        Instrument, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
-        QuantityKind,
+        Instrument, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey, QuantityKind,
     },
     market::{Candle, OrderBookLevel, OrderBookSnapshot},
     memory::InMemoryMarketHub,
@@ -193,18 +192,16 @@ fn make_listing(
             disambiguator: None,
         }
     };
-    ListingInfo {
-        key: instrument.listing_key(route.clone()),
+    ListingInfo::new(
+        instrument.listing_key(route.clone()),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(native_symbol),
-        price_tick: dec("0.10"),
-        qty_step: dec("0.001"),
-        contract_size: perp.then(|| dec("1")),
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: if perp { perp_caps() } else { spot_caps() },
-    }
+        SmolStr::new(native_symbol),
+        dec("0.10"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        if perp { perp_caps() } else { spot_caps() },
+    )
+    .with_contract_size(perp.then(|| dec("1")))
 }
 
 fn build_candles() -> Vec<Candle> {
@@ -686,6 +683,7 @@ fn main() {
         ReleasePlatformAsset {
             url: Url::parse("https://releases.kytrix.xyz/kytrix-0.1.0.exe").expect("url"),
             format: ReleaseFormat::Nsis,
+            sha256: None,
         },
     );
     let mut notes = BTreeMap::new();

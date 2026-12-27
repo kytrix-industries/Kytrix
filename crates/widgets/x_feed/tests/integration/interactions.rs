@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use data_core::download::LocalTranslationStatus;
+use data_core::translation::LocalTranslationStatus;
 use i18n::locale::Locale;
 use kytrix_model::{
     domains::{XPostContent, XPostsBatch, XSelectionStatus, XTextSegment},

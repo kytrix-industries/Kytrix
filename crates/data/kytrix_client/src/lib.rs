@@ -2,6 +2,7 @@ pub mod auth;
 pub mod avatar;
 pub mod endpoints;
 pub mod media;
+pub(crate) mod media_cache;
 pub mod publish;
 pub mod wire;
 pub mod ws;

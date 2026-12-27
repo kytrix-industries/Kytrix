@@ -19,9 +19,9 @@ use data_core::{
     decimal::parse_decimal,
     download::{
         BoxFuture, DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadStatus,
-        DownloadTask, LocalTranslator, ReleaseFetchError, ReleaseFetcher, ReleaseFormat,
-        ReleaseManifest,
+        DownloadTask, ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest,
     },
+    translation::LocalTranslator,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
@@ -44,7 +44,7 @@ use kytrix_model::{
 };
 use market_model::{
     error::{MarketError, VenueLoadState},
-    instrument::{Instrument, InstrumentKind, ListingInfo, ListingStatus, QuantityKind},
+    instrument::{Instrument, InstrumentKind, ListingInfo, QuantityKind},
     memory::InMemoryMarketHub,
     ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     venue::{CapabilityId, CapabilitySet, VenueId, VenueRoute},
@@ -119,7 +119,7 @@ impl FakeDownloadManager {
         if let Some(t) = guard.iter_mut().find(|t| t.id == id) {
             t.downloaded_bytes = downloaded;
             t.total_bytes = Some(total);
-            t.mb_per_second = speed;
+            t.bytes_per_second = (f64::from(speed.max(0.0)) * 1_048_576.0).round() as u64;
             t.status = DownloadStatus::Downloading;
         }
         drop(guard);
@@ -150,7 +150,7 @@ impl DownloadManager for FakeDownloadManager {
             status: DownloadStatus::Downloading,
             downloaded_bytes: 0,
             total_bytes: Some(1_000_000),
-            mb_per_second: 12.5,
+            bytes_per_second: (12.5 * 1_048_576.0) as u64,
         });
         drop(guard);
         self.publish();
@@ -161,7 +161,7 @@ impl DownloadManager for FakeDownloadManager {
         let mut guard = self.tasks.lock();
         if let Some(t) = guard.iter_mut().find(|t| t.id == id) {
             t.status = DownloadStatus::Paused;
-            t.mb_per_second = 0.0;
+            t.bytes_per_second = 0;
         }
         drop(guard);
         self.publish();
@@ -172,7 +172,7 @@ impl DownloadManager for FakeDownloadManager {
         let mut guard = self.tasks.lock();
         if let Some(t) = guard.iter_mut().find(|t| t.id == id) {
             t.status = DownloadStatus::Downloading;
-            t.mb_per_second = 14.0;
+            t.bytes_per_second = 14 * 1_048_576;
         }
         drop(guard);
         self.publish();
@@ -989,23 +989,22 @@ pub(crate) fn make_listing(
             disambiguator: None,
         },
     };
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(native_symbol),
-        price_tick: parse_decimal("0.01").expect("dec"),
-        qty_step: parse_decimal("0.001").expect("dec"),
-        contract_size: (kind == InstrumentKind::Perpetual)
-            .then(|| parse_decimal("1").expect("dec")),
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: if kind == InstrumentKind::Perpetual {
+        SmolStr::new(native_symbol),
+        parse_decimal("0.01").expect("dec"),
+        parse_decimal("0.001").expect("dec"),
+        QuantityKind::BaseUnits,
+        if kind == InstrumentKind::Perpetual {
             perp_caps()
         } else {
             spot_caps()
         },
-    }
+    )
+    .with_contract_size(
+        (kind == InstrumentKind::Perpetual).then(|| parse_decimal("1").expect("dec")),
+    )
 }
 
 pub(crate) fn find_node_by_a11y_label(win: &Window, root: NodeId, label: &str) -> Option<NodeId> {

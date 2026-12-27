@@ -491,18 +491,16 @@ pub(crate) fn binance_perp_listing_with_status(
         quote: SmolStr::new(quote),
         settle: SmolStr::new(quote),
     };
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: dec(price_tick),
-        qty_step: dec(qty_step),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: PERP_CAPS,
-    }
+        SmolStr::new(symbol),
+        dec(price_tick),
+        dec(qty_step),
+        QuantityKind::BaseUnits,
+        PERP_CAPS,
+    )
+    .with_status(status)
 }
 
 pub(crate) fn okx_linear_swap_listing(
@@ -539,18 +537,17 @@ pub(crate) fn okx_linear_swap_listing_with_status(
         quote: SmolStr::new(quote),
         settle: SmolStr::new(quote),
     };
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status,
-        description: None,
-        native_symbol: SmolStr::new(inst_id),
-        price_tick: dec(price_tick),
-        qty_step: dec(qty_step),
-        contract_size: Some(dec(ct_val)),
-        quantity_kind: QuantityKind::Contracts,
-        capabilities: PERP_CAPS,
-    }
+        SmolStr::new(inst_id),
+        dec(price_tick),
+        dec(qty_step),
+        QuantityKind::Contracts,
+        PERP_CAPS,
+    )
+    .with_status(status)
+    .with_contract_size(Some(dec(ct_val)))
 }
 
 pub(crate) fn okx_inverse_swap_listing(
@@ -567,18 +564,16 @@ pub(crate) fn okx_inverse_swap_listing(
         quote: SmolStr::new(quote),
         settle: SmolStr::new(base),
     };
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(inst_id),
-        price_tick: dec(price_tick),
-        qty_step: dec(qty_step),
-        contract_size: Some(dec(ct_val)),
-        quantity_kind: QuantityKind::Contracts,
-        capabilities: PERP_CAPS,
-    }
+        SmolStr::new(inst_id),
+        dec(price_tick),
+        dec(qty_step),
+        QuantityKind::Contracts,
+        PERP_CAPS,
+    )
+    .with_contract_size(Some(dec(ct_val)))
 }
 
 pub(crate) fn binance_spot_listing(symbol: &str, base: &str, quote: &str) -> ListingInfo {
@@ -588,18 +583,15 @@ pub(crate) fn binance_spot_listing(symbol: &str, base: &str, quote: &str) -> Lis
         quote: SmolStr::new(quote),
         disambiguator: None,
     };
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(symbol),
-        price_tick: dec("0.01"),
-        qty_step: dec("0.001"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: SPOT_CAPS,
-    }
+        SmolStr::new(symbol),
+        dec("0.01"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        SPOT_CAPS,
+    )
 }
 
 pub(crate) fn hyperliquid_perp_listing(coin: &str) -> ListingInfo {
@@ -609,18 +601,15 @@ pub(crate) fn hyperliquid_perp_listing(coin: &str) -> ListingInfo {
         quote: SmolStr::new_static("USDC"),
         settle: SmolStr::new_static("USDC"),
     };
-    ListingInfo {
-        key: instrument.listing_key(route),
+    ListingInfo::new(
+        instrument.listing_key(route),
         instrument,
-        status: ListingStatus::Trading,
-        description: None,
-        native_symbol: SmolStr::new(coin),
-        price_tick: dec("0.01"),
-        qty_step: dec("0.001"),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: SPOT_CAPS,
-    }
+        SmolStr::new(coin),
+        dec("0.01"),
+        dec("0.001"),
+        QuantityKind::BaseUnits,
+        SPOT_CAPS,
+    )
 }
 
 pub(crate) fn make_harness(

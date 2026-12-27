@@ -6,6 +6,7 @@ use std::sync::{
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use data_core::{
+    address::WalletAddress,
     download::BoxFuture,
     stream::{DataStream, StreamProducer, data_stream_channel},
     time::UnixMillis,
@@ -35,8 +36,12 @@ use crate::{
     },
 };
 
+pub struct MarketIndexSubscription {
+    pub codes: AHashSet<SmolStr>,
+    pub producer: StreamProducer<MarketIndexEvent>,
+}
+
 pub struct InMemoryKytrixState {
-    pub portal_url: SmolStr,
     pub etf: Result<Option<CryptoEtfSnapshot>, KytrixError>,
     pub market_indices_catalog: Result<Option<MarketIndicesCatalog>, KytrixError>,
     pub calendar: Result<Option<EconomicCalendarSnapshot>, KytrixError>,
@@ -62,7 +67,7 @@ pub struct InMemoryKytrixState {
     pub calendar_producers: Vec<StreamProducer<EconomicCalendarSnapshot>>,
     pub fear_and_greed_producers: Vec<StreamProducer<FearAndGreedSnapshot>>,
     pub news_producers: Vec<StreamProducer<NewsEvent>>,
-    pub index_producers: Vec<StreamProducer<MarketIndexEvent>>,
+    pub index_producers: Vec<MarketIndexSubscription>,
     pub eth_producers: Vec<StreamProducer<WalletTransfer>>,
     pub sol_producers: Vec<StreamProducer<WalletTransfer>>,
     pub x_producers: Vec<StreamProducer<XFeedEvent>>,
@@ -71,7 +76,6 @@ pub struct InMemoryKytrixState {
 impl Default for InMemoryKytrixState {
     fn default() -> Self {
         Self {
-            portal_url: SmolStr::new_static("https://account.kytrix.xyz"),
             etf: Ok(None),
             market_indices_catalog: Ok(None),
             calendar: Ok(None),
@@ -121,6 +125,10 @@ impl Default for InMemoryKytrixHub {
 
 impl InMemoryKytrixHub {
     pub fn new() -> Self {
+        Self::with_portal_url(SmolStr::new_static("https://account.kytrix.xyz"))
+    }
+
+    pub fn with_portal_url(portal_url: SmolStr) -> Self {
         let (session_tx, _) = watch::channel(AuthSessionState::SignedOut);
         let (entitlements_tx, _) = watch::channel(None);
         let (calendar_tx, _) = watch::channel(Arc::new(MarketCalendarState {
@@ -132,7 +140,7 @@ impl InMemoryKytrixHub {
             last_error: None,
         }));
         Self {
-            portal_url: SmolStr::new_static("https://account.kytrix.xyz"),
+            portal_url,
             session_tx,
             entitlements_tx,
             calendar_tx,
@@ -150,19 +158,19 @@ impl InMemoryKytrixHub {
     }
 
     pub fn set_market_calendar(&self, mut state: MarketCalendarState) {
-        let current = self.calendar_tx.borrow();
-        let next_generation = if !Arc::ptr_eq(&current.calendar, &state.calendar) {
-            if state.generation > current.generation {
-                state.generation
+        self.calendar_tx.send_modify(|slot| {
+            let next_generation = if !Arc::ptr_eq(&slot.calendar, &state.calendar) {
+                if state.generation > slot.generation {
+                    state.generation
+                } else {
+                    slot.generation + 1
+                }
             } else {
-                current.generation + 1
-            }
-        } else {
-            current.generation
-        };
-        drop(current);
-        state.generation = next_generation;
-        let _ = self.calendar_tx.send_replace(Arc::new(state));
+                slot.generation
+            };
+            state.generation = next_generation;
+            *slot = Arc::new(state);
+        });
     }
 
     pub fn calendar_refresh_calls(&self) -> usize {
@@ -171,26 +179,33 @@ impl InMemoryKytrixHub {
 
     pub fn publish_market_index_quote(&self, quote: MarketIndexQuote) {
         let mut st = self.state.write();
-        st.index_quotes.insert(quote.code.clone(), quote.clone());
+        let code = quote.code.clone();
+        st.index_quotes.insert(code.clone(), quote.clone());
         let event = MarketIndexEvent::Quote(quote);
-        st.index_producers.retain(|producer| {
-            !producer.is_closed() && {
-                let _ = producer.try_push(event.clone());
-                true
+        st.index_producers.retain(|sub| {
+            if sub.producer.is_closed() {
+                return false;
             }
+            if sub.codes.contains(&code) {
+                let _ = sub.producer.try_push(event.clone());
+            }
+            true
         });
     }
 
     pub fn publish_market_index_intraday(&self, series: MarketIndexIntradaySeries) {
         let mut st = self.state.write();
-        st.index_intraday
-            .insert(series.code.clone(), series.clone());
+        let code = series.code.clone();
+        st.index_intraday.insert(code.clone(), series.clone());
         let event = MarketIndexEvent::Intraday(series);
-        st.index_producers.retain(|producer| {
-            !producer.is_closed() && {
-                let _ = producer.try_push(event.clone());
-                true
+        st.index_producers.retain(|sub| {
+            if sub.producer.is_closed() {
+                return false;
             }
+            if sub.codes.contains(&code) {
+                let _ = sub.producer.try_push(event.clone());
+            }
+            true
         });
     }
 }
@@ -211,19 +226,19 @@ impl KytrixAuthService for InMemoryKytrixHub {
     fn start_browser_login(
         &self,
     ) -> BoxFuture<'_, Result<(LoginFlowStarted, LoginCompletion), KytrixError>> {
-        let url = SmolStr::new(format!("{}/login", self.portal_url));
-        let identity = AccountIdentity {
-            user_id: SmolStr::new_static("00000000-0000-0000-0000-000000000001"),
-            display_name: SmolStr::new_static("Kytrix Test User"),
-            plan: PlanCode::Pro,
-            identities: vec![LinkedIdentity {
-                provider: OAuthProvider::Google,
-                display_handle: Some(SmolStr::new_static("user@example.com")),
-                avatar_url: None,
-            }],
-        };
-        let tx = self.session_tx.clone();
         Box::pin(async move {
+            let url = SmolStr::new(format!("{}/login", self.portal_url));
+            let identity = AccountIdentity {
+                user_id: SmolStr::new_static("00000000-0000-0000-0000-000000000001"),
+                display_name: SmolStr::new_static("Kytrix Test User"),
+                plan: PlanCode::Pro,
+                identities: vec![LinkedIdentity {
+                    provider: OAuthProvider::Google,
+                    display_handle: Some(SmolStr::new_static("user@example.com")),
+                    avatar_url: None,
+                }],
+            };
+            let tx = self.session_tx.clone();
             let started = LoginFlowStarted { authorize_url: url };
             let completion: BoxFuture<'static, Result<AccountIdentity, KytrixError>> =
                 Box::pin(async move {
@@ -237,19 +252,24 @@ impl KytrixAuthService for InMemoryKytrixHub {
     fn cancel_pending_login(&self) {}
 
     fn restore_session(&self) -> BoxFuture<'_, Result<AuthSessionState, KytrixError>> {
-        let current = self.session_tx.borrow().clone();
-        Box::pin(async move { Ok(current) })
+        Box::pin(async move { Ok(self.session_tx.borrow().clone()) })
     }
 
     fn dashboard_handoff_url(&self) -> BoxFuture<'_, Result<SmolStr, KytrixError>> {
-        let url = SmolStr::new(format!("{}/account#test", self.portal_url));
-        Box::pin(async move { Ok(url) })
+        Box::pin(async move { Ok(SmolStr::new(format!("{}/account#test", self.portal_url))) })
     }
 
     fn sign_out(&self) -> BoxFuture<'_, Result<(), KytrixError>> {
-        let _ = self.session_tx.send_replace(AuthSessionState::SignedOut);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let _ = self.session_tx.send_replace(AuthSessionState::SignedOut);
+            Ok(())
+        })
     }
+}
+
+fn push_live_producer<T>(producers: &mut Vec<StreamProducer<T>>, prod: StreamProducer<T>) {
+    producers.retain(|p| !p.is_closed());
+    producers.push(prod);
 }
 
 fn subscribe_snapshot_stream<T: Clone>(
@@ -261,8 +281,23 @@ fn subscribe_snapshot_stream<T: Clone>(
     if let Some(snapshot) = initial {
         let _ = prod.try_push(snapshot.clone());
     }
-    producers.push(prod);
+    push_live_producer(producers, prod);
     Ok(stream)
+}
+
+fn parse_wallet_address(chain: WalletChain, raw: &str) -> Result<WalletAddress, KytrixError> {
+    match chain {
+        WalletChain::Ethereum => WalletAddress::parse_evm_case_insensitive(raw).map_err(|_| {
+            KytrixError::InvalidArgument {
+                reason: SmolStr::new_static("invalid ethereum address"),
+            }
+        }),
+        WalletChain::Solana => WalletAddress::parse_solana(raw.trim_ascii()).map_err(|_| {
+            KytrixError::InvalidArgument {
+                reason: SmolStr::new_static("invalid solana address"),
+            }
+        }),
+    }
 }
 
 impl KytrixDataSource for InMemoryKytrixHub {
@@ -277,39 +312,41 @@ impl KytrixDataSource for InMemoryKytrixHub {
     fn subscribe_crypto_etf(
         &self,
     ) -> BoxFuture<'_, Result<DataStream<CryptoEtfSnapshot>, KytrixError>> {
-        let mut st = self.state.write();
-        let InMemoryKytrixState {
-            etf, etf_producers, ..
-        } = &mut *st;
-        let res = subscribe_snapshot_stream(etf, etf_producers);
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let mut st = self.state.write();
+            let InMemoryKytrixState {
+                etf, etf_producers, ..
+            } = &mut *st;
+            subscribe_snapshot_stream(etf, etf_producers)
+        })
     }
 
     fn subscribe_market_indices_catalog(
         &self,
     ) -> BoxFuture<'_, Result<DataStream<MarketIndicesCatalog>, KytrixError>> {
-        let mut st = self.state.write();
-        let InMemoryKytrixState {
-            market_indices_catalog,
-            market_indices_catalog_producers,
-            ..
-        } = &mut *st;
-        let res =
-            subscribe_snapshot_stream(market_indices_catalog, market_indices_catalog_producers);
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let mut st = self.state.write();
+            let InMemoryKytrixState {
+                market_indices_catalog,
+                market_indices_catalog_producers,
+                ..
+            } = &mut *st;
+            subscribe_snapshot_stream(market_indices_catalog, market_indices_catalog_producers)
+        })
     }
 
     fn subscribe_economic_calendar(
         &self,
     ) -> BoxFuture<'_, Result<DataStream<EconomicCalendarSnapshot>, KytrixError>> {
-        let mut st = self.state.write();
-        let InMemoryKytrixState {
-            calendar,
-            calendar_producers,
-            ..
-        } = &mut *st;
-        let res = subscribe_snapshot_stream(calendar, calendar_producers);
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let mut st = self.state.write();
+            let InMemoryKytrixState {
+                calendar,
+                calendar_producers,
+                ..
+            } = &mut *st;
+            subscribe_snapshot_stream(calendar, calendar_producers)
+        })
     }
 
     fn fetch_economic_calendar_range(
@@ -317,7 +354,7 @@ impl KytrixDataSource for InMemoryKytrixHub {
         from: CalendarDate,
         to: CalendarDate,
     ) -> BoxFuture<'_, Result<EconomicCalendarRange, KytrixError>> {
-        let res = (|| {
+        Box::pin(async move {
             let mut st = self.state.write();
             st.calendar_range_calls.push((from, to));
             if !from.is_valid() {
@@ -370,8 +407,7 @@ impl KytrixDataSource for InMemoryKytrixHub {
                     fetched_at_ms: UnixMillis::ZERO,
                 }),
             }
-        })();
-        Box::pin(async move { res })
+        })
     }
 
     fn fetch_economic_calendar_detail(
@@ -380,7 +416,7 @@ impl KytrixDataSource for InMemoryKytrixHub {
         series_id: Option<SmolStr>,
         history_limit: Option<u16>,
     ) -> BoxFuture<'_, Result<EconomicCalendarDetail, KytrixError>> {
-        let res = (|| {
+        Box::pin(async move {
             let mut st = self.state.write();
             st.calendar_detail_calls
                 .push((event_id.clone(), series_id.clone(), history_limit));
@@ -429,60 +465,69 @@ impl KytrixDataSource for InMemoryKytrixHub {
                 Some(Err(err)) => Err(err),
                 None => Err(KytrixError::NotFound),
             }
-        })();
-        Box::pin(async move { res })
+        })
     }
 
     fn subscribe_fear_and_greed(
         &self,
     ) -> BoxFuture<'_, Result<DataStream<FearAndGreedSnapshot>, KytrixError>> {
-        let mut st = self.state.write();
-        let InMemoryKytrixState {
-            fear_and_greed,
-            fear_and_greed_producers,
-            ..
-        } = &mut *st;
-        let res = subscribe_snapshot_stream(fear_and_greed, fear_and_greed_producers);
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let mut st = self.state.write();
+            let InMemoryKytrixState {
+                fear_and_greed,
+                fear_and_greed_producers,
+                ..
+            } = &mut *st;
+            subscribe_snapshot_stream(fear_and_greed, fear_and_greed_producers)
+        })
     }
 
     fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsEvent>, KytrixError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().news_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().news_producers, prod);
+            Ok(stream)
+        })
     }
 
     fn subscribe_market_indices(
         &self,
         codes: Vec<SmolStr>,
     ) -> BoxFuture<'_, Result<DataStream<MarketIndexEvent>, KytrixError>> {
-        let mut st = self.state.write();
-        let (prod, stream) = data_stream_channel(2048);
-        let mut seen = AHashSet::with_capacity(codes.len());
-        for code in codes {
-            if !seen.insert(code.clone()) {
-                continue;
+        Box::pin(async move {
+            let mut st = self.state.write();
+            let (prod, stream) = data_stream_channel(2048);
+            let mut seen = AHashSet::with_capacity(codes.len());
+            for code in codes {
+                if !seen.insert(code.clone()) {
+                    continue;
+                }
+                if let Some(series) = st.index_intraday.get(&code) {
+                    let _ = prod.try_push(MarketIndexEvent::Intraday(series.clone()));
+                }
+                if let Some(quote) = st.index_quotes.get(&code) {
+                    let _ = prod.try_push(MarketIndexEvent::Quote(quote.clone()));
+                }
             }
-            if let Some(series) = st.index_intraday.get(&code) {
-                let _ = prod.try_push(MarketIndexEvent::Intraday(series.clone()));
-            }
-            if let Some(quote) = st.index_quotes.get(&code) {
-                let _ = prod.try_push(MarketIndexEvent::Quote(quote.clone()));
-            }
-        }
-        st.index_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+            st.index_producers.retain(|sub| !sub.producer.is_closed());
+            st.index_producers.push(MarketIndexSubscription {
+                codes: seen,
+                producer: prod,
+            });
+            Ok(stream)
+        })
     }
 
     fn wallet_selections(
         &self,
         chain: WalletChain,
     ) -> BoxFuture<'_, Result<Vec<WalletSelection>, KytrixError>> {
-        let res = match chain {
-            WalletChain::Ethereum => self.state.read().eth_selections.clone(),
-            WalletChain::Solana => self.state.read().sol_selections.clone(),
-        };
-        Box::pin(async move { res })
+        Box::pin(async move {
+            match chain {
+                WalletChain::Ethereum => self.state.read().eth_selections.clone(),
+                WalletChain::Solana => self.state.read().sol_selections.clone(),
+            }
+        })
     }
 
     fn add_wallet_selection(
@@ -490,26 +535,31 @@ impl KytrixDataSource for InMemoryKytrixHub {
         chain: WalletChain,
         address: SmolStr,
     ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
-        let item = WalletSelection {
-            address: address.clone(),
-            created_at_ms: UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO),
-        };
-        let mut st = self.state.write();
-        let target = match chain {
-            WalletChain::Ethereum => &mut st.eth_selections,
-            WalletChain::Solana => &mut st.sol_selections,
-        };
-        let outcome = match target {
-            Ok(list) => {
-                if !list.iter().any(|s| s.address == address) {
-                    list.push(item);
-                    list.sort_by(compare_wallet_selections);
+        Box::pin(async move {
+            let parsed = match parse_wallet_address(chain, address.as_str()) {
+                Ok(addr) => addr,
+                Err(err) => return MutationOutcome::Rejected(err),
+            };
+            let item = WalletSelection {
+                address: parsed,
+                created_at_ms: UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO),
+            };
+            let mut st = self.state.write();
+            let target = match chain {
+                WalletChain::Ethereum => &mut st.eth_selections,
+                WalletChain::Solana => &mut st.sol_selections,
+            };
+            match target {
+                Ok(list) => {
+                    if !list.iter().any(|s| s.address == parsed) {
+                        list.push(item);
+                        list.sort_by(compare_wallet_selections);
+                    }
+                    MutationOutcome::Confirmed(list.clone())
                 }
-                list.clone()
+                Err(err) => MutationOutcome::Rejected(err.clone()),
             }
-            Err(_) => vec![item],
-        };
-        Box::pin(async move { MutationOutcome::Confirmed(outcome) })
+        })
     }
 
     fn remove_wallet_selection(
@@ -517,96 +567,104 @@ impl KytrixDataSource for InMemoryKytrixHub {
         chain: WalletChain,
         address: SmolStr,
     ) -> BoxFuture<'_, MutationOutcome<Vec<WalletSelection>>> {
-        let mut st = self.state.write();
-        let target = match chain {
-            WalletChain::Ethereum => &mut st.eth_selections,
-            WalletChain::Solana => &mut st.sol_selections,
-        };
-        let outcome = match target {
-            Ok(list) => {
-                list.retain(|s| s.address != address);
-                list.clone()
+        Box::pin(async move {
+            let parsed = match parse_wallet_address(chain, address.as_str()) {
+                Ok(addr) => addr,
+                Err(err) => return MutationOutcome::Rejected(err),
+            };
+            let mut st = self.state.write();
+            let target = match chain {
+                WalletChain::Ethereum => &mut st.eth_selections,
+                WalletChain::Solana => &mut st.sol_selections,
+            };
+            match target {
+                Ok(list) => {
+                    list.retain(|s| s.address != parsed);
+                    MutationOutcome::Confirmed(list.clone())
+                }
+                Err(err) => MutationOutcome::Rejected(err.clone()),
             }
-            Err(_) => Vec::new(),
-        };
-        Box::pin(async move { MutationOutcome::Confirmed(outcome) })
+        })
     }
 
     fn subscribe_wallet_transfers(
         &self,
         chain: WalletChain,
     ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
-        let (prod, stream) = data_stream_channel(64);
-        match chain {
-            WalletChain::Ethereum => self.state.write().eth_producers.push(prod),
-            WalletChain::Solana => self.state.write().sol_producers.push(prod),
-        }
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            match chain {
+                WalletChain::Ethereum => push_live_producer(&mut st.eth_producers, prod),
+                WalletChain::Solana => push_live_producer(&mut st.sol_producers, prod),
+            }
+            Ok(stream)
+        })
     }
 
     fn resolve_x_handle(
         &self,
         handle_or_url: SmolStr,
     ) -> BoxFuture<'_, Result<XUserProfile, KytrixError>> {
-        let res = match parse_x_handle_or_url(handle_or_url.as_str()) {
-            Ok(canonical) => {
-                let mut st = self.state.write();
-                st.x_resolve_requests.push(canonical.clone());
-                st.x_resolved_profiles
-                    .get(&canonical)
-                    .cloned()
-                    .or_else(|| st.x_resolve_default.clone())
-                    .unwrap_or(Err(KytrixError::NotFound))
-            }
-            Err(err) => Err(err),
-        };
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let canonical = parse_x_handle_or_url(handle_or_url.as_str())?;
+            let mut st = self.state.write();
+            st.x_resolve_requests.push(canonical.clone());
+            st.x_resolved_profiles
+                .get(&canonical)
+                .cloned()
+                .or_else(|| st.x_resolve_default.clone())
+                .unwrap_or(Err(KytrixError::NotFound))
+        })
     }
 
     fn x_selections(&self) -> BoxFuture<'_, Result<Vec<XSelection>, KytrixError>> {
-        let mut st = self.state.write();
-        st.x_selections_fetches += 1;
-        let res = st.x_selections.clone();
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let mut st = self.state.write();
+            st.x_selections_fetches += 1;
+            st.x_selections.clone()
+        })
     }
 
     fn add_x_selection(&self, x_user_id: u64) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
-        let now = UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO);
-        let item = XSelection {
-            x_user_id,
-            status: XSelectionStatus::Active,
-            swaps_used_30d: 0,
-            swaps_limit_30d: 30,
-            created_at_ms: now,
-            updated_at_ms: now,
-            profile: None,
-        };
-        let mut st = self.state.write();
-        let outcome = match &mut st.x_selections {
-            Ok(list) => {
-                if !list.iter().any(|s| s.x_user_id == x_user_id) {
-                    list.push(item);
+        Box::pin(async move {
+            let now = UnixMillis::new(1_700_000_000_000).unwrap_or(UnixMillis::ZERO);
+            let item = XSelection {
+                x_user_id,
+                status: XSelectionStatus::Active,
+                swaps_used_30d: 0,
+                swaps_limit_30d: 30,
+                created_at_ms: now,
+                updated_at_ms: now,
+                profile: None,
+            };
+            let mut st = self.state.write();
+            match &mut st.x_selections {
+                Ok(list) => {
+                    if !list.iter().any(|s| s.x_user_id == x_user_id) {
+                        list.push(item);
+                    }
+                    MutationOutcome::Confirmed(list.clone())
                 }
-                list.clone()
+                Err(err) => MutationOutcome::Rejected(err.clone()),
             }
-            Err(_) => vec![item],
-        };
-        Box::pin(async move { MutationOutcome::Confirmed(outcome) })
+        })
     }
 
     fn remove_x_selection(
         &self,
         x_user_id: u64,
     ) -> BoxFuture<'_, MutationOutcome<Vec<XSelection>>> {
-        let mut st = self.state.write();
-        let outcome = match &mut st.x_selections {
-            Ok(list) => {
-                list.retain(|s| s.x_user_id != x_user_id);
-                list.clone()
+        Box::pin(async move {
+            let mut st = self.state.write();
+            match &mut st.x_selections {
+                Ok(list) => {
+                    list.retain(|s| s.x_user_id != x_user_id);
+                    MutationOutcome::Confirmed(list.clone())
+                }
+                Err(err) => MutationOutcome::Rejected(err.clone()),
             }
-            Err(_) => Vec::new(),
-        };
-        Box::pin(async move { MutationOutcome::Confirmed(outcome) })
+        })
     }
 
     fn fetch_x_posts(
@@ -614,22 +672,25 @@ impl KytrixDataSource for InMemoryKytrixHub {
         x_user_id: Option<u64>,
         limit: Option<u16>,
     ) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
-        let res = self.state.read().x_posts.clone().map(|mut batch| {
-            if let Some(uid) = x_user_id {
-                batch.posts.retain(|p| p.content.x_user_id == uid);
-            }
-            if let Some(lim) = limit {
-                batch.posts.truncate(usize::from(lim));
-            }
-            batch
-        });
-        Box::pin(async move { res })
+        Box::pin(async move {
+            self.state.read().x_posts.clone().map(|mut batch| {
+                if let Some(uid) = x_user_id {
+                    batch.posts.retain(|p| p.content.x_user_id == uid);
+                }
+                if let Some(lim) = limit {
+                    batch.posts.truncate(usize::from(lim));
+                }
+                batch
+            })
+        })
     }
 
     fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XFeedEvent>, KytrixError>> {
-        let (prod, stream) = data_stream_channel(64);
-        self.state.write().x_producers.push(prod);
-        Box::pin(async move { Ok(stream) })
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            push_live_producer(&mut self.state.write().x_producers, prod);
+            Ok(stream)
+        })
     }
 }
 
@@ -638,21 +699,25 @@ impl MediaStore for InMemoryKytrixHub {
         &'a self,
         url: &'a str,
         _bypass_cache: bool,
-        _cancel: &'a CancellationToken,
+        cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Bytes, KytrixError>> {
-        let res = self
-            .state
-            .read()
-            .media
-            .get(url)
-            .cloned()
-            .ok_or(KytrixError::NotFound);
-        Box::pin(async move { res })
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(KytrixError::Cancelled);
+            }
+            self.state
+                .read()
+                .media
+                .get(url)
+                .cloned()
+                .ok_or(KytrixError::NotFound)
+        })
     }
 
     fn evict<'a>(&'a self, url: &'a str) -> BoxFuture<'a, ()> {
-        self.state.write().media.remove(url);
-        Box::pin(async {})
+        Box::pin(async move {
+            self.state.write().media.remove(url);
+        })
     }
 }
 

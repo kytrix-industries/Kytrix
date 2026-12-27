@@ -5,9 +5,7 @@ publish.workspace = true
 edition.workspace = true
 
 [dependencies]
-ahash.workspace = true
 serde.workspace = true
-serde-saphyr.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 

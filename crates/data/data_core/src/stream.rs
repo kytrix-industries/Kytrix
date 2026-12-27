@@ -1,12 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::LocalizedError;
+
+const _: () = assert!(std::mem::size_of::<StreamState>() <= 8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StreamCloseReason {
@@ -60,16 +57,23 @@ pub enum PushOutcome {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WatchSlot {
+    state: StreamState,
+    gap_epoch: u64,
+}
+
 pub struct StreamProducer<T> {
     tx: mpsc::Sender<T>,
-    state_tx: watch::Sender<StreamState>,
-    gap_pending: Arc<AtomicBool>,
+    state_tx: watch::Sender<WatchSlot>,
     cancel: CancellationToken,
 }
 
 impl<T> StreamProducer<T> {
     pub fn set_state(&self, state: StreamState) {
-        let _ = self.state_tx.send(state);
+        self.state_tx.send_modify(|slot| {
+            slot.state = state;
+        });
     }
 
     pub fn try_push(&self, item: T) -> PushOutcome {
@@ -78,23 +82,25 @@ impl<T> StreamProducer<T> {
         }
         match self.tx.try_send(item) {
             Ok(()) => PushOutcome::Delivered,
-            Err(_) => {
+            Err(mpsc::error::TrySendError::Full(_)) => {
                 self.mark_gap();
                 PushOutcome::BackpressureGap
             }
+            Err(mpsc::error::TrySendError::Closed(_)) => PushOutcome::Closed,
         }
     }
 
     pub fn mark_gap(&self) {
-        self.state_tx.send_if_modified(|state| {
-            *state = StreamState::Resyncing;
-            self.gap_pending.store(true, Ordering::Release);
-            true
+        self.state_tx.send_modify(|slot| {
+            slot.state = StreamState::Resyncing;
+            slot.gap_epoch = slot.gap_epoch.wrapping_add(1);
         });
     }
 
     pub fn close(self, reason: StreamCloseReason) {
-        let _ = self.state_tx.send(StreamState::Closed(reason));
+        self.state_tx.send_modify(|slot| {
+            slot.state = StreamState::Closed(reason);
+        });
         self.cancel.cancel();
     }
 
@@ -109,20 +115,16 @@ impl<T> StreamProducer<T> {
 
 pub struct DataStream<T> {
     rx: mpsc::Receiver<T>,
-    state_rx: watch::Receiver<StreamState>,
+    state_rx: watch::Receiver<WatchSlot>,
     state_closed: bool,
     pending_status: Option<StreamState>,
-    gap_pending: Arc<AtomicBool>,
+    seen_gap_epoch: u64,
     cancel: CancellationToken,
 }
 
 impl<T> DataStream<T> {
     pub fn state(&self) -> StreamState {
-        *self.state_rx.borrow()
-    }
-
-    pub fn subscribe_state(&self) -> watch::Receiver<StreamState> {
-        self.state_rx.clone()
+        self.state_rx.borrow().state
     }
 
     pub fn cancel(&self) {
@@ -130,11 +132,6 @@ impl<T> DataStream<T> {
     }
 
     pub async fn recv(&mut self) -> Option<StreamEvent<T>> {
-        if self.gap_pending.swap(false, Ordering::AcqRel) {
-            let state = *self.state_rx.borrow_and_update();
-            self.pending_status = (state != StreamState::Resyncing).then_some(state);
-            return Some(StreamEvent::GapDetected);
-        }
         if let Some(state) = self.pending_status.take() {
             return Some(StreamEvent::Status(state));
         }
@@ -143,12 +140,14 @@ impl<T> DataStream<T> {
             changed = self.state_rx.changed(), if !self.state_closed => {
                 match changed {
                     Ok(()) => {
-                        let state = *self.state_rx.borrow_and_update();
-                        if self.gap_pending.swap(false, Ordering::AcqRel) {
-                            self.pending_status = (state != StreamState::Resyncing).then_some(state);
+                        let slot = *self.state_rx.borrow_and_update();
+                        if slot.gap_epoch != self.seen_gap_epoch {
+                            self.seen_gap_epoch = slot.gap_epoch;
+                            self.pending_status =
+                                (slot.state != StreamState::Resyncing).then_some(slot.state);
                             Some(StreamEvent::GapDetected)
                         } else {
-                            Some(StreamEvent::Status(state))
+                            Some(StreamEvent::Status(slot.state))
                         }
                     }
                     Err(_) => {
@@ -170,14 +169,15 @@ impl<T> Drop for DataStream<T> {
 
 pub fn data_stream_channel<T>(capacity: usize) -> (StreamProducer<T>, DataStream<T>) {
     let (tx, rx) = mpsc::channel(capacity.max(1));
-    let (state_tx, state_rx) = watch::channel(StreamState::Connecting);
-    let gap_pending = Arc::new(AtomicBool::new(false));
+    let (state_tx, state_rx) = watch::channel(WatchSlot {
+        state: StreamState::Connecting,
+        gap_epoch: 0,
+    });
     let cancel = CancellationToken::new();
     (
         StreamProducer {
             tx,
             state_tx,
-            gap_pending: Arc::clone(&gap_pending),
             cancel: cancel.clone(),
         },
         DataStream {
@@ -185,7 +185,7 @@ pub fn data_stream_channel<T>(capacity: usize) -> (StreamProducer<T>, DataStream
             state_rx,
             state_closed: false,
             pending_status: None,
-            gap_pending,
+            seen_gap_epoch: 0,
             cancel,
         },
     )

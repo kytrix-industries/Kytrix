@@ -4,6 +4,7 @@ pub mod download;
 pub mod error;
 pub mod stream;
 pub mod time;
+pub mod translation;
 pub mod ws_metrics;
 
 #[cfg(test)]

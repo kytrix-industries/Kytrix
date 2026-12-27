@@ -159,6 +159,7 @@ impl WalletRouteKinds {
         for route in routes {
             let is_spot = snapshot
                 .listings_for_route(route)
+                .iter()
                 .any(|listing| listing.kind() == InstrumentKind::Spot);
             if is_spot {
                 kinds.spot.push(route.clone());
@@ -227,14 +228,14 @@ impl DisplayPrecision {
                         route: route.clone(),
                     });
                 }
-                let qty_tick = info.qty_step;
+                let qty_tick = info.qty_step();
                 let base = SmolStr::new(info.base());
                 let quote = SmolStr::new(info.quote());
                 let kind = info.kind();
                 listings.insert(
                     info.key.clone(),
                     ListingTerms {
-                        price_tick: info.price_tick,
+                        price_tick: info.price_tick(),
                         qty_step: qty_tick,
                         base: base.clone(),
                         quote: quote.clone(),

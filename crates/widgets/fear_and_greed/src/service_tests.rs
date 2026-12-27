@@ -70,22 +70,21 @@ fn entitled(enabled: bool) -> SessionEntitlements {
 }
 
 fn spot_listing(route: VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
-    ListingInfo {
-        key: ListingKey::new(route, symbol),
-        instrument: Instrument::Spot {
+    ListingInfo::new(
+        ListingKey::new(route, symbol),
+        Instrument::Spot {
             base: SmolStr::new(base),
             quote: SmolStr::new(quote),
             disambiguator: None,
         },
-        status: ListingStatus::Trading,
-        description: Some(SmolStr::new(format!("{base}/{quote}"))),
-        native_symbol: SmolStr::new(symbol),
-        price_tick: Decimal::new(1, 2),
-        qty_step: Decimal::new(1, 4),
-        contract_size: None,
-        quantity_kind: QuantityKind::BaseUnits,
-        capabilities: CapabilitySet::bit(CapabilityId::Candlesticks),
-    }
+        SmolStr::new(symbol),
+        Decimal::new(1, 2),
+        Decimal::new(1, 4),
+        QuantityKind::BaseUnits,
+        CapabilitySet::bit(CapabilityId::Candlesticks),
+    )
+    .with_status(ListingStatus::Trading)
+    .with_description(Some(SmolStr::new(format!("{base}/{quote}"))))
 }
 
 fn day_candle(day: i32, close: i64) -> Candle {
