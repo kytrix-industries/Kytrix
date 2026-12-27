@@ -13,7 +13,6 @@ use ui::{
     app::Window,
     color::Color,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         toggle::{CheckState, Checkbox, CheckboxHandle},
@@ -46,7 +45,6 @@ const OUTCOMES_POOL_CAPACITY: usize = 24;
 const OUTCOMES_ROW_H_PX: f32 = 30.0;
 const OUTCOMES_HEADER_H_PX: f32 = 24.0;
 const PROB_BAR_OPACITY: f32 = 0.16;
-const DOUBLE_CLICK_WINDOW_S: f64 = 0.35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OutcomeColumns {
@@ -95,12 +93,10 @@ struct OutcomeSlot {
     change_text: FixedBoxText,
     vol_text: FixedBoxText,
     spread_text: FixedBoxText,
-    drill_btn: ButtonHandle,
     bound_market_id: Rc<RefCell<SmolStr>>,
-    last_click_s: Rc<Cell<f64>>,
     active: bool,
     last_y: f32,
-    last_focused: bool,
+    last_focused: Option<bool>,
 }
 
 pub struct OutcomesView {
@@ -210,7 +206,6 @@ impl OutcomesView {
             &actions,
             &dispatcher,
         );
-        ui.mount_box(hdr_row, drill_col_layout(), VisualStyle::default());
 
         ui.mount_box(
             root,
@@ -332,7 +327,7 @@ impl OutcomesView {
         }
     }
 
-    fn ensure_slots(&mut self, ui: &mut UiContext<'_>, lang: &LanguageState, needed: usize) {
+    fn ensure_slots(&mut self, ui: &mut UiContext<'_>, needed: usize) {
         let target = needed.min(OUTCOMES_POOL_CAPACITY);
         if self.slots.len() >= target {
             return;
@@ -347,11 +342,9 @@ impl OutcomesView {
         let spr_ts = outcome_num_ts(&theme, p.text_muted, false);
         let bar_vis =
             VisualStyle::default().with_background(p.accent.with_opacity(PROB_BAR_OPACITY));
-        let drill_tip = lang.text("widget.prediction_market.outcomes_drilldown");
 
         while self.slots.len() < target {
             let bound_market_id = Rc::new(RefCell::new(SmolStr::new_static("")));
-            let last_click_s = Rc::new(Cell::new(-10.0f64));
 
             let bar_node = ui.mount_box(
                 self.bars_layer,
@@ -373,34 +366,17 @@ impl OutcomesView {
                 outcomes_row_layout(OUTCOMES_ROW_H_PX),
             );
             ui.set_cursor(row_node, Cursor::Pointer);
-            ui.window.set_state_style(
-                row_node,
-                NodeStateStyle::default()
-                    .with_rest(StateStyleTarget {
-                        fill: Some(Color::TRANSPARENT),
-                        ..Default::default()
-                    })
-                    .with_hover(StateStyleTarget {
-                        fill: Some(p.hover_veil),
-                        ..Default::default()
-                    })
-                    .with_pressed(StateStyleTarget {
-                        fill: Some(p.active_veil),
-                        ..Default::default()
-                    })
-                    .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s),
-            );
+            apply_outcome_row_style(ui.window, row_node, &theme, false);
             ui.window
                 .set_motion_scalar(row_node, PropertyKind::Opacity, 0.0);
             ui.window.set_pointer_transparent(row_node, true);
             ui.set_a11y_hidden(row_node, true);
 
             let bid_row = Rc::clone(&bound_market_id);
-            let lc_row = Rc::clone(&last_click_s);
             let a_row = Rc::clone(&self.actions);
             let d_row = self.dispatcher.clone();
             ui.window
-                .on_event(row_node, EventPhase::Target, move |ev, win| {
+                .on_event(row_node, EventPhase::Target, move |ev, _| {
                     if let RoutedEvent::PointerDown {
                         button: PointerButton::Primary,
                         ..
@@ -408,18 +384,7 @@ impl OutcomesView {
                     {
                         let mid = bid_row.borrow().clone();
                         if !mid.is_empty() {
-                            let now_s = win.clock_s();
-                            let prev_s = lc_row.replace(now_s);
-                            if now_s - prev_s <= DOUBLE_CLICK_WINDOW_S {
-                                lc_row.set(-10.0);
-                                push_action(
-                                    &a_row,
-                                    &d_row,
-                                    ViewAction::OutcomesDrilldownMarket(mid),
-                                );
-                            } else {
-                                push_action(&a_row, &d_row, ViewAction::OutcomesFocusMarket(mid));
-                            }
+                            push_action(&a_row, &d_row, ViewAction::OpenDetailMarket(mid));
                         }
                         return Propagation::Stop;
                     }
@@ -427,6 +392,20 @@ impl OutcomesView {
                 });
 
             let pin_cell = ui.mount_box(row_node, pin_col_layout(), VisualStyle::default());
+            ui.window
+                .on_event(pin_cell, EventPhase::Target, move |ev, _| {
+                    if matches!(
+                        ev.event,
+                        RoutedEvent::PointerDown {
+                            button: PointerButton::Primary,
+                            ..
+                        }
+                    ) {
+                        Propagation::Stop
+                    } else {
+                        Propagation::Continue
+                    }
+                });
             let bid_cb = Rc::clone(&bound_market_id);
             let a_cb = Rc::clone(&self.actions);
             let d_cb = self.dispatcher.clone();
@@ -497,21 +476,6 @@ impl OutcomesView {
             );
             ui.window.set_pointer_transparent(spr_n, true);
 
-            let drill_cell = ui.mount_box(row_node, drill_col_layout(), VisualStyle::default());
-            let bid_dr = Rc::clone(&bound_market_id);
-            let a_dr = Rc::clone(&self.actions);
-            let d_dr = self.dispatcher.clone();
-            let drill_btn = Button::icon(IconName::ChevronRight, drill_tip.clone())
-                .tone(ButtonTone::Ghost)
-                .size(ControlSize::Xs)
-                .tooltip(drill_tip.clone())
-                .mount_with(ui, drill_cell, move || {
-                    let mid = bid_dr.borrow().clone();
-                    if !mid.is_empty() {
-                        push_action(&a_dr, &d_dr, ViewAction::OutcomesDrilldownMarket(mid));
-                    }
-                });
-
             self.slots.push(OutcomeSlot {
                 bar_node,
                 row_node,
@@ -525,12 +489,10 @@ impl OutcomesView {
                 change_text: FixedBoxText::new(chg_n, SmolStr::new_static(""), &chg_ts),
                 vol_text: FixedBoxText::new(vol_n, SmolStr::new_static(""), &vol_ts),
                 spread_text: FixedBoxText::new(spr_n, SmolStr::new_static(""), &spr_ts),
-                drill_btn,
                 bound_market_id,
-                last_click_s,
                 active: false,
                 last_y: f32::NAN,
-                last_focused: false,
+                last_focused: Some(false),
             });
         }
         self.pool.ensure_capacity(self.slots.len());
@@ -659,7 +621,7 @@ impl OutcomesView {
             slot.change_text.invalidate_style();
             slot.vol_text.invalidate_style();
             slot.spread_text.invalidate_style();
-            slot.drill_btn.sync_theme(ui.window, &theme);
+            slot.last_focused = None;
         }
         ui.clear_children(self.empty_slot);
         EmptyState::new(lang.text("widget.prediction_market.no_outcomes"))
@@ -674,6 +636,7 @@ impl OutcomesView {
         detail: Option<&PredictionEventDetail>,
         series: &SeriesStore,
         config: &PredictionMarketTabConfig,
+        selected_detail_market_id: Option<&str>,
         translations: &TranslationCache,
         now_ms: i64,
     ) {
@@ -766,8 +729,7 @@ impl OutcomesView {
                 .iter()
                 .any(|id| id == &market.market.market_id)
                 || (config.pinned_market_ids.is_empty() && color_slot.is_some());
-            let focused =
-                config.focused_market_id.as_deref() == Some(market.market.market_id.as_str());
+            let focused = selected_detail_market_id == Some(market.market.market_id.as_str());
 
             self.rows_scratch.push(OutcomeRowData {
                 market_idx: idx as u32,
@@ -837,7 +799,7 @@ impl OutcomesView {
         };
         let end_idx = (first_idx + vis_count).min(total_rows);
         let needed_slots = total_rows.min(vis_count).min(OUTCOMES_POOL_CAPACITY);
-        self.ensure_slots(ui, lang, needed_slots);
+        self.ensure_slots(ui, needed_slots);
 
         let theme = ui.theme.clone();
         let window = &mut *ui.window;
@@ -882,26 +844,15 @@ impl OutcomesView {
                 window.set_pointer_transparent(slot.row_node, false);
                 window.set_a11y_hidden(slot.row_node, false);
             }
-            if slot.last_focused != row.focused {
-                slot.last_focused = row.focused;
-                let bg = if row.focused {
-                    p.accent_soft
-                } else {
-                    Color::TRANSPARENT
-                };
-                let _ = window.set_visual_style(
-                    slot.row_node,
-                    VisualStyle::default()
-                        .with_background(bg)
-                        .with_radius(theme.radius.base),
-                );
+            if slot.last_focused != Some(row.focused) {
+                slot.last_focused = Some(row.focused);
+                apply_outcome_row_style(window, slot.row_node, &theme, row.focused);
             }
 
             {
                 let mut bm = slot.bound_market_id.borrow_mut();
                 if *bm != row.market_id {
                     *bm = row.market_id.clone();
-                    slot.last_click_s.set(-10.0);
                 }
             }
 
@@ -1248,13 +1199,36 @@ fn spread_col_layout(shown: bool) -> LayoutStyle {
     if shown { base } else { base.display_none() }
 }
 
-fn drill_col_layout() -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .width(px(24.0))
-        .align_center()
-        .justify_center()
-        .flex_shrink(0.0)
+fn apply_outcome_row_style(window: &mut Window, row_node: NodeId, theme: &Theme, focused: bool) {
+    let p = theme.palette;
+    let (rest_bg, hover_bg, press_bg) = if focused {
+        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
+    } else {
+        (Color::TRANSPARENT, p.hover_veil, p.active_veil)
+    };
+    let _ = window.set_visual_style(
+        row_node,
+        VisualStyle::default()
+            .with_background(rest_bg)
+            .with_radius(theme.radius.base),
+    );
+    window.set_state_style(
+        row_node,
+        NodeStateStyle::default()
+            .with_rest(StateStyleTarget {
+                fill: Some(rest_bg),
+                ..Default::default()
+            })
+            .with_hover(StateStyleTarget {
+                fill: Some(hover_bg),
+                ..Default::default()
+            })
+            .with_pressed(StateStyleTarget {
+                fill: Some(press_bg),
+                ..Default::default()
+            })
+            .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s),
+    );
 }
 
 fn header_ts(theme: &Theme, align: TextAlign) -> TextStyle {

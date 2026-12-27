@@ -34,7 +34,8 @@ use crate::{
     clock::ManualPredictionClock,
     config::ScannerFilterConfig,
     service::{
-        PredictionMarketService, PredictionServiceEvent, TranslationFailureKind, compute_backoff_ms,
+        PredictionMarketService, PredictionServiceEvent, SeriesSlotKind, TranslationFailureKind,
+        compute_backoff_ms,
     },
 };
 
@@ -460,7 +461,62 @@ fn series_and_trades_streams_resync_on_gap_and_support_collapsed_keep_alive() {
             .any(|e| matches!(e, PredictionServiceEvent::TradesLoaded { .. }))
     );
 
+    let leg_no = PredictionLegRef {
+        market: PredictionMarketRef {
+            event: ev.clone(),
+            market_id: SmolStr::new_static("m-1"),
+        },
+        leg_id: SmolStr::new_static("no"),
+    };
+    svc.fetch_series(
+        Arc::clone(&source),
+        ev.clone(),
+        vec![leg.clone()],
+        PredictionRange::Day1,
+    );
+    svc.fetch_detail_series(
+        Arc::clone(&source),
+        ev.clone(),
+        vec![leg_no.clone()],
+        PredictionRange::Day1,
+    );
+    svc.cancel_detail_series();
+    let rpc_events = drain_wait(&rt, &mut svc, 1);
+    assert!(rpc_events.iter().any(|e| matches!(
+        e,
+        PredictionServiceEvent::SeriesLoaded {
+            slot: SeriesSlotKind::Main,
+            ..
+        }
+    )));
+    assert!(!rpc_events.iter().any(|e| matches!(
+        e,
+        PredictionServiceEvent::SeriesLoaded {
+            slot: SeriesSlotKind::Detail,
+            ..
+        }
+    )));
+
+    svc.fetch_detail_series(
+        Arc::clone(&source),
+        ev.clone(),
+        vec![leg_no],
+        PredictionRange::Day1,
+    );
+    let detail_events = drain_wait(&rt, &mut svc, 1);
+    assert!(detail_events.iter().any(|e| matches!(
+        e,
+        PredictionServiceEvent::SeriesLoaded {
+            slot: SeriesSlotKind::Detail,
+            ..
+        }
+    )));
+
     svc.sync_trades_subscription(source, ev, vec![leg.clone()], leg, false);
+    assert!(!svc.is_trades_stream_running());
+    svc.stop_book_subscription();
+    svc.stop_trades_subscription();
+    assert!(!svc.is_book_stream_running());
     assert!(!svc.is_trades_stream_running());
     svc.stop_monitor_streams();
     assert!(!svc.is_series_stream_running());

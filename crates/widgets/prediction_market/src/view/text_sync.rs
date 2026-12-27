@@ -2,7 +2,7 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     color::Color,
-    math::scale_logical_length,
+    math::{clamp_f32, scale_logical_length},
     style::FontFamilyRole,
     text::shaper::{TextContent, TextSpan, TextStyle},
     tree::NodeId,
@@ -25,7 +25,7 @@ pub struct TextMetricSig {
 impl TextMetricSig {
     pub fn from_style(style: &TextStyle) -> Self {
         let size_tenths = if style.font_size.0.is_finite() && style.font_size.0 > 0.0 {
-            (style.font_size.0 * 10.0).round().clamp(0.0, 65_535.0) as u16
+            clamp_f32((style.font_size.0 * 10.0).round(), 0.0, 65_535.0) as u16
         } else {
             0
         };

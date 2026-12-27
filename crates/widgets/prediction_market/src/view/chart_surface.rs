@@ -33,7 +33,7 @@ use crate::{
     scene::{BaseScene, DistributionScene, HoverEval, RangeRulerEval},
     store::MAX_VISIBLE_SERIES,
     view::{
-        actions::{ActionSink, ViewAction, push_action},
+        actions::{ActionSink, ChartSurfaceId, ViewAction, push_action},
         text_sync::{FixedBoxText, IntrinsicText},
     },
 };
@@ -113,6 +113,7 @@ struct ChartHoverCardState {
 }
 
 pub struct ChartSurface {
+    surface_id: ChartSurfaceId,
     root: NodeId,
     legend_scroll: NodeId,
     legend_chips: Vec<LegendChipSlot>,
@@ -174,6 +175,7 @@ pub struct ChartSurface {
 impl ChartSurface {
     pub(crate) fn mount(
         parent: NodeId,
+        surface_id: ChartSurfaceId,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         actions: ActionSink,
@@ -233,12 +235,26 @@ impl ChartSurface {
                     match ev.event {
                         RoutedEvent::PointerEnter { .. } => {
                             if let Some(leg) = bl_ev.borrow().clone() {
-                                push_action(&a_ev, &d_ev, ViewAction::LegendHover(Some(leg)));
+                                push_action(
+                                    &a_ev,
+                                    &d_ev,
+                                    ViewAction::LegendHover {
+                                        surface: surface_id,
+                                        leg: Some(leg),
+                                    },
+                                );
                             }
                             Propagation::Continue
                         }
                         RoutedEvent::PointerLeave => {
-                            push_action(&a_ev, &d_ev, ViewAction::LegendHover(None));
+                            push_action(
+                                &a_ev,
+                                &d_ev,
+                                ViewAction::LegendHover {
+                                    surface: surface_id,
+                                    leg: None,
+                                },
+                            );
                             Propagation::Continue
                         }
                         RoutedEvent::PointerDown {
@@ -254,9 +270,23 @@ impl ChartSurface {
                                     || now_s - prev_s <= DOUBLE_CLICK_S
                                 {
                                     lc_ev.set(-10.0);
-                                    push_action(&a_ev, &d_ev, ViewAction::LegendSolo(leg));
+                                    push_action(
+                                        &a_ev,
+                                        &d_ev,
+                                        ViewAction::LegendSolo {
+                                            surface: surface_id,
+                                            leg,
+                                        },
+                                    );
                                 } else {
-                                    push_action(&a_ev, &d_ev, ViewAction::LegendToggle(leg));
+                                    push_action(
+                                        &a_ev,
+                                        &d_ev,
+                                        ViewAction::LegendToggle {
+                                            surface: surface_id,
+                                            leg,
+                                        },
+                                    );
                                 }
                             }
                             Propagation::Stop
@@ -267,7 +297,14 @@ impl ChartSurface {
                             ..
                         } => {
                             if let Some(leg) = bl_ev.borrow().clone() {
-                                push_action(&a_ev, &d_ev, ViewAction::LegendToggle(leg));
+                                push_action(
+                                    &a_ev,
+                                    &d_ev,
+                                    ViewAction::LegendToggle {
+                                        surface: surface_id,
+                                        leg,
+                                    },
+                                );
                             }
                             Propagation::Stop
                         }
@@ -502,7 +539,7 @@ impl ChartSurface {
             .trailing_icon(IconName::CaretLineRight)
             .tooltip(bl_lbl)
             .mount_with(ui, bl_row, move || {
-                push_action(&a_bl, &d_bl, ViewAction::ChartBackToLatest);
+                push_action(&a_bl, &d_bl, ViewAction::ChartBackToLatest(surface_id));
             });
 
         let dist_kpi_wrap = ui.mount_box(
@@ -719,13 +756,15 @@ impl ChartSurface {
         wire_plot_events(
             ui,
             plot_host,
+            surface_id,
             Rc::clone(&ruler_mode_flag),
             &actions,
             &dispatcher,
         );
-        wire_xaxis_events(ui, x_axis_row, &actions, &dispatcher);
+        wire_xaxis_events(ui, x_axis_row, surface_id, &actions, &dispatcher);
 
         Self {
+            surface_id,
             root,
             legend_scroll,
             legend_chips,
@@ -931,11 +970,12 @@ impl ChartSurface {
                     .mount(ui, self.overlay_slot);
                 let a = Rc::clone(&self.actions);
                 let d = self.dispatcher.clone();
+                let sid = self.surface_id;
                 Button::new(lang.text("widget.prediction_market.retry"))
                     .tone(ButtonTone::Default)
                     .size(ControlSize::Xs)
                     .mount_with(ui, box_n, move || {
-                        push_action(&a, &d, ViewAction::ChartRetry);
+                        push_action(&a, &d, ViewAction::ChartRetry(sid));
                     });
             }
         }
@@ -1813,6 +1853,7 @@ impl ChartSurface {
 fn wire_plot_events(
     ui: &mut UiContext<'_>,
     plot_host: NodeId,
+    surface_id: ChartSurfaceId,
     ruler_mode: Rc<Cell<bool>>,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
@@ -1820,7 +1861,7 @@ fn wire_plot_events(
     let a_lay = Rc::clone(actions);
     let d_lay = dispatcher.clone();
     ui.window.on_layout_change(plot_host, move |_, _| {
-        push_action(&a_lay, &d_lay, ViewAction::PlotResized);
+        push_action(&a_lay, &d_lay, ViewAction::PlotResized(surface_id));
     });
 
     let drag_mode: Rc<Cell<u8>> = Rc::new(Cell::new(0));
@@ -1837,7 +1878,7 @@ fn wire_plot_events(
                 RoutedEvent::Scroll {
                     position, delta_y, ..
                 } if delta_y.is_finite() && delta_y != 0.0 => {
-                    let norm_x = if rect.size.width.0 > 1.0 {
+                    let norm_x = if rect.size.width.0.is_finite() && rect.size.width.0 > 1.0 {
                         f64::from((position.x.0 - rect.origin.x.0) / rect.size.width.0)
                     } else {
                         0.5
@@ -1846,6 +1887,7 @@ fn wire_plot_events(
                         &a,
                         &d,
                         ViewAction::ChartWheelZoom {
+                            surface: surface_id,
                             norm_x,
                             delta_y: f64::from(delta_y),
                         },
@@ -1869,14 +1911,22 @@ fn wire_plot_events(
                     {
                         last_down_s.set(-10.0);
                         drag_mode.set(0);
-                        push_action(&a, &d, ViewAction::ResetZoom);
+                        push_action(&a, &d, ViewAction::ResetZoom(Some(surface_id)));
                         return Propagation::Stop;
                     }
                     win.focus_node(plot_host, false);
                     win.capture_pointer(plot_host);
                     if modifiers.contains(Modifiers::SHIFT) || ruler_mode.get() {
                         drag_mode.set(2);
-                        push_action(&a, &d, ViewAction::ChartRulerStart { x: lx, y: ly });
+                        push_action(
+                            &a,
+                            &d,
+                            ViewAction::ChartRulerStart {
+                                surface: surface_id,
+                                x: lx,
+                                y: ly,
+                            },
+                        );
                     } else {
                         drag_mode.set(1);
                         last_x.set(position.x.0);
@@ -1890,16 +1940,39 @@ fn wire_plot_events(
                         1 => {
                             let dx = f64::from(position.x.0 - last_x.replace(position.x.0));
                             if dx.abs() > 0.01 {
-                                push_action(&a, &d, ViewAction::ChartDragPan { dx_px: dx });
+                                push_action(
+                                    &a,
+                                    &d,
+                                    ViewAction::ChartDragPan {
+                                        surface: surface_id,
+                                        dx_px: dx,
+                                    },
+                                );
                             }
                             Propagation::Stop
                         }
                         2 => {
-                            push_action(&a, &d, ViewAction::ChartRulerUpdate { x: lx, y: ly });
+                            push_action(
+                                &a,
+                                &d,
+                                ViewAction::ChartRulerUpdate {
+                                    surface: surface_id,
+                                    x: lx,
+                                    y: ly,
+                                },
+                            );
                             Propagation::Stop
                         }
                         _ => {
-                            push_action(&a, &d, ViewAction::ChartHoverMove { x: lx, y: ly });
+                            push_action(
+                                &a,
+                                &d,
+                                ViewAction::ChartHoverMove {
+                                    surface: surface_id,
+                                    x: lx,
+                                    y: ly,
+                                },
+                            );
                             Propagation::Continue
                         }
                     }
@@ -1908,7 +1981,15 @@ fn wire_plot_events(
                     if drag_mode.get() == 0 {
                         let lx = position.x.0 - rect.origin.x.0;
                         let ly = position.y.0 - rect.origin.y.0;
-                        push_action(&a, &d, ViewAction::ChartHoverMove { x: lx, y: ly });
+                        push_action(
+                            &a,
+                            &d,
+                            ViewAction::ChartHoverMove {
+                                surface: surface_id,
+                                x: lx,
+                                y: ly,
+                            },
+                        );
                     }
                     Propagation::Continue
                 }
@@ -1920,7 +2001,7 @@ fn wire_plot_events(
                     if mode != 0 {
                         win.release_pointer(plot_host);
                         if mode == 2 {
-                            push_action(&a, &d, ViewAction::ChartRulerFinish);
+                            push_action(&a, &d, ViewAction::ChartRulerFinish(surface_id));
                         }
                         return Propagation::Stop;
                     }
@@ -1931,14 +2012,14 @@ fn wire_plot_events(
                     if mode != 0 {
                         win.release_pointer(plot_host);
                         if mode == 2 {
-                            push_action(&a, &d, ViewAction::ChartRulerFinish);
+                            push_action(&a, &d, ViewAction::ChartRulerFinish(surface_id));
                         }
                     }
                     Propagation::Continue
                 }
                 RoutedEvent::PointerLeave => {
                     if drag_mode.get() == 0 {
-                        push_action(&a, &d, ViewAction::ChartHoverLeave);
+                        push_action(&a, &d, ViewAction::ChartHoverLeave(surface_id));
                     }
                     Propagation::Continue
                 }
@@ -1946,7 +2027,7 @@ fn wire_plot_events(
                     key: KeyCode::Escape,
                     ..
                 } => {
-                    push_action(&a, &d, ViewAction::ChartEscape);
+                    push_action(&a, &d, ViewAction::ChartEscape(surface_id));
                     Propagation::Stop
                 }
                 _ => Propagation::Continue,
@@ -1957,6 +2038,7 @@ fn wire_plot_events(
 fn wire_xaxis_events(
     ui: &mut UiContext<'_>,
     x_axis_row: NodeId,
+    surface_id: ChartSurfaceId,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) {
@@ -1981,10 +2063,10 @@ fn wire_xaxis_events(
                     if now_s - prev_s <= DOUBLE_CLICK_S {
                         last_down_s.set(-10.0);
                         dragging.set(false);
-                        push_action(&a, &d, ViewAction::ResetZoom);
+                        push_action(&a, &d, ViewAction::ResetZoom(Some(surface_id)));
                         return Propagation::Stop;
                     }
-                    let norm = if rect.size.width.0 > 1.0 {
+                    let norm = if rect.size.width.0.is_finite() && rect.size.width.0 > 1.0 {
                         f64::from((position.x.0 - rect.origin.x.0) / rect.size.width.0)
                     } else {
                         0.5
@@ -1993,7 +2075,7 @@ fn wire_xaxis_events(
                     start_x.set(position.x.0);
                     anchor_norm.set(norm);
                     win.capture_pointer(x_axis_row);
-                    push_action(&a, &d, ViewAction::ChartXAxisStretchStart);
+                    push_action(&a, &d, ViewAction::ChartXAxisStretchStart(surface_id));
                     Propagation::Stop
                 }
                 RoutedEvent::PointerMove { position, .. } if dragging.get() => {
@@ -2002,6 +2084,7 @@ fn wire_xaxis_events(
                         &a,
                         &d,
                         ViewAction::ChartXAxisStretchMove {
+                            surface: surface_id,
                             total_dx_px: total_dx,
                             norm_x: anchor_norm.get(),
                         },
@@ -2014,13 +2097,13 @@ fn wire_xaxis_events(
                 } if dragging.get() => {
                     dragging.set(false);
                     win.release_pointer(x_axis_row);
-                    push_action(&a, &d, ViewAction::ChartXAxisStretchEnd);
+                    push_action(&a, &d, ViewAction::ChartXAxisStretchEnd(surface_id));
                     Propagation::Stop
                 }
                 RoutedEvent::PointerCancel if dragging.get() => {
                     dragging.set(false);
                     win.release_pointer(x_axis_row);
-                    push_action(&a, &d, ViewAction::ChartXAxisStretchEnd);
+                    push_action(&a, &d, ViewAction::ChartXAxisStretchEnd(surface_id));
                     Propagation::Stop
                 }
                 _ => Propagation::Continue,

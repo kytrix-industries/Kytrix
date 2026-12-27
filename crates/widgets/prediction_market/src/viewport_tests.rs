@@ -1,6 +1,12 @@
-use crate::viewport::{
-    BREAKPOINT_MEDIUM_MAX, BREAKPOINT_NARROW_MAX, BreakpointTier, ChartViewport,
-    compute_safe_plot_rect,
+use crate::{
+    config::SubPanelDock,
+    viewport::{
+        BREAKPOINT_MEDIUM_MAX, BREAKPOINT_NARROW_MAX, BreakpointTier, ChartViewport,
+        DETAIL_BOTTOM_MAX_H_PX, DETAIL_BOTTOM_MIN_H_PX, DETAIL_DOCK_BOTTOM_MIN_H_PX,
+        DETAIL_DOCK_RIGHT_MIN_W_PX, DETAIL_RIGHT_MAX_W_PX, DETAIL_RIGHT_MIN_W_PX, DetailHostLayout,
+        DetailHostMode, compute_safe_plot_rect, effective_subpanel_dock, resolve_detail_host_mode,
+        resolve_detail_inline_tier,
+    },
 };
 
 #[test]
@@ -22,6 +28,120 @@ fn breakpoint_tier_matches_exact_thresholds() {
     assert_eq!(
         BreakpointTier::from_width(BREAKPOINT_MEDIUM_MAX),
         BreakpointTier::Wide
+    );
+}
+
+#[test]
+fn detail_host_mode_thresholds_and_clamping() {
+    assert_eq!(
+        resolve_detail_inline_tier(DETAIL_DOCK_RIGHT_MIN_W_PX, 200.0),
+        DetailHostLayout {
+            mode: DetailHostMode::DockRight,
+            inline_extent_px: DETAIL_RIGHT_MIN_W_PX,
+        }
+    );
+    assert_eq!(
+        resolve_detail_inline_tier(800.0, 500.0),
+        DetailHostLayout {
+            mode: DetailHostMode::DockRight,
+            inline_extent_px: 360.0,
+        }
+    );
+    assert_eq!(
+        resolve_detail_inline_tier(1200.0, 500.0),
+        DetailHostLayout {
+            mode: DetailHostMode::DockRight,
+            inline_extent_px: DETAIL_RIGHT_MAX_W_PX,
+        }
+    );
+    assert_eq!(
+        resolve_detail_inline_tier(
+            DETAIL_DOCK_RIGHT_MIN_W_PX - 0.1,
+            DETAIL_DOCK_BOTTOM_MIN_H_PX
+        ),
+        DetailHostLayout {
+            mode: DetailHostMode::DockBottom,
+            inline_extent_px: DETAIL_BOTTOM_MIN_H_PX,
+        }
+    );
+    assert_eq!(
+        resolve_detail_inline_tier(500.0, 700.0),
+        DetailHostLayout {
+            mode: DetailHostMode::DockBottom,
+            inline_extent_px: DETAIL_BOTTOM_MAX_H_PX,
+        }
+    );
+    assert_eq!(
+        resolve_detail_inline_tier(
+            DETAIL_DOCK_RIGHT_MIN_W_PX - 0.1,
+            DETAIL_DOCK_BOTTOM_MIN_H_PX - 0.1
+        ),
+        DetailHostLayout {
+            mode: DetailHostMode::Hidden,
+            inline_extent_px: 0.0,
+        }
+    );
+    assert_eq!(
+        resolve_detail_inline_tier(f32::NAN, f32::INFINITY),
+        DetailHostLayout {
+            mode: DetailHostMode::Hidden,
+            inline_extent_px: 0.0,
+        }
+    );
+    assert_eq!(
+        resolve_detail_inline_tier(-100.0, f32::NEG_INFINITY),
+        DetailHostLayout {
+            mode: DetailHostMode::Hidden,
+            inline_extent_px: 0.0,
+        }
+    );
+
+    assert_eq!(
+        resolve_detail_host_mode(false, true, true, 800.0, 500.0).mode,
+        DetailHostMode::Hidden
+    );
+    assert_eq!(
+        resolve_detail_host_mode(true, false, true, 800.0, 500.0).mode,
+        DetailHostMode::Hidden
+    );
+    assert_eq!(
+        resolve_detail_host_mode(true, true, false, 619.9, 379.9).mode,
+        DetailHostMode::Hidden
+    );
+    assert_eq!(
+        resolve_detail_host_mode(true, true, true, 619.9, 379.9).mode,
+        DetailHostMode::Modal
+    );
+    assert_eq!(
+        resolve_detail_host_mode(true, true, true, 620.0, 200.0),
+        DetailHostLayout {
+            mode: DetailHostMode::DockRight,
+            inline_extent_px: DETAIL_RIGHT_MIN_W_PX,
+        }
+    );
+    assert_eq!(
+        resolve_detail_host_mode(true, true, true, 619.9, 380.0),
+        DetailHostLayout {
+            mode: DetailHostMode::DockBottom,
+            inline_extent_px: DETAIL_BOTTOM_MIN_H_PX,
+        }
+    );
+
+    assert_eq!(
+        effective_subpanel_dock(BreakpointTier::Wide, SubPanelDock::Right),
+        SubPanelDock::Right
+    );
+    assert_eq!(
+        effective_subpanel_dock(BreakpointTier::Wide, SubPanelDock::Bottom),
+        SubPanelDock::Bottom
+    );
+    assert_eq!(
+        effective_subpanel_dock(BreakpointTier::Medium, SubPanelDock::Right),
+        SubPanelDock::Bottom
+    );
+    assert_eq!(
+        effective_subpanel_dock(BreakpointTier::Narrow, SubPanelDock::Right),
+        SubPanelDock::Bottom
     );
 }
 

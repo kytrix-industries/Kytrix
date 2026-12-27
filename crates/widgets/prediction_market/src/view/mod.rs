@@ -3,6 +3,7 @@ pub mod book;
 pub mod chart_surface;
 pub mod chrome;
 pub mod depth;
+pub mod detail_panel;
 pub mod outcomes;
 pub mod rules;
 pub mod scanner;

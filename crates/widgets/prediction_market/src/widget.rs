@@ -44,8 +44,8 @@ use widget::{
 use crate::{
     clock::{PredictionClock, SystemPredictionClock},
     config::{
-        ChartMode, MAX_PINNED_MARKETS, PinToggleResult, PredictionMarketTabConfig, SubPanelDock,
-        SubPanelTab, WidgetMode,
+        ChartMode, DetailTab, MAX_PINNED_MARKETS, NarrowTab, PinToggleResult,
+        PredictionMarketTabConfig, PrimarySubpanelTab, WidgetMode,
     },
     distribution::{ImpliedDistribution, detect_implied_distribution},
     math::format_odds,
@@ -54,7 +54,9 @@ use crate::{
         BaseScene, BaseSceneOptions, PredictionSceneScratch, RangeRulerAnchor, RangeRulerEval,
         SeriesSceneInput, build_base_scene, build_distribution_scene, evaluate_hover,
     },
-    service::{PredictionMarketService, PredictionServiceEvent, TranslationFailureKind},
+    service::{
+        PredictionMarketService, PredictionServiceEvent, SeriesSlotKind, TranslationFailureKind,
+    },
     store::{
         DEFAULT_BOOK_WINDOW_ROWS, GroupedBookSnapshot, PredictionBookEngine, PredictionMarketWarm,
         ScannerStore, SeriesStore, TradeTapeRing, TranslationCache, VenueScannerStatus,
@@ -62,18 +64,23 @@ use crate::{
     },
     view::{
         actions::{
-            ActionSink, NarrowViewTab, TelemetrySnapshot, ViewAction, new_action_sink,
-            record_base_chart_build, record_hover_update, telemetry_base_chart_builds,
-            telemetry_hover_updates, telemetry_scanner_mounts, telemetry_series_clones,
-            telemetry_snapshot, telemetry_subpanel_mounts, telemetry_toolbar_rebuilds,
+            ActionSink, ChartSurfaceId, TelemetrySnapshot, ViewAction, new_action_sink,
+            record_base_chart_build, record_detail_base_chart_build, record_detail_hover_update,
+            record_hover_update, telemetry_base_chart_builds, telemetry_detail_base_chart_builds,
+            telemetry_detail_hover_updates, telemetry_detail_panel_mounts, telemetry_hover_updates,
+            telemetry_scanner_mounts, telemetry_series_clones, telemetry_snapshot,
+            telemetry_subpanel_mounts, telemetry_toolbar_rebuilds,
         },
         book::BookOverlayState,
         chart_surface::{ChartOverlayState, ChartSurface, LegendChipInfo},
-        chrome::{ChromeView, SummaryStripData},
+        chrome::{ChartOptionsAvailability, ChromeView, SummaryStripData},
         scanner::ScannerView,
         subpanel::SubPanelContainer,
     },
-    viewport::{BreakpointTier, ChartViewport, compute_safe_plot_rect},
+    viewport::{
+        BreakpointTier, ChartViewport, DetailHostMode, compute_safe_plot_rect,
+        resolve_detail_host_mode, resolve_detail_inline_tier,
+    },
 };
 
 pub const WIDGET_ID: WidgetId = WidgetId::new_static("kytrix.prediction_market");
@@ -95,19 +102,25 @@ impl DirtyFlags {
     const TOOLBAR: Self = Self(1 << 0);
     const SUMMARY: Self = Self(1 << 1);
     const SCANNER: Self = Self(1 << 2);
-    const BASE_CHART: Self = Self(1 << 3);
-    const HOVER_CHART: Self = Self(1 << 4);
-    const HOVER_CURSOR_Y: Self = Self(1 << 5);
-    const RULER_ONLY: Self = Self(1 << 6);
-    const SUBPANEL_LAYOUT: Self = Self(1 << 7);
-    const OUTCOMES: Self = Self(1 << 8);
-    const BOOK: Self = Self(1 << 9);
-    const DEPTH: Self = Self(1 << 10);
-    const TRADES: Self = Self(1 << 11);
-    const RULES: Self = Self(1 << 12);
-    const STREAMS: Self = Self(1 << 13);
-    const LEGEND: Self = Self(1 << 14);
-    const ALL: Self = Self((1 << 15) - 1);
+    const MAIN_BASE_CHART: Self = Self(1 << 3);
+    const MAIN_HOVER_CHART: Self = Self(1 << 4);
+    const MAIN_HOVER_CURSOR_Y: Self = Self(1 << 5);
+    const MAIN_RULER_ONLY: Self = Self(1 << 6);
+    const MAIN_LEGEND: Self = Self(1 << 7);
+    const DETAIL_BASE_CHART: Self = Self(1 << 8);
+    const DETAIL_HOVER_CHART: Self = Self(1 << 9);
+    const DETAIL_HOVER_CURSOR_Y: Self = Self(1 << 10);
+    const DETAIL_RULER_ONLY: Self = Self(1 << 11);
+    const DETAIL_LEGEND: Self = Self(1 << 12);
+    const SUBPANEL_LAYOUT: Self = Self(1 << 13);
+    const OUTCOMES: Self = Self(1 << 14);
+    const BOOK: Self = Self(1 << 15);
+    const DEPTH: Self = Self(1 << 16);
+    const TRADES: Self = Self(1 << 17);
+    const RULES: Self = Self(1 << 18);
+    const STREAMS: Self = Self(1 << 19);
+    const POPOVER_SYNC: Self = Self(1 << 20);
+    const ALL: Self = Self((1 << 21) - 1);
 
     const fn insert(&mut self, other: Self) {
         self.0 |= other.0;
@@ -124,6 +137,41 @@ impl DirtyFlags {
     const fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    const fn base_chart(surface: ChartSurfaceId) -> Self {
+        match surface {
+            ChartSurfaceId::Main => Self::MAIN_BASE_CHART,
+            ChartSurfaceId::Detail => Self::DETAIL_BASE_CHART,
+        }
+    }
+
+    const fn hover_chart(surface: ChartSurfaceId) -> Self {
+        match surface {
+            ChartSurfaceId::Main => Self::MAIN_HOVER_CHART,
+            ChartSurfaceId::Detail => Self::DETAIL_HOVER_CHART,
+        }
+    }
+
+    const fn hover_cursor_y(surface: ChartSurfaceId) -> Self {
+        match surface {
+            ChartSurfaceId::Main => Self::MAIN_HOVER_CURSOR_Y,
+            ChartSurfaceId::Detail => Self::DETAIL_HOVER_CURSOR_Y,
+        }
+    }
+
+    const fn ruler_only(surface: ChartSurfaceId) -> Self {
+        match surface {
+            ChartSurfaceId::Main => Self::MAIN_RULER_ONLY,
+            ChartSurfaceId::Detail => Self::DETAIL_RULER_ONLY,
+        }
+    }
+
+    const fn legend(surface: ChartSurfaceId) -> Self {
+        match surface {
+            ChartSurfaceId::Main => Self::MAIN_LEGEND,
+            ChartSurfaceId::Detail => Self::DETAIL_LEGEND,
+        }
+    }
 }
 
 impl std::ops::BitOr for DirtyFlags {
@@ -137,6 +185,39 @@ impl std::ops::BitOr for DirtyFlags {
 impl std::ops::BitOrAssign for DirtyFlags {
     fn bitor_assign(&mut self, rhs: Self) {
         self.0 |= rhs.0;
+    }
+}
+
+#[derive(Default)]
+struct ChartRuntimeState {
+    viewport: ChartViewport,
+    cached_base_scene: Option<BaseScene>,
+    hidden_legs: AHashSet<PredictionLegRef>,
+    hovered_legend_leg: Option<PredictionLegRef>,
+    hover_local: Option<(f32, f32)>,
+    last_hover_snapped_ts: Option<i64>,
+    hover_active: bool,
+    ruler_anchor: Option<RangeRulerAnchor>,
+    ruler_eval: Option<RangeRulerEval>,
+    xaxis_stretch_bounds: Option<(f64, f64)>,
+    series_loading: bool,
+    series_error: Option<SmolStr>,
+}
+
+impl ChartRuntimeState {
+    fn reset_all(&mut self) {
+        self.viewport.clear();
+        self.cached_base_scene = None;
+        self.hidden_legs.clear();
+        self.hovered_legend_leg = None;
+        self.hover_local = None;
+        self.last_hover_snapped_ts = None;
+        self.hover_active = false;
+        self.ruler_anchor = None;
+        self.ruler_eval = None;
+        self.xaxis_stretch_bounds = None;
+        self.series_loading = false;
+        self.series_error = None;
     }
 }
 
@@ -162,31 +243,25 @@ struct PredictionMarketBody {
     book: PredictionBookEngine,
     book_snapshot: GroupedBookSnapshot,
     trades: TradeTapeRing,
-    viewport: ChartViewport,
     translations: TranslationCache,
     event_detail: Option<PredictionEventDetail>,
     cached_dist: Option<ImpliedDistribution>,
-    cached_base_scene: Option<BaseScene>,
+    main_chart: ChartRuntimeState,
+    detail_chart: ChartRuntimeState,
     scene_scratch: PredictionSceneScratch,
     events_scratch: Vec<PredictionServiceEvent>,
-    hidden_legs: AHashSet<PredictionLegRef>,
-    hovered_legend_leg: Option<PredictionLegRef>,
-    hover_local: Option<(f32, f32)>,
-    last_hover_snapped_ts: Option<i64>,
-    hover_active: bool,
-    ruler_anchor: Option<RangeRulerAnchor>,
-    ruler_eval: Option<RangeRulerEval>,
-    xaxis_stretch_bounds: Option<(f64, f64)>,
     projected_book_price: Option<f64>,
     body_width: f32,
     body_height: f32,
-    narrow_tab: NarrowViewTab,
+    subpanel_body_w: f32,
+    subpanel_body_h: f32,
+    detail_modal_requested: bool,
+    detail_host_mode: DetailHostMode,
+    narrow_tab: NarrowTab,
     dirty: DirtyFlags,
     seen_venue_gen: u64,
     last_countdown_sec: i64,
     last_whale_cue_ms: Option<i64>,
-    series_loading: bool,
-    series_error: Option<SmolStr>,
     book_overlay: BookOverlayState,
     translating: bool,
     tabs_dirty: bool,
@@ -278,12 +353,24 @@ impl PredictionMarketWidget {
         telemetry_subpanel_mounts()
     }
 
+    pub fn detail_panel_mounts(&self) -> u64 {
+        telemetry_detail_panel_mounts()
+    }
+
     pub fn base_chart_builds(&self) -> u64 {
         telemetry_base_chart_builds()
     }
 
+    pub fn detail_base_chart_builds(&self) -> u64 {
+        telemetry_detail_base_chart_builds()
+    }
+
     pub fn hover_updates(&self) -> u64 {
         telemetry_hover_updates()
+    }
+
+    pub fn detail_hover_updates(&self) -> u64 {
+        telemetry_detail_hover_updates()
     }
 
     pub fn series_clones(&self) -> u64 {
@@ -311,7 +398,15 @@ impl PredictionMarketWidget {
     }
 
     pub const fn viewport(&self) -> &ChartViewport {
-        &self.body.viewport
+        &self.body.main_chart.viewport
+    }
+
+    pub const fn detail_viewport(&self) -> &ChartViewport {
+        &self.body.detail_chart.viewport
+    }
+
+    pub const fn detail_host_mode(&self) -> DetailHostMode {
+        self.body.detail_host_mode
     }
 
     pub const fn event_detail(&self) -> Option<&PredictionEventDetail> {
@@ -352,6 +447,13 @@ impl PredictionMarketWidget {
 
     pub fn chart_surface(&self) -> Option<&ChartSurface> {
         self.body.chart.as_ref()
+    }
+
+    pub fn detail_chart_surface(&self) -> Option<&ChartSurface> {
+        self.body
+            .subpanel
+            .as_ref()
+            .and_then(SubPanelContainer::detail_chart)
     }
 
     pub fn scanner_view(&self) -> Option<&ScannerView> {
@@ -541,35 +643,71 @@ impl PredictionMarketBody {
             book: PredictionBookEngine::new(),
             book_snapshot: GroupedBookSnapshot::default(),
             trades: TradeTapeRing::new(),
-            viewport: ChartViewport::default(),
             translations: TranslationCache::new(),
             event_detail: None,
             cached_dist: None,
-            cached_base_scene: None,
+            main_chart: ChartRuntimeState::default(),
+            detail_chart: ChartRuntimeState::default(),
             scene_scratch: PredictionSceneScratch::default(),
             events_scratch: Vec::with_capacity(32),
-            hidden_legs: AHashSet::new(),
-            hovered_legend_leg: None,
-            hover_local: None,
-            last_hover_snapped_ts: None,
-            hover_active: false,
-            ruler_anchor: None,
-            ruler_eval: None,
-            xaxis_stretch_bounds: None,
             projected_book_price: None,
             body_width: vp.width.0.max(320.0),
             body_height: vp.height.0.max(260.0),
-            narrow_tab: NarrowViewTab::Chart,
+            subpanel_body_w: 0.0,
+            subpanel_body_h: 0.0,
+            detail_modal_requested: false,
+            detail_host_mode: DetailHostMode::Hidden,
+            narrow_tab: NarrowTab::Trend,
             dirty: DirtyFlags::ALL,
             seen_venue_gen: ctx.host.venue_tracker_generation(),
             last_countdown_sec: now_sec,
             last_whale_cue_ms: None,
-            series_loading: false,
-            series_error: None,
             book_overlay: BookOverlayState::Ready,
             translating: false,
             tabs_dirty: false,
             pending_tab_op: None,
+        }
+    }
+
+    fn chart_state(&self, surface: ChartSurfaceId) -> &ChartRuntimeState {
+        match surface {
+            ChartSurfaceId::Main => &self.main_chart,
+            ChartSurfaceId::Detail => &self.detail_chart,
+        }
+    }
+
+    fn chart_state_mut(&mut self, surface: ChartSurfaceId) -> &mut ChartRuntimeState {
+        match surface {
+            ChartSurfaceId::Main => &mut self.main_chart,
+            ChartSurfaceId::Detail => &mut self.detail_chart,
+        }
+    }
+
+    fn chart_surface_mut(&mut self, surface: ChartSurfaceId) -> Option<&mut ChartSurface> {
+        match surface {
+            ChartSurfaceId::Main => self.chart.as_mut(),
+            ChartSurfaceId::Detail => self
+                .subpanel
+                .as_mut()
+                .and_then(SubPanelContainer::detail_chart_mut),
+        }
+    }
+
+    fn legs_for_surface(&self, surface: ChartSurfaceId) -> &[PredictionLegRef] {
+        match surface {
+            ChartSurfaceId::Main => self.series.visible_legs(),
+            ChartSurfaceId::Detail => self.series.detail_visible_legs(),
+        }
+    }
+
+    fn color_slot_for_surface(
+        &self,
+        surface: ChartSurfaceId,
+        leg: &PredictionLegRef,
+    ) -> Option<u8> {
+        match surface {
+            ChartSurfaceId::Main => self.series.color_slot(leg),
+            ChartSurfaceId::Detail => self.series.detail_color_slot(leg),
         }
     }
 
@@ -627,6 +765,7 @@ impl PredictionMarketBody {
                     );
                     let chart = ChartSurface::mount(
                         sub.chart_slot(),
+                        ChartSurfaceId::Main,
                         &mut ctx.ui,
                         &ctx.host.language,
                         Rc::clone(&self.actions),
@@ -648,18 +787,57 @@ impl PredictionMarketBody {
         tab.selection.as_ref().map(event_ref_from_selection)
     }
 
-    fn focused_market(&self, config: &PredictionMarketTabConfig) -> Option<&PredictionMarket> {
-        focused_market_of(self.event_detail.as_ref(), config)
+    fn detail_market(&self, config: &PredictionMarketTabConfig) -> Option<&PredictionMarket> {
+        let detail = self.event_detail.as_ref()?;
+        let mid = config.detail_market_id.as_deref()?;
+        detail
+            .markets
+            .iter()
+            .find(|m| m.market.market_id.as_str() == mid)
     }
 
-    fn focused_leg_ref(&self, config: &PredictionMarketTabConfig) -> Option<PredictionLegRef> {
-        let mkt = self.focused_market(config)?;
-        if let Some(lid) = config.focused_leg_id.as_deref()
+    fn detail_leg_ref(&self, config: &PredictionMarketTabConfig) -> Option<PredictionLegRef> {
+        let mkt = self.detail_market(config)?;
+        if let Some(lid) = config.detail_leg_id.as_deref()
             && let Some(l) = mkt.legs.iter().find(|l| l.leg.leg_id.as_str() == lid)
         {
             return Some(l.leg.clone());
         }
         primary_leg_of_market(mkt)
+    }
+
+    fn summary_lead_market(&self) -> Option<&PredictionMarket> {
+        summary_lead_market_of(self.event_detail.as_ref())
+    }
+
+    fn summary_leg_ref(&self) -> Option<PredictionLegRef> {
+        self.summary_lead_market().and_then(primary_leg_of_market)
+    }
+
+    fn stream_target_leg(&self, config: &PredictionMarketTabConfig) -> Option<PredictionLegRef> {
+        self.detail_leg_ref(config).or_else(|| {
+            if config.show_bid_ask_guides || config.whale_sound_enabled {
+                self.summary_leg_ref()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn is_outcomes_visible(
+        &self,
+        config: &PredictionMarketTabConfig,
+        tier: BreakpointTier,
+    ) -> bool {
+        if config.mode != WidgetMode::Monitor {
+            return false;
+        }
+        match tier {
+            BreakpointTier::Narrow => self.narrow_tab == NarrowTab::Outcomes,
+            BreakpointTier::Medium | BreakpointTier::Wide => {
+                config.subpanel_open && config.primary_tab == PrimarySubpanelTab::Outcomes
+            }
+        }
     }
 
     fn sync_streams_for_monitor(
@@ -683,15 +861,20 @@ impl PredictionMarketBody {
             return;
         };
 
-        let vis_legs: Vec<PredictionLegRef> = self.series.visible_legs().to_vec();
-        if !vis_legs.is_empty() {
-            self.service.sync_series_stream(
-                Arc::clone(&source),
-                event.clone(),
-                vis_legs,
-                tab.config.range,
-            );
-        }
+        let union_legs = self.series.union_active_legs();
+        self.service.sync_series_stream(
+            Arc::clone(&source),
+            event.clone(),
+            union_legs,
+            tab.config.range,
+        );
+
+        let detail_visible = self.detail_host_mode != DetailHostMode::Hidden;
+        let book_active = (detail_visible
+            && matches!(tab.config.detail_tab, DetailTab::Book | DetailTab::Depth))
+            || tab.config.show_bid_ask_guides;
+        let trades_active = (detail_visible && tab.config.detail_tab == DetailTab::Trades)
+            || tab.config.whale_sound_enabled;
 
         let all_legs: Vec<PredictionLegRef> = self
             .series
@@ -699,21 +882,23 @@ impl PredictionMarketBody {
             .iter()
             .map(|l| l.leg.clone())
             .collect();
-        if let Some(leg) = self.focused_leg_ref(&tab.config) {
-            self.service.sync_book_subscription(
-                Arc::clone(&source),
-                event.clone(),
-                all_legs.clone(),
-                leg.clone(),
-                tab.config.is_book_stream_active(),
-            );
-            self.service.sync_trades_subscription(
-                source,
-                event,
-                all_legs,
-                leg,
-                tab.config.is_trades_stream_active(),
-            );
+
+        match self.stream_target_leg(&tab.config) {
+            Some(leg) => {
+                self.service.sync_book_subscription(
+                    Arc::clone(&source),
+                    event.clone(),
+                    all_legs.clone(),
+                    leg.clone(),
+                    book_active,
+                );
+                self.service
+                    .sync_trades_subscription(source, event, all_legs, leg, trades_active);
+            }
+            None => {
+                self.service.stop_book_subscription();
+                self.service.stop_trades_subscription();
+            }
         }
     }
 
@@ -754,17 +939,18 @@ impl PredictionMarketBody {
 
         let has_detail = self.event_detail.as_ref().is_some_and(|d| d.event == event);
         if !has_detail || force_refetch {
-            self.series_loading = true;
-            self.series_error = None;
+            self.main_chart.series_loading = true;
+            self.main_chart.series_error = None;
             self.service
                 .fetch_event_detail(Arc::clone(&source), event.clone());
         } else {
-            self.maybe_fetch_missing_series(&source, &event, &tab.config, force_refetch);
+            self.maybe_fetch_missing_main_series(&source, &event, &tab.config, force_refetch);
+            self.maybe_fetch_missing_detail_series(&source, &event, &tab.config, force_refetch);
             self.sync_streams_for_monitor(tab, ctx);
         }
     }
 
-    fn maybe_fetch_missing_series(
+    fn maybe_fetch_missing_main_series(
         &mut self,
         source: &Arc<dyn MarketDataSource>,
         event: &PredictionEventRef,
@@ -775,25 +961,166 @@ impl PredictionMarketBody {
         if vis.is_empty() {
             return;
         }
-        let all_cached = !force
-            && vis
-                .iter()
-                .all(|leg| self.series.get(leg, config.range).is_some());
-        if all_cached {
-            self.series_loading = false;
+        let to_fetch = if force {
+            vis.to_vec()
+        } else {
+            self.series.missing_legs(vis, config.range)
+        };
+        if to_fetch.is_empty() {
+            self.main_chart.series_loading = false;
             if let Some((lo, hi)) = self.series.visible_time_bounds(config.range) {
-                self.viewport.set_data_bounds(lo, hi);
+                self.main_chart.viewport.set_data_bounds(lo, hi);
             }
             return;
         }
-        self.series_loading = true;
-        self.series_error = None;
-        self.service.fetch_series(
-            Arc::clone(source),
-            event.clone(),
-            vis.to_vec(),
-            config.range,
+        self.main_chart.series_loading = true;
+        self.main_chart.series_error = None;
+        self.service
+            .fetch_series(Arc::clone(source), event.clone(), to_fetch, config.range);
+    }
+
+    fn maybe_fetch_missing_detail_series(
+        &mut self,
+        source: &Arc<dyn MarketDataSource>,
+        event: &PredictionEventRef,
+        config: &PredictionMarketTabConfig,
+        force: bool,
+    ) {
+        let vis = self.series.detail_visible_legs();
+        if vis.is_empty() {
+            self.detail_chart.series_loading = false;
+            return;
+        }
+        let to_fetch = if force {
+            vis.to_vec()
+        } else {
+            self.series.missing_legs(vis, config.range)
+        };
+        if to_fetch.is_empty() {
+            self.detail_chart.series_loading = false;
+            if let Some((lo, hi)) = self.series.detail_time_bounds(config.range) {
+                self.detail_chart.viewport.set_data_bounds(lo, hi);
+            }
+            return;
+        }
+        self.detail_chart.series_loading = true;
+        self.detail_chart.series_error = None;
+        self.service
+            .fetch_detail_series(Arc::clone(source), event.clone(), to_fetch, config.range);
+    }
+
+    fn maybe_auto_open_binary_detail(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let tier = BreakpointTier::from_width(self.body_width);
+        if !self.is_outcomes_visible(&tab.config, tier) {
+            return;
+        }
+        if tab.config.detail_market_id.is_some() || tab.config.detail_dismissed_by_user {
+            return;
+        }
+        let inline = resolve_detail_inline_tier(self.subpanel_body_w, self.subpanel_body_h);
+        if inline.mode == DetailHostMode::Hidden {
+            return;
+        }
+        let Some(market_id) = self
+            .event_detail
+            .as_ref()
+            .filter(|d| d.markets.len() == 1)
+            .map(|d| d.markets[0].market.market_id.clone())
+        else {
+            return;
+        };
+        self.open_detail_market(tab, market_id, false, ctx);
+    }
+
+    fn open_detail_market(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
+        market_id: SmolStr,
+        from_user_click: bool,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        tab.config.detail_dismissed_by_user = false;
+        let inline = resolve_detail_inline_tier(self.subpanel_body_w, self.subpanel_body_h);
+        if from_user_click && inline.mode == DetailHostMode::Hidden {
+            self.detail_modal_requested = true;
+        } else if inline.mode != DetailHostMode::Hidden {
+            self.detail_modal_requested = false;
+        }
+
+        let changed = tab.config.detail_market_id.as_deref() != Some(market_id.as_str());
+        if changed {
+            tab.config.detail_market_id = Some(market_id);
+            tab.config.detail_leg_id = None;
+            self.clear_hover_state(ChartSurfaceId::Detail, ctx);
+            self.detail_chart.reset_all();
+            self.reset_detail_book_trades();
+            if let Some(detail) = &self.event_detail {
+                let _ = self
+                    .series
+                    .sync_detail_market(detail, tab.config.detail_market_id.as_deref());
+            }
+            if let Some(event) = Self::resolve_target_event(tab)
+                && let Some(src) = ctx.host.service::<dyn MarketDataSource>()
+            {
+                self.maybe_fetch_missing_detail_series(&src, &event, &tab.config, false);
+            }
+        } else if self.series.detail_visible_legs().is_empty()
+            && let Some(detail) = &self.event_detail
+        {
+            let _ = self
+                .series
+                .sync_detail_market(detail, tab.config.detail_market_id.as_deref());
+            if let Some(event) = Self::resolve_target_event(tab)
+                && let Some(src) = ctx.host.service::<dyn MarketDataSource>()
+            {
+                self.maybe_fetch_missing_detail_series(&src, &event, &tab.config, false);
+            }
+        }
+
+        self.dirty.insert(
+            DirtyFlags::SUBPANEL_LAYOUT
+                | DirtyFlags::OUTCOMES
+                | DirtyFlags::DETAIL_BASE_CHART
+                | DirtyFlags::DETAIL_LEGEND
+                | DirtyFlags::BOOK
+                | DirtyFlags::DEPTH
+                | DirtyFlags::TRADES
+                | DirtyFlags::RULES
+                | DirtyFlags::STREAMS
+                | DirtyFlags::POPOVER_SYNC,
         );
+        ctx.mark_config_dirty();
+    }
+
+    fn close_detail_panel(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        self.detail_modal_requested = false;
+        tab.config.detail_market_id = None;
+        tab.config.detail_leg_id = None;
+        tab.config.detail_dismissed_by_user = true;
+        if let Some(sub) = &mut self.subpanel {
+            sub.close_detail_modal(ctx.ui.window);
+            sub.clear_inline_detail_hover(ctx.ui.window, &ctx.ui.theme);
+        }
+        self.detail_chart.reset_all();
+        self.series.clear_detail_legs();
+        self.service.cancel_detail_series();
+        self.reset_detail_book_trades();
+        self.dirty.insert(
+            DirtyFlags::SUBPANEL_LAYOUT
+                | DirtyFlags::OUTCOMES
+                | DirtyFlags::RULES
+                | DirtyFlags::STREAMS
+                | DirtyFlags::POPOVER_SYNC,
+        );
+        ctx.mark_config_dirty();
     }
 
     fn trigger_translation_if_enabled(
@@ -883,7 +1210,6 @@ impl PredictionMarketBody {
         let now_ms = self.clock.now_ms();
         let mut scanner_dirty = false;
         let active_event = Self::resolve_target_event(tab);
-        let active_leg = self.focused_leg_ref(&tab.config);
 
         let mut events = std::mem::take(&mut self.events_scratch);
         for ev in events.drain(..) {
@@ -903,15 +1229,24 @@ impl PredictionMarketBody {
                     if active_event.as_ref() != Some(&event) {
                         continue;
                     }
-                    let _ = self.series.sync_event_detail(
-                        &detail,
-                        &tab.config.pinned_market_ids,
-                        tab.config.drilldown_market_id.as_deref(),
-                    );
-                    if tab.config.focused_market_id.is_none()
-                        && let Some(first) = detail.markets.first()
+                    let _ = self
+                        .series
+                        .sync_event_detail(&detail, &tab.config.pinned_market_ids);
+                    if let Some(mid) = tab.config.detail_market_id.as_deref()
+                        && !detail
+                            .markets
+                            .iter()
+                            .any(|m| m.market.market_id.as_str() == mid)
                     {
-                        tab.config.focused_market_id = Some(first.market.market_id.clone());
+                        tab.config.detail_market_id = None;
+                        tab.config.detail_leg_id = None;
+                    }
+                    if tab.config.detail_market_id.is_some() {
+                        let _ = self
+                            .series
+                            .sync_detail_market(&detail, tab.config.detail_market_id.as_deref());
+                    } else {
+                        self.series.clear_detail_legs();
                     }
                     self.cached_dist =
                         detect_implied_distribution(&detail.markets, tab.config.vig_normalized);
@@ -925,16 +1260,22 @@ impl PredictionMarketBody {
                     tab.has_content = true;
                     self.tabs_dirty = true;
                     if let Some(source) = ctx.host.service::<dyn MarketDataSource>() {
-                        self.maybe_fetch_missing_series(&source, &event, &tab.config, false);
+                        self.maybe_fetch_missing_main_series(&source, &event, &tab.config, false);
+                        self.maybe_fetch_missing_detail_series(&source, &event, &tab.config, false);
                     }
+                    self.maybe_auto_open_binary_detail(tab, ctx);
                     self.dirty.insert(
                         DirtyFlags::TOOLBAR
                             | DirtyFlags::SUMMARY
-                            | DirtyFlags::BASE_CHART
-                            | DirtyFlags::LEGEND
+                            | DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::MAIN_LEGEND
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::DETAIL_LEGEND
+                            | DirtyFlags::SUBPANEL_LAYOUT
                             | DirtyFlags::OUTCOMES
                             | DirtyFlags::RULES
-                            | DirtyFlags::STREAMS,
+                            | DirtyFlags::STREAMS
+                            | DirtyFlags::POPOVER_SYNC,
                     );
                     self.trigger_translation_if_enabled(&tab.config, ctx);
                 }
@@ -942,7 +1283,7 @@ impl PredictionMarketBody {
                     if active_event.as_ref() != Some(&event) {
                         continue;
                     }
-                    self.series_loading = false;
+                    self.main_chart.series_loading = false;
                     if self.event_detail.is_none() {
                         tab.status = WidgetStatusState::Failed(FailureSpec::new(
                             "prediction_detail",
@@ -952,6 +1293,7 @@ impl PredictionMarketBody {
                     }
                 }
                 PredictionServiceEvent::SeriesLoaded {
+                    slot,
                     event,
                     range,
                     series,
@@ -959,19 +1301,63 @@ impl PredictionMarketBody {
                     if active_event.as_ref() != Some(&event) {
                         continue;
                     }
-                    self.series_loading = false;
-                    self.series_error = None;
+                    let touches_main = slot == SeriesSlotKind::Main
+                        || series
+                            .iter()
+                            .any(|s| self.series.visible_legs().contains(&s.leg));
+                    let touches_detail = slot == SeriesSlotKind::Detail
+                        || series
+                            .iter()
+                            .any(|s| self.series.detail_visible_legs().contains(&s.leg));
+
                     self.series.ingest_snapshot(range, &series);
-                    if range == tab.config.range {
-                        if let Some((lo, hi)) = self.series.visible_time_bounds(range) {
-                            self.viewport.set_data_bounds(lo, hi);
+
+                    if slot == SeriesSlotKind::Main
+                        || self
+                            .series
+                            .missing_legs(self.series.visible_legs(), tab.config.range)
+                            .is_empty()
+                    {
+                        self.main_chart.series_loading = false;
+                        if slot == SeriesSlotKind::Main {
+                            self.main_chart.series_error = None;
                         }
-                        self.dirty.insert(
-                            DirtyFlags::BASE_CHART | DirtyFlags::LEGEND | DirtyFlags::SUMMARY,
-                        );
+                    }
+                    if slot == SeriesSlotKind::Detail
+                        || self
+                            .series
+                            .missing_legs(self.series.detail_visible_legs(), tab.config.range)
+                            .is_empty()
+                    {
+                        self.detail_chart.series_loading = false;
+                        if slot == SeriesSlotKind::Detail {
+                            self.detail_chart.series_error = None;
+                        }
+                    }
+
+                    if range == tab.config.range {
+                        if touches_main {
+                            if let Some((lo, hi)) = self.series.visible_time_bounds(range) {
+                                self.main_chart.viewport.set_data_bounds(lo, hi);
+                            }
+                            self.dirty.insert(
+                                DirtyFlags::MAIN_BASE_CHART
+                                    | DirtyFlags::MAIN_LEGEND
+                                    | DirtyFlags::SUMMARY,
+                            );
+                        }
+                        if touches_detail {
+                            if let Some((lo, hi)) = self.series.detail_time_bounds(range) {
+                                self.detail_chart.viewport.set_data_bounds(lo, hi);
+                            }
+                            self.dirty
+                                .insert(DirtyFlags::DETAIL_BASE_CHART | DirtyFlags::DETAIL_LEGEND);
+                        }
+                        self.dirty.insert(DirtyFlags::POPOVER_SYNC);
                     }
                 }
                 PredictionServiceEvent::SeriesFailed {
+                    slot,
                     event,
                     range,
                     error,
@@ -979,20 +1365,25 @@ impl PredictionMarketBody {
                     if active_event.as_ref() != Some(&event) || range != tab.config.range {
                         continue;
                     }
-                    self.series_loading = false;
-                    self.series_error = Some(SmolStr::new(error.to_string()));
-                    self.dirty.insert(DirtyFlags::BASE_CHART);
+                    let surface = match slot {
+                        SeriesSlotKind::Main => ChartSurfaceId::Main,
+                        SeriesSlotKind::Detail => ChartSurfaceId::Detail,
+                    };
+                    let st = self.chart_state_mut(surface);
+                    st.series_loading = false;
+                    st.series_error = Some(SmolStr::new(error.to_string()));
+                    self.dirty.insert(DirtyFlags::base_chart(surface));
                 }
                 PredictionServiceEvent::SeriesLive { event, series } => {
                     if active_event.as_ref() != Some(&event) {
                         continue;
                     }
-                    let focus_leg = self.focused_leg_ref(&tab.config);
-                    let prev_focus_p = focus_leg
+                    let summary_leg = self.summary_leg_ref();
+                    let prev_summary_p = summary_leg
                         .as_ref()
                         .and_then(|l| self.series.get(l, tab.config.range))
                         .and_then(|b| b.latest_prob());
-                    let prev_vis: Vec<Option<f32>> = self
+                    let prev_main: Vec<Option<f32>> = self
                         .series
                         .visible_legs()
                         .iter()
@@ -1002,53 +1393,101 @@ impl PredictionMarketBody {
                                 .and_then(|b| b.latest_prob())
                         })
                         .collect();
+                    let prev_detail: Vec<Option<f32>> = self
+                        .series
+                        .detail_visible_legs()
+                        .iter()
+                        .map(|l| {
+                            self.series
+                                .get(l, tab.config.range)
+                                .and_then(|b| b.latest_prob())
+                        })
+                        .collect();
+                    let touches_main = series
+                        .iter()
+                        .any(|s| self.series.visible_legs().contains(&s.leg));
+                    let touches_detail = series
+                        .iter()
+                        .any(|s| self.series.detail_visible_legs().contains(&s.leg));
+
                     if self.series.ingest_live(tab.config.range, &series) {
-                        if let Some((lo, hi)) = self.series.visible_time_bounds(tab.config.range) {
-                            self.viewport.set_data_bounds(lo, hi);
+                        if touches_main {
+                            if let Some((lo, hi)) =
+                                self.series.visible_time_bounds(tab.config.range)
+                            {
+                                self.main_chart.viewport.set_data_bounds(lo, hi);
+                            }
+                            self.dirty.insert(DirtyFlags::MAIN_BASE_CHART);
+                            let main_legend_changed =
+                                self.series.visible_legs().iter().zip(prev_main.iter()).any(
+                                    |(l, &prev)| {
+                                        self.series
+                                            .get(l, tab.config.range)
+                                            .and_then(|b| b.latest_prob())
+                                            != prev
+                                    },
+                                );
+                            if main_legend_changed {
+                                self.dirty.insert(DirtyFlags::MAIN_LEGEND);
+                            }
                         }
-                        self.dirty.insert(DirtyFlags::BASE_CHART);
-                        let legend_changed =
-                            self.series.visible_legs().iter().zip(prev_vis.iter()).any(
-                                |(l, &prev)| {
+                        if touches_detail {
+                            if let Some((lo, hi)) = self.series.detail_time_bounds(tab.config.range)
+                            {
+                                self.detail_chart.viewport.set_data_bounds(lo, hi);
+                            }
+                            self.dirty.insert(DirtyFlags::DETAIL_BASE_CHART);
+                            let detail_legend_changed = self
+                                .series
+                                .detail_visible_legs()
+                                .iter()
+                                .zip(prev_detail.iter())
+                                .any(|(l, &prev)| {
                                     self.series
                                         .get(l, tab.config.range)
                                         .and_then(|b| b.latest_prob())
                                         != prev
-                                },
-                            );
-                        if legend_changed {
-                            self.dirty.insert(DirtyFlags::LEGEND);
+                                });
+                            if detail_legend_changed {
+                                self.dirty.insert(DirtyFlags::DETAIL_LEGEND);
+                            }
                         }
-                        let next_focus_p = focus_leg
+                        let next_summary_p = summary_leg
                             .as_ref()
                             .and_then(|l| self.series.get(l, tab.config.range))
                             .and_then(|b| b.latest_prob());
-                        if prev_focus_p != next_focus_p {
+                        if prev_summary_p != next_summary_p {
                             self.dirty.insert(DirtyFlags::SUMMARY);
                         }
                     }
                 }
                 PredictionServiceEvent::BookLoaded { leg, book } => {
+                    let active_leg = self.stream_target_leg(&tab.config);
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
                     self.book_overlay = BookOverlayState::Ready;
                     if self.book.apply_snapshot(&book) {
-                        let fallback = self.focused_market_fallback_prob(&tab.config);
+                        let fallback = self.stream_leg_fallback_prob(&tab.config);
                         self.book.group_into(
                             tab.config.book_grouping_mult,
                             DEFAULT_BOOK_WINDOW_ROWS,
                             fallback,
                             &mut self.book_snapshot,
                         );
-                        self.dirty
-                            .insert(DirtyFlags::BOOK | DirtyFlags::DEPTH | DirtyFlags::SUMMARY);
+                        self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
+                        if self.leg_matches_summary_lead(&leg) {
+                            self.dirty.insert(DirtyFlags::SUMMARY);
+                        }
                         if tab.config.show_bid_ask_guides {
-                            self.dirty.insert(DirtyFlags::BASE_CHART);
+                            self.dirty.insert(
+                                DirtyFlags::MAIN_BASE_CHART | DirtyFlags::DETAIL_BASE_CHART,
+                            );
                         }
                     }
                 }
                 PredictionServiceEvent::BookFailed { leg, error } => {
+                    let active_leg = self.stream_target_leg(&tab.config);
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
@@ -1059,6 +1498,7 @@ impl PredictionMarketBody {
                     self.dirty.insert(DirtyFlags::BOOK);
                 }
                 PredictionServiceEvent::BookLive { leg, updates } => {
+                    let active_leg = self.stream_target_leg(&tab.config);
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
@@ -1076,7 +1516,7 @@ impl PredictionMarketBody {
                         any_applied |= self.book.apply_update(upd);
                     }
                     if any_applied && affects_window {
-                        let fallback = self.focused_market_fallback_prob(&tab.config);
+                        let fallback = self.stream_leg_fallback_prob(&tab.config);
                         self.book.group_into(
                             tab.config.book_grouping_mult,
                             DEFAULT_BOOK_WINDOW_ROWS,
@@ -1090,14 +1530,19 @@ impl PredictionMarketBody {
                         );
                         self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
                         if next_bbo != prev_bbo {
-                            self.dirty.insert(DirtyFlags::SUMMARY);
+                            if self.leg_matches_summary_lead(&leg) {
+                                self.dirty.insert(DirtyFlags::SUMMARY);
+                            }
                             if tab.config.show_bid_ask_guides {
-                                self.dirty.insert(DirtyFlags::BASE_CHART);
+                                self.dirty.insert(
+                                    DirtyFlags::MAIN_BASE_CHART | DirtyFlags::DETAIL_BASE_CHART,
+                                );
                             }
                         }
                     }
                 }
                 PredictionServiceEvent::TradesLoaded { leg, trades } => {
+                    let active_leg = self.stream_target_leg(&tab.config);
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
@@ -1106,6 +1551,7 @@ impl PredictionMarketBody {
                     self.dirty.insert(DirtyFlags::TRADES);
                 }
                 PredictionServiceEvent::TradesLive { leg, trades } => {
+                    let active_leg = self.stream_target_leg(&tab.config);
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
@@ -1132,8 +1578,10 @@ impl PredictionMarketBody {
                     self.dirty.insert(
                         DirtyFlags::SCANNER
                             | DirtyFlags::SUMMARY
-                            | DirtyFlags::BASE_CHART
-                            | DirtyFlags::LEGEND
+                            | DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::MAIN_LEGEND
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::DETAIL_LEGEND
                             | DirtyFlags::SUBPANEL_LAYOUT
                             | DirtyFlags::OUTCOMES
                             | DirtyFlags::RULES,
@@ -1188,6 +1636,9 @@ impl PredictionMarketBody {
                     {
                         self.body_width = w.max(1.0);
                         self.body_height = h.max(1.0);
+                        if let Some(sub) = &mut self.subpanel {
+                            sub.sync_modal_viewport(ctx.ui.window);
+                        }
                         self.dirty.insert(
                             DirtyFlags::TOOLBAR
                                 | DirtyFlags::SUMMARY
@@ -1199,9 +1650,26 @@ impl PredictionMarketBody {
                         );
                     }
                 }
-                ViewAction::PlotResized => {
+                ViewAction::SubpanelBodyResized(w, h) => {
+                    let nw = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+                    let nh = if h.is_finite() && h > 0.0 { h } else { 0.0 };
+                    if (nw - self.subpanel_body_w).abs() > 0.5
+                        || (nh - self.subpanel_body_h).abs() > 0.5
+                    {
+                        self.subpanel_body_w = nw;
+                        self.subpanel_body_h = nh;
+                        self.maybe_auto_open_binary_detail(tab, ctx);
+                        self.dirty.insert(
+                            DirtyFlags::SUBPANEL_LAYOUT
+                                | DirtyFlags::OUTCOMES
+                                | DirtyFlags::STREAMS
+                                | DirtyFlags::POPOVER_SYNC,
+                        );
+                    }
+                }
+                ViewAction::PlotResized(surface) => {
                     self.dirty
-                        .insert(DirtyFlags::BASE_CHART | DirtyFlags::HOVER_CHART);
+                        .insert(DirtyFlags::base_chart(surface) | DirtyFlags::hover_chart(surface));
                 }
                 ViewAction::DepthPlotResized => {
                     self.dirty.insert(DirtyFlags::DEPTH);
@@ -1210,8 +1678,14 @@ impl PredictionMarketBody {
                     if tab.config.mode != WidgetMode::Scanner {
                         tab.config.mode = WidgetMode::Scanner;
                         self.chrome.close_popovers(ctx.ui.window);
+                        self.detail_modal_requested = false;
+                        if let Some(sub) = &mut self.subpanel {
+                            sub.close_detail_modal(ctx.ui.window);
+                        }
+                        self.detail_host_mode = DetailHostMode::Hidden;
                         self.service.stop_monitor_streams();
-                        self.clear_hover_state(ctx);
+                        self.clear_hover_state(ChartSurfaceId::Main, ctx);
+                        self.clear_hover_state(ChartSurfaceId::Detail, ctx);
                         self.ensure_mode_views(WidgetMode::Scanner, &tab.config, ctx);
                         if let Some(src) = ctx.host.service::<dyn MarketDataSource>() {
                             let _ = self.service.fetch_scanner_venues(
@@ -1237,26 +1711,6 @@ impl PredictionMarketBody {
                         self.tabs_dirty = true;
                         ctx.mark_config_dirty();
                     }
-                }
-                ViewAction::ExitDrilldown => {
-                    if tab.config.drilldown_market_id.take().is_some() {
-                        self.resync_series_legs(tab, ctx);
-                        ctx.mark_config_dirty();
-                    }
-                }
-                ViewAction::OpenRulesTab => {
-                    tab.config.subpanel_tab = SubPanelTab::Rules;
-                    tab.config.subpanel_open = true;
-                    if BreakpointTier::from_width(self.body_width) == BreakpointTier::Narrow {
-                        self.narrow_tab = NarrowViewTab::Rules;
-                    }
-                    self.dirty.insert(
-                        DirtyFlags::TOOLBAR
-                            | DirtyFlags::SUBPANEL_LAYOUT
-                            | DirtyFlags::RULES
-                            | DirtyFlags::STREAMS,
-                    );
-                    ctx.mark_config_dirty();
                 }
                 ViewAction::OpenExternalUrl => {
                     if let Some(url) = self.resolve_external_url(tab) {
@@ -1317,6 +1771,9 @@ impl PredictionMarketBody {
                         self.scanner.categories(),
                     );
                 }
+                ViewAction::ScannerOverflowDismissed(pid) => {
+                    self.chrome.on_scanner_overflow_dismissed(pid);
+                }
                 ViewAction::ScannerScrollBy(dy) => {
                     if let Some(sv) = &mut self.scanner_view {
                         sv.scroll_by(dy, self.scanner.visible_len(), ctx.ui.window);
@@ -1369,18 +1826,29 @@ impl PredictionMarketBody {
                 ViewAction::SelectRange(range) => {
                     if tab.config.range != range {
                         tab.config.range = range;
-                        self.viewport.clear();
-                        self.clear_hover_state(ctx);
+                        self.main_chart.viewport.clear();
+                        self.detail_chart.viewport.clear();
+                        self.clear_hover_state(ChartSurfaceId::Main, ctx);
+                        self.clear_hover_state(ChartSurfaceId::Detail, ctx);
                         if let Some(event) = Self::resolve_target_event(tab)
                             && let Some(src) = ctx.host.service::<dyn MarketDataSource>()
                         {
-                            self.maybe_fetch_missing_series(&src, &event, &tab.config, false);
+                            self.maybe_fetch_missing_main_series(&src, &event, &tab.config, false);
+                            self.maybe_fetch_missing_detail_series(
+                                &src,
+                                &event,
+                                &tab.config,
+                                false,
+                            );
                         }
                         self.dirty.insert(
                             DirtyFlags::TOOLBAR
-                                | DirtyFlags::BASE_CHART
-                                | DirtyFlags::LEGEND
-                                | DirtyFlags::STREAMS,
+                                | DirtyFlags::MAIN_BASE_CHART
+                                | DirtyFlags::MAIN_LEGEND
+                                | DirtyFlags::DETAIL_BASE_CHART
+                                | DirtyFlags::DETAIL_LEGEND
+                                | DirtyFlags::STREAMS
+                                | DirtyFlags::POPOVER_SYNC,
                         );
                         ctx.mark_config_dirty();
                     }
@@ -1388,113 +1856,173 @@ impl PredictionMarketBody {
                 ViewAction::SelectChartMode(mode) => {
                     if tab.config.chart_mode != mode {
                         tab.config.chart_mode = mode;
-                        self.clear_hover_state(ctx);
-                        self.dirty
-                            .insert(DirtyFlags::TOOLBAR | DirtyFlags::BASE_CHART);
+                        self.clear_hover_state(ChartSurfaceId::Main, ctx);
+                        self.dirty.insert(
+                            DirtyFlags::TOOLBAR
+                                | DirtyFlags::MAIN_BASE_CHART
+                                | DirtyFlags::POPOVER_SYNC,
+                        );
                         ctx.mark_config_dirty();
                     }
                 }
                 ViewAction::ToggleChartOptionsPopover => {
-                    let supports_candles = self.supports_candles(&tab.config);
-                    let supports_vig = self.supports_vig();
-                    let has_dist = self.cached_dist.is_some();
+                    let avail = self.chart_options_availability(&tab.config);
                     self.chrome.toggle_chart_options_popover(
                         &mut ctx.ui,
                         &ctx.host.language,
                         &tab.config,
-                        supports_candles,
-                        supports_vig,
-                        has_dist,
+                        avail,
                     );
+                }
+                ViewAction::OptionsPopoverDismissed(pid) => {
+                    self.chrome.on_options_popover_dismissed(pid);
                 }
                 ViewAction::SelectChartScale(scale) => {
                     tab.config.chart_scale = scale;
-                    self.dirty
-                        .insert(DirtyFlags::BASE_CHART | DirtyFlags::HOVER_CHART);
+                    self.dirty.insert(
+                        DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::MAIN_HOVER_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::DETAIL_HOVER_CHART
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
                     ctx.mark_config_dirty();
                 }
                 ViewAction::SelectOddsUnit(unit) => {
                     tab.config.odds_unit = unit;
                     self.dirty.insert(
                         DirtyFlags::SUMMARY
-                            | DirtyFlags::BASE_CHART
-                            | DirtyFlags::LEGEND
-                            | DirtyFlags::HOVER_CHART
+                            | DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::MAIN_LEGEND
+                            | DirtyFlags::MAIN_HOVER_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::DETAIL_LEGEND
+                            | DirtyFlags::DETAIL_HOVER_CHART
                             | DirtyFlags::OUTCOMES
                             | DirtyFlags::BOOK
                             | DirtyFlags::DEPTH
-                            | DirtyFlags::TRADES,
+                            | DirtyFlags::TRADES
+                            | DirtyFlags::POPOVER_SYNC,
                     );
                     ctx.mark_config_dirty();
                 }
                 ViewAction::SelectCurveStyle(style) => {
                     tab.config.curve_style = style;
-                    self.dirty.insert(DirtyFlags::BASE_CHART);
-                    ctx.mark_config_dirty();
-                }
-                ViewAction::ToggleCandles(v) => {
-                    tab.config.show_candles = v;
-                    self.dirty.insert(DirtyFlags::BASE_CHART);
-                    ctx.mark_config_dirty();
-                }
-                ViewAction::ToggleVolume(v) => {
-                    tab.config.show_volume = v;
-                    self.dirty.insert(DirtyFlags::BASE_CHART);
-                    ctx.mark_config_dirty();
-                }
-                ViewAction::ToggleArea(v) => {
-                    tab.config.show_area = v;
-                    self.dirty.insert(DirtyFlags::BASE_CHART);
-                    ctx.mark_config_dirty();
-                }
-                ViewAction::ToggleMidline50(v) => {
-                    tab.config.show_midline_50 = v;
-                    self.dirty.insert(DirtyFlags::BASE_CHART);
-                    ctx.mark_config_dirty();
-                }
-                ViewAction::ToggleBidAskGuides(v) => {
-                    tab.config.show_bid_ask_guides = v;
-                    self.dirty
-                        .insert(DirtyFlags::BASE_CHART | DirtyFlags::STREAMS);
-                    ctx.mark_config_dirty();
-                }
-                ViewAction::ToggleFutureDimming(v) => {
-                    tab.config.show_future_dimming = v;
-                    self.dirty.insert(DirtyFlags::HOVER_CHART);
-                    ctx.mark_config_dirty();
-                }
-                ViewAction::ToggleVigNormalize(v) => {
-                    tab.config.vig_normalized = v;
-                    if let Some(detail) = &self.event_detail {
-                        self.cached_dist = detect_implied_distribution(&detail.markets, v);
-                    }
                     self.dirty.insert(
-                        DirtyFlags::BASE_CHART
-                            | DirtyFlags::LEGEND
-                            | DirtyFlags::OUTCOMES
-                            | DirtyFlags::SUMMARY,
+                        DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::POPOVER_SYNC,
                     );
                     ctx.mark_config_dirty();
                 }
-                ViewAction::ToggleRuler(v) => {
-                    tab.config.ruler_active = v;
-                    if let Some(ch) = &self.chart {
-                        ch.set_ruler_mode_flag(v);
-                    }
-                    if !v {
-                        self.ruler_anchor = None;
-                        self.ruler_eval = None;
-                        if let Some(ch) = &mut self.chart {
-                            ch.clear_ruler(ctx.ui.window);
-                        }
-                    }
+                ViewAction::ToggleCandles => {
+                    tab.config.show_candles = !tab.config.show_candles;
+                    self.dirty.insert(
+                        DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
                     ctx.mark_config_dirty();
                 }
-                ViewAction::ResetZoom => {
-                    self.viewport.reset();
-                    self.dirty
-                        .insert(DirtyFlags::BASE_CHART | DirtyFlags::HOVER_CHART);
+                ViewAction::ToggleVolume => {
+                    tab.config.show_volume = !tab.config.show_volume;
+                    self.dirty.insert(
+                        DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
+                    ctx.mark_config_dirty();
                 }
+                ViewAction::ToggleArea => {
+                    tab.config.show_area = !tab.config.show_area;
+                    self.dirty.insert(
+                        DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
+                    ctx.mark_config_dirty();
+                }
+                ViewAction::ToggleMidline50 => {
+                    tab.config.show_midline_50 = !tab.config.show_midline_50;
+                    self.dirty.insert(
+                        DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
+                    ctx.mark_config_dirty();
+                }
+                ViewAction::ToggleBidAskGuides => {
+                    tab.config.show_bid_ask_guides = !tab.config.show_bid_ask_guides;
+                    self.dirty.insert(
+                        DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::STREAMS
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
+                    ctx.mark_config_dirty();
+                }
+                ViewAction::ToggleFutureDimming => {
+                    tab.config.show_future_dimming = !tab.config.show_future_dimming;
+                    self.dirty.insert(
+                        DirtyFlags::MAIN_HOVER_CHART
+                            | DirtyFlags::DETAIL_HOVER_CHART
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
+                    ctx.mark_config_dirty();
+                }
+                ViewAction::ToggleVigNormalize => {
+                    tab.config.vig_normalized = !tab.config.vig_normalized;
+                    if let Some(detail) = &self.event_detail {
+                        self.cached_dist =
+                            detect_implied_distribution(&detail.markets, tab.config.vig_normalized);
+                    }
+                    self.dirty.insert(
+                        DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::MAIN_LEGEND
+                            | DirtyFlags::OUTCOMES
+                            | DirtyFlags::SUMMARY
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
+                    ctx.mark_config_dirty();
+                }
+                ViewAction::ToggleRuler => {
+                    let next = !tab.config.ruler_active;
+                    tab.config.ruler_active = next;
+                    if let Some(ch) = &self.chart {
+                        ch.set_ruler_mode_flag(next);
+                    }
+                    if let Some(ch) = self
+                        .subpanel
+                        .as_ref()
+                        .and_then(SubPanelContainer::detail_chart)
+                    {
+                        ch.set_ruler_mode_flag(next);
+                    }
+                    if !next {
+                        self.clear_ruler_state(ChartSurfaceId::Main, ctx);
+                        self.clear_ruler_state(ChartSurfaceId::Detail, ctx);
+                    }
+                    self.dirty.insert(DirtyFlags::POPOVER_SYNC);
+                    ctx.mark_config_dirty();
+                }
+                ViewAction::ResetZoom(target) => match target {
+                    Some(surface) => {
+                        self.chart_state_mut(surface).viewport.reset();
+                        self.dirty.insert(
+                            DirtyFlags::base_chart(surface) | DirtyFlags::hover_chart(surface),
+                        );
+                    }
+                    None => {
+                        self.main_chart.viewport.reset();
+                        self.detail_chart.viewport.reset();
+                        self.dirty.insert(
+                            DirtyFlags::MAIN_BASE_CHART
+                                | DirtyFlags::MAIN_HOVER_CHART
+                                | DirtyFlags::DETAIL_BASE_CHART
+                                | DirtyFlags::DETAIL_HOVER_CHART,
+                        );
+                    }
+                },
                 ViewAction::ToggleAiTranslate => {
                     match tab.config.mode {
                         WidgetMode::Scanner => {
@@ -1510,209 +2038,291 @@ impl PredictionMarketBody {
                         DirtyFlags::TOOLBAR
                             | DirtyFlags::SCANNER
                             | DirtyFlags::SUMMARY
-                            | DirtyFlags::BASE_CHART
-                            | DirtyFlags::LEGEND
+                            | DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::MAIN_LEGEND
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::DETAIL_LEGEND
+                            | DirtyFlags::SUBPANEL_LAYOUT
                             | DirtyFlags::OUTCOMES
                             | DirtyFlags::RULES,
                     );
                     self.tabs_dirty = true;
                     ctx.mark_config_dirty();
                 }
-                ViewAction::ToggleSubPanelDock => {
-                    tab.config.subpanel_dock = match tab.config.subpanel_dock {
-                        SubPanelDock::Right => SubPanelDock::Bottom,
-                        SubPanelDock::Bottom => SubPanelDock::Right,
-                    };
-                    self.dirty
-                        .insert(DirtyFlags::TOOLBAR | DirtyFlags::SUBPANEL_LAYOUT);
-                    ctx.mark_config_dirty();
+                ViewAction::SetSubPanelDock(dock) => {
+                    if tab.config.subpanel_dock != dock {
+                        tab.config.subpanel_dock = dock;
+                        self.dirty
+                            .insert(DirtyFlags::TOOLBAR | DirtyFlags::SUBPANEL_LAYOUT);
+                        ctx.mark_config_dirty();
+                    }
                 }
                 ViewAction::ToggleSubPanelOpen => {
                     tab.config.subpanel_open = !tab.config.subpanel_open;
+                    if !tab.config.subpanel_open {
+                        self.detail_modal_requested = false;
+                    } else {
+                        self.maybe_auto_open_binary_detail(tab, ctx);
+                    }
                     self.dirty.insert(
-                        DirtyFlags::TOOLBAR | DirtyFlags::SUBPANEL_LAYOUT | DirtyFlags::STREAMS,
+                        DirtyFlags::TOOLBAR
+                            | DirtyFlags::SUBPANEL_LAYOUT
+                            | DirtyFlags::STREAMS
+                            | DirtyFlags::POPOVER_SYNC,
                     );
                     ctx.mark_config_dirty();
                 }
-                ViewAction::ChartHoverMove { x, y } => {
-                    self.hover_local = Some((x, y));
-                    let next_ts = self.peek_snapped_ts(x, tab.config.range);
-                    if self.hover_active
+                ViewAction::ChartHoverMove { surface, x, y } => {
+                    let next_ts = self.peek_snapped_ts(surface, x, tab.config.range);
+                    let st = self.chart_state_mut(surface);
+                    st.hover_local = Some((x, y));
+                    if st.hover_active
                         && next_ts.is_some()
-                        && next_ts == self.last_hover_snapped_ts
-                        && self.ruler_anchor.is_none()
+                        && next_ts == st.last_hover_snapped_ts
+                        && st.ruler_anchor.is_none()
                     {
-                        self.dirty.insert(DirtyFlags::HOVER_CURSOR_Y);
+                        self.dirty.insert(DirtyFlags::hover_cursor_y(surface));
                     } else {
-                        self.dirty.insert(DirtyFlags::HOVER_CHART);
+                        self.dirty.insert(DirtyFlags::hover_chart(surface));
                     }
                 }
-                ViewAction::ChartHoverLeave => {
-                    self.clear_hover_state(ctx);
+                ViewAction::ChartHoverLeave(surface) => {
+                    self.clear_hover_state(surface, ctx);
                 }
-                ViewAction::ChartWheelZoom { norm_x, delta_y } => {
-                    if self.viewport.zoom_wheel(norm_x, delta_y) {
-                        self.dirty
-                            .insert(DirtyFlags::BASE_CHART | DirtyFlags::HOVER_CHART);
+                ViewAction::ChartWheelZoom {
+                    surface,
+                    norm_x,
+                    delta_y,
+                } => {
+                    if self
+                        .chart_state_mut(surface)
+                        .viewport
+                        .zoom_wheel(norm_x, delta_y)
+                    {
+                        self.dirty.insert(
+                            DirtyFlags::base_chart(surface) | DirtyFlags::hover_chart(surface),
+                        );
                     }
                 }
-                ViewAction::ChartDragPan { dx_px } => {
-                    let plot_w = self
+                ViewAction::ChartDragPan { surface, dx_px } => {
+                    let fallback_w = self.body_width;
+                    let st = self.chart_state_mut(surface);
+                    let plot_w = st
                         .cached_base_scene
                         .as_ref()
-                        .map_or(self.body_width, |s| s.plot.width);
-                    if self.viewport.drag_pan(dx_px, plot_w) {
-                        self.dirty
-                            .insert(DirtyFlags::BASE_CHART | DirtyFlags::HOVER_CHART);
+                        .map_or(fallback_w, |s| s.plot.width);
+                    if st.viewport.drag_pan(dx_px, plot_w) {
+                        self.dirty.insert(
+                            DirtyFlags::base_chart(surface) | DirtyFlags::hover_chart(surface),
+                        );
                     }
                 }
-                ViewAction::ChartXAxisStretchStart => {
-                    self.xaxis_stretch_bounds =
-                        Some((self.viewport.x_min_ms, self.viewport.x_max_ms));
+                ViewAction::ChartXAxisStretchStart(surface) => {
+                    let st = self.chart_state_mut(surface);
+                    st.xaxis_stretch_bounds = Some((st.viewport.x_min_ms, st.viewport.x_max_ms));
                 }
                 ViewAction::ChartXAxisStretchMove {
+                    surface,
                     total_dx_px,
                     norm_x,
                 } => {
-                    if let Some((init_min, init_max)) = self.xaxis_stretch_bounds
-                        && self
+                    let st = self.chart_state_mut(surface);
+                    if let Some((init_min, init_max)) = st.xaxis_stretch_bounds
+                        && st
                             .viewport
                             .stretch_x_axis(init_min, init_max, total_dx_px, norm_x)
                     {
-                        self.dirty
-                            .insert(DirtyFlags::BASE_CHART | DirtyFlags::HOVER_CHART);
+                        self.dirty.insert(
+                            DirtyFlags::base_chart(surface) | DirtyFlags::hover_chart(surface),
+                        );
                     }
                 }
-                ViewAction::ChartXAxisStretchEnd => {
-                    self.xaxis_stretch_bounds = None;
+                ViewAction::ChartXAxisStretchEnd(surface) => {
+                    self.chart_state_mut(surface).xaxis_stretch_bounds = None;
                 }
-                ViewAction::ChartRulerStart { x, y } => {
-                    if let Some(anchor) = self.compute_ruler_anchor(x, y, tab.config.range) {
-                        self.ruler_anchor = Some(anchor);
-                        self.ruler_eval = self.compute_ruler_eval(anchor, x, y, tab.config.range);
-                        self.dirty.insert(DirtyFlags::RULER_ONLY);
+                ViewAction::ChartRulerStart { surface, x, y } => {
+                    if let Some(anchor) = self.compute_ruler_anchor(surface, x, y, tab.config.range)
+                    {
+                        let eval = self.compute_ruler_eval(surface, anchor, x, y, tab.config.range);
+                        let st = self.chart_state_mut(surface);
+                        st.ruler_anchor = Some(anchor);
+                        st.ruler_eval = eval;
+                        self.dirty.insert(DirtyFlags::ruler_only(surface));
                     }
                 }
-                ViewAction::ChartRulerUpdate { x, y } => {
-                    if let Some(anchor) = self.ruler_anchor {
-                        self.ruler_eval = self.compute_ruler_eval(anchor, x, y, tab.config.range);
-                        self.dirty.insert(DirtyFlags::RULER_ONLY);
+                ViewAction::ChartRulerUpdate { surface, x, y } => {
+                    if let Some(anchor) = self.chart_state(surface).ruler_anchor {
+                        let eval = self.compute_ruler_eval(surface, anchor, x, y, tab.config.range);
+                        self.chart_state_mut(surface).ruler_eval = eval;
+                        self.dirty.insert(DirtyFlags::ruler_only(surface));
                     }
                 }
-                ViewAction::ChartRulerFinish => {
-                    if self.ruler_eval.is_some() {
-                        self.dirty.insert(DirtyFlags::RULER_ONLY);
+                ViewAction::ChartRulerFinish(surface) => {
+                    if self.chart_state(surface).ruler_eval.is_some() {
+                        self.dirty.insert(DirtyFlags::ruler_only(surface));
                     }
                 }
-                ViewAction::ChartEscape => {
+                ViewAction::ChartEscape(surface) => {
                     tab.config.ruler_active = false;
-                    self.ruler_anchor = None;
-                    self.ruler_eval = None;
-                    if let Some(ch) = &mut self.chart {
+                    self.clear_ruler_state(surface, ctx);
+                    if let Some(ch) = &self.chart {
                         ch.set_ruler_mode_flag(false);
-                        ch.clear_ruler(ctx.ui.window);
                     }
+                    if let Some(ch) = self
+                        .subpanel
+                        .as_ref()
+                        .and_then(SubPanelContainer::detail_chart)
+                    {
+                        ch.set_ruler_mode_flag(false);
+                    }
+                    self.dirty.insert(DirtyFlags::POPOVER_SYNC);
                     ctx.mark_config_dirty();
                 }
-                ViewAction::ChartBackToLatest => {
-                    if self.viewport.back_to_latest() {
-                        self.dirty
-                            .insert(DirtyFlags::BASE_CHART | DirtyFlags::HOVER_CHART);
+                ViewAction::ChartBackToLatest(surface) => {
+                    if self.chart_state_mut(surface).viewport.back_to_latest() {
+                        self.dirty.insert(
+                            DirtyFlags::base_chart(surface) | DirtyFlags::hover_chart(surface),
+                        );
                     }
                 }
-                ViewAction::LegendHover(leg) => {
-                    if self.hovered_legend_leg != leg {
-                        self.hovered_legend_leg = leg;
+                ViewAction::LegendHover { surface, leg } => {
+                    let st = self.chart_state_mut(surface);
+                    if st.hovered_legend_leg != leg {
+                        st.hovered_legend_leg = leg;
                         self.dirty
-                            .insert(DirtyFlags::BASE_CHART | DirtyFlags::LEGEND);
+                            .insert(DirtyFlags::base_chart(surface) | DirtyFlags::legend(surface));
                     }
                 }
-                ViewAction::LegendToggle(leg) => {
-                    let visible_count = self
-                        .series
-                        .visible_legs()
+                ViewAction::LegendToggle { surface, leg } => {
+                    let legs_count = self
+                        .legs_for_surface(surface)
                         .iter()
-                        .filter(|l| !self.hidden_legs.contains(*l))
+                        .filter(|l| !self.chart_state(surface).hidden_legs.contains(*l))
                         .count();
-                    if self.hidden_legs.contains(&leg) {
-                        self.hidden_legs.remove(&leg);
-                    } else if visible_count > 1 {
-                        self.hidden_legs.insert(leg.clone());
+                    let st = self.chart_state_mut(surface);
+                    if st.hidden_legs.contains(&leg) {
+                        st.hidden_legs.remove(&leg);
+                    } else if legs_count > 1 {
+                        st.hidden_legs.insert(leg);
                     }
-                    tab.config.focused_market_id = Some(leg.market.market_id.clone());
-                    tab.config.focused_leg_id = Some(leg.leg_id);
-                    self.reset_focused_book_trades();
                     self.dirty.insert(
-                        DirtyFlags::BASE_CHART
-                            | DirtyFlags::LEGEND
-                            | DirtyFlags::OUTCOMES
-                            | DirtyFlags::SUBPANEL_LAYOUT
-                            | DirtyFlags::STREAMS
-                            | DirtyFlags::RULES,
+                        DirtyFlags::base_chart(surface)
+                            | DirtyFlags::legend(surface)
+                            | DirtyFlags::POPOVER_SYNC,
                     );
                 }
-                ViewAction::LegendSolo(leg) => {
-                    let vis: Vec<PredictionLegRef> = self.series.visible_legs().to_vec();
+                ViewAction::LegendSolo { surface, leg } => {
+                    let vis: Vec<PredictionLegRef> = self.legs_for_surface(surface).to_vec();
+                    let st = self.chart_state_mut(surface);
                     let already_solo = vis
                         .iter()
-                        .all(|l| (l == &leg) != self.hidden_legs.contains(l));
-                    self.hidden_legs.clear();
+                        .all(|l| (l == &leg) != st.hidden_legs.contains(l));
+                    st.hidden_legs.clear();
                     if !already_solo {
                         for other in vis {
                             if other != leg {
-                                self.hidden_legs.insert(other);
+                                st.hidden_legs.insert(other);
                             }
                         }
                     }
-                    self.dirty
-                        .insert(DirtyFlags::BASE_CHART | DirtyFlags::LEGEND);
+                    self.dirty.insert(
+                        DirtyFlags::base_chart(surface)
+                            | DirtyFlags::legend(surface)
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
                 }
-                ViewAction::ChartRetry => {
-                    self.start_monitor_fetches(tab, ctx, true);
-                }
+                ViewAction::ChartRetry(surface) => match surface {
+                    ChartSurfaceId::Main => self.start_monitor_fetches(tab, ctx, true),
+                    ChartSurfaceId::Detail => {
+                        if let Some(event) = Self::resolve_target_event(tab)
+                            && let Some(src) = ctx.host.service::<dyn MarketDataSource>()
+                        {
+                            self.maybe_fetch_missing_detail_series(&src, &event, &tab.config, true);
+                        }
+                    }
+                },
                 ViewAction::SelectNarrowTab(nt) => {
                     self.narrow_tab = nt;
-                    if let Some(sub) = nt.to_subpanel() {
-                        tab.config.subpanel_tab = sub;
+                    if let Some(prim) = nt.to_primary() {
+                        tab.config.primary_tab = prim;
+                    }
+                    if nt != NarrowTab::Outcomes {
+                        self.detail_modal_requested = false;
+                    } else {
+                        self.maybe_auto_open_binary_detail(tab, ctx);
                     }
                     self.dirty.insert(
                         DirtyFlags::SUBPANEL_LAYOUT
-                            | DirtyFlags::BASE_CHART
+                            | DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::DETAIL_BASE_CHART
                             | DirtyFlags::OUTCOMES
-                            | DirtyFlags::BOOK
-                            | DirtyFlags::DEPTH
-                            | DirtyFlags::TRADES
                             | DirtyFlags::RULES
-                            | DirtyFlags::STREAMS,
+                            | DirtyFlags::STREAMS
+                            | DirtyFlags::POPOVER_SYNC,
                     );
                 }
-                ViewAction::SelectSubPanelTab(sub_tab) => {
-                    if tab.config.subpanel_tab != sub_tab {
-                        tab.config.subpanel_tab = sub_tab;
+                ViewAction::SelectPrimaryTab(prim) => {
+                    if tab.config.primary_tab != prim {
+                        tab.config.primary_tab = prim;
+                        if prim != PrimarySubpanelTab::Outcomes {
+                            self.detail_modal_requested = false;
+                        } else {
+                            self.maybe_auto_open_binary_detail(tab, ctx);
+                        }
                         self.dirty.insert(
                             DirtyFlags::SUBPANEL_LAYOUT
                                 | DirtyFlags::OUTCOMES
+                                | DirtyFlags::RULES
+                                | DirtyFlags::STREAMS
+                                | DirtyFlags::POPOVER_SYNC,
+                        );
+                        ctx.mark_config_dirty();
+                    }
+                }
+                ViewAction::SelectDetailTab(dtab) => {
+                    if tab.config.detail_tab != dtab {
+                        tab.config.detail_tab = dtab;
+                        self.dirty.insert(
+                            DirtyFlags::SUBPANEL_LAYOUT
+                                | DirtyFlags::DETAIL_BASE_CHART
+                                | DirtyFlags::DETAIL_LEGEND
                                 | DirtyFlags::BOOK
                                 | DirtyFlags::DEPTH
                                 | DirtyFlags::TRADES
-                                | DirtyFlags::RULES
+                                | DirtyFlags::STREAMS
+                                | DirtyFlags::POPOVER_SYNC,
+                        );
+                        ctx.mark_config_dirty();
+                    }
+                }
+                ViewAction::SelectDetailLeg(leg_id) => {
+                    if tab.config.detail_leg_id.as_deref() != Some(leg_id.as_str()) {
+                        tab.config.detail_leg_id = Some(leg_id);
+                        self.reset_detail_book_trades();
+                        self.dirty.insert(
+                            DirtyFlags::SUBPANEL_LAYOUT
+                                | DirtyFlags::BOOK
+                                | DirtyFlags::DEPTH
+                                | DirtyFlags::TRADES
                                 | DirtyFlags::STREAMS,
                         );
                         ctx.mark_config_dirty();
                     }
                 }
-                ViewAction::SelectFocusedLeg(leg_id) => {
-                    if tab.config.focused_leg_id.as_deref() != Some(leg_id.as_str()) {
-                        tab.config.focused_leg_id = Some(leg_id);
-                        self.reset_focused_book_trades();
-                        self.dirty.insert(
-                            DirtyFlags::SUBPANEL_LAYOUT
-                                | DirtyFlags::BOOK
-                                | DirtyFlags::DEPTH
-                                | DirtyFlags::TRADES
-                                | DirtyFlags::STREAMS,
-                        );
-                        ctx.mark_config_dirty();
+                ViewAction::OpenDetailMarket(market_id) => {
+                    self.open_detail_market(tab, market_id, true, ctx);
+                }
+                ViewAction::CloseDetailPanel => {
+                    self.close_detail_panel(tab, ctx);
+                }
+                ViewAction::DetailModalDismissed(pid) => {
+                    if self
+                        .subpanel
+                        .as_ref()
+                        .and_then(SubPanelContainer::detail_modal_id)
+                        == Some(pid)
+                    {
+                        self.close_detail_panel(tab, ctx);
                     }
                 }
                 ViewAction::SplitterDragRatio(ratio) => {
@@ -1720,7 +2330,7 @@ impl PredictionMarketBody {
                     if (tab.config.split_ratio - clamped).abs() > 0.002 {
                         tab.config.split_ratio = clamped;
                         self.dirty
-                            .insert(DirtyFlags::SUBPANEL_LAYOUT | DirtyFlags::BASE_CHART);
+                            .insert(DirtyFlags::SUBPANEL_LAYOUT | DirtyFlags::MAIN_BASE_CHART);
                         ctx.mark_config_dirty();
                     }
                 }
@@ -1742,7 +2352,7 @@ impl PredictionMarketBody {
                     }
                     match tab.config.toggle_pin_market(market_id) {
                         PinToggleResult::Pinned | PinToggleResult::Unpinned => {
-                            self.resync_series_legs(tab, ctx);
+                            self.resync_main_series_legs(tab, ctx);
                             ctx.mark_config_dirty();
                         }
                         PinToggleResult::CapReached => {
@@ -1752,29 +2362,6 @@ impl PredictionMarketBody {
                             ));
                         }
                     }
-                }
-                ViewAction::OutcomesFocusMarket(market_id) => {
-                    if tab.config.focused_market_id.as_deref() != Some(market_id.as_str()) {
-                        tab.config.focused_market_id = Some(market_id);
-                        tab.config.focused_leg_id = None;
-                        self.reset_focused_book_trades();
-                        self.dirty.insert(
-                            DirtyFlags::OUTCOMES
-                                | DirtyFlags::SUBPANEL_LAYOUT
-                                | DirtyFlags::SUMMARY
-                                | DirtyFlags::RULES
-                                | DirtyFlags::STREAMS,
-                        );
-                        ctx.mark_config_dirty();
-                    }
-                }
-                ViewAction::OutcomesDrilldownMarket(market_id) => {
-                    tab.config.drilldown_market_id = Some(market_id.clone());
-                    tab.config.focused_market_id = Some(market_id);
-                    tab.config.focused_leg_id = None;
-                    self.reset_focused_book_trades();
-                    self.resync_series_legs(tab, ctx);
-                    ctx.mark_config_dirty();
                 }
                 ViewAction::OutcomesScrollBy(dy) => {
                     let count = self.event_detail.as_ref().map_or(0, |d| d.markets.len());
@@ -1803,7 +2390,7 @@ impl PredictionMarketBody {
                     let norm = PredictionMarketTabConfig::normalize_grouping_mult(mult);
                     if tab.config.book_grouping_mult != norm {
                         tab.config.book_grouping_mult = norm;
-                        let fallback = self.focused_market_fallback_prob(&tab.config);
+                        let fallback = self.stream_leg_fallback_prob(&tab.config);
                         self.book.group_into(
                             norm,
                             DEFAULT_BOOK_WINDOW_ROWS,
@@ -1869,7 +2456,7 @@ impl PredictionMarketBody {
                 }
                 ViewAction::BookRetry => {
                     self.book_overlay = BookOverlayState::Ready;
-                    self.service.stop_monitor_streams();
+                    self.service.stop_book_subscription();
                     self.dirty.insert(DirtyFlags::STREAMS | DirtyFlags::BOOK);
                 }
                 ViewAction::DepthHoverMove { x, y } => {
@@ -1938,60 +2525,97 @@ impl PredictionMarketBody {
 
     fn check_layout_rects(
         &mut self,
-        tab: &InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
-        window: &ui::app::Window,
+        tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
+        ctx: &mut WidgetContext<'_>,
     ) {
         if tab.config.mode == WidgetMode::Scanner {
             if let Some(sv) = &self.scanner_view
-                && sv.rect_changed(window)
+                && sv.rect_changed(ctx.ui.window)
             {
                 self.dirty.insert(DirtyFlags::SCANNER);
             }
             return;
         }
         if let Some(ch) = &self.chart
-            && ch.rect_changed(window)
+            && ch.rect_changed(ctx.ui.window)
         {
-            self.dirty.insert(DirtyFlags::BASE_CHART);
+            self.dirty.insert(DirtyFlags::MAIN_BASE_CHART);
         }
+        if let Some(sub) = &self.subpanel {
+            let bh_rect = ctx.ui.window.node_screen_rect(sub.bodies_host());
+            let nw = if bh_rect.size.width.0.is_finite() && bh_rect.size.width.0 > 0.0 {
+                bh_rect.size.width.0
+            } else {
+                0.0
+            };
+            let nh = if bh_rect.size.height.0.is_finite() && bh_rect.size.height.0 > 0.0 {
+                bh_rect.size.height.0
+            } else {
+                0.0
+            };
+            if (nw - self.subpanel_body_w).abs() > 0.5 || (nh - self.subpanel_body_h).abs() > 0.5 {
+                self.subpanel_body_w = nw;
+                self.subpanel_body_h = nh;
+                self.maybe_auto_open_binary_detail(tab, ctx);
+                self.dirty.insert(
+                    DirtyFlags::SUBPANEL_LAYOUT
+                        | DirtyFlags::OUTCOMES
+                        | DirtyFlags::STREAMS
+                        | DirtyFlags::POPOVER_SYNC,
+                );
+            }
+        }
+
         let tier = BreakpointTier::from_width(self.body_width);
         let inspector_visible = match tier {
-            BreakpointTier::Narrow => self.narrow_tab != NarrowViewTab::Chart,
+            BreakpointTier::Narrow => self.narrow_tab != NarrowTab::Trend,
             BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_open,
         };
         if !inspector_visible {
             return;
         }
-        let active_sub = match tier {
+        let active_prim = match tier {
             BreakpointTier::Narrow => self
                 .narrow_tab
-                .to_subpanel()
-                .unwrap_or(tab.config.subpanel_tab),
-            BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_tab,
+                .to_primary()
+                .unwrap_or(tab.config.primary_tab),
+            BreakpointTier::Medium | BreakpointTier::Wide => tab.config.primary_tab,
         };
-        if let Some(sub) = &self.subpanel {
-            match active_sub {
-                SubPanelTab::Outcomes => {
-                    if sub.outcomes().is_some_and(|v| v.rect_changed(window)) {
-                        self.dirty.insert(DirtyFlags::OUTCOMES);
+        if let Some(sub) = &self.subpanel
+            && active_prim == PrimarySubpanelTab::Outcomes
+        {
+            if sub
+                .outcomes()
+                .is_some_and(|v| v.rect_changed(ctx.ui.window))
+            {
+                self.dirty.insert(DirtyFlags::OUTCOMES);
+            }
+            if self.detail_host_mode != DetailHostMode::Hidden {
+                match tab.config.detail_tab {
+                    DetailTab::YesNoChart => {
+                        if sub
+                            .detail_chart()
+                            .is_some_and(|c| c.rect_changed(ctx.ui.window))
+                        {
+                            self.dirty.insert(DirtyFlags::DETAIL_BASE_CHART);
+                        }
+                    }
+                    DetailTab::Book => {
+                        if sub.book().is_some_and(|v| v.rect_changed(ctx.ui.window)) {
+                            self.dirty.insert(DirtyFlags::BOOK);
+                        }
+                    }
+                    DetailTab::Depth => {
+                        if sub.depth().is_some_and(|v| v.rect_changed(ctx.ui.window)) {
+                            self.dirty.insert(DirtyFlags::DEPTH);
+                        }
+                    }
+                    DetailTab::Trades => {
+                        if sub.trades().is_some_and(|v| v.rect_changed(ctx.ui.window)) {
+                            self.dirty.insert(DirtyFlags::TRADES);
+                        }
                     }
                 }
-                SubPanelTab::Book => {
-                    if sub.book().is_some_and(|v| v.rect_changed(window)) {
-                        self.dirty.insert(DirtyFlags::BOOK);
-                    }
-                }
-                SubPanelTab::Depth => {
-                    if sub.depth().is_some_and(|v| v.rect_changed(window)) {
-                        self.dirty.insert(DirtyFlags::DEPTH);
-                    }
-                }
-                SubPanelTab::Trades => {
-                    if sub.trades().is_some_and(|v| v.rect_changed(window)) {
-                        self.dirty.insert(DirtyFlags::TRADES);
-                    }
-                }
-                SubPanelTab::Rules => {}
             }
         }
     }
@@ -2008,11 +2632,6 @@ impl PredictionMarketBody {
         let utc_offset = ctx.host.current_time_zone(ctx.reactive);
         let tier = BreakpointTier::from_width(self.body_width);
         self.ensure_mode_views(tab.config.mode, &tab.config, ctx);
-
-        if self.dirty.contains(DirtyFlags::STREAMS) {
-            self.dirty.remove(DirtyFlags::STREAMS);
-            self.sync_streams_for_monitor(tab, ctx);
-        }
 
         if self.dirty.contains(DirtyFlags::TOOLBAR) {
             self.dirty.remove(DirtyFlags::TOOLBAR);
@@ -2031,6 +2650,10 @@ impl PredictionMarketBody {
         }
 
         if tab.config.mode == WidgetMode::Scanner {
+            if self.dirty.contains(DirtyFlags::STREAMS) {
+                self.dirty.remove(DirtyFlags::STREAMS);
+                self.sync_streams_for_monitor(tab, ctx);
+            }
             if self.dirty.contains(DirtyFlags::SCANNER) {
                 self.dirty.remove(DirtyFlags::SCANNER);
                 if let Some(sv) = &mut self.scanner_view {
@@ -2050,6 +2673,104 @@ impl PredictionMarketBody {
             return;
         }
 
+        if self.dirty.contains(DirtyFlags::SUBPANEL_LAYOUT) {
+            self.dirty.remove(DirtyFlags::SUBPANEL_LAYOUT);
+            let outcomes_visible = self.is_outcomes_visible(&tab.config, tier);
+            if !outcomes_visible && self.detail_modal_requested {
+                self.detail_modal_requested = false;
+            }
+            let detail_mkt = self.detail_market(&tab.config).cloned();
+            let translated_mkt = detail_mkt.as_ref().and_then(|m| {
+                if tab.config.ai_translate_enabled {
+                    let key = format_smolstr!("mkt:{}", m.market.market_id);
+                    self.translations
+                        .get(ctx.host.language.current(), key.as_str())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+            let next_detail_layout = resolve_detail_host_mode(
+                outcomes_visible,
+                detail_mkt.is_some(),
+                self.detail_modal_requested,
+                self.subpanel_body_w,
+                self.subpanel_body_h,
+            );
+            let prev_mode = self.detail_host_mode;
+            if prev_mode == DetailHostMode::Modal
+                && matches!(
+                    next_detail_layout.mode,
+                    DetailHostMode::DockRight | DetailHostMode::DockBottom
+                )
+            {
+                self.detail_modal_requested = false;
+            }
+            self.detail_host_mode = next_detail_layout.mode;
+
+            if prev_mode != next_detail_layout.mode {
+                if next_detail_layout.mode == DetailHostMode::Hidden {
+                    self.detail_chart.hover_local = None;
+                    self.detail_chart.last_hover_snapped_ts = None;
+                    self.detail_chart.hover_active = false;
+                    self.dirty.insert(
+                        DirtyFlags::OUTCOMES | DirtyFlags::STREAMS | DirtyFlags::POPOVER_SYNC,
+                    );
+                } else if prev_mode == DetailHostMode::Hidden
+                    || prev_mode == DetailHostMode::Modal
+                    || next_detail_layout.mode == DetailHostMode::Modal
+                {
+                    self.dirty.insert(
+                        DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::DETAIL_LEGEND
+                            | DirtyFlags::BOOK
+                            | DirtyFlags::DEPTH
+                            | DirtyFlags::TRADES
+                            | DirtyFlags::OUTCOMES
+                            | DirtyFlags::STREAMS
+                            | DirtyFlags::POPOVER_SYNC,
+                    );
+                }
+            }
+
+            let target_prim = match tier {
+                BreakpointTier::Narrow => self
+                    .narrow_tab
+                    .to_primary()
+                    .unwrap_or(tab.config.primary_tab),
+                BreakpointTier::Medium | BreakpointTier::Wide => tab.config.primary_tab,
+            };
+            let inspector_visible = match tier {
+                BreakpointTier::Narrow => self.narrow_tab != NarrowTab::Trend,
+                BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_open,
+            };
+            if let Some(sub) = &mut self.subpanel {
+                sub.sync_layout(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    tier,
+                    &tab.config,
+                    self.narrow_tab,
+                );
+                if inspector_visible {
+                    sub.ensure_primary_mounted(&mut ctx.ui, &ctx.host.language, target_prim);
+                }
+                sub.sync_detail_host(
+                    &mut ctx.ui,
+                    &ctx.host.language,
+                    &tab.config,
+                    next_detail_layout,
+                    detail_mkt.as_ref(),
+                    translated_mkt.as_deref(),
+                );
+            }
+        }
+
+        if self.dirty.contains(DirtyFlags::STREAMS) {
+            self.dirty.remove(DirtyFlags::STREAMS);
+            self.sync_streams_for_monitor(tab, ctx);
+        }
+
         if self.dirty.contains(DirtyFlags::SUMMARY) {
             self.dirty.remove(DirtyFlags::SUMMARY);
             let summary = self.build_summary_data(&tab.config, &ctx.host.language, now_ms);
@@ -2063,185 +2784,244 @@ impl PredictionMarketBody {
             );
         }
 
-        if self.dirty.contains(DirtyFlags::SUBPANEL_LAYOUT) {
-            self.dirty.remove(DirtyFlags::SUBPANEL_LAYOUT);
-            let focused_mkt = self.focused_market(&tab.config).cloned();
-            let translated_mkt = focused_mkt.as_ref().and_then(|m| {
-                if tab.config.ai_translate_enabled {
-                    let key = format_smolstr!("mkt:{}", m.market.market_id);
-                    self.translations
-                        .get(ctx.host.language.current(), key.as_str())
-                        .map(str::to_owned)
-                } else {
-                    None
-                }
-            });
-            if let Some(sub) = &mut self.subpanel {
-                sub.sync_layout(
-                    ctx.ui.window,
-                    &ctx.ui.theme,
-                    tier,
-                    &tab.config,
-                    self.narrow_tab,
-                );
-                sub.ensure_active_tab_mounted(
-                    &mut ctx.ui,
-                    &ctx.host.language,
-                    &tab.config,
-                    tier,
-                    self.narrow_tab,
-                );
-                sub.sync_bound_market_and_legs(
-                    &mut ctx.ui,
-                    focused_mkt.as_ref(),
-                    tab.config.focused_leg_id.as_deref(),
-                    translated_mkt.as_deref(),
-                );
-            }
+        if self.dirty.contains(DirtyFlags::MAIN_BASE_CHART) {
+            let sync_legend = self.dirty.contains(DirtyFlags::MAIN_LEGEND);
+            self.dirty.remove(DirtyFlags::MAIN_BASE_CHART);
+            self.dirty.remove(DirtyFlags::MAIN_LEGEND);
+            self.sync_base_chart(
+                ChartSurfaceId::Main,
+                &tab.config,
+                ctx,
+                utc_offset,
+                sync_legend,
+            );
+        } else if self.dirty.contains(DirtyFlags::MAIN_LEGEND) {
+            self.dirty.remove(DirtyFlags::MAIN_LEGEND);
+            self.sync_legend_only(ChartSurfaceId::Main, &tab.config, ctx);
         }
 
-        if self.dirty.contains(DirtyFlags::BASE_CHART) {
-            let sync_legend = self.dirty.contains(DirtyFlags::LEGEND);
-            self.dirty.remove(DirtyFlags::BASE_CHART);
-            self.dirty.remove(DirtyFlags::LEGEND);
-            self.sync_base_chart(&tab.config, ctx, utc_offset, sync_legend);
-        } else if self.dirty.contains(DirtyFlags::LEGEND) {
-            self.dirty.remove(DirtyFlags::LEGEND);
-            self.sync_legend_only(&tab.config, ctx);
-        }
-
-        if self.dirty.contains(DirtyFlags::HOVER_CHART) {
-            self.dirty.remove(DirtyFlags::HOVER_CHART);
-            self.dirty.remove(DirtyFlags::HOVER_CURSOR_Y);
-            self.dirty.remove(DirtyFlags::RULER_ONLY);
-            self.sync_hover_full(&tab.config, ctx, utc_offset);
-        } else if self.dirty.contains(DirtyFlags::RULER_ONLY) {
-            self.dirty.remove(DirtyFlags::RULER_ONLY);
-            if let Some(ch) = &mut self.chart {
-                let (pw, ph) = ch.plot_size(ctx.ui.window);
-                ch.sync_ruler_overlay(
-                    ctx.ui.window,
-                    &ctx.ui.theme,
-                    &ctx.host.language,
-                    self.ruler_eval.as_ref(),
-                    pw,
-                    ph,
-                );
-            }
-        } else if self.dirty.contains(DirtyFlags::HOVER_CURSOR_Y) {
-            self.dirty.remove(DirtyFlags::HOVER_CURSOR_Y);
-            if let Some((lx, ly)) = self.hover_local
-                && let Some(ch) = &mut self.chart
-            {
-                ch.sync_hover_cursor_y_motion_only(ctx.ui.window, &ctx.ui.theme, lx, ly);
-            }
-        }
+        self.flush_chart_hover_dirty(ChartSurfaceId::Main, &tab.config, ctx, utc_offset);
 
         let inspector_visible = match tier {
-            BreakpointTier::Narrow => self.narrow_tab != NarrowViewTab::Chart,
+            BreakpointTier::Narrow => self.narrow_tab != NarrowTab::Trend,
             BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_open,
         };
         if inspector_visible {
-            let active_sub = match tier {
+            let active_prim = match tier {
                 BreakpointTier::Narrow => self
                     .narrow_tab
-                    .to_subpanel()
-                    .unwrap_or(tab.config.subpanel_tab),
-                BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_tab,
+                    .to_primary()
+                    .unwrap_or(tab.config.primary_tab),
+                BreakpointTier::Medium | BreakpointTier::Wide => tab.config.primary_tab,
             };
             if let Some(sub) = &mut self.subpanel {
-                sub.ensure_tab_mounted(&mut ctx.ui, &ctx.host.language, &tab.config, active_sub);
-                match active_sub {
-                    SubPanelTab::Outcomes if self.dirty.contains(DirtyFlags::OUTCOMES) => {
+                sub.ensure_primary_mounted(&mut ctx.ui, &ctx.host.language, active_prim);
+            }
+            match active_prim {
+                PrimarySubpanelTab::Outcomes => {
+                    if self.dirty.contains(DirtyFlags::OUTCOMES) {
                         self.dirty.remove(DirtyFlags::OUTCOMES);
-                        if let Some(ov) = sub.outcomes_mut() {
+                        let selected_mid = (self.detail_host_mode != DetailHostMode::Hidden)
+                            .then_some(tab.config.detail_market_id.as_deref())
+                            .flatten();
+                        if let Some(sub) = &mut self.subpanel
+                            && let Some(ov) = sub.outcomes_mut()
+                        {
                             ov.sync(
                                 &mut ctx.ui,
                                 &ctx.host.language,
                                 self.event_detail.as_ref(),
                                 &self.series,
                                 &tab.config,
+                                selected_mid,
                                 &self.translations,
                                 now_ms,
                             );
                         }
                     }
-                    SubPanelTab::Book if self.dirty.contains(DirtyFlags::BOOK) => {
-                        self.dirty.remove(DirtyFlags::BOOK);
-                        if let Some(bv) = sub.book_mut() {
-                            bv.set_overlay_state(
-                                &mut ctx.ui,
-                                &ctx.host.language,
-                                self.book_overlay.clone(),
-                            );
-                            bv.sync(
-                                ctx.ui.window,
-                                &ctx.ui.theme,
-                                &ctx.host.language,
-                                &self.book_snapshot,
-                                &tab.config,
-                            );
+
+                    if self.detail_host_mode != DetailHostMode::Hidden {
+                        match tab.config.detail_tab {
+                            DetailTab::YesNoChart => {
+                                if self.dirty.contains(DirtyFlags::DETAIL_BASE_CHART) {
+                                    let sync_legend =
+                                        self.dirty.contains(DirtyFlags::DETAIL_LEGEND);
+                                    self.dirty.remove(DirtyFlags::DETAIL_BASE_CHART);
+                                    self.dirty.remove(DirtyFlags::DETAIL_LEGEND);
+                                    self.sync_base_chart(
+                                        ChartSurfaceId::Detail,
+                                        &tab.config,
+                                        ctx,
+                                        utc_offset,
+                                        sync_legend,
+                                    );
+                                } else if self.dirty.contains(DirtyFlags::DETAIL_LEGEND) {
+                                    self.dirty.remove(DirtyFlags::DETAIL_LEGEND);
+                                    self.sync_legend_only(ChartSurfaceId::Detail, &tab.config, ctx);
+                                }
+                                self.flush_chart_hover_dirty(
+                                    ChartSurfaceId::Detail,
+                                    &tab.config,
+                                    ctx,
+                                    utc_offset,
+                                );
+                            }
+                            DetailTab::Book => {
+                                if self.dirty.contains(DirtyFlags::BOOK) {
+                                    self.dirty.remove(DirtyFlags::BOOK);
+                                    if let Some(sub) = &mut self.subpanel
+                                        && let Some(bv) = sub.book_mut()
+                                    {
+                                        bv.set_overlay_state(
+                                            &mut ctx.ui,
+                                            &ctx.host.language,
+                                            self.book_overlay.clone(),
+                                        );
+                                        bv.sync(
+                                            ctx.ui.window,
+                                            &ctx.ui.theme,
+                                            &ctx.host.language,
+                                            &self.book_snapshot,
+                                            &tab.config,
+                                        );
+                                    }
+                                }
+                            }
+                            DetailTab::Depth => {
+                                if self.dirty.contains(DirtyFlags::DEPTH) {
+                                    self.dirty.remove(DirtyFlags::DEPTH);
+                                    if let Some(sub) = &mut self.subpanel
+                                        && let Some(dv) = sub.depth_mut()
+                                    {
+                                        dv.sync(
+                                            ctx.ui.window,
+                                            &ctx.ui.theme,
+                                            &self.book_snapshot,
+                                            tab.config.odds_unit,
+                                            &mut self.scene_scratch,
+                                        );
+                                    }
+                                }
+                            }
+                            DetailTab::Trades => {
+                                if self.dirty.contains(DirtyFlags::TRADES) {
+                                    self.dirty.remove(DirtyFlags::TRADES);
+                                    if let Some(sub) = &mut self.subpanel
+                                        && let Some(tv) = sub.trades_mut()
+                                    {
+                                        tv.sync_controls(ctx.ui.window, &ctx.ui.theme, &tab.config);
+                                        tv.sync(
+                                            ctx.ui.window,
+                                            &ctx.ui.theme,
+                                            &ctx.host.language,
+                                            &self.trades,
+                                            &tab.config,
+                                            utc_offset,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
-                    SubPanelTab::Depth if self.dirty.contains(DirtyFlags::DEPTH) => {
-                        self.dirty.remove(DirtyFlags::DEPTH);
-                        if let Some(dv) = sub.depth_mut() {
-                            dv.sync(
-                                ctx.ui.window,
-                                &ctx.ui.theme,
-                                &self.book_snapshot,
-                                tab.config.odds_unit,
-                                &mut self.scene_scratch,
-                            );
-                        }
-                    }
-                    SubPanelTab::Trades if self.dirty.contains(DirtyFlags::TRADES) => {
-                        self.dirty.remove(DirtyFlags::TRADES);
-                        if let Some(tv) = sub.trades_mut() {
-                            tv.sync_controls(ctx.ui.window, &ctx.ui.theme, &tab.config);
-                            tv.sync(
-                                ctx.ui.window,
-                                &ctx.ui.theme,
-                                &ctx.host.language,
-                                &self.trades,
-                                &tab.config,
-                                utc_offset,
-                            );
-                        }
-                    }
-                    SubPanelTab::Rules if self.dirty.contains(DirtyFlags::RULES) => {
+                }
+                PrimarySubpanelTab::Rules => {
+                    if self.dirty.contains(DirtyFlags::RULES) {
                         self.dirty.remove(DirtyFlags::RULES);
-                        let focused = focused_market_of(self.event_detail.as_ref(), &tab.config);
-                        if let Some(rv) = sub.rules_mut() {
+                        let rules_mkt = detail_market_of(self.event_detail.as_ref(), &tab.config)
+                            .or_else(|| {
+                                self.event_detail
+                                    .as_ref()
+                                    .filter(|d| d.markets.len() == 1)
+                                    .map(|d| &d.markets[0])
+                            });
+                        if let Some(sub) = &mut self.subpanel
+                            && let Some(rv) = sub.rules_mut()
+                        {
                             rv.sync(
                                 &mut ctx.ui,
                                 &ctx.host.language,
                                 self.event_detail.as_ref(),
-                                focused,
+                                rules_mkt,
                                 utc_offset,
                                 tab.config.ai_translate_enabled,
                                 &self.translations,
                             );
                         }
                     }
-                    _ => {}
                 }
+            }
+        }
+
+        if self.dirty.contains(DirtyFlags::POPOVER_SYNC) {
+            self.dirty.remove(DirtyFlags::POPOVER_SYNC);
+            let avail = self.chart_options_availability(&tab.config);
+            self.chrome.sync_open_options_popover(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                &tab.config,
+                avail,
+            );
+        }
+    }
+
+    fn flush_chart_hover_dirty(
+        &mut self,
+        surface: ChartSurfaceId,
+        config: &PredictionMarketTabConfig,
+        ctx: &mut WidgetContext<'_>,
+        utc_offset: time::UtcOffset,
+    ) {
+        let hover_flag = DirtyFlags::hover_chart(surface);
+        let cursor_y_flag = DirtyFlags::hover_cursor_y(surface);
+        let ruler_flag = DirtyFlags::ruler_only(surface);
+
+        if self.dirty.contains(hover_flag) {
+            self.dirty.remove(hover_flag);
+            self.dirty.remove(cursor_y_flag);
+            self.dirty.remove(ruler_flag);
+            self.sync_hover_full(surface, config, ctx, utc_offset);
+        } else if self.dirty.contains(ruler_flag) {
+            self.dirty.remove(ruler_flag);
+            let ruler_eval = self.chart_state(surface).ruler_eval;
+            if let Some(ch) = self.chart_surface_mut(surface) {
+                let (pw, ph) = ch.plot_size(ctx.ui.window);
+                ch.sync_ruler_overlay(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    &ctx.host.language,
+                    ruler_eval.as_ref(),
+                    pw,
+                    ph,
+                );
+            }
+        } else if self.dirty.contains(cursor_y_flag) {
+            self.dirty.remove(cursor_y_flag);
+            if let Some((lx, ly)) = self.chart_state(surface).hover_local
+                && let Some(ch) = self.chart_surface_mut(surface)
+            {
+                ch.sync_hover_cursor_y_motion_only(ctx.ui.window, &ctx.ui.theme, lx, ly);
             }
         }
     }
 
     fn sync_legend_only(
         &mut self,
+        surface: ChartSurfaceId,
         config: &PredictionMarketTabConfig,
         ctx: &mut WidgetContext<'_>,
     ) {
         let locale = ctx.host.language.current();
-        let prob_scale = self.vig_scale_factor(config);
+        let prob_scale = match surface {
+            ChartSurfaceId::Main => self.vig_scale_factor(config),
+            ChartSurfaceId::Detail => 1.0,
+        };
         let mut chips: Vec<LegendChipInfo> = Vec::with_capacity(MAX_PINNED_MARKETS);
-        for leg in self.series.visible_legs() {
-            let slot = self.series.color_slot(leg).unwrap_or(0);
+        let legs: Vec<PredictionLegRef> = self.legs_for_surface(surface).to_vec();
+        for leg in &legs {
+            let slot = self.color_slot_for_surface(surface, leg).unwrap_or(0);
             let color = ctx.ui.theme.series_color(usize::from(slot));
-            let use_leg = self.use_leg_label(leg, config);
+            let use_leg = self.use_leg_label(surface, leg);
             let label =
                 self.translated_series_label(leg, use_leg, config.ai_translate_enabled, locale);
             let latest = self
@@ -2253,8 +3033,9 @@ impl PredictionMarketBody {
                 || SmolStr::new_static("--"),
                 |p| format_odds(p, config.odds_unit),
             );
-            let hidden = self.hidden_legs.contains(leg);
-            let dimmed = self
+            let st = self.chart_state(surface);
+            let hidden = st.hidden_legs.contains(leg);
+            let dimmed = st
                 .hovered_legend_leg
                 .as_ref()
                 .is_some_and(|hl| hl != leg && !hidden);
@@ -2267,38 +3048,47 @@ impl PredictionMarketBody {
                 dimmed,
             });
         }
-        if let Some(chart) = &mut self.chart {
+        if let Some(chart) = self.chart_surface_mut(surface) {
             chart.sync_legend(ctx.ui.window, &ctx.ui.theme, &chips);
         }
     }
 
     fn sync_base_chart(
         &mut self,
+        surface: ChartSurfaceId,
         config: &PredictionMarketTabConfig,
         ctx: &mut WidgetContext<'_>,
         utc_offset: time::UtcOffset,
         sync_legend: bool,
     ) {
-        let Some((pw, ph)) = self.chart.as_ref().map(|c| c.plot_size(ctx.ui.window)) else {
+        let Some((pw, ph)) = self
+            .chart_surface_mut(surface)
+            .map(|c| c.plot_size(ctx.ui.window))
+        else {
             return;
         };
-        if !(pw > 1.0 && ph > 1.0) {
+        if !(pw.is_finite() && pw > 1.0 && ph.is_finite() && ph > 1.0) {
             if sync_legend {
-                self.sync_legend_only(config, ctx);
+                self.sync_legend_only(surface, config, ctx);
             }
             return;
         }
-        record_base_chart_build();
-
-        let plot = compute_safe_plot_rect(pw, ph, 6.0, 4.0, 6.0, 4.0);
-
-        let prob_scale = self.vig_scale_factor(config);
-
-        if sync_legend {
-            self.sync_legend_only(config, ctx);
+        match surface {
+            ChartSurfaceId::Main => record_base_chart_build(),
+            ChartSurfaceId::Detail => record_detail_base_chart_build(),
         }
 
-        if config.chart_mode == ChartMode::Distribution {
+        let plot = compute_safe_plot_rect(pw, ph, 6.0, 4.0, 6.0, 4.0);
+        let prob_scale = match surface {
+            ChartSurfaceId::Main => self.vig_scale_factor(config),
+            ChartSurfaceId::Detail => 1.0,
+        };
+
+        if sync_legend {
+            self.sync_legend_only(surface, config, ctx);
+        }
+
+        if surface == ChartSurfaceId::Main && config.chart_mode == ChartMode::Distribution {
             let mut dist_scene = build_distribution_scene(
                 self.cached_dist.as_ref(),
                 plot,
@@ -2322,18 +3112,20 @@ impl PredictionMarketBody {
                     ph,
                 );
             }
-            self.cached_base_scene = None;
+            self.main_chart.cached_base_scene = None;
             return;
         }
 
-        let show_candles = config.show_candles && self.supports_candles(config);
+        let show_candles = config.show_candles && self.surface_has_candles(surface, config);
+        let legs: Vec<PredictionLegRef> = self.legs_for_surface(surface).to_vec();
+        let viewport = self.chart_state(surface).viewport;
         let mut inputs: Vec<SeriesSceneInput<'_>> = Vec::with_capacity(MAX_PINNED_MARKETS);
-        for leg in self.series.visible_legs() {
-            if self.hidden_legs.contains(leg) {
+        for leg in &legs {
+            if self.chart_state(surface).hidden_legs.contains(leg) {
                 continue;
             }
             if let Some(buf) = self.series.get(leg, config.range) {
-                let slot = self.series.color_slot(leg).unwrap_or(0);
+                let slot = self.color_slot_for_surface(surface, leg).unwrap_or(0);
                 inputs.push(SeriesSceneInput {
                     leg,
                     label: SmolStr::new_static(""),
@@ -2344,12 +3136,22 @@ impl PredictionMarketBody {
             }
         }
 
-        let bid_ask = match (
-            self.book_snapshot.best_bid.and_then(|d| d.to_f64()),
-            self.book_snapshot.best_ask.and_then(|d| d.to_f64()),
-        ) {
-            (Some(b), Some(a)) => Some((b, a)),
-            _ => None,
+        let allow_bid_ask = match surface {
+            ChartSurfaceId::Main => true,
+            ChartSurfaceId::Detail => self.service.active_book_leg().is_some_and(|bl| {
+                Some(bl.market.market_id.as_str()) == config.detail_market_id.as_deref()
+            }),
+        };
+        let bid_ask = if allow_bid_ask {
+            match (
+                self.book_snapshot.best_bid.and_then(|d| d.to_f64()),
+                self.book_snapshot.best_ask.and_then(|d| d.to_f64()),
+            ) {
+                (Some(b), Some(a)) => Some((b, a)),
+                _ => None,
+            }
+        } else {
+            None
         };
         let opts = BaseSceneOptions {
             scale: config.chart_scale,
@@ -2359,14 +3161,14 @@ impl PredictionMarketBody {
             show_volume: config.show_volume,
             show_area: config.show_area,
             show_midline_50: config.show_midline_50,
-            show_bid_ask_guides: config.show_bid_ask_guides,
+            show_bid_ask_guides: config.show_bid_ask_guides && allow_bid_ask,
             bid_ask,
             utc_offset,
         };
 
         let mut scene = build_base_scene(
             &inputs,
-            &self.viewport,
+            &viewport,
             plot,
             &opts,
             &ctx.ui.theme,
@@ -2374,17 +3176,18 @@ impl PredictionMarketBody {
             &mut self.scene_scratch,
         );
 
+        let st = self.chart_state(surface);
         let ov = if !scene.is_empty {
             ChartOverlayState::None
-        } else if self.series_loading {
+        } else if st.series_loading {
             ChartOverlayState::Loading
-        } else if let Some(err) = &self.series_error {
+        } else if let Some(err) = &st.series_error {
             ChartOverlayState::Error(err.clone())
         } else {
             ChartOverlayState::Empty(ctx.text("widget.prediction_market.no_series_data"))
         };
-        let show_back_latest = !scene.is_empty && !self.viewport.is_following_latest;
-        if let Some(chart) = &mut self.chart {
+        let show_back_latest = !scene.is_empty && !viewport.is_following_latest;
+        if let Some(chart) = self.chart_surface_mut(surface) {
             chart.set_overlay_state(&mut ctx.ui, &ctx.host.language, ov);
             chart.sync_trend_base(
                 ctx.ui.window,
@@ -2395,38 +3198,47 @@ impl PredictionMarketBody {
                 show_back_latest,
             );
         }
-        self.cached_base_scene = Some(scene);
-        self.sync_book_projection_line(ctx);
+        self.chart_state_mut(surface).cached_base_scene = Some(scene);
+        if surface == ChartSurfaceId::Main {
+            self.sync_book_projection_line(ctx);
+        }
     }
 
     fn sync_hover_full(
         &mut self,
+        surface: ChartSurfaceId,
         config: &PredictionMarketTabConfig,
         ctx: &mut WidgetContext<'_>,
         utc_offset: time::UtcOffset,
     ) {
-        let Some((lx, ly)) = self.hover_local else {
-            self.clear_hover_state(ctx);
+        let Some((lx, ly)) = self.chart_state(surface).hover_local else {
+            self.clear_hover_state(surface, ctx);
             return;
         };
-        let Some(base) = &self.cached_base_scene else {
-            self.clear_hover_state(ctx);
+        let Some(base) = self.chart_state(surface).cached_base_scene.as_ref() else {
+            self.clear_hover_state(surface, ctx);
             return;
         };
-        if base.is_empty || config.chart_mode != ChartMode::Trend {
-            self.clear_hover_state(ctx);
+        if base.is_empty
+            || (surface == ChartSurfaceId::Main && config.chart_mode != ChartMode::Trend)
+        {
+            self.clear_hover_state(surface, ctx);
             return;
         }
 
         let locale = ctx.host.language.current();
-        let prob_scale = self.vig_scale_factor(config);
+        let prob_scale = match surface {
+            ChartSurfaceId::Main => self.vig_scale_factor(config),
+            ChartSurfaceId::Detail => 1.0,
+        };
+        let legs: Vec<PredictionLegRef> = self.legs_for_surface(surface).to_vec();
         let mut inputs: Vec<SeriesSceneInput<'_>> = Vec::with_capacity(MAX_PINNED_MARKETS);
-        for leg in self.series.visible_legs() {
-            if self.hidden_legs.contains(leg) {
+        for leg in &legs {
+            if self.chart_state(surface).hidden_legs.contains(leg) {
                 continue;
             }
             if let Some(buf) = self.series.get(leg, config.range) {
-                let use_leg = self.use_leg_label(leg, config);
+                let use_leg = self.use_leg_label(surface, leg);
                 inputs.push(SeriesSceneInput {
                     leg,
                     label: self.translated_series_label(
@@ -2435,13 +3247,16 @@ impl PredictionMarketBody {
                         config.ai_translate_enabled,
                         locale,
                     ),
-                    color_slot: self.series.color_slot(leg).unwrap_or(0),
+                    color_slot: self.color_slot_for_surface(surface, leg).unwrap_or(0),
                     buffer: buf,
                     prob_scale,
                 });
             }
         }
 
+        let Some(base) = self.chart_state(surface).cached_base_scene.as_ref() else {
+            return;
+        };
         let Some(eval) = evaluate_hover(
             &inputs,
             base,
@@ -2454,21 +3269,28 @@ impl PredictionMarketBody {
             &ctx.ui.theme,
             &ctx.host.language,
         ) else {
-            self.clear_hover_state(ctx);
+            self.clear_hover_state(surface, ctx);
             return;
         };
 
-        record_hover_update();
-        self.last_hover_snapped_ts = Some(eval.snapped_ts_ms);
-        self.hover_active = true;
-        if let Some(chart) = &mut self.chart {
+        match surface {
+            ChartSurfaceId::Main => record_hover_update(),
+            ChartSurfaceId::Detail => record_detail_hover_update(),
+        }
+        let ruler_eval = {
+            let st = self.chart_state_mut(surface);
+            st.last_hover_snapped_ts = Some(eval.snapped_ts_ms);
+            st.hover_active = true;
+            st.ruler_eval
+        };
+        if let Some(chart) = self.chart_surface_mut(surface) {
             let (pw, ph) = chart.plot_size(ctx.ui.window);
             chart.sync_hover_full(
                 ctx.ui.window,
                 &ctx.ui.theme,
                 &ctx.host.language,
                 &eval,
-                self.ruler_eval.as_ref(),
+                ruler_eval.as_ref(),
                 config.show_future_dimming,
                 lx,
                 ly,
@@ -2478,8 +3300,14 @@ impl PredictionMarketBody {
         }
     }
 
-    fn peek_snapped_ts(&self, cursor_x: f32, range: PredictionRange) -> Option<i64> {
-        let base = self.cached_base_scene.as_ref()?;
+    fn peek_snapped_ts(
+        &self,
+        surface: ChartSurfaceId,
+        cursor_x: f32,
+        range: PredictionRange,
+    ) -> Option<i64> {
+        let st = self.chart_state(surface);
+        let base = st.cached_base_scene.as_ref()?;
         if base.is_empty || !(base.plot.width.is_finite() && base.plot.width > 0.0) {
             return None;
         }
@@ -2487,8 +3315,8 @@ impl PredictionMarketBody {
         let target_ts = base.viewport.x_to_ts(cx, base.plot)?.round() as i64;
         let mut best_ts = target_ts;
         let mut best_dist = i64::MAX;
-        for leg in self.series.visible_legs() {
-            if self.hidden_legs.contains(leg) {
+        for leg in self.legs_for_surface(surface) {
+            if st.hidden_legs.contains(leg) {
                 continue;
             }
             if let Some(buf) = self.series.get(leg, range)
@@ -2519,21 +3347,22 @@ impl PredictionMarketBody {
 
     fn compute_ruler_anchor(
         &self,
+        surface: ChartSurfaceId,
         x: f32,
         y: f32,
         range: PredictionRange,
     ) -> Option<RangeRulerAnchor> {
-        let base = self.cached_base_scene.as_ref()?;
+        let base = self.chart_state(surface).cached_base_scene.as_ref()?;
         if base.is_empty {
             return None;
         }
-        let ts_ms = self.peek_snapped_ts(x, range)?;
+        let ts_ms = self.peek_snapped_ts(surface, x, range)?;
         let sx = clamp_f32(
             base.viewport.ts_to_x(ts_ms, base.plot),
             base.plot.x,
             base.plot.x + base.plot.width,
         );
-        let (prob, sy) = self.primary_prob_at_ts(ts_ms, range, y, base);
+        let (prob, sy) = self.primary_prob_at_ts(surface, ts_ms, range, y, base);
         Some(RangeRulerAnchor {
             ts_ms,
             prob,
@@ -2544,22 +3373,23 @@ impl PredictionMarketBody {
 
     fn compute_ruler_eval(
         &self,
+        surface: ChartSurfaceId,
         anchor: RangeRulerAnchor,
         x: f32,
         y: f32,
         range: PredictionRange,
     ) -> Option<RangeRulerEval> {
-        let base = self.cached_base_scene.as_ref()?;
+        let base = self.chart_state(surface).cached_base_scene.as_ref()?;
         if base.is_empty {
             return None;
         }
-        let end_ts = self.peek_snapped_ts(x, range)?;
+        let end_ts = self.peek_snapped_ts(surface, x, range)?;
         let end_x = clamp_f32(
             base.viewport.ts_to_x(end_ts, base.plot),
             base.plot.x,
             base.plot.x + base.plot.width,
         );
-        let (end_prob, end_y) = self.primary_prob_at_ts(end_ts, range, y, base);
+        let (end_prob, end_y) = self.primary_prob_at_ts(surface, end_ts, range, y, base);
         let delta_pp = (end_prob - anchor.prob) * 100.0;
         let duration_ms = end_ts.saturating_sub(anchor.ts_ms);
         let days = (duration_ms.abs() as f64) / 86_400_000.0;
@@ -2586,13 +3416,15 @@ impl PredictionMarketBody {
 
     fn primary_prob_at_ts(
         &self,
+        surface: ChartSurfaceId,
         ts_ms: i64,
         range: PredictionRange,
         fallback_y: f32,
         base: &BaseScene,
     ) -> (f64, f32) {
-        for leg in self.series.visible_legs() {
-            if self.hidden_legs.contains(leg) {
+        let hidden = &self.chart_state(surface).hidden_legs;
+        for leg in self.legs_for_surface(surface) {
+            if hidden.contains(leg) {
                 continue;
             }
             if let Some(buf) = self.series.get(leg, range)
@@ -2610,7 +3442,10 @@ impl PredictionMarketBody {
     }
 
     fn sync_book_projection_line(&mut self, ctx: &mut WidgetContext<'_>) {
-        let proj_y = match (self.projected_book_price, &self.cached_base_scene) {
+        let proj_y = match (
+            self.projected_book_price,
+            &self.main_chart.cached_base_scene,
+        ) {
             (Some(price), Some(base)) if !base.is_empty => {
                 Some(base.y_transform.prob_to_y(price, base.plot))
             }
@@ -2621,43 +3456,51 @@ impl PredictionMarketBody {
         }
     }
 
-    fn clear_hover_state(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.hover_local = None;
-        self.last_hover_snapped_ts = None;
-        self.hover_active = false;
-        if let Some(ch) = &mut self.chart {
+    fn clear_hover_state(&mut self, surface: ChartSurfaceId, ctx: &mut WidgetContext<'_>) {
+        let st = self.chart_state_mut(surface);
+        st.hover_local = None;
+        st.last_hover_snapped_ts = None;
+        st.hover_active = false;
+        if let Some(ch) = self.chart_surface_mut(surface) {
             ch.clear_hover(ctx.ui.window, &ctx.ui.theme);
         }
     }
 
-    fn resync_series_legs(
+    fn clear_ruler_state(&mut self, surface: ChartSurfaceId, ctx: &mut WidgetContext<'_>) {
+        let st = self.chart_state_mut(surface);
+        st.ruler_anchor = None;
+        st.ruler_eval = None;
+        if let Some(ch) = self.chart_surface_mut(surface) {
+            ch.clear_ruler(ctx.ui.window);
+        }
+    }
+
+    fn resync_main_series_legs(
         &mut self,
         tab: &InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
         ctx: &WidgetContext<'_>,
     ) {
         if let Some(detail) = &self.event_detail {
-            let _ = self.series.sync_event_detail(
-                detail,
-                &tab.config.pinned_market_ids,
-                tab.config.drilldown_market_id.as_deref(),
-            );
+            let _ = self
+                .series
+                .sync_event_detail(detail, &tab.config.pinned_market_ids);
             if let Some(event) = Self::resolve_target_event(tab)
                 && let Some(src) = ctx.host.service::<dyn MarketDataSource>()
             {
-                self.maybe_fetch_missing_series(&src, &event, &tab.config, false);
+                self.maybe_fetch_missing_main_series(&src, &event, &tab.config, false);
             }
         }
         self.dirty.insert(
             DirtyFlags::TOOLBAR
-                | DirtyFlags::BASE_CHART
-                | DirtyFlags::LEGEND
+                | DirtyFlags::MAIN_BASE_CHART
+                | DirtyFlags::MAIN_LEGEND
                 | DirtyFlags::OUTCOMES
-                | DirtyFlags::SUBPANEL_LAYOUT
-                | DirtyFlags::STREAMS,
+                | DirtyFlags::STREAMS
+                | DirtyFlags::POPOVER_SYNC,
         );
     }
 
-    fn reset_focused_book_trades(&mut self) {
+    fn reset_detail_book_trades(&mut self) {
         self.book.clear();
         self.book_snapshot = GroupedBookSnapshot::default();
         self.trades.clear();
@@ -2665,23 +3508,102 @@ impl PredictionMarketBody {
         self.projected_book_price = None;
     }
 
-    fn focused_market_fallback_prob(&self, config: &PredictionMarketTabConfig) -> Option<f64> {
-        let mkt = self.focused_market(config)?;
-        let leg = self.focused_leg_ref(config)?;
-        mkt.legs
+    fn stream_leg_fallback_prob(&self, config: &PredictionMarketTabConfig) -> Option<f64> {
+        let leg = self.stream_target_leg(config)?;
+        let detail = self.event_detail.as_ref()?;
+        detail
+            .markets
             .iter()
+            .flat_map(|m| m.legs.iter())
             .find(|l| l.leg == leg)
             .and_then(|l| l.probability)
             .and_then(|d| d.to_f64())
             .filter(|p| p.is_finite())
     }
 
-    fn supports_candles(&self, config: &PredictionMarketTabConfig) -> bool {
-        self.series.visible_legs().iter().any(|leg| {
-            self.series
-                .get(leg, config.range)
-                .is_some_and(|b| !b.candles.is_empty())
+    fn leg_matches_summary_lead(&self, leg: &PredictionLegRef) -> bool {
+        self.summary_lead_market()
+            .is_some_and(|m| m.market == leg.market)
+    }
+
+    fn surface_has_candles(
+        &self,
+        surface: ChartSurfaceId,
+        config: &PredictionMarketTabConfig,
+    ) -> bool {
+        let hidden = &self.chart_state(surface).hidden_legs;
+        self.legs_for_surface(surface).iter().any(|leg| {
+            !hidden.contains(leg)
+                && self
+                    .series
+                    .get(leg, config.range)
+                    .is_some_and(|b| !b.candles_f32.is_empty())
         })
+    }
+
+    fn chart_options_availability(
+        &self,
+        config: &PredictionMarketTabConfig,
+    ) -> ChartOptionsAvailability {
+        let detail_chart_visible = self.detail_host_mode != DetailHostMode::Hidden
+            && config.detail_tab == DetailTab::YesNoChart;
+        let main_trend = config.chart_mode == ChartMode::Trend;
+        let trend_active = main_trend || detail_chart_visible;
+
+        let mut has_candles = false;
+        let mut has_volume = false;
+        let mut inspect = |legs: &[PredictionLegRef], hidden: &AHashSet<PredictionLegRef>| {
+            for leg in legs {
+                if hidden.contains(leg) {
+                    continue;
+                }
+                if let Some(buf) = self.series.get(leg, config.range)
+                    && !buf.candles_f32.is_empty()
+                {
+                    has_candles = true;
+                    if buf
+                        .candles_f32
+                        .iter()
+                        .any(|c| c.volume.is_finite() && c.volume > 0.0)
+                    {
+                        has_volume = true;
+                    }
+                }
+            }
+        };
+        if main_trend {
+            inspect(self.series.visible_legs(), &self.main_chart.hidden_legs);
+        }
+        if detail_chart_visible {
+            inspect(
+                self.series.detail_visible_legs(),
+                &self.detail_chart.hidden_legs,
+            );
+        }
+
+        let active_main = self
+            .series
+            .visible_legs()
+            .iter()
+            .filter(|l| !self.main_chart.hidden_legs.contains(*l))
+            .count();
+        let active_detail = self
+            .series
+            .detail_visible_legs()
+            .iter()
+            .filter(|l| !self.detail_chart.hidden_legs.contains(*l))
+            .count();
+        let is_single_series =
+            (main_trend && active_main == 1) || (detail_chart_visible && active_detail == 1);
+
+        ChartOptionsAvailability {
+            trend_active,
+            has_candles,
+            has_volume,
+            is_single_series,
+            supports_vig: self.supports_vig(),
+            has_distribution: self.cached_dist.is_some(),
+        }
     }
 
     fn supports_vig(&self) -> bool {
@@ -2705,8 +3627,8 @@ impl PredictionMarketBody {
             .map_or(1.0, |o| 1.0 / o.sum_prob)
     }
 
-    fn use_leg_label(&self, leg: &PredictionLegRef, config: &PredictionMarketTabConfig) -> bool {
-        if config.drilldown_market_id.is_some() {
+    fn use_leg_label(&self, surface: ChartSurfaceId, leg: &PredictionLegRef) -> bool {
+        if surface == ChartSurfaceId::Detail {
             return true;
         }
         let same_market_count = self
@@ -2735,17 +3657,17 @@ impl PredictionMarketBody {
     fn translated_series_label(
         &self,
         leg: &PredictionLegRef,
-        is_drilldown: bool,
+        prefer_leg_label: bool,
         ai_translate: bool,
         locale: Locale,
     ) -> SmolStr {
-        if ai_translate && !is_drilldown {
+        if ai_translate && !prefer_leg_label {
             let key = format_smolstr!("mkt:{}", leg.market.market_id);
             if let Some(t) = self.translations.get(locale, key.as_str()) {
                 return SmolStr::new(t);
             }
         }
-        self.series.display_series_label(leg, is_drilldown)
+        self.series.display_series_label(leg, prefer_leg_label)
     }
 
     fn build_summary_data(
@@ -2782,15 +3704,35 @@ impl PredictionMarketBody {
             detail.title.clone()
         };
 
-        let focused = self.focused_market(config);
+        let lead = self.summary_lead_market();
+        let lead_leg = lead.and_then(primary_leg_of_market);
         let oracle_status = if detail.oracle_status != PredictionOracleStatus::Active {
             detail.oracle_status
         } else {
             aggregate_oracle_status(detail.markets.iter().map(|m| m.oracle_status))
         };
-        let resolved_outcome = focused.and_then(|m| m.resolved_outcome.clone());
+        let resolved_outcome = lead.and_then(|m| m.resolved_outcome.clone());
 
-        let fallback_prob = self.focused_market_fallback_prob(config).or_else(|| {
+        let book_matches_lead = self
+            .service
+            .active_book_leg()
+            .is_some_and(|bl| lead.is_some_and(|m| bl.market == m.market));
+
+        let series_prob = lead_leg
+            .as_ref()
+            .and_then(|leg| self.series.get(leg, config.range))
+            .and_then(|b| b.latest_prob())
+            .map(f64::from);
+        let static_prob = lead.and_then(|m| {
+            let lr = lead_leg.as_ref()?;
+            m.legs
+                .iter()
+                .find(|l| &l.leg == lr)
+                .and_then(|l| l.probability)
+                .and_then(|d| d.to_f64())
+                .filter(|p| p.is_finite())
+        });
+        let fallback_prob = series_prob.or(static_prob).or_else(|| {
             self.series
                 .visible_legs()
                 .first()
@@ -2798,20 +3740,27 @@ impl PredictionMarketBody {
                 .and_then(|b| b.latest_prob())
                 .map(f64::from)
         });
-        let headline = self.book_snapshot.headline.or_else(|| {
+
+        let headline = if book_matches_lead && self.book_snapshot.headline.is_some() {
+            self.book_snapshot.headline
+        } else {
             compute_headline_price(
-                focused.and_then(|m| m.best_bid).and_then(|d| d.to_f64()),
-                focused.and_then(|m| m.best_ask).and_then(|d| d.to_f64()),
-                self.book_snapshot.last_trade_price,
+                lead.and_then(|m| m.best_bid).and_then(|d| d.to_f64()),
+                lead.and_then(|m| m.best_ask).and_then(|d| d.to_f64()),
+                if book_matches_lead {
+                    self.book_snapshot.last_trade_price
+                } else {
+                    None
+                },
                 fallback_prob,
-                focused.and_then(|m| m.tick_size).and_then(|d| d.to_f64()),
+                lead.and_then(|m| m.tick_size).and_then(|d| d.to_f64()),
             )
-        });
+        };
 
         let (probs, is_binary) = overround_probs_for_detail(detail);
         let overround = compute_overround(detail.mutually_exclusive, &probs, is_binary);
 
-        let end_time_ms = focused
+        let end_time_ms = lead
             .and_then(|m| m.end_time)
             .or(detail.end_time)
             .map(|t| t.as_i64());
@@ -2825,7 +3774,7 @@ impl PredictionMarketBody {
             oracle_status,
             resolved_outcome,
             headline,
-            change_24h: focused
+            change_24h: lead
                 .and_then(|m| m.change_24h)
                 .and_then(|d| d.to_f64())
                 .filter(|v| v.is_finite()),
@@ -2873,6 +3822,10 @@ impl PredictionMarketBody {
 impl InstrumentTabBehavior for PredictionMarketBody {
     type TabConfig = PredictionMarketTabConfig;
     type TabWarm = PredictionMarketWarm;
+
+    fn supports_tab_pick_action(&self) -> bool {
+        false
+    }
 
     fn tab_label(
         &self,
@@ -2931,9 +3884,10 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         config.mode = WidgetMode::Monitor;
         config.event = Some(event_ref_from_selection(next));
         config.pinned_market_ids.clear();
-        config.focused_market_id = None;
-        config.focused_leg_id = None;
-        config.drilldown_market_id = None;
+        config.detail_market_id = None;
+        config.detail_leg_id = None;
+        config.detail_dismissed_by_user = false;
+        config.detail_tab = DetailTab::YesNoChart;
         config.active_group = None;
         config.chart_mode = ChartMode::Trend;
     }
@@ -2952,32 +3906,6 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         }
     }
 
-    fn on_pick_requested(
-        &mut self,
-        tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
-        is_active: bool,
-        ctx: &mut WidgetContext<'_>,
-    ) -> bool {
-        tab.config.mode = WidgetMode::Scanner;
-        if is_active {
-            self.chrome.close_popovers(ctx.ui.window);
-            self.service.stop_monitor_streams();
-            self.clear_hover_state(ctx);
-            self.ensure_mode_views(WidgetMode::Scanner, &tab.config, ctx);
-            if let Some(src) = ctx.host.service::<dyn MarketDataSource>() {
-                let _ = self.service.fetch_scanner_venues(
-                    &src,
-                    &ctx.host.venue_states,
-                    &tab.config.scanner,
-                );
-            }
-            self.dirty.insert(DirtyFlags::TOOLBAR | DirtyFlags::SCANNER);
-        }
-        self.tabs_dirty = true;
-        ctx.mark_config_dirty();
-        true
-    }
-
     fn activate_tab(
         &mut self,
         tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
@@ -2994,22 +3922,24 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             tab.selection = tab.config.event.as_ref().map(selection_from_event_ref);
         }
 
-        self.hidden_legs.clear();
-        self.hovered_legend_leg = None;
-        self.ruler_anchor = None;
-        self.ruler_eval = None;
+        self.detail_modal_requested = false;
+        self.detail_host_mode = DetailHostMode::Hidden;
+        if let Some(sub) = &mut self.subpanel {
+            sub.close_detail_modal(ctx.ui.window);
+        }
+        self.clear_hover_state(ChartSurfaceId::Main, ctx);
+        self.clear_hover_state(ChartSurfaceId::Detail, ctx);
+        self.main_chart.reset_all();
+        self.detail_chart.reset_all();
         self.projected_book_price = None;
-        self.cached_base_scene = None;
         self.book.clear();
         self.book_overlay = BookOverlayState::Ready;
-        self.series_loading = false;
-        self.series_error = None;
-        self.clear_hover_state(ctx);
 
         if let Some(warm) = tab.warm.take() {
             self.event_detail = warm.event_detail;
             self.series = warm.series;
-            self.viewport = warm.viewport;
+            self.main_chart.viewport = warm.viewport;
+            self.detail_chart.viewport = warm.detail_viewport;
             self.translations = warm.translations;
             if !warm.scanner.entries().is_empty() {
                 self.scanner = warm.scanner;
@@ -3019,9 +3949,21 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         } else {
             self.event_detail = None;
             self.series.clear();
-            self.viewport.clear();
             self.book_snapshot = GroupedBookSnapshot::default();
             self.trades.clear();
+        }
+
+        if let Some(detail) = &self.event_detail {
+            let _ = self
+                .series
+                .sync_event_detail(detail, &tab.config.pinned_market_ids);
+            if tab.config.detail_market_id.is_some() {
+                let _ = self
+                    .series
+                    .sync_detail_market(detail, tab.config.detail_market_id.as_deref());
+            } else {
+                self.series.clear_detail_legs();
+            }
         }
 
         self.trades.set_min_notional(tab.config.trade_min_notional);
@@ -3032,6 +3974,13 @@ impl InstrumentTabBehavior for PredictionMarketBody {
 
         self.ensure_mode_views(tab.config.mode, &tab.config, ctx);
         if let Some(ch) = &self.chart {
+            ch.set_ruler_mode_flag(tab.config.ruler_active);
+        }
+        if let Some(ch) = self
+            .subpanel
+            .as_ref()
+            .and_then(SubPanelContainer::detail_chart)
+        {
             ch.set_ruler_mode_flag(tab.config.ruler_active);
         }
 
@@ -3049,6 +3998,7 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             }
             WidgetMode::Monitor => {
                 self.start_monitor_fetches(tab, ctx, false);
+                self.maybe_auto_open_binary_detail(tab, ctx);
             }
         }
         self.dirty = DirtyFlags::ALL;
@@ -3061,20 +4011,28 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         ctx: &mut WidgetContext<'_>,
     ) {
         self.chrome.close_popovers(ctx.ui.window);
-        self.clear_hover_state(ctx);
+        self.detail_modal_requested = false;
+        self.detail_host_mode = DetailHostMode::Hidden;
+        if let Some(sub) = &mut self.subpanel {
+            sub.close_detail_modal(ctx.ui.window);
+        }
+        self.clear_hover_state(ChartSurfaceId::Main, ctx);
+        self.clear_hover_state(ChartSurfaceId::Detail, ctx);
         self.service.stop_monitor_streams();
 
         tab.warm = Some(PredictionMarketWarm {
             event_detail: self.event_detail.take(),
             series: std::mem::take(&mut self.series),
-            viewport: self.viewport,
+            viewport: self.main_chart.viewport,
+            detail_viewport: self.detail_chart.viewport,
             translations: std::mem::take(&mut self.translations),
             scanner: std::mem::take(&mut self.scanner),
             book_snapshot: std::mem::take(&mut self.book_snapshot),
             trades: std::mem::take(&mut self.trades),
         });
         self.cached_dist = None;
-        self.cached_base_scene = None;
+        self.main_chart.cached_base_scene = None;
+        self.detail_chart.cached_base_scene = None;
         self.book.clear();
     }
 
@@ -3124,7 +4082,7 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             self.last_countdown_sec = now_sec;
             if active_tab.config.mode == WidgetMode::Monitor {
                 let end_ms = self
-                    .focused_market(&active_tab.config)
+                    .summary_lead_market()
                     .and_then(|m| m.end_time)
                     .or_else(|| self.event_detail.as_ref().and_then(|d| d.end_time))
                     .map(|t| t.as_i64());
@@ -3141,7 +4099,7 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             }
         }
 
-        self.check_layout_rects(active_tab, ctx.ui.window);
+        self.check_layout_rects(active_tab, ctx);
         self.flush_dirty(active_tab, ctx);
     }
 
@@ -3171,7 +4129,7 @@ impl InstrumentTabBehavior for PredictionMarketBody {
                 self.start_monitor_fetches(active_tab, ctx, true);
             }
         }
-        self.check_layout_rects(active_tab, ctx.ui.window);
+        self.check_layout_rects(active_tab, ctx);
         self.flush_dirty(active_tab, ctx);
     }
 
@@ -3202,7 +4160,7 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         }
         self.trigger_translation_if_enabled(&active_tab.config, ctx);
         self.dirty = DirtyFlags::ALL;
-        self.check_layout_rects(active_tab, ctx.ui.window);
+        self.check_layout_rects(active_tab, ctx);
         self.flush_dirty(active_tab, ctx);
     }
 
@@ -3243,28 +4201,44 @@ fn overround_probs_for_detail(detail: &PredictionEventDetail) -> (Vec<f64>, bool
     (probs, false)
 }
 
-fn focused_market_of<'a>(
+fn detail_market_of<'a>(
     detail: Option<&'a PredictionEventDetail>,
     config: &PredictionMarketTabConfig,
 ) -> Option<&'a PredictionMarket> {
     let detail = detail?;
-    if let Some(drill) = config.drilldown_market_id.as_deref()
-        && let Some(m) = detail
-            .markets
-            .iter()
-            .find(|m| m.market.market_id.as_str() == drill)
-    {
-        return Some(m);
+    let mid = config.detail_market_id.as_deref()?;
+    detail
+        .markets
+        .iter()
+        .find(|m| m.market.market_id.as_str() == mid)
+}
+
+fn summary_lead_market_of(detail: Option<&PredictionEventDetail>) -> Option<&PredictionMarket> {
+    let detail = detail?;
+    if detail.markets.len() <= 1 {
+        return detail.markets.first();
     }
-    if let Some(fid) = config.focused_market_id.as_deref()
-        && let Some(m) = detail
-            .markets
-            .iter()
-            .find(|m| m.market.market_id.as_str() == fid)
-    {
-        return Some(m);
-    }
-    detail.markets.first()
+    detail
+        .markets
+        .iter()
+        .enumerate()
+        .max_by(|(ia, ma), (ib, mb)| {
+            let pa = market_primary_prob(ma).unwrap_or(-1.0);
+            let pb = market_primary_prob(mb).unwrap_or(-1.0);
+            pa.total_cmp(&pb).then_with(|| ib.cmp(ia))
+        })
+        .map(|(_, m)| m)
+}
+
+fn market_primary_prob(market: &PredictionMarket) -> Option<f64> {
+    let leg_ref = primary_leg_of_market(market)?;
+    market
+        .legs
+        .iter()
+        .find(|l| l.leg == leg_ref)
+        .and_then(|l| l.probability)
+        .and_then(|d| d.to_f64())
+        .filter(|p| p.is_finite())
 }
 
 fn event_ref_from_selection(sel: &InstrumentSelection) -> PredictionEventRef {

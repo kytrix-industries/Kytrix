@@ -7,10 +7,10 @@ use widget::persistence::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchem
 
 use crate::config::{
     BOOK_GROUPING_MULTIPLIERS, BookMode, ChartMode, ChartScale, CurveStyle,
-    DEFAULT_SUBPANEL_SPLIT_RATIO, DEFAULT_WHALE_THRESHOLD_USD, MAX_PINNED_MARKETS,
-    MAX_SUBPANEL_SPLIT_RATIO, MIN_SUBPANEL_SPLIT_RATIO, OddsUnit, OutcomeSortField,
-    PinToggleResult, PredictionMarketTabConfig, ScannerFilterConfig, SubPanelDock, SubPanelTab,
-    WidgetMode, prediction_venues_mask,
+    DEFAULT_SUBPANEL_SPLIT_RATIO, DEFAULT_WHALE_THRESHOLD_USD, DetailTab, MAX_PINNED_MARKETS,
+    MAX_SUBPANEL_SPLIT_RATIO, MIN_SUBPANEL_SPLIT_RATIO, NarrowTab, OddsUnit, OutcomeSortField,
+    PinToggleResult, PredictionMarketTabConfig, PrimarySubpanelTab, ScannerFilterConfig,
+    SubPanelDock, WidgetMode, prediction_venues_mask,
 };
 
 #[test]
@@ -40,7 +40,8 @@ fn config_v1_roundtrips_via_versioned_widget_config() {
         ruler_active: true,
         subpanel_open: false,
         subpanel_dock: SubPanelDock::Bottom,
-        subpanel_tab: SubPanelTab::Rules,
+        primary_tab: PrimarySubpanelTab::Rules,
+        detail_tab: DetailTab::Trades,
         split_ratio: 0.72,
         book_mode: BookMode::BidsOnly,
         book_grouping_mult: 10,
@@ -50,10 +51,10 @@ fn config_v1_roundtrips_via_versioned_widget_config() {
         outcomes_sort: OutcomeSortField::ImpliedApy,
         outcomes_sort_asc: true,
         active_group: Some(SmolStr::new_static("macro")),
-        focused_market_id: Some(SmolStr::new_static("m-1")),
-        focused_leg_id: Some(SmolStr::new_static("yes")),
+        detail_market_id: Some(SmolStr::new_static("m-1")),
+        detail_leg_id: Some(SmolStr::new_static("yes")),
+        detail_dismissed_by_user: true,
         pinned_market_ids: vec![SmolStr::new_static("m-1"), SmolStr::new_static("m-2")],
-        drilldown_market_id: Some(SmolStr::new_static("m-1")),
         ai_translate_enabled: true,
         scanner: ScannerFilterConfig {
             venue_filter: Some(VenueId::Kalshi),
@@ -65,10 +66,40 @@ fn config_v1_roundtrips_via_versioned_widget_config() {
         },
     };
     cfg = cfg.sanitized();
+    assert!(!cfg.detail_dismissed_by_user);
 
     let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode");
     let decoded: PredictionMarketTabConfig = encoded.decode().expect("decode");
     assert_eq!(decoded, cfg);
+
+    let dismissed_cfg = PredictionMarketTabConfig {
+        detail_market_id: None,
+        detail_leg_id: None,
+        detail_dismissed_by_user: true,
+        ..PredictionMarketTabConfig::default()
+    }
+    .sanitized();
+    assert!(dismissed_cfg.detail_dismissed_by_user);
+    let enc_d = VersionedWidgetConfig::encode(&dismissed_cfg).expect("encode dismissed");
+    let dec_d: PredictionMarketTabConfig = enc_d.decode().expect("decode dismissed");
+    assert_eq!(dec_d, dismissed_cfg);
+    assert!(dec_d.detail_dismissed_by_user);
+
+    assert_eq!(
+        NarrowTab::from_primary(PrimarySubpanelTab::Outcomes),
+        NarrowTab::Outcomes
+    );
+    assert_eq!(
+        NarrowTab::from_primary(PrimarySubpanelTab::Rules),
+        NarrowTab::Rules
+    );
+    assert_eq!(NarrowTab::Trend.to_primary(), None);
+    assert_eq!(NarrowTab::from_index(1), NarrowTab::Outcomes);
+    assert_eq!(NarrowTab::from_index(2), NarrowTab::Rules);
+    assert_eq!(PrimarySubpanelTab::from_index(1), PrimarySubpanelTab::Rules);
+    assert_eq!(DetailTab::from_index(1), DetailTab::Book);
+    assert_eq!(DetailTab::from_index(2), DetailTab::Depth);
+    assert_eq!(DetailTab::from_index(3), DetailTab::Trades);
 }
 
 #[test]
@@ -78,6 +109,9 @@ fn config_sanitization_enforces_bounds_grouping_and_pin_cap() {
         book_grouping_mult: 7,
         trade_min_notional: -50.0,
         whale_threshold: -1.0,
+        detail_market_id: Some(SmolStr::new_static("   ")),
+        detail_leg_id: Some(SmolStr::new_static("yes")),
+        detail_dismissed_by_user: true,
         pinned_market_ids: vec![
             SmolStr::new_static("m1"),
             SmolStr::new_static("m1"),
@@ -103,6 +137,9 @@ fn config_sanitization_enforces_bounds_grouping_and_pin_cap() {
     assert_eq!(clean.book_grouping_mult, 5);
     assert_eq!(clean.trade_min_notional, 0.0);
     assert_eq!(clean.whale_threshold, DEFAULT_WHALE_THRESHOLD_USD);
+    assert_eq!(clean.detail_market_id, None);
+    assert_eq!(clean.detail_leg_id, None);
+    assert!(clean.detail_dismissed_by_user);
     assert_eq!(clean.pinned_market_ids.len(), MAX_PINNED_MARKETS);
     assert_eq!(clean.pinned_market_ids[0], "m1");
     assert_eq!(clean.pinned_market_ids[5], "m6");
@@ -148,10 +185,38 @@ fn pin_toggle_and_collapsed_stream_keep_alive_work() {
         PinToggleResult::Pinned
     );
 
-    cfg.subpanel_open = false;
-    cfg.subpanel_tab = SubPanelTab::Outcomes;
+    cfg.subpanel_open = true;
+    cfg.primary_tab = PrimarySubpanelTab::Outcomes;
+    cfg.detail_market_id = None;
+    cfg.detail_tab = DetailTab::Book;
     cfg.show_bid_ask_guides = false;
     cfg.whale_sound_enabled = false;
+    assert!(!cfg.is_book_stream_active());
+    assert!(!cfg.is_trades_stream_active());
+
+    cfg.detail_market_id = Some(SmolStr::new_static("m-0"));
+    assert!(cfg.is_book_stream_active());
+    assert!(!cfg.is_trades_stream_active());
+
+    cfg.detail_tab = DetailTab::Depth;
+    assert!(cfg.is_book_stream_active());
+    assert!(!cfg.is_trades_stream_active());
+
+    cfg.detail_tab = DetailTab::Trades;
+    assert!(!cfg.is_book_stream_active());
+    assert!(cfg.is_trades_stream_active());
+
+    cfg.detail_tab = DetailTab::YesNoChart;
+    assert!(!cfg.is_book_stream_active());
+    assert!(!cfg.is_trades_stream_active());
+
+    cfg.detail_tab = DetailTab::Book;
+    cfg.primary_tab = PrimarySubpanelTab::Rules;
+    assert!(!cfg.is_book_stream_active());
+    assert!(!cfg.is_trades_stream_active());
+
+    cfg.subpanel_open = false;
+    cfg.primary_tab = PrimarySubpanelTab::Outcomes;
     assert!(!cfg.is_book_stream_active());
     assert!(!cfg.is_trades_stream_active());
 

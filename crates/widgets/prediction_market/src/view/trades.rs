@@ -895,6 +895,11 @@ impl TradesView {
         };
         let _ = window.set_layout_style(self.empty_slot, lay);
     }
+
+    pub fn unmount(&mut self, window: &mut Window) {
+        let _ = self.min_notional_select.close(window);
+        let _ = self.whale_select.close(window);
+    }
 }
 
 fn deactivate_trade_slot(window: &mut Window, slot: &mut TradeRowSlot) {

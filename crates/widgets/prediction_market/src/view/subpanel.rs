@@ -6,60 +6,59 @@ use ui::{
     app::Window,
     controls::{
         button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
-        select::{Select, SelectHandle, SelectOption},
         tabs::{TabBar, TabBarHandle, TabItem},
     },
     event::PointerButton,
-    interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::context::UiContext,
+    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
+    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, Theme},
     tree::NodeId,
 };
 use widget::services::LanguageState;
 
 use crate::{
     config::{
-        MAX_SUBPANEL_SPLIT_RATIO, MIN_SUBPANEL_SPLIT_RATIO, PredictionMarketTabConfig,
-        SubPanelDock, SubPanelTab,
+        MAX_SUBPANEL_SPLIT_RATIO, MIN_SUBPANEL_SPLIT_RATIO, NarrowTab, PredictionMarketTabConfig,
+        PrimarySubpanelTab, SubPanelDock,
     },
     view::{
-        actions::{ActionSink, NarrowViewTab, ViewAction, push_action, record_subpanel_mount},
+        actions::{ActionSink, ViewAction, push_action, record_subpanel_mount},
         book::BookView,
+        chart_surface::ChartSurface,
         depth::DepthView,
+        detail_panel::{DetailPanelDom, ModalDetailDom},
         outcomes::OutcomesView,
         rules::RulesView,
-        text_sync::FixedBoxText,
         trades::TradesView,
     },
-    viewport::BreakpointTier,
+    viewport::{BreakpointTier, DetailHostLayout, DetailHostMode, effective_subpanel_dock},
 };
 
 const SPLITTER_HIT_PX: f32 = 6.0;
-const TAB_BAR_ROW_H_PX: f32 = 25.0;
-const CONTEXT_BAR_H_PX: f32 = 28.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LayoutStateSig {
     tier: BreakpointTier,
     dock: SubPanelDock,
     open: bool,
-    narrow_tab: NarrowViewTab,
+    narrow_tab: NarrowTab,
     split_ratio_bp: u16,
 }
 
-enum LegControl {
-    None,
-    Segmented(SegmentedControlHandle),
-    Select(SelectHandle),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutcomesDetailSig {
+    outcomes_active: bool,
+    mode: DetailHostMode,
+    extent_px: i32,
 }
 
 pub struct SubPanelContainer {
     root: NodeId,
     narrow_bar_slot: NodeId,
+    narrow_bar_wrap: NodeId,
     narrow_bar: TabBarHandle,
     narrow_bar_visible: bool,
     split_container: NodeId,
@@ -68,22 +67,26 @@ pub struct SubPanelContainer {
     splitter_hairline: NodeId,
     splitter_is_row: Rc<Cell<bool>>,
     inspector_slot: NodeId,
-    inspector_tab_slot: NodeId,
-    inspector_tab_bar: TabBarHandle,
-    inspector_tab_visible: bool,
-    context_bar: NodeId,
-    context_visible: bool,
-    bound_market_text: FixedBoxText,
-    leg_control_slot: NodeId,
-    leg_control: LegControl,
-    leg_ids_sig: Vec<(SmolStr, SmolStr)>,
-    body_slots: [NodeId; 5],
-    active_tab: SubPanelTab,
+    primary_tab_header: NodeId,
+    primary_tab_wrap: NodeId,
+    primary_tab_bar: TabBarHandle,
+    primary_tab_visible: bool,
+    dock_seg_slot: NodeId,
+    dock_seg: SegmentedControlHandle,
+    dock_seg_visible: bool,
+    bodies_host: NodeId,
+    outcomes_body_slot: NodeId,
+    outcomes_list_slot: NodeId,
+    detail_divider: NodeId,
+    detail_inline_slot: NodeId,
+    rules_body_slot: NodeId,
+    active_primary: PrimarySubpanelTab,
     outcomes: Option<OutcomesView>,
-    book: Option<BookView>,
-    depth: Option<DepthView>,
-    trades: Option<TradesView>,
     rules: Option<RulesView>,
+    inline_detail: Option<DetailPanelDom>,
+    modal_detail: Option<ModalDetailDom>,
+    last_detail_layout: DetailHostLayout,
+    last_outcomes_detail_sig: Option<OutcomesDetailSig>,
     actions: ActionSink,
     dispatcher: Dispatcher,
     last_layout_sig: Option<LayoutStateSig>,
@@ -102,6 +105,7 @@ impl SubPanelContainer {
         record_subpanel_mount();
         let p = theme.palette;
         let sp = theme.spacing;
+        let ch = theme.chrome;
 
         let root = ui.mount_box(
             parent,
@@ -119,14 +123,37 @@ impl SubPanelContainer {
             LayoutStyle::default().display_none(),
             VisualStyle::default(),
         );
+        let narrow_bar_row = ui.mount_box(
+            narrow_bar_slot,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(ch.pane_toolbar)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+                .align_center()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let narrow_bar_wrap = ui.mount_box(
+            narrow_bar_row,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .height_percent(1.0)
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
         let narrow_bar = mount_narrow_tab_bar(
             ui,
-            narrow_bar_slot,
+            narrow_bar_wrap,
             lang,
-            NarrowViewTab::Chart,
+            NarrowTab::Trend,
             &actions,
             &dispatcher,
         );
+        Separator::horizontal().mount(ui, narrow_bar_slot);
 
         let split_container = ui.mount_box(
             root,
@@ -186,45 +213,72 @@ impl SubPanelContainer {
             VisualStyle::default(),
         );
 
-        let inspector_tab_slot = ui.mount_box(
+        let primary_tab_header = ui.mount_box(
             inspector_slot,
-            tab_bar_slot_layout(true),
+            header_bar_layout(true, ch.pane_toolbar.0),
             VisualStyle::default(),
         );
-        let inspector_tab_bar = mount_inspector_tab_bar(
+        let primary_tab_row = ui.mount_box(
+            primary_tab_header,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(ch.pane_toolbar)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(sp.xs, px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let primary_tab_wrap = ui.mount_box(
+            primary_tab_row,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .height_percent(1.0)
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let primary_tab_bar = mount_primary_tab_bar(
             ui,
-            inspector_tab_slot,
+            primary_tab_wrap,
             lang,
-            config.subpanel_tab,
+            config.primary_tab,
             &actions,
             &dispatcher,
         );
-
-        let context_bar = ui.mount_box(
-            inspector_slot,
-            LayoutStyle::default().display_none(),
+        let dock_seg_slot = ui.mount_box(
+            primary_tab_row,
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
             VisualStyle::default(),
         );
-        let mkt_ts = bound_market_ts(&theme);
-        let mkt_node = ui.mount_text_styled(
-            context_bar,
-            SmolStr::new_static(""),
-            mkt_ts.clone(),
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        let leg_control_slot = ui.mount_box(
-            context_bar,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(sp.xs, px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
+        let right_tip = lang.text("widget.prediction_market.dock_right");
+        let bottom_tip = lang.text("widget.prediction_market.dock_bottom");
+        let dock_opts = vec![
+            SegmentedOption::icon(
+                "right",
+                IconName::SquareSplitHorizontalFill,
+                right_tip.clone(),
+            )
+            .tooltip(right_tip),
+            SegmentedOption::icon(
+                "bottom",
+                IconName::SquareSplitVerticalFill,
+                bottom_tip.clone(),
+            )
+            .tooltip(bottom_tip),
+        ];
+        let a_dk = Rc::clone(&actions);
+        let d_dk = dispatcher.clone();
+        let dock_seg = SegmentedControl::new(dock_opts, dock_to_idx(config.subpanel_dock))
+            .size(ControlSize::Xs)
+            .mount_with(ui, dock_seg_slot, move |idx| {
+                push_action(&a_dk, &d_dk, ViewAction::SetSubPanelDock(idx_to_dock(idx)));
+            });
+        Separator::horizontal().mount(ui, primary_tab_header);
 
         let bodies_host = ui.mount_box(
             inspector_slot,
@@ -236,19 +290,52 @@ impl SubPanelContainer {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-
-        let body_slots = std::array::from_fn(|idx| {
-            let is_active = idx == tab_index(config.subpanel_tab);
-            ui.mount_box(
-                bodies_host,
-                tab_body_layout(is_active),
-                VisualStyle::default(),
-            )
+        let a_bh = Rc::clone(&actions);
+        let d_bh = dispatcher.clone();
+        ui.window.on_layout_change(bodies_host, move |geom, _| {
+            push_action(
+                &a_bh,
+                &d_bh,
+                ViewAction::SubpanelBodyResized(
+                    geom.world_rect.size.width.0,
+                    geom.world_rect.size.height.0,
+                ),
+            );
         });
+
+        let outcomes_active = config.primary_tab == PrimarySubpanelTab::Outcomes;
+        let outcomes_body_slot = ui.mount_box(
+            bodies_host,
+            outcomes_body_layout(outcomes_active, DetailHostMode::Hidden),
+            VisualStyle::default(),
+        );
+        let outcomes_list_slot = ui.mount_box(
+            outcomes_body_slot,
+            outcomes_list_layout(DetailHostMode::Hidden),
+            VisualStyle::default(),
+        );
+        let detail_divider = ui.mount_box(
+            outcomes_body_slot,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default().with_background(p.divider),
+        );
+        ui.window.set_pointer_transparent(detail_divider, true);
+        let detail_inline_slot = ui.mount_box(
+            outcomes_body_slot,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+
+        let rules_body_slot = ui.mount_box(
+            bodies_host,
+            rules_body_layout(!outcomes_active),
+            VisualStyle::default(),
+        );
 
         Self {
             root,
             narrow_bar_slot,
+            narrow_bar_wrap,
             narrow_bar,
             narrow_bar_visible: false,
             split_container,
@@ -257,22 +344,30 @@ impl SubPanelContainer {
             splitter_hairline,
             splitter_is_row,
             inspector_slot,
-            inspector_tab_slot,
-            inspector_tab_bar,
-            inspector_tab_visible: true,
-            context_bar,
-            context_visible: false,
-            bound_market_text: FixedBoxText::new(mkt_node, SmolStr::new_static(""), &mkt_ts),
-            leg_control_slot,
-            leg_control: LegControl::None,
-            leg_ids_sig: Vec::new(),
-            body_slots,
-            active_tab: config.subpanel_tab,
+            primary_tab_header,
+            primary_tab_wrap,
+            primary_tab_bar,
+            primary_tab_visible: true,
+            dock_seg_slot,
+            dock_seg,
+            dock_seg_visible: true,
+            bodies_host,
+            outcomes_body_slot,
+            outcomes_list_slot,
+            detail_divider,
+            detail_inline_slot,
+            rules_body_slot,
+            active_primary: config.primary_tab,
             outcomes: None,
-            book: None,
-            depth: None,
-            trades: None,
             rules: None,
+            inline_detail: None,
+            modal_detail: None,
+            last_detail_layout: DetailHostLayout::default(),
+            last_outcomes_detail_sig: Some(OutcomesDetailSig {
+                outcomes_active,
+                mode: DetailHostMode::Hidden,
+                extent_px: 0,
+            }),
             actions,
             dispatcher,
             last_layout_sig: None,
@@ -295,36 +390,36 @@ impl SubPanelContainer {
         self.inspector_slot
     }
 
+    pub const fn primary_tab_header(&self) -> NodeId {
+        self.primary_tab_header
+    }
+
+    pub const fn dock_seg_node(&self) -> NodeId {
+        self.dock_seg.root()
+    }
+
+    pub const fn bodies_host(&self) -> NodeId {
+        self.bodies_host
+    }
+
+    pub const fn detail_inline_slot(&self) -> NodeId {
+        self.detail_inline_slot
+    }
+
+    pub fn detail_modal_id(&self) -> Option<PopupId> {
+        self.modal_detail.as_ref().map(ModalDetailDom::modal_id)
+    }
+
+    pub fn detail_modal_panel(&self) -> Option<NodeId> {
+        self.modal_detail.as_ref().map(ModalDetailDom::modal_panel)
+    }
+
     pub fn outcomes(&self) -> Option<&OutcomesView> {
         self.outcomes.as_ref()
     }
 
     pub fn outcomes_mut(&mut self) -> Option<&mut OutcomesView> {
         self.outcomes.as_mut()
-    }
-
-    pub fn book(&self) -> Option<&BookView> {
-        self.book.as_ref()
-    }
-
-    pub fn book_mut(&mut self) -> Option<&mut BookView> {
-        self.book.as_mut()
-    }
-
-    pub fn depth(&self) -> Option<&DepthView> {
-        self.depth.as_ref()
-    }
-
-    pub fn depth_mut(&mut self) -> Option<&mut DepthView> {
-        self.depth.as_mut()
-    }
-
-    pub fn trades(&self) -> Option<&TradesView> {
-        self.trades.as_ref()
-    }
-
-    pub fn trades_mut(&mut self) -> Option<&mut TradesView> {
-        self.trades.as_mut()
     }
 
     pub fn rules(&self) -> Option<&RulesView> {
@@ -335,78 +430,82 @@ impl SubPanelContainer {
         self.rules.as_mut()
     }
 
-    pub fn ensure_active_tab_mounted(
-        &mut self,
-        ui: &mut UiContext<'_>,
-        lang: &LanguageState,
-        config: &PredictionMarketTabConfig,
-        tier: BreakpointTier,
-        narrow_tab: NarrowViewTab,
-    ) {
-        let needs_inspector = match tier {
-            BreakpointTier::Narrow => narrow_tab != NarrowViewTab::Chart,
-            BreakpointTier::Medium | BreakpointTier::Wide => config.subpanel_open,
-        };
-        if !needs_inspector {
-            return;
-        }
-        let target = match tier {
-            BreakpointTier::Narrow => narrow_tab.to_subpanel().unwrap_or(config.subpanel_tab),
-            BreakpointTier::Medium | BreakpointTier::Wide => config.subpanel_tab,
-        };
-        self.ensure_tab_mounted(ui, lang, config, target);
+    pub fn inline_detail(&self) -> Option<&DetailPanelDom> {
+        self.inline_detail.as_ref()
     }
 
-    pub fn ensure_tab_mounted(
+    pub fn active_detail(&self) -> Option<&DetailPanelDom> {
+        if let Some(m) = &self.modal_detail {
+            return Some(m.detail());
+        }
+        match self.last_detail_layout.mode {
+            DetailHostMode::DockRight | DetailHostMode::DockBottom => self.inline_detail.as_ref(),
+            DetailHostMode::Hidden | DetailHostMode::Modal => None,
+        }
+    }
+
+    pub fn active_detail_mut(&mut self) -> Option<&mut DetailPanelDom> {
+        if let Some(m) = &mut self.modal_detail {
+            return Some(m.detail_mut());
+        }
+        match self.last_detail_layout.mode {
+            DetailHostMode::DockRight | DetailHostMode::DockBottom => self.inline_detail.as_mut(),
+            DetailHostMode::Hidden | DetailHostMode::Modal => None,
+        }
+    }
+
+    pub fn detail_chart(&self) -> Option<&ChartSurface> {
+        self.active_detail().and_then(DetailPanelDom::chart)
+    }
+
+    pub fn detail_chart_mut(&mut self) -> Option<&mut ChartSurface> {
+        self.active_detail_mut().and_then(DetailPanelDom::chart_mut)
+    }
+
+    pub fn book(&self) -> Option<&BookView> {
+        self.active_detail().and_then(DetailPanelDom::book)
+    }
+
+    pub fn book_mut(&mut self) -> Option<&mut BookView> {
+        self.active_detail_mut().and_then(DetailPanelDom::book_mut)
+    }
+
+    pub fn depth(&self) -> Option<&DepthView> {
+        self.active_detail().and_then(DetailPanelDom::depth)
+    }
+
+    pub fn depth_mut(&mut self) -> Option<&mut DepthView> {
+        self.active_detail_mut().and_then(DetailPanelDom::depth_mut)
+    }
+
+    pub fn trades(&self) -> Option<&TradesView> {
+        self.active_detail().and_then(DetailPanelDom::trades)
+    }
+
+    pub fn trades_mut(&mut self) -> Option<&mut TradesView> {
+        self.active_detail_mut()
+            .and_then(DetailPanelDom::trades_mut)
+    }
+
+    pub fn ensure_primary_mounted(
         &mut self,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
-        config: &PredictionMarketTabConfig,
-        tab: SubPanelTab,
+        tab: PrimarySubpanelTab,
     ) {
-        let slot = self.body_slots[tab_index(tab)];
         match tab {
-            SubPanelTab::Outcomes if self.outcomes.is_none() => {
+            PrimarySubpanelTab::Outcomes if self.outcomes.is_none() => {
                 self.outcomes = Some(OutcomesView::mount(
-                    slot,
+                    self.outcomes_list_slot,
                     ui,
                     lang,
                     Rc::clone(&self.actions),
                     self.dispatcher.clone(),
                 ));
             }
-            SubPanelTab::Book if self.book.is_none() => {
-                self.book = Some(BookView::mount(
-                    slot,
-                    ui,
-                    lang,
-                    config,
-                    Rc::clone(&self.actions),
-                    self.dispatcher.clone(),
-                ));
-            }
-            SubPanelTab::Depth if self.depth.is_none() => {
-                self.depth = Some(DepthView::mount(
-                    slot,
-                    ui,
-                    lang,
-                    Rc::clone(&self.actions),
-                    self.dispatcher.clone(),
-                ));
-            }
-            SubPanelTab::Trades if self.trades.is_none() => {
-                self.trades = Some(TradesView::mount(
-                    slot,
-                    ui,
-                    lang,
-                    config,
-                    Rc::clone(&self.actions),
-                    self.dispatcher.clone(),
-                ));
-            }
-            SubPanelTab::Rules if self.rules.is_none() => {
+            PrimarySubpanelTab::Rules if self.rules.is_none() => {
                 self.rules = Some(RulesView::mount(
-                    slot,
+                    self.rules_body_slot,
                     ui,
                     Rc::clone(&self.actions),
                     self.dispatcher.clone(),
@@ -422,58 +521,66 @@ impl SubPanelContainer {
         theme: &Theme,
         tier: BreakpointTier,
         config: &PredictionMarketTabConfig,
-        narrow_tab: NarrowViewTab,
+        narrow_tab: NarrowTab,
     ) {
         let ratio = PredictionMarketTabConfig::clamp_split_ratio(config.split_ratio);
+        let eff_dock = effective_subpanel_dock(tier, config.subpanel_dock);
         let sig = LayoutStateSig {
             tier,
-            dock: config.subpanel_dock,
+            dock: eff_dock,
             open: config.subpanel_open,
             narrow_tab,
             split_ratio_bp: (ratio * 1000.0).round() as u16,
         };
 
-        let target_tab = match tier {
-            BreakpointTier::Narrow => narrow_tab.to_subpanel().unwrap_or(config.subpanel_tab),
-            BreakpointTier::Medium | BreakpointTier::Wide => config.subpanel_tab,
+        let target_primary = match tier {
+            BreakpointTier::Narrow => narrow_tab.to_primary().unwrap_or(config.primary_tab),
+            BreakpointTier::Medium | BreakpointTier::Wide => config.primary_tab,
         };
-        if self.active_tab != target_tab {
-            let prev_idx = tab_index(self.active_tab);
-            let next_idx = tab_index(target_tab);
-            self.active_tab = target_tab;
-            let _ = window.set_layout_style(self.body_slots[prev_idx], tab_body_layout(false));
-            let _ = window.set_layout_style(self.body_slots[next_idx], tab_body_layout(true));
+        if self.active_primary != target_primary {
+            self.active_primary = target_primary;
+            let outcomes_active = target_primary == PrimarySubpanelTab::Outcomes;
+            let _ =
+                window.set_layout_style(self.rules_body_slot, rules_body_layout(!outcomes_active));
+            self.apply_outcomes_detail_layout(window, outcomes_active, self.last_detail_layout);
         }
-        self.inspector_tab_bar
-            .set_active(window, tab_index(target_tab), theme);
+        self.primary_tab_bar
+            .set_active(window, target_primary.index(), theme);
         self.narrow_bar
             .set_active(window, narrow_tab.index(), theme);
 
-        let show_context = matches!(
-            target_tab,
-            SubPanelTab::Book | SubPanelTab::Depth | SubPanelTab::Trades
-        );
-        if self.context_visible != show_context {
-            self.context_visible = show_context;
-            let _ = window.set_layout_style(self.context_bar, context_bar_layout(show_context));
+        let show_dock_seg = tier == BreakpointTier::Wide;
+        if self.dock_seg_visible != show_dock_seg {
+            self.dock_seg_visible = show_dock_seg;
+            let _ = window.set_layout_style(
+                self.dock_seg_slot,
+                if show_dock_seg {
+                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
         }
+        self.dock_seg
+            .set_selected(window, dock_to_idx(config.subpanel_dock), theme);
 
         if self.last_layout_sig == Some(sig) {
             return;
         }
         self.last_layout_sig = Some(sig);
 
+        let bar_h = theme.chrome.pane_toolbar.0;
         match tier {
             BreakpointTier::Narrow => {
                 if !self.narrow_bar_visible {
                     self.narrow_bar_visible = true;
-                    let _ =
-                        window.set_layout_style(self.narrow_bar_slot, tab_bar_slot_layout(true));
-                }
-                if self.inspector_tab_visible {
-                    self.inspector_tab_visible = false;
                     let _ = window
-                        .set_layout_style(self.inspector_tab_slot, tab_bar_slot_layout(false));
+                        .set_layout_style(self.narrow_bar_slot, header_bar_layout(true, bar_h));
+                }
+                if self.primary_tab_visible {
+                    self.primary_tab_visible = false;
+                    let _ = window
+                        .set_layout_style(self.primary_tab_header, header_bar_layout(false, bar_h));
                 }
                 let _ = window.set_layout_style(
                     self.split_container,
@@ -485,7 +592,7 @@ impl SubPanelContainer {
                         .overflow_hidden(),
                 );
                 let _ = window.set_layout_style(self.splitter, splitter_layout(false, false));
-                let show_chart = narrow_tab == NarrowViewTab::Chart;
+                let show_chart = narrow_tab == NarrowTab::Trend;
                 let _ = window.set_layout_style(
                     self.chart_slot,
                     if show_chart {
@@ -514,16 +621,15 @@ impl SubPanelContainer {
             BreakpointTier::Medium | BreakpointTier::Wide => {
                 if self.narrow_bar_visible {
                     self.narrow_bar_visible = false;
-                    let _ =
-                        window.set_layout_style(self.narrow_bar_slot, tab_bar_slot_layout(false));
+                    let _ = window
+                        .set_layout_style(self.narrow_bar_slot, header_bar_layout(false, bar_h));
                 }
-                if !self.inspector_tab_visible {
-                    self.inspector_tab_visible = true;
-                    let _ =
-                        window.set_layout_style(self.inspector_tab_slot, tab_bar_slot_layout(true));
+                if !self.primary_tab_visible {
+                    self.primary_tab_visible = true;
+                    let _ = window
+                        .set_layout_style(self.primary_tab_header, header_bar_layout(true, bar_h));
                 }
-                let is_row =
-                    tier == BreakpointTier::Wide && config.subpanel_dock == SubPanelDock::Right;
+                let is_row = eff_dock == SubPanelDock::Right;
                 self.splitter_is_row.set(is_row);
 
                 let container_lay = if is_row {
@@ -613,87 +719,109 @@ impl SubPanelContainer {
         }
     }
 
-    pub fn sync_bound_market_and_legs(
+    pub fn sync_detail_host(
         &mut self,
         ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        config: &PredictionMarketTabConfig,
+        layout: DetailHostLayout,
         market: Option<&PredictionMarket>,
-        focused_leg_id: Option<&str>,
         translated_market_label: Option<&str>,
     ) {
         let theme = ui.theme.clone();
-        let label = match (translated_market_label, market) {
-            (Some(t), _) if !t.is_empty() => SmolStr::new(t),
-            (_, Some(m)) => m.label.clone(),
-            _ => SmolStr::new_static(""),
-        };
-        self.bound_market_text
-            .sync_styled(ui.window, label, bound_market_ts(&theme));
+        self.last_detail_layout = layout;
+        let outcomes_active = self.active_primary == PrimarySubpanelTab::Outcomes;
 
-        let legs: Vec<(SmolStr, SmolStr)> = market
-            .map(|m| {
-                m.legs
-                    .iter()
-                    .map(|l| (l.leg.leg_id.clone(), l.label.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        if layout.mode != DetailHostMode::Modal {
+            self.close_detail_modal(ui.window);
+        }
 
-        let sel_idx = focused_leg_id
-            .and_then(|fid| legs.iter().position(|(id, _)| id.as_str() == fid))
-            .unwrap_or(0);
+        self.apply_outcomes_detail_layout(ui.window, outcomes_active, layout);
 
-        if self.leg_ids_sig != legs {
-            self.leg_ids_sig = legs.clone();
-            ui.clear_children(self.leg_control_slot);
-            if legs.len() <= 1 {
-                self.leg_control = LegControl::None;
-            } else if legs.len() <= 3 {
-                let opts: Vec<SegmentedOption> = legs
-                    .iter()
-                    .map(|(id, lbl)| SegmentedOption::new(id.clone(), lbl.clone()))
-                    .collect();
-                let ids: Vec<SmolStr> = legs.iter().map(|(id, _)| id.clone()).collect();
-                let a = Rc::clone(&self.actions);
-                let d = self.dispatcher.clone();
-                let handle = SegmentedControl::new(opts, sel_idx.min(legs.len() - 1))
-                    .size(ControlSize::Xs)
-                    .mount_with(ui, self.leg_control_slot, move |idx| {
-                        if let Some(leg_id) = ids.get(idx) {
-                            push_action(&a, &d, ViewAction::SelectFocusedLeg(leg_id.clone()));
-                        }
-                    });
-                self.leg_control = LegControl::Segmented(handle);
-            } else {
-                let opts: Vec<SelectOption> = legs
-                    .iter()
-                    .map(|(id, lbl)| SelectOption::new(id.clone(), lbl.clone()))
-                    .collect();
-                let ids: Vec<SmolStr> = legs.iter().map(|(id, _)| id.clone()).collect();
-                let a = Rc::clone(&self.actions);
-                let d = self.dispatcher.clone();
-                let handle = Select::new(opts, Some(sel_idx.min(legs.len() - 1)))
-                    .size(ControlSize::Xs)
-                    .fit_content(true)
-                    .popup_min_width(px(120.0))
-                    .popup_side(PopupSide::Bottom)
-                    .popup_align(PopupAlign::End)
-                    .mount_with(ui, self.leg_control_slot, move |idx| {
-                        if let Some(leg_id) = ids.get(idx) {
-                            push_action(&a, &d, ViewAction::SelectFocusedLeg(leg_id.clone()));
-                        }
-                    });
-                self.leg_control = LegControl::Select(handle);
-            }
-        } else {
-            match &mut self.leg_control {
-                LegControl::None => {}
-                LegControl::Segmented(seg) => {
-                    seg.set_selected(ui.window, sel_idx, &theme);
-                }
-                LegControl::Select(sel) => {
-                    sel.set_selected(ui.window, Some(sel_idx), &theme);
+        match layout.mode {
+            DetailHostMode::Hidden => {
+                if let Some(det) = &mut self.inline_detail {
+                    det.clear_hover_and_popups(ui.window, &theme);
                 }
             }
+            DetailHostMode::DockRight | DetailHostMode::DockBottom => {
+                if self.inline_detail.is_none() {
+                    self.inline_detail = Some(DetailPanelDom::mount(
+                        self.detail_inline_slot,
+                        ui,
+                        lang,
+                        config,
+                        true,
+                        Rc::clone(&self.actions),
+                        self.dispatcher.clone(),
+                    ));
+                }
+                if let Some(det) = &mut self.inline_detail {
+                    det.ensure_tab_mounted(ui, lang, config, config.detail_tab);
+                    det.sync_tab_and_market(
+                        ui,
+                        market,
+                        config.detail_tab,
+                        config.detail_leg_id.as_deref(),
+                        translated_market_label,
+                    );
+                }
+            }
+            DetailHostMode::Modal => {
+                if let Some(det) = &mut self.inline_detail {
+                    det.clear_hover_and_popups(ui.window, &theme);
+                }
+                let alive = self
+                    .modal_detail
+                    .as_ref()
+                    .is_some_and(|m| ui.window.is_alive(m.modal_panel()));
+                if !alive {
+                    self.close_detail_modal(ui.window);
+                    let title = match (translated_market_label, market) {
+                        (Some(t), _) if !t.is_empty() => SmolStr::new(t),
+                        (_, Some(m)) => m.label.clone(),
+                        _ => SmolStr::new_static(""),
+                    };
+                    self.modal_detail = Some(ModalDetailDom::open(
+                        ui,
+                        lang,
+                        config,
+                        title,
+                        Rc::clone(&self.actions),
+                        self.dispatcher.clone(),
+                    ));
+                }
+                if let Some(modal) = &mut self.modal_detail {
+                    modal.sync_viewport(ui.window);
+                    let det = modal.detail_mut();
+                    det.ensure_tab_mounted(ui, lang, config, config.detail_tab);
+                    det.sync_tab_and_market(
+                        ui,
+                        market,
+                        config.detail_tab,
+                        config.detail_leg_id.as_deref(),
+                        translated_market_label,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn sync_modal_viewport(&mut self, window: &mut Window) {
+        if let Some(modal) = &mut self.modal_detail {
+            modal.sync_viewport(window);
+        }
+    }
+
+    pub fn close_detail_modal(&mut self, window: &mut Window) {
+        if let Some(mut modal) = self.modal_detail.take() {
+            modal.unmount(window);
+        }
+    }
+
+    pub fn clear_inline_detail_hover(&mut self, window: &mut Window, theme: &Theme) {
+        if let Some(det) = &mut self.inline_detail {
+            det.clear_hover_and_popups(window, theme);
         }
     }
 
@@ -702,58 +830,154 @@ impl SubPanelContainer {
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         config: &PredictionMarketTabConfig,
-        narrow_tab: NarrowViewTab,
+        narrow_tab: NarrowTab,
     ) {
         let theme = ui.theme.clone();
         let _ = ui.window.set_visual_style(
             self.splitter_hairline,
             VisualStyle::default().with_background(theme.palette.divider),
         );
-        self.bound_market_text.invalidate_style();
+        let _ = ui.window.set_visual_style(
+            self.detail_divider,
+            VisualStyle::default().with_background(theme.palette.divider),
+        );
 
-        ui.clear_children(self.narrow_bar_slot);
+        ui.clear_children(self.narrow_bar_wrap);
         self.narrow_bar = mount_narrow_tab_bar(
             ui,
-            self.narrow_bar_slot,
+            self.narrow_bar_wrap,
             lang,
             narrow_tab,
             &self.actions,
             &self.dispatcher,
         );
-        ui.clear_children(self.inspector_tab_slot);
-        self.inspector_tab_bar = mount_inspector_tab_bar(
+        ui.clear_children(self.primary_tab_wrap);
+        self.primary_tab_bar = mount_primary_tab_bar(
             ui,
-            self.inspector_tab_slot,
+            self.primary_tab_wrap,
             lang,
-            self.active_tab,
+            self.active_primary,
             &self.actions,
             &self.dispatcher,
         );
-        match &self.leg_control {
-            LegControl::Segmented(seg) => seg.sync_theme(ui.window, &theme),
-            LegControl::Select(_) | LegControl::None => {}
+
+        let right_tip = lang.text("widget.prediction_market.dock_right");
+        let bottom_tip = lang.text("widget.prediction_market.dock_bottom");
+        self.dock_seg
+            .set_labels(ui.window, &[right_tip.clone(), bottom_tip.clone()]);
+        if let Some(&btn0) = self.dock_seg.buttons().first() {
+            ui.window.set_tooltip(btn0, Some(right_tip));
         }
+        if let Some(&btn1) = self.dock_seg.buttons().get(1) {
+            ui.window.set_tooltip(btn1, Some(bottom_tip));
+        }
+        self.dock_seg.sync_theme(ui.window, &theme);
 
         if let Some(o) = &mut self.outcomes {
             o.apply_theme_or_locale(ui, lang);
         }
-        if let Some(b) = &mut self.book {
-            b.apply_theme_or_locale(ui, lang, config);
-        }
-        if let Some(d) = &mut self.depth {
-            d.apply_theme_or_locale(ui, lang);
-        }
-        if let Some(t) = &mut self.trades {
-            t.apply_theme_or_locale(ui, lang, config);
-        }
         if let Some(r) = &mut self.rules {
             r.apply_theme(ui.window, &theme);
+        }
+        if let Some(det) = &mut self.inline_detail {
+            det.apply_theme_or_locale(ui, lang, config);
+        }
+        if let Some(modal) = &mut self.modal_detail {
+            modal.detail_mut().apply_theme_or_locale(ui, lang, config);
         }
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
-        if let Some(book) = &mut self.book {
-            book.unmount(window);
+        self.close_detail_modal(window);
+        if let Some(det) = &mut self.inline_detail {
+            det.unmount(window);
+        }
+        self.inline_detail = None;
+    }
+
+    fn apply_outcomes_detail_layout(
+        &mut self,
+        window: &mut Window,
+        outcomes_active: bool,
+        layout: DetailHostLayout,
+    ) {
+        let inline_mode = match layout.mode {
+            DetailHostMode::DockRight | DetailHostMode::DockBottom => layout.mode,
+            DetailHostMode::Hidden | DetailHostMode::Modal => DetailHostMode::Hidden,
+        };
+        let extent_px = if matches!(
+            inline_mode,
+            DetailHostMode::DockRight | DetailHostMode::DockBottom
+        ) {
+            layout.inline_extent_px.round() as i32
+        } else {
+            0
+        };
+        let next_sig = OutcomesDetailSig {
+            outcomes_active,
+            mode: inline_mode,
+            extent_px,
+        };
+        if self.last_outcomes_detail_sig == Some(next_sig) {
+            return;
+        }
+        self.last_outcomes_detail_sig = Some(next_sig);
+
+        let _ = window.set_layout_style(
+            self.outcomes_body_slot,
+            outcomes_body_layout(outcomes_active, inline_mode),
+        );
+        if !outcomes_active {
+            return;
+        }
+        let _ = window.set_layout_style(self.outcomes_list_slot, outcomes_list_layout(inline_mode));
+        match inline_mode {
+            DetailHostMode::DockRight => {
+                let _ = window.set_layout_style(
+                    self.detail_divider,
+                    LayoutStyle::default()
+                        .width(px(1.0))
+                        .height_percent(1.0)
+                        .flex_shrink(0.0),
+                );
+                let _ = window.set_layout_style(
+                    self.detail_inline_slot,
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(extent_px as f32))
+                        .height_percent(1.0)
+                        .flex_shrink(0.0)
+                        .min_size(px(0.0), px(0.0))
+                        .overflow_hidden(),
+                );
+            }
+            DetailHostMode::DockBottom => {
+                let _ = window.set_layout_style(
+                    self.detail_divider,
+                    LayoutStyle::default()
+                        .width_percent(1.0)
+                        .height(px(1.0))
+                        .flex_shrink(0.0),
+                );
+                let _ = window.set_layout_style(
+                    self.detail_inline_slot,
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .height(px(extent_px as f32))
+                        .flex_shrink(0.0)
+                        .min_size(px(0.0), px(0.0))
+                        .overflow_hidden(),
+                );
+            }
+            DetailHostMode::Hidden | DetailHostMode::Modal => {
+                let _ = window
+                    .set_layout_style(self.detail_divider, LayoutStyle::default().display_none());
+                let _ = window.set_layout_style(
+                    self.detail_inline_slot,
+                    LayoutStyle::default().display_none(),
+                );
+            }
         }
     }
 }
@@ -824,22 +1048,19 @@ fn mount_narrow_tab_bar(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     lang: &LanguageState,
-    active: NarrowViewTab,
+    active: NarrowTab,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) -> TabBarHandle {
     let items = vec![
         TabItem::new(
-            "chart",
+            "trend",
             lang.text("widget.prediction_market.chart.mode_trend"),
         ),
         TabItem::new(
             "outcomes",
             lang.text("widget.prediction_market.tab_outcomes"),
         ),
-        TabItem::new("book", lang.text("widget.prediction_market.tab_book")),
-        TabItem::new("depth", lang.text("widget.prediction_market.tab_depth")),
-        TabItem::new("trades", lang.text("widget.prediction_market.tab_trades")),
         TabItem::new("rules", lang.text("widget.prediction_market.tab_rules")),
     ];
     let a = Rc::clone(actions);
@@ -851,16 +1072,16 @@ fn mount_narrow_tab_bar(
             push_action(
                 &a,
                 &d,
-                ViewAction::SelectNarrowTab(NarrowViewTab::from_index(idx)),
+                ViewAction::SelectNarrowTab(NarrowTab::from_index(idx)),
             );
         })
 }
 
-fn mount_inspector_tab_bar(
+fn mount_primary_tab_bar(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     lang: &LanguageState,
-    active: SubPanelTab,
+    active: PrimarySubpanelTab,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) -> TabBarHandle {
@@ -869,67 +1090,88 @@ fn mount_inspector_tab_bar(
             "outcomes",
             lang.text("widget.prediction_market.tab_outcomes"),
         ),
-        TabItem::new("book", lang.text("widget.prediction_market.tab_book")),
-        TabItem::new("depth", lang.text("widget.prediction_market.tab_depth")),
-        TabItem::new("trades", lang.text("widget.prediction_market.tab_trades")),
         TabItem::new("rules", lang.text("widget.prediction_market.tab_rules")),
     ];
     let a = Rc::clone(actions);
     let d = dispatcher.clone();
-    TabBar::new(items, tab_index(active))
+    TabBar::new(items, active.index())
         .size(ControlSize::Xs)
         .flush_bottom(true)
         .mount_with(ui, parent, move |idx| {
-            push_action(&a, &d, ViewAction::SelectSubPanelTab(tab_from_index(idx)));
+            push_action(
+                &a,
+                &d,
+                ViewAction::SelectPrimaryTab(PrimarySubpanelTab::from_index(idx)),
+            );
         })
 }
 
-const fn tab_index(tab: SubPanelTab) -> usize {
-    match tab {
-        SubPanelTab::Outcomes => 0,
-        SubPanelTab::Book => 1,
-        SubPanelTab::Depth => 2,
-        SubPanelTab::Trades => 3,
-        SubPanelTab::Rules => 4,
+const fn dock_to_idx(dock: SubPanelDock) -> usize {
+    match dock {
+        SubPanelDock::Right => 0,
+        SubPanelDock::Bottom => 1,
     }
 }
 
-const fn tab_from_index(idx: usize) -> SubPanelTab {
+const fn idx_to_dock(idx: usize) -> SubPanelDock {
     match idx {
-        1 => SubPanelTab::Book,
-        2 => SubPanelTab::Depth,
-        3 => SubPanelTab::Trades,
-        4 => SubPanelTab::Rules,
-        _ => SubPanelTab::Outcomes,
+        1 => SubPanelDock::Bottom,
+        _ => SubPanelDock::Right,
     }
 }
 
-fn tab_bar_slot_layout(shown: bool) -> LayoutStyle {
+fn header_bar_layout(shown: bool, bar_h: f32) -> LayoutStyle {
     let base = LayoutStyle::default()
-        .row()
+        .column()
         .width_percent(1.0)
-        .height(px(TAB_BAR_ROW_H_PX))
+        .height(px(bar_h + 1.0))
         .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(4.0), px(0.0)))
         .overflow_hidden();
     if shown { base } else { base.display_none() }
 }
 
-fn context_bar_layout(shown: bool) -> LayoutStyle {
-    let base = LayoutStyle::default()
-        .row()
-        .width_percent(1.0)
-        .height(px(CONTEXT_BAR_H_PX))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-        .align_center()
-        .justify_between()
-        .gap(px(6.0), px(0.0))
-        .overflow_hidden();
-    if shown { base } else { base.display_none() }
+fn outcomes_body_layout(active: bool, mode: DetailHostMode) -> LayoutStyle {
+    if !active {
+        return LayoutStyle::default().display_none();
+    }
+    match mode {
+        DetailHostMode::DockRight => LayoutStyle::default()
+            .row()
+            .fill()
+            .min_size(px(0.0), px(0.0))
+            .overflow_hidden(),
+        DetailHostMode::DockBottom | DetailHostMode::Hidden | DetailHostMode::Modal => {
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden()
+        }
+    }
 }
 
-fn tab_body_layout(active: bool) -> LayoutStyle {
+fn outcomes_list_layout(mode: DetailHostMode) -> LayoutStyle {
+    match mode {
+        DetailHostMode::DockRight => LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .flex_basis(px(0.0))
+            .height_percent(1.0)
+            .min_size(px(0.0), px(0.0))
+            .overflow_hidden(),
+        DetailHostMode::DockBottom | DetailHostMode::Hidden | DetailHostMode::Modal => {
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .width_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden()
+        }
+    }
+}
+
+fn rules_body_layout(active: bool) -> LayoutStyle {
     let base = LayoutStyle::default()
         .column()
         .fill()
@@ -973,12 +1215,4 @@ fn hairline_layout(is_row: bool) -> LayoutStyle {
             .height(px(1.0))
             .flex_shrink(0.0)
     }
-}
-
-fn bound_market_ts(theme: &Theme) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::CompactLabel, theme.palette.text_secondary);
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
 }

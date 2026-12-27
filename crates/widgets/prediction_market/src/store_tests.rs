@@ -123,7 +123,7 @@ fn series_store_color_slots_are_deterministic_and_support_3plus_legs() {
     };
 
     let mut store = SeriesStore::new();
-    let vis = store.sync_event_detail(&detail, &[], None).to_vec();
+    let vis = store.sync_event_detail(&detail, &[]).to_vec();
     assert_eq!(vis.len(), DEFAULT_TOP_SERIES);
     let slot_m1 = store.color_slot(&leg_ref("m1", "yes")).expect("slot m1");
     let slot_m2 = store.color_slot(&leg_ref("m2", "yes")).expect("slot m2");
@@ -133,12 +133,32 @@ fn series_store_color_slots_are_deterministic_and_support_3plus_legs() {
         .into_iter()
         .map(SmolStr::new_static)
         .collect();
-    let vis2 = store.sync_event_detail(&detail, &pinned, None).to_vec();
+    let vis2 = store.sync_event_detail(&detail, &pinned).to_vec();
     assert_eq!(vis2.len(), MAX_VISIBLE_SERIES);
     assert_eq!(store.color_slot(&leg_ref("m1", "yes")), Some(slot_m1));
     assert_eq!(store.color_slot(&leg_ref("m2", "yes")), Some(slot_m2));
 
+    let detail_legs = store.sync_detail_market(&detail, Some("m1")).to_vec();
+    assert_eq!(detail_legs.len(), 2);
+    assert_eq!(store.detail_visible_legs().len(), 2);
+    assert_eq!(store.detail_color_slot(&leg_ref("m1", "yes")), Some(0));
+    assert_eq!(store.detail_color_slot(&leg_ref("m1", "no")), Some(1));
+    assert_eq!(
+        store.display_series_label(&leg_ref("m1", "yes"), true),
+        "Yes"
+    );
+    assert_eq!(
+        store.display_series_label(&leg_ref("m1", "yes"), false),
+        "Alpha"
+    );
+
+    let union = store.union_active_legs();
+    assert_eq!(union.len(), MAX_VISIBLE_SERIES + 1);
+    assert!(union.contains(&leg_ref("m1", "yes")));
+    assert!(union.contains(&leg_ref("m1", "no")));
+
     let leg1 = leg_ref("m1", "yes");
+    let leg1_no = leg_ref("m1", "no");
     store.ingest_snapshot(
         PredictionRange::Day1,
         &[PredictionSeries {
@@ -158,6 +178,10 @@ fn series_store_color_slots_are_deterministic_and_support_3plus_legs() {
             }],
         }],
     );
+    assert_eq!(
+        store.missing_legs(store.detail_visible_legs(), PredictionRange::Day1),
+        vec![leg1_no.clone()]
+    );
     store.ingest_live(
         PredictionRange::Day1,
         &[PredictionSeries {
@@ -170,7 +194,15 @@ fn series_store_color_slots_are_deterministic_and_support_3plus_legs() {
         }],
     );
     assert_eq!(store.get(&leg1, PredictionRange::Day1).unwrap().len(), 2);
+    assert_eq!(
+        store.detail_time_bounds(PredictionRange::Day1),
+        Some((10_000, 20_000))
+    );
     assert!(store.get(&leg1, PredictionRange::Week1).is_none());
+
+    store.clear_detail_legs();
+    assert!(store.detail_visible_legs().is_empty());
+    assert_eq!(store.detail_color_slot(&leg1), None);
 
     let three_way = PredictionEventDetail {
         markets: vec![make_market(
@@ -185,10 +217,24 @@ fn series_store_color_slots_are_deterministic_and_support_3plus_legs() {
         ..detail
     };
     let mut store3 = SeriesStore::new();
-    let vis3 = store3
-        .sync_event_detail(&three_way, &[], Some("match-1"))
-        .to_vec();
+    let vis3 = store3.sync_event_detail(&three_way, &[]).to_vec();
     assert_eq!(vis3.len(), 3);
+    let det3 = store3
+        .sync_detail_market(&three_way, Some("match-1"))
+        .to_vec();
+    assert_eq!(det3.len(), 3);
+    assert_eq!(
+        store3.detail_color_slot(&leg_ref("match-1", "home")),
+        Some(0)
+    );
+    assert_eq!(
+        store3.detail_color_slot(&leg_ref("match-1", "draw")),
+        Some(1)
+    );
+    assert_eq!(
+        store3.detail_color_slot(&leg_ref("match-1", "away")),
+        Some(2)
+    );
     assert_eq!(
         store3.leg_label(&leg_ref("match-1", "home")),
         Some("Arsenal")

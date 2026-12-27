@@ -41,9 +41,16 @@ pub enum RpcSlot {
     ScannerVenue(VenueId),
     EventDetail,
     Series(PredictionRange),
+    DetailSeries(PredictionRange),
     BookSnapshot,
     TradesSnapshot,
     Translation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SeriesSlotKind {
+    Main,
+    Detail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,11 +86,13 @@ pub enum PredictionServiceEvent {
         error: MarketError,
     },
     SeriesLoaded {
+        slot: SeriesSlotKind,
         event: PredictionEventRef,
         range: PredictionRange,
         series: Vec<PredictionSeries>,
     },
     SeriesFailed {
+        slot: SeriesSlotKind,
         event: PredictionEventRef,
         range: PredictionRange,
         error: MarketError,
@@ -303,17 +312,54 @@ impl PredictionMarketService {
             .call(RpcSlot::Series(range), move |_cancel| async move {
                 match source.prediction_series(event.clone(), legs, range).await {
                     Ok(series) => PredictionServiceEvent::SeriesLoaded {
+                        slot: SeriesSlotKind::Main,
                         event,
                         range,
                         series,
                     },
                     Err(error) => PredictionServiceEvent::SeriesFailed {
+                        slot: SeriesSlotKind::Main,
                         event,
                         range,
                         error,
                     },
                 }
             });
+    }
+
+    pub fn fetch_detail_series(
+        &mut self,
+        source: Arc<dyn MarketDataSource>,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) {
+        if legs.is_empty() {
+            return;
+        }
+        self.rpcs
+            .call(RpcSlot::DetailSeries(range), move |_cancel| async move {
+                match source.prediction_series(event.clone(), legs, range).await {
+                    Ok(series) => PredictionServiceEvent::SeriesLoaded {
+                        slot: SeriesSlotKind::Detail,
+                        event,
+                        range,
+                        series,
+                    },
+                    Err(error) => PredictionServiceEvent::SeriesFailed {
+                        slot: SeriesSlotKind::Detail,
+                        event,
+                        range,
+                        error,
+                    },
+                }
+            });
+    }
+
+    pub fn cancel_detail_series(&mut self) {
+        for range in PredictionRange::ALL {
+            self.rpcs.cancel_slot(&RpcSlot::DetailSeries(range));
+        }
     }
 
     pub fn sync_series_stream(
@@ -388,6 +434,7 @@ impl PredictionMarketService {
                                         if let Ok(series) = resync {
                                             let _ = sender
                                                 .send_event(PredictionServiceEvent::SeriesLoaded {
+                                                    slot: SeriesSlotKind::Main,
                                                     event: event.clone(),
                                                     range: active_range,
                                                     series,
@@ -411,6 +458,7 @@ impl PredictionMarketService {
                             if is_fatal_stream_error(&err) {
                                 let _ = sender
                                     .send_event(PredictionServiceEvent::SeriesFailed {
+                                        slot: SeriesSlotKind::Main,
                                         event: event.clone(),
                                         range: active_range,
                                         error: err,
@@ -441,6 +489,12 @@ impl PredictionMarketService {
             });
     }
 
+    pub fn stop_book_subscription(&mut self) {
+        self.streams.stop(&StreamKey::Book);
+        self.rpcs.cancel_slot(&RpcSlot::BookSnapshot);
+        self.active_book_leg = None;
+    }
+
     pub fn sync_book_subscription(
         &mut self,
         source: Arc<dyn MarketDataSource>,
@@ -450,9 +504,7 @@ impl PredictionMarketService {
         should_be_active: bool,
     ) {
         if !should_be_active {
-            self.streams.stop(&StreamKey::Book);
-            self.rpcs.cancel_slot(&RpcSlot::BookSnapshot);
-            self.active_book_leg = None;
+            self.stop_book_subscription();
             return;
         }
         if self.active_book_leg.as_ref() == Some(&leg) && self.streams.is_active(&StreamKey::Book) {
@@ -589,6 +641,12 @@ impl PredictionMarketService {
             });
     }
 
+    pub fn stop_trades_subscription(&mut self) {
+        self.streams.stop(&StreamKey::Trades);
+        self.rpcs.cancel_slot(&RpcSlot::TradesSnapshot);
+        self.active_trades_leg = None;
+    }
+
     pub fn sync_trades_subscription(
         &mut self,
         source: Arc<dyn MarketDataSource>,
@@ -598,9 +656,7 @@ impl PredictionMarketService {
         should_be_active: bool,
     ) {
         if !should_be_active {
-            self.streams.stop(&StreamKey::Trades);
-            self.rpcs.cancel_slot(&RpcSlot::TradesSnapshot);
-            self.active_trades_leg = None;
+            self.stop_trades_subscription();
             return;
         }
         if self.active_trades_leg.as_ref() == Some(&leg)
@@ -834,6 +890,7 @@ impl PredictionMarketService {
         self.rpcs.cancel_slot(&RpcSlot::EventDetail);
         for range in PredictionRange::ALL {
             self.rpcs.cancel_slot(&RpcSlot::Series(range));
+            self.rpcs.cancel_slot(&RpcSlot::DetailSeries(range));
         }
         self.rpcs.cancel_slot(&RpcSlot::BookSnapshot);
         self.rpcs.cancel_slot(&RpcSlot::TradesSnapshot);

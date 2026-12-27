@@ -3,8 +3,18 @@ use ui::{
     math::{clamp_f32, clamp_f64},
 };
 
+use crate::config::SubPanelDock;
+
 pub const BREAKPOINT_NARROW_MAX: f32 = 520.0;
 pub const BREAKPOINT_MEDIUM_MAX: f32 = 840.0;
+pub const DETAIL_DOCK_RIGHT_MIN_W_PX: f32 = 620.0;
+pub const DETAIL_DOCK_BOTTOM_MIN_H_PX: f32 = 380.0;
+pub const DETAIL_RIGHT_RATIO: f32 = 0.45;
+pub const DETAIL_RIGHT_MIN_W_PX: f32 = 280.0;
+pub const DETAIL_RIGHT_MAX_W_PX: f32 = 480.0;
+pub const DETAIL_BOTTOM_RATIO: f32 = 0.48;
+pub const DETAIL_BOTTOM_MIN_H_PX: f32 = 200.0;
+pub const DETAIL_BOTTOM_MAX_H_PX: f32 = 320.0;
 pub const MIN_VISIBLE_SPAN_MS: f64 = 60_000.0;
 pub const WHEEL_ZOOM_SENSITIVITY: f64 = 0.0018;
 pub const XAXIS_STRETCH_SENSITIVITY: f64 = 0.006;
@@ -26,6 +36,94 @@ impl BreakpointTier {
         } else {
             Self::Wide
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DetailHostMode {
+    #[default]
+    Hidden,
+    DockRight,
+    DockBottom,
+    Modal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DetailHostLayout {
+    pub mode: DetailHostMode,
+    pub inline_extent_px: f32,
+}
+
+#[inline]
+fn finite_pos(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+pub fn resolve_detail_inline_tier(sub_w: f32, sub_h: f32) -> DetailHostLayout {
+    let w = finite_pos(sub_w);
+    let h = finite_pos(sub_h);
+    if w >= DETAIL_DOCK_RIGHT_MIN_W_PX {
+        DetailHostLayout {
+            mode: DetailHostMode::DockRight,
+            inline_extent_px: clamp_f32(
+                w * DETAIL_RIGHT_RATIO,
+                DETAIL_RIGHT_MIN_W_PX,
+                DETAIL_RIGHT_MAX_W_PX,
+            ),
+        }
+    } else if h >= DETAIL_DOCK_BOTTOM_MIN_H_PX {
+        DetailHostLayout {
+            mode: DetailHostMode::DockBottom,
+            inline_extent_px: clamp_f32(
+                h * DETAIL_BOTTOM_RATIO,
+                DETAIL_BOTTOM_MIN_H_PX,
+                DETAIL_BOTTOM_MAX_H_PX,
+            ),
+        }
+    } else {
+        DetailHostLayout {
+            mode: DetailHostMode::Hidden,
+            inline_extent_px: 0.0,
+        }
+    }
+}
+
+pub fn resolve_detail_host_mode(
+    outcomes_visible: bool,
+    has_detail_market: bool,
+    modal_requested: bool,
+    sub_w: f32,
+    sub_h: f32,
+) -> DetailHostLayout {
+    if !outcomes_visible || !has_detail_market {
+        return DetailHostLayout {
+            mode: DetailHostMode::Hidden,
+            inline_extent_px: 0.0,
+        };
+    }
+    let inline = resolve_detail_inline_tier(sub_w, sub_h);
+    if inline.mode != DetailHostMode::Hidden {
+        inline
+    } else if modal_requested {
+        DetailHostLayout {
+            mode: DetailHostMode::Modal,
+            inline_extent_px: 0.0,
+        }
+    } else {
+        DetailHostLayout {
+            mode: DetailHostMode::Hidden,
+            inline_extent_px: 0.0,
+        }
+    }
+}
+
+pub const fn effective_subpanel_dock(
+    tier: BreakpointTier,
+    configured: SubPanelDock,
+) -> SubPanelDock {
+    match tier {
+        BreakpointTier::Wide => configured,
+        BreakpointTier::Medium | BreakpointTier::Narrow => SubPanelDock::Bottom,
     }
 }
 

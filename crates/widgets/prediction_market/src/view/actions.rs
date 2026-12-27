@@ -8,10 +8,11 @@ use market_model::{
     venue::VenueId,
 };
 use smol_str::SmolStr;
-use ui::{math::LogicalPoint, runtime::types::Dispatcher};
+use ui::{interaction::PopupId, math::LogicalPoint, runtime::types::Dispatcher};
 
 use crate::config::{
-    BookMode, ChartMode, ChartScale, CurveStyle, OddsUnit, OutcomeSortField, SubPanelTab,
+    BookMode, ChartMode, ChartScale, CurveStyle, DetailTab, NarrowTab, OddsUnit, OutcomeSortField,
+    PrimarySubpanelTab, SubPanelDock,
 };
 
 pub(crate) type ActionSink = Rc<RefCell<Vec<ViewAction>>>;
@@ -25,13 +26,24 @@ pub(crate) fn push_action(sink: &ActionSink, dispatcher: &Dispatcher, action: Vi
     dispatcher.wake();
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ChartSurfaceId {
+    #[default]
+    Main = 0,
+    Detail = 1,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TelemetrySnapshot {
     pub toolbar_rebuilds: u64,
     pub scanner_mounts: u64,
     pub subpanel_mounts: u64,
+    pub detail_panel_mounts: u64,
     pub base_chart_builds: u64,
+    pub detail_base_chart_builds: u64,
     pub hover_updates: u64,
+    pub detail_hover_updates: u64,
     pub series_clones: u64,
 }
 
@@ -39,8 +51,11 @@ struct ThreadTelemetry {
     toolbar_rebuilds: Cell<u64>,
     scanner_mounts: Cell<u64>,
     subpanel_mounts: Cell<u64>,
+    detail_panel_mounts: Cell<u64>,
     base_chart_builds: Cell<u64>,
+    detail_base_chart_builds: Cell<u64>,
     hover_updates: Cell<u64>,
+    detail_hover_updates: Cell<u64>,
     series_clones: Cell<u64>,
 }
 
@@ -50,8 +65,11 @@ impl ThreadTelemetry {
             toolbar_rebuilds: Cell::new(0),
             scanner_mounts: Cell::new(0),
             subpanel_mounts: Cell::new(0),
+            detail_panel_mounts: Cell::new(0),
             base_chart_builds: Cell::new(0),
+            detail_base_chart_builds: Cell::new(0),
             hover_updates: Cell::new(0),
+            detail_hover_updates: Cell::new(0),
             series_clones: Cell::new(0),
         }
     }
@@ -81,6 +99,13 @@ pub(crate) fn record_subpanel_mount() {
     });
 }
 
+pub(crate) fn record_detail_panel_mount() {
+    TELEMETRY.with(|t| {
+        t.detail_panel_mounts
+            .set(t.detail_panel_mounts.get().wrapping_add(1));
+    });
+}
+
 pub(crate) fn record_base_chart_build() {
     TELEMETRY.with(|t| {
         t.base_chart_builds
@@ -88,9 +113,23 @@ pub(crate) fn record_base_chart_build() {
     });
 }
 
+pub(crate) fn record_detail_base_chart_build() {
+    TELEMETRY.with(|t| {
+        t.detail_base_chart_builds
+            .set(t.detail_base_chart_builds.get().wrapping_add(1));
+    });
+}
+
 pub(crate) fn record_hover_update() {
     TELEMETRY.with(|t| {
         t.hover_updates.set(t.hover_updates.get().wrapping_add(1));
+    });
+}
+
+pub(crate) fn record_detail_hover_update() {
+    TELEMETRY.with(|t| {
+        t.detail_hover_updates
+            .set(t.detail_hover_updates.get().wrapping_add(1));
     });
 }
 
@@ -106,12 +145,24 @@ pub fn telemetry_subpanel_mounts() -> u64 {
     TELEMETRY.with(|t| t.subpanel_mounts.get())
 }
 
+pub fn telemetry_detail_panel_mounts() -> u64 {
+    TELEMETRY.with(|t| t.detail_panel_mounts.get())
+}
+
 pub fn telemetry_base_chart_builds() -> u64 {
     TELEMETRY.with(|t| t.base_chart_builds.get())
 }
 
+pub fn telemetry_detail_base_chart_builds() -> u64 {
+    TELEMETRY.with(|t| t.detail_base_chart_builds.get())
+}
+
 pub fn telemetry_hover_updates() -> u64 {
     TELEMETRY.with(|t| t.hover_updates.get())
+}
+
+pub fn telemetry_detail_hover_updates() -> u64 {
+    TELEMETRY.with(|t| t.detail_hover_updates.get())
 }
 
 pub fn telemetry_series_clones() -> u64 {
@@ -123,80 +174,23 @@ pub fn telemetry_snapshot() -> TelemetrySnapshot {
         toolbar_rebuilds: t.toolbar_rebuilds.get(),
         scanner_mounts: t.scanner_mounts.get(),
         subpanel_mounts: t.subpanel_mounts.get(),
+        detail_panel_mounts: t.detail_panel_mounts.get(),
         base_chart_builds: t.base_chart_builds.get(),
+        detail_base_chart_builds: t.detail_base_chart_builds.get(),
         hover_updates: t.hover_updates.get(),
+        detail_hover_updates: t.detail_hover_updates.get(),
         series_clones: t.series_clones.get(),
     })
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum NarrowViewTab {
-    #[default]
-    Chart = 0,
-    Outcomes = 1,
-    Book = 2,
-    Depth = 3,
-    Trades = 4,
-    Rules = 5,
-}
-
-impl NarrowViewTab {
-    pub const ALL: [Self; 6] = [
-        Self::Chart,
-        Self::Outcomes,
-        Self::Book,
-        Self::Depth,
-        Self::Trades,
-        Self::Rules,
-    ];
-
-    pub const fn from_subpanel(tab: SubPanelTab) -> Self {
-        match tab {
-            SubPanelTab::Outcomes => Self::Outcomes,
-            SubPanelTab::Book => Self::Book,
-            SubPanelTab::Depth => Self::Depth,
-            SubPanelTab::Trades => Self::Trades,
-            SubPanelTab::Rules => Self::Rules,
-        }
-    }
-
-    pub const fn to_subpanel(self) -> Option<SubPanelTab> {
-        match self {
-            Self::Chart => None,
-            Self::Outcomes => Some(SubPanelTab::Outcomes),
-            Self::Book => Some(SubPanelTab::Book),
-            Self::Depth => Some(SubPanelTab::Depth),
-            Self::Trades => Some(SubPanelTab::Trades),
-            Self::Rules => Some(SubPanelTab::Rules),
-        }
-    }
-
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-
-    pub const fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::Outcomes,
-            2 => Self::Book,
-            3 => Self::Depth,
-            4 => Self::Trades,
-            5 => Self::Rules,
-            _ => Self::Chart,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum ViewAction {
     BodyResized(f32, f32),
-    PlotResized,
+    SubpanelBodyResized(f32, f32),
+    PlotResized(ChartSurfaceId),
     DepthPlotResized,
     SwitchToScanner,
     ReturnToMonitor,
-    ExitDrilldown,
-    OpenRulesTab,
     OpenExternalUrl,
     ScannerSelectVenue(Option<VenueId>),
     ScannerSelectCategory(Option<SmolStr>),
@@ -204,6 +198,7 @@ pub(crate) enum ViewAction {
     ScannerSelectSort(PredictionEventsSort),
     ScannerRefresh,
     ScannerToggleOverflow,
+    ScannerOverflowDismissed(PopupId),
     ScannerScrollBy(f32),
     ScannerSetScroll(f32),
     ScannerOpenEvent {
@@ -217,62 +212,80 @@ pub(crate) enum ViewAction {
     SelectRange(PredictionRange),
     SelectChartMode(ChartMode),
     ToggleChartOptionsPopover,
+    OptionsPopoverDismissed(PopupId),
     SelectChartScale(ChartScale),
     SelectOddsUnit(OddsUnit),
     SelectCurveStyle(CurveStyle),
-    ToggleCandles(bool),
-    ToggleVolume(bool),
-    ToggleArea(bool),
-    ToggleMidline50(bool),
-    ToggleBidAskGuides(bool),
-    ToggleFutureDimming(bool),
-    ToggleVigNormalize(bool),
-    ToggleRuler(bool),
-    ResetZoom,
+    ToggleCandles,
+    ToggleVolume,
+    ToggleArea,
+    ToggleMidline50,
+    ToggleBidAskGuides,
+    ToggleFutureDimming,
+    ToggleVigNormalize,
+    ToggleRuler,
+    ResetZoom(Option<ChartSurfaceId>),
     ToggleAiTranslate,
-    ToggleSubPanelDock,
+    SetSubPanelDock(SubPanelDock),
     ToggleSubPanelOpen,
     ChartHoverMove {
+        surface: ChartSurfaceId,
         x: f32,
         y: f32,
     },
-    ChartHoverLeave,
+    ChartHoverLeave(ChartSurfaceId),
     ChartWheelZoom {
+        surface: ChartSurfaceId,
         norm_x: f64,
         delta_y: f64,
     },
     ChartDragPan {
+        surface: ChartSurfaceId,
         dx_px: f64,
     },
-    ChartXAxisStretchStart,
+    ChartXAxisStretchStart(ChartSurfaceId),
     ChartXAxisStretchMove {
+        surface: ChartSurfaceId,
         total_dx_px: f64,
         norm_x: f64,
     },
-    ChartXAxisStretchEnd,
+    ChartXAxisStretchEnd(ChartSurfaceId),
     ChartRulerStart {
+        surface: ChartSurfaceId,
         x: f32,
         y: f32,
     },
     ChartRulerUpdate {
+        surface: ChartSurfaceId,
         x: f32,
         y: f32,
     },
-    ChartRulerFinish,
-    ChartEscape,
-    ChartBackToLatest,
-    LegendHover(Option<PredictionLegRef>),
-    LegendToggle(PredictionLegRef),
-    LegendSolo(PredictionLegRef),
-    ChartRetry,
-    SelectNarrowTab(NarrowViewTab),
-    SelectSubPanelTab(SubPanelTab),
-    SelectFocusedLeg(SmolStr),
+    ChartRulerFinish(ChartSurfaceId),
+    ChartEscape(ChartSurfaceId),
+    ChartBackToLatest(ChartSurfaceId),
+    LegendHover {
+        surface: ChartSurfaceId,
+        leg: Option<PredictionLegRef>,
+    },
+    LegendToggle {
+        surface: ChartSurfaceId,
+        leg: PredictionLegRef,
+    },
+    LegendSolo {
+        surface: ChartSurfaceId,
+        leg: PredictionLegRef,
+    },
+    ChartRetry(ChartSurfaceId),
+    SelectNarrowTab(NarrowTab),
+    SelectPrimaryTab(PrimarySubpanelTab),
+    SelectDetailTab(DetailTab),
+    SelectDetailLeg(SmolStr),
+    OpenDetailMarket(SmolStr),
+    CloseDetailPanel,
+    DetailModalDismissed(PopupId),
     SplitterDragRatio(f32),
     OutcomesSortBy(OutcomeSortField),
     OutcomesTogglePin(SmolStr),
-    OutcomesFocusMarket(SmolStr),
-    OutcomesDrilldownMarket(SmolStr),
     OutcomesScrollBy(f32),
     OutcomesSetScroll(f32),
     SelectBookMode(BookMode),

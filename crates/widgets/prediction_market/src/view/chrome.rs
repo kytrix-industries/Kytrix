@@ -10,6 +10,7 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    color::Color,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
@@ -21,18 +22,18 @@ use ui::{
         overlay::{Popover, PopoverHandle},
         pane::PaneToolbar,
         select::{Select, SelectHandle, SelectOption},
-        toggle::Switch,
+        toggle::{Switch, SwitchHandle},
     },
-    interaction::{PopupAlign, PopupSide},
+    interaction::{PopupAlign, PopupId, PopupSide},
     kit::{context::UiContext, icon::IconName, surface::Separator},
-    math::{LogicalEdges, px},
+    math::{LogicalEdges, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme},
     tree::NodeId,
 };
-use widget::services::LanguageState;
+use widget::{pane::chrome::venue_brand_icon, services::LanguageState};
 
 use crate::{
     config::{
@@ -46,21 +47,34 @@ use crate::{
     quant::{HeadlinePrice, ImpliedApy, OverroundMetrics, format_apy},
     view::{
         actions::{ActionSink, ViewAction, push_action, record_toolbar_rebuild},
-        text_sync::FixedBoxText,
+        text_sync::{FixedBoxText, IntrinsicText, TextSyncOutcome},
     },
+    viewport::{BreakpointTier, effective_subpanel_dock},
 };
 
-const SUMMARY_STRIP_H_PX: f32 = 28.0;
 const RANGE_SELECT_BREAKPOINT_PX: f32 = 680.0;
 const CHART_MODE_INLINE_BREAKPOINT_PX: f32 = 500.0;
-const WIDE_DOCK_BREAKPOINT_PX: f32 = 840.0;
+const MONITOR_GROUP_BREAKPOINT_PX: f32 = 460.0;
 const SUBPANEL_TOGGLE_BREAKPOINT_PX: f32 = 520.0;
+const INLINE_LABEL_BREAKPOINT_PX: f32 = 560.0;
 const SCANNER_VENUE_BREAKPOINT_PX: f32 = 520.0;
 const SCANNER_SORT_BREAKPOINT_PX: f32 = 580.0;
 const SCANNER_CAT_BREAKPOINT_PX: f32 = 680.0;
-const SUMMARY_VOL_BREAKPOINT_PX: f32 = 560.0;
-const SUMMARY_LIQ_BREAKPOINT_PX: f32 = 680.0;
-const SUMMARY_QUANT_BREAKPOINT_PX: f32 = 900.0;
+const CHART_OPTIONS_POPOVER_W_PX: f32 = 340.0;
+const CHART_OPTIONS_SELECT_W_PX: f32 = 172.0;
+const CHART_OPTIONS_SELECT_POPUP_MIN_W_PX: f32 = 196.0;
+const SUMMARY_KPI_COUNT: usize = 8;
+
+const SUMMARY_KPI_KEYS: [&str; SUMMARY_KPI_COUNT] = [
+    "widget.prediction_market.summary.lead",
+    "widget.prediction_market.summary.change_24h",
+    "widget.prediction_market.summary.volume",
+    "widget.prediction_market.summary.liquidity",
+    "widget.prediction_market.summary.remaining",
+    "widget.prediction_market.summary.open_interest",
+    "widget.prediction_market.summary.overround",
+    "widget.prediction_market.summary.implied_apy",
+];
 
 pub struct SummaryStripData {
     pub title: SmolStr,
@@ -77,10 +91,50 @@ pub struct SummaryStripData {
     pub has_external_url: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChartOptionsAvailability {
+    pub trend_active: bool,
+    pub has_candles: bool,
+    pub has_volume: bool,
+    pub is_single_series: bool,
+    pub supports_vig: bool,
+    pub has_distribution: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OracleBannerSig {
     tone: AlertTone,
     message: SmolStr,
+}
+
+struct SummaryKpiSlot {
+    slot: NodeId,
+    label: IntrinsicText,
+    value: IntrinsicText,
+    shown: bool,
+}
+
+struct ChartOptionsPopoverState {
+    handle: PopoverHandle,
+    scale_select: SelectHandle,
+    unit_select: SelectHandle,
+    curve_select: SelectHandle,
+    chart_mode_select: Option<SelectHandle>,
+    candles: (NodeId, SwitchHandle),
+    volume: (NodeId, SwitchHandle),
+    area: (NodeId, SwitchHandle),
+    midline: (NodeId, SwitchHandle),
+    spread_guides: (NodeId, SwitchHandle),
+    future_dimming: (NodeId, SwitchHandle),
+    vig: (NodeId, SwitchHandle),
+    ruler: (NodeId, SwitchHandle),
+    child_selects: Rc<RefCell<Vec<SelectHandle>>>,
+    last_availability: ChartOptionsAvailability,
+}
+
+struct ScannerOverflowPopoverState {
+    handle: PopoverHandle,
+    child_selects: Rc<RefCell<Vec<SelectHandle>>>,
 }
 
 struct ScannerChrome {
@@ -100,69 +154,45 @@ struct ScannerChrome {
     scanner_translate_btn: ButtonHandle,
     scanner_refresh_btn: ButtonHandle,
     last_cat_sig: Vec<SmolStr>,
+    last_back_lbl_shown: bool,
 }
 
 struct MonitorChrome {
     monitor_bar: NodeId,
     monitor_scanner_btn: ButtonHandle,
-    monitor_drill_slot: NodeId,
-    monitor_drill_btn: ButtonHandle,
-    monitor_group_slot: NodeId,
-    monitor_group_select: Option<SelectHandle>,
-    monitor_group_keys: Rc<RefCell<Vec<Option<SmolStr>>>>,
     range_seg_slot: NodeId,
     range_seg: SegmentedControlHandle,
     range_select_slot: NodeId,
     range_select: SelectHandle,
     chart_mode_slot: NodeId,
     chart_mode_seg: Option<SegmentedControlHandle>,
+    monitor_group_slot: NodeId,
+    monitor_group_select: Option<SelectHandle>,
+    monitor_group_keys: Rc<RefCell<Vec<Option<SmolStr>>>>,
     chart_options_btn: ButtonHandle,
     monitor_translate_btn: ButtonHandle,
-    dock_slot: NodeId,
-    dock_btn: ButtonHandle,
     subpanel_toggle_slot: NodeId,
     subpanel_toggle_btn: ButtonHandle,
     summary_root: NodeId,
     summary_badge: BadgeHandle,
+    last_badge_sig: Option<(SmolStr, BadgeTone)>,
     summary_title: FixedBoxText,
-    summary_prob: FixedBoxText,
+    summary_kpis: [SummaryKpiSlot; SUMMARY_KPI_COUNT],
     summary_wide_slot: NodeId,
     summary_wide_badge: Option<BadgeHandle>,
     summary_wide_shown: bool,
-    summary_change: FixedBoxText,
-    summary_vol_slot: NodeId,
-    summary_vol: FixedBoxText,
-    summary_liq_slot: NodeId,
-    summary_liq: FixedBoxText,
-    summary_countdown_slot: NodeId,
-    summary_countdown: FixedBoxText,
-    summary_oi_slot: NodeId,
-    summary_oi: FixedBoxText,
-    summary_overround_slot: NodeId,
-    summary_overround: FixedBoxText,
-    summary_apy_slot: NodeId,
-    summary_apy: FixedBoxText,
     summary_ext_slot: NodeId,
     summary_ext_btn: ButtonHandle,
-    summary_rules_btn: ButtonHandle,
     oracle_banner_slot: NodeId,
     oracle_banner: Option<AlertBannerHandle>,
     oracle_banner_visible: bool,
     last_oracle_sig: Option<OracleBannerSig>,
     last_group_sig: Vec<SmolStr>,
-    last_drill_shown: bool,
     last_group_shown: bool,
     last_use_range_seg: bool,
     last_chart_mode_shown: bool,
-    last_dock_shown: bool,
     last_sub_toggle_shown: bool,
     last_scanner_lbl_shown: bool,
-    last_vol_shown: bool,
-    last_liq_shown: bool,
-    last_cd_shown: bool,
-    last_oi_shown: bool,
-    last_ov_shown: bool,
-    last_apy_shown: bool,
     last_ext_shown: bool,
 }
 
@@ -174,8 +204,8 @@ pub struct ChromeView {
     content_host: NodeId,
     scanner: Option<ScannerChrome>,
     monitor: Option<MonitorChrome>,
-    options_popover: Option<PopoverHandle>,
-    scanner_overflow_popover: Option<PopoverHandle>,
+    options_popover: Option<ChartOptionsPopoverState>,
+    scanner_overflow_popover: Option<ScannerOverflowPopoverState>,
     actions: ActionSink,
     dispatcher: Dispatcher,
     last_mode: Option<WidgetMode>,
@@ -361,7 +391,6 @@ impl ChromeView {
     ) {
         self.ensure_mode_bar(ui, lang, config, config.mode);
         let theme = ui.theme.clone();
-        let window = &mut *ui.window;
         let w = if width_px.is_finite() && width_px > 0.0 {
             width_px
         } else {
@@ -373,37 +402,52 @@ impl ChromeView {
         if mode_changed {
             self.last_mode = Some(config.mode);
             if let Some(s) = &self.scanner {
-                let _ = window.set_layout_style(
+                let _ = ui.window.set_layout_style(
                     s.scanner_bar,
                     toolbar_mode_layout(config.mode == WidgetMode::Scanner),
                 );
             }
             if let Some(m) = &self.monitor {
-                let _ = window.set_layout_style(
+                let _ = ui.window.set_layout_style(
                     m.monitor_bar,
                     toolbar_mode_layout(config.mode == WidgetMode::Monitor),
                 );
-                let _ = window.set_layout_style(
+                let _ = ui.window.set_layout_style(
                     m.summary_root,
-                    summary_root_layout(config.mode == WidgetMode::Monitor),
+                    summary_root_layout(
+                        config.mode == WidgetMode::Monitor,
+                        theme.chrome.pane_toolbar.0,
+                    ),
                 );
             }
-            let _ = window.set_layout_style(
+            let _ = ui.window.set_layout_style(
                 self.monitor_header_slot,
                 monitor_header_slot_layout(config.mode == WidgetMode::Monitor),
             );
             if config.mode == WidgetMode::Scanner {
-                self.hide_oracle_banner(window);
+                self.hide_oracle_banner(ui.window);
             }
-            self.close_popovers(window);
+            self.close_popovers(ui.window);
         }
 
         if config.mode == WidgetMode::Scanner {
+            let window = &mut *ui.window;
             let Some(s) = &mut self.scanner else {
                 return;
             };
             let show_back = has_selection;
             let _ = window.set_layout_style(s.scanner_back_slot, inline_slot_layout(show_back));
+            let show_back_lbl = w >= INLINE_LABEL_BREAKPOINT_PX;
+            if s.last_back_lbl_shown != show_back_lbl {
+                s.last_back_lbl_shown = show_back_lbl;
+                let back_lbl = lang.text("widget.prediction_market.scanner.back_to_event");
+                s.scanner_back_btn.set_inline_label(
+                    window,
+                    show_back_lbl.then_some(back_lbl),
+                    &theme,
+                );
+            }
+
             let show_venue = w >= SCANNER_VENUE_BREAKPOINT_PX;
             let show_sort = w >= SCANNER_SORT_BREAKPOINT_PX;
             let show_cat = w >= SCANNER_CAT_BREAKPOINT_PX;
@@ -489,14 +533,14 @@ impl ChromeView {
             s.scanner_translate_btn
                 .set_loading(window, translating, &theme);
         } else {
-            let show_scanner_lbl = w >= 560.0;
-            let in_drilldown = config.drilldown_market_id.is_some();
+            let show_scanner_lbl = w >= INLINE_LABEL_BREAKPOINT_PX;
             let groups = collect_groups(detail);
-            let has_groups = groups.len() >= 2 && w >= 460.0;
+            let has_groups = groups.len() >= 2 && w >= MONITOR_GROUP_BREAKPOINT_PX;
             let use_range_seg = w >= RANGE_SELECT_BREAKPOINT_PX;
             let show_chart_mode = has_distribution && w >= CHART_MODE_INLINE_BREAKPOINT_PX;
-            let show_dock = w >= WIDE_DOCK_BREAKPOINT_PX && config.subpanel_open;
             let show_sub_toggle = w >= SUBPANEL_TOGGLE_BREAKPOINT_PX;
+            let eff_dock =
+                effective_subpanel_dock(BreakpointTier::from_width(w), config.subpanel_dock);
 
             if has_groups
                 && let Some(m) = &mut self.monitor
@@ -514,8 +558,8 @@ impl ChromeView {
                         Some(0),
                     )
                     .size(ControlSize::Xs)
-                    .fit_content(true)
-                    .popup_min_width(px(124.0))
+                    .fill_width(true)
+                    .popup_min_width(px(160.0))
                     .popup_side(PopupSide::Bottom)
                     .popup_align(PopupAlign::Start)
                     .mount_with(ui, m.monitor_group_slot, move |idx| {
@@ -568,40 +612,46 @@ impl ChromeView {
                 );
             }
 
-            if m.last_drill_shown != in_drilldown {
-                m.last_drill_shown = in_drilldown;
-                let _ =
-                    window.set_layout_style(m.monitor_drill_slot, inline_slot_layout(in_drilldown));
-            }
-
             if m.last_group_shown != has_groups {
                 m.last_group_shown = has_groups;
-                let _ =
-                    window.set_layout_style(m.monitor_group_slot, inline_slot_layout(has_groups));
+                let _ = window
+                    .set_layout_style(m.monitor_group_slot, monitor_group_slot_layout(has_groups));
             }
             let group_sig: Vec<SmolStr> = groups.iter().map(|(k, _)| k.clone()).collect();
-            if m.last_group_sig != group_sig
-                && let Some(sel_h) = &mut m.monitor_group_select
-            {
-                m.last_group_sig = group_sig;
-                let mut keys = Vec::with_capacity(groups.len() + 1);
-                let mut opts = Vec::with_capacity(groups.len() + 1);
-                keys.push(None);
-                opts.push(SelectOption::new(
-                    "all",
-                    lang.text("widget.prediction_market.all_groups"),
-                ));
-                for (k, lbl) in groups {
-                    keys.push(Some(k.clone()));
-                    opts.push(SelectOption::new(k, lbl));
+            if m.last_group_sig != group_sig {
+                if let Some(sel_h) = &mut m.monitor_group_select {
+                    m.last_group_sig = group_sig;
+                    let mut keys = Vec::with_capacity(groups.len() + 1);
+                    let mut opts = Vec::with_capacity(groups.len() + 1);
+                    keys.push(None);
+                    opts.push(SelectOption::new(
+                        "all",
+                        lang.text("widget.prediction_market.all_groups"),
+                    ));
+                    for (k, lbl) in groups {
+                        keys.push(Some(k.clone()));
+                        opts.push(SelectOption::new(k, lbl));
+                    }
+                    let sel = config
+                        .active_group
+                        .as_ref()
+                        .and_then(|g| keys.iter().position(|k| k.as_ref() == Some(g)))
+                        .unwrap_or(0);
+                    *m.monitor_group_keys.borrow_mut() = keys;
+                    sel_h.set_options(window, opts, Some(sel), &theme);
                 }
+            } else if let Some(sel_h) = &mut m.monitor_group_select {
                 let sel = config
                     .active_group
                     .as_ref()
-                    .and_then(|g| keys.iter().position(|k| k.as_ref() == Some(g)))
+                    .and_then(|g| {
+                        m.monitor_group_keys
+                            .borrow()
+                            .iter()
+                            .position(|k| k.as_ref() == Some(g))
+                    })
                     .unwrap_or(0);
-                *m.monitor_group_keys.borrow_mut() = keys;
-                sel_h.set_options(window, opts, Some(sel), &theme);
+                sel_h.set_selected(window, Some(sel), &theme);
             }
 
             if m.last_use_range_seg != use_range_seg {
@@ -629,21 +679,13 @@ impl ChromeView {
             m.monitor_translate_btn
                 .set_loading(window, translating, &theme);
 
-            if m.last_dock_shown != show_dock {
-                m.last_dock_shown = show_dock;
-                let _ = window.set_layout_style(m.dock_slot, inline_slot_layout(show_dock));
-            }
-            m.dock_btn
-                .set_icon(window, dock_icon(config.subpanel_dock), &theme);
-            let dock_tip = dock_tooltip(lang, config.subpanel_dock);
-            m.dock_btn.set_label(window, dock_tip.clone());
-            window.set_tooltip(m.dock_btn.root(), Some(dock_tip));
-
             if m.last_sub_toggle_shown != show_sub_toggle {
                 m.last_sub_toggle_shown = show_sub_toggle;
                 let _ = window
                     .set_layout_style(m.subpanel_toggle_slot, inline_slot_layout(show_sub_toggle));
             }
+            m.subpanel_toggle_btn
+                .set_icon(window, subpanel_toggle_icon(eff_dock), &theme);
             m.subpanel_toggle_btn
                 .set_active(window, config.subpanel_open, &theme);
             let sp_tip = subpanel_toggle_tooltip(lang, config.subpanel_open);
@@ -662,7 +704,7 @@ impl ChromeView {
         body_height: f32,
     ) {
         let w = self.last_width;
-        let show_wide = data.headline.is_some_and(|h| h.is_wide_spread) && w >= 480.0;
+        let want_wide = data.headline.is_some_and(|h| h.is_wide_spread);
         let closing_soon = data.oracle_status == PredictionOracleStatus::Active
             && data
                 .end_time_ms
@@ -719,11 +761,12 @@ impl ChromeView {
             }
         };
 
-        if show_wide
+        let wide_lbl = lang.text("widget.prediction_market.chart.headline_last_trade");
+        if want_wide
             && let Some(m) = &mut self.monitor
             && m.summary_wide_badge.is_none()
         {
-            let b = Badge::new(lang.text("widget.prediction_market.chart.headline_last_trade"))
+            let b = Badge::new(wide_lbl.clone())
                 .tone(BadgeTone::Warning)
                 .mount(ui, m.summary_wide_slot);
             m.summary_wide_badge = Some(b);
@@ -742,6 +785,7 @@ impl ChromeView {
             return;
         };
         let p = theme.palette;
+        let sp = theme.spacing;
 
         let (badge_lbl, badge_tone) = match data.oracle_status {
             PredictionOracleStatus::Disputed => (
@@ -765,144 +809,177 @@ impl ChromeView {
                 BadgeTone::Success,
             ),
         };
-        m.summary_badge
-            .set_content(window, badge_lbl, badge_tone, &theme);
+        let next_badge_sig = (badge_lbl.clone(), badge_tone);
+        if m.last_badge_sig.as_ref() != Some(&next_badge_sig) {
+            m.summary_badge
+                .set_content(window, badge_lbl.clone(), badge_tone, &theme);
+            m.last_badge_sig = Some(next_badge_sig);
+        }
 
-        m.summary_title
-            .sync_styled(window, data.title.clone(), summary_title_ts(&theme));
-        window.set_tooltip_when_truncated(
-            m.summary_title.node(),
-            m.summary_title.node(),
-            Some(data.title.clone()),
-        );
+        let title_outcome =
+            m.summary_title
+                .sync_styled(window, data.title.clone(), summary_title_ts(&theme));
+        if title_outcome != TextSyncOutcome::Unchanged {
+            window.set_tooltip_when_truncated(
+                m.summary_title.node(),
+                m.summary_title.node(),
+                Some(data.title.clone()),
+            );
+        }
 
-        let prob_txt = data
+        let labels: [SmolStr; SUMMARY_KPI_COUNT] =
+            std::array::from_fn(|i| lang.text(SUMMARY_KPI_KEYS[i]));
+
+        let lead_val = data
             .headline
             .map_or_else(|| SmolStr::new_static("--"), |h| format_odds(h.price, unit));
-        m.summary_prob
-            .sync_styled(window, prob_txt, summary_prob_ts(&theme));
+        let (has_chg, chg_val, chg_col) = match data.change_24h {
+            Some(d) => (true, format_delta_pp(d), theme.market_color(d >= 0.0)),
+            None => (false, SmolStr::new_static(""), p.text_dim),
+        };
+        let (has_vol, vol_val) = match data.volume_24h {
+            Some(v) => (true, format_compact_usd(v)),
+            None => (false, SmolStr::new_static("")),
+        };
+        let (has_liq, liq_val) = match data.liquidity {
+            Some(l) => (true, format_compact_usd(l)),
+            None => (false, SmolStr::new_static("")),
+        };
+        let (has_cd, cd_val) = match data.end_time_ms {
+            Some(end_ms) => (true, format_countdown_localized(now_ms, end_ms, lang)),
+            None => (false, SmolStr::new_static("")),
+        };
+        let (has_oi, oi_val) = match data.open_interest {
+            Some(oi) => (true, format_compact_usd(oi)),
+            None => (false, SmolStr::new_static("")),
+        };
+        let (has_ov, ov_val, ov_col) = match data.overround {
+            Some(ov) => {
+                let sum_pct = format_overround_pct(ov.sum_prob);
+                let sum_s = if ov.vig_pp.abs() >= 0.05 {
+                    let sign = if ov.vig_pp >= 0.0 { "+" } else { "-" };
+                    let mag = ov.vig_pp.abs();
+                    format_smolstr!("{sum_pct} ({sign}{mag:.1}%)")
+                } else {
+                    sum_pct
+                };
+                let col = if ov.vig_pp.abs() > 5.0 {
+                    p.warning
+                } else {
+                    p.text_secondary
+                };
+                (true, sum_s, col)
+            }
+            None => (false, SmolStr::new_static(""), p.text_secondary),
+        };
+        let (has_apy, apy_val) = match data.implied_apy {
+            Some(apy) => (true, format_apy(apy.simple_annualized)),
+            None => (false, SmolStr::new_static("")),
+        };
+
+        let has_data = [
+            true, has_chg, has_vol, has_liq, has_cd, has_oi, has_ov, has_apy,
+        ];
+        let values = [
+            lead_val, chg_val, vol_val, liq_val, cd_val, oi_val, ov_val, apy_val,
+        ];
+        let val_colors = [
+            p.text_primary,
+            chg_col,
+            p.text_primary,
+            p.text_secondary,
+            p.text_secondary,
+            p.text_secondary,
+            ov_col,
+            p.accent,
+        ];
+
+        let safe_w = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+        let pad_w = sp.xs.0 * 2.0;
+        let lr_gap = sp.sm.0;
+        let badge_w = clamp_f32(est_sans_11_w(&badge_lbl) + 16.0, 48.0, 112.0) + sp.xs.0;
+        let title_min_w = if safe_w >= 440.0 {
+            140.0
+        } else {
+            clamp_f32(safe_w * 0.28, 72.0, 140.0)
+        };
+        let ext_w = if data.has_external_url {
+            ControlSize::Xs.height().0 + sp.sm.0
+        } else {
+            0.0
+        };
+        let kpi_budget = (safe_w - pad_w - lr_gap - badge_w - title_min_w - ext_w).max(0.0);
+
+        let mut shown = [false; SUMMARY_KPI_COUNT];
+        let mut show_wide = false;
+        let mut used = 0.0f32;
+        let mut visible_count = 0usize;
+        let kpi_gap = sp.md.0;
+        let pair_gap = sp.xxs.0;
+
+        for i in 0..SUMMARY_KPI_COUNT {
+            if !has_data[i] {
+                continue;
+            }
+            let item_w = est_sans_11_w(&labels[i]) + pair_gap + est_mono_11_w(&values[i]);
+            let gap = if visible_count > 0 { kpi_gap } else { 0.0 };
+            if i == 0 && want_wide {
+                let wide_w = est_sans_11_w(&wide_lbl) + 18.0;
+                if used + gap + item_w + wide_w <= kpi_budget {
+                    shown[0] = true;
+                    show_wide = true;
+                    used += gap + item_w + wide_w;
+                    visible_count += 1;
+                } else if used + gap + item_w <= kpi_budget {
+                    shown[0] = true;
+                    show_wide = false;
+                    used += gap + item_w;
+                    visible_count += 1;
+                } else {
+                    break;
+                }
+            } else if used + gap + item_w <= kpi_budget {
+                shown[i] = true;
+                used += gap + item_w;
+                visible_count += 1;
+            } else {
+                break;
+            }
+        }
+
+        let lbl_ts = summary_kpi_lbl_ts(&theme);
+        for i in 0..SUMMARY_KPI_COUNT {
+            let slot = &mut m.summary_kpis[i];
+            if slot.shown != shown[i] {
+                slot.shown = shown[i];
+                let _ =
+                    window.set_layout_style(slot.slot, summary_kpi_slot_layout(shown[i], sp.xxs));
+            }
+            if shown[i] {
+                slot.label
+                    .sync_styled(window, labels[i].clone(), lbl_ts.clone());
+                slot.value.sync_styled(
+                    window,
+                    values[i].clone(),
+                    summary_kpi_val_ts(&theme, val_colors[i], i == 0),
+                );
+            }
+        }
 
         if m.summary_wide_shown != show_wide {
             m.summary_wide_shown = show_wide;
             let _ = window.set_layout_style(
                 m.summary_wide_slot,
                 if show_wide {
-                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                    LayoutStyle::default()
+                        .row()
+                        .align_center()
+                        .padding(LogicalEdges::new(px(0.0), px(0.0), px(0.0), sp.xxs))
+                        .flex_shrink(0.0)
                 } else {
                     LayoutStyle::default().display_none()
                 },
             );
-        }
-
-        let (chg_txt, chg_col) = match data.change_24h {
-            Some(d) => (format_delta_pp(d), theme.market_color(d >= 0.0)),
-            None => (SmolStr::new_static("--"), p.text_dim),
-        };
-        m.summary_change
-            .sync_styled(window, chg_txt, summary_kpi_ts(&theme, chg_col));
-
-        let show_vol = w >= SUMMARY_VOL_BREAKPOINT_PX && data.volume_24h.is_some();
-        if m.last_vol_shown != show_vol {
-            m.last_vol_shown = show_vol;
-            let _ = window.set_layout_style(m.summary_vol_slot, inline_slot_layout(show_vol));
-        }
-        if let Some(vol) = data.volume_24h {
-            let txt = format_smolstr!(
-                "{} {}",
-                lang.text("widget.prediction_market.volume"),
-                format_compact_usd(vol)
-            );
-            m.summary_vol
-                .sync_styled(window, txt, summary_kpi_ts(&theme, p.text_secondary));
-        }
-
-        let show_liq = w >= SUMMARY_LIQ_BREAKPOINT_PX && data.liquidity.is_some();
-        if m.last_liq_shown != show_liq {
-            m.last_liq_shown = show_liq;
-            let _ = window.set_layout_style(m.summary_liq_slot, inline_slot_layout(show_liq));
-        }
-        if let Some(liq) = data.liquidity {
-            let txt = format_smolstr!(
-                "{} {}",
-                lang.text("widget.prediction_market.liquidity"),
-                format_compact_usd(liq)
-            );
-            m.summary_liq
-                .sync_styled(window, txt, summary_kpi_ts(&theme, p.text_muted));
-        }
-
-        let show_cd = w >= SUMMARY_LIQ_BREAKPOINT_PX && data.end_time_ms.is_some();
-        if m.last_cd_shown != show_cd {
-            m.last_cd_shown = show_cd;
-            let _ = window.set_layout_style(m.summary_countdown_slot, inline_slot_layout(show_cd));
-        }
-        if let Some(end_ms) = data.end_time_ms {
-            let cd = format_countdown_localized(now_ms, end_ms, lang);
-            m.summary_countdown
-                .sync_styled(window, cd, summary_kpi_ts(&theme, p.text_muted));
-        }
-
-        let show_oi = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.open_interest.is_some();
-        if m.last_oi_shown != show_oi {
-            m.last_oi_shown = show_oi;
-            let _ = window.set_layout_style(m.summary_oi_slot, inline_slot_layout(show_oi));
-        }
-        if let Some(oi) = data.open_interest {
-            let txt = format_smolstr!(
-                "{} {}",
-                lang.text("widget.prediction_market.quant.open_interest_short"),
-                format_compact_usd(oi)
-            );
-            m.summary_oi
-                .sync_styled(window, txt, summary_kpi_ts(&theme, p.text_muted));
-        }
-
-        let show_ov = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.overround.is_some();
-        if m.last_ov_shown != show_ov {
-            m.last_ov_shown = show_ov;
-            let _ = window.set_layout_style(m.summary_overround_slot, inline_slot_layout(show_ov));
-        }
-        if let Some(ov) = data.overround {
-            let sum_pct = format_overround_pct(ov.sum_prob);
-            let sum_s = if ov.vig_pp.abs() >= 0.05 {
-                let sign = if ov.vig_pp >= 0.0 { "+" } else { "-" };
-                let mag = ov.vig_pp.abs();
-                format_smolstr!("{sum_pct} ({sign}{mag:.1}%)")
-            } else {
-                sum_pct
-            };
-            let txt = lang
-                .translate()
-                .try_format(
-                    "widget.prediction_market.quant.overround_value",
-                    &[("sum", &sum_s)],
-                )
-                .unwrap_or(sum_s);
-            let col = if ov.vig_pp.abs() > 5.0 {
-                p.warning
-            } else {
-                p.text_muted
-            };
-            m.summary_overround
-                .sync_styled(window, txt, summary_kpi_ts(&theme, col));
-        }
-
-        let show_apy = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.implied_apy.is_some();
-        if m.last_apy_shown != show_apy {
-            m.last_apy_shown = show_apy;
-            let _ = window.set_layout_style(m.summary_apy_slot, inline_slot_layout(show_apy));
-        }
-        if let Some(apy) = data.implied_apy {
-            let apy_s = format_apy(apy.simple_annualized);
-            let txt = lang
-                .translate()
-                .try_format(
-                    "widget.prediction_market.quant.implied_apy_value",
-                    &[("apy", &apy_s)],
-                )
-                .unwrap_or(apy_s);
-            m.summary_apy
-                .sync_styled(window, txt, summary_kpi_ts(&theme, p.accent));
         }
 
         if m.last_ext_shown != data.has_external_url {
@@ -948,14 +1025,14 @@ impl ChromeView {
         now_ms: i64,
     ) {
         if let Some(m) = &mut self.monitor
+            && m.summary_kpis[4].shown
             && let Some(end_ms) = end_time_ms
-            && self.last_width >= SUMMARY_LIQ_BREAKPOINT_PX
         {
             let cd = format_countdown_localized(now_ms, end_ms, lang);
-            m.summary_countdown.sync_styled(
+            m.summary_kpis[4].value.sync_styled(
                 window,
                 cd,
-                summary_kpi_ts(theme, theme.palette.text_muted),
+                summary_kpi_val_ts(theme, theme.palette.text_secondary, false),
             );
         }
     }
@@ -965,15 +1042,15 @@ impl ChromeView {
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         config: &PredictionMarketTabConfig,
-        supports_candles: bool,
-        supports_vig: bool,
-        has_distribution: bool,
+        avail: ChartOptionsAvailability,
     ) {
-        if let Some(h) = self.options_popover.take()
-            && ui.window.is_alive(h.panel())
-        {
-            h.dismiss(ui.window);
-            return;
+        if let Some(st) = self.options_popover.take() {
+            close_select_list(ui.window, &st.child_selects);
+            let was_alive = ui.window.is_alive(st.handle.panel());
+            let _ = st.handle.dismiss(ui.window);
+            if was_alive {
+                return;
+            }
         }
         let Some(m) = &self.monitor else {
             return;
@@ -982,15 +1059,39 @@ impl ChromeView {
         let a = Rc::clone(&self.actions);
         let d = self.dispatcher.clone();
         let cfg = config.clone();
+        let child_selects: Rc<RefCell<Vec<SelectHandle>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let child_sel_dis = Rc::clone(&child_selects);
+        let a_dis = Rc::clone(&self.actions);
+        let d_dis = self.dispatcher.clone();
+        let on_dismiss = Box::new(move |pid: PopupId, win: &mut Window| {
+            close_select_list(win, &child_sel_dis);
+            push_action(&a_dis, &d_dis, ViewAction::OptionsPopoverDismissed(pid));
+        });
+
+        let mut scale_sel_out: Option<SelectHandle> = None;
+        let mut unit_sel_out: Option<SelectHandle> = None;
+        let mut curve_sel_out: Option<SelectHandle> = None;
+        let mut mode_sel_out: Option<SelectHandle> = None;
+        let mut candles_out: Option<(NodeId, SwitchHandle)> = None;
+        let mut volume_out: Option<(NodeId, SwitchHandle)> = None;
+        let mut area_out: Option<(NodeId, SwitchHandle)> = None;
+        let mut midline_out: Option<(NodeId, SwitchHandle)> = None;
+        let mut guides_out: Option<(NodeId, SwitchHandle)> = None;
+        let mut dim_out: Option<(NodeId, SwitchHandle)> = None;
+        let mut vig_out: Option<(NodeId, SwitchHandle)> = None;
+        let mut ruler_out: Option<(NodeId, SwitchHandle)> = None;
+        let child_sel_build = Rc::clone(&child_selects);
+
         let handle = Popover::new()
             .side(PopupSide::Bottom)
             .align(PopupAlign::End)
-            .width(px(276.0))
+            .width(px(CHART_OPTIONS_POPOVER_W_PX))
             .a11y_label(lang.text("widget.prediction_market.chart_options"))
             .open_anchored(
                 ui,
                 anchor,
-                move |ctx, panel| {
+                |ctx, panel| {
                     let scale_opts = vec![
                         SelectOption::new("auto", lang.text("widget.prediction_market.scale_auto")),
                         SelectOption::new("full", lang.text("widget.prediction_market.scale_full")),
@@ -1001,24 +1102,26 @@ impl ChromeView {
                     ];
                     let a_sc = Rc::clone(&a);
                     let d_sc = d.clone();
-                    SettingRow::new(lang.text("widget.prediction_market.scale_label")).mount_with(
-                        ctx,
-                        panel,
-                        |c, slot| {
-                            Select::new(scale_opts, Some(scale_to_idx(cfg.chart_scale)))
-                                .size(ControlSize::Xs)
-                                .width(px(116.0))
-                                .popup_side(PopupSide::Bottom)
-                                .popup_align(PopupAlign::End)
-                                .mount_with(c, slot, move |idx| {
-                                    push_action(
-                                        &a_sc,
-                                        &d_sc,
-                                        ViewAction::SelectChartScale(idx_to_scale(idx)),
-                                    );
-                                });
-                        },
-                    );
+                    let (_, sc_h) =
+                        SettingRow::new(lang.text("widget.prediction_market.scale_label"))
+                            .control_width(px(CHART_OPTIONS_SELECT_W_PX))
+                            .mount_with(ctx, panel, |c, slot| {
+                                Select::new(scale_opts, Some(scale_to_idx(cfg.chart_scale)))
+                                    .size(ControlSize::Xs)
+                                    .width(px(CHART_OPTIONS_SELECT_W_PX))
+                                    .popup_min_width(px(CHART_OPTIONS_SELECT_POPUP_MIN_W_PX))
+                                    .popup_side(PopupSide::Bottom)
+                                    .popup_align(PopupAlign::End)
+                                    .mount_with(c, slot, move |idx| {
+                                        push_action(
+                                            &a_sc,
+                                            &d_sc,
+                                            ViewAction::SelectChartScale(idx_to_scale(idx)),
+                                        );
+                                    })
+                            });
+                    child_sel_build.borrow_mut().push(sc_h.clone());
+                    scale_sel_out = Some(sc_h);
 
                     let unit_opts = vec![
                         SelectOption::new(
@@ -1040,24 +1143,26 @@ impl ChromeView {
                     ];
                     let a_un = Rc::clone(&a);
                     let d_un = d.clone();
-                    SettingRow::new(lang.text("widget.prediction_market.unit_label")).mount_with(
-                        ctx,
-                        panel,
-                        |c, slot| {
-                            Select::new(unit_opts, Some(unit_to_idx(cfg.odds_unit)))
-                                .size(ControlSize::Xs)
-                                .width(px(116.0))
-                                .popup_side(PopupSide::Bottom)
-                                .popup_align(PopupAlign::End)
-                                .mount_with(c, slot, move |idx| {
-                                    push_action(
-                                        &a_un,
-                                        &d_un,
-                                        ViewAction::SelectOddsUnit(idx_to_unit(idx)),
-                                    );
-                                });
-                        },
-                    );
+                    let (_, un_h) =
+                        SettingRow::new(lang.text("widget.prediction_market.unit_label"))
+                            .control_width(px(CHART_OPTIONS_SELECT_W_PX))
+                            .mount_with(ctx, panel, |c, slot| {
+                                Select::new(unit_opts, Some(unit_to_idx(cfg.odds_unit)))
+                                    .size(ControlSize::Xs)
+                                    .width(px(CHART_OPTIONS_SELECT_W_PX))
+                                    .popup_min_width(px(CHART_OPTIONS_SELECT_POPUP_MIN_W_PX))
+                                    .popup_side(PopupSide::Bottom)
+                                    .popup_align(PopupAlign::End)
+                                    .mount_with(c, slot, move |idx| {
+                                        push_action(
+                                            &a_un,
+                                            &d_un,
+                                            ViewAction::SelectOddsUnit(idx_to_unit(idx)),
+                                        );
+                                    })
+                            });
+                    child_sel_build.borrow_mut().push(un_h.clone());
+                    unit_sel_out = Some(un_h);
 
                     let curve_opts = vec![
                         SelectOption::new(
@@ -1068,26 +1173,28 @@ impl ChromeView {
                     ];
                     let a_cv = Rc::clone(&a);
                     let d_cv = d.clone();
-                    SettingRow::new(lang.text("widget.prediction_market.curve_style")).mount_with(
-                        ctx,
-                        panel,
-                        |c, slot| {
-                            Select::new(curve_opts, Some(curve_to_idx(cfg.curve_style)))
-                                .size(ControlSize::Xs)
-                                .width(px(116.0))
-                                .popup_side(PopupSide::Bottom)
-                                .popup_align(PopupAlign::End)
-                                .mount_with(c, slot, move |idx| {
-                                    push_action(
-                                        &a_cv,
-                                        &d_cv,
-                                        ViewAction::SelectCurveStyle(idx_to_curve(idx)),
-                                    );
-                                });
-                        },
-                    );
+                    let (_, cv_h) =
+                        SettingRow::new(lang.text("widget.prediction_market.curve_style"))
+                            .control_width(px(CHART_OPTIONS_SELECT_W_PX))
+                            .mount_with(ctx, panel, |c, slot| {
+                                Select::new(curve_opts, Some(curve_to_idx(cfg.curve_style)))
+                                    .size(ControlSize::Xs)
+                                    .width(px(CHART_OPTIONS_SELECT_W_PX))
+                                    .popup_min_width(px(CHART_OPTIONS_SELECT_POPUP_MIN_W_PX))
+                                    .popup_side(PopupSide::Bottom)
+                                    .popup_align(PopupAlign::End)
+                                    .mount_with(c, slot, move |idx| {
+                                        push_action(
+                                            &a_cv,
+                                            &d_cv,
+                                            ViewAction::SelectCurveStyle(idx_to_curve(idx)),
+                                        );
+                                    })
+                            });
+                    child_sel_build.borrow_mut().push(cv_h.clone());
+                    curve_sel_out = Some(cv_h);
 
-                    if has_distribution {
+                    if avail.has_distribution {
                         let mode_opts = vec![
                             SelectOption::new(
                                 "trend",
@@ -1100,101 +1207,120 @@ impl ChromeView {
                         ];
                         let a_cm = Rc::clone(&a);
                         let d_cm = d.clone();
-                        SettingRow::new(lang.text("widget.prediction_market.chart.mode_label"))
-                            .mount_with(ctx, panel, |c, slot| {
-                                Select::new(mode_opts, Some(chart_mode_to_idx(cfg.chart_mode)))
-                                    .size(ControlSize::Xs)
-                                    .width(px(116.0))
-                                    .popup_side(PopupSide::Bottom)
-                                    .popup_align(PopupAlign::End)
-                                    .mount_with(c, slot, move |idx| {
-                                        push_action(
-                                            &a_cm,
-                                            &d_cm,
-                                            ViewAction::SelectChartMode(idx_to_chart_mode(idx)),
-                                        );
-                                    });
-                            });
+                        let (_, cm_h) =
+                            SettingRow::new(lang.text("widget.prediction_market.chart.mode_label"))
+                                .control_width(px(CHART_OPTIONS_SELECT_W_PX))
+                                .mount_with(ctx, panel, |c, slot| {
+                                    Select::new(mode_opts, Some(chart_mode_to_idx(cfg.chart_mode)))
+                                        .size(ControlSize::Xs)
+                                        .width(px(CHART_OPTIONS_SELECT_W_PX))
+                                        .popup_min_width(px(CHART_OPTIONS_SELECT_POPUP_MIN_W_PX))
+                                        .popup_side(PopupSide::Bottom)
+                                        .popup_align(PopupAlign::End)
+                                        .mount_with(c, slot, move |idx| {
+                                            push_action(
+                                                &a_cm,
+                                                &d_cm,
+                                                ViewAction::SelectChartMode(idx_to_chart_mode(idx)),
+                                            );
+                                        })
+                                });
+                        child_sel_build.borrow_mut().push(cm_h.clone());
+                        mode_sel_out = Some(cm_h);
                     }
 
                     Separator::horizontal().mount(ctx, panel);
 
-                    if supports_candles {
-                        mount_switch_row(
-                            ctx,
-                            panel,
-                            lang.text("widget.prediction_market.chart.candles"),
-                            cfg.show_candles,
-                            &a,
-                            &d,
-                            ViewAction::ToggleCandles,
-                        );
-                    }
-                    mount_switch_row(
+                    let candles_tip = candles_disabled_tip(lang, avail);
+                    candles_out = Some(mount_switch_row(
+                        ctx,
+                        panel,
+                        lang.text("widget.prediction_market.chart.candles"),
+                        cfg.show_candles,
+                        candles_tip,
+                        &a,
+                        &d,
+                        ViewAction::ToggleCandles,
+                    ));
+
+                    let volume_tip = volume_disabled_tip(lang, avail);
+                    volume_out = Some(mount_switch_row(
                         ctx,
                         panel,
                         lang.text("widget.prediction_market.chart.volume_bars"),
                         cfg.show_volume,
+                        volume_tip,
                         &a,
                         &d,
                         ViewAction::ToggleVolume,
-                    );
-                    mount_switch_row(
+                    ));
+
+                    let area_tip = area_disabled_tip(lang, avail);
+                    area_out = Some(mount_switch_row(
                         ctx,
                         panel,
                         lang.text("widget.prediction_market.area_fill"),
                         cfg.show_area,
+                        area_tip,
                         &a,
                         &d,
                         ViewAction::ToggleArea,
-                    );
-                    mount_switch_row(
+                    ));
+
+                    let trend_tip = trend_only_disabled_tip(lang, avail);
+                    midline_out = Some(mount_switch_row(
                         ctx,
                         panel,
                         lang.text("widget.prediction_market.midline_50"),
                         cfg.show_midline_50,
+                        trend_tip.clone(),
                         &a,
                         &d,
                         ViewAction::ToggleMidline50,
-                    );
-                    mount_switch_row(
+                    ));
+                    guides_out = Some(mount_switch_row(
                         ctx,
                         panel,
                         lang.text("widget.prediction_market.spread_guides"),
                         cfg.show_bid_ask_guides,
+                        trend_tip.clone(),
                         &a,
                         &d,
                         ViewAction::ToggleBidAskGuides,
-                    );
-                    mount_switch_row(
+                    ));
+                    dim_out = Some(mount_switch_row(
                         ctx,
                         panel,
                         lang.text("widget.prediction_market.chart.future_dimming"),
                         cfg.show_future_dimming,
+                        trend_tip.clone(),
                         &a,
                         &d,
                         ViewAction::ToggleFutureDimming,
-                    );
-                    if supports_vig {
-                        mount_switch_row(
-                            ctx,
-                            panel,
-                            lang.text("widget.prediction_market.quant.vig_normalize"),
-                            cfg.vig_normalized,
-                            &a,
-                            &d,
-                            ViewAction::ToggleVigNormalize,
-                        );
-                    }
-                    mount_switch_row(
+                    ));
+
+                    let vig_tip = vig_disabled_tip(lang, avail);
+                    vig_out = Some(mount_switch_row(
+                        ctx,
+                        panel,
+                        lang.text("widget.prediction_market.quant.vig_normalize"),
+                        cfg.vig_normalized,
+                        vig_tip,
+                        &a,
+                        &d,
+                        ViewAction::ToggleVigNormalize,
+                    ));
+
+                    ruler_out = Some(mount_switch_row(
                         ctx,
                         panel,
                         lang.text("widget.prediction_market.range_ruler"),
                         cfg.ruler_active,
+                        trend_tip,
                         &a,
                         &d,
                         ViewAction::ToggleRuler,
-                    );
+                    ));
 
                     Separator::horizontal().mount(ctx, panel);
                     let a_rz = Rc::clone(&a);
@@ -1204,12 +1330,120 @@ impl ChromeView {
                         .size(ControlSize::Xs)
                         .full_width(true)
                         .mount_with(ctx, panel, move || {
-                            push_action(&a_rz, &d_rz, ViewAction::ResetZoom);
+                            push_action(&a_rz, &d_rz, ViewAction::ResetZoom(None));
                         });
                 },
-                None,
+                Some(on_dismiss),
             );
-        self.options_popover = Some(handle);
+
+        self.options_popover = Some(ChartOptionsPopoverState {
+            handle,
+            scale_select: scale_sel_out.expect("scale select"),
+            unit_select: unit_sel_out.expect("unit select"),
+            curve_select: curve_sel_out.expect("curve select"),
+            chart_mode_select: mode_sel_out,
+            candles: candles_out.expect("candles switch"),
+            volume: volume_out.expect("volume switch"),
+            area: area_out.expect("area switch"),
+            midline: midline_out.expect("midline switch"),
+            spread_guides: guides_out.expect("spread guides switch"),
+            future_dimming: dim_out.expect("future dimming switch"),
+            vig: vig_out.expect("vig switch"),
+            ruler: ruler_out.expect("ruler switch"),
+            child_selects,
+            last_availability: avail,
+        });
+    }
+
+    pub fn sync_open_options_popover(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        config: &PredictionMarketTabConfig,
+        avail: ChartOptionsAvailability,
+    ) {
+        let Some(st) = &mut self.options_popover else {
+            return;
+        };
+        if !window.is_alive(st.handle.panel()) {
+            self.options_popover = None;
+            return;
+        }
+        st.scale_select
+            .set_selected(window, Some(scale_to_idx(config.chart_scale)), theme);
+        st.unit_select
+            .set_selected(window, Some(unit_to_idx(config.odds_unit)), theme);
+        st.curve_select
+            .set_selected(window, Some(curve_to_idx(config.curve_style)), theme);
+        if let Some(cm) = &mut st.chart_mode_select {
+            cm.set_selected(window, Some(chart_mode_to_idx(config.chart_mode)), theme);
+        }
+
+        let avail_changed = st.last_availability != avail;
+        st.last_availability = avail;
+
+        sync_switch_row(
+            window,
+            theme,
+            &mut st.candles,
+            config.show_candles,
+            avail_changed.then(|| candles_disabled_tip(lang, avail)),
+        );
+        sync_switch_row(
+            window,
+            theme,
+            &mut st.volume,
+            config.show_volume,
+            avail_changed.then(|| volume_disabled_tip(lang, avail)),
+        );
+        sync_switch_row(
+            window,
+            theme,
+            &mut st.area,
+            config.show_area,
+            avail_changed.then(|| area_disabled_tip(lang, avail)),
+        );
+        let trend_tip = avail_changed.then(|| trend_only_disabled_tip(lang, avail));
+        sync_switch_row(
+            window,
+            theme,
+            &mut st.midline,
+            config.show_midline_50,
+            trend_tip.clone(),
+        );
+        sync_switch_row(
+            window,
+            theme,
+            &mut st.spread_guides,
+            config.show_bid_ask_guides,
+            trend_tip.clone(),
+        );
+        sync_switch_row(
+            window,
+            theme,
+            &mut st.future_dimming,
+            config.show_future_dimming,
+            trend_tip.clone(),
+        );
+        sync_switch_row(
+            window,
+            theme,
+            &mut st.vig,
+            config.vig_normalized,
+            avail_changed.then(|| vig_disabled_tip(lang, avail)),
+        );
+        sync_switch_row(window, theme, &mut st.ruler, config.ruler_active, trend_tip);
+    }
+
+    pub fn on_options_popover_dismissed(&mut self, pid: PopupId) {
+        if self
+            .options_popover
+            .as_ref()
+            .is_some_and(|st| st.handle.id() == pid)
+        {
+            self.options_popover = None;
+        }
     }
 
     pub fn toggle_scanner_overflow_popover(
@@ -1219,11 +1453,13 @@ impl ChromeView {
         config: &PredictionMarketTabConfig,
         categories: &[PredictionCategory],
     ) {
-        if let Some(h) = self.scanner_overflow_popover.take()
-            && ui.window.is_alive(h.panel())
-        {
-            h.dismiss(ui.window);
-            return;
+        if let Some(st) = self.scanner_overflow_popover.take() {
+            close_select_list(ui.window, &st.child_selects);
+            let was_alive = ui.window.is_alive(st.handle.panel());
+            let _ = st.handle.dismiss(ui.window);
+            if was_alive {
+                return;
+            }
         }
         let Some(s) = &self.scanner else {
             return;
@@ -1233,10 +1469,21 @@ impl ChromeView {
         let d = self.dispatcher.clone();
         let filter = config.scanner.clone();
         let cats: Vec<PredictionCategory> = categories.to_vec();
+        let child_selects: Rc<RefCell<Vec<SelectHandle>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let child_sel_dis = Rc::clone(&child_selects);
+        let a_dis = Rc::clone(&self.actions);
+        let d_dis = self.dispatcher.clone();
+        let on_dismiss = Box::new(move |pid: PopupId, win: &mut Window| {
+            close_select_list(win, &child_sel_dis);
+            push_action(&a_dis, &d_dis, ViewAction::ScannerOverflowDismissed(pid));
+        });
+
+        let child_sel_build = Rc::clone(&child_selects);
         let handle = Popover::new()
             .side(PopupSide::Bottom)
             .align(PopupAlign::End)
-            .width(px(260.0))
+            .width(px(268.0))
             .a11y_label(lang.text("widget.prediction_market.chart.more_options"))
             .open_anchored(
                 ui,
@@ -1244,24 +1491,27 @@ impl ChromeView {
                 move |ctx, panel| {
                     let a_vn = Rc::clone(&a);
                     let d_vn = d.clone();
-                    SettingRow::new(lang.text("widget.prediction_market.scanner.all_venues"))
-                        .mount_with(ctx, panel, |c, slot| {
-                            Select::new(
-                                build_venue_options(lang),
-                                Some(venue_filter_to_idx(filter.venue_filter)),
-                            )
-                            .size(ControlSize::Xs)
-                            .width(px(124.0))
-                            .popup_side(PopupSide::Bottom)
-                            .popup_align(PopupAlign::End)
-                            .mount_with(c, slot, move |idx| {
-                                push_action(
-                                    &a_vn,
-                                    &d_vn,
-                                    ViewAction::ScannerSelectVenue(idx_to_venue_filter(idx)),
-                                );
+                    let (_, vn_h) =
+                        SettingRow::new(lang.text("widget.prediction_market.scanner.all_venues"))
+                            .mount_with(ctx, panel, |c, slot| {
+                                Select::new(
+                                    build_venue_options(lang),
+                                    Some(venue_filter_to_idx(filter.venue_filter)),
+                                )
+                                .size(ControlSize::Xs)
+                                .width(px(136.0))
+                                .popup_min_width(px(140.0))
+                                .popup_side(PopupSide::Bottom)
+                                .popup_align(PopupAlign::End)
+                                .mount_with(c, slot, move |idx| {
+                                    push_action(
+                                        &a_vn,
+                                        &d_vn,
+                                        ViewAction::ScannerSelectVenue(idx_to_venue_filter(idx)),
+                                    );
+                                })
                             });
-                        });
+                    child_sel_build.borrow_mut().push(vn_h);
 
                     let mut cat_keys = Vec::with_capacity(cats.len() + 1);
                     let mut cat_opts = Vec::with_capacity(cats.len() + 1);
@@ -1281,30 +1531,33 @@ impl ChromeView {
                         .unwrap_or(0);
                     let a_ct = Rc::clone(&a);
                     let d_ct = d.clone();
-                    SettingRow::new(lang.text("widget.prediction_market.scanner.all_categories"))
-                        .mount_with(ctx, panel, |c, slot| {
-                            Select::new(cat_opts, Some(cat_sel))
-                                .size(ControlSize::Xs)
-                                .width(px(124.0))
-                                .popup_side(PopupSide::Bottom)
-                                .popup_align(PopupAlign::End)
-                                .mount_with(c, slot, move |idx| {
-                                    let key = cat_keys.get(idx).cloned().flatten();
-                                    push_action(
-                                        &a_ct,
-                                        &d_ct,
-                                        ViewAction::ScannerSelectCategory(key),
-                                    );
-                                });
-                        });
+                    let (_, ct_h) = SettingRow::new(
+                        lang.text("widget.prediction_market.scanner.all_categories"),
+                    )
+                    .mount_with(ctx, panel, |c, slot| {
+                        Select::new(cat_opts, Some(cat_sel))
+                            .size(ControlSize::Xs)
+                            .width(px(136.0))
+                            .popup_side(PopupSide::Bottom)
+                            .popup_align(PopupAlign::End)
+                            .mount_with(c, slot, move |idx| {
+                                let key = cat_keys.get(idx).cloned().flatten();
+                                push_action(&a_ct, &d_ct, ViewAction::ScannerSelectCategory(key));
+                            })
+                    });
+                    child_sel_build.borrow_mut().push(ct_h);
 
                     let a_so = Rc::clone(&a);
                     let d_so = d.clone();
-                    SettingRow::new(lang.text("widget.prediction_market.scanner.sort_label"))
-                        .mount_with(ctx, panel, |c, slot| {
-                            Select::new(build_sort_options(lang), Some(sort_to_idx(filter.sort)))
+                    let (_, so_h) =
+                        SettingRow::new(lang.text("widget.prediction_market.scanner.sort_label"))
+                            .mount_with(ctx, panel, |c, slot| {
+                                Select::new(
+                                    build_sort_options(lang),
+                                    Some(sort_to_idx(filter.sort)),
+                                )
                                 .size(ControlSize::Xs)
-                                .width(px(124.0))
+                                .width(px(136.0))
                                 .popup_side(PopupSide::Bottom)
                                 .popup_align(PopupAlign::End)
                                 .mount_with(c, slot, move |idx| {
@@ -1313,20 +1566,36 @@ impl ChromeView {
                                         &d_so,
                                         ViewAction::ScannerSelectSort(idx_to_sort(idx)),
                                     );
-                                });
-                        });
+                                })
+                            });
+                    child_sel_build.borrow_mut().push(so_h);
                 },
-                None,
+                Some(on_dismiss),
             );
-        self.scanner_overflow_popover = Some(handle);
+        self.scanner_overflow_popover = Some(ScannerOverflowPopoverState {
+            handle,
+            child_selects,
+        });
+    }
+
+    pub fn on_scanner_overflow_dismissed(&mut self, pid: PopupId) {
+        if self
+            .scanner_overflow_popover
+            .as_ref()
+            .is_some_and(|st| st.handle.id() == pid)
+        {
+            self.scanner_overflow_popover = None;
+        }
     }
 
     pub fn close_popovers(&mut self, window: &mut Window) {
-        if let Some(h) = self.options_popover.take() {
-            h.dismiss(window);
+        if let Some(st) = self.options_popover.take() {
+            close_select_list(window, &st.child_selects);
+            let _ = st.handle.dismiss(window);
         }
-        if let Some(h) = self.scanner_overflow_popover.take() {
-            h.dismiss(window);
+        if let Some(st) = self.scanner_overflow_popover.take() {
+            close_select_list(window, &st.child_selects);
+            let _ = st.handle.dismiss(window);
         }
     }
 
@@ -1340,6 +1609,10 @@ impl ChromeView {
         self.close_popovers(window);
 
         let tr_tip = lang.text("widget.prediction_market.ai_translate");
+        let eff_dock = effective_subpanel_dock(
+            BreakpointTier::from_width(self.last_width),
+            config.subpanel_dock,
+        );
 
         if let Some(s) = &mut self.scanner {
             s.last_cat_sig.clear();
@@ -1348,8 +1621,13 @@ impl ChromeView {
             s.scanner_translate_btn.sync_theme(window, theme);
             s.scanner_refresh_btn.sync_theme(window, theme);
 
-            let back_lbl = lang.text("widget.prediction_market.scanner.open_monitor");
+            let back_lbl = lang.text("widget.prediction_market.scanner.back_to_event");
             s.scanner_back_btn.set_label(window, back_lbl.clone());
+            s.scanner_back_btn.set_inline_label(
+                window,
+                s.last_back_lbl_shown.then_some(back_lbl.clone()),
+                theme,
+            );
             window.set_tooltip(s.scanner_back_btn.root(), Some(back_lbl));
 
             let ov_tip = lang.text("widget.prediction_market.chart.more_options");
@@ -1385,34 +1663,31 @@ impl ChromeView {
         if let Some(m) = &mut self.monitor {
             m.last_group_sig.clear();
             m.last_oracle_sig = None;
+            m.last_badge_sig = None;
             m.monitor_scanner_btn.sync_theme(window, theme);
-            m.monitor_drill_btn.sync_theme(window, theme);
             m.chart_options_btn.sync_theme(window, theme);
             m.monitor_translate_btn.sync_theme(window, theme);
-            m.dock_btn.sync_theme(window, theme);
             m.subpanel_toggle_btn.sync_theme(window, theme);
             m.summary_ext_btn.sync_theme(window, theme);
-            m.summary_rules_btn.sync_theme(window, theme);
 
             m.monitor_translate_btn.set_label(window, tr_tip.clone());
             window.set_tooltip(m.monitor_translate_btn.root(), Some(tr_tip));
 
             let sc_lbl = lang.text("widget.prediction_market.scanner.back_to_scanner");
             m.monitor_scanner_btn.set_label(window, sc_lbl.clone());
+            m.monitor_scanner_btn.set_inline_label(
+                window,
+                m.last_scanner_lbl_shown.then_some(sc_lbl.clone()),
+                theme,
+            );
             window.set_tooltip(m.monitor_scanner_btn.root(), Some(sc_lbl));
-
-            let drill_lbl = lang.text("widget.prediction_market.back_to_compare");
-            m.monitor_drill_btn.set_label(window, drill_lbl.clone());
-            window.set_tooltip(m.monitor_drill_btn.root(), Some(drill_lbl));
 
             let opt_tip = lang.text("widget.prediction_market.chart_options");
             m.chart_options_btn.set_label(window, opt_tip.clone());
             window.set_tooltip(m.chart_options_btn.root(), Some(opt_tip));
 
-            let dock_tip = dock_tooltip(lang, config.subpanel_dock);
-            m.dock_btn.set_label(window, dock_tip.clone());
-            window.set_tooltip(m.dock_btn.root(), Some(dock_tip));
-
+            m.subpanel_toggle_btn
+                .set_icon(window, subpanel_toggle_icon(eff_dock), theme);
             let sp_tip = subpanel_toggle_tooltip(lang, config.subpanel_open);
             m.subpanel_toggle_btn.set_label(window, sp_tip.clone());
             window.set_tooltip(m.subpanel_toggle_btn.root(), Some(sp_tip));
@@ -1421,9 +1696,14 @@ impl ChromeView {
             m.summary_ext_btn.set_label(window, ext_tip.clone());
             window.set_tooltip(m.summary_ext_btn.root(), Some(ext_tip));
 
-            let rules_tip = lang.text("widget.prediction_market.rules_button");
-            m.summary_rules_btn.set_label(window, rules_tip.clone());
-            window.set_tooltip(m.summary_rules_btn.root(), Some(rules_tip));
+            window.set_tooltip(
+                m.summary_kpis[6].slot,
+                Some(lang.text("widget.prediction_market.overround_tooltip")),
+            );
+            window.set_tooltip(
+                m.summary_kpis[7].slot,
+                Some(lang.text("widget.prediction_market.quant.implied_apy_tooltip")),
+            );
 
             let range_labels: Vec<SmolStr> = PredictionRange::ALL
                 .iter()
@@ -1457,14 +1737,10 @@ impl ChromeView {
             }
 
             m.summary_title.invalidate_style();
-            m.summary_prob.invalidate_style();
-            m.summary_change.invalidate_style();
-            m.summary_vol.invalidate_style();
-            m.summary_liq.invalidate_style();
-            m.summary_countdown.invalidate_style();
-            m.summary_oi.invalidate_style();
-            m.summary_overround.invalidate_style();
-            m.summary_apy.invalidate_style();
+            for slot in &mut m.summary_kpis {
+                slot.label.invalidate_style();
+                slot.value.invalidate_style();
+            }
         }
     }
 
@@ -1477,6 +1753,13 @@ impl ChromeView {
             let _ = window
                 .set_layout_style(m.oracle_banner_slot, LayoutStyle::default().display_none());
         }
+    }
+}
+
+fn close_select_list(window: &mut Window, selects: &Rc<RefCell<Vec<SelectHandle>>>) {
+    let handles: Vec<SelectHandle> = selects.borrow().clone();
+    for mut h in handles {
+        let _ = h.close(window);
     }
 }
 
@@ -1521,12 +1804,13 @@ fn mount_scanner_chrome(
         LayoutStyle::default().display_none(),
         VisualStyle::default(),
     );
-    let back_lbl = lang.text("widget.prediction_market.scanner.open_monitor");
+    let back_lbl = lang.text("widget.prediction_market.scanner.back_to_event");
     let a_bk = Rc::clone(actions);
     let d_bk = dispatcher.clone();
-    let scanner_back_btn = Button::icon(IconName::ArrowLeft, back_lbl.clone())
+    let scanner_back_btn = Button::icon(IconName::ArrowUUpLeft, back_lbl.clone())
         .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
+        .inline_label(Some(back_lbl.clone()))
         .tooltip(back_lbl)
         .mount_with(ui, scanner_back_slot, move || {
             push_action(&a_bk, &d_bk, ViewAction::ReturnToMonitor);
@@ -1544,7 +1828,7 @@ fn mount_scanner_chrome(
     let scanner_venue_select = Select::new(venue_opts, Some(venue_sel))
         .size(ControlSize::Xs)
         .fit_content(true)
-        .popup_min_width(px(124.0))
+        .popup_min_width(px(140.0))
         .popup_side(PopupSide::Bottom)
         .popup_align(PopupAlign::Start)
         .mount_with(ui, scanner_venue_slot, move |idx| {
@@ -1677,6 +1961,7 @@ fn mount_scanner_chrome(
         scanner_translate_btn,
         scanner_refresh_btn,
         last_cat_sig: Vec::new(),
+        last_back_lbl_shown: true,
     }
 }
 
@@ -1690,8 +1975,8 @@ fn mount_monitor_chrome(
     dispatcher: &Dispatcher,
 ) -> MonitorChrome {
     let theme = ui.theme.clone();
-    let p = theme.palette;
     let sp = theme.spacing;
+    let ch = theme.chrome;
 
     let monitor_bar = ui.mount_box(
         toolbar_row,
@@ -1731,29 +2016,6 @@ fn mount_monitor_chrome(
         .mount_with(ui, monitor_left, move || {
             push_action(&a_sc, &d_sc, ViewAction::SwitchToScanner);
         });
-
-    let monitor_drill_slot = ui.mount_box(
-        monitor_left,
-        LayoutStyle::default().display_none(),
-        VisualStyle::default(),
-    );
-    let drill_lbl = lang.text("widget.prediction_market.back_to_compare");
-    let a_dr = Rc::clone(actions);
-    let d_dr = dispatcher.clone();
-    let monitor_drill_btn = Button::icon(IconName::ArrowLeft, drill_lbl.clone())
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Xs)
-        .tooltip(drill_lbl)
-        .mount_with(ui, monitor_drill_slot, move || {
-            push_action(&a_dr, &d_dr, ViewAction::ExitDrilldown);
-        });
-
-    let monitor_group_slot = ui.mount_box(
-        monitor_left,
-        LayoutStyle::default().display_none(),
-        VisualStyle::default(),
-    );
-    let monitor_group_keys: Rc<RefCell<Vec<Option<SmolStr>>>> = Rc::new(RefCell::new(vec![None]));
 
     let range_seg_slot = ui.mount_box(
         monitor_left,
@@ -1801,6 +2063,13 @@ fn mount_monitor_chrome(
         VisualStyle::default(),
     );
 
+    let monitor_group_slot = ui.mount_box(
+        monitor_left,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    let monitor_group_keys: Rc<RefCell<Vec<Option<SmolStr>>>> = Rc::new(RefCell::new(vec![None]));
+
     let opt_tip = lang.text("widget.prediction_market.chart_options");
     let a_opt = Rc::clone(actions);
     let d_opt = dispatcher.clone();
@@ -1824,22 +2093,6 @@ fn mount_monitor_chrome(
             push_action(&a_tr2, &d_tr2, ViewAction::ToggleAiTranslate);
         });
 
-    let dock_slot = ui.mount_box(
-        monitor_right,
-        LayoutStyle::default().row().align_center().flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-    let dock_tip = dock_tooltip(lang, config.subpanel_dock);
-    let a_dk = Rc::clone(actions);
-    let d_dk = dispatcher.clone();
-    let dock_btn = Button::icon(dock_icon(config.subpanel_dock), dock_tip.clone())
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Xs)
-        .tooltip(dock_tip)
-        .mount_with(ui, dock_slot, move || {
-            push_action(&a_dk, &d_dk, ViewAction::ToggleSubPanelDock);
-        });
-
     let subpanel_toggle_slot = ui.mount_box(
         monitor_right,
         LayoutStyle::default().row().align_center().flex_shrink(0.0),
@@ -1848,18 +2101,19 @@ fn mount_monitor_chrome(
     let sp_tip = subpanel_toggle_tooltip(lang, config.subpanel_open);
     let a_sp = Rc::clone(actions);
     let d_sp = dispatcher.clone();
-    let subpanel_toggle_btn = Button::icon(IconName::SquareSplitHorizontal, sp_tip.clone())
-        .tone(ButtonTone::Default)
-        .size(ControlSize::Xs)
-        .active(config.subpanel_open)
-        .tooltip(sp_tip)
-        .mount_with(ui, subpanel_toggle_slot, move || {
-            push_action(&a_sp, &d_sp, ViewAction::ToggleSubPanelOpen);
-        });
+    let subpanel_toggle_btn =
+        Button::icon(subpanel_toggle_icon(config.subpanel_dock), sp_tip.clone())
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .active(config.subpanel_open)
+            .tooltip(sp_tip)
+            .mount_with(ui, subpanel_toggle_slot, move || {
+                push_action(&a_sp, &d_sp, ViewAction::ToggleSubPanelOpen);
+            });
 
     let summary_root = ui.mount_box(
         monitor_header_slot,
-        summary_root_layout(config.mode == WidgetMode::Monitor),
+        summary_root_layout(config.mode == WidgetMode::Monitor, ch.pane_toolbar.0),
         VisualStyle::default(),
     );
     let summary_row = ui.mount_box(
@@ -1867,9 +2121,9 @@ fn mount_monitor_chrome(
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .height(px(SUMMARY_STRIP_H_PX))
+            .height(ch.pane_toolbar)
             .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+            .padding(LogicalEdges::xy(sp.xs, px(0.0)))
             .align_center()
             .justify_between()
             .gap(sp.sm, px(0.0))
@@ -1890,7 +2144,8 @@ fn mount_monitor_chrome(
             .overflow_hidden(),
         VisualStyle::default(),
     );
-    let summary_badge = Badge::new(lang.text("widget.prediction_market.oracle.active"))
+    let init_badge_lbl = lang.text("widget.prediction_market.oracle.active");
+    let summary_badge = Badge::new(init_badge_lbl.clone())
         .tone(BadgeTone::Success)
         .mount(ui, sum_left);
     let title_ts = summary_title_ts(&theme);
@@ -1911,39 +2166,37 @@ fn mount_monitor_chrome(
             .row()
             .flex_shrink(0.0)
             .align_center()
-            .gap(sp.xs, px(0.0)),
+            .gap(sp.sm, px(0.0)),
         VisualStyle::default(),
     );
 
-    let prob_ts = summary_prob_ts(&theme);
-    let sum_prob_n = ui.mount_text_styled(
+    let sum_kpis = ui.mount_box(
         sum_right,
-        SmolStr::new_static("--"),
-        prob_ts.clone(),
-        LayoutStyle::default().width(px(52.0)).flex_shrink(0.0),
+        LayoutStyle::default()
+            .row()
+            .flex_shrink(0.0)
+            .align_center()
+            .gap(sp.md, px(0.0)),
+        VisualStyle::default(),
     );
+
+    let summary_kpis: [SummaryKpiSlot; SUMMARY_KPI_COUNT] =
+        std::array::from_fn(|i| mount_summary_kpi_slot(ui, sum_kpis, &theme, i == 0));
+
+    ui.window.set_tooltip(
+        summary_kpis[6].slot,
+        Some(lang.text("widget.prediction_market.overround_tooltip")),
+    );
+    ui.window.set_tooltip(
+        summary_kpis[7].slot,
+        Some(lang.text("widget.prediction_market.quant.implied_apy_tooltip")),
+    );
+
     let summary_wide_slot = ui.mount_box(
-        sum_right,
+        summary_kpis[0].slot,
         LayoutStyle::default().display_none(),
         VisualStyle::default(),
     );
-
-    let chg_ts = summary_kpi_ts(&theme, p.text_secondary);
-    let sum_chg_n = ui.mount_text_styled(
-        sum_right,
-        SmolStr::new_static("--"),
-        chg_ts.clone(),
-        LayoutStyle::default().width(px(54.0)).flex_shrink(0.0),
-    );
-
-    let (summary_vol_slot, summary_vol) = mount_kpi_slot(ui, sum_right, px(76.0), &theme);
-    let (summary_liq_slot, summary_liq) = mount_kpi_slot(ui, sum_right, px(72.0), &theme);
-    let (summary_countdown_slot, summary_countdown) =
-        mount_kpi_slot(ui, sum_right, px(64.0), &theme);
-    let (summary_oi_slot, summary_oi) = mount_kpi_slot(ui, sum_right, px(68.0), &theme);
-    let (summary_overround_slot, summary_overround) =
-        mount_kpi_slot(ui, sum_right, px(132.0), &theme);
-    let (summary_apy_slot, summary_apy) = mount_kpi_slot(ui, sum_right, px(66.0), &theme);
 
     let summary_ext_slot = ui.mount_box(
         sum_right,
@@ -1961,17 +2214,6 @@ fn mount_monitor_chrome(
             push_action(&a_ext, &d_ext, ViewAction::OpenExternalUrl);
         });
 
-    let rules_tip = lang.text("widget.prediction_market.rules_button");
-    let a_rl = Rc::clone(actions);
-    let d_rl = dispatcher.clone();
-    let summary_rules_btn = Button::icon(IconName::Article, rules_tip.clone())
-        .tone(ButtonTone::Ghost)
-        .size(ControlSize::Xs)
-        .tooltip(rules_tip)
-        .mount_with(ui, sum_right, move || {
-            push_action(&a_rl, &d_rl, ViewAction::OpenRulesTab);
-        });
-
     let oracle_banner_slot = ui.mount_box(
         monitor_header_slot,
         LayoutStyle::default().display_none(),
@@ -1981,66 +2223,181 @@ fn mount_monitor_chrome(
     MonitorChrome {
         monitor_bar,
         monitor_scanner_btn,
-        monitor_drill_slot,
-        monitor_drill_btn,
-        monitor_group_slot,
-        monitor_group_select: None,
-        monitor_group_keys,
         range_seg_slot,
         range_seg,
         range_select_slot,
         range_select,
         chart_mode_slot,
         chart_mode_seg: None,
+        monitor_group_slot,
+        monitor_group_select: None,
+        monitor_group_keys,
         chart_options_btn,
         monitor_translate_btn,
-        dock_slot,
-        dock_btn,
         subpanel_toggle_slot,
         subpanel_toggle_btn,
         summary_root,
         summary_badge,
+        last_badge_sig: Some((init_badge_lbl, BadgeTone::Success)),
         summary_title: FixedBoxText::new(sum_title_n, SmolStr::new_static(""), &title_ts),
-        summary_prob: FixedBoxText::new(sum_prob_n, SmolStr::new_static("--"), &prob_ts),
+        summary_kpis,
         summary_wide_slot,
         summary_wide_badge: None,
         summary_wide_shown: false,
-        summary_change: FixedBoxText::new(sum_chg_n, SmolStr::new_static("--"), &chg_ts),
-        summary_vol_slot,
-        summary_vol,
-        summary_liq_slot,
-        summary_liq,
-        summary_countdown_slot,
-        summary_countdown,
-        summary_oi_slot,
-        summary_oi,
-        summary_overround_slot,
-        summary_overround,
-        summary_apy_slot,
-        summary_apy,
         summary_ext_slot,
         summary_ext_btn,
-        summary_rules_btn,
         oracle_banner_slot,
         oracle_banner: None,
         oracle_banner_visible: false,
         last_oracle_sig: None,
         last_group_sig: Vec::new(),
-        last_drill_shown: false,
         last_group_shown: false,
         last_use_range_seg: true,
         last_chart_mode_shown: false,
-        last_dock_shown: true,
         last_sub_toggle_shown: true,
         last_scanner_lbl_shown: true,
-        last_vol_shown: false,
-        last_liq_shown: false,
-        last_cd_shown: false,
-        last_oi_shown: false,
-        last_ov_shown: false,
-        last_apy_shown: false,
         last_ext_shown: false,
     }
+}
+
+fn mount_summary_kpi_slot(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    theme: &Theme,
+    bold_val: bool,
+) -> SummaryKpiSlot {
+    let slot = ui.mount_box(
+        parent,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    let lbl_ts = summary_kpi_lbl_ts(theme);
+    let lbl_n = ui.mount_text_styled(
+        slot,
+        SmolStr::new_static(""),
+        lbl_ts.clone(),
+        LayoutStyle::default().flex_shrink(0.0),
+    );
+    let val_ts = summary_kpi_val_ts(theme, theme.palette.text_primary, bold_val);
+    let val_n = ui.mount_text_styled(
+        slot,
+        SmolStr::new_static(""),
+        val_ts.clone(),
+        LayoutStyle::default().flex_shrink(0.0),
+    );
+    SummaryKpiSlot {
+        slot,
+        label: IntrinsicText::new(lbl_n, SmolStr::new_static(""), &lbl_ts),
+        value: IntrinsicText::new(val_n, SmolStr::new_static(""), &val_ts),
+        shown: false,
+    }
+}
+
+fn mount_switch_row(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    label: SmolStr,
+    initial: bool,
+    disabled_tip: Option<SmolStr>,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+    action: ViewAction,
+) -> (NodeId, SwitchHandle) {
+    let disabled = disabled_tip.is_some();
+    let a = Rc::clone(actions);
+    let d = dispatcher.clone();
+    let (row, sw) = SettingRow::new(label).mount_with(ctx, parent, |c, slot| {
+        Switch::new(initial)
+            .size(ControlSize::Xs)
+            .disabled(disabled)
+            .mount_with(c, slot, move || {
+                push_action(&a, &d, action.clone());
+            })
+    });
+    ctx.window.set_tooltip(row, disabled_tip.clone());
+    ctx.window.set_tooltip(sw.root(), disabled_tip);
+    (row, sw)
+}
+
+fn sync_switch_row(
+    window: &mut Window,
+    theme: &Theme,
+    pair: &mut (NodeId, SwitchHandle),
+    checked: bool,
+    disabled_tip_update: Option<Option<SmolStr>>,
+) {
+    let _ = pair.1.set_checked(window, checked, theme);
+    if let Some(tip) = disabled_tip_update {
+        let disabled = tip.is_some();
+        let _ = pair.1.set_disabled(window, disabled, theme);
+        window.set_tooltip(pair.0, tip.clone());
+        window.set_tooltip(pair.1.root(), tip);
+    }
+}
+
+fn trend_only_disabled_tip(
+    lang: &LanguageState,
+    avail: ChartOptionsAvailability,
+) -> Option<SmolStr> {
+    if !avail.trend_active {
+        Some(lang.text("widget.prediction_market.chart.trend_only_disabled_tooltip"))
+    } else {
+        None
+    }
+}
+
+fn candles_disabled_tip(lang: &LanguageState, avail: ChartOptionsAvailability) -> Option<SmolStr> {
+    if !avail.trend_active {
+        Some(lang.text("widget.prediction_market.chart.trend_only_disabled_tooltip"))
+    } else if !avail.has_candles {
+        Some(lang.text("widget.prediction_market.chart.candles_disabled_tooltip"))
+    } else {
+        None
+    }
+}
+
+fn volume_disabled_tip(lang: &LanguageState, avail: ChartOptionsAvailability) -> Option<SmolStr> {
+    if !avail.trend_active {
+        Some(lang.text("widget.prediction_market.chart.trend_only_disabled_tooltip"))
+    } else if !avail.has_volume {
+        Some(lang.text("widget.prediction_market.chart.volume_disabled_tooltip"))
+    } else {
+        None
+    }
+}
+
+fn area_disabled_tip(lang: &LanguageState, avail: ChartOptionsAvailability) -> Option<SmolStr> {
+    if !avail.trend_active {
+        Some(lang.text("widget.prediction_market.chart.trend_only_disabled_tooltip"))
+    } else if !avail.is_single_series {
+        Some(lang.text("widget.prediction_market.chart.area_disabled_tooltip"))
+    } else {
+        None
+    }
+}
+
+fn vig_disabled_tip(lang: &LanguageState, avail: ChartOptionsAvailability) -> Option<SmolStr> {
+    if !avail.supports_vig {
+        Some(lang.text("widget.prediction_market.chart.vig_disabled_tooltip"))
+    } else {
+        None
+    }
+}
+
+fn est_sans_11_w(s: &str) -> f32 {
+    let mut sum = 0.0f32;
+    for ch in s.chars() {
+        sum += if ch.is_ascii() { 7.0 } else { 12.0 };
+    }
+    sum
+}
+
+fn est_mono_11_w(s: &str) -> f32 {
+    let mut sum = 0.0f32;
+    for ch in s.chars() {
+        sum += if ch.is_ascii() { 7.2 } else { 12.0 };
+    }
+    sum
 }
 
 fn monitor_header_slot_layout(shown: bool) -> LayoutStyle {
@@ -2049,53 +2406,6 @@ fn monitor_header_slot_layout(shown: bool) -> LayoutStyle {
         .width_percent(1.0)
         .flex_shrink(0.0);
     if shown { base } else { base.display_none() }
-}
-
-fn mount_switch_row(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    label: SmolStr,
-    initial: bool,
-    actions: &ActionSink,
-    dispatcher: &Dispatcher,
-    make_action: fn(bool) -> ViewAction,
-) {
-    let state = Rc::new(std::cell::Cell::new(initial));
-    let a = Rc::clone(actions);
-    let d = dispatcher.clone();
-    SettingRow::new(label).mount_with(ctx, parent, |c, slot| {
-        Switch::new(initial)
-            .size(ControlSize::Xs)
-            .mount_with(c, slot, move || {
-                let next = !state.get();
-                state.set(next);
-                push_action(&a, &d, make_action(next));
-            });
-    });
-}
-
-fn mount_kpi_slot(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    width: ui::math::LogicalPx,
-    theme: &Theme,
-) -> (NodeId, FixedBoxText) {
-    let slot = ui.mount_box(
-        parent,
-        LayoutStyle::default().display_none(),
-        VisualStyle::default(),
-    );
-    let ts = summary_kpi_ts(theme, theme.palette.text_muted);
-    let n = ui.mount_text_styled(
-        slot,
-        SmolStr::new_static(""),
-        ts.clone(),
-        LayoutStyle::default()
-            .width(width)
-            .flex_shrink(0.0)
-            .overflow_hidden(),
-    );
-    (slot, FixedBoxText::new(n, SmolStr::new_static(""), &ts))
 }
 
 fn collect_groups(detail: Option<&PredictionEventDetail>) -> Vec<(SmolStr, SmolStr)> {
@@ -2126,10 +2436,10 @@ fn build_venue_options(lang: &LanguageState) -> Vec<SelectOption> {
         lang.text("widget.prediction_market.scanner.all_venues"),
     ));
     for v in PREDICTION_VENUES {
-        out.push(SelectOption::new(
-            v.as_str(),
-            lang.text(v.display_name_key()),
-        ));
+        out.push(
+            SelectOption::new(v.as_str(), lang.text(v.display_name_key()))
+                .icon(venue_brand_icon(v)),
+        );
     }
     out
 }
@@ -2315,17 +2625,10 @@ const fn idx_to_curve(idx: usize) -> CurveStyle {
     }
 }
 
-const fn dock_icon(dock: SubPanelDock) -> IconName {
-    match dock {
-        SubPanelDock::Right => IconName::RowsPlusBottom,
-        SubPanelDock::Bottom => IconName::ColumnsPlusRight,
-    }
-}
-
-fn dock_tooltip(lang: &LanguageState, dock: SubPanelDock) -> SmolStr {
-    match dock {
-        SubPanelDock::Right => lang.text("widget.prediction_market.dock_bottom"),
-        SubPanelDock::Bottom => lang.text("widget.prediction_market.dock_right"),
+const fn subpanel_toggle_icon(eff_dock: SubPanelDock) -> IconName {
+    match eff_dock {
+        SubPanelDock::Right => IconName::SquareHalfFill,
+        SubPanelDock::Bottom => IconName::SquareHalfBottomFill,
     }
 }
 
@@ -2349,11 +2652,11 @@ fn toolbar_mode_layout(shown: bool) -> LayoutStyle {
     if shown { base } else { base.display_none() }
 }
 
-fn summary_root_layout(shown: bool) -> LayoutStyle {
+fn summary_root_layout(shown: bool, bar_h: f32) -> LayoutStyle {
     let base = LayoutStyle::default()
         .column()
         .width_percent(1.0)
-        .height(px(SUMMARY_STRIP_H_PX + 1.0))
+        .height(px(bar_h + 1.0))
         .flex_shrink(0.0)
         .overflow_hidden();
     if shown { base } else { base.display_none() }
@@ -2361,6 +2664,26 @@ fn summary_root_layout(shown: bool) -> LayoutStyle {
 
 fn inline_slot_layout(shown: bool) -> LayoutStyle {
     let base = LayoutStyle::default().row().align_center().flex_shrink(0.0);
+    if shown { base } else { base.display_none() }
+}
+
+fn monitor_group_slot_layout(shown: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .row()
+        .align_center()
+        .flex_grow(1.0)
+        .flex_shrink(1.0)
+        .min_width(px(0.0))
+        .overflow_hidden();
+    if shown { base } else { base.display_none() }
+}
+
+fn summary_kpi_slot_layout(shown: bool, gap_x: ui::math::LogicalPx) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .row()
+        .align_center()
+        .gap(gap_x, px(0.0))
+        .flex_shrink(0.0);
     if shown { base } else { base.display_none() }
 }
 
@@ -2373,19 +2696,20 @@ fn summary_title_ts(theme: &Theme) -> TextStyle {
     ts
 }
 
-fn summary_prob_ts(theme: &Theme) -> TextStyle {
-    let mut ts = theme
-        .text_style(TextRole::Numeric, theme.palette.text_primary)
-        .with_weight(600);
-    ts.align = TextAlign::End;
+fn summary_kpi_lbl_ts(theme: &Theme) -> TextStyle {
+    let mut ts = theme.text_style(TextRole::Meta, theme.palette.text_muted);
+    ts.align = TextAlign::Start;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
 }
 
-fn summary_kpi_ts(theme: &Theme, color: ui::color::Color) -> TextStyle {
+fn summary_kpi_val_ts(theme: &Theme, color: Color, bold: bool) -> TextStyle {
     let mut ts = theme.text_style(TextRole::NumericCompact, color);
-    ts.align = TextAlign::End;
+    if bold {
+        ts.font_weight = 600;
+    }
+    ts.align = TextAlign::Start;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts

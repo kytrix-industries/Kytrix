@@ -876,7 +876,11 @@ impl BookView {
             return None;
         }
         let rect = window.node_screen_rect(pool.slot);
-        if rect.size.width.0 <= 1.0 || rect.size.height.0 <= 1.0 {
+        if !(rect.size.width.0.is_finite()
+            && rect.size.width.0 > 1.0
+            && rect.size.height.0.is_finite()
+            && rect.size.height.0 > 1.0)
+        {
             self.hide_hover(window, theme);
             return None;
         }
@@ -941,6 +945,7 @@ impl BookView {
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
+        let _ = self.grouping_select.close(window);
         self.hover_card.handle.unmount(window);
     }
 }

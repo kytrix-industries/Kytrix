@@ -470,7 +470,7 @@ impl DepthView {
         self.last_plot_h = ph;
         self.last_unit = unit;
 
-        if book.is_empty || !(pw > 4.0 && ph > 4.0) {
+        if book.is_empty || !(pw.is_finite() && pw > 4.0 && ph.is_finite() && ph > 4.0) {
             window.set_chart(self.chart_node, ChartContent::default());
             self.set_empty_visible(window, true);
             self.hide_ticks(window);
@@ -503,7 +503,8 @@ impl DepthView {
             if (max_px - min_px).abs() < 0.01 {
                 let mid = 0.5 * (min_px + max_px);
                 self.min_px = clamp_f64(mid - 0.05, 0.0, 1.0);
-                self.max_px = clamp_f64(mid + 0.05, self.min_px + 0.01, 1.0);
+                let hi_lo = (self.min_px + 0.01).min(1.0);
+                self.max_px = clamp_f64(mid + 0.05, hi_lo, 1.0);
             } else {
                 self.min_px = min_px;
                 self.max_px = max_px;
@@ -575,7 +576,10 @@ impl DepthView {
     ) {
         if self.empty_visible
             || book.is_empty
-            || !(self.last_plot_w > 4.0 && self.last_plot_h > 4.0)
+            || !(self.last_plot_w.is_finite()
+                && self.last_plot_w > 4.0
+                && self.last_plot_h.is_finite()
+                && self.last_plot_h > 4.0)
         {
             self.clear_hover(window);
             return;

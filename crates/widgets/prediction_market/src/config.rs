@@ -94,28 +94,98 @@ impl ChartMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
-pub enum SubPanelTab {
+pub enum PrimarySubpanelTab {
     #[default]
     #[serde(rename = "outcomes")]
     Outcomes = 0,
+    #[serde(rename = "rules")]
+    Rules = 1,
+}
+
+impl PrimarySubpanelTab {
+    pub const ALL: [Self; 2] = [Self::Outcomes, Self::Rules];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Rules,
+            _ => Self::Outcomes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum DetailTab {
+    #[default]
+    #[serde(rename = "yes_no_chart")]
+    YesNoChart = 0,
     #[serde(rename = "book")]
     Book = 1,
     #[serde(rename = "depth")]
     Depth = 2,
     #[serde(rename = "trades")]
     Trades = 3,
-    #[serde(rename = "rules")]
-    Rules = 4,
 }
 
-impl SubPanelTab {
-    pub const ALL: [Self; 5] = [
-        Self::Outcomes,
-        Self::Book,
-        Self::Depth,
-        Self::Trades,
-        Self::Rules,
-    ];
+impl DetailTab {
+    pub const ALL: [Self; 4] = [Self::YesNoChart, Self::Book, Self::Depth, Self::Trades];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Book,
+            2 => Self::Depth,
+            3 => Self::Trades,
+            _ => Self::YesNoChart,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum NarrowTab {
+    #[default]
+    Trend = 0,
+    Outcomes = 1,
+    Rules = 2,
+}
+
+impl NarrowTab {
+    pub const ALL: [Self; 3] = [Self::Trend, Self::Outcomes, Self::Rules];
+
+    pub const fn from_primary(tab: PrimarySubpanelTab) -> Self {
+        match tab {
+            PrimarySubpanelTab::Outcomes => Self::Outcomes,
+            PrimarySubpanelTab::Rules => Self::Rules,
+        }
+    }
+
+    pub const fn to_primary(self) -> Option<PrimarySubpanelTab> {
+        match self {
+            Self::Trend => None,
+            Self::Outcomes => Some(PrimarySubpanelTab::Outcomes),
+            Self::Rules => Some(PrimarySubpanelTab::Rules),
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Outcomes,
+            2 => Self::Rules,
+            _ => Self::Trend,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -323,7 +393,9 @@ pub struct PredictionMarketTabConfig {
     #[serde(default)]
     pub subpanel_dock: SubPanelDock,
     #[serde(default)]
-    pub subpanel_tab: SubPanelTab,
+    pub primary_tab: PrimarySubpanelTab,
+    #[serde(default)]
+    pub detail_tab: DetailTab,
     #[serde(default = "default_split_ratio")]
     pub split_ratio: f32,
     #[serde(default)]
@@ -343,13 +415,13 @@ pub struct PredictionMarketTabConfig {
     #[serde(default)]
     pub active_group: Option<SmolStr>,
     #[serde(default)]
-    pub focused_market_id: Option<SmolStr>,
+    pub detail_market_id: Option<SmolStr>,
     #[serde(default)]
-    pub focused_leg_id: Option<SmolStr>,
+    pub detail_leg_id: Option<SmolStr>,
+    #[serde(default)]
+    pub detail_dismissed_by_user: bool,
     #[serde(default)]
     pub pinned_market_ids: Vec<SmolStr>,
-    #[serde(default)]
-    pub drilldown_market_id: Option<SmolStr>,
     #[serde(default)]
     pub ai_translate_enabled: bool,
     #[serde(default)]
@@ -376,7 +448,8 @@ impl Default for PredictionMarketTabConfig {
             ruler_active: false,
             subpanel_open: true,
             subpanel_dock: SubPanelDock::Right,
-            subpanel_tab: SubPanelTab::Outcomes,
+            primary_tab: PrimarySubpanelTab::Outcomes,
+            detail_tab: DetailTab::YesNoChart,
             split_ratio: DEFAULT_SUBPANEL_SPLIT_RATIO,
             book_mode: BookMode::Both,
             book_grouping_mult: 1,
@@ -386,10 +459,10 @@ impl Default for PredictionMarketTabConfig {
             outcomes_sort: OutcomeSortField::Probability,
             outcomes_sort_asc: false,
             active_group: None,
-            focused_market_id: None,
-            focused_leg_id: None,
+            detail_market_id: None,
+            detail_leg_id: None,
+            detail_dismissed_by_user: false,
             pinned_market_ids: Vec::new(),
-            drilldown_market_id: None,
             ai_translate_enabled: false,
             scanner: ScannerFilterConfig::default(),
         }
@@ -434,6 +507,21 @@ impl PredictionMarketTabConfig {
         } else {
             DEFAULT_WHALE_THRESHOLD_USD
         };
+        if let Some(id) = &self.detail_market_id
+            && id.trim().is_empty()
+        {
+            self.detail_market_id = None;
+        }
+        if let Some(id) = &self.detail_leg_id
+            && id.trim().is_empty()
+        {
+            self.detail_leg_id = None;
+        }
+        if self.detail_market_id.is_none() {
+            self.detail_leg_id = None;
+        } else {
+            self.detail_dismissed_by_user = false;
+        }
         let mut deduped = Vec::with_capacity(self.pinned_market_ids.len().min(MAX_PINNED_MARKETS));
         for id in self.pinned_market_ids {
             if deduped.len() >= MAX_PINNED_MARKETS {
@@ -487,12 +575,18 @@ impl PredictionMarketTabConfig {
     }
 
     pub const fn is_book_stream_active(&self) -> bool {
-        (self.subpanel_open && matches!(self.subpanel_tab, SubPanelTab::Book | SubPanelTab::Depth))
+        (self.subpanel_open
+            && matches!(self.primary_tab, PrimarySubpanelTab::Outcomes)
+            && self.detail_market_id.is_some()
+            && matches!(self.detail_tab, DetailTab::Book | DetailTab::Depth))
             || self.show_bid_ask_guides
     }
 
     pub const fn is_trades_stream_active(&self) -> bool {
-        (self.subpanel_open && matches!(self.subpanel_tab, SubPanelTab::Trades))
+        (self.subpanel_open
+            && matches!(self.primary_tab, PrimarySubpanelTab::Outcomes)
+            && self.detail_market_id.is_some()
+            && matches!(self.detail_tab, DetailTab::Trades))
             || self.whale_sound_enabled
     }
 

@@ -18,7 +18,7 @@ use market_model::{
 };
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::SmolStr;
-use ui::math::clamp_f64;
+use ui::math::{clamp_f32, clamp_f64};
 
 use crate::{
     config::{PREDICTION_VENUES, PredictionMarketTabConfig, ScannerFilterConfig},
@@ -697,6 +697,9 @@ pub struct SeriesStore {
     color_slots: AHashMap<PredictionLegRef, u8>,
     slot_owners: [Option<PredictionLegRef>; MAX_VISIBLE_SERIES],
     visible_legs: Vec<PredictionLegRef>,
+    detail_color_slots: AHashMap<PredictionLegRef, u8>,
+    detail_slot_owners: [Option<PredictionLegRef>; MAX_VISIBLE_SERIES],
+    detail_visible_legs: Vec<PredictionLegRef>,
     leg_labels: AHashMap<PredictionLegRef, SmolStr>,
     market_labels: AHashMap<PredictionLegRef, SmolStr>,
     all_legs: Vec<PredictionLeg>,
@@ -713,6 +716,9 @@ impl SeriesStore {
         self.color_slots.clear();
         self.slot_owners = std::array::from_fn(|_| None);
         self.visible_legs.clear();
+        self.detail_color_slots.clear();
+        self.detail_slot_owners = std::array::from_fn(|_| None);
+        self.detail_visible_legs.clear();
         self.leg_labels.clear();
         self.market_labels.clear();
         self.all_legs.clear();
@@ -723,7 +729,6 @@ impl SeriesStore {
         &mut self,
         detail: &PredictionEventDetail,
         pinned_market_ids: &[SmolStr],
-        drilldown_market_id: Option<&str>,
     ) -> &[PredictionLegRef] {
         self.all_legs.clear();
         self.leg_labels.clear();
@@ -740,16 +745,7 @@ impl SeriesStore {
 
         let mut next_visible: Vec<PredictionLegRef> = Vec::with_capacity(MAX_VISIBLE_SERIES);
 
-        if let Some(drill_id) = drilldown_market_id
-            && let Some(market) = detail
-                .markets
-                .iter()
-                .find(|m| m.market.market_id.as_str() == drill_id)
-        {
-            for leg in market.legs.iter().take(MAX_VISIBLE_SERIES) {
-                next_visible.push(leg.leg.clone());
-            }
-        } else if !pinned_market_ids.is_empty() {
+        if !pinned_market_ids.is_empty() {
             for pinned_id in pinned_market_ids.iter().take(MAX_VISIBLE_SERIES) {
                 if let Some(market) = detail
                     .markets
@@ -801,36 +797,54 @@ impl SeriesStore {
         }
 
         next_visible.truncate(MAX_VISIBLE_SERIES);
-        self.assign_deterministic_colors(&next_visible);
+        assign_slot_colors(&mut self.slot_owners, &mut self.color_slots, &next_visible);
         self.visible_legs = next_visible;
         self.version = self.version.wrapping_add(1);
         &self.visible_legs
     }
 
-    fn assign_deterministic_colors(&mut self, next_visible: &[PredictionLegRef]) {
-        for slot in 0..MAX_VISIBLE_SERIES {
-            if let Some(ref owner) = self.slot_owners[slot]
-                && !next_visible.contains(owner)
-            {
-                let old = self.slot_owners[slot].take();
-                if let Some(removed) = old {
-                    self.color_slots.remove(&removed);
+    pub fn sync_detail_market(
+        &mut self,
+        detail: &PredictionEventDetail,
+        detail_market_id: Option<&str>,
+    ) -> &[PredictionLegRef] {
+        let mut next_detail: Vec<PredictionLegRef> = Vec::with_capacity(MAX_VISIBLE_SERIES);
+        if let Some(mid) = detail_market_id
+            && let Some(market) = detail
+                .markets
+                .iter()
+                .find(|m| m.market.market_id.as_str() == mid)
+        {
+            for leg in market.legs.iter().take(MAX_VISIBLE_SERIES) {
+                self.leg_labels
+                    .entry(leg.leg.clone())
+                    .or_insert_with(|| leg.label.clone());
+                self.market_labels
+                    .entry(leg.leg.clone())
+                    .or_insert_with(|| market.label.clone());
+                if !next_detail.contains(&leg.leg) {
+                    next_detail.push(leg.leg.clone());
                 }
             }
         }
+        assign_slot_colors(
+            &mut self.detail_slot_owners,
+            &mut self.detail_color_slots,
+            &next_detail,
+        );
+        self.detail_visible_legs = next_detail;
+        self.version = self.version.wrapping_add(1);
+        &self.detail_visible_legs
+    }
 
-        for leg in next_visible {
-            if let Some(&slot) = self.color_slots.get(leg)
-                && usize::from(slot) < MAX_VISIBLE_SERIES
-            {
-                self.slot_owners[usize::from(slot)] = Some(leg.clone());
-                continue;
-            }
-            if let Some(free_slot) = self.slot_owners.iter().position(Option::is_none) {
-                self.slot_owners[free_slot] = Some(leg.clone());
-                self.color_slots.insert(leg.clone(), free_slot as u8);
-            }
+    pub fn clear_detail_legs(&mut self) {
+        if self.detail_visible_legs.is_empty() && self.detail_color_slots.is_empty() {
+            return;
         }
+        self.detail_visible_legs.clear();
+        self.detail_color_slots.clear();
+        self.detail_slot_owners = std::array::from_fn(|_| None);
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn color_slot(&self, leg: &PredictionLegRef) -> Option<u8> {
@@ -839,6 +853,43 @@ impl SeriesStore {
 
     pub fn visible_legs(&self) -> &[PredictionLegRef] {
         &self.visible_legs
+    }
+
+    pub fn detail_color_slot(&self, leg: &PredictionLegRef) -> Option<u8> {
+        self.detail_color_slots.get(leg).copied()
+    }
+
+    pub fn detail_visible_legs(&self) -> &[PredictionLegRef] {
+        &self.detail_visible_legs
+    }
+
+    pub fn union_active_legs(&self) -> Vec<PredictionLegRef> {
+        let mut out = Vec::with_capacity(self.visible_legs.len() + self.detail_visible_legs.len());
+        for leg in &self.visible_legs {
+            if !out.contains(leg) {
+                out.push(leg.clone());
+            }
+        }
+        for leg in &self.detail_visible_legs {
+            if !out.contains(leg) {
+                out.push(leg.clone());
+            }
+        }
+        out
+    }
+
+    pub fn missing_legs(
+        &self,
+        legs: &[PredictionLegRef],
+        range: PredictionRange,
+    ) -> Vec<PredictionLegRef> {
+        let mut out = Vec::with_capacity(legs.len());
+        for leg in legs {
+            if self.get(leg, range).is_none() && !out.contains(leg) {
+                out.push(leg.clone());
+            }
+        }
+        out
     }
 
     pub fn all_legs(&self) -> &[PredictionLeg] {
@@ -853,8 +904,8 @@ impl SeriesStore {
         self.market_labels.get(leg).map(SmolStr::as_str)
     }
 
-    pub fn display_series_label(&self, leg: &PredictionLegRef, is_drilldown: bool) -> SmolStr {
-        if is_drilldown {
+    pub fn display_series_label(&self, leg: &PredictionLegRef, prefer_leg_label: bool) -> SmolStr {
+        if prefer_leg_label {
             if let Some(lbl) = self.leg_label(leg)
                 && !lbl.is_empty()
             {
@@ -921,10 +972,22 @@ impl SeriesStore {
     }
 
     pub fn visible_time_bounds(&self, range: PredictionRange) -> Option<(i64, i64)> {
+        self.time_bounds_for(&self.visible_legs, range)
+    }
+
+    pub fn detail_time_bounds(&self, range: PredictionRange) -> Option<(i64, i64)> {
+        self.time_bounds_for(&self.detail_visible_legs, range)
+    }
+
+    fn time_bounds_for(
+        &self,
+        legs: &[PredictionLegRef],
+        range: PredictionRange,
+    ) -> Option<(i64, i64)> {
         let mut min_ts = i64::MAX;
         let mut max_ts = i64::MIN;
         let mut any = false;
-        for leg in &self.visible_legs {
+        for leg in legs {
             if let Some(buf) = self.get(leg, range)
                 && let Some((lo, hi)) = buf.bounds_ms()
             {
@@ -938,6 +1001,34 @@ impl SeriesStore {
 
     pub const fn version(&self) -> u64 {
         self.version
+    }
+}
+
+fn assign_slot_colors(
+    slot_owners: &mut [Option<PredictionLegRef>; MAX_VISIBLE_SERIES],
+    color_slots: &mut AHashMap<PredictionLegRef, u8>,
+    next_visible: &[PredictionLegRef],
+) {
+    for owner_slot in slot_owners.iter_mut() {
+        if let Some(ref owner) = *owner_slot
+            && !next_visible.contains(owner)
+            && let Some(removed) = owner_slot.take()
+        {
+            color_slots.remove(&removed);
+        }
+    }
+
+    for leg in next_visible {
+        if let Some(&slot) = color_slots.get(leg)
+            && usize::from(slot) < MAX_VISIBLE_SERIES
+        {
+            slot_owners[usize::from(slot)] = Some(leg.clone());
+            continue;
+        }
+        if let Some(free_slot) = slot_owners.iter().position(Option::is_none) {
+            slot_owners[free_slot] = Some(leg.clone());
+            color_slots.insert(leg.clone(), free_slot as u8);
+        }
     }
 }
 
@@ -1345,7 +1436,7 @@ impl PredictionBookEngine {
             (0.5, 0.5)
         } else {
             let b = clamp_f64(bid_max / total_depth, 0.0, 1.0) as f32;
-            (b, (1.0 - b).clamp(0.0, 1.0))
+            (b, clamp_f32(1.0 - b, 0.0, 1.0))
         };
 
         out.best_bid = best_bid;
@@ -1789,6 +1880,7 @@ pub struct PredictionMarketWarm {
     pub event_detail: Option<PredictionEventDetail>,
     pub series: SeriesStore,
     pub viewport: ChartViewport,
+    pub detail_viewport: ChartViewport,
     pub translations: TranslationCache,
     pub scanner: ScannerStore,
     pub book_snapshot: GroupedBookSnapshot,
