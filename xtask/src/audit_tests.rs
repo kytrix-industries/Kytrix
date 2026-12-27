@@ -77,7 +77,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
     write_file(
         dir.path(),
         "crates/widgets/demo_clean/src/lib.rs",
-        "pub fn clean_ink() { let _ = p.chart_contrast_ink; }\n",
+        "pub fn clean_ink() { let _ = (p.chart_contrast_ink, VisualStyle::default().with_border(px(1.0), p.accent)); }\n",
     );
     audit::run(dir.path())
         .expect("cfg(test), chart_contrast_ink ink usage, and Horizontal scroll should pass");
@@ -99,6 +99,10 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
             "    let _ = venues_popover;\n",
             "    let _ = venues_trigger;\n",
             "    let _ = PredictionEventDialog;\n",
+            "    let _ = PredictionSelector;\n",
+            "    let _ = prediction_selector;\n",
+            "    let _ = SelectorKind::Prediction;\n",
+            "    let _ = VisualStyle::default().with_border(px(0.0), p.accent);\n",
             "    let _ = SelectTone::Ghost;\n",
             "    let _ = ButtonTone::Secondary;\n",
             "    let _ = m.press_scale;\n",
@@ -119,7 +123,7 @@ fn upper_tokens_and_vertical_scroll_checks_enforce_rules_and_skip_cfg_test() {
         "pub fn unused() {}\n",
     );
     let err = audit::run(dir.path()).expect_err("upper tokens and vertical scroll must fail");
-    assert!(matches!(err, AuditError::Violations { violations: 36 }));
+    assert!(matches!(err, AuditError::Violations { violations: 40 }));
 }
 
 #[test]

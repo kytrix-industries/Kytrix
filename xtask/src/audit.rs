@@ -295,6 +295,22 @@ const BANNED_UPPER_PATTERNS: &[BannedPattern] = &[
         atoms: &[PatternAtom::Ident("PredictionEventDialog")],
     },
     BannedPattern {
+        label: "PredictionSelector",
+        atoms: &[PatternAtom::Ident("PredictionSelector")],
+    },
+    BannedPattern {
+        label: "prediction_selector",
+        atoms: &[PatternAtom::Ident("prediction_selector")],
+    },
+    BannedPattern {
+        label: "SelectorKind::Prediction",
+        atoms: &[
+            PatternAtom::Ident("SelectorKind"),
+            PatternAtom::ColonColon,
+            PatternAtom::Ident("Prediction"),
+        ],
+    },
+    BannedPattern {
         label: "SelectTone",
         atoms: &[PatternAtom::Ident("SelectTone")],
     },
@@ -538,6 +554,7 @@ fn check_upper_production_crates(
         scan_raw_vertical_scroll(&path, &prod_tokens, violations);
         if is_under_widgets_src(root, &path) {
             scan_widget_chart_contrast_ink_background(&path, &prod_tokens, violations);
+            scan_widget_zero_width_border(&path, &prod_tokens, violations);
         }
     }
 
@@ -2492,6 +2509,92 @@ fn scan_widget_chart_contrast_ink_background(
                             .to_owned(),
                     });
                 }
+            }
+        }
+    }
+}
+
+fn is_zero_number_part(raw: &str) -> bool {
+    let trimmed = raw
+        .strip_suffix("f32")
+        .or_else(|| raw.strip_suffix("f64"))
+        .unwrap_or(raw);
+    let mut saw_digit = false;
+    for b in trimmed.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        if b != b'0' {
+            return false;
+        }
+        saw_digit = true;
+    }
+    saw_digit
+}
+
+fn is_zero_px_literal(tokens: &[Token]) -> bool {
+    match tokens {
+        [
+            Token {
+                kind: TokenKind::NumberLit(int),
+                ..
+            },
+        ] => is_zero_number_part(int),
+        [
+            Token {
+                kind: TokenKind::NumberLit(int),
+                ..
+            },
+            Token {
+                kind: TokenKind::Dot,
+                ..
+            },
+        ] => is_zero_number_part(int),
+        [
+            Token {
+                kind: TokenKind::NumberLit(int),
+                ..
+            },
+            Token {
+                kind: TokenKind::Dot,
+                ..
+            },
+            Token {
+                kind: TokenKind::NumberLit(frac),
+                ..
+            },
+        ] => is_zero_number_part(int) && is_zero_number_part(frac),
+        _ => false,
+    }
+}
+
+fn scan_widget_zero_width_border(path: &Path, tokens: &[Token], violations: &mut Vec<Violation>) {
+    let border_atoms = [
+        PatternAtom::Dot,
+        PatternAtom::Ident("with_border"),
+        PatternAtom::LParen,
+        PatternAtom::Ident("px"),
+        PatternAtom::LParen,
+    ];
+    for idx in 0..tokens.len() {
+        if matches_pattern(&tokens[idx..], &border_atoms)
+            && let Some(px_close) = find_matching_paren(tokens, idx + 4)
+        {
+            let px_args = &tokens[idx + 5..px_close];
+            let followed_by_comma = matches!(
+                tokens.get(px_close + 1).map(|t| &t.kind),
+                Some(TokenKind::Comma)
+            );
+            if followed_by_comma && is_zero_px_literal(px_args) {
+                let tok = &tokens[idx];
+                violations.push(Violation {
+                    check: "upper-tokens",
+                    path: path.to_path_buf(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: "forbidden `.with_border(px(0.0), ...)` in `crates/widgets/*/src/**`"
+                        .to_owned(),
+                });
             }
         }
     }
