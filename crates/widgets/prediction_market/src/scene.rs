@@ -1,1245 +1,1577 @@
+use market_model::prediction::PredictionLegRef;
+use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::SmolStr;
-use time::{OffsetDateTime, UtcOffset};
+use time::UtcOffset;
 use ui::{
-    chart::{ChartContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
+    chart::{BarInstance, ChartContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
-    math::{LogicalPoint, clamp_f32, px},
-    theme::{Theme, relative_luminance},
+    finance::plot_frame::{
+        PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair,
+    },
+    math::{LogicalPoint, clamp_f32, clamp_f64, px},
+    theme::Theme,
 };
+use widget::services::LanguageState;
 
 use crate::{
-    config::{CurveStyle, DepthYAxisUnit, MAX_CHART_CURVES, OddsDisplayUnit, ProbabilityScaleMode},
+    config::{ChartScale, CurveStyle, OddsUnit},
+    distribution::{ImpliedDistribution, format_strike_value},
     math::{
-        DecimateTarget, DepthCurvePoint, YRange, adaptive_probability_ticks, decimate_column_4pt,
-        format_compact_shares, format_compact_usdc, format_odds, format_prob_delta, map_prob_to_y,
-        y_to_prob,
+        LOGIT_PROB_MAX, LOGIT_PROB_MIN, compute_symmetric_logit_range, format_compact_usd,
+        format_local_axis_tick, format_local_hover_timestamp, format_odds, format_odds_axis,
+        logit_to_prob, prob_to_logit,
     },
-    store::{PredictionBookEngine, SeriesStore},
-    viewport::{ChartViewport, PlotRect},
+    quant::DEPTH_BAND_PP,
+    store::{GroupedBookSnapshot, SeriesBuffer},
+    viewport::ChartViewport,
 };
 
-pub const AXIS_RIGHT_WIDTH: f32 = 58.0;
-pub const AXIS_BOTTOM_HEIGHT: f32 = 22.0;
-pub const PLOT_TOP_PAD: f32 = 6.0;
-pub const PILL_HEIGHT: f32 = 18.0;
-pub const PILL_MIN_SPACING: f32 = 20.0;
-pub const DEPTH_AXIS_LEFT_WIDTH: f32 = 54.0;
-
-pub fn curve_color(theme: &Theme, color_idx: u8) -> Color {
-    let idx = usize::from(color_idx) % MAX_CHART_CURVES;
-    if idx < 6 {
-        theme.palette.chart_series[idx]
-    } else {
-        theme.palette.follow_groups[idx - 6].dot
-    }
-}
-
-pub fn contrast_fg(theme: &Theme, bg: Color) -> Color {
-    if relative_luminance(bg) > 0.36 {
-        theme.palette.chart_contrast_ink
-    } else {
-        theme.palette.text_primary
-    }
-}
-
-pub fn compute_plot_rect(total_w: f32, total_h: f32) -> PlotRect {
-    let w = (total_w - AXIS_RIGHT_WIDTH).max(40.0);
-    let h = (total_h - AXIS_BOTTOM_HEIGHT - PLOT_TOP_PAD).max(40.0);
-    PlotRect::new(0.0, PLOT_TOP_PAD, w, h)
-}
-
-pub fn compute_depth_plot_rect(total_w: f32, total_h: f32) -> PlotRect {
-    let w = (total_w - DEPTH_AXIS_LEFT_WIDTH - 8.0).max(40.0);
-    let h = (total_h - AXIS_BOTTOM_HEIGHT - PLOT_TOP_PAD).max(40.0);
-    PlotRect::new(DEPTH_AXIS_LEFT_WIDTH, PLOT_TOP_PAD, w, h)
-}
+pub const END_PILL_HEIGHT_PX: f32 = 18.0;
+pub const END_PILL_MIN_GAP_PX: f32 = 2.0;
+pub const MIDLINE_PROB: f64 = 0.5;
+pub const VOLUME_BAND_HEIGHT_FRAC: f32 = 0.18;
+pub const MIN_X_TICK_SPACING_PX: f32 = 76.0;
 
 #[derive(Clone, Debug, Default)]
-pub struct SceneScratch {
-    pub points: Vec<LogicalPoint>,
-    pub y_ticks: Vec<f64>,
-    pub pill_candidates: Vec<PillCandidate>,
+pub struct PredictionSceneScratch {
+    pub decimated_pts: Vec<LogicalPoint>,
+    pub step_pts: Vec<LogicalPoint>,
+    pub bars: Vec<BarInstance>,
+    pub volume_bars: Vec<BarInstance>,
+    pub discs: Vec<DiscInstance>,
+    pub grid_ys: Vec<f32>,
     pub depth_bid_pts: Vec<LogicalPoint>,
     pub depth_ask_pts: Vec<LogicalPoint>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PillCandidate {
-    pub curve_idx: usize,
-    pub y_raw: f32,
-    pub y_placed: f32,
-    pub prob: f64,
-    pub color: Color,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct YTickLabel {
-    pub y: f32,
-    pub text: SmolStr,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct XTickLabel {
-    pub x: f32,
-    pub text: SmolStr,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RightPillLayout {
-    pub curve_idx: usize,
-    pub y_placed: f32,
-    pub label: SmolStr,
-    pub bg: Color,
-    pub fg: Color,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BaseChartOutput {
-    pub content: ChartContent,
-    pub plot: PlotRect,
-    pub y_range: YRange,
-    pub y_ticks: Vec<YTickLabel>,
-    pub x_ticks: Vec<XTickLabel>,
-    pub right_pills: Vec<RightPillLayout>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HoverCurveReadout {
-    pub curve_idx: usize,
-    pub label: SmolStr,
-    pub value_text: SmolStr,
-    pub prob: f64,
-    pub color: Color,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RulerReadout {
-    pub delta_prob_text: SmolStr,
-    pub delta_pct_text: SmolStr,
-    pub delta_time_text: SmolStr,
-    pub x: f32,
-    pub y: f32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HoverOverlayOutput {
-    pub content: ChartContent,
-    pub hover_x: Option<f32>,
-    pub hover_y: Option<f32>,
-    pub hover_ts_text: Option<SmolStr>,
-    pub hover_prob_text: Option<SmolStr>,
-    pub curve_readouts: Vec<HoverCurveReadout>,
-    pub ruler_readout: Option<RulerReadout>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CachedBaseCurve {
-    pub curve_idx: usize,
-    pub points: Vec<LogicalPoint>,
-    pub base_color: Color,
-    pub has_beacon: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CachedBaseChart {
-    pub static_layers: ChartContent,
-    pub curves: Vec<CachedBaseCurve>,
-    pub single_curve: bool,
-    pub show_area_fill: bool,
-    pub plot_bottom: f32,
-    pub beacon_width: f32,
-    pub beacon_alpha: f32,
-}
-
-impl CachedBaseChart {
-    pub fn compose_content(&self, hovered_curve_idx: Option<usize>) -> ChartContent {
-        let mut content = self.static_layers.clone();
-        let mut beacons: Vec<DiscInstance> = Vec::with_capacity(self.curves.len());
-        for curve in &self.curves {
-            let is_dimmed = hovered_curve_idx.is_some_and(|h| h != curve.curve_idx);
-            let color = if is_dimmed {
-                curve.base_color.with_opacity(0.28)
-            } else {
-                curve.base_color
-            };
-            if self.single_curve && self.show_area_fill && curve.points.len() >= 2 {
-                content.push_mesh(ColoredMesh::area_strip(
-                    &curve.points,
-                    self.plot_bottom,
-                    color.with_opacity(0.24),
-                    color.with_opacity(0.01),
-                ));
-            }
-            let stroke_w = if self.single_curve || hovered_curve_idx == Some(curve.curve_idx) {
-                2.2
-            } else {
-                1.75
-            };
-            content.push_polyline(PolylineLayer::new(
-                curve.points.clone(),
-                px(stroke_w),
-                color,
-            ));
-            if curve.has_beacon
-                && !is_dimmed
-                && let Some(&last_pt) = curve.points.last()
-            {
-                beacons.push(
-                    DiscInstance::new(last_pt, 3.2, color)
-                        .with_glow(self.beacon_width, self.beacon_alpha),
-                );
-            }
-        }
-        if !beacons.is_empty() {
-            content.push_discs(beacons);
-        }
-        content
+impl PredictionSceneScratch {
+    pub fn clear(&mut self) {
+        self.decimated_pts.clear();
+        self.step_pts.clear();
+        self.bars.clear();
+        self.volume_bars.clear();
+        self.discs.clear();
+        self.grid_ys.clear();
+        self.depth_bid_pts.clear();
+        self.depth_ask_pts.clear();
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxisTick {
+    pub y: f32,
+    pub label: SmolStr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct XTick {
+    pub x: f32,
+    pub label: SmolStr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndPillGeometry {
+    pub leg: PredictionLegRef,
+    pub label: SmolStr,
+    pub value_label: SmolStr,
+    pub color: Color,
+    pub raw_y: f32,
+    pub resolved_y: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DepthBaseMeta {
-    pub plot: PlotRect,
-    pub x_min: f64,
-    pub x_max: f64,
-    pub y_max: f64,
+pub struct YScaleTransform {
+    pub scale: ChartScale,
+    pub lo: f64,
+    pub hi: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct DepthBaseOutput {
-    pub content: ChartContent,
-    pub plot: PlotRect,
-    pub x_min: f64,
-    pub x_max: f64,
-    pub y_max: f64,
-    pub y_ticks: Vec<YTickLabel>,
-    pub x_ticks: Vec<XTickLabel>,
-    pub mid_x: Option<f32>,
-}
-
-impl DepthBaseOutput {
-    pub const fn meta(&self) -> DepthBaseMeta {
-        DepthBaseMeta {
-            plot: self.plot,
-            x_min: self.x_min,
-            x_max: self.x_max,
-            y_max: self.y_max,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct DepthHoverOutput {
-    pub content: ChartContent,
-    pub hover_x: Option<f32>,
-    pub hover_y: Option<f32>,
-    pub side_is_bid: bool,
-    pub price_text: SmolStr,
-    pub cum_text: SmolStr,
-    pub avg_price_text: SmolStr,
-}
-
-pub fn resolve_pill_collisions(items: &mut [PillCandidate], top: f32, bottom: f32) {
-    if items.is_empty() || !top.is_finite() || !bottom.is_finite() {
-        return;
-    }
-    let half = PILL_HEIGHT * 0.5;
-    let lo = top + half;
-    let hi = (bottom - half).max(lo);
-    items.sort_by(|a, b| a.y_raw.total_cmp(&b.y_raw));
-
-    for item in items.iter_mut() {
-        item.y_placed = clamp_f32(item.y_raw, lo, hi);
-    }
-    if items.len() == 1 {
-        return;
-    }
-
-    let available = (hi - lo).max(0.0);
-    let min_gap = if available >= PILL_MIN_SPACING * ((items.len() - 1) as f32) {
-        PILL_MIN_SPACING
-    } else {
-        (available / ((items.len() - 1) as f32)).max(PILL_HEIGHT)
-    };
-
-    for i in 1..items.len() {
-        let min_y = items[i - 1].y_placed + min_gap;
-        if items[i].y_placed < min_y {
-            items[i].y_placed = min_y;
-        }
-    }
-
-    if let Some(last) = items.last_mut()
-        && last.y_placed > hi
-    {
-        last.y_placed = hi;
-        for i in (0..items.len() - 1).rev() {
-            let max_y = items[i + 1].y_placed - min_gap;
-            if items[i].y_placed > max_y {
-                items[i].y_placed = max_y;
+impl YScaleTransform {
+    pub fn from_data(scale: ChartScale, data_min_p: f64, data_max_p: f64) -> Self {
+        let min_p = if data_min_p.is_finite() {
+            clamp_f64(data_min_p, 0.0, 1.0)
+        } else {
+            0.0
+        };
+        let max_p = if data_max_p.is_finite() {
+            clamp_f64(data_max_p, min_p, 1.0)
+        } else {
+            1.0
+        };
+        match scale {
+            ChartScale::ZeroToHundred => Self {
+                scale,
+                lo: 0.0,
+                hi: 1.0,
+            },
+            ChartScale::Auto => {
+                let span = (max_p - min_p).max(0.0);
+                if span < 0.04 {
+                    let mid = 0.5 * (min_p + max_p);
+                    let lo = clamp_f64(mid - 0.05, 0.0, 0.90);
+                    let hi = clamp_f64(lo + 0.10, lo + 0.04, 1.0);
+                    Self { scale, lo, hi }
+                } else {
+                    let pad = (span * 0.10).max(0.01);
+                    let lo = clamp_f64(min_p - pad, 0.0, 1.0);
+                    let hi = clamp_f64(max_p + pad, (lo + 0.01).min(1.0), 1.0);
+                    Self { scale, lo, hi }
+                }
+            }
+            ChartScale::Logit => {
+                let (l_lo, l_hi) = compute_symmetric_logit_range(min_p, max_p, 0.12);
+                Self {
+                    scale,
+                    lo: l_lo,
+                    hi: l_hi,
+                }
             }
         }
     }
 
-    if items[0].y_placed < lo {
-        items[0].y_placed = lo;
-        for i in 1..items.len() {
-            let min_y = items[i - 1].y_placed + min_gap;
-            if items[i].y_placed < min_y {
-                items[i].y_placed = min_y.min(hi);
-            }
+    pub fn prob_to_y(&self, prob: f64, plot: PlotRect) -> f32 {
+        if !(prob.is_finite() && plot.height.is_finite() && plot.height > 0.0) {
+            return plot.y + plot.height;
+        }
+        let val = match self.scale {
+            ChartScale::Logit => prob_to_logit(prob),
+            ChartScale::Auto | ChartScale::ZeroToHundred => clamp_f64(prob, 0.0, 1.0),
+        };
+        plot.value_to_y(val, self.lo, self.hi)
+    }
+
+    pub fn y_to_prob(&self, y: f32, plot: PlotRect) -> f64 {
+        if !(y.is_finite() && plot.height.is_finite() && plot.height > 0.0) {
+            return 0.5;
+        }
+        let norm = clamp_f64(
+            1.0 - f64::from(y - plot.y) / f64::from(plot.height),
+            0.0,
+            1.0,
+        );
+        let val = self.lo + norm * (self.hi - self.lo);
+        match self.scale {
+            ChartScale::Logit => logit_to_prob(val),
+            ChartScale::Auto | ChartScale::ZeroToHundred => clamp_f64(val, 0.0, 1.0),
         }
     }
 
-    for item in items.iter_mut() {
-        item.y_placed = clamp_f32(item.y_placed, lo, hi);
-    }
-}
-
-pub fn compute_y_range(
-    series: &SeriesStore,
-    visible_indices: &[usize],
-    viewport: &ChartViewport,
-    mode: ProbabilityScaleMode,
-) -> YRange {
-    if let Some(custom) = viewport.user_y_range {
-        return custom;
-    }
-    match mode {
-        ProbabilityScaleMode::Full01 => YRange::sanitized(0.0, 1.0),
-        ProbabilityScaleMode::Auto => {
-            if let Some((min_p, max_p)) =
-                series.y_bounds(visible_indices, viewport.view_x_min, viewport.view_x_max)
-            {
-                let span = (max_p - min_p).max(0.08);
-                let pad = span * 0.12;
-                let lo = (min_p - pad).max(0.0);
-                let hi = (max_p + pad).min(1.0);
-                YRange::sanitized(lo, hi)
-            } else {
-                YRange::sanitized(0.0, 1.0)
+    pub fn generate_ticks(&self, plot: PlotRect, unit: OddsUnit) -> Vec<AxisTick> {
+        if !(plot.height.is_finite() && plot.height > 12.0) {
+            return Vec::new();
+        }
+        match self.scale {
+            ChartScale::ZeroToHundred => {
+                const LEVELS: [f64; 5] = [0.0, 0.25, 0.50, 0.75, 1.0];
+                LEVELS
+                    .iter()
+                    .map(|&p| AxisTick {
+                        y: self.prob_to_y(p, plot),
+                        label: format_odds_axis(p, unit),
+                    })
+                    .collect()
+            }
+            ChartScale::Auto => {
+                let nice = compute_nice_scale(self.lo * 100.0, self.hi * 100.0, 5);
+                nice.ticks
+                    .into_iter()
+                    .map(|pct| pct * 0.01)
+                    .filter(|&p| {
+                        p >= self.lo - 1e-6 && p <= self.hi + 1e-6 && (0.0..=1.0).contains(&p)
+                    })
+                    .map(|p| AxisTick {
+                        y: self.prob_to_y(p, plot),
+                        label: format_odds_axis(p, unit),
+                    })
+                    .collect()
+            }
+            ChartScale::Logit => {
+                const CANDIDATES: [f64; 13] = [
+                    0.001, 0.01, 0.05, 0.10, 0.20, 0.35, 0.50, 0.65, 0.80, 0.90, 0.95, 0.99, 0.999,
+                ];
+                let mut out = Vec::with_capacity(8);
+                let mut last_y: Option<f32> = None;
+                for &p in &CANDIDATES {
+                    let lp = prob_to_logit(p);
+                    if lp < self.lo - 1e-6 || lp > self.hi + 1e-6 {
+                        continue;
+                    }
+                    let y = self.prob_to_y(p, plot);
+                    if let Some(prev_y) = last_y
+                        && (prev_y - y).abs() < 22.0
+                    {
+                        continue;
+                    }
+                    last_y = Some(y);
+                    out.push(AxisTick {
+                        y,
+                        label: format_odds_axis(p, unit),
+                    });
+                }
+                if out.is_empty() {
+                    let mid_p = logit_to_prob(0.5 * (self.lo + self.hi));
+                    out.push(AxisTick {
+                        y: self.prob_to_y(mid_p, plot),
+                        label: format_odds_axis(mid_p, unit),
+                    });
+                }
+                out
             }
         }
-        ProbabilityScaleMode::Logit => {
-            if let Some((min_p, max_p)) =
-                series.y_bounds(visible_indices, viewport.view_x_min, viewport.view_x_max)
-            {
-                let lo = (min_p * 0.85).clamp(0.001, 0.99);
-                let hi = (1.0 - (1.0 - max_p) * 0.85).clamp(0.01, 0.999);
-                YRange::sanitized(lo, hi)
-            } else {
-                YRange::sanitized(0.01, 0.99)
-            }
-        }
     }
 }
 
-pub fn format_time_tick(ts_ms: i64, span_ms: i64) -> SmolStr {
-    let secs = ts_ms / 1_000;
-    let Ok(dt) = OffsetDateTime::from_unix_timestamp(secs) else {
-        return SmolStr::new_static("--:--");
-    };
-    let utc = dt.to_offset(UtcOffset::UTC);
-    if span_ms <= 2 * 86_400_000 {
-        SmolStr::from(format!("{:02}:{:02}", utc.hour(), utc.minute()))
-    } else if span_ms <= 60 * 86_400_000 {
-        SmolStr::from(format!("{:02}/{:02}", u8::from(utc.month()), utc.day()))
-    } else {
-        SmolStr::from(format!(
-            "{:02}-{:02}",
-            utc.year() % 100,
-            u8::from(utc.month())
-        ))
-    }
+pub struct SeriesSceneInput<'a> {
+    pub leg: &'a PredictionLegRef,
+    pub label: SmolStr,
+    pub color_slot: u8,
+    pub buffer: &'a SeriesBuffer,
+    pub prob_scale: f64,
 }
 
-pub fn format_hover_time(ts_ms: i64) -> SmolStr {
-    let secs = ts_ms / 1_000;
-    let Ok(dt) = OffsetDateTime::from_unix_timestamp(secs) else {
-        return SmolStr::new_static("--:--");
-    };
-    let utc = dt.to_offset(UtcOffset::UTC);
-    SmolStr::from(format!(
-        "{:02}/{:02} {:02}:{:02}",
-        u8::from(utc.month()),
-        utc.day(),
-        utc.hour(),
-        utc.minute()
-    ))
-}
-
-pub fn format_duration_delta(delta_ms: i64) -> SmolStr {
-    let abs_secs = delta_ms.abs() / 1_000;
-    let sign = if delta_ms >= 0 { "+" } else { "-" };
-    if abs_secs < 3_600 {
-        SmolStr::from(format!("{sign}{}m", abs_secs / 60))
-    } else if abs_secs < 86_400 {
-        let h = abs_secs / 3_600;
-        let m = (abs_secs % 3_600) / 60;
-        SmolStr::from(format!("{sign}{h}h {m}m"))
-    } else {
-        let d = abs_secs / 86_400;
-        let h = (abs_secs % 86_400) / 3_600;
-        SmolStr::from(format!("{sign}{d}d {h}h"))
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct BaseChartParams<'a> {
-    pub theme: &'a Theme,
-    pub total_w: f32,
-    pub total_h: f32,
-    pub scale_mode: ProbabilityScaleMode,
-    pub odds_unit: OddsDisplayUnit,
+#[derive(Clone, Copy, Debug)]
+pub struct BaseSceneOptions {
+    pub scale: ChartScale,
+    pub unit: OddsUnit,
     pub curve_style: CurveStyle,
-    pub show_area_fill: bool,
-    pub show_spread_guides: bool,
+    pub show_candles: bool,
+    pub show_volume: bool,
+    pub show_area: bool,
     pub show_midline_50: bool,
-    pub visible_indices: &'a [usize],
-    pub hovered_curve_idx: Option<usize>,
-    pub best_bid: Option<f64>,
-    pub best_ask: Option<f64>,
+    pub show_bid_ask_guides: bool,
+    pub bid_ask: Option<(f64, f64)>,
+    pub utc_offset: UtcOffset,
 }
 
-pub fn build_base_chart_scene(
-    series: &SeriesStore,
-    viewport: &ChartViewport,
-    params: BaseChartParams<'_>,
-    scratch: &mut SceneScratch,
-) -> BaseChartOutput {
-    build_base_chart_scene_inner(series, viewport, params, scratch, None)
-}
-
-pub fn build_base_chart_scene_with_cache(
-    series: &SeriesStore,
-    viewport: &ChartViewport,
-    params: BaseChartParams<'_>,
-    scratch: &mut SceneScratch,
-    cache: &mut CachedBaseChart,
-) -> BaseChartOutput {
-    build_base_chart_scene_inner(series, viewport, params, scratch, Some(cache))
-}
-
-fn build_base_chart_scene_inner(
-    series: &SeriesStore,
-    viewport: &ChartViewport,
-    params: BaseChartParams<'_>,
-    scratch: &mut SceneScratch,
-    mut cache_out: Option<&mut CachedBaseChart>,
-) -> BaseChartOutput {
-    let BaseChartParams {
-        theme,
-        total_w,
-        total_h,
-        scale_mode,
-        odds_unit,
-        curve_style,
-        show_area_fill,
-        show_spread_guides,
-        show_midline_50,
-        visible_indices,
-        hovered_curve_idx,
-        best_bid,
-        best_ask,
-    } = params;
-
-    let plot = compute_plot_rect(total_w, total_h);
-    let capped_count = visible_indices.len().min(MAX_CHART_CURVES);
-    let active_indices = &visible_indices[..capped_count];
-    let y_range = compute_y_range(series, active_indices, viewport, scale_mode);
-
-    let mut content = ChartContent::new();
-    let has_series_data = active_indices.iter().any(|&idx| {
-        series
-            .curves
-            .get(idx)
-            .is_some_and(|c| !c.timestamps.is_empty())
-    });
-
-    if !has_series_data {
-        if let Some(cache) = cache_out.as_deref_mut() {
-            cache.static_layers = ChartContent::new();
-            cache.curves.clear();
+impl Default for BaseSceneOptions {
+    fn default() -> Self {
+        Self {
+            scale: ChartScale::Auto,
+            unit: OddsUnit::Percent,
+            curve_style: CurveStyle::Linear,
+            show_candles: false,
+            show_volume: true,
+            show_area: true,
+            show_midline_50: true,
+            show_bid_ask_guides: false,
+            bid_ask: None,
+            utc_offset: UtcOffset::UTC,
         }
-        return BaseChartOutput {
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BaseScene {
+    pub content: ChartContent,
+    pub plot: PlotRect,
+    pub viewport: ChartViewport,
+    pub y_transform: YScaleTransform,
+    pub y_ticks: Vec<AxisTick>,
+    pub x_ticks: Vec<XTick>,
+    pub end_pills: Vec<EndPillGeometry>,
+    pub is_empty: bool,
+}
+
+pub fn decimate_series_4pt_into(
+    timestamps_ms: &[i64],
+    probs: &[f32],
+    prob_scale: f64,
+    viewport: &ChartViewport,
+    plot: PlotRect,
+    y_transform: &YScaleTransform,
+    out: &mut Vec<LogicalPoint>,
+) {
+    out.clear();
+    let len = timestamps_ms.len().min(probs.len());
+    if len == 0 || !(plot.width.is_finite() && plot.width > 0.0) {
+        return;
+    }
+
+    let x_min_i = viewport.x_min_ms.floor() as i64;
+    let x_max_i = viewport.x_max_ms.ceil() as i64;
+    let first_ge = timestamps_ms[..len].partition_point(|&ts| ts < x_min_i);
+    let start = first_ge.saturating_sub(1);
+    let last_le = timestamps_ms[..len].partition_point(|&ts| ts <= x_max_i);
+    let end = (last_le + 1).min(len);
+    if start >= end {
+        return;
+    }
+
+    let vis_len = end - start;
+    let buckets = (plot.width.ceil() as usize).max(1);
+    let max_points = buckets.saturating_mul(4);
+    let scale = if prob_scale.is_finite() && prob_scale > 0.0 {
+        prob_scale
+    } else {
+        1.0
+    };
+
+    if vis_len <= max_points {
+        if out.capacity() < vis_len {
+            out.reserve(vis_len - out.capacity());
+        }
+        for i in start..end {
+            let p = clamp_f64(f64::from(probs[i]) * scale, 0.0, 1.0);
+            let x = viewport.ts_to_x(timestamps_ms[i], plot);
+            let y = y_transform.prob_to_y(p, plot);
+            out.push(LogicalPoint::new(px(x), px(y)));
+        }
+        return;
+    }
+
+    if out.capacity() < max_points {
+        out.reserve(max_points - out.capacity());
+    }
+
+    let mut bucket_start = start;
+    for b in 0..buckets {
+        let bucket_end = start + (((b + 1) * vis_len) / buckets);
+        if bucket_start >= bucket_end {
+            continue;
+        }
+        let first_idx = bucket_start;
+        let last_idx = bucket_end - 1;
+        let mut min_idx = first_idx;
+        let mut max_idx = first_idx;
+        let mut min_v = probs[first_idx];
+        let mut max_v = probs[first_idx];
+
+        for (offset, &v) in probs[(first_idx + 1)..=last_idx].iter().enumerate() {
+            let i = first_idx + 1 + offset;
+            if v < min_v {
+                min_v = v;
+                min_idx = i;
+            }
+            if v > max_v {
+                max_v = v;
+                max_idx = i;
+            }
+        }
+
+        let mut picked = [first_idx, min_idx, max_idx, last_idx];
+        picked.sort_unstable();
+        let mut prev_emitted = usize::MAX;
+        for idx in picked {
+            if idx == prev_emitted {
+                continue;
+            }
+            prev_emitted = idx;
+            let p = clamp_f64(f64::from(probs[idx]) * scale, 0.0, 1.0);
+            let x = viewport.ts_to_x(timestamps_ms[idx], plot);
+            let y = y_transform.prob_to_y(p, plot);
+            out.push(LogicalPoint::new(px(x), px(y)));
+        }
+        bucket_start = bucket_end;
+    }
+}
+
+pub fn expand_step_points_into(src: &[LogicalPoint], out: &mut Vec<LogicalPoint>) {
+    out.clear();
+    if src.is_empty() {
+        return;
+    }
+    let needed = src.len().saturating_mul(2).saturating_sub(1);
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
+    out.push(src[0]);
+    for w in src.windows(2) {
+        let prev = w[0];
+        let next = w[1];
+        if (next.x.0 - prev.x.0).abs() > 1e-4 && (next.y.0 - prev.y.0).abs() > 1e-4 {
+            out.push(LogicalPoint::new(next.x, prev.y));
+        }
+        out.push(next);
+    }
+}
+
+pub fn resolve_end_pill_positions(
+    pills: &mut [EndPillGeometry],
+    plot_top: f32,
+    plot_bottom: f32,
+    pill_height: f32,
+    min_gap: f32,
+) {
+    if pills.is_empty() {
+        return;
+    }
+    let top = if plot_top.is_finite() { plot_top } else { 0.0 };
+    let bottom = if plot_bottom.is_finite() {
+        plot_bottom.max(top)
+    } else {
+        top
+    };
+    let h = if pill_height.is_finite() && pill_height > 0.0 {
+        pill_height
+    } else {
+        END_PILL_HEIGHT_PX
+    };
+    let gap = if min_gap.is_finite() && min_gap >= 0.0 {
+        min_gap
+    } else {
+        END_PILL_MIN_GAP_PX
+    };
+    let half_h = h * 0.5;
+    let min_center = top + half_h;
+    let max_center = (bottom - half_h).max(min_center);
+    let stride = h + gap;
+
+    pills.sort_by(|a, b| a.raw_y.total_cmp(&b.raw_y));
+    for p in pills.iter_mut() {
+        p.resolved_y = clamp_f32(p.raw_y, min_center, max_center);
+    }
+
+    for i in 1..pills.len() {
+        let min_y = pills[i - 1].resolved_y + stride;
+        if pills[i].resolved_y < min_y {
+            pills[i].resolved_y = min_y;
+        }
+    }
+
+    if let Some(last) = pills.last_mut()
+        && last.resolved_y > max_center
+    {
+        last.resolved_y = max_center;
+    }
+    for i in (0..pills.len().saturating_sub(1)).rev() {
+        let max_y = pills[i + 1].resolved_y - stride;
+        if pills[i].resolved_y > max_y {
+            pills[i].resolved_y = max_y;
+        }
+    }
+
+    for p in pills.iter_mut() {
+        p.resolved_y = clamp_f32(p.resolved_y, min_center, max_center);
+    }
+}
+
+pub fn build_base_scene(
+    series_inputs: &[SeriesSceneInput<'_>],
+    viewport: &ChartViewport,
+    plot: PlotRect,
+    opts: &BaseSceneOptions,
+    theme: &Theme,
+    lang: &LanguageState,
+    scratch: &mut PredictionSceneScratch,
+) -> BaseScene {
+    scratch.clear();
+    let mut content = ChartContent::new();
+
+    if series_inputs.is_empty()
+        || !viewport.has_data
+        || !(plot.width.is_finite()
+            && plot.width > 1.0
+            && plot.height.is_finite()
+            && plot.height > 1.0)
+    {
+        return BaseScene {
             content,
             plot,
-            y_range,
+            viewport: *viewport,
+            y_transform: YScaleTransform::from_data(opts.scale, 0.0, 1.0),
             y_ticks: Vec::new(),
             x_ticks: Vec::new(),
-            right_pills: Vec::new(),
+            end_pills: Vec::new(),
+            is_empty: true,
         };
     }
 
-    adaptive_probability_ticks(scale_mode, y_range, plot.h, 28.0, &mut scratch.y_ticks);
-    let mut raw_y_ticks = Vec::with_capacity(scratch.y_ticks.len());
-    for &p in &scratch.y_ticks {
-        let y = map_prob_to_y(p, scale_mode, y_range, plot.top(), plot.bottom());
-        raw_y_ticks.push(YTickLabel {
-            y,
-            text: format_odds(p, odds_unit),
-        });
-        content.push_polyline(PolylineLayer::new(
-            vec![
-                LogicalPoint::new(px(plot.left()), px(y)),
-                LogicalPoint::new(px(plot.right()), px(y)),
-            ],
-            px(1.0),
-            theme.palette.grid_line,
-        ));
-    }
+    let (mut min_p, mut max_p) = (f64::INFINITY, f64::NEG_INFINITY);
+    let x_min_i = viewport.x_min_ms.floor() as i64;
+    let x_max_i = viewport.x_max_ms.ceil() as i64;
 
-    let span_ms = (viewport.view_x_max - viewport.view_x_min).max(1);
-    let x_tick_count = ((plot.w / 110.0).floor() as usize).clamp(2, 7);
-    let mut x_ticks = Vec::with_capacity(x_tick_count);
-    let mut last_x_px = f32::NEG_INFINITY;
-    for i in 0..x_tick_count {
-        let frac = (i as f64 + 0.5) / x_tick_count as f64;
-        let ts = viewport.view_x_min + (span_ms as f64 * frac).round() as i64;
-        let x = viewport.ts_to_x(ts, plot);
-        if x < plot.left() + 18.0 || x > plot.right() - 22.0 || x - last_x_px < 56.0 {
-            continue;
+    for input in series_inputs {
+        let scale = if input.prob_scale.is_finite() && input.prob_scale > 0.0 {
+            input.prob_scale
+        } else {
+            1.0
+        };
+        let ts = &input.buffer.timestamps_ms;
+        let len = ts.len().min(input.buffer.probs.len());
+        if len > 0 {
+            let s = ts[..len]
+                .partition_point(|&t| t < x_min_i)
+                .saturating_sub(1);
+            let e = (ts[..len].partition_point(|&t| t <= x_max_i) + 1).min(len);
+            for &raw_p in &input.buffer.probs[s..e] {
+                let p = clamp_f64(f64::from(raw_p) * scale, 0.0, 1.0);
+                min_p = min_p.min(p);
+                max_p = max_p.max(p);
+            }
         }
-        last_x_px = x;
-        x_ticks.push(XTickLabel {
-            x,
-            text: format_time_tick(ts, span_ms),
-        });
-        content.push_polyline(PolylineLayer::new(
-            vec![
-                LogicalPoint::new(px(x), px(plot.top())),
-                LogicalPoint::new(px(x), px(plot.bottom())),
-            ],
-            px(1.0),
-            theme.palette.grid_line,
-        ));
+        if opts.show_candles {
+            for c in &input.buffer.candles {
+                let ct = c.timestamp.as_i64();
+                if ct < x_min_i || ct > x_max_i {
+                    continue;
+                }
+                if let Some(lo) = c.low.to_f64()
+                    && lo.is_finite()
+                {
+                    min_p = min_p.min(clamp_f64(lo * scale, 0.0, 1.0));
+                }
+                if let Some(hi) = c.high.to_f64()
+                    && hi.is_finite()
+                {
+                    max_p = max_p.max(clamp_f64(hi * scale, 0.0, 1.0));
+                }
+            }
+        }
     }
 
-    if show_midline_50 && 0.5 >= y_range.min && 0.5 <= y_range.max {
-        let y_50 = map_prob_to_y(0.5, scale_mode, y_range, plot.top(), plot.bottom());
-        content.push_polyline(
-            PolylineLayer::new(
-                vec![
-                    LogicalPoint::new(px(plot.left()), px(y_50)),
-                    LogicalPoint::new(px(plot.right()), px(y_50)),
-                ],
-                px(1.0),
-                theme.palette.text_muted.with_opacity(0.45),
-            )
-            .with_dash(4.0, 4.0),
-        );
+    if !min_p.is_finite() || !max_p.is_finite() {
+        return BaseScene {
+            content,
+            plot,
+            viewport: *viewport,
+            y_transform: YScaleTransform::from_data(opts.scale, 0.0, 1.0),
+            y_ticks: Vec::new(),
+            x_ticks: Vec::new(),
+            end_pills: Vec::new(),
+            is_empty: true,
+        };
     }
 
-    let single_curve = active_indices.len() == 1;
-    if show_spread_guides && single_curve {
-        if let Some(bid) = best_bid
-            && bid >= y_range.min
-            && bid <= y_range.max
-        {
-            let y_bid = map_prob_to_y(bid, scale_mode, y_range, plot.top(), plot.bottom());
+    let y_transform = YScaleTransform::from_data(opts.scale, min_p, max_p);
+    let y_ticks = y_transform.generate_ticks(plot, opts.unit);
+
+    scratch.grid_ys.clear();
+    for t in &y_ticks {
+        scratch.grid_ys.push(t.y);
+    }
+    push_horizontal_grid(
+        &mut content,
+        plot,
+        &scratch.grid_ys,
+        theme.palette.grid_line,
+        false,
+    );
+
+    if opts.show_midline_50 {
+        let mid_y = y_transform.prob_to_y(MIDLINE_PROB, plot);
+        if mid_y >= plot.y && mid_y <= plot.y + plot.height {
             content.push_polyline(
                 PolylineLayer::new(
                     vec![
-                        LogicalPoint::new(px(plot.left()), px(y_bid)),
-                        LogicalPoint::new(px(plot.right()), px(y_bid)),
+                        LogicalPoint::new(px(plot.x), px(mid_y)),
+                        LogicalPoint::new(px(plot.x + plot.width), px(mid_y)),
                     ],
                     px(1.0),
-                    theme.palette.market_up.with_opacity(0.60),
+                    theme.palette.divider,
                 )
-                .with_dash(3.0, 3.0),
-            );
-        }
-        if let Some(ask) = best_ask
-            && ask >= y_range.min
-            && ask <= y_range.max
-        {
-            let y_ask = map_prob_to_y(ask, scale_mode, y_range, plot.top(), plot.bottom());
-            content.push_polyline(
-                PolylineLayer::new(
-                    vec![
-                        LogicalPoint::new(px(plot.left()), px(y_ask)),
-                        LogicalPoint::new(px(plot.right()), px(y_ask)),
-                    ],
-                    px(1.0),
-                    theme.palette.market_down.with_opacity(0.60),
-                )
-                .with_dash(3.0, 3.0),
+                .with_dash(4.0, 4.0),
             );
         }
     }
 
-    if let Some(cache) = cache_out.as_deref_mut() {
-        cache.static_layers = content.clone();
-        cache.curves.clear();
-        cache.single_curve = single_curve;
-        cache.show_area_fill = show_area_fill;
-        cache.plot_bottom = plot.bottom();
-        cache.beacon_width = theme.palette.glow.beacon_width;
-        cache.beacon_alpha = theme.palette.glow.beacon_alpha;
+    if opts.show_bid_ask_guides
+        && let Some((bid, ask)) = opts.bid_ask
+    {
+        if bid.is_finite() && (0.0..=1.0).contains(&bid) {
+            let bid_y = y_transform.prob_to_y(bid, plot);
+            content.push_polyline(
+                PolylineLayer::new(
+                    vec![
+                        LogicalPoint::new(px(plot.x), px(bid_y)),
+                        LogicalPoint::new(px(plot.x + plot.width), px(bid_y)),
+                    ],
+                    px(1.0),
+                    theme.palette.market_up.with_opacity(0.65),
+                )
+                .with_dash(3.0, 3.0),
+            );
+        }
+        if ask.is_finite() && (0.0..=1.0).contains(&ask) {
+            let ask_y = y_transform.prob_to_y(ask, plot);
+            content.push_polyline(
+                PolylineLayer::new(
+                    vec![
+                        LogicalPoint::new(px(plot.x), px(ask_y)),
+                        LogicalPoint::new(px(plot.x + plot.width), px(ask_y)),
+                    ],
+                    px(1.0),
+                    theme.palette.market_down.with_opacity(0.65),
+                )
+                .with_dash(3.0, 3.0),
+            );
+        }
     }
 
-    scratch.pill_candidates.clear();
-    let mut beacons: Vec<DiscInstance> = Vec::with_capacity(active_indices.len());
-
-    for &curve_idx in active_indices {
-        let Some(curve) = series.curves.get(curve_idx) else {
-            continue;
-        };
-        decimate_column_4pt(
-            &curve.timestamps,
-            &curve.probs,
-            DecimateTarget {
-                x_min: viewport.view_x_min,
-                x_max: viewport.view_x_max,
-                plot_left: plot.left(),
-                plot_width: plot.w,
-                mode: scale_mode,
-                y_range,
-                plot_top: plot.top(),
-                plot_bottom: plot.bottom(),
-                style: curve_style,
-            },
-            &mut scratch.points,
-        );
-        if scratch.points.is_empty() {
-            continue;
-        }
-        let base_color = curve_color(theme, curve.color_idx);
-        let is_dimmed = hovered_curve_idx.is_some_and(|h| h != curve_idx);
-        let color = if is_dimmed {
-            base_color.with_opacity(0.28)
+    if let Some(primary) = series_inputs.first()
+        && !primary.buffer.candles.is_empty()
+    {
+        let scale = if primary.prob_scale.is_finite() && primary.prob_scale > 0.0 {
+            primary.prob_scale
         } else {
-            base_color
+            1.0
         };
-        let has_beacon = scratch
-            .points
-            .last()
-            .is_some_and(|p| p.x.0 >= plot.left() - 2.0 && p.x.0 <= plot.right() + 2.0);
-        if single_curve && show_area_fill && scratch.points.len() >= 2 {
-            content.push_mesh(ColoredMesh::area_strip(
-                &scratch.points,
-                plot.bottom(),
-                color.with_opacity(0.24),
-                color.with_opacity(0.01),
-            ));
-        }
-        let stroke_w = if single_curve || hovered_curve_idx == Some(curve_idx) {
-            2.2
-        } else {
-            1.75
-        };
-        let line_pts = scratch.points.clone();
-        if let Some(cache) = cache_out.as_deref_mut() {
-            cache.curves.push(CachedBaseCurve {
-                curve_idx,
-                points: line_pts.clone(),
-                base_color,
-                has_beacon,
-            });
-        }
-        content.push_polyline(PolylineLayer::new(line_pts, px(stroke_w), color));
-        if has_beacon
-            && !is_dimmed
-            && let Some(&last_pt) = scratch.points.last()
-        {
-            beacons.push(DiscInstance::new(last_pt, 3.2, color).with_glow(
-                theme.palette.glow.beacon_width,
-                theme.palette.glow.beacon_alpha,
-            ));
-        }
+        let candles = &primary.buffer.candles;
+        let vis_start = candles.partition_point(|c| c.timestamp.as_i64() < x_min_i);
+        let vis_end = candles.partition_point(|c| c.timestamp.as_i64() <= x_max_i);
+        let vis_slice = &candles[vis_start..vis_end];
 
-        if let Some(last_prob) = curve.last_prob {
-            let y_raw = map_prob_to_y(last_prob, scale_mode, y_range, plot.top(), plot.bottom());
-            scratch.pill_candidates.push(PillCandidate {
-                curve_idx,
-                y_raw,
-                y_placed: y_raw,
-                prob: last_prob,
-                color: base_color,
-            });
-        }
-    }
+        if !vis_slice.is_empty() {
+            let bar_w = if vis_slice.len() >= 2 {
+                let dx = (plot.width / (vis_slice.len() as f32)) * 0.68;
+                clamp_f32(dx, 2.0, 14.0)
+            } else {
+                8.0
+            };
 
-    if !beacons.is_empty() {
-        content.push_discs(beacons);
-    }
-
-    let max_pills = ((plot.h / PILL_MIN_SPACING).floor() as usize).max(1);
-    if scratch.pill_candidates.len() > max_pills {
-        scratch
-            .pill_candidates
-            .sort_by(|a, b| b.prob.total_cmp(&a.prob));
-        scratch.pill_candidates.truncate(max_pills);
-    }
-    resolve_pill_collisions(&mut scratch.pill_candidates, plot.top(), plot.bottom());
-    let right_pills: Vec<RightPillLayout> = scratch
-        .pill_candidates
-        .iter()
-        .map(|cand| RightPillLayout {
-            curve_idx: cand.curve_idx,
-            y_placed: cand.y_placed,
-            label: format_odds(cand.prob, odds_unit),
-            bg: cand.color,
-            fg: contrast_fg(theme, cand.color),
-        })
-        .collect();
-
-    let y_ticks: Vec<YTickLabel> = raw_y_ticks
-        .into_iter()
-        .filter(|tick| {
-            tick.y >= plot.top() + 7.0
-                && tick.y <= plot.bottom() - 7.0
-                && !right_pills
+            if opts.show_volume {
+                let max_vol = vis_slice
                     .iter()
-                    .any(|p| (p.y_placed - tick.y).abs() < PILL_HEIGHT)
-        })
-        .collect();
+                    .filter_map(|c| c.volume.to_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .fold(0.0f64, f64::max);
+                if max_vol > 0.0 {
+                    let base_y = plot.y + plot.height;
+                    let max_h = plot.height * VOLUME_BAND_HEIGHT_FRAC;
+                    scratch.volume_bars.clear();
+                    for c in vis_slice {
+                        let vol = c.volume.to_f64().unwrap_or(0.0);
+                        if !(vol.is_finite() && vol > 0.0) {
+                            continue;
+                        }
+                        let frac = clamp_f64(vol / max_vol, 0.0, 1.0) as f32;
+                        let h = (frac * max_h).max(1.0);
+                        let xc = viewport.ts_to_x(c.timestamp.as_i64(), plot);
+                        let is_up = c.close >= c.open;
+                        let col = if is_up {
+                            theme.palette.market_up.with_opacity(0.26)
+                        } else {
+                            theme.palette.market_down.with_opacity(0.26)
+                        };
+                        scratch.volume_bars.push(BarInstance::volume_bar(
+                            xc,
+                            bar_w,
+                            base_y - h,
+                            base_y,
+                            col,
+                        ));
+                    }
+                    if !scratch.volume_bars.is_empty() {
+                        content.push_bars(scratch.volume_bars.clone());
+                    }
+                }
+            }
 
-    BaseChartOutput {
+            if opts.show_candles {
+                scratch.bars.clear();
+                for c in vis_slice {
+                    let (Some(o), Some(h), Some(l), Some(cl)) = (
+                        c.open.to_f64(),
+                        c.high.to_f64(),
+                        c.low.to_f64(),
+                        c.close.to_f64(),
+                    ) else {
+                        continue;
+                    };
+                    let xc = viewport.ts_to_x(c.timestamp.as_i64(), plot);
+                    let oy = y_transform.prob_to_y(clamp_f64(o * scale, 0.0, 1.0), plot);
+                    let cy = y_transform.prob_to_y(clamp_f64(cl * scale, 0.0, 1.0), plot);
+                    let hy = y_transform.prob_to_y(clamp_f64(h * scale, 0.0, 1.0), plot);
+                    let ly = y_transform.prob_to_y(clamp_f64(l * scale, 0.0, 1.0), plot);
+                    let col = if cl >= o {
+                        theme.palette.market_up
+                    } else {
+                        theme.palette.market_down
+                    };
+                    scratch
+                        .bars
+                        .push(BarInstance::candle(xc, bar_w, oy, cy, hy, ly, col));
+                }
+                if !scratch.bars.is_empty() {
+                    content.push_bars(scratch.bars.clone());
+                }
+            }
+        }
+    }
+
+    let single_series = series_inputs.len() == 1;
+    let mut end_pills = Vec::with_capacity(series_inputs.len());
+    scratch.discs.clear();
+
+    for input in series_inputs {
+        let color = theme.series_color(usize::from(input.color_slot));
+        decimate_series_4pt_into(
+            &input.buffer.timestamps_ms,
+            &input.buffer.probs,
+            input.prob_scale,
+            viewport,
+            plot,
+            &y_transform,
+            &mut scratch.decimated_pts,
+        );
+        if scratch.decimated_pts.is_empty() {
+            continue;
+        }
+
+        let curve_pts: &[LogicalPoint] = match opts.curve_style {
+            CurveStyle::Linear => &scratch.decimated_pts,
+            CurveStyle::Step => {
+                expand_step_points_into(&scratch.decimated_pts, &mut scratch.step_pts);
+                &scratch.step_pts
+            }
+        };
+
+        if single_series && opts.show_area && !opts.show_candles && curve_pts.len() >= 2 {
+            let mesh = ColoredMesh::area_strip(
+                curve_pts,
+                plot.y + plot.height,
+                color.with_opacity(0.22),
+                color.with_opacity(0.0),
+            );
+            content.push_mesh(mesh);
+        }
+
+        if curve_pts.len() >= 2 {
+            let mut line = PolylineLayer::new(curve_pts.to_vec(), px(1.75), color);
+            if single_series {
+                line = line.with_glow(theme.palette.glow.line_width, theme.palette.glow.line_alpha);
+            }
+            content.push_polyline(line);
+        }
+
+        if let Some(last_pt) = scratch.decimated_pts.last().copied() {
+            scratch
+                .discs
+                .push(DiscInstance::new(last_pt, 3.0, color).with_glow(
+                    theme.palette.glow.beacon_width,
+                    theme.palette.glow.beacon_alpha,
+                ));
+            let latest_p = input
+                .buffer
+                .latest_prob()
+                .map(|p| clamp_f64(f64::from(p) * input.prob_scale, 0.0, 1.0))
+                .unwrap_or(0.0);
+            end_pills.push(EndPillGeometry {
+                leg: input.leg.clone(),
+                label: input.label.clone(),
+                value_label: format_odds(latest_p, opts.unit),
+                color,
+                raw_y: last_pt.y.0,
+                resolved_y: last_pt.y.0,
+            });
+        }
+    }
+
+    if !scratch.discs.is_empty() {
+        content.push_discs(scratch.discs.clone());
+    }
+
+    resolve_end_pill_positions(
+        &mut end_pills,
+        plot.y,
+        plot.y + plot.height,
+        END_PILL_HEIGHT_PX,
+        END_PILL_MIN_GAP_PX,
+    );
+
+    let x_ticks = build_local_x_ticks(viewport, plot, opts.utc_offset, lang);
+
+    BaseScene {
         content,
         plot,
-        y_range,
+        viewport: *viewport,
+        y_transform,
         y_ticks,
         x_ticks,
-        right_pills,
+        end_pills,
+        is_empty: false,
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct HoverOverlayParams<'a> {
-    pub theme: &'a Theme,
-    pub plot: PlotRect,
-    pub y_range: YRange,
-    pub scale_mode: ProbabilityScaleMode,
-    pub odds_unit: OddsDisplayUnit,
-    pub visible_indices: &'a [usize],
-}
-
-pub fn build_hover_overlay_scene(
-    series: &SeriesStore,
+fn build_local_x_ticks(
     viewport: &ChartViewport,
-    params: HoverOverlayParams<'_>,
-) -> HoverOverlayOutput {
-    let HoverOverlayParams {
-        theme,
-        plot,
-        y_range,
-        scale_mode,
-        odds_unit,
-        visible_indices,
-    } = params;
-
-    let mut content = ChartContent::new();
-    let mut curve_readouts = Vec::new();
-    let mut hover_x = None;
-    let mut hover_y = None;
-    let mut hover_ts_text = None;
-    let mut hover_prob_text = None;
-    let mut ruler_readout = None;
-
-    if let Some(book_p) = viewport.book_hover_price
-        && book_p >= y_range.min
-        && book_p <= y_range.max
-    {
-        let y = map_prob_to_y(book_p, scale_mode, y_range, plot.top(), plot.bottom());
-        content.push_polyline(
-            PolylineLayer::new(
-                vec![
-                    LogicalPoint::new(px(plot.left()), px(y)),
-                    LogicalPoint::new(px(plot.right()), px(y)),
-                ],
-                px(1.25),
-                theme.palette.accent.with_opacity(0.78),
-            )
-            .with_dash(5.0, 4.0),
-        );
+    plot: PlotRect,
+    utc_offset: UtcOffset,
+    lang: &LanguageState,
+) -> Vec<XTick> {
+    if !viewport.has_data || !(plot.width.is_finite() && plot.width > 16.0) {
+        return Vec::new();
     }
-
-    if let Some(cursor) = viewport.hover_pos
-        && plot.contains(cursor)
-    {
-        let x_h = cursor.x.0.clamp(plot.left(), plot.right());
-        let y_h = cursor.y.0.clamp(plot.top(), plot.bottom());
-        let ts_h = viewport.x_to_ts(x_h, plot);
-        let prob_h = y_to_prob(y_h, scale_mode, y_range, plot.top(), plot.bottom());
-
-        hover_x = Some(x_h);
-        hover_y = Some(y_h);
-        hover_ts_text = Some(format_hover_time(ts_h));
-        hover_prob_text = Some(format_odds(prob_h, odds_unit));
-
-        if x_h < plot.right() - 1.0 {
-            let mask_color = theme.palette.chart_contrast_ink.with_opacity(0.64);
-            content.push_mesh(ColoredMesh {
-                vertices: vec![
-                    ColoredVertex::new(x_h, plot.top(), mask_color),
-                    ColoredVertex::new(plot.right(), plot.top(), mask_color),
-                    ColoredVertex::new(plot.right(), plot.bottom(), mask_color),
-                    ColoredVertex::new(x_h, plot.bottom(), mask_color),
-                ],
-                indices: vec![0, 1, 2, 0, 2, 3],
-            });
-        }
-
-        let cross_color = theme.palette.text_muted.with_opacity(0.55);
-        content.push_polyline(
-            PolylineLayer::new(
-                vec![
-                    LogicalPoint::new(px(x_h), px(plot.top())),
-                    LogicalPoint::new(px(x_h), px(plot.bottom())),
-                ],
-                px(1.0),
-                cross_color,
-            )
-            .with_dash(4.0, 4.0),
-        );
-        content.push_polyline(
-            PolylineLayer::new(
-                vec![
-                    LogicalPoint::new(px(plot.left()), px(y_h)),
-                    LogicalPoint::new(px(plot.right()), px(y_h)),
-                ],
-                px(1.0),
-                cross_color,
-            )
-            .with_dash(4.0, 4.0),
-        );
-
-        let capped = visible_indices.len().min(MAX_CHART_CURVES);
-        let mut dots = Vec::with_capacity(capped);
-        for &curve_idx in &visible_indices[..capped] {
-            let Some(curve) = series.curves.get(curve_idx) else {
-                continue;
-            };
-            let Some((_ts, prob)) = series.sample_at_or_before(curve_idx, ts_h) else {
-                continue;
-            };
-            let y_dot = map_prob_to_y(prob, scale_mode, y_range, plot.top(), plot.bottom());
-            let color = curve_color(theme, curve.color_idx);
-            dots.push(DiscInstance::new(
-                LogicalPoint::new(px(x_h), px(y_dot)),
-                3.6,
-                color,
-            ));
-            curve_readouts.push(HoverCurveReadout {
-                curve_idx,
-                label: curve.label.clone(),
-                value_text: format_odds(prob, odds_unit),
-                prob,
-                color,
-            });
-        }
-        curve_readouts.sort_by(|a, b| b.prob.total_cmp(&a.prob));
-        if !dots.is_empty() {
-            content.push_discs(dots);
-        }
-
-        if let Some((t0, p0)) = viewport.ruler_anchor {
-            let x0 = viewport.ts_to_x(t0, plot).clamp(plot.left(), plot.right());
-            let y0 = map_prob_to_y(p0, scale_mode, y_range, plot.top(), plot.bottom());
-            let left_x = x0.min(x_h);
-            let right_x = x0.max(x_h);
-            let band_color = theme.palette.accent.with_opacity(0.10);
-            content.push_mesh(ColoredMesh {
-                vertices: vec![
-                    ColoredVertex::new(left_x, plot.top(), band_color),
-                    ColoredVertex::new(right_x, plot.top(), band_color),
-                    ColoredVertex::new(right_x, plot.bottom(), band_color),
-                    ColoredVertex::new(left_x, plot.bottom(), band_color),
-                ],
-                indices: vec![0, 1, 2, 0, 2, 3],
-            });
-            let accent = theme.palette.accent;
-            content.push_polyline(PolylineLayer::new(
-                vec![
-                    LogicalPoint::new(px(x0), px(plot.top())),
-                    LogicalPoint::new(px(x0), px(plot.bottom())),
-                ],
-                px(1.25),
-                accent,
-            ));
-            content.push_polyline(
-                PolylineLayer::new(
-                    vec![
-                        LogicalPoint::new(px(x0), px(y0)),
-                        LogicalPoint::new(px(x_h), px(y_h)),
-                    ],
-                    px(1.5),
-                    accent,
-                )
-                .with_dash(4.0, 3.0),
-            );
-            let rel_pct = ((prob_h - p0) / p0.max(1e-4)) * 100.0;
-            let pct_sign = if rel_pct > 0.0 { "+" } else { "" };
-            ruler_readout = Some(RulerReadout {
-                delta_prob_text: format_prob_delta(prob_h - p0, odds_unit),
-                delta_pct_text: SmolStr::from(format!("{pct_sign}{rel_pct:.1}%")),
-                delta_time_text: format_duration_delta(ts_h - t0),
-                x: (x0 + x_h) * 0.5,
-                y: (y0 + y_h) * 0.5,
-            });
-        }
+    let span = viewport.span_ms();
+    if !(span.is_finite() && span > 1.0) {
+        return Vec::new();
     }
-
-    HoverOverlayOutput {
-        content,
-        hover_x,
-        hover_y,
-        hover_ts_text,
-        hover_prob_text,
-        curve_readouts,
-        ruler_readout,
+    let max_ticks = ((plot.width / MIN_X_TICK_SPACING_PX).floor() as usize).clamp(2, 8);
+    let mut out = Vec::with_capacity(max_ticks);
+    let span_i = span.round() as i64;
+    for i in 0..max_ticks {
+        let frac = if max_ticks == 1 {
+            0.5
+        } else {
+            (i as f64 + 0.5) / (max_ticks as f64)
+        };
+        let ts_ms = (viewport.x_min_ms + frac * span).round() as i64;
+        let x = viewport.ts_to_x(ts_ms, plot);
+        let label = format_local_axis_tick(ts_ms, span_i, utc_offset, lang);
+        out.push(XTick { x, label });
     }
+    out
 }
 
-pub fn build_depth_base_scene(
-    book: &PredictionBookEngine,
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverSeriesSample {
+    pub leg: PredictionLegRef,
+    pub label: SmolStr,
+    pub color: Color,
+    pub prob: f64,
+    pub formatted_value: SmolStr,
+    pub point_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RangeRulerAnchor {
+    pub ts_ms: i64,
+    pub prob: f64,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RangeRulerEval {
+    pub start_ts_ms: i64,
+    pub end_ts_ms: i64,
+    pub start_prob: f64,
+    pub end_prob: f64,
+    pub delta_pp: f64,
+    pub duration_ms: i64,
+    pub annualized_pp_per_day: Option<f64>,
+    pub start_x: f32,
+    pub end_x: f32,
+    pub start_y: f32,
+    pub end_y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HoverEval {
+    pub snapped_x: f32,
+    pub snapped_ts_ms: i64,
+    pub cursor_y: f32,
+    pub cursor_prob: f64,
+    pub future_dimming_x: Option<f32>,
+    pub series_values: Vec<HoverSeriesSample>,
+    pub ruler: Option<RangeRulerEval>,
+    pub hover_content: ChartContent,
+    pub x_pill_label: SmolStr,
+    pub y_pill_label: SmolStr,
+}
+
+pub fn evaluate_hover(
+    series_inputs: &[SeriesSceneInput<'_>],
+    base: &BaseScene,
+    cursor_x: f32,
+    cursor_y: f32,
+    future_dimming: bool,
+    ruler_anchor: Option<RangeRulerAnchor>,
+    unit: OddsUnit,
+    utc_offset: UtcOffset,
     theme: &Theme,
-    total_w: f32,
-    total_h: f32,
-    odds_unit: OddsDisplayUnit,
-    depth_unit: DepthYAxisUnit,
-    scratch: &mut SceneScratch,
-) -> DepthBaseOutput {
-    let plot = compute_depth_plot_rect(total_w, total_h);
-    let mut content = ChartContent::new();
-
-    let mut x_min = 1.0f64;
-    let mut x_max = 0.0f64;
-    let mut y_max = 0.0f64;
-
-    for pt in &book.depth_bids {
-        x_min = x_min.min(pt.price);
-        x_max = x_max.max(pt.price);
-        y_max = y_max.max(pt.cum_y);
+    lang: &LanguageState,
+) -> Option<HoverEval> {
+    if base.is_empty || series_inputs.is_empty() || !cursor_x.is_finite() || !cursor_y.is_finite() {
+        return None;
     }
-    for pt in &book.depth_asks {
-        x_min = x_min.min(pt.price);
-        x_max = x_max.max(pt.price);
-        y_max = y_max.max(pt.cum_y);
+    let plot = base.plot;
+    if !(plot.width > 0.0 && plot.height > 0.0) {
+        return None;
     }
+    let clamped_x = clamp_f32(cursor_x, plot.x, plot.x + plot.width);
+    let clamped_y = clamp_f32(cursor_y, plot.y, plot.y + plot.height);
+    let target_ts = base.viewport.x_to_ts(clamped_x, plot)?.round() as i64;
 
-    if x_max <= x_min {
-        x_min = 0.0;
-        x_max = 1.0;
-    } else {
-        let pad = ((x_max - x_min) * 0.04).max(0.01);
-        x_min = (x_min - pad).max(0.0);
-        x_max = (x_max + pad).min(1.0);
-    }
-    if y_max <= 0.0 {
-        y_max = 100.0;
-    } else {
-        y_max *= 1.1;
-    }
-
-    let x_span = (x_max - x_min).max(1e-6);
-    let map_x = |price: f64| -> f32 { plot.left() + (((price - x_min) / x_span) as f32) * plot.w };
-    let map_y =
-        |cum: f64| -> f32 { plot.bottom() - ((cum / y_max).clamp(0.0, 1.0) as f32) * plot.h };
-
-    let y_tick_count = 4usize;
-    let mut y_ticks = Vec::with_capacity(y_tick_count);
-    let mut last_dy = f32::INFINITY;
-    for i in 1..=y_tick_count {
-        let val = y_max * (i as f64 / y_tick_count as f64);
-        let y = map_y(val);
-        if y < plot.top() + 6.0 || (last_dy - y).abs() < 18.0 {
-            continue;
+    let mut snapped_ts_ms = target_ts;
+    let mut best_dist = i64::MAX;
+    for input in series_inputs {
+        if let Some(idx) = nearest_timestamp_index(&input.buffer.timestamps_ms, target_ts) {
+            let ts = input.buffer.timestamps_ms[idx];
+            let dist = ts.abs_diff(target_ts) as i64;
+            if dist < best_dist {
+                best_dist = dist;
+                snapped_ts_ms = ts;
+            }
         }
-        last_dy = y;
-        let text = match depth_unit {
-            DepthYAxisUnit::Shares => format_compact_shares(val),
-            DepthYAxisUnit::NotionalUsdc => format_compact_usdc(val),
+    }
+
+    let snapped_x = clamp_f32(
+        base.viewport.ts_to_x(snapped_ts_ms, plot),
+        plot.x,
+        plot.x + plot.width,
+    );
+    let cursor_prob = base.y_transform.y_to_prob(clamped_y, plot);
+
+    let mut hover_content = ChartContent::new();
+
+    let future_dimming_x = if future_dimming {
+        let right = plot.x + plot.width;
+        if right > snapped_x + 0.5 {
+            hover_content.push_mesh(rect_mesh(
+                snapped_x,
+                plot.y,
+                right,
+                plot.y + plot.height,
+                theme.palette.scrim.with_opacity(0.35),
+            ));
+        }
+        Some(snapped_x)
+    } else {
+        None
+    };
+
+    let mut series_values = Vec::with_capacity(series_inputs.len());
+    let mut discs = Vec::with_capacity(series_inputs.len());
+    for input in series_inputs {
+        let Some(idx) = nearest_timestamp_index(&input.buffer.timestamps_ms, snapped_ts_ms) else {
+            continue;
         };
-        y_ticks.push(YTickLabel { y, text });
-        content.push_polyline(PolylineLayer::new(
-            vec![
-                LogicalPoint::new(px(plot.left()), px(y)),
-                LogicalPoint::new(px(plot.right()), px(y)),
-            ],
-            px(1.0),
-            theme.palette.grid_line,
+        let raw_p = input.buffer.probs[idx];
+        let scale = if input.prob_scale.is_finite() && input.prob_scale > 0.0 {
+            input.prob_scale
+        } else {
+            1.0
+        };
+        let prob = clamp_f64(f64::from(raw_p) * scale, 0.0, 1.0);
+        let py = base.y_transform.prob_to_y(prob, plot);
+        let color = theme.series_color(usize::from(input.color_slot));
+        discs.push(DiscInstance::new(
+            LogicalPoint::new(px(snapped_x), px(py)),
+            4.0,
+            color,
         ));
-    }
-
-    let x_tick_count = 5usize;
-    let mut x_ticks = Vec::with_capacity(x_tick_count);
-    let mut last_dx = f32::NEG_INFINITY;
-    for i in 0..x_tick_count {
-        let frac = (i as f64 + 0.5) / x_tick_count as f64;
-        let price = x_min + x_span * frac;
-        let x = map_x(price);
-        if x < plot.left() + 14.0 || x > plot.right() - 20.0 || x - last_dx < 52.0 {
-            continue;
-        }
-        last_dx = x;
-        x_ticks.push(XTickLabel {
-            x,
-            text: format_odds(price, odds_unit),
+        series_values.push(HoverSeriesSample {
+            leg: input.leg.clone(),
+            label: input.label.clone(),
+            color,
+            prob,
+            formatted_value: format_odds(prob, unit),
+            point_y: py,
         });
     }
 
-    scratch.depth_bid_pts.clear();
-    if let Some(first) = book.depth_bids.first() {
-        let mut prev_y = map_y(0.0);
-        let mut prev_x = map_x(first.price);
-        scratch
-            .depth_bid_pts
-            .push(LogicalPoint::new(px(prev_x), px(prev_y)));
-        for pt in &book.depth_bids {
-            let x = map_x(pt.price);
-            let y = map_y(pt.cum_y);
-            if (x - prev_x).abs() > 0.01 {
-                scratch
-                    .depth_bid_pts
-                    .push(LogicalPoint::new(px(x), px(prev_y)));
-            }
-            scratch.depth_bid_pts.push(LogicalPoint::new(px(x), px(y)));
-            prev_x = x;
-            prev_y = y;
+    let ruler = ruler_anchor.map(|anchor| {
+        let end_prob = series_values
+            .first()
+            .map_or(cursor_prob, |sample| sample.prob);
+        let end_y = series_values
+            .first()
+            .map_or(clamped_y, |sample| sample.point_y);
+        let delta_pp = (end_prob - anchor.prob) * 100.0;
+        let duration_ms = snapped_ts_ms.saturating_sub(anchor.ts_ms);
+        let days = (duration_ms.abs() as f64) / 86_400_000.0;
+        let annualized_pp_per_day = if days > 1e-4 {
+            let rate = delta_pp / days;
+            rate.is_finite().then_some(rate)
+        } else {
+            None
+        };
+        let rx0 = anchor.x.min(snapped_x);
+        let rx1 = anchor.x.max(snapped_x);
+        let shade_color = if delta_pp >= 0.0 {
+            theme.palette.market_up.with_opacity(0.14)
+        } else {
+            theme.palette.market_down.with_opacity(0.14)
+        };
+        let line_color = if delta_pp >= 0.0 {
+            theme.palette.market_up
+        } else {
+            theme.palette.market_down
+        };
+        if rx1 > rx0 + 0.5 {
+            hover_content.push_mesh(rect_mesh(
+                rx0,
+                plot.y,
+                rx1,
+                plot.y + plot.height,
+                shade_color,
+            ));
         }
-        scratch.depth_bid_pts.reverse();
-    }
-
-    if scratch.depth_bid_pts.len() >= 2 {
-        content.push_mesh(ColoredMesh::area_strip(
-            &scratch.depth_bid_pts,
-            plot.bottom(),
-            theme.palette.market_up.with_opacity(0.28),
-            theme.palette.market_up.with_opacity(0.03),
-        ));
-        content.push_polyline(PolylineLayer::new(
-            scratch.depth_bid_pts.clone(),
-            px(1.75),
-            theme.palette.market_up,
-        ));
-    }
-
-    scratch.depth_ask_pts.clear();
-    if let Some(first) = book.depth_asks.first() {
-        let mut prev_y = map_y(0.0);
-        let mut prev_x = map_x(first.price);
-        scratch
-            .depth_ask_pts
-            .push(LogicalPoint::new(px(prev_x), px(prev_y)));
-        for pt in &book.depth_asks {
-            let x = map_x(pt.price);
-            let y = map_y(pt.cum_y);
-            if (x - prev_x).abs() > 0.01 {
-                scratch
-                    .depth_ask_pts
-                    .push(LogicalPoint::new(px(x), px(prev_y)));
-            }
-            scratch.depth_ask_pts.push(LogicalPoint::new(px(x), px(y)));
-            prev_x = x;
-            prev_y = y;
-        }
-    }
-
-    if scratch.depth_ask_pts.len() >= 2 {
-        content.push_mesh(ColoredMesh::area_strip(
-            &scratch.depth_ask_pts,
-            plot.bottom(),
-            theme.palette.market_down.with_opacity(0.28),
-            theme.palette.market_down.with_opacity(0.03),
-        ));
-        content.push_polyline(PolylineLayer::new(
-            scratch.depth_ask_pts.clone(),
-            px(1.75),
-            theme.palette.market_down,
-        ));
-    }
-
-    let mid_x = book.mid_price.map(|mid| {
-        let mx = map_x(mid);
-        content.push_polyline(
+        hover_content.push_polyline(
             PolylineLayer::new(
                 vec![
-                    LogicalPoint::new(px(mx), px(plot.top())),
-                    LogicalPoint::new(px(mx), px(plot.bottom())),
+                    LogicalPoint::new(px(anchor.x), px(anchor.y)),
+                    LogicalPoint::new(px(snapped_x), px(end_y)),
                 ],
-                px(1.0),
-                theme.palette.text_muted.with_opacity(0.55),
+                px(1.5),
+                line_color,
             )
-            .with_dash(4.0, 4.0),
+            .with_dash(4.0, 3.0),
         );
-        mx
+        RangeRulerEval {
+            start_ts_ms: anchor.ts_ms,
+            end_ts_ms: snapped_ts_ms,
+            start_prob: anchor.prob,
+            end_prob,
+            delta_pp,
+            duration_ms,
+            annualized_pp_per_day,
+            start_x: anchor.x,
+            end_x: snapped_x,
+            start_y: anchor.y,
+            end_y,
+        }
     });
 
-    DepthBaseOutput {
+    push_vertical_crosshair(&mut hover_content, plot, snapped_x, theme.palette.text_dim);
+    if !discs.is_empty() {
+        hover_content.push_discs(discs);
+    }
+
+    let x_pill_label = format_local_hover_timestamp(snapped_ts_ms, utc_offset, lang);
+    let y_pill_label = format_odds(cursor_prob, unit);
+
+    Some(HoverEval {
+        snapped_x,
+        snapped_ts_ms,
+        cursor_y: clamped_y,
+        cursor_prob,
+        future_dimming_x,
+        series_values,
+        ruler,
+        hover_content,
+        x_pill_label,
+        y_pill_label,
+    })
+}
+
+fn nearest_timestamp_index(timestamps: &[i64], target_ts: i64) -> Option<usize> {
+    if timestamps.is_empty() {
+        return None;
+    }
+    let pos = timestamps.partition_point(|&ts| ts < target_ts);
+    if pos == 0 {
+        Some(0)
+    } else if pos >= timestamps.len() {
+        Some(timestamps.len() - 1)
+    } else {
+        let d_left = target_ts.abs_diff(timestamps[pos - 1]);
+        let d_right = timestamps[pos].abs_diff(target_ts);
+        if d_left <= d_right {
+            Some(pos - 1)
+        } else {
+            Some(pos)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DistributionMarker {
+    pub x: f32,
+    pub label: SmolStr,
+    pub value_label: SmolStr,
+    pub color: Color,
+}
+
+#[derive(Clone, Debug)]
+pub struct DistributionScene {
+    pub content: ChartContent,
+    pub plot: PlotRect,
+    pub x_ticks: Vec<XTick>,
+    pub left_y_ticks: Vec<AxisTick>,
+    pub right_y_ticks: Vec<AxisTick>,
+    pub ev_marker: Option<DistributionMarker>,
+    pub quantile_markers: [Option<DistributionMarker>; 3],
+    pub has_24h_comparison: bool,
+    pub is_empty: bool,
+}
+
+pub fn build_distribution_scene(
+    dist: Option<&ImpliedDistribution>,
+    plot: PlotRect,
+    theme: &Theme,
+    scratch: &mut PredictionSceneScratch,
+) -> DistributionScene {
+    scratch.clear();
+    let mut content = ChartContent::new();
+    let Some(dist) = dist else {
+        return DistributionScene {
+            content,
+            plot,
+            x_ticks: Vec::new(),
+            left_y_ticks: Vec::new(),
+            right_y_ticks: Vec::new(),
+            ev_marker: None,
+            quantile_markers: [None, None, None],
+            has_24h_comparison: false,
+            is_empty: true,
+        };
+    };
+
+    if dist.buckets.is_empty()
+        || !(plot.width.is_finite()
+            && plot.width > 1.0
+            && plot.height.is_finite()
+            && plot.height > 1.0)
+    {
+        return DistributionScene {
+            content,
+            plot,
+            x_ticks: Vec::new(),
+            left_y_ticks: Vec::new(),
+            right_y_ticks: Vec::new(),
+            ev_marker: None,
+            quantile_markers: [None, None, None],
+            has_24h_comparison: false,
+            is_empty: true,
+        };
+    }
+
+    let n = dist.buckets.len();
+    let max_pdf = dist
+        .buckets
+        .iter()
+        .map(|b| b.pdf.max(b.pdf_24h_ago.unwrap_or(0.0)))
+        .fold(0.0f64, f64::max)
+        .max(0.05);
+    let pdf_top = (max_pdf * 1.15).min(1.0);
+
+    let left_scale = compute_nice_scale(0.0, pdf_top * 100.0, 4);
+    let left_y_ticks: Vec<AxisTick> = left_scale
+        .ticks
+        .iter()
+        .map(|&pct| {
+            let p = pct * 0.01;
+            AxisTick {
+                y: plot.value_to_y(p, 0.0, pdf_top),
+                label: format_odds_axis(p, OddsUnit::Percent),
+            }
+        })
+        .collect();
+    let right_y_ticks: Vec<AxisTick> = [0.0, 0.25, 0.50, 0.75, 1.0]
+        .iter()
+        .map(|&p| AxisTick {
+            y: plot.value_to_y(p, 0.0, 1.0),
+            label: format_odds_axis(p, OddsUnit::Percent),
+        })
+        .collect();
+
+    scratch.grid_ys.clear();
+    for t in &right_y_ticks {
+        scratch.grid_ys.push(t.y);
+    }
+    push_horizontal_grid(
+        &mut content,
+        plot,
+        &scratch.grid_ys,
+        theme.palette.grid_line,
+        false,
+    );
+
+    let slot_w = plot.width / (n as f32);
+    let bar_w = clamp_f32(slot_w * 0.56, 3.0, 36.0);
+    let base_y = plot.y + plot.height;
+    let has_24h_comparison = dist.buckets.iter().all(|b| b.pdf_24h_ago.is_some());
+
+    scratch.bars.clear();
+    let mut cdf_pts = Vec::with_capacity(n);
+    let mut cdf_24h_pts = Vec::with_capacity(n);
+    let mut x_ticks = Vec::with_capacity(n);
+
+    for (idx, bucket) in dist.buckets.iter().enumerate() {
+        let xc = plot.index_to_x(idx, n);
+        if has_24h_comparison && let Some(p24) = bucket.pdf_24h_ago {
+            let y24 = plot.value_to_y(p24, 0.0, pdf_top);
+            scratch.bars.push(BarInstance::volume_bar(
+                xc - bar_w * 0.18,
+                (bar_w * 0.55).max(2.0),
+                y24,
+                base_y,
+                theme.palette.text_dim.with_opacity(0.45),
+            ));
+        }
+        let y_pdf = plot.value_to_y(bucket.pdf, 0.0, pdf_top);
+        let pdf_x = if has_24h_comparison {
+            xc + bar_w * 0.14
+        } else {
+            xc
+        };
+        let pdf_w = if has_24h_comparison {
+            (bar_w * 0.65).max(2.0)
+        } else {
+            bar_w
+        };
+        scratch.bars.push(BarInstance::volume_bar(
+            pdf_x,
+            pdf_w,
+            y_pdf,
+            base_y,
+            theme.series_color(0).with_opacity(0.75),
+        ));
+
+        let y_cdf = plot.value_to_y(bucket.cdf, 0.0, 1.0);
+        cdf_pts.push(LogicalPoint::new(px(xc), px(y_cdf)));
+        if let Some(c24) = bucket.cdf_24h_ago {
+            let y_c24 = plot.value_to_y(c24, 0.0, 1.0);
+            cdf_24h_pts.push(LogicalPoint::new(px(xc), px(y_c24)));
+        }
+
+        x_ticks.push(XTick {
+            x: xc,
+            label: bucket.label.clone(),
+        });
+    }
+
+    if !scratch.bars.is_empty() {
+        content.push_bars(scratch.bars.clone());
+    }
+    if cdf_24h_pts.len() >= 2 {
+        content.push_polyline(
+            PolylineLayer::new(
+                cdf_24h_pts,
+                px(1.25),
+                theme.palette.text_muted.with_opacity(0.65),
+            )
+            .with_dash(3.0, 3.0),
+        );
+    }
+    if cdf_pts.len() >= 2 {
+        content.push_polyline(PolylineLayer::new(cdf_pts, px(2.0), theme.series_color(1)));
+    }
+
+    let ev_x = map_strike_to_x(dist, dist.expected_value, plot);
+    content.push_polyline(
+        PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(ev_x), px(plot.y)),
+                LogicalPoint::new(px(ev_x), px(base_y)),
+            ],
+            px(1.5),
+            theme.palette.accent,
+        )
+        .with_dash(4.0, 2.0),
+    );
+    let ev_marker = Some(DistributionMarker {
+        x: ev_x,
+        label: SmolStr::new_static("EV"),
+        value_label: format_strike_value(dist.expected_value, dist.unit),
+        color: theme.palette.accent,
+    });
+
+    let q_specs = [
+        ("P25", dist.p25, theme.palette.text_secondary),
+        ("P50", dist.p50, theme.palette.info),
+        ("P75", dist.p75, theme.palette.text_secondary),
+    ];
+    let mut quantile_markers: [Option<DistributionMarker>; 3] = [None, None, None];
+    for (i, (tag, val, col)) in q_specs.into_iter().enumerate() {
+        let qx = map_strike_to_x(dist, val, plot);
+        content.push_polyline(
+            PolylineLayer::new(
+                vec![
+                    LogicalPoint::new(px(qx), px(plot.y)),
+                    LogicalPoint::new(px(qx), px(base_y)),
+                ],
+                px(1.0),
+                col.with_opacity(0.65),
+            )
+            .with_dash(2.0, 3.0),
+        );
+        quantile_markers[i] = Some(DistributionMarker {
+            x: qx,
+            label: SmolStr::new_static(tag),
+            value_label: format_strike_value(val, dist.unit),
+            color: col,
+        });
+    }
+
+    DistributionScene {
         content,
         plot,
-        x_min,
-        x_max,
-        y_max,
-        y_ticks,
         x_ticks,
-        mid_x,
+        left_y_ticks,
+        right_y_ticks,
+        ev_marker,
+        quantile_markers,
+        has_24h_comparison,
+        is_empty: false,
     }
 }
 
-pub fn build_depth_hover_scene(
-    book: &PredictionBookEngine,
-    base: DepthBaseMeta,
-    hover_pos: Option<LogicalPoint>,
+fn map_strike_to_x(dist: &ImpliedDistribution, value: f64, plot: PlotRect) -> f32 {
+    let n = dist.buckets.len();
+    if n <= 1 {
+        return plot.x + plot.width * 0.5;
+    }
+    let first = dist.buckets[0].strike_value;
+    let last = dist.buckets[n - 1].strike_value;
+    if value <= first {
+        return plot.index_to_x(0, n);
+    }
+    if value >= last {
+        return plot.index_to_x(n - 1, n);
+    }
+    for i in 0..(n - 1) {
+        let a = dist.buckets[i].strike_value;
+        let b = dist.buckets[i + 1].strike_value;
+        if value >= a && value <= b {
+            let frac = if (b - a).abs() > 1e-12 {
+                clamp_f64((value - a) / (b - a), 0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let xa = plot.index_to_x(i, n);
+            let xb = plot.index_to_x(i + 1, n);
+            return xa + frac * (xb - xa);
+        }
+    }
+    plot.index_to_x(n - 1, n)
+}
+
+#[derive(Clone, Debug)]
+pub struct DepthScene {
+    pub content: ChartContent,
+    pub plot: PlotRect,
+    pub x_ticks: Vec<XTick>,
+    pub y_ticks: Vec<AxisTick>,
+    pub bid_2pp_x: Option<f32>,
+    pub ask_2pp_x: Option<f32>,
+    pub mid_x: Option<f32>,
+    pub is_empty: bool,
+}
+
+pub fn build_depth_scene(
+    book: &GroupedBookSnapshot,
+    plot: PlotRect,
+    unit: OddsUnit,
     theme: &Theme,
-    odds_unit: OddsDisplayUnit,
-    depth_unit: DepthYAxisUnit,
-) -> DepthHoverOutput {
+    scratch: &mut PredictionSceneScratch,
+) -> DepthScene {
+    scratch.clear();
     let mut content = ChartContent::new();
-    let Some(cursor) = hover_pos else {
-        return DepthHoverOutput {
+
+    if book.is_empty
+        || (book.bid_prices.is_empty() && book.ask_prices.is_empty())
+        || !(plot.width.is_finite()
+            && plot.width > 1.0
+            && plot.height.is_finite()
+            && plot.height > 1.0)
+    {
+        return DepthScene {
             content,
-            hover_x: None,
-            hover_y: None,
-            side_is_bid: true,
-            price_text: SmolStr::new_static(""),
-            cum_text: SmolStr::new_static(""),
-            avg_price_text: SmolStr::new_static(""),
-        };
-    };
-    if !base.plot.contains(cursor) {
-        return DepthHoverOutput {
-            content,
-            hover_x: None,
-            hover_y: None,
-            side_is_bid: true,
-            price_text: SmolStr::new_static(""),
-            cum_text: SmolStr::new_static(""),
-            avg_price_text: SmolStr::new_static(""),
+            plot,
+            x_ticks: Vec::new(),
+            y_ticks: Vec::new(),
+            bid_2pp_x: None,
+            ask_2pp_x: None,
+            mid_x: None,
+            is_empty: true,
         };
     }
 
-    let x = clamp_f32(cursor.x.0, base.plot.left(), base.plot.right());
-    let norm_x = f64::from((x - base.plot.left()) / base.plot.w.max(1.0));
-    let target_price = base.x_min + norm_x * (base.x_max - base.x_min);
+    let mut min_px = f64::INFINITY;
+    let mut max_px = f64::NEG_INFINITY;
+    let mut max_notional = 0.0f64;
 
-    let (side_is_bid, nearest): (bool, Option<&DepthCurvePoint>) = match book.mid_price {
-        Some(mid) if target_price <= mid => (
-            true,
-            find_nearest_depth_desc(&book.depth_bids, target_price),
-        ),
-        Some(_) => (
-            false,
-            find_nearest_depth_asc(&book.depth_asks, target_price),
-        ),
-        None => (
-            true,
-            find_nearest_depth_desc(&book.depth_bids, target_price)
-                .or_else(|| find_nearest_depth_asc(&book.depth_asks, target_price)),
-        ),
-    };
+    for (&p, &n) in book.bid_prices.iter().zip(book.bid_cum_notional.iter()) {
+        if p.is_finite() {
+            min_px = min_px.min(p);
+            max_px = max_px.max(p);
+        }
+        if n.is_finite() {
+            max_notional = max_notional.max(n);
+        }
+    }
+    for (&p, &n) in book.ask_prices.iter().zip(book.ask_cum_notional.iter()) {
+        if p.is_finite() {
+            min_px = min_px.min(p);
+            max_px = max_px.max(p);
+        }
+        if n.is_finite() {
+            max_notional = max_notional.max(n);
+        }
+    }
 
-    let Some(pt) = nearest else {
-        return DepthHoverOutput {
+    if !(min_px.is_finite() && max_px.is_finite() && max_notional.is_finite() && max_notional > 0.0)
+    {
+        return DepthScene {
             content,
-            hover_x: None,
-            hover_y: None,
-            side_is_bid,
-            price_text: SmolStr::new_static(""),
-            cum_text: SmolStr::new_static(""),
-            avg_price_text: SmolStr::new_static(""),
+            plot,
+            x_ticks: Vec::new(),
+            y_ticks: Vec::new(),
+            bid_2pp_x: None,
+            ask_2pp_x: None,
+            mid_x: None,
+            is_empty: true,
         };
+    }
+
+    if (max_px - min_px).abs() < 0.01 {
+        let mid = 0.5 * (min_px + max_px);
+        min_px = clamp_f64(mid - 0.05, 0.0, 1.0);
+        max_px = clamp_f64(mid + 0.05, min_px + 0.01, 1.0);
+    }
+    let y_max = max_notional * 1.1;
+    let base_y = plot.y + plot.height;
+    let px_to_x = |price: f64| -> f32 {
+        let norm = clamp_f64((price - min_px) / (max_px - min_px).max(1e-9), 0.0, 1.0) as f32;
+        plot.x + norm * plot.width
     };
 
-    let snap_x = base.plot.left()
-        + (((pt.price - base.x_min) / (base.x_max - base.x_min).max(1e-6)) as f32) * base.plot.w;
-    let snap_y = base.plot.bottom()
-        - ((pt.cum_y / base.y_max.max(1e-6)).clamp(0.0, 1.0) as f32) * base.plot.h;
+    let y_scale = compute_nice_scale(0.0, y_max, 4);
+    let y_ticks: Vec<AxisTick> = y_scale
+        .ticks
+        .iter()
+        .filter(|&&v| v >= 0.0 && v <= y_max + 1e-6)
+        .map(|&v| AxisTick {
+            y: plot.value_to_y(v, 0.0, y_max),
+            label: format_compact_usd(v),
+        })
+        .collect();
+    scratch.grid_ys.clear();
+    for t in &y_ticks {
+        scratch.grid_ys.push(t.y);
+    }
+    push_horizontal_grid(
+        &mut content,
+        plot,
+        &scratch.grid_ys,
+        theme.palette.grid_line,
+        false,
+    );
 
-    let color = if side_is_bid {
-        theme.palette.market_up
+    if !book.bid_prices.is_empty() {
+        scratch.depth_bid_pts.clear();
+        for (&p, &cum_n) in book
+            .bid_prices
+            .iter()
+            .zip(book.bid_cum_notional.iter())
+            .rev()
+        {
+            scratch.depth_bid_pts.push(LogicalPoint::new(
+                px(px_to_x(p)),
+                px(plot.value_to_y(cum_n, 0.0, y_max)),
+            ));
+        }
+        expand_step_points_into(&scratch.depth_bid_pts, &mut scratch.step_pts);
+        if scratch.step_pts.len() >= 2 {
+            content.push_mesh(ColoredMesh::area_strip(
+                &scratch.step_pts,
+                base_y,
+                theme.palette.market_up.with_opacity(0.24),
+                theme.palette.market_up.with_opacity(0.02),
+            ));
+            content.push_polyline(
+                PolylineLayer::new(scratch.step_pts.clone(), px(1.75), theme.palette.market_up)
+                    .with_glow(
+                        theme.palette.glow.depth_width,
+                        theme.palette.glow.depth_alpha,
+                    ),
+            );
+        }
+    }
+
+    if !book.ask_prices.is_empty() {
+        scratch.depth_ask_pts.clear();
+        for (&p, &cum_n) in book.ask_prices.iter().zip(book.ask_cum_notional.iter()) {
+            scratch.depth_ask_pts.push(LogicalPoint::new(
+                px(px_to_x(p)),
+                px(plot.value_to_y(cum_n, 0.0, y_max)),
+            ));
+        }
+        expand_step_points_into(&scratch.depth_ask_pts, &mut scratch.step_pts);
+        if scratch.step_pts.len() >= 2 {
+            content.push_mesh(ColoredMesh::area_strip(
+                &scratch.step_pts,
+                base_y,
+                theme.palette.market_down.with_opacity(0.24),
+                theme.palette.market_down.with_opacity(0.02),
+            ));
+            content.push_polyline(
+                PolylineLayer::new(
+                    scratch.step_pts.clone(),
+                    px(1.75),
+                    theme.palette.market_down,
+                )
+                .with_glow(
+                    theme.palette.glow.depth_width,
+                    theme.palette.glow.depth_alpha,
+                ),
+            );
+        }
+    }
+
+    let (mid_x, bid_2pp_x, ask_2pp_x) = if let Some(mid) = book.mid.filter(|m| m.is_finite()) {
+        let mx = px_to_x(mid);
+        let b2_px = clamp_f64(mid - DEPTH_BAND_PP, LOGIT_PROB_MIN, LOGIT_PROB_MAX);
+        let a2_px = clamp_f64(mid + DEPTH_BAND_PP, LOGIT_PROB_MIN, LOGIT_PROB_MAX);
+        let b2x = (b2_px >= min_px && b2_px <= max_px).then(|| px_to_x(b2_px));
+        let a2x = (a2_px >= min_px && a2_px <= max_px).then(|| px_to_x(a2_px));
+
+        content.push_polyline(
+            PolylineLayer::new(
+                vec![
+                    LogicalPoint::new(px(mx), px(plot.y)),
+                    LogicalPoint::new(px(mx), px(base_y)),
+                ],
+                px(1.0),
+                theme.palette.divider,
+            )
+            .with_dash(2.0, 3.0),
+        );
+        if let Some(bx) = b2x {
+            content.push_polyline(
+                PolylineLayer::new(
+                    vec![
+                        LogicalPoint::new(px(bx), px(plot.y)),
+                        LogicalPoint::new(px(bx), px(base_y)),
+                    ],
+                    px(1.0),
+                    theme.palette.market_up.with_opacity(0.55),
+                )
+                .with_dash(3.0, 3.0),
+            );
+        }
+        if let Some(ax) = a2x {
+            content.push_polyline(
+                PolylineLayer::new(
+                    vec![
+                        LogicalPoint::new(px(ax), px(plot.y)),
+                        LogicalPoint::new(px(ax), px(base_y)),
+                    ],
+                    px(1.0),
+                    theme.palette.market_down.with_opacity(0.55),
+                )
+                .with_dash(3.0, 3.0),
+            );
+        }
+        (Some(mx), b2x, a2x)
     } else {
-        theme.palette.market_down
-    };
-    let cross = theme.palette.text_muted.with_opacity(0.5);
-    content.push_polyline(
-        PolylineLayer::new(
-            vec![
-                LogicalPoint::new(px(snap_x), px(base.plot.top())),
-                LogicalPoint::new(px(snap_x), px(base.plot.bottom())),
-            ],
-            px(1.0),
-            cross,
-        )
-        .with_dash(4.0, 4.0),
-    );
-    content.push_polyline(
-        PolylineLayer::new(
-            vec![
-                LogicalPoint::new(px(base.plot.left()), px(snap_y)),
-                LogicalPoint::new(px(base.plot.right()), px(snap_y)),
-            ],
-            px(1.0),
-            cross,
-        )
-        .with_dash(4.0, 4.0),
-    );
-    content.push_discs(vec![DiscInstance::new(
-        LogicalPoint::new(px(snap_x), px(snap_y)),
-        4.0,
-        color,
-    )]);
-
-    let cum_text = match depth_unit {
-        DepthYAxisUnit::Shares => format_compact_shares(pt.cum_y),
-        DepthYAxisUnit::NotionalUsdc => format_compact_usdc(pt.cum_y),
+        (None, None, None)
     };
 
-    DepthHoverOutput {
+    let x_scale = compute_nice_scale(min_px * 100.0, max_px * 100.0, 5);
+    let x_ticks: Vec<XTick> = x_scale
+        .ticks
+        .into_iter()
+        .map(|pct| pct * 0.01)
+        .filter(|&p| p >= min_px - 1e-6 && p <= max_px + 1e-6)
+        .map(|p| XTick {
+            x: px_to_x(p),
+            label: format_odds_axis(p, unit),
+        })
+        .collect();
+
+    DepthScene {
         content,
-        hover_x: Some(snap_x),
-        hover_y: Some(snap_y),
-        side_is_bid,
-        price_text: format_odds(pt.price, odds_unit),
-        cum_text,
-        avg_price_text: format_odds(pt.avg_price, odds_unit),
+        plot,
+        x_ticks,
+        y_ticks,
+        bid_2pp_x,
+        ask_2pp_x,
+        mid_x,
+        is_empty: false,
     }
 }
 
-fn find_nearest_depth_desc(
-    points: &[DepthCurvePoint],
-    target_price: f64,
-) -> Option<&DepthCurvePoint> {
-    if points.is_empty() {
-        return None;
-    }
-    let pos = points.partition_point(|pt| pt.price > target_price);
-    if pos == 0 {
-        Some(&points[0])
-    } else if pos >= points.len() {
-        Some(&points[points.len() - 1])
-    } else {
-        let left = &points[pos - 1];
-        let right = &points[pos];
-        if (left.price - target_price).abs() <= (right.price - target_price).abs() {
-            Some(left)
-        } else {
-            Some(right)
-        }
-    }
-}
-
-fn find_nearest_depth_asc(
-    points: &[DepthCurvePoint],
-    target_price: f64,
-) -> Option<&DepthCurvePoint> {
-    if points.is_empty() {
-        return None;
-    }
-    let pos = points.partition_point(|pt| pt.price < target_price);
-    if pos == 0 {
-        Some(&points[0])
-    } else if pos >= points.len() {
-        Some(&points[points.len() - 1])
-    } else {
-        let left = &points[pos - 1];
-        let right = &points[pos];
-        if (left.price - target_price).abs() <= (right.price - target_price).abs() {
-            Some(left)
-        } else {
-            Some(right)
-        }
+fn rect_mesh(x0: f32, y0: f32, x1: f32, y1: f32, color: Color) -> ColoredMesh {
+    ColoredMesh {
+        vertices: vec![
+            ColoredVertex::new(x0, y0, color),
+            ColoredVertex::new(x1, y0, color),
+            ColoredVertex::new(x1, y1, color),
+            ColoredVertex::new(x0, y1, color),
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
     }
 }

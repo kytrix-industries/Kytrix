@@ -1,181 +1,318 @@
-use ui::math::LogicalPoint;
+use ui::{
+    finance::plot_frame::PlotRect,
+    math::{clamp_f32, clamp_f64},
+};
 
-use crate::math::YRange;
+pub const BREAKPOINT_NARROW_MAX: f32 = 520.0;
+pub const BREAKPOINT_MEDIUM_MAX: f32 = 840.0;
+pub const MIN_VISIBLE_SPAN_MS: f64 = 60_000.0;
+pub const WHEEL_ZOOM_SENSITIVITY: f64 = 0.0018;
+pub const XAXIS_STRETCH_SENSITIVITY: f64 = 0.006;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PlotRect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BreakpointTier {
+    Narrow,
+    Medium,
+    #[default]
+    Wide,
 }
 
-impl PlotRect {
-    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
-    }
-
-    pub const fn left(self) -> f32 {
-        self.x
-    }
-
-    pub const fn right(self) -> f32 {
-        self.x + self.w
-    }
-
-    pub const fn top(self) -> f32 {
-        self.y
-    }
-
-    pub const fn bottom(self) -> f32 {
-        self.y + self.h
-    }
-
-    pub fn contains(self, pt: LogicalPoint) -> bool {
-        pt.x.0 >= self.x && pt.x.0 <= self.right() && pt.y.0 >= self.y && pt.y.0 <= self.bottom()
+impl BreakpointTier {
+    pub fn from_width(width_px: f32) -> Self {
+        if !(width_px.is_finite() && width_px >= BREAKPOINT_NARROW_MAX) {
+            Self::Narrow
+        } else if width_px < BREAKPOINT_MEDIUM_MAX {
+            Self::Medium
+        } else {
+            Self::Wide
+        }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+pub fn compute_safe_plot_rect(
+    container_w: f32,
+    container_h: f32,
+    pad_left: f32,
+    pad_top: f32,
+    pad_right: f32,
+    pad_bottom: f32,
+) -> PlotRect {
+    let cw = if container_w.is_finite() && container_w > 0.0 {
+        container_w
+    } else {
+        0.0
+    };
+    let ch = if container_h.is_finite() && container_h > 0.0 {
+        container_h
+    } else {
+        0.0
+    };
+    let pl = clamp_f32(pad_left, 0.0, cw);
+    let pr = clamp_f32(pad_right, 0.0, (cw - pl).max(0.0));
+    let w = (cw - pl - pr).max(0.0);
+
+    let pt = clamp_f32(pad_top, 0.0, ch);
+    let pb = clamp_f32(pad_bottom, 0.0, (ch - pt).max(0.0));
+    let h = (ch - pt - pb).max(0.0);
+
+    PlotRect::new(pl, pt, w, h)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChartViewport {
-    pub data_x_min: i64,
-    pub data_x_max: i64,
-    pub view_x_min: i64,
-    pub view_x_max: i64,
-    pub user_panned: bool,
-    pub user_y_range: Option<YRange>,
-    pub hover_pos: Option<LogicalPoint>,
-    pub hover_ts: Option<i64>,
-    pub ruler_anchor: Option<(i64, f64)>,
-    pub book_hover_price: Option<f64>,
-    pub depth_hover_pos: Option<LogicalPoint>,
+    pub data_min_ms: i64,
+    pub data_max_ms: i64,
+    pub x_min_ms: f64,
+    pub x_max_ms: f64,
+    pub is_following_latest: bool,
+    pub has_data: bool,
 }
 
 impl Default for ChartViewport {
     fn default() -> Self {
         Self {
-            data_x_min: 0,
-            data_x_max: 1,
-            view_x_min: 0,
-            view_x_max: 1,
-            user_panned: false,
-            user_y_range: None,
-            hover_pos: None,
-            hover_ts: None,
-            ruler_anchor: None,
-            book_hover_price: None,
-            depth_hover_pos: None,
+            data_min_ms: 0,
+            data_max_ms: 0,
+            x_min_ms: 0.0,
+            x_max_ms: 0.0,
+            is_following_latest: true,
+            has_data: false,
         }
     }
 }
 
 impl ChartViewport {
-    pub fn set_data_bounds(&mut self, x_min: i64, x_max: i64) {
-        let clamped_max = x_max.max(x_min + 1);
-        self.data_x_min = x_min;
-        self.data_x_max = clamped_max;
-        if !self.user_panned {
-            self.view_x_min = x_min;
-            self.view_x_max = clamped_max;
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn set_data_bounds(&mut self, min_ms: i64, max_ms: i64) {
+        let (lo, hi) = if min_ms <= max_ms {
+            (min_ms, max_ms)
         } else {
-            let span = (self.view_x_max - self.view_x_min).max(1_000);
-            if self.view_x_max < x_min {
-                self.view_x_min = x_min;
-                self.view_x_max = (x_min + span).min(clamped_max);
-            }
-            if self.view_x_min > clamped_max {
-                self.view_x_max = clamped_max;
-                self.view_x_min = (clamped_max - span).max(x_min);
-            }
-        }
-    }
+            (max_ms, min_ms)
+        };
+        let lo_f = lo as f64;
+        let hi_f = hi as f64;
+        let full_span = (hi_f - lo_f).max(0.0);
 
-    pub fn zoom_x_at(&mut self, factor: f64, cursor_norm_x: f64) {
-        let data_span = (self.data_x_max - self.data_x_min).max(1);
-        let cur_span = (self.view_x_max - self.view_x_min).max(1) as f64;
-        let min_span = (data_span as f64 * 0.01)
-            .max(60_000.0)
-            .min(data_span as f64);
-        let next_span = (cur_span * factor).clamp(min_span, data_span as f64);
-        let norm = cursor_norm_x.clamp(0.0, 1.0);
-        let anchor_ts = self.view_x_min as f64 + norm * cur_span;
-        let mut next_min = (anchor_ts - norm * next_span).round() as i64;
-        let mut next_max = (next_min as f64 + next_span).round() as i64;
-
-        if next_min < self.data_x_min {
-            let shift = self.data_x_min - next_min;
-            next_min += shift;
-            next_max = (next_max + shift).min(self.data_x_max);
-        }
-        if next_max > self.data_x_max {
-            let shift = next_max - self.data_x_max;
-            next_max -= shift;
-            next_min = (next_min - shift).max(self.data_x_min);
-        }
-
-        self.view_x_min = next_min;
-        self.view_x_max = next_max.max(next_min + 1);
-        self.user_panned = self.view_x_min > self.data_x_min || self.view_x_max < self.data_x_max;
-    }
-
-    pub fn pan_x_by_px(&mut self, delta_px: f32, plot_width: f32) {
-        if plot_width <= 1.0 {
+        if !self.has_data {
+            self.data_min_ms = lo;
+            self.data_max_ms = hi;
+            self.x_min_ms = lo_f;
+            self.x_max_ms = hi_f;
+            self.is_following_latest = true;
+            self.has_data = true;
             return;
         }
-        let span = (self.view_x_max - self.view_x_min).max(1);
-        let dt = ((-f64::from(delta_px) / f64::from(plot_width)) * span as f64).round() as i64;
-        let mut next_min = self.view_x_min.saturating_add(dt);
-        let mut next_max = self.view_x_max.saturating_add(dt);
-        if next_min < self.data_x_min {
-            next_min = self.data_x_min;
-            next_max = (next_min + span).min(self.data_x_max);
-        }
-        if next_max > self.data_x_max {
-            next_max = self.data_x_max;
-            next_min = (next_max - span).max(self.data_x_min);
-        }
-        self.view_x_min = next_min;
-        self.view_x_max = next_max.max(next_min + 1);
-        self.user_panned = self.view_x_min > self.data_x_min || self.view_x_max < self.data_x_max;
-    }
 
-    pub fn stretch_x_axis(&mut self, delta_px: f32, plot_width: f32) {
-        if plot_width <= 1.0 {
-            return;
+        let prev_full = (self.data_max_ms as f64 - self.data_min_ms as f64).max(0.0);
+        let prev_span = (self.x_max_ms - self.x_min_ms).max(0.0);
+        let was_full = prev_full <= 1.0 || prev_span >= prev_full - 1.0;
+
+        self.data_min_ms = lo;
+        self.data_max_ms = hi;
+
+        if self.is_following_latest {
+            if was_full || full_span <= 1.0 {
+                self.x_min_ms = lo_f;
+                self.x_max_ms = hi_f;
+            } else {
+                let min_span = self.effective_min_span(full_span);
+                let keep_span = clamp_f64(prev_span, min_span, full_span);
+                self.x_max_ms = hi_f;
+                self.x_min_ms = clamp_f64(hi_f - keep_span, lo_f, hi_f);
+            }
+        } else {
+            let min_span = self.effective_min_span(full_span);
+            let keep_span = clamp_f64(prev_span, min_span, full_span);
+            let max_start = lo_f + (full_span - keep_span).max(0.0);
+            let start = clamp_f64(self.x_min_ms, lo_f, max_start.max(lo_f));
+            self.x_min_ms = start;
+            self.x_max_ms = clamp_f64(start + keep_span, start, hi_f);
+            self.update_following_flag();
         }
-        let factor = (1.0 - f64::from(delta_px) / f64::from(plot_width) * 1.5).clamp(0.5, 2.0);
-        self.zoom_x_at(factor, 1.0);
     }
 
     pub fn reset(&mut self) {
-        self.view_x_min = self.data_x_min;
-        self.view_x_max = self.data_x_max.max(self.data_x_min + 1);
-        self.user_panned = false;
-        self.user_y_range = None;
+        self.x_min_ms = self.data_min_ms as f64;
+        self.x_max_ms = self.data_max_ms as f64;
+        self.is_following_latest = true;
     }
 
-    pub fn back_to_latest(&mut self) {
-        let span = (self.view_x_max - self.view_x_min).max(1);
-        self.view_x_max = self.data_x_max;
-        self.view_x_min = (self.data_x_max - span).max(self.data_x_min);
-        self.user_panned = self.view_x_min > self.data_x_min;
+    pub fn back_to_latest(&mut self) -> bool {
+        if !self.has_data {
+            return false;
+        }
+        let lo_f = self.data_min_ms as f64;
+        let hi_f = self.data_max_ms as f64;
+        let full_span = (hi_f - lo_f).max(0.0);
+        let cur_span = clamp_f64(
+            self.x_max_ms - self.x_min_ms,
+            self.effective_min_span(full_span),
+            full_span,
+        );
+        let next_max = hi_f;
+        let next_min = clamp_f64(hi_f - cur_span, lo_f, hi_f);
+        let changed = (next_min - self.x_min_ms).abs() > 1e-3
+            || (next_max - self.x_max_ms).abs() > 1e-3
+            || !self.is_following_latest;
+        self.x_min_ms = next_min;
+        self.x_max_ms = next_max;
+        self.is_following_latest = true;
+        changed
     }
 
-    pub fn is_away_from_latest(&self) -> bool {
-        let span = (self.data_x_max - self.data_x_min).max(1);
-        let tol = (span / 200).max(1_000);
-        self.user_panned && self.view_x_max + tol < self.data_x_max
+    pub fn zoom_wheel(&mut self, anchor_norm: f64, wheel_delta_y: f64) -> bool {
+        if !self.has_data || !(wheel_delta_y.is_finite() && wheel_delta_y.abs() > 1e-6) {
+            return false;
+        }
+        let lo_f = self.data_min_ms as f64;
+        let hi_f = self.data_max_ms as f64;
+        let full_span = (hi_f - lo_f).max(0.0);
+        if full_span <= 1.0 {
+            return false;
+        }
+        let min_span = self.effective_min_span(full_span);
+        let cur_span = clamp_f64(self.x_max_ms - self.x_min_ms, min_span, full_span);
+        let scale = (wheel_delta_y * WHEEL_ZOOM_SENSITIVITY).exp();
+        if !scale.is_finite() {
+            return false;
+        }
+        let next_span = clamp_f64(cur_span * scale, min_span, full_span);
+        if (next_span - cur_span).abs() <= 1e-3 {
+            return false;
+        }
+
+        let norm = clamp_f64(anchor_norm, 0.0, 1.0);
+        let anchor_ts = self.x_min_ms + norm * cur_span;
+        let max_start = lo_f + (full_span - next_span).max(0.0);
+        let next_min = clamp_f64(anchor_ts - norm * next_span, lo_f, max_start.max(lo_f));
+        let next_max = clamp_f64(next_min + next_span, next_min, hi_f);
+
+        let changed =
+            (next_min - self.x_min_ms).abs() > 1e-3 || (next_max - self.x_max_ms).abs() > 1e-3;
+        if changed {
+            self.x_min_ms = next_min;
+            self.x_max_ms = next_max;
+            self.update_following_flag();
+        }
+        changed
     }
 
-    pub fn x_to_ts(&self, x: f32, plot: PlotRect) -> i64 {
-        let norm = f64::from(((x - plot.x) / plot.w.max(1.0)).clamp(0.0, 1.0));
-        let span = (self.view_x_max - self.view_x_min).max(1) as f64;
-        self.view_x_min + (norm * span).round() as i64
+    pub fn drag_pan(&mut self, dx_px: f64, plot_w: f32) -> bool {
+        if !self.has_data
+            || !(plot_w.is_finite() && plot_w > 1.0)
+            || !(dx_px.is_finite() && dx_px.abs() > 1e-6)
+        {
+            return false;
+        }
+        let lo_f = self.data_min_ms as f64;
+        let hi_f = self.data_max_ms as f64;
+        let full_span = (hi_f - lo_f).max(0.0);
+        let span = clamp_f64(self.x_max_ms - self.x_min_ms, 0.0, full_span);
+        if span >= full_span - 1.0 {
+            return false;
+        }
+        let delta_ms = -(dx_px / f64::from(plot_w)) * span;
+        let max_start = lo_f + (full_span - span).max(0.0);
+        let next_min = clamp_f64(self.x_min_ms + delta_ms, lo_f, max_start.max(lo_f));
+        let next_max = clamp_f64(next_min + span, next_min, hi_f);
+        let changed =
+            (next_min - self.x_min_ms).abs() > 1e-3 || (next_max - self.x_max_ms).abs() > 1e-3;
+        if changed {
+            self.x_min_ms = next_min;
+            self.x_max_ms = next_max;
+            self.update_following_flag();
+        }
+        changed
     }
 
-    pub fn ts_to_x(&self, ts: i64, plot: PlotRect) -> f32 {
-        let span = (self.view_x_max - self.view_x_min).max(1) as f64;
-        let norm = (ts - self.view_x_min) as f64 / span;
-        plot.x + (norm as f32) * plot.w
+    pub fn stretch_x_axis(
+        &mut self,
+        initial_min_ms: f64,
+        initial_max_ms: f64,
+        drag_dx_px: f64,
+        anchor_norm: f64,
+    ) -> bool {
+        if !self.has_data
+            || !initial_min_ms.is_finite()
+            || !initial_max_ms.is_finite()
+            || !drag_dx_px.is_finite()
+        {
+            return false;
+        }
+        let lo_f = self.data_min_ms as f64;
+        let hi_f = self.data_max_ms as f64;
+        let full_span = (hi_f - lo_f).max(0.0);
+        if full_span <= 1.0 {
+            return false;
+        }
+        let min_span = self.effective_min_span(full_span);
+        let init_span = clamp_f64(initial_max_ms - initial_min_ms, min_span, full_span);
+        let scale = (drag_dx_px * XAXIS_STRETCH_SENSITIVITY).exp();
+        if !scale.is_finite() {
+            return false;
+        }
+        let next_span = clamp_f64(init_span * scale, min_span, full_span);
+        let norm = clamp_f64(anchor_norm, 0.0, 1.0);
+        let anchor_ts = initial_min_ms + norm * init_span;
+        let max_start = lo_f + (full_span - next_span).max(0.0);
+        let next_min = clamp_f64(anchor_ts - norm * next_span, lo_f, max_start.max(lo_f));
+        let next_max = clamp_f64(next_min + next_span, next_min, hi_f);
+        let changed =
+            (next_min - self.x_min_ms).abs() > 1e-3 || (next_max - self.x_max_ms).abs() > 1e-3;
+        if changed {
+            self.x_min_ms = next_min;
+            self.x_max_ms = next_max;
+            self.update_following_flag();
+        }
+        changed
+    }
+
+    pub fn ts_to_x(&self, ts_ms: i64, plot: PlotRect) -> f32 {
+        if !(plot.width.is_finite() && plot.width > 0.0) {
+            return plot.x;
+        }
+        let span = self.x_max_ms - self.x_min_ms;
+        if !(span.is_finite() && span > 1e-6) {
+            return plot.x + plot.width * 0.5;
+        }
+        let t = ((ts_ms as f64) - self.x_min_ms) / span;
+        plot.x + (t as f32) * plot.width
+    }
+
+    pub fn x_to_ts(&self, x: f32, plot: PlotRect) -> Option<f64> {
+        if !self.has_data || !(plot.width.is_finite() && plot.width > 0.0) || !x.is_finite() {
+            return None;
+        }
+        let span = self.x_max_ms - self.x_min_ms;
+        if !(span.is_finite() && span > 1e-6) {
+            return Some(self.x_min_ms);
+        }
+        let norm = f64::from((x - plot.x) / plot.width);
+        Some(self.x_min_ms + norm * span)
+    }
+
+    pub fn span_ms(&self) -> f64 {
+        (self.x_max_ms - self.x_min_ms).max(0.0)
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        if !self.has_data {
+            return false;
+        }
+        let full_span = (self.data_max_ms as f64 - self.data_min_ms as f64).max(0.0);
+        full_span > 1.0 && self.span_ms() < full_span - 1.0
+    }
+
+    fn effective_min_span(&self, full_span: f64) -> f64 {
+        MIN_VISIBLE_SPAN_MS.min(full_span.max(0.0))
+    }
+
+    fn update_following_flag(&mut self) {
+        let full_span = (self.data_max_ms as f64 - self.data_min_ms as f64).max(0.0);
+        let eps = (full_span * 0.002).max(1.0);
+        self.is_following_latest = self.x_max_ms >= (self.data_max_ms as f64) - eps;
     }
 }

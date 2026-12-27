@@ -1,0 +1,359 @@
+use data_core::{decimal::Decimal, time::UnixMillis};
+use i18n::locale::Locale;
+use market_model::{
+    market::{OrderBookLevel, TradeSide},
+    prediction::{
+        PredictionCandle, PredictionEventDetail, PredictionEventRef, PredictionLeg,
+        PredictionLegRef, PredictionMarket, PredictionMarketRef, PredictionMarketStatus,
+        PredictionOracleStatus, PredictionOrderBook, PredictionOrderBookUpdate,
+        PredictionPricePoint, PredictionRange, PredictionSeries, PredictionTrade,
+    },
+    venue::{POLYMARKET_PREDICT, VenueId, VenueRoute},
+};
+use smol_str::SmolStr;
+
+use crate::store::{
+    DEFAULT_TOP_SERIES, GroupedBookSnapshot, MAX_VISIBLE_SERIES, PredictionBookEngine, SeriesStore,
+    TRADE_TAPE_CAPACITY, TradeTapeRing, TranslationCache,
+};
+
+fn ev_ref() -> PredictionEventRef {
+    PredictionEventRef {
+        route: VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        event_id: SmolStr::new_static("ev-1"),
+    }
+}
+
+fn leg_ref(market_id: &str, leg_id: &str) -> PredictionLegRef {
+    PredictionLegRef {
+        market: PredictionMarketRef {
+            event: ev_ref(),
+            market_id: SmolStr::new(market_id),
+        },
+        leg_id: SmolStr::new(leg_id),
+    }
+}
+
+fn make_market(id: &str, label: &str, legs: Vec<(&str, &str, i64)>) -> PredictionMarket {
+    let mref = PredictionMarketRef {
+        event: ev_ref(),
+        market_id: SmolStr::new(id),
+    };
+    let built_legs: Vec<PredictionLeg> = legs
+        .into_iter()
+        .map(|(lid, llabel, bps)| PredictionLeg {
+            leg: PredictionLegRef {
+                market: mref.clone(),
+                leg_id: SmolStr::new(lid),
+            },
+            label: SmolStr::new(llabel),
+            probability: Some(Decimal::new(bps, 4)),
+        })
+        .collect();
+    let default_leg = built_legs.first().map(|l| l.leg.clone());
+    PredictionMarket {
+        market: mref,
+        label: SmolStr::new(label),
+        group_key: SmolStr::new_static(""),
+        group_label: SmolStr::new_static(""),
+        status: PredictionMarketStatus::Open,
+        oracle_status: PredictionOracleStatus::Active,
+        resolved_outcome: None,
+        headline: false,
+        volume: None,
+        volume_24h: None,
+        liquidity: None,
+        open_interest: None,
+        change_24h: None,
+        best_bid: None,
+        best_ask: None,
+        tick_size: Some(Decimal::new(1, 2)),
+        close_time: None,
+        end_time: None,
+        description: None,
+        condition_id: None,
+        legs: built_legs,
+        default_leg,
+    }
+}
+
+#[test]
+fn series_store_color_slots_are_deterministic_and_support_3plus_legs() {
+    let markets = vec![
+        make_market(
+            "m1",
+            "Alpha",
+            vec![("yes", "Yes", 4500), ("no", "No", 5500)],
+        ),
+        make_market("m2", "Beta", vec![("yes", "Yes", 3200), ("no", "No", 6800)]),
+        make_market(
+            "m3",
+            "Gamma",
+            vec![("yes", "Yes", 1800), ("no", "No", 8200)],
+        ),
+        make_market(
+            "m4",
+            "Delta",
+            vec![("yes", "Yes", 1200), ("no", "No", 8800)],
+        ),
+        make_market(
+            "m5",
+            "Epsilon",
+            vec![("yes", "Yes", 500), ("no", "No", 9500)],
+        ),
+        make_market("m6", "Zeta", vec![("yes", "Yes", 300), ("no", "No", 9700)]),
+        make_market("m7", "Eta", vec![("yes", "Yes", 100), ("no", "No", 9900)]),
+    ];
+    let detail = PredictionEventDetail {
+        event: ev_ref(),
+        title: SmolStr::new_static("Multi"),
+        description: None,
+        resolution_source: None,
+        external_url: None,
+        oracle_status: PredictionOracleStatus::Active,
+        tags: Vec::new(),
+        mutually_exclusive: Some(true),
+        volume: None,
+        volume_24h: None,
+        liquidity: None,
+        open_interest: None,
+        close_time: None,
+        end_time: None,
+        markets,
+    };
+
+    let mut store = SeriesStore::new();
+    let vis = store.sync_event_detail(&detail, &[], None).to_vec();
+    assert_eq!(vis.len(), DEFAULT_TOP_SERIES);
+    let slot_m1 = store.color_slot(&leg_ref("m1", "yes")).expect("slot m1");
+    let slot_m2 = store.color_slot(&leg_ref("m2", "yes")).expect("slot m2");
+    assert!(usize::from(slot_m1) < MAX_VISIBLE_SERIES);
+
+    let pinned: Vec<SmolStr> = ["m1", "m2", "m5", "m6", "m7", "m3", "m4"]
+        .into_iter()
+        .map(SmolStr::new_static)
+        .collect();
+    let vis2 = store.sync_event_detail(&detail, &pinned, None).to_vec();
+    assert_eq!(vis2.len(), MAX_VISIBLE_SERIES);
+    assert_eq!(store.color_slot(&leg_ref("m1", "yes")), Some(slot_m1));
+    assert_eq!(store.color_slot(&leg_ref("m2", "yes")), Some(slot_m2));
+
+    let leg1 = leg_ref("m1", "yes");
+    store.ingest_snapshot(
+        PredictionRange::Day1,
+        &[PredictionSeries {
+            leg: leg1.clone(),
+            points: vec![PredictionPricePoint {
+                timestamp: UnixMillis::new(10_000).expect("ts"),
+                probability: Decimal::new(45, 2),
+            }],
+            candles: vec![PredictionCandle {
+                timestamp: UnixMillis::new(10_000).expect("ts"),
+                open: Decimal::new(44, 2),
+                high: Decimal::new(46, 2),
+                low: Decimal::new(43, 2),
+                close: Decimal::new(45, 2),
+                volume: Decimal::new(100, 0),
+                open_interest: None,
+            }],
+        }],
+    );
+    store.ingest_live(
+        PredictionRange::Day1,
+        &[PredictionSeries {
+            leg: leg1.clone(),
+            points: vec![PredictionPricePoint {
+                timestamp: UnixMillis::new(20_000).expect("ts"),
+                probability: Decimal::new(47, 2),
+            }],
+            candles: Vec::new(),
+        }],
+    );
+    assert_eq!(store.get(&leg1, PredictionRange::Day1).unwrap().len(), 2);
+    assert!(store.get(&leg1, PredictionRange::Week1).is_none());
+
+    let three_way = PredictionEventDetail {
+        markets: vec![make_market(
+            "match-1",
+            "Final",
+            vec![
+                ("home", "Arsenal", 5200),
+                ("draw", "Draw", 2400),
+                ("away", "Chelsea", 2400),
+            ],
+        )],
+        ..detail
+    };
+    let mut store3 = SeriesStore::new();
+    let vis3 = store3
+        .sync_event_detail(&three_way, &[], Some("match-1"))
+        .to_vec();
+    assert_eq!(vis3.len(), 3);
+    assert_eq!(
+        store3.leg_label(&leg_ref("match-1", "home")),
+        Some("Arsenal")
+    );
+    assert_eq!(store3.leg_label(&leg_ref("match-1", "draw")), Some("Draw"));
+    assert_eq!(
+        store3.leg_label(&leg_ref("match-1", "away")),
+        Some("Chelsea")
+    );
+}
+
+#[test]
+fn book_engine_enforces_monotonic_ts_grouping_and_cutoff_skip() {
+    let mut engine = PredictionBookEngine::new();
+    let leg = leg_ref("m1", "yes");
+
+    assert!(engine.apply_snapshot(&PredictionOrderBook {
+        leg: leg.clone(),
+        tick_size: Decimal::new(1, 2),
+        bids: vec![
+            OrderBookLevel {
+                price: Decimal::new(49, 2),
+                quantity: Decimal::new(4_000, 0),
+            },
+            OrderBookLevel {
+                price: Decimal::new(48, 2),
+                quantity: Decimal::new(6_000, 0),
+            },
+            OrderBookLevel {
+                price: Decimal::new(47, 2),
+                quantity: Decimal::new(2_000, 0),
+            },
+        ],
+        asks: vec![
+            OrderBookLevel {
+                price: Decimal::new(51, 2),
+                quantity: Decimal::new(4_000, 0),
+            },
+            OrderBookLevel {
+                price: Decimal::new(52, 2),
+                quantity: Decimal::new(6_000, 0),
+            },
+            OrderBookLevel {
+                price: Decimal::new(53, 2),
+                quantity: Decimal::new(2_000, 0),
+            },
+        ],
+        last_trade_price: Some(Decimal::new(50, 2)),
+        timestamp: UnixMillis::new(2_000).expect("ts"),
+    }));
+
+    assert!(!engine.apply_snapshot(&PredictionOrderBook {
+        leg,
+        tick_size: Decimal::new(1, 2),
+        bids: Vec::new(),
+        asks: Vec::new(),
+        last_trade_price: None,
+        timestamp: UnixMillis::new(1_000).expect("stale ts"),
+    }));
+    assert!(!engine.is_empty());
+
+    let mut snap = GroupedBookSnapshot::default();
+    engine.group_into(1, 2, Some(0.50), &mut snap);
+    assert_eq!(snap.asks.len(), 2);
+    assert_eq!(snap.bids.len(), 2);
+    assert!((snap.mid.unwrap() - 0.50).abs() < 1e-9);
+    assert!((snap.spread.unwrap() - 0.02).abs() < 1e-9);
+    assert!(snap.slippage.chips[0].buy_fillable);
+
+    let (ask_cut, bid_cut) = snap.window_cutoffs(2);
+    let far_update = PredictionOrderBookUpdate::Levels {
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(10, 2),
+            quantity: Decimal::new(100, 0),
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(90, 2),
+            quantity: Decimal::new(100, 0),
+        }],
+        timestamp: UnixMillis::new(3_000).expect("ts"),
+    };
+    assert!(!engine.update_affects_window(&far_update, ask_cut, bid_cut));
+
+    let near_update = PredictionOrderBookUpdate::Levels {
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(49, 2),
+            quantity: Decimal::new(5_000, 0),
+        }],
+        asks: Vec::new(),
+        timestamp: UnixMillis::new(3_000).expect("ts"),
+    };
+    assert!(engine.update_affects_window(&near_update, ask_cut, bid_cut));
+
+    engine.group_into(5, 10, Some(0.50), &mut snap);
+    assert_eq!(snap.step, Decimal::new(5, 2));
+    assert_eq!(snap.asks[0].price, Decimal::new(55, 2));
+    assert_eq!(snap.bids[0].price, Decimal::new(45, 2));
+}
+
+#[test]
+fn trade_tape_ring_bounds_at_512_dedups_tracks_o1_sums_and_filters() {
+    let mut ring = TradeTapeRing::new();
+    let leg = leg_ref("m1", "yes");
+
+    let mut batch = Vec::new();
+    for i in 0..(TRADE_TAPE_CAPACITY + 20) {
+        let side = if i % 2 == 0 {
+            TradeSide::Buy
+        } else {
+            TradeSide::Sell
+        };
+        let notional = if i == TRADE_TAPE_CAPACITY + 19 {
+            15_000
+        } else {
+            100
+        };
+        batch.push(PredictionTrade {
+            trade_id: SmolStr::new(format!("t-{i}")),
+            leg: leg.clone(),
+            price: Decimal::new(50, 2),
+            size: Decimal::new(notional * 2, 0),
+            notional: Decimal::new(notional, 0),
+            side,
+            timestamp: UnixMillis::new(1_000 + i as i64).expect("ts"),
+        });
+    }
+
+    let out = ring.ingest_batch(&batch, 10_000.0, true);
+    assert_eq!(out.added_count, TRADE_TAPE_CAPACITY + 20);
+    assert!(out.whale_triggered);
+    assert_eq!(ring.len(), TRADE_TAPE_CAPACITY);
+
+    let dup = ring.ingest_batch(&batch[batch.len() - 5..], 10_000.0, true);
+    assert_eq!(dup.added_count, 0);
+    assert!(!dup.whale_triggered);
+
+    let manual_buy: f64 = ring
+        .rows()
+        .iter()
+        .filter(|r| r.side == TradeSide::Buy)
+        .map(|r| r.notional)
+        .sum();
+    let manual_sell: f64 = ring
+        .rows()
+        .iter()
+        .filter(|r| r.side == TradeSide::Sell)
+        .map(|r| r.notional)
+        .sum();
+    assert!((ring.buy_notional_sum() - manual_buy).abs() < 1e-6);
+    assert!((ring.sell_notional_sum() - manual_sell).abs() < 1e-6);
+
+    ring.set_min_notional(1_000.0);
+    assert_eq!(ring.filtered_indices().len(), 1);
+    assert_eq!(ring.filtered_row(0).unwrap().notional, 15_000.0);
+}
+
+#[test]
+fn translation_cache_isolates_by_locale() {
+    let mut cache = TranslationCache::new();
+    cache.insert_batch(
+        Locale::ZhCn,
+        vec![(SmolStr::new_static("title"), SmolStr::new_static("标题"))],
+    );
+    assert_eq!(cache.get(Locale::ZhCn, "title"), Some("标题"));
+    assert_eq!(cache.get(Locale::En, "title"), None);
+    cache.clear();
+    assert!(cache.is_empty());
+}

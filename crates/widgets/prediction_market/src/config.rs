@@ -1,286 +1,272 @@
-use market_model::prediction::PredictionRange as MarketPredictionRange;
+use market_model::{
+    prediction::{PredictionEventRef, PredictionEventsSort, PredictionRange},
+    venue::{VenueId, VenueMask},
+};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use ui::math::clamp_f32;
 use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
-pub const MAX_CHART_CURVES: usize = 12;
-pub const SUB_PANEL_RATIO_MIN: f32 = 0.2;
-pub const SUB_PANEL_RATIO_MAX: f32 = 0.8;
-pub const SUB_PANEL_RATIO_DEFAULT: f32 = 0.36;
-pub const DEFAULT_TRADE_MIN_NOTIONAL: f64 = 0.0;
-pub const DEFAULT_WHALE_THRESHOLD: f64 = 1_000.0;
-pub const BOOK_GROUPING_OPTIONS: [u16; 3] = [1, 10, 100];
+pub const MAX_PINNED_MARKETS: usize = 6;
+pub const DEFAULT_SUBPANEL_SPLIT_RATIO: f32 = 0.65;
+pub const MIN_SUBPANEL_SPLIT_RATIO: f32 = 0.30;
+pub const MAX_SUBPANEL_SPLIT_RATIO: f32 = 0.85;
+pub const DEFAULT_WHALE_THRESHOLD_USD: f64 = 10_000.0;
+pub const BOOK_GROUPING_MULTIPLIERS: [u32; 5] = [1, 2, 5, 10, 25];
+pub const PREDICTION_VENUES: [VenueId; 3] =
+    [VenueId::Polymarket, VenueId::Kalshi, VenueId::Hyperliquid];
+
+pub const fn prediction_venues_mask() -> VenueMask {
+    VenueMask::from_slice(&PREDICTION_VENUES)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventViewMode {
+#[repr(u8)]
+pub enum WidgetMode {
     #[default]
-    Compare,
-    SingleMarket,
+    #[serde(rename = "scanner")]
+    Scanner = 0,
+    #[serde(rename = "monitor")]
+    Monitor = 1,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BinaryChartMode {
+#[repr(u8)]
+pub enum ChartScale {
     #[default]
-    YesOnly,
-    NoOnly,
-    YesAndNo,
+    #[serde(rename = "auto")]
+    Auto = 0,
+    #[serde(rename = "zero_to_hundred")]
+    ZeroToHundred = 1,
+    #[serde(rename = "logit")]
+    Logit = 2,
 }
 
-impl BinaryChartMode {
-    pub const ALL: [Self; 3] = [Self::YesOnly, Self::NoOnly, Self::YesAndNo];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::YesOnly => "widget.prediction_market.binary_yes",
-            Self::NoOnly => "widget.prediction_market.binary_no",
-            Self::YesAndNo => "widget.prediction_market.binary_both",
-        }
-    }
+impl ChartScale {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::ZeroToHundred, Self::Logit];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProbabilityScaleMode {
+#[repr(u8)]
+pub enum OddsUnit {
     #[default]
-    Auto,
-    Full01,
-    Logit,
+    #[serde(rename = "percent")]
+    Percent = 0,
+    #[serde(rename = "cents")]
+    Cents = 1,
+    #[serde(rename = "decimal")]
+    Decimal = 2,
+    #[serde(rename = "american")]
+    American = 3,
 }
 
-impl ProbabilityScaleMode {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Full01, Self::Logit];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Auto => "widget.prediction_market.scale_auto",
-            Self::Full01 => "widget.prediction_market.scale_full",
-            Self::Logit => "widget.prediction_market.scale_logit",
-        }
-    }
+impl OddsUnit {
+    pub const ALL: [Self; 4] = [Self::Percent, Self::Cents, Self::Decimal, Self::American];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OddsDisplayUnit {
-    #[default]
-    Percent,
-    Cents,
-    DecimalOdds,
-    AmericanOdds,
-}
-
-impl OddsDisplayUnit {
-    pub const ALL: [Self; 4] = [
-        Self::Percent,
-        Self::Cents,
-        Self::DecimalOdds,
-        Self::AmericanOdds,
-    ];
-
-    pub const fn short_label_key(self) -> &'static str {
-        match self {
-            Self::Percent => "widget.prediction_market.unit_percent",
-            Self::Cents => "widget.prediction_market.unit_cents",
-            Self::DecimalOdds => "widget.prediction_market.unit_decimal",
-            Self::AmericanOdds => "widget.prediction_market.unit_american",
-        }
-    }
-
-    pub const fn full_label_key(self) -> &'static str {
-        match self {
-            Self::Percent => "widget.prediction_market.unit_percent_name",
-            Self::Cents => "widget.prediction_market.unit_cents_name",
-            Self::DecimalOdds => "widget.prediction_market.unit_decimal_name",
-            Self::AmericanOdds => "widget.prediction_market.unit_american_name",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum CurveStyle {
     #[default]
-    Step,
-    Linear,
+    #[serde(rename = "linear")]
+    Linear = 0,
+    #[serde(rename = "step")]
+    Step = 1,
 }
 
 impl CurveStyle {
-    pub const ALL: [Self; 2] = [Self::Step, Self::Linear];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Step => "widget.prediction_market.curve_step",
-            Self::Linear => "widget.prediction_market.curve_linear",
-        }
-    }
+    pub const ALL: [Self; 2] = [Self::Linear, Self::Step];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubPanelDock {
+#[repr(u8)]
+pub enum ChartMode {
     #[default]
-    Bottom,
-    Right,
+    #[serde(rename = "trend")]
+    Trend = 0,
+    #[serde(rename = "distribution")]
+    Distribution = 1,
+}
+
+impl ChartMode {
+    pub const ALL: [Self; 2] = [Self::Trend, Self::Distribution];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum SubPanelTab {
     #[default]
-    Book,
-    Depth,
-    Trades,
-    Outcomes,
+    #[serde(rename = "outcomes")]
+    Outcomes = 0,
+    #[serde(rename = "book")]
+    Book = 1,
+    #[serde(rename = "depth")]
+    Depth = 2,
+    #[serde(rename = "trades")]
+    Trades = 3,
+    #[serde(rename = "rules")]
+    Rules = 4,
 }
 
 impl SubPanelTab {
-    pub const ALL: [Self; 4] = [Self::Book, Self::Depth, Self::Trades, Self::Outcomes];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Book => "widget.prediction_market.tab_book",
-            Self::Depth => "widget.prediction_market.tab_depth",
-            Self::Trades => "widget.prediction_market.tab_trades",
-            Self::Outcomes => "widget.prediction_market.tab_outcomes",
-        }
-    }
+    pub const ALL: [Self; 5] = [
+        Self::Outcomes,
+        Self::Book,
+        Self::Depth,
+        Self::Trades,
+        Self::Rules,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BookDisplayMode {
+#[repr(u8)]
+pub enum SubPanelDock {
     #[default]
-    All,
-    Bids,
-    Asks,
+    #[serde(rename = "right")]
+    Right = 0,
+    #[serde(rename = "bottom")]
+    Bottom = 1,
 }
 
-impl BookDisplayMode {
-    pub const ALL: [Self; 3] = [Self::All, Self::Bids, Self::Asks];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::All => "widget.prediction_market.book_all",
-            Self::Bids => "widget.prediction_market.book_bids",
-            Self::Asks => "widget.prediction_market.book_asks",
-        }
-    }
+impl SubPanelDock {
+    pub const ALL: [Self; 2] = [Self::Right, Self::Bottom];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DepthYAxisUnit {
+#[repr(u8)]
+pub enum BookMode {
     #[default]
-    Shares,
-    NotionalUsdc,
+    #[serde(rename = "both")]
+    Both = 0,
+    #[serde(rename = "bids_only")]
+    BidsOnly = 1,
+    #[serde(rename = "asks_only")]
+    AsksOnly = 2,
 }
 
-impl DepthYAxisUnit {
-    pub const ALL: [Self; 2] = [Self::Shares, Self::NotionalUsdc];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Shares => "widget.prediction_market.depth_shares",
-            Self::NotionalUsdc => "widget.prediction_market.depth_usdc",
-        }
-    }
+impl BookMode {
+    pub const ALL: [Self; 3] = [Self::Both, Self::BidsOnly, Self::AsksOnly];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum OutcomeSortField {
     #[default]
-    Probability,
-    Change24h,
-    Volume24h,
-    VolumeTotal,
-    Liquidity,
-    Name,
+    #[serde(rename = "probability")]
+    Probability = 0,
+    #[serde(rename = "change_24h")]
+    Change24h = 1,
+    #[serde(rename = "volume_24h")]
+    Volume24h = 2,
+    #[serde(rename = "volume_total")]
+    VolumeTotal = 3,
+    #[serde(rename = "liquidity")]
+    Liquidity = 4,
+    #[serde(rename = "spread")]
+    Spread = 5,
+    #[serde(rename = "implied_apy")]
+    ImpliedApy = 6,
+    #[serde(rename = "label")]
+    Label = 7,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct OutcomeSortSpec {
+impl OutcomeSortField {
+    pub const ALL: [Self; 8] = [
+        Self::Probability,
+        Self::Change24h,
+        Self::Volume24h,
+        Self::VolumeTotal,
+        Self::Liquidity,
+        Self::Spread,
+        Self::ImpliedApy,
+        Self::Label,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinToggleResult {
+    Pinned,
+    Unpinned,
+    CapReached,
+}
+
+const fn default_prediction_mask_bits() -> u8 {
+    prediction_venues_mask().bits()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannerFilterConfig {
     #[serde(default)]
-    pub field: OutcomeSortField,
-    #[serde(default = "default_true")]
-    pub descending: bool,
+    pub venue_filter: Option<VenueId>,
+    #[serde(default = "default_prediction_mask_bits")]
+    pub venue_mask_bits: u8,
+    #[serde(default)]
+    pub category: Option<SmolStr>,
+    #[serde(default)]
+    pub search: SmolStr,
+    #[serde(default)]
+    pub sort: PredictionEventsSort,
+    #[serde(default)]
+    pub ai_translate_enabled: bool,
 }
 
-impl Default for OutcomeSortSpec {
+impl Default for ScannerFilterConfig {
     fn default() -> Self {
         Self {
-            field: OutcomeSortField::Probability,
-            descending: true,
+            venue_filter: None,
+            venue_mask_bits: default_prediction_mask_bits(),
+            category: None,
+            search: SmolStr::new_static(""),
+            sort: PredictionEventsSort::Volume24h,
+            ai_translate_enabled: false,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PredictionRange {
-    Hour1,
-    Hour6,
-    #[default]
-    Day1,
-    Week1,
-    Month1,
-    All,
-}
-
-impl PredictionRange {
-    pub const ALL: [Self; 6] = [
-        Self::Hour1,
-        Self::Hour6,
-        Self::Day1,
-        Self::Week1,
-        Self::Month1,
-        Self::All,
-    ];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Hour1 => "widget.prediction_market.range.hour_1",
-            Self::Hour6 => "widget.prediction_market.range.hour_6",
-            Self::Day1 => "widget.prediction_market.range.day_1",
-            Self::Week1 => "widget.prediction_market.range.week_1",
-            Self::Month1 => "widget.prediction_market.range.month_1",
-            Self::All => "widget.prediction_market.range.all",
+impl ScannerFilterConfig {
+    pub fn effective_venue_mask(&self) -> VenueMask {
+        let allowed = prediction_venues_mask();
+        if let Some(venue) = self.venue_filter
+            && allowed.contains(venue)
+        {
+            return VenueMask::single(venue);
         }
+        let masked = VenueMask::from_bits_truncate(self.venue_mask_bits).intersection(allowed);
+        if masked.is_empty() { allowed } else { masked }
     }
 
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Hour1 => "1H",
-            Self::Hour6 => "6H",
-            Self::Day1 => "1D",
-            Self::Week1 => "1W",
-            Self::Month1 => "1M",
-            Self::All => "ALL",
-        }
+    pub fn set_venue_mask(&mut self, mask: VenueMask) {
+        let cleaned = mask.intersection(prediction_venues_mask());
+        self.venue_mask_bits = if cleaned.is_empty() {
+            prediction_venues_mask().bits()
+        } else {
+            cleaned.bits()
+        };
     }
 
-    pub const fn to_market_range(self) -> MarketPredictionRange {
-        match self {
-            Self::Hour1 => MarketPredictionRange::Hour1,
-            Self::Hour6 => MarketPredictionRange::Hour6,
-            Self::Day1 => MarketPredictionRange::Day1,
-            Self::Week1 => MarketPredictionRange::Week1,
-            Self::Month1 => MarketPredictionRange::Month1,
-            Self::All => MarketPredictionRange::All,
-        }
+    pub fn matches_venue(&self, venue: VenueId) -> bool {
+        self.effective_venue_mask().contains(venue)
     }
 
-    pub const fn duration_ms(self) -> Option<i64> {
-        match self {
-            Self::Hour1 => Some(3_600_000),
-            Self::Hour6 => Some(21_600_000),
-            Self::Day1 => Some(86_400_000),
-            Self::Week1 => Some(604_800_000),
-            Self::Month1 => Some(2_592_000_000),
-            Self::All => None,
+    pub fn sanitized(mut self) -> Self {
+        let allowed = prediction_venues_mask();
+        if let Some(v) = self.venue_filter
+            && !allowed.contains(v)
+        {
+            self.venue_filter = None;
         }
+        let cleaned = VenueMask::from_bits_truncate(self.venue_mask_bits).intersection(allowed);
+        self.venue_mask_bits = if cleaned.is_empty() {
+            allowed.bits()
+        } else {
+            cleaned.bits()
+        };
+        if let Some(cat) = &self.category
+            && cat.trim().is_empty()
+        {
+            self.category = None;
+        }
+        self
     }
 }
 
@@ -288,66 +274,62 @@ const fn default_true() -> bool {
     true
 }
 
-const fn default_sub_panel_ratio() -> f32 {
-    SUB_PANEL_RATIO_DEFAULT
+const fn default_split_ratio() -> f32 {
+    DEFAULT_SUBPANEL_SPLIT_RATIO
 }
 
-const fn default_book_grouping() -> u16 {
-    10
+const fn default_grouping_mult() -> u32 {
+    1
 }
 
 const fn default_whale_threshold() -> f64 {
-    DEFAULT_WHALE_THRESHOLD
-}
-
-pub fn snap_book_grouping(raw: u16) -> u16 {
-    match raw {
-        0..=5 => 1,
-        6..=50 => 10,
-        _ => 100,
-    }
+    DEFAULT_WHALE_THRESHOLD_USD
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PredictionMarketTabConfig {
     #[serde(default)]
+    pub mode: WidgetMode,
+    #[serde(default)]
+    pub event: Option<PredictionEventRef>,
+    #[serde(default)]
     pub range: PredictionRange,
     #[serde(default)]
-    pub event_view: EventViewMode,
+    pub chart_scale: ChartScale,
     #[serde(default)]
-    pub binary_mode: BinaryChartMode,
-    #[serde(default)]
-    pub focused_market_id: Option<SmolStr>,
-    #[serde(default)]
-    pub focused_leg_id: Option<SmolStr>,
-    #[serde(default)]
-    pub pinned_market_ids: Vec<SmolStr>,
-    #[serde(default)]
-    pub scale_mode: ProbabilityScaleMode,
-    #[serde(default)]
-    pub odds_unit: OddsDisplayUnit,
+    pub odds_unit: OddsUnit,
     #[serde(default)]
     pub curve_style: CurveStyle,
+    #[serde(default)]
+    pub chart_mode: ChartMode,
+    #[serde(default)]
+    pub show_candles: bool,
     #[serde(default = "default_true")]
-    pub show_area_fill: bool,
+    pub show_volume: bool,
     #[serde(default = "default_true")]
-    pub show_spread_guides: bool,
+    pub show_area: bool,
     #[serde(default = "default_true")]
     pub show_midline_50: bool,
+    #[serde(default)]
+    pub show_bid_ask_guides: bool,
+    #[serde(default)]
+    pub show_future_dimming: bool,
+    #[serde(default)]
+    pub vig_normalized: bool,
+    #[serde(default)]
+    pub ruler_active: bool,
     #[serde(default = "default_true")]
-    pub sub_panel_open: bool,
+    pub subpanel_open: bool,
     #[serde(default)]
-    pub sub_panel_dock: SubPanelDock,
+    pub subpanel_dock: SubPanelDock,
     #[serde(default)]
-    pub sub_panel_tab: SubPanelTab,
-    #[serde(default = "default_sub_panel_ratio")]
-    pub sub_panel_ratio: f32,
+    pub subpanel_tab: SubPanelTab,
+    #[serde(default = "default_split_ratio")]
+    pub split_ratio: f32,
     #[serde(default)]
-    pub book_mode: BookDisplayMode,
-    #[serde(default = "default_book_grouping")]
-    pub book_grouping: u16,
-    #[serde(default)]
-    pub depth_y_unit: DepthYAxisUnit,
+    pub book_mode: BookMode,
+    #[serde(default = "default_grouping_mult")]
+    pub book_grouping_mult: u32,
     #[serde(default)]
     pub trade_min_notional: f64,
     #[serde(default = "default_whale_threshold")]
@@ -355,98 +337,174 @@ pub struct PredictionMarketTabConfig {
     #[serde(default)]
     pub whale_sound_enabled: bool,
     #[serde(default)]
-    pub outcomes_sort: OutcomeSortSpec,
+    pub outcomes_sort: OutcomeSortField,
+    #[serde(default)]
+    pub outcomes_sort_asc: bool,
     #[serde(default)]
     pub active_group: Option<SmolStr>,
     #[serde(default)]
-    pub ai_translated: bool,
+    pub focused_market_id: Option<SmolStr>,
+    #[serde(default)]
+    pub focused_leg_id: Option<SmolStr>,
+    #[serde(default)]
+    pub pinned_market_ids: Vec<SmolStr>,
+    #[serde(default)]
+    pub drilldown_market_id: Option<SmolStr>,
+    #[serde(default)]
+    pub ai_translate_enabled: bool,
+    #[serde(default)]
+    pub scanner: ScannerFilterConfig,
 }
 
 impl Default for PredictionMarketTabConfig {
     fn default() -> Self {
         Self {
-            range: PredictionRange::Day1,
-            event_view: EventViewMode::Compare,
-            binary_mode: BinaryChartMode::YesOnly,
+            mode: WidgetMode::Scanner,
+            event: None,
+            range: PredictionRange::All,
+            chart_scale: ChartScale::Auto,
+            odds_unit: OddsUnit::Percent,
+            curve_style: CurveStyle::Linear,
+            chart_mode: ChartMode::Trend,
+            show_candles: false,
+            show_volume: true,
+            show_area: true,
+            show_midline_50: true,
+            show_bid_ask_guides: false,
+            show_future_dimming: false,
+            vig_normalized: false,
+            ruler_active: false,
+            subpanel_open: true,
+            subpanel_dock: SubPanelDock::Right,
+            subpanel_tab: SubPanelTab::Outcomes,
+            split_ratio: DEFAULT_SUBPANEL_SPLIT_RATIO,
+            book_mode: BookMode::Both,
+            book_grouping_mult: 1,
+            trade_min_notional: 0.0,
+            whale_threshold: DEFAULT_WHALE_THRESHOLD_USD,
+            whale_sound_enabled: false,
+            outcomes_sort: OutcomeSortField::Probability,
+            outcomes_sort_asc: false,
+            active_group: None,
             focused_market_id: None,
             focused_leg_id: None,
             pinned_market_ids: Vec::new(),
-            scale_mode: ProbabilityScaleMode::Auto,
-            odds_unit: OddsDisplayUnit::Percent,
-            curve_style: CurveStyle::Step,
-            show_area_fill: true,
-            show_spread_guides: true,
-            show_midline_50: true,
-            sub_panel_open: true,
-            sub_panel_dock: SubPanelDock::Bottom,
-            sub_panel_tab: SubPanelTab::Book,
-            sub_panel_ratio: SUB_PANEL_RATIO_DEFAULT,
-            book_mode: BookDisplayMode::All,
-            book_grouping: 10,
-            depth_y_unit: DepthYAxisUnit::Shares,
-            trade_min_notional: DEFAULT_TRADE_MIN_NOTIONAL,
-            whale_threshold: DEFAULT_WHALE_THRESHOLD,
-            whale_sound_enabled: false,
-            outcomes_sort: OutcomeSortSpec::default(),
-            active_group: None,
-            ai_translated: false,
+            drilldown_market_id: None,
+            ai_translate_enabled: false,
+            scanner: ScannerFilterConfig::default(),
         }
+    }
+}
+
+impl PredictionMarketTabConfig {
+    pub fn clamp_split_ratio(ratio: f32) -> f32 {
+        if !ratio.is_finite() {
+            return DEFAULT_SUBPANEL_SPLIT_RATIO;
+        }
+        clamp_f32(ratio, MIN_SUBPANEL_SPLIT_RATIO, MAX_SUBPANEL_SPLIT_RATIO)
+    }
+
+    pub fn normalize_grouping_mult(mult: u32) -> u32 {
+        if BOOK_GROUPING_MULTIPLIERS.contains(&mult) {
+            return mult;
+        }
+        let mut best = BOOK_GROUPING_MULTIPLIERS[0];
+        let mut best_dist = mult.abs_diff(best);
+        for &cand in &BOOK_GROUPING_MULTIPLIERS[1..] {
+            let dist = mult.abs_diff(cand);
+            if dist < best_dist {
+                best = cand;
+                best_dist = dist;
+            }
+        }
+        best
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.split_ratio = Self::clamp_split_ratio(self.split_ratio);
+        self.book_grouping_mult = Self::normalize_grouping_mult(self.book_grouping_mult);
+        self.trade_min_notional =
+            if self.trade_min_notional.is_finite() && self.trade_min_notional > 0.0 {
+                self.trade_min_notional
+            } else {
+                0.0
+            };
+        self.whale_threshold = if self.whale_threshold.is_finite() && self.whale_threshold > 0.0 {
+            self.whale_threshold
+        } else {
+            DEFAULT_WHALE_THRESHOLD_USD
+        };
+        let mut deduped = Vec::with_capacity(self.pinned_market_ids.len().min(MAX_PINNED_MARKETS));
+        for id in self.pinned_market_ids {
+            if deduped.len() >= MAX_PINNED_MARKETS {
+                break;
+            }
+            if !id.is_empty() && !deduped.contains(&id) {
+                deduped.push(id);
+            }
+        }
+        self.pinned_market_ids = deduped;
+        self.scanner = self.scanner.sanitized();
+        self
+    }
+
+    pub fn pin_market(&mut self, market_id: SmolStr) -> bool {
+        if market_id.is_empty() {
+            return false;
+        }
+        if self.pinned_market_ids.contains(&market_id) {
+            return true;
+        }
+        if self.pinned_market_ids.len() >= MAX_PINNED_MARKETS {
+            return false;
+        }
+        self.pinned_market_ids.push(market_id);
+        true
+    }
+
+    pub fn unpin_market(&mut self, market_id: &str) -> bool {
+        if let Some(pos) = self
+            .pinned_market_ids
+            .iter()
+            .position(|id| id.as_str() == market_id)
+        {
+            self.pinned_market_ids.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_pin_market(&mut self, market_id: SmolStr) -> PinToggleResult {
+        if self.unpin_market(market_id.as_str()) {
+            return PinToggleResult::Unpinned;
+        }
+        if self.pin_market(market_id) {
+            PinToggleResult::Pinned
+        } else {
+            PinToggleResult::CapReached
+        }
+    }
+
+    pub const fn is_book_stream_active(&self) -> bool {
+        (self.subpanel_open && matches!(self.subpanel_tab, SubPanelTab::Book | SubPanelTab::Depth))
+            || self.show_bid_ask_guides
+    }
+
+    pub const fn is_trades_stream_active(&self) -> bool {
+        (self.subpanel_open && matches!(self.subpanel_tab, SubPanelTab::Trades))
+            || self.whale_sound_enabled
+    }
+
+    pub fn referenced_venues(&self) -> VenueMask {
+        let mut mask = self.scanner.effective_venue_mask();
+        if let Some(ev) = &self.event {
+            mask.insert(ev.route.venue);
+        }
+        mask
     }
 }
 
 impl WidgetConfig for PredictionMarketTabConfig {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
-}
-
-impl PredictionMarketTabConfig {
-    pub fn normalize(&mut self) {
-        if !self.sub_panel_ratio.is_finite() {
-            self.sub_panel_ratio = SUB_PANEL_RATIO_DEFAULT;
-        } else {
-            self.sub_panel_ratio = self
-                .sub_panel_ratio
-                .clamp(SUB_PANEL_RATIO_MIN, SUB_PANEL_RATIO_MAX);
-        }
-
-        if !self.trade_min_notional.is_finite() || self.trade_min_notional < 0.0 {
-            self.trade_min_notional = 0.0;
-        }
-
-        if !self.whale_threshold.is_finite() || self.whale_threshold < 1.0 {
-            self.whale_threshold = DEFAULT_WHALE_THRESHOLD;
-        }
-
-        self.book_grouping = snap_book_grouping(self.book_grouping);
-
-        let mut deduped = Vec::with_capacity(self.pinned_market_ids.len().min(MAX_CHART_CURVES));
-        for id in self.pinned_market_ids.drain(..) {
-            if id.is_empty() || deduped.iter().any(|existing| existing == &id) {
-                continue;
-            }
-            deduped.push(id);
-            if deduped.len() == MAX_CHART_CURVES {
-                break;
-            }
-        }
-        self.pinned_market_ids = deduped;
-
-        if self
-            .focused_market_id
-            .as_ref()
-            .is_some_and(SmolStr::is_empty)
-        {
-            self.focused_market_id = None;
-        }
-        if self.focused_leg_id.as_ref().is_some_and(SmolStr::is_empty) {
-            self.focused_leg_id = None;
-        }
-        if self.active_group.as_ref().is_some_and(SmolStr::is_empty) {
-            self.active_group = None;
-        }
-    }
-
-    pub fn normalized(mut self) -> Self {
-        self.normalize();
-        self
-    }
 }

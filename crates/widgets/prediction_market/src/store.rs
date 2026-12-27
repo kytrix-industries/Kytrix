@@ -1,846 +1,1395 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, VecDeque},
+};
 
 use ahash::{AHashMap, AHashSet};
-use data_core::decimal::Decimal;
+use data_core::decimal::{Decimal, decimal_ceil_to_tick, decimal_floor_to_tick};
+use i18n::locale::Locale;
 use market_model::{
     market::{OrderBookLevel, TradeSide},
     prediction::{
-        PredictionEventDetail, PredictionLegRef, PredictionMarketRef, PredictionMarketStatus,
-        PredictionOrderBook, PredictionOrderBookUpdate, PredictionSeries, PredictionTrade,
+        PredictionCandle, PredictionCategory, PredictionEventCard, PredictionEventDetail,
+        PredictionEventsPage, PredictionEventsSort, PredictionLeg, PredictionLegRef,
+        PredictionMarket, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+        PredictionSeries, PredictionTrade,
     },
+    venue::VenueId,
 };
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::SmolStr;
+use ui::math::clamp_f64;
 
 use crate::{
-    config::{
-        DepthYAxisUnit, MAX_CHART_CURVES, OutcomeSortField, OutcomeSortSpec, snap_book_grouping,
+    config::{PREDICTION_VENUES, PredictionMarketTabConfig, ScannerFilterConfig},
+    quant::{
+        BookPriceQty, DEFAULT_SLIPPAGE_SIZES_USD, HeadlinePrice, SlippageGauge,
+        compute_headline_price, compute_implied_apy, compute_slippage_chips,
     },
-    math::{
-        BookLevelF64, DepthCurvePoint, OverroundSummary, compute_depth_cumulative,
-        compute_overround,
-    },
+    viewport::ChartViewport,
 };
 
-pub const MAX_TRADE_RING: usize = 500;
-const MAX_SEEN_IDS: usize = MAX_TRADE_RING * 2;
-pub const MAX_CURVE_POINTS: usize = 8_192;
-const CURVE_PRUNE_SLOP: usize = 512;
-pub const DEPTH_BAR_REST_OPACITY: f32 = 0.32;
-pub const DEPTH_BAR_FLASH_PEAK_OPACITY: f32 = 1.0;
-pub const DEPTH_FLASH_DURATION_S: f64 = 0.34;
-pub const DEPTH_FLASH_COOLDOWN_S: f64 = 0.50;
-const MAX_TRACKED_GATES: usize = 256;
-
-pub fn decimal_to_f64(d: Decimal) -> f64 {
-    d.to_f64().unwrap_or(0.0)
-}
+pub const MAX_VISIBLE_SERIES: usize = 6;
+pub const DEFAULT_TOP_SERIES: usize = 4;
+pub const MAX_BOOK_LEVELS_PER_SIDE: usize = 5_000;
+pub const DEFAULT_BOOK_WINDOW_ROWS: usize = 24;
+pub const TRADE_TAPE_CAPACITY: usize = 512;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct CurveSeries {
-    pub leg: PredictionLegRef,
-    pub label: SmolStr,
-    pub color_idx: u8,
-    pub timestamps: Vec<i64>,
-    pub probs: Vec<f64>,
-    pub last_prob: Option<f64>,
-    pub change_24h: Option<f64>,
+pub struct ScannerEntry {
+    pub card: PredictionEventCard,
+    pub search_haystack_lower: String,
+    pub category_key_lower: SmolStr,
+    pub category_label_lower: SmolStr,
+    pub top_prob: Option<f64>,
+    pub volume_24h_key: f64,
+    pub abs_change_24h_key: f64,
+    pub liquidity_key: f64,
+    pub end_time_ms: Option<i64>,
+    pub implied_apy_key: f64,
+    pub spread_key: f64,
+    pub open_interest_key: f64,
+    pub carry_eligible: bool,
 }
 
-impl CurveSeries {
-    pub fn upsert_points(&mut self, incoming: &[(i64, f64)]) -> bool {
-        if incoming.is_empty() {
-            return false;
+impl ScannerEntry {
+    pub fn from_card(card: PredictionEventCard, now_ms: i64) -> Self {
+        let mut haystack = String::with_capacity(
+            card.title.len() + card.event.event_id.len() + card.options.len() * 16 + 32,
+        );
+        haystack.push_str(&card.title.to_ascii_lowercase());
+        haystack.push(' ');
+        haystack.push_str(&card.event.event_id.to_ascii_lowercase());
+        for tag in &card.tags {
+            haystack.push(' ');
+            haystack.push_str(&tag.to_ascii_lowercase());
         }
-        let mut changed = false;
-        let is_sorted_tail = self
-            .timestamps
-            .last()
-            .is_none_or(|&last| incoming.iter().all(|&(t, _)| t >= last));
+        for opt in &card.options {
+            haystack.push(' ');
+            haystack.push_str(&opt.label.to_ascii_lowercase());
+        }
+        let category_key_lower = SmolStr::new(card.category.key.to_ascii_lowercase());
+        let category_label_lower = SmolStr::new(card.category.label.to_ascii_lowercase());
 
-        if is_sorted_tail {
-            for &(ts, raw_p) in incoming {
-                if !raw_p.is_finite() {
-                    continue;
-                }
-                let p = raw_p.clamp(0.0, 1.0);
-                if let Some(&last_ts) = self.timestamps.last()
-                    && last_ts == ts
-                {
-                    if let Some(last_p) = self.probs.last_mut()
-                        && (*last_p - p).abs() > 1e-9
-                    {
-                        *last_p = p;
-                        changed = true;
-                    }
-                    continue;
-                }
-                self.timestamps.push(ts);
-                self.probs.push(p);
-                changed = true;
-            }
-        } else {
-            for &(ts, raw_p) in incoming {
-                if !raw_p.is_finite() {
-                    continue;
-                }
-                let p = raw_p.clamp(0.0, 1.0);
-                let pos = self.timestamps.partition_point(|&existing| existing < ts);
-                if pos < self.timestamps.len() && self.timestamps[pos] == ts {
-                    if (self.probs[pos] - p).abs() > 1e-9 {
-                        self.probs[pos] = p;
-                        changed = true;
-                    }
-                } else {
-                    self.timestamps.insert(pos, ts);
-                    self.probs.insert(pos, p);
-                    changed = true;
-                }
-            }
-        }
+        let top_prob = card
+            .options
+            .iter()
+            .filter_map(|opt| opt.probability.and_then(|d| d.to_f64()))
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+            .fold(None, |acc: Option<f64>, p| {
+                Some(acc.map_or(p, |cur| cur.max(p)))
+            });
 
-        if self.timestamps.len() > MAX_CURVE_POINTS + CURVE_PRUNE_SLOP {
-            let excess = self.timestamps.len() - MAX_CURVE_POINTS;
-            self.timestamps.drain(..excess);
-            self.probs.drain(..excess);
-            changed = true;
-        }
+        let volume_24h_key = card
+            .volume_24h
+            .or(card.volume)
+            .and_then(|d| d.to_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NAN);
+        let abs_change_24h_key = card
+            .change_24h
+            .and_then(|d| d.to_f64())
+            .filter(|v| v.is_finite())
+            .map(f64::abs)
+            .unwrap_or(f64::NAN);
+        let liquidity_key = card
+            .liquidity
+            .and_then(|d| d.to_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NAN);
+        let end_time_ms = card.end_time.map(|t| t.as_i64());
+        let spread_key = card
+            .spread
+            .and_then(|d| d.to_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(f64::NAN);
+        let open_interest_key = card
+            .open_interest
+            .and_then(|d| d.to_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::NAN);
 
-        if changed {
-            self.recompute_stats();
-        }
-        changed
+        let mut entry = Self {
+            card,
+            search_haystack_lower: haystack,
+            category_key_lower,
+            category_label_lower,
+            top_prob,
+            volume_24h_key,
+            abs_change_24h_key,
+            liquidity_key,
+            end_time_ms,
+            implied_apy_key: f64::NAN,
+            spread_key,
+            open_interest_key,
+            carry_eligible: false,
+        };
+        entry.refresh_time_keys(now_ms);
+        entry
     }
 
-    fn recompute_stats(&mut self) {
-        self.last_prob = self.probs.last().copied();
-        if let (Some(&last_t), Some(&last_p)) = (self.timestamps.last(), self.probs.last()) {
-            let cutoff = last_t.saturating_sub(86_400_000);
-            let idx = self.timestamps.partition_point(|&t| t < cutoff);
-            let ref_idx = idx.min(self.probs.len().saturating_sub(1));
-            self.change_24h = Some(last_p - self.probs[ref_idx]);
+    pub fn refresh_time_keys(&mut self, now_ms: i64) {
+        self.implied_apy_key = f64::NAN;
+        self.carry_eligible = false;
+        let Some(end_ms) = self.end_time_ms else {
+            return;
+        };
+        let best_prob = self
+            .card
+            .options
+            .iter()
+            .filter_map(|opt| opt.probability.and_then(|d| d.to_f64()))
+            .filter(|p| p.is_finite() && *p > 0.01 && *p < 0.9999)
+            .fold(None, |acc: Option<f64>, p| {
+                Some(acc.map_or(p, |cur| cur.max(p)))
+            });
+        if let Some(p) = best_prob
+            && let Some(apy) = compute_implied_apy(p, now_ms, end_ms)
+        {
+            self.implied_apy_key = apy.simple_annualized;
+            self.carry_eligible = apy.carry_eligible;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VenueScannerStatus {
+    #[default]
+    Idle,
+    Loading,
+    Loaded {
+        count: usize,
+        updated_at_ms: i64,
+    },
+    Disconnected {
+        needs_credentials: bool,
+    },
+    Error(SmolStr),
+}
+
+#[derive(Clone, Debug)]
+pub struct ScannerStore {
+    entries: Vec<ScannerEntry>,
+    visible_indices: Vec<u32>,
+    categories: Vec<PredictionCategory>,
+    venue_status: [VenueScannerStatus; VenueId::ALL.len()],
+    last_sort_now_ms: i64,
+    version: u64,
+}
+
+impl Default for ScannerStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScannerStore {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            visible_indices: Vec::new(),
+            categories: Vec::new(),
+            venue_status: std::array::from_fn(|_| VenueScannerStatus::Idle),
+            last_sort_now_ms: 0,
+            version: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.visible_indices.clear();
+        self.categories.clear();
+        self.venue_status.fill(VenueScannerStatus::Idle);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn set_venue_status(&mut self, venue: VenueId, status: VenueScannerStatus) {
+        let slot = &mut self.venue_status[venue as usize];
+        if *slot != status {
+            *slot = status;
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    pub fn venue_status(&self, venue: VenueId) -> &VenueScannerStatus {
+        &self.venue_status[venue as usize]
+    }
+
+    pub fn replace_venue_page(&mut self, venue: VenueId, page: PredictionEventsPage, now_ms: i64) {
+        self.entries
+            .retain(|entry| entry.card.event.route.venue != venue);
+        let added = page.events.len();
+        self.entries.reserve(added);
+        for card in page.events {
+            self.entries.push(ScannerEntry::from_card(card, now_ms));
+        }
+        self.merge_categories(page.categories);
+        self.venue_status[venue as usize] = VenueScannerStatus::Loaded {
+            count: added,
+            updated_at_ms: now_ms,
+        };
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn clear_venue(&mut self, venue: VenueId) {
+        self.entries
+            .retain(|entry| entry.card.event.route.venue != venue);
+        self.rebuild_categories_from_entries();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn recompute_time_keys(&mut self, now_ms: i64) {
+        for entry in &mut self.entries {
+            entry.refresh_time_keys(now_ms);
+        }
+        self.last_sort_now_ms = now_ms;
+    }
+
+    pub fn apply_filter_and_sort(&mut self, filter: &ScannerFilterConfig, now_ms: i64) {
+        self.last_sort_now_ms = now_ms;
+        let mask = filter.effective_venue_mask();
+        let cat_filter = filter
+            .category
+            .as_ref()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty());
+        let search_needle = filter.search.trim().to_ascii_lowercase();
+
+        self.visible_indices.clear();
+        if self.visible_indices.capacity() < self.entries.len() {
+            self.visible_indices
+                .reserve(self.entries.len() - self.visible_indices.capacity());
+        }
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !mask.contains(entry.card.event.route.venue) {
+                continue;
+            }
+            if let Some(ref cat) = cat_filter
+                && entry.category_key_lower.as_str() != cat.as_str()
+                && entry.category_label_lower.as_str() != cat.as_str()
+            {
+                continue;
+            }
+            if !search_needle.is_empty()
+                && !entry.search_haystack_lower.contains(search_needle.as_str())
+            {
+                continue;
+            }
+            self.visible_indices.push(idx as u32);
+        }
+
+        let entries = &self.entries;
+        let sort = filter.sort;
+        self.visible_indices.sort_unstable_by(|&ia, &ib| {
+            let a = &entries[ia as usize];
+            let b = &entries[ib as usize];
+            let primary = match sort {
+                PredictionEventsSort::Volume24h => {
+                    cmp_f64_desc_nan_last(a.volume_24h_key, b.volume_24h_key)
+                }
+                PredictionEventsSort::Change24h => {
+                    cmp_f64_desc_nan_last(a.abs_change_24h_key, b.abs_change_24h_key)
+                }
+                PredictionEventsSort::Liquidity => {
+                    cmp_f64_desc_nan_last(a.liquidity_key, b.liquidity_key)
+                }
+                PredictionEventsSort::EndTime => end_time_sort_key(a.end_time_ms, now_ms)
+                    .cmp(&end_time_sort_key(b.end_time_ms, now_ms)),
+                PredictionEventsSort::ImpliedApy => {
+                    cmp_f64_desc_nan_last(a.implied_apy_key, b.implied_apy_key)
+                }
+                PredictionEventsSort::Spread => cmp_f64_asc_nan_last(a.spread_key, b.spread_key),
+                PredictionEventsSort::OpenInterest => {
+                    cmp_f64_desc_nan_last(a.open_interest_key, b.open_interest_key)
+                }
+            };
+            primary
+                .then_with(|| a.card.event.route.venue.cmp(&b.card.event.route.venue))
+                .then_with(|| a.card.event.event_id.cmp(&b.card.event.event_id))
+                .then_with(|| ia.cmp(&ib))
+        });
+    }
+
+    pub fn entries(&self) -> &[ScannerEntry] {
+        &self.entries
+    }
+
+    pub fn visible_indices(&self) -> &[u32] {
+        &self.visible_indices
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible_indices.len()
+    }
+
+    pub fn visible_entry(&self, row: usize) -> Option<&ScannerEntry> {
+        let idx = *self.visible_indices.get(row)? as usize;
+        self.entries.get(idx)
+    }
+
+    pub fn categories(&self) -> &[PredictionCategory] {
+        &self.categories
+    }
+
+    pub fn has_any_loaded_venue(&self) -> bool {
+        PREDICTION_VENUES.iter().any(|&v| {
+            matches!(
+                self.venue_status[v as usize],
+                VenueScannerStatus::Loaded { .. }
+            )
+        })
+    }
+
+    pub fn all_prediction_venues_disconnected(&self) -> bool {
+        PREDICTION_VENUES.iter().all(|&v| {
+            matches!(
+                self.venue_status[v as usize],
+                VenueScannerStatus::Disconnected { .. }
+            )
+        })
+    }
+
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn merge_categories(&mut self, incoming: Vec<PredictionCategory>) {
+        for cat in incoming {
+            if cat.key.trim().is_empty() {
+                continue;
+            }
+            if !self
+                .categories
+                .iter()
+                .any(|existing| existing.key.eq_ignore_ascii_case(cat.key.as_str()))
+            {
+                self.categories.push(cat);
+            }
+        }
+        for entry in &self.entries {
+            let cat = &entry.card.category;
+            if cat.key.trim().is_empty() {
+                continue;
+            }
+            if !self
+                .categories
+                .iter()
+                .any(|existing| existing.key.eq_ignore_ascii_case(cat.key.as_str()))
+            {
+                self.categories.push(cat.clone());
+            }
+        }
+        self.categories.sort_by(|a, b| {
+            a.label
+                .to_ascii_lowercase()
+                .cmp(&b.label.to_ascii_lowercase())
+        });
+    }
+
+    fn rebuild_categories_from_entries(&mut self) {
+        self.categories.clear();
+        self.merge_categories(Vec::new());
+    }
+}
+
+#[inline]
+fn cmp_f64_desc_nan_last(a: f64, b: f64) -> Ordering {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => b.total_cmp(&a),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => Ordering::Equal,
+    }
+}
+
+#[inline]
+fn cmp_f64_asc_nan_last(a: f64, b: f64) -> Ordering {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => a.total_cmp(&b),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => Ordering::Equal,
+    }
+}
+
+#[inline]
+fn end_time_sort_key(end_time_ms: Option<i64>, now_ms: i64) -> (u8, i64) {
+    match end_time_ms {
+        Some(ms) if ms > now_ms => (0, ms),
+        Some(ms) => (1, ms),
+        None => (2, i64::MAX),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeriesBuffer {
+    pub timestamps_ms: Vec<i64>,
+    pub probs: Vec<f32>,
+    pub candles: Vec<PredictionCandle>,
+    pub version: u64,
+}
+
+impl SeriesBuffer {
+    pub fn len(&self) -> usize {
+        self.timestamps_ms.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.timestamps_ms.is_empty()
+    }
+
+    pub fn latest_prob(&self) -> Option<f32> {
+        self.probs.last().copied()
+    }
+
+    pub fn latest_ts(&self) -> Option<i64> {
+        self.timestamps_ms.last().copied()
+    }
+
+    pub fn bounds_ms(&self) -> Option<(i64, i64)> {
+        let first = self.timestamps_ms.first().copied();
+        let last = self.timestamps_ms.last().copied();
+        let c_first = self.candles.first().map(|c| c.timestamp.as_i64());
+        let c_last = self.candles.last().map(|c| c.timestamp.as_i64());
+        let lo = match (first, c_first) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }?;
+        let hi = match (last, c_last) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }?;
+        Some((lo, hi))
+    }
+
+    pub fn replace_from_series(&mut self, series: &PredictionSeries) {
+        self.timestamps_ms.clear();
+        self.probs.clear();
+        self.candles.clear();
+
+        let mut pts: Vec<(i64, f32)> = series
+            .points
+            .iter()
+            .filter_map(|pt| {
+                let p = pt.probability.to_f64()?;
+                p.is_finite()
+                    .then_some((pt.timestamp.as_i64(), clamp_f64(p, 0.0, 1.0) as f32))
+            })
+            .collect();
+        pts.sort_by_key(|&(ts, _)| ts);
+
+        self.timestamps_ms.reserve(pts.len());
+        self.probs.reserve(pts.len());
+        for (ts, prob) in pts {
+            if let Some(&last_ts) = self.timestamps_ms.last()
+                && last_ts == ts
+            {
+                if let Some(last_p) = self.probs.last_mut() {
+                    *last_p = prob;
+                }
+                continue;
+            }
+            self.timestamps_ms.push(ts);
+            self.probs.push(prob);
+        }
+
+        self.candles.extend_from_slice(&series.candles);
+        self.candles.sort_by_key(|c| c.timestamp.as_i64());
+        self.candles.dedup_by_key(|c| c.timestamp.as_i64());
+        self.version = self.version.wrapping_add(1);
+    }
+
+    pub fn upsert_point(&mut self, ts_ms: i64, prob: f32) -> bool {
+        if !prob.is_finite() {
+            return false;
+        }
+        let clamped = clamp_f64(f64::from(prob), 0.0, 1.0) as f32;
+        if let Some(&last_ts) = self.timestamps_ms.last() {
+            if ts_ms > last_ts {
+                self.timestamps_ms.push(ts_ms);
+                self.probs.push(clamped);
+                self.version = self.version.wrapping_add(1);
+                return true;
+            }
+            if ts_ms == last_ts {
+                if let Some(last_p) = self.probs.last_mut() {
+                    if (*last_p - clamped).abs() <= f32::EPSILON {
+                        return false;
+                    }
+                    *last_p = clamped;
+                    self.version = self.version.wrapping_add(1);
+                    return true;
+                }
+                return false;
+            }
+            match self.timestamps_ms.binary_search(&ts_ms) {
+                Ok(idx) => {
+                    if (self.probs[idx] - clamped).abs() <= f32::EPSILON {
+                        return false;
+                    }
+                    self.probs[idx] = clamped;
+                    self.version = self.version.wrapping_add(1);
+                    true
+                }
+                Err(idx) => {
+                    self.timestamps_ms.insert(idx, ts_ms);
+                    self.probs.insert(idx, clamped);
+                    self.version = self.version.wrapping_add(1);
+                    true
+                }
+            }
         } else {
-            self.change_24h = None;
+            self.timestamps_ms.push(ts_ms);
+            self.probs.push(clamped);
+            self.version = self.version.wrapping_add(1);
+            true
+        }
+    }
+
+    pub fn upsert_candle(&mut self, candle: PredictionCandle) -> bool {
+        let ts = candle.timestamp.as_i64();
+        if let Some(last) = self.candles.last_mut() {
+            let last_ts = last.timestamp.as_i64();
+            if ts > last_ts {
+                self.candles.push(candle);
+                self.version = self.version.wrapping_add(1);
+                return true;
+            }
+            if ts == last_ts {
+                if *last == candle {
+                    return false;
+                }
+                *last = candle;
+                self.version = self.version.wrapping_add(1);
+                return true;
+            }
+            match self
+                .candles
+                .binary_search_by_key(&ts, |c| c.timestamp.as_i64())
+            {
+                Ok(idx) => {
+                    if self.candles[idx] == candle {
+                        return false;
+                    }
+                    self.candles[idx] = candle;
+                    self.version = self.version.wrapping_add(1);
+                    true
+                }
+                Err(idx) => {
+                    self.candles.insert(idx, candle);
+                    self.version = self.version.wrapping_add(1);
+                    true
+                }
+            }
+        } else {
+            self.candles.push(candle);
+            self.version = self.version.wrapping_add(1);
+            true
         }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct SeriesStore {
-    pub curves: Vec<CurveSeries>,
-    by_market: AHashMap<SmolStr, Vec<(SmolStr, usize)>>,
-    scratch_points: Vec<(i64, f64)>,
+    buffers: AHashMap<(PredictionLegRef, PredictionRange), SeriesBuffer>,
+    color_slots: AHashMap<PredictionLegRef, u8>,
+    slot_owners: [Option<PredictionLegRef>; MAX_VISIBLE_SERIES],
+    visible_legs: Vec<PredictionLegRef>,
+    leg_labels: AHashMap<PredictionLegRef, SmolStr>,
+    market_labels: AHashMap<PredictionLegRef, SmolStr>,
+    all_legs: Vec<PredictionLeg>,
+    version: u64,
 }
 
 impl SeriesStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub fn clear(&mut self) {
-        self.curves.clear();
-        self.by_market.clear();
+        self.buffers.clear();
+        self.color_slots.clear();
+        self.slot_owners = std::array::from_fn(|_| None);
+        self.visible_legs.clear();
+        self.leg_labels.clear();
+        self.market_labels.clear();
+        self.all_legs.clear();
+        self.version = self.version.wrapping_add(1);
     }
 
-    pub fn get(&self, market_id: &str, leg_id: &str) -> Option<&CurveSeries> {
-        let legs = self.by_market.get(market_id)?;
-        let (_, idx) = legs.iter().find(|(l, _)| l.as_str() == leg_id)?;
-        self.curves.get(*idx)
-    }
-
-    fn find_curve_idx(&self, market_id: &str, leg_id: &str) -> Option<usize> {
-        let legs = self.by_market.get(market_id)?;
-        legs.iter()
-            .find(|(l, _)| l.as_str() == leg_id)
-            .map(|(_, idx)| *idx)
-    }
-
-    pub fn prune_unreferenced(&mut self, keep_legs: &[PredictionLegRef]) -> bool {
-        if self.curves.len() <= MAX_CHART_CURVES * 2 {
-            return false;
-        }
-        let before = self.curves.len();
-        self.curves.retain(|c| keep_legs.contains(&c.leg));
-        if self.curves.len() == before {
-            return false;
-        }
-        self.by_market.clear();
-        for (idx, curve) in self.curves.iter().enumerate() {
-            self.by_market
-                .entry(curve.leg.market.market_id.clone())
-                .or_default()
-                .push((curve.leg.leg_id.clone(), idx));
-        }
-        true
-    }
-
-    pub fn ingest_series(
+    pub fn sync_event_detail(
         &mut self,
-        series_list: &[PredictionSeries],
-        labels: &[(SmolStr, SmolStr, SmolStr)],
-    ) -> bool {
-        self.ingest_series_with_lookup(series_list, |market_id, leg_id| {
-            labels
+        detail: &PredictionEventDetail,
+        pinned_market_ids: &[SmolStr],
+        drilldown_market_id: Option<&str>,
+    ) -> &[PredictionLegRef] {
+        self.all_legs.clear();
+        self.leg_labels.clear();
+        self.market_labels.clear();
+
+        for market in &detail.markets {
+            for leg in &market.legs {
+                self.all_legs.push(leg.clone());
+                self.leg_labels.insert(leg.leg.clone(), leg.label.clone());
+                self.market_labels
+                    .insert(leg.leg.clone(), market.label.clone());
+            }
+        }
+
+        let mut next_visible: Vec<PredictionLegRef> = Vec::with_capacity(MAX_VISIBLE_SERIES);
+
+        if let Some(drill_id) = drilldown_market_id
+            && let Some(market) = detail
+                .markets
                 .iter()
-                .find(|(m, l, _)| m.as_str() == market_id && l.as_str() == leg_id)
-                .map(|(_, _, name)| name.clone())
-        })
-    }
-
-    pub fn ingest_series_with_lookup<F>(
-        &mut self,
-        series_list: &[PredictionSeries],
-        mut label_lookup: F,
-    ) -> bool
-    where
-        F: FnMut(&str, &str) -> Option<SmolStr>,
-    {
-        let mut any_changed = false;
-        for series in series_list {
-            let market_id = series.leg.market.market_id.as_str();
-            let leg_id = series.leg.leg_id.as_str();
-            self.scratch_points.clear();
-            self.scratch_points.reserve(series.points.len());
-            for pt in &series.points {
-                let p = decimal_to_f64(pt.probability);
-                if p.is_finite() {
-                    self.scratch_points
-                        .push((pt.timestamp.as_i64(), p.clamp(0.0, 1.0)));
+                .find(|m| m.market.market_id.as_str() == drill_id)
+        {
+            for leg in market.legs.iter().take(MAX_VISIBLE_SERIES) {
+                next_visible.push(leg.leg.clone());
+            }
+        } else if !pinned_market_ids.is_empty() {
+            for pinned_id in pinned_market_ids.iter().take(MAX_VISIBLE_SERIES) {
+                if let Some(market) = detail
+                    .markets
+                    .iter()
+                    .find(|m| m.market.market_id == *pinned_id)
+                    && let Some(leg_ref) = primary_leg_of_market(market)
+                    && !next_visible.contains(&leg_ref)
+                {
+                    next_visible.push(leg_ref);
                 }
             }
-            self.scratch_points.sort_unstable_by_key(|&(t, _)| t);
+        }
 
-            let idx = if let Some(existing) = self.find_curve_idx(market_id, leg_id) {
-                existing
+        if next_visible.is_empty() {
+            if detail.markets.len() == 1 {
+                let market = &detail.markets[0];
+                if market.legs.len() >= 3 {
+                    for leg in market.legs.iter().take(MAX_VISIBLE_SERIES) {
+                        next_visible.push(leg.leg.clone());
+                    }
+                } else if let Some(leg_ref) = primary_leg_of_market(market) {
+                    next_visible.push(leg_ref);
+                }
             } else {
-                let color_idx = (self.curves.len() % MAX_CHART_CURVES) as u8;
-                let label =
-                    label_lookup(market_id, leg_id).unwrap_or_else(|| series.leg.leg_id.clone());
-                let idx = self.curves.len();
-                self.curves.push(CurveSeries {
-                    leg: series.leg.clone(),
-                    label,
-                    color_idx,
-                    timestamps: Vec::with_capacity(self.scratch_points.len()),
-                    probs: Vec::with_capacity(self.scratch_points.len()),
-                    last_prob: None,
-                    change_24h: None,
-                });
-                self.by_market
-                    .entry(series.leg.market.market_id.clone())
-                    .or_default()
-                    .push((series.leg.leg_id.clone(), idx));
-                any_changed = true;
-                idx
-            };
-
-            if self.curves[idx].upsert_points(&self.scratch_points) {
-                any_changed = true;
-            }
-        }
-        any_changed
-    }
-
-    pub fn x_bounds(&self, visible_indices: &[usize]) -> Option<(i64, i64)> {
-        let mut min_x = i64::MAX;
-        let mut max_x = i64::MIN;
-        let mut found = false;
-        for &idx in visible_indices {
-            if let Some(curve) = self.curves.get(idx)
-                && let (Some(&first), Some(&last)) =
-                    (curve.timestamps.first(), curve.timestamps.last())
-            {
-                min_x = min_x.min(first);
-                max_x = max_x.max(last);
-                found = true;
-            }
-        }
-        found.then_some((min_x, max_x.max(min_x + 1)))
-    }
-
-    pub fn y_bounds(
-        &self,
-        visible_indices: &[usize],
-        x_min: i64,
-        x_max: i64,
-    ) -> Option<(f64, f64)> {
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let mut found = false;
-        for &idx in visible_indices {
-            let Some(curve) = self.curves.get(idx) else {
-                continue;
-            };
-            let len = curve.timestamps.len().min(curve.probs.len());
-            if len == 0 {
-                continue;
-            }
-            let start = curve.timestamps[..len]
-                .partition_point(|&t| t < x_min)
-                .saturating_sub(1);
-            let end = (curve.timestamps[..len].partition_point(|&t| t <= x_max) + 1).min(len);
-            for &p in &curve.probs[start..end] {
-                if p.is_finite() {
-                    min_y = min_y.min(p);
-                    max_y = max_y.max(p);
-                    found = true;
+                let mut ranked: Vec<(usize, f64, PredictionLegRef)> = detail
+                    .markets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, m)| {
+                        let leg_ref = primary_leg_of_market(m)?;
+                        let prob = m
+                            .legs
+                            .iter()
+                            .find(|l| l.leg == leg_ref)
+                            .and_then(|l| l.probability)
+                            .and_then(|d| d.to_f64())
+                            .filter(|p| p.is_finite())
+                            .unwrap_or(-1.0);
+                        Some((idx, prob, leg_ref))
+                    })
+                    .collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for (_, _, leg_ref) in ranked.into_iter().take(DEFAULT_TOP_SERIES) {
+                    if !next_visible.contains(&leg_ref) {
+                        next_visible.push(leg_ref);
+                    }
                 }
             }
         }
-        found.then_some((min_y, max_y))
+
+        next_visible.truncate(MAX_VISIBLE_SERIES);
+        self.assign_deterministic_colors(&next_visible);
+        self.visible_legs = next_visible;
+        self.version = self.version.wrapping_add(1);
+        &self.visible_legs
     }
 
-    pub fn nearest_sample(&self, curve_idx: usize, ts: i64) -> Option<(i64, f64)> {
-        let curve = self.curves.get(curve_idx)?;
-        let len = curve.timestamps.len().min(curve.probs.len());
-        if len == 0 {
-            return None;
+    fn assign_deterministic_colors(&mut self, next_visible: &[PredictionLegRef]) {
+        for slot in 0..MAX_VISIBLE_SERIES {
+            if let Some(ref owner) = self.slot_owners[slot]
+                && !next_visible.contains(owner)
+            {
+                let old = self.slot_owners[slot].take();
+                if let Some(removed) = old {
+                    self.color_slots.remove(&removed);
+                }
+            }
         }
-        let pos = curve.timestamps[..len].partition_point(|&t| t < ts);
-        if pos == 0 {
-            return Some((curve.timestamps[0], curve.probs[0]));
+
+        for leg in next_visible {
+            if let Some(&slot) = self.color_slots.get(leg)
+                && usize::from(slot) < MAX_VISIBLE_SERIES
+            {
+                self.slot_owners[usize::from(slot)] = Some(leg.clone());
+                continue;
+            }
+            if let Some(free_slot) = self.slot_owners.iter().position(Option::is_none) {
+                self.slot_owners[free_slot] = Some(leg.clone());
+                self.color_slots.insert(leg.clone(), free_slot as u8);
+            }
         }
-        if pos >= len {
-            return Some((curve.timestamps[len - 1], curve.probs[len - 1]));
-        }
-        let d_left = (ts - curve.timestamps[pos - 1]).abs();
-        let d_right = (curve.timestamps[pos] - ts).abs();
-        let best = if d_left <= d_right { pos - 1 } else { pos };
-        Some((curve.timestamps[best], curve.probs[best]))
     }
 
-    pub fn sample_at_or_before(&self, curve_idx: usize, ts: i64) -> Option<(i64, f64)> {
-        let curve = self.curves.get(curve_idx)?;
-        let len = curve.timestamps.len().min(curve.probs.len());
-        if len == 0 {
-            return None;
-        }
-        let pos = curve.timestamps[..len].partition_point(|&t| t <= ts);
-        let idx = pos.saturating_sub(1);
-        Some((curve.timestamps[idx], curve.probs[idx]))
+    pub fn color_slot(&self, leg: &PredictionLegRef) -> Option<u8> {
+        self.color_slots.get(leg).copied()
     }
 
-    pub fn window_interval_change(&self, curve_idx: usize, x_min: i64, x_max: i64) -> Option<f64> {
-        let curve = self.curves.get(curve_idx)?;
-        let len = curve.timestamps.len().min(curve.probs.len());
-        if len == 0 {
-            return None;
-        }
-        let start = curve.timestamps[..len]
-            .partition_point(|&t| t < x_min)
-            .min(len.saturating_sub(1));
-        let end = curve.timestamps[..len]
-            .partition_point(|&t| t <= x_max)
-            .saturating_sub(1)
-            .min(len.saturating_sub(1));
-        Some(curve.probs[end] - curve.probs[start])
+    pub fn visible_legs(&self) -> &[PredictionLegRef] {
+        &self.visible_legs
     }
 
-    pub fn color_idx_for_market(&self, market_id: &str) -> Option<u8> {
-        let (_, idx) = self.by_market.get(market_id)?.first()?;
-        self.curves.get(*idx).map(|c| c.color_idx)
+    pub fn all_legs(&self) -> &[PredictionLeg] {
+        &self.all_legs
     }
+
+    pub fn leg_label(&self, leg: &PredictionLegRef) -> Option<&str> {
+        self.leg_labels.get(leg).map(SmolStr::as_str)
+    }
+
+    pub fn market_label(&self, leg: &PredictionLegRef) -> Option<&str> {
+        self.market_labels.get(leg).map(SmolStr::as_str)
+    }
+
+    pub fn display_series_label(&self, leg: &PredictionLegRef, is_drilldown: bool) -> SmolStr {
+        if is_drilldown {
+            if let Some(lbl) = self.leg_label(leg)
+                && !lbl.is_empty()
+            {
+                return SmolStr::new(lbl);
+            }
+        } else if let Some(lbl) = self.market_label(leg)
+            && !lbl.is_empty()
+        {
+            return SmolStr::new(lbl);
+        }
+        self.leg_label(leg)
+            .filter(|s| !s.is_empty())
+            .map(SmolStr::new)
+            .unwrap_or_else(|| leg.leg_id.clone())
+    }
+
+    pub fn ingest_snapshot(
+        &mut self,
+        range: PredictionRange,
+        series_list: &[PredictionSeries],
+    ) -> bool {
+        let mut changed = false;
+        for series in series_list {
+            let buf = self.buffers.entry((series.leg.clone(), range)).or_default();
+            buf.replace_from_series(series);
+            changed = true;
+        }
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn ingest_live(
+        &mut self,
+        active_range: PredictionRange,
+        series_list: &[PredictionSeries],
+    ) -> bool {
+        let mut changed = false;
+        for series in series_list {
+            let buf = self
+                .buffers
+                .entry((series.leg.clone(), active_range))
+                .or_default();
+            for pt in &series.points {
+                if let Some(p) = pt.probability.to_f64()
+                    && p.is_finite()
+                {
+                    changed |= buf.upsert_point(pt.timestamp.as_i64(), p as f32);
+                }
+            }
+            for &candle in &series.candles {
+                changed |= buf.upsert_candle(candle);
+            }
+        }
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn get(&self, leg: &PredictionLegRef, range: PredictionRange) -> Option<&SeriesBuffer> {
+        self.buffers.get(&(leg.clone(), range))
+    }
+
+    pub fn visible_time_bounds(&self, range: PredictionRange) -> Option<(i64, i64)> {
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+        let mut any = false;
+        for leg in &self.visible_legs {
+            if let Some(buf) = self.get(leg, range)
+                && let Some((lo, hi)) = buf.bounds_ms()
+            {
+                min_ts = min_ts.min(lo);
+                max_ts = max_ts.max(hi);
+                any = true;
+            }
+        }
+        any.then_some((min_ts, max_ts))
+    }
+
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+pub fn primary_leg_of_market(market: &PredictionMarket) -> Option<PredictionLegRef> {
+    if let Some(default_ref) = &market.default_leg
+        && market.legs.iter().any(|l| &l.leg == default_ref)
+    {
+        return Some(default_ref.clone());
+    }
+    market.legs.first().map(|l| l.leg.clone())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GroupedBookRow {
-    pub bucket_key: i32,
-    pub price: f64,
-    pub size: f64,
-    pub total: f64,
-    pub notional: f64,
+pub struct GroupedBookLevel {
+    pub price: Decimal,
+    pub price_f64: f64,
+    pub qty: Decimal,
+    pub qty_f64: f64,
+    pub cum_qty: Decimal,
+    pub cum_qty_f64: f64,
+    pub cum_notional: Decimal,
+    pub cum_notional_f64: f64,
+    pub depth_ratio: f32,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct PredictionBookEngine {
-    pub leg: Option<PredictionLegRef>,
-    pub tick_size: f64,
-    pub last_trade_price: Option<f64>,
-    pub timestamp_ms: i64,
-    pub raw_bids: BTreeMap<i32, f64>,
-    pub raw_asks: BTreeMap<i32, f64>,
-    pub bids: Vec<GroupedBookRow>,
-    pub asks: Vec<GroupedBookRow>,
-    pub bid_levels_f64: Vec<BookLevelF64>,
-    pub ask_levels_f64: Vec<BookLevelF64>,
-    pub depth_bids: Vec<DepthCurvePoint>,
-    pub depth_asks: Vec<DepthCurvePoint>,
-    pub best_bid: Option<f64>,
-    pub best_ask: Option<f64>,
-    pub mid_price: Option<f64>,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BookHoverSummary {
+    pub vwap: f64,
+    pub cum_qty: f64,
+    pub cum_notional: f64,
+    pub slippage_pp: Option<f64>,
+    pub levels: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupedBookSnapshot {
+    pub asks: Vec<GroupedBookLevel>,
+    pub bids: Vec<GroupedBookLevel>,
+    pub ask_prices: Vec<f64>,
+    pub ask_cum_notional: Vec<f64>,
+    pub ask_cum_qty: Vec<f64>,
+    pub bid_prices: Vec<f64>,
+    pub bid_cum_notional: Vec<f64>,
+    pub bid_cum_qty: Vec<f64>,
+    pub best_bid: Option<Decimal>,
+    pub best_ask: Option<Decimal>,
+    pub mid: Option<f64>,
     pub spread: Option<f64>,
-    pub imbalance: f64,
-    pub max_total_shares: f64,
-    pub has_snapshot: bool,
-    pub revision: u64,
-    depth_dirty: bool,
-    depth_unit_computed: DepthYAxisUnit,
+    pub last_trade_price: Option<f64>,
+    pub headline: Option<HeadlinePrice>,
+    pub slippage: SlippageGauge,
+    pub bid_ratio: f32,
+    pub ask_ratio: f32,
+    pub tick_size: Decimal,
+    pub step: Decimal,
+    pub last_timestamp_ms: i64,
+    pub is_empty: bool,
+    pub version: u64,
+}
+
+impl Default for GroupedBookSnapshot {
+    fn default() -> Self {
+        Self {
+            asks: Vec::new(),
+            bids: Vec::new(),
+            ask_prices: Vec::new(),
+            ask_cum_notional: Vec::new(),
+            ask_cum_qty: Vec::new(),
+            bid_prices: Vec::new(),
+            bid_cum_notional: Vec::new(),
+            bid_cum_qty: Vec::new(),
+            best_bid: None,
+            best_ask: None,
+            mid: None,
+            spread: None,
+            last_trade_price: None,
+            headline: None,
+            slippage: SlippageGauge::default(),
+            bid_ratio: 0.5,
+            ask_ratio: 0.5,
+            tick_size: Decimal::new(1, 2),
+            step: Decimal::new(1, 2),
+            last_timestamp_ms: 0,
+            is_empty: true,
+            version: 0,
+        }
+    }
+}
+
+impl GroupedBookSnapshot {
+    pub fn window_cutoffs(&self, window_rows: usize) -> (Option<Decimal>, Option<Decimal>) {
+        let ask_cutoff = (window_rows > 0 && self.asks.len() >= window_rows)
+            .then(|| self.asks.last().map(|l| l.price))
+            .flatten();
+        let bid_cutoff = (window_rows > 0 && self.bids.len() >= window_rows)
+            .then(|| self.bids.last().map(|l| l.price))
+            .flatten();
+        (ask_cutoff, bid_cutoff)
+    }
+
+    pub fn hover_summary(&self, is_ask: bool, row_idx: usize) -> Option<BookHoverSummary> {
+        let side = if is_ask { &self.asks } else { &self.bids };
+        if side.is_empty() {
+            return None;
+        }
+        let idx = row_idx.min(side.len() - 1);
+        let lvl = side[idx];
+        let vwap = if lvl.cum_qty_f64 > 1e-12 {
+            lvl.cum_notional_f64 / lvl.cum_qty_f64
+        } else {
+            lvl.price_f64
+        };
+        let slippage_pp = self.mid.map(|m| {
+            if is_ask {
+                (vwap - m) * 100.0
+            } else {
+                (m - vwap) * 100.0
+            }
+        });
+        Some(BookHoverSummary {
+            vwap,
+            cum_qty: lvl.cum_qty_f64,
+            cum_notional: lvl.cum_notional_f64,
+            slippage_pp,
+            levels: idx + 1,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PredictionBookEngine {
+    asks: BTreeMap<Decimal, Decimal>,
+    bids: BTreeMap<Decimal, Decimal>,
+    tick_size: Decimal,
+    last_trade_price: Option<Decimal>,
+    last_timestamp_ms: Option<i64>,
+    version: u64,
+    asks_pq: Vec<BookPriceQty>,
+    bids_pq: Vec<BookPriceQty>,
+}
+
+impl Default for PredictionBookEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PredictionBookEngine {
+    pub fn new() -> Self {
+        Self {
+            asks: BTreeMap::new(),
+            bids: BTreeMap::new(),
+            tick_size: Decimal::new(1, 2),
+            last_trade_price: None,
+            last_timestamp_ms: None,
+            version: 0,
+            asks_pq: Vec::new(),
+            bids_pq: Vec::new(),
+        }
+    }
+
     pub fn clear(&mut self) {
-        self.leg = None;
-        self.tick_size = 0.001;
-        self.last_trade_price = None;
-        self.timestamp_ms = 0;
-        self.raw_bids.clear();
-        self.raw_asks.clear();
-        self.bids.clear();
         self.asks.clear();
-        self.bid_levels_f64.clear();
-        self.ask_levels_f64.clear();
-        self.depth_bids.clear();
-        self.depth_asks.clear();
-        self.best_bid = None;
-        self.best_ask = None;
-        self.mid_price = None;
-        self.spread = None;
-        self.imbalance = 0.0;
-        self.max_total_shares = 0.0;
-        self.has_snapshot = false;
-        self.revision = self.revision.wrapping_add(1);
-        self.depth_dirty = true;
-        self.depth_unit_computed = DepthYAxisUnit::Shares;
+        self.bids.clear();
+        self.tick_size = Decimal::new(1, 2);
+        self.last_trade_price = None;
+        self.last_timestamp_ms = None;
+        self.version = self.version.wrapping_add(1);
     }
 
-    pub fn price_to_bps(price: f64) -> i32 {
-        (price.clamp(0.0, 1.0) * 10_000.0).round() as i32
+    pub fn is_empty(&self) -> bool {
+        self.asks.is_empty() && self.bids.is_empty()
     }
 
-    pub fn apply_snapshot(
-        &mut self,
-        book: &PredictionOrderBook,
-        grouping_bps: u16,
-        depth_unit: DepthYAxisUnit,
-    ) {
-        self.apply_snapshot_with_depth(book, grouping_bps, depth_unit, true);
+    pub const fn tick_size(&self) -> Decimal {
+        self.tick_size
     }
 
-    pub fn apply_snapshot_with_depth(
-        &mut self,
-        book: &PredictionOrderBook,
-        grouping_bps: u16,
-        depth_unit: DepthYAxisUnit,
-        compute_depth: bool,
-    ) {
-        self.leg = Some(book.leg.clone());
-        let ts = decimal_to_f64(book.tick_size);
-        if ts.is_finite() && ts > 0.0 {
-            self.tick_size = ts;
-        }
-        self.last_trade_price = book.last_trade_price.map(decimal_to_f64);
-        self.timestamp_ms = book.timestamp.as_i64();
-        self.raw_bids.clear();
-        self.raw_asks.clear();
-        for lvl in &book.bids {
-            Self::insert_raw_level(&mut self.raw_bids, lvl);
-        }
-        for lvl in &book.asks {
-            Self::insert_raw_level(&mut self.raw_asks, lvl);
-        }
-        self.has_snapshot = true;
-        self.reconcile_with_depth(grouping_bps, depth_unit, compute_depth);
+    pub const fn last_timestamp_ms(&self) -> Option<i64> {
+        self.last_timestamp_ms
     }
 
-    pub fn apply_updates(
-        &mut self,
-        updates: &[PredictionOrderBookUpdate],
-        grouping_bps: u16,
-        depth_unit: DepthYAxisUnit,
-    ) -> bool {
-        self.apply_updates_with_depth(updates, grouping_bps, depth_unit, true)
+    pub const fn last_trade_price(&self) -> Option<Decimal> {
+        self.last_trade_price
     }
 
-    pub fn apply_updates_with_depth(
-        &mut self,
-        updates: &[PredictionOrderBookUpdate],
-        grouping_bps: u16,
-        depth_unit: DepthYAxisUnit,
-        compute_depth: bool,
-    ) -> bool {
-        if updates.is_empty() {
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn best_ask(&self) -> Option<Decimal> {
+        self.asks.keys().next().copied()
+    }
+
+    pub fn best_bid(&self) -> Option<Decimal> {
+        self.bids.keys().next_back().copied()
+    }
+
+    pub fn grouping_step(&self, grouping_mult: u32) -> Decimal {
+        let mult = PredictionMarketTabConfig::normalize_grouping_mult(grouping_mult);
+        let tick = if self.tick_size > Decimal::ZERO {
+            self.tick_size.normalize()
+        } else {
+            Decimal::new(1, 2)
+        };
+        tick.saturating_mul(Decimal::from(mult)).normalize()
+    }
+
+    pub fn apply_snapshot(&mut self, snapshot: &PredictionOrderBook) -> bool {
+        let ts = snapshot.timestamp.as_i64();
+        if let Some(prev) = self.last_timestamp_ms
+            && ts < prev
+        {
             return false;
         }
-        for update in updates {
-            match update {
-                PredictionOrderBookUpdate::Replace {
-                    bids,
-                    asks,
-                    timestamp,
-                } => {
-                    self.raw_bids.clear();
-                    self.raw_asks.clear();
-                    for lvl in bids {
-                        Self::insert_raw_level(&mut self.raw_bids, lvl);
-                    }
-                    for lvl in asks {
-                        Self::insert_raw_level(&mut self.raw_asks, lvl);
-                    }
-                    self.timestamp_ms = timestamp.as_i64();
-                    self.has_snapshot = true;
-                }
-                PredictionOrderBookUpdate::Levels {
-                    bids,
-                    asks,
-                    timestamp,
-                } => {
-                    for lvl in bids {
-                        Self::apply_raw_delta(&mut self.raw_bids, lvl);
-                    }
-                    for lvl in asks {
-                        Self::apply_raw_delta(&mut self.raw_asks, lvl);
-                    }
-                    self.timestamp_ms = timestamp.as_i64();
-                }
-                PredictionOrderBookUpdate::TickSize {
-                    tick_size,
-                    timestamp,
-                } => {
-                    let ts = decimal_to_f64(*tick_size);
-                    if ts.is_finite() && ts > 0.0 {
-                        self.tick_size = ts;
-                    }
-                    self.timestamp_ms = timestamp.as_i64();
-                }
-                PredictionOrderBookUpdate::LastTrade { price, timestamp } => {
-                    let p = decimal_to_f64(*price);
-                    if p.is_finite() {
-                        self.last_trade_price = Some(p);
-                    }
-                    self.timestamp_ms = timestamp.as_i64();
-                }
-            }
+        self.asks.clear();
+        self.bids.clear();
+        apply_levels(&mut self.asks, &snapshot.asks);
+        apply_levels(&mut self.bids, &snapshot.bids);
+        trim_asks(&mut self.asks);
+        trim_bids(&mut self.bids);
+        if snapshot.tick_size > Decimal::ZERO {
+            self.tick_size = snapshot.tick_size.normalize();
         }
-        self.reconcile_with_depth(grouping_bps, depth_unit, compute_depth);
+        if snapshot.last_trade_price.is_some() {
+            self.last_trade_price = snapshot.last_trade_price;
+        }
+        self.last_timestamp_ms = Some(ts);
+        self.version = self.version.wrapping_add(1);
         true
     }
 
-    fn insert_raw_level(map: &mut BTreeMap<i32, f64>, lvl: &OrderBookLevel) {
-        let p = decimal_to_f64(lvl.price);
-        let q = decimal_to_f64(lvl.quantity);
-        if p.is_finite() && q.is_finite() && q > 0.0 {
-            let key = Self::price_to_bps(p);
-            let entry = map.entry(key).or_insert(0.0);
-            *entry += q;
-        }
-    }
-
-    fn apply_raw_delta(map: &mut BTreeMap<i32, f64>, lvl: &OrderBookLevel) {
-        let p = decimal_to_f64(lvl.price);
-        let q = decimal_to_f64(lvl.quantity);
-        if !p.is_finite() || !q.is_finite() {
-            return;
-        }
-        let key = Self::price_to_bps(p);
-        if q <= 0.0 {
-            map.remove(&key);
-        } else {
-            map.insert(key, q);
-        }
-    }
-
-    pub fn reconcile(&mut self, grouping_bps: u16, depth_unit: DepthYAxisUnit) {
-        self.reconcile_with_depth(grouping_bps, depth_unit, true);
-    }
-
-    pub fn reconcile_with_depth(
-        &mut self,
-        grouping_bps: u16,
-        depth_unit: DepthYAxisUnit,
-        compute_depth: bool,
-    ) {
-        let step = i32::from(snap_book_grouping(grouping_bps)) * 10;
-
-        self.bids.clear();
-        self.bid_levels_f64.clear();
-        let mut cum_bid_shares = 0.0;
-        let mut cum_bid_notional = 0.0;
-        let mut cur_bucket: Option<(i32, f64)> = None;
-
-        for (&bps, &size) in self.raw_bids.iter().rev() {
-            if size <= 0.0 {
-                continue;
-            }
-            let raw_price = f64::from(bps) / 10_000.0;
-            self.bid_levels_f64.push(BookLevelF64 {
-                price: raw_price,
-                size,
-            });
-            let bucket = (bps / step) * step;
-            match &mut cur_bucket {
-                Some((b_key, b_size)) if *b_key == bucket => {
-                    *b_size += size;
-                }
-                Some((b_key, b_size)) => {
-                    let price = f64::from(*b_key) / 10_000.0;
-                    cum_bid_shares += *b_size;
-                    cum_bid_notional += *b_size * price;
-                    self.bids.push(GroupedBookRow {
-                        bucket_key: *b_key,
-                        price,
-                        size: *b_size,
-                        total: cum_bid_shares,
-                        notional: cum_bid_notional,
-                    });
-                    cur_bucket = Some((bucket, size));
-                }
-                None => {
-                    cur_bucket = Some((bucket, size));
-                }
-            }
-        }
-        if let Some((b_key, b_size)) = cur_bucket {
-            let price = f64::from(b_key) / 10_000.0;
-            cum_bid_shares += b_size;
-            cum_bid_notional += b_size * price;
-            self.bids.push(GroupedBookRow {
-                bucket_key: b_key,
-                price,
-                size: b_size,
-                total: cum_bid_shares,
-                notional: cum_bid_notional,
-            });
-        }
-
-        self.asks.clear();
-        self.ask_levels_f64.clear();
-        let mut cum_ask_shares = 0.0;
-        let mut cum_ask_notional = 0.0;
-        let mut cur_ask_bucket: Option<(i32, f64)> = None;
-
-        for (&bps, &size) in &self.raw_asks {
-            if size <= 0.0 {
-                continue;
-            }
-            let raw_price = f64::from(bps) / 10_000.0;
-            self.ask_levels_f64.push(BookLevelF64 {
-                price: raw_price,
-                size,
-            });
-            let bucket = ((bps + step - 1) / step) * step;
-            match &mut cur_ask_bucket {
-                Some((b_key, b_size)) if *b_key == bucket => {
-                    *b_size += size;
-                }
-                Some((b_key, b_size)) => {
-                    let price = f64::from(*b_key) / 10_000.0;
-                    cum_ask_shares += *b_size;
-                    cum_ask_notional += *b_size * price;
-                    self.asks.push(GroupedBookRow {
-                        bucket_key: *b_key,
-                        price,
-                        size: *b_size,
-                        total: cum_ask_shares,
-                        notional: cum_ask_notional,
-                    });
-                    cur_ask_bucket = Some((bucket, size));
-                }
-                None => {
-                    cur_ask_bucket = Some((bucket, size));
-                }
-            }
-        }
-        if let Some((b_key, b_size)) = cur_ask_bucket {
-            let price = f64::from(b_key) / 10_000.0;
-            cum_ask_shares += b_size;
-            cum_ask_notional += b_size * price;
-            self.asks.push(GroupedBookRow {
-                bucket_key: b_key,
-                price,
-                size: b_size,
-                total: cum_ask_shares,
-                notional: cum_ask_notional,
-            });
-        }
-
-        self.best_bid = self
-            .raw_bids
-            .keys()
-            .next_back()
-            .map(|&k| f64::from(k) / 10_000.0);
-        self.best_ask = self
-            .raw_asks
-            .keys()
-            .next()
-            .map(|&k| f64::from(k) / 10_000.0);
-        self.mid_price = match (self.best_bid, self.best_ask) {
-            (Some(b), Some(a)) => Some((b + a) * 0.5),
-            (Some(b), None) => Some(b),
-            (None, Some(a)) => Some(a),
-            (None, None) => None,
+    pub fn apply_update(&mut self, update: &PredictionOrderBookUpdate) -> bool {
+        let ts = match update {
+            PredictionOrderBookUpdate::Replace { timestamp, .. }
+            | PredictionOrderBookUpdate::Levels { timestamp, .. }
+            | PredictionOrderBookUpdate::TickSize { timestamp, .. }
+            | PredictionOrderBookUpdate::LastTrade { timestamp, .. } => timestamp.as_i64(),
         };
-        self.spread = match (self.best_bid, self.best_ask) {
-            (Some(b), Some(a)) => Some((a - b).max(0.0)),
-            _ => None,
-        };
-
-        let denom = cum_bid_shares + cum_ask_shares;
-        self.imbalance = if denom > 0.0 {
-            ((cum_bid_shares - cum_ask_shares) / denom).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        self.max_total_shares = cum_bid_shares.max(cum_ask_shares);
-        self.revision = self.revision.wrapping_add(1);
-
-        if compute_depth {
-            compute_depth_cumulative(&self.bid_levels_f64, depth_unit, &mut self.depth_bids);
-            compute_depth_cumulative(&self.ask_levels_f64, depth_unit, &mut self.depth_asks);
-            self.depth_dirty = false;
-            self.depth_unit_computed = depth_unit;
-        } else {
-            self.depth_dirty = true;
-        }
-    }
-
-    pub fn ensure_depth(&mut self, depth_unit: DepthYAxisUnit) {
-        if self.depth_dirty || self.depth_unit_computed != depth_unit {
-            compute_depth_cumulative(&self.bid_levels_f64, depth_unit, &mut self.depth_bids);
-            compute_depth_cumulative(&self.ask_levels_f64, depth_unit, &mut self.depth_asks);
-            self.depth_dirty = false;
-            self.depth_unit_computed = depth_unit;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ActiveDepthFlash {
-    pub seq: u64,
-    pub from_opacity: f32,
-    pub remaining_s: f32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct FlashGate {
-    seq: u64,
-    start_s: f64,
-    active_until_s: f64,
-    cooldown_until_s: f64,
-}
-
-impl FlashGate {
-    fn opacity_at(self, now_s: f64) -> f32 {
-        let elapsed = (now_s - self.start_s).max(0.0);
-        let t = (elapsed / DEPTH_FLASH_DURATION_S).clamp(0.0, 1.0) as f32;
-        let eased = 1.0 - (1.0 - t).powi(3);
-        DEPTH_BAR_FLASH_PEAK_OPACITY
-            + (DEPTH_BAR_REST_OPACITY - DEPTH_BAR_FLASH_PEAK_OPACITY) * eased
-    }
-}
-
-#[derive(Default)]
-struct SideFlash {
-    prev_sizes: AHashMap<i32, f64>,
-    gates: AHashMap<i32, FlashGate>,
-    next_seq: u64,
-}
-
-impl SideFlash {
-    fn reconcile(&mut self, rows: &[GroupedBookRow], now_s: f64, allow_flash: bool) {
-        self.gates.retain(|_, g| now_s <= g.cooldown_until_s);
-        for row in rows {
-            let prev = self.prev_sizes.get(&row.bucket_key).copied().unwrap_or(0.0);
-            if allow_flash && (row.size - prev).abs() > 1e-6 {
-                let in_cooldown = self
-                    .gates
-                    .get(&row.bucket_key)
-                    .is_some_and(|g| now_s < g.cooldown_until_s);
-                if !in_cooldown && self.gates.len() < MAX_TRACKED_GATES {
-                    self.next_seq = self.next_seq.wrapping_add(1).max(1);
-                    self.gates.insert(
-                        row.bucket_key,
-                        FlashGate {
-                            seq: self.next_seq,
-                            start_s: now_s,
-                            active_until_s: now_s + DEPTH_FLASH_DURATION_S,
-                            cooldown_until_s: now_s + DEPTH_FLASH_COOLDOWN_S,
-                        },
-                    );
-                }
-            }
-        }
-        self.prev_sizes.clear();
-        for row in rows {
-            self.prev_sizes.insert(row.bucket_key, row.size);
-        }
-    }
-
-    fn opacity_for(&self, bucket_key: i32, now_s: f64) -> f32 {
-        if let Some(gate) = self.gates.get(&bucket_key)
-            && now_s <= gate.active_until_s
+        if let Some(prev) = self.last_timestamp_ms
+            && ts < prev
         {
-            return gate.opacity_at(now_s);
+            return false;
         }
-        DEPTH_BAR_REST_OPACITY
-    }
-
-    fn active_flash_for(&self, bucket_key: i32, now_s: f64) -> Option<ActiveDepthFlash> {
-        let gate = self.gates.get(&bucket_key)?;
-        let remaining_s = (gate.active_until_s - now_s) as f32;
-        if !(remaining_s.is_finite() && remaining_s > 0.005) {
-            return None;
+        match update {
+            PredictionOrderBookUpdate::Replace { bids, asks, .. } => {
+                self.asks.clear();
+                self.bids.clear();
+                apply_levels(&mut self.asks, asks);
+                apply_levels(&mut self.bids, bids);
+                trim_asks(&mut self.asks);
+                trim_bids(&mut self.bids);
+            }
+            PredictionOrderBookUpdate::Levels { bids, asks, .. } => {
+                apply_levels(&mut self.asks, asks);
+                apply_levels(&mut self.bids, bids);
+                trim_asks(&mut self.asks);
+                trim_bids(&mut self.bids);
+            }
+            PredictionOrderBookUpdate::TickSize { tick_size, .. } => {
+                if *tick_size > Decimal::ZERO {
+                    self.tick_size = tick_size.normalize();
+                }
+            }
+            PredictionOrderBookUpdate::LastTrade { price, .. } => {
+                self.last_trade_price = Some(*price);
+            }
         }
-        Some(ActiveDepthFlash {
-            seq: gate.seq,
-            from_opacity: gate.opacity_at(now_s),
-            remaining_s,
-        })
+        self.last_timestamp_ms = Some(ts);
+        self.version = self.version.wrapping_add(1);
+        true
     }
 
-    fn has_active(&self, now_s: f64) -> bool {
-        self.gates.values().any(|g| now_s <= g.active_until_s)
+    pub fn update_affects_window(
+        &self,
+        update: &PredictionOrderBookUpdate,
+        ask_cutoff: Option<Decimal>,
+        bid_cutoff: Option<Decimal>,
+    ) -> bool {
+        match update {
+            PredictionOrderBookUpdate::Replace { .. }
+            | PredictionOrderBookUpdate::TickSize { .. }
+            | PredictionOrderBookUpdate::LastTrade { .. } => true,
+            PredictionOrderBookUpdate::Levels { bids, asks, .. } => {
+                let ask_hit = !asks.is_empty()
+                    && match ask_cutoff {
+                        Some(cutoff) => asks.iter().any(|l| l.price <= cutoff),
+                        None => true,
+                    };
+                if ask_hit {
+                    return true;
+                }
+                !bids.is_empty()
+                    && match bid_cutoff {
+                        Some(cutoff) => bids.iter().any(|l| l.price >= cutoff),
+                        None => true,
+                    }
+            }
+        }
     }
 
-    fn clear(&mut self) {
-        self.prev_sizes.clear();
-        self.gates.clear();
-    }
-}
-
-#[derive(Default)]
-pub struct DepthFlashTracker {
-    bids: SideFlash,
-    asks: SideFlash,
-}
-
-impl DepthFlashTracker {
-    pub fn clear(&mut self) {
-        self.bids.clear();
-        self.asks.clear();
-    }
-
-    pub fn reconcile(
+    pub fn group_into(
         &mut self,
-        bids: &[GroupedBookRow],
-        asks: &[GroupedBookRow],
-        now_s: f64,
-        allow_flash: bool,
+        grouping_mult: u32,
+        window_rows: usize,
+        fallback_prob: Option<f64>,
+        out: &mut GroupedBookSnapshot,
     ) {
-        self.bids.reconcile(bids, now_s, allow_flash);
-        self.asks.reconcile(asks, now_s, allow_flash);
+        let step = self.grouping_step(grouping_mult);
+
+        let ask_max = group_side_into(
+            self.asks.iter().map(|(&p, &q)| (p, q)),
+            step,
+            window_rows,
+            true,
+            &mut out.asks,
+            &mut out.ask_prices,
+            &mut out.ask_cum_notional,
+            &mut out.ask_cum_qty,
+        );
+        let bid_max = group_side_into(
+            self.bids.iter().rev().map(|(&p, &q)| (p, q)),
+            step,
+            window_rows,
+            false,
+            &mut out.bids,
+            &mut out.bid_prices,
+            &mut out.bid_cum_notional,
+            &mut out.bid_cum_qty,
+        );
+
+        let best_bid = self.best_bid();
+        let best_ask = self.best_ask();
+        let best_bid_f = best_bid.and_then(|d| d.to_f64());
+        let best_ask_f = best_ask.and_then(|d| d.to_f64());
+        let last_trade_f = self.last_trade_price.and_then(|d| d.to_f64());
+        let tick_f = self.tick_size.to_f64();
+
+        let (mid, spread) = match (best_bid_f, best_ask_f) {
+            (Some(b), Some(a)) if b.is_finite() && a.is_finite() && a >= b => {
+                (Some((b + a) * 0.5), Some(a - b))
+            }
+            _ => (None, None),
+        };
+
+        self.asks_pq.clear();
+        if self.asks_pq.capacity() < self.asks.len() {
+            self.asks_pq
+                .reserve(self.asks.len() - self.asks_pq.capacity());
+        }
+        for (&p, &q) in &self.asks {
+            if let (Some(pf), Some(qf)) = (p.to_f64(), q.to_f64()) {
+                self.asks_pq.push(BookPriceQty { price: pf, qty: qf });
+            }
+        }
+
+        self.bids_pq.clear();
+        if self.bids_pq.capacity() < self.bids.len() {
+            self.bids_pq
+                .reserve(self.bids.len() - self.bids_pq.capacity());
+        }
+        for (&p, &q) in self.bids.iter().rev() {
+            if let (Some(pf), Some(qf)) = (p.to_f64(), q.to_f64()) {
+                self.bids_pq.push(BookPriceQty { price: pf, qty: qf });
+            }
+        }
+
+        let slippage = compute_slippage_chips(
+            &self.asks_pq,
+            &self.bids_pq,
+            mid,
+            DEFAULT_SLIPPAGE_SIZES_USD,
+        );
+        let headline =
+            compute_headline_price(best_bid_f, best_ask_f, last_trade_f, fallback_prob, tick_f);
+
+        let total_depth = ask_max + bid_max;
+        let (bid_ratio, ask_ratio) = if !(total_depth.is_finite() && total_depth > 0.0) {
+            (0.5, 0.5)
+        } else {
+            let b = clamp_f64(bid_max / total_depth, 0.0, 1.0) as f32;
+            (b, (1.0 - b).clamp(0.0, 1.0))
+        };
+
+        out.best_bid = best_bid;
+        out.best_ask = best_ask;
+        out.mid = mid;
+        out.spread = spread;
+        out.last_trade_price = last_trade_f;
+        out.headline = headline;
+        out.slippage = slippage;
+        out.bid_ratio = bid_ratio;
+        out.ask_ratio = ask_ratio;
+        out.tick_size = self.tick_size;
+        out.step = step;
+        out.last_timestamp_ms = self.last_timestamp_ms.unwrap_or(0);
+        out.is_empty = out.asks.is_empty() && out.bids.is_empty();
+        out.version = out.version.wrapping_add(1);
+    }
+}
+
+fn apply_levels(side: &mut BTreeMap<Decimal, Decimal>, levels: &[OrderBookLevel]) {
+    for level in levels {
+        if level.quantity <= Decimal::ZERO {
+            side.remove(&level.price);
+        } else {
+            side.insert(level.price, level.quantity);
+        }
+    }
+}
+
+fn trim_asks(asks: &mut BTreeMap<Decimal, Decimal>) {
+    while asks.len() > MAX_BOOK_LEVELS_PER_SIDE {
+        asks.pop_last();
+    }
+}
+
+fn trim_bids(bids: &mut BTreeMap<Decimal, Decimal>) {
+    while bids.len() > MAX_BOOK_LEVELS_PER_SIDE {
+        bids.pop_first();
+    }
+}
+
+fn group_side_into(
+    iter: impl Iterator<Item = (Decimal, Decimal)>,
+    step: Decimal,
+    window_rows: usize,
+    ceil: bool,
+    out: &mut Vec<GroupedBookLevel>,
+    out_prices: &mut Vec<f64>,
+    out_cum_notional: &mut Vec<f64>,
+    out_cum_qty: &mut Vec<f64>,
+) -> f64 {
+    out.clear();
+    out_prices.clear();
+    out_cum_notional.clear();
+    out_cum_qty.clear();
+
+    if window_rows == 0 {
+        return 0.0;
+    }
+    if out.capacity() < window_rows {
+        out.reserve(window_rows - out.capacity());
+    }
+    if out_prices.capacity() < window_rows {
+        out_prices.reserve(window_rows - out_prices.capacity());
+    }
+    if out_cum_notional.capacity() < window_rows {
+        out_cum_notional.reserve(window_rows - out_cum_notional.capacity());
+    }
+    if out_cum_qty.capacity() < window_rows {
+        out_cum_qty.reserve(window_rows - out_cum_qty.capacity());
     }
 
-    pub fn bid_opacity(&self, bucket_key: i32, now_s: f64) -> f32 {
-        self.bids.opacity_for(bucket_key, now_s)
+    let mut cur: Option<(Decimal, Decimal)> = None;
+    let mut cum_qty = Decimal::ZERO;
+    let mut cum_notional = Decimal::ZERO;
+
+    for (price, qty) in iter {
+        let bucket = if ceil {
+            decimal_ceil_to_tick(price, step).unwrap_or(price)
+        } else {
+            decimal_floor_to_tick(price, step).unwrap_or(price)
+        };
+        match cur {
+            Some((bp, ref mut bq)) if bp == bucket => {
+                *bq = bq.saturating_add(qty);
+            }
+            Some((bp, bq)) => {
+                cum_qty = cum_qty.saturating_add(bq);
+                cum_notional = cum_notional.saturating_add(bp.saturating_mul(bq));
+                push_grouped_level(
+                    bp,
+                    bq,
+                    cum_qty,
+                    cum_notional,
+                    out,
+                    out_prices,
+                    out_cum_notional,
+                    out_cum_qty,
+                );
+                if out.len() >= window_rows {
+                    cur = None;
+                    break;
+                }
+                cur = Some((bucket, qty));
+            }
+            None => {
+                cur = Some((bucket, qty));
+            }
+        }
     }
 
-    pub fn ask_opacity(&self, bucket_key: i32, now_s: f64) -> f32 {
-        self.asks.opacity_for(bucket_key, now_s)
+    if let Some((bp, bq)) = cur
+        && out.len() < window_rows
+    {
+        cum_qty = cum_qty.saturating_add(bq);
+        cum_notional = cum_notional.saturating_add(bp.saturating_mul(bq));
+        push_grouped_level(
+            bp,
+            bq,
+            cum_qty,
+            cum_notional,
+            out,
+            out_prices,
+            out_cum_notional,
+            out_cum_qty,
+        );
     }
 
-    pub fn bid_active_flash(&self, bucket_key: i32, now_s: f64) -> Option<ActiveDepthFlash> {
-        self.bids.active_flash_for(bucket_key, now_s)
+    let max_notional = cum_notional.to_f64().unwrap_or(0.0);
+    if max_notional.is_finite() && max_notional > 0.0 {
+        let inv = 1.0 / max_notional;
+        for lvl in out.iter_mut() {
+            lvl.depth_ratio = clamp_f64(lvl.cum_notional_f64 * inv, 0.0, 1.0) as f32;
+        }
     }
+    max_notional
+}
 
-    pub fn ask_active_flash(&self, bucket_key: i32, now_s: f64) -> Option<ActiveDepthFlash> {
-        self.asks.active_flash_for(bucket_key, now_s)
-    }
-
-    pub fn has_active_animations(&self, now_s: f64) -> bool {
-        self.bids.has_active(now_s) || self.asks.has_active(now_s)
-    }
+fn push_grouped_level(
+    price: Decimal,
+    qty: Decimal,
+    cum_qty: Decimal,
+    cum_notional: Decimal,
+    out: &mut Vec<GroupedBookLevel>,
+    out_prices: &mut Vec<f64>,
+    out_cum_notional: &mut Vec<f64>,
+    out_cum_qty: &mut Vec<f64>,
+) {
+    let price_f64 = price.to_f64().unwrap_or(0.0);
+    let qty_f64 = qty.to_f64().unwrap_or(0.0);
+    let cum_qty_f64 = cum_qty.to_f64().unwrap_or(0.0);
+    let cum_notional_f64 = cum_notional.to_f64().unwrap_or(0.0);
+    out.push(GroupedBookLevel {
+        price,
+        price_f64,
+        qty,
+        qty_f64,
+        cum_qty,
+        cum_qty_f64,
+        cum_notional,
+        cum_notional_f64,
+        depth_ratio: 0.0,
+    });
+    out_prices.push(price_f64);
+    out_cum_notional.push(cum_notional_f64);
+    out_cum_qty.push(cum_qty_f64);
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TradeRow {
     pub trade_id: SmolStr,
-    pub leg_id: SmolStr,
     pub price: f64,
     pub size: f64,
     pub notional: f64,
@@ -849,350 +1398,239 @@ pub struct TradeRow {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TradeIngestReport {
-    pub inserted: usize,
-    pub has_whale: bool,
+pub struct IngestTradesOutcome {
+    pub added_count: usize,
+    pub whale_triggered: bool,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct TradeTapeStore {
-    pub rows: VecDeque<TradeRow>,
+pub struct TradeTapeRing {
+    rows: VecDeque<TradeRow>,
     seen_ids: AHashSet<SmolStr>,
-    seen_order: VecDeque<SmolStr>,
-    pub buy_notional_total: f64,
-    pub sell_notional_total: f64,
-    pub version: u64,
+    buy_notional_sum: f64,
+    sell_notional_sum: f64,
+    filtered_indices: Vec<usize>,
+    filter_min_notional: f64,
+    version: u64,
 }
 
-impl TradeTapeStore {
+impl TradeTapeRing {
+    pub fn new() -> Self {
+        Self {
+            rows: VecDeque::with_capacity(TRADE_TAPE_CAPACITY),
+            seen_ids: AHashSet::with_capacity(TRADE_TAPE_CAPACITY),
+            buy_notional_sum: 0.0,
+            sell_notional_sum: 0.0,
+            filtered_indices: Vec::with_capacity(TRADE_TAPE_CAPACITY),
+            filter_min_notional: 0.0,
+            version: 0,
+        }
+    }
+
     pub fn clear(&mut self) {
         self.rows.clear();
         self.seen_ids.clear();
-        self.seen_order.clear();
-        self.buy_notional_total = 0.0;
-        self.sell_notional_total = 0.0;
+        self.buy_notional_sum = 0.0;
+        self.sell_notional_sum = 0.0;
+        self.filtered_indices.clear();
         self.version = self.version.wrapping_add(1);
     }
 
-    pub fn ingest_trades(
+    pub fn ingest_batch(
         &mut self,
         trades: &[PredictionTrade],
         whale_threshold: f64,
-    ) -> TradeIngestReport {
-        let mut report = TradeIngestReport::default();
-        for trade in trades {
-            if !trade.trade_id.is_empty() && !self.seen_ids.insert(trade.trade_id.clone()) {
+        is_live: bool,
+    ) -> IngestTradesOutcome {
+        if trades.is_empty() {
+            return IngestTradesOutcome::default();
+        }
+        let valid_whale = if whale_threshold.is_finite() && whale_threshold > 0.0 {
+            whale_threshold
+        } else {
+            f64::INFINITY
+        };
+
+        let mut order: Vec<usize> = (0..trades.len()).collect();
+        if order.len() > 1 {
+            order.sort_by_key(|&i| trades[i].timestamp.as_i64());
+        }
+
+        let mut outcome = IngestTradesOutcome::default();
+        for idx in order {
+            let trade = &trades[idx];
+            if !self.seen_ids.insert(trade.trade_id.clone()) {
                 continue;
             }
-            if !trade.trade_id.is_empty() {
-                self.seen_order.push_back(trade.trade_id.clone());
-                while self.seen_order.len() > MAX_SEEN_IDS {
-                    if let Some(old_id) = self.seen_order.pop_front() {
-                        self.seen_ids.remove(&old_id);
+            let price = trade.price.to_f64().unwrap_or(0.0);
+            let size = trade.size.to_f64().unwrap_or(0.0);
+            let notional = trade
+                .notional
+                .to_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| (price * size).max(0.0));
+            if !(price.is_finite() && size.is_finite() && notional.is_finite()) {
+                self.seen_ids.remove(&trade.trade_id);
+                continue;
+            }
+
+            if self.rows.len() >= TRADE_TAPE_CAPACITY
+                && let Some(evicted) = self.rows.pop_back()
+            {
+                self.seen_ids.remove(&evicted.trade_id);
+                match evicted.side {
+                    TradeSide::Buy => {
+                        self.buy_notional_sum = (self.buy_notional_sum - evicted.notional).max(0.0);
+                    }
+                    TradeSide::Sell => {
+                        self.sell_notional_sum =
+                            (self.sell_notional_sum - evicted.notional).max(0.0);
                     }
                 }
             }
 
-            let price = decimal_to_f64(trade.price).clamp(0.0, 1.0);
-            let size = decimal_to_f64(trade.size).max(0.0);
-            let notional = {
-                let n = decimal_to_f64(trade.notional);
-                if n.is_finite() && n > 0.0 {
-                    n
-                } else {
-                    price * size
-                }
-            };
-            if !price.is_finite() || !size.is_finite() || !notional.is_finite() {
-                continue;
-            }
-
-            if notional >= whale_threshold {
-                report.has_whale = true;
-            }
             match trade.side {
-                TradeSide::Buy => self.buy_notional_total += notional,
-                TradeSide::Sell => self.sell_notional_total += notional,
+                TradeSide::Buy => self.buy_notional_sum += notional,
+                TradeSide::Sell => self.sell_notional_sum += notional,
+            }
+            if is_live && notional >= valid_whale {
+                outcome.whale_triggered = true;
             }
 
             self.rows.push_front(TradeRow {
                 trade_id: trade.trade_id.clone(),
-                leg_id: trade.leg.leg_id.clone(),
                 price,
                 size,
                 notional,
                 side: trade.side,
                 timestamp_ms: trade.timestamp.as_i64(),
             });
-
-            while self.rows.len() > MAX_TRADE_RING {
-                if let Some(evicted) = self.rows.pop_back() {
-                    match evicted.side {
-                        TradeSide::Buy => {
-                            self.buy_notional_total =
-                                (self.buy_notional_total - evicted.notional).max(0.0);
-                        }
-                        TradeSide::Sell => {
-                            self.sell_notional_total =
-                                (self.sell_notional_total - evicted.notional).max(0.0);
-                        }
-                    }
-                }
-            }
-            report.inserted += 1;
+            outcome.added_count += 1;
         }
-        if report.inserted > 0 {
+
+        if outcome.added_count > 0 {
+            self.rebuild_filtered_indices();
             self.version = self.version.wrapping_add(1);
         }
-        report
+        outcome
     }
 
-    pub fn buy_ratio(&self) -> f32 {
-        let total = self.buy_notional_total + self.sell_notional_total;
-        if total <= 0.0 {
-            return 0.5;
+    pub fn set_min_notional(&mut self, min_notional: f64) {
+        let next = if min_notional.is_finite() && min_notional > 0.0 {
+            min_notional
+        } else {
+            0.0
+        };
+        if (next - self.filter_min_notional).abs() <= f64::EPSILON {
+            return;
         }
-        (self.buy_notional_total / total).clamp(0.0, 1.0) as f32
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct OutcomeRow {
-    pub market_id: SmolStr,
-    pub market_ref: PredictionMarketRef,
-    pub yes_leg_id: SmolStr,
-    pub yes_leg: PredictionLegRef,
-    pub no_leg_id: Option<SmolStr>,
-    pub no_leg: Option<PredictionLegRef>,
-    pub label: SmolStr,
-    pub group_key: SmolStr,
-    pub group_label: SmolStr,
-    pub status: PredictionMarketStatus,
-    pub open: bool,
-    pub prob: Option<f64>,
-    pub no_prob: Option<f64>,
-    pub change_24h: Option<f64>,
-    pub volume_24h: Option<f64>,
-    pub volume_total: Option<f64>,
-    pub liquidity: Option<f64>,
-    pub condition_id: Option<SmolStr>,
-    pub resolved_outcome: Option<SmolStr>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct OutcomesIndex {
-    pub rows: Vec<OutcomeRow>,
-    by_market_id: AHashMap<SmolStr, usize>,
-    cached_groups: Vec<(SmolStr, SmolStr)>,
-    pub version: u64,
-}
-
-impl OutcomesIndex {
-    pub fn clear(&mut self) {
-        self.rows.clear();
-        self.by_market_id.clear();
-        self.cached_groups.clear();
+        self.filter_min_notional = next;
+        self.rebuild_filtered_indices();
         self.version = self.version.wrapping_add(1);
     }
 
-    pub fn rebuild_from_event(&mut self, event: &PredictionEventDetail) {
-        self.clear();
-        for market in &event.markets {
-            let yes_leg = market
-                .default_leg
-                .as_ref()
-                .and_then(|def| market.legs.iter().find(|l| &l.leg == def))
-                .or_else(|| market.legs.first());
-            let Some(yes) = yes_leg else {
-                continue;
-            };
-            let no = market.legs.iter().find(|l| l.leg != yes.leg);
-
-            let prob = yes.probability.map(decimal_to_f64);
-            let no_prob = no
-                .and_then(|l| l.probability.map(decimal_to_f64))
-                .or_else(|| prob.map(|p| (1.0 - p).clamp(0.0, 1.0)));
-
-            let idx = self.rows.len();
-            self.by_market_id
-                .insert(market.market.market_id.clone(), idx);
-            if !market.group_key.is_empty()
-                && !self
-                    .cached_groups
-                    .iter()
-                    .any(|(k, _)| k == &market.group_key)
-            {
-                let lbl = if market.group_label.is_empty() {
-                    market.group_key.clone()
-                } else {
-                    market.group_label.clone()
-                };
-                self.cached_groups.push((market.group_key.clone(), lbl));
-            }
-            self.rows.push(OutcomeRow {
-                market_id: market.market.market_id.clone(),
-                market_ref: market.market.clone(),
-                yes_leg_id: yes.leg.leg_id.clone(),
-                yes_leg: yes.leg.clone(),
-                no_leg_id: no.map(|l| l.leg.leg_id.clone()),
-                no_leg: no.map(|l| l.leg.clone()),
-                label: market.label.clone(),
-                group_key: market.group_key.clone(),
-                group_label: market.group_label.clone(),
-                status: market.status,
-                open: market.is_open(),
-                prob,
-                no_prob,
-                change_24h: None,
-                volume_24h: market.volume_24h.map(decimal_to_f64),
-                volume_total: market.volume.map(decimal_to_f64),
-                liquidity: market.liquidity.map(decimal_to_f64),
-                condition_id: market.condition_id.clone(),
-                resolved_outcome: market.resolved_outcome.clone(),
-            });
-        }
-        self.version = self.version.wrapping_add(1);
+    pub fn rows(&self) -> &VecDeque<TradeRow> {
+        &self.rows
     }
 
-    pub fn sync_from_series(&mut self, series: &SeriesStore) {
-        let mut changed = false;
-        for row in &mut self.rows {
-            if let Some(curve) = series.get(row.market_id.as_str(), row.yes_leg_id.as_str()) {
-                if let Some(last) = curve.last_prob
-                    && row.prob.map(f64::to_bits) != Some(last.to_bits())
-                {
-                    row.prob = Some(last);
-                    changed = true;
-                }
-                if curve.change_24h.is_some()
-                    && row.change_24h.map(f64::to_bits) != curve.change_24h.map(f64::to_bits)
-                {
-                    row.change_24h = curve.change_24h;
-                    changed = true;
-                }
-            }
-            if let Some(no_leg_id) = row.no_leg_id.as_ref()
-                && let Some(curve) = series.get(row.market_id.as_str(), no_leg_id.as_str())
-                && let Some(last) = curve.last_prob
-                && row.no_prob.map(f64::to_bits) != Some(last.to_bits())
-            {
-                row.no_prob = Some(last);
-                changed = true;
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn filtered_indices(&self) -> &[usize] {
+        &self.filtered_indices
+    }
+
+    pub fn filtered_row(&self, visible_idx: usize) -> Option<&TradeRow> {
+        let raw_idx = *self.filtered_indices.get(visible_idx)?;
+        self.rows.get(raw_idx)
+    }
+
+    pub const fn buy_notional_sum(&self) -> f64 {
+        self.buy_notional_sum
+    }
+
+    pub const fn sell_notional_sum(&self) -> f64 {
+        self.sell_notional_sum
+    }
+
+    pub fn buy_flow_ratio(&self) -> f32 {
+        let total = self.buy_notional_sum + self.sell_notional_sum;
+        if !(total.is_finite() && total > 0.0) {
+            0.5
+        } else {
+            clamp_f64(self.buy_notional_sum / total, 0.0, 1.0) as f32
+        }
+    }
+
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn rebuild_filtered_indices(&mut self) {
+        self.filtered_indices.clear();
+        let min_n = self.filter_min_notional;
+        for (idx, row) in self.rows.iter().enumerate() {
+            if row.notional >= min_n {
+                self.filtered_indices.push(idx);
             }
         }
-        if changed {
-            self.version = self.version.wrapping_add(1);
-        }
-    }
-
-    pub fn get(&self, market_id: &str) -> Option<&OutcomeRow> {
-        let idx = self.by_market_id.get(market_id)?;
-        self.rows.get(*idx)
-    }
-
-    pub fn sorted_indices(&self, sort: OutcomeSortSpec, out: &mut Vec<usize>) {
-        out.clear();
-        out.extend(0..self.rows.len());
-        out.sort_by(|&a, &b| {
-            let ra = &self.rows[a];
-            let rb = &self.rows[b];
-            let ord = match sort.field {
-                OutcomeSortField::Probability => {
-                    ra.prob.unwrap_or(-1.0).total_cmp(&rb.prob.unwrap_or(-1.0))
-                }
-                OutcomeSortField::Change24h => ra
-                    .change_24h
-                    .unwrap_or(f64::NEG_INFINITY)
-                    .total_cmp(&rb.change_24h.unwrap_or(f64::NEG_INFINITY)),
-                OutcomeSortField::Volume24h => ra
-                    .volume_24h
-                    .unwrap_or(-1.0)
-                    .total_cmp(&rb.volume_24h.unwrap_or(-1.0)),
-                OutcomeSortField::VolumeTotal => ra
-                    .volume_total
-                    .unwrap_or(-1.0)
-                    .total_cmp(&rb.volume_total.unwrap_or(-1.0)),
-                OutcomeSortField::Liquidity => ra
-                    .liquidity
-                    .unwrap_or(-1.0)
-                    .total_cmp(&rb.liquidity.unwrap_or(-1.0)),
-                OutcomeSortField::Name => ra.label.cmp(&rb.label),
-            };
-            if sort.descending { ord.reverse() } else { ord }
-        });
-    }
-
-    pub fn groups_slice(&self) -> &[(SmolStr, SmolStr)] {
-        &self.cached_groups
-    }
-
-    pub fn groups(&self) -> Vec<(SmolStr, SmolStr)> {
-        self.cached_groups.clone()
-    }
-
-    pub fn overround(&self, mutually_exclusive: bool) -> Option<OverroundSummary> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let mut open_yes: Vec<f64> = Vec::with_capacity(self.rows.len());
-        let mut open_first: Option<&OutcomeRow> = None;
-        for row in &self.rows {
-            if row.open && row.status == PredictionMarketStatus::Open {
-                if open_first.is_none() {
-                    open_first = Some(row);
-                }
-                if let Some(p) = row.prob {
-                    open_yes.push(p);
-                }
-            }
-        }
-        let binary_yes = open_first.and_then(|r| r.prob);
-        let binary_no = open_first.and_then(|r| r.no_prob);
-        compute_overround(
-            mutually_exclusive && self.rows.len() > 1,
-            &open_yes,
-            binary_yes,
-            binary_no,
-        )
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct TranslationCache {
-    pub event_id: Option<SmolStr>,
-    pub target_lang: SmolStr,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub resolution_source: Option<String>,
-    pub outcomes: AHashMap<SmolStr, String>,
-    pub in_flight: bool,
-    pub error: Option<SmolStr>,
+    locale: Option<Locale>,
+    entries: AHashMap<SmolStr, SmolStr>,
 }
 
 impl TranslationCache {
-    pub fn clear(&mut self) {
-        self.event_id = None;
-        self.target_lang = SmolStr::new_static("");
-        self.title = None;
-        self.description = None;
-        self.resolution_source = None;
-        self.outcomes.clear();
-        self.in_flight = false;
-        self.error = None;
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn has_content_for(&self, event_id: &str, lang: &str) -> bool {
-        self.event_id.as_deref() == Some(event_id)
-            && self.target_lang.as_str() == lang
-            && self.title.is_some()
+    pub fn get(&self, locale: Locale, key: &str) -> Option<&str> {
+        if self.locale != Some(locale) {
+            return None;
+        }
+        self.entries.get(key).map(SmolStr::as_str)
+    }
+
+    pub fn insert_batch(&mut self, locale: Locale, items: Vec<(SmolStr, SmolStr)>) {
+        if self.locale != Some(locale) {
+            self.entries.clear();
+            self.locale = Some(locale);
+        }
+        for (k, v) in items {
+            self.entries.insert(k, v);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.locale = None;
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct PredictionWarm {
-    pub event: Option<PredictionEventDetail>,
+pub struct PredictionMarketWarm {
+    pub event_detail: Option<PredictionEventDetail>,
     pub series: SeriesStore,
-    pub book: PredictionBookEngine,
-    pub trades: TradeTapeStore,
-    pub outcomes: OutcomesIndex,
+    pub viewport: ChartViewport,
+    pub translations: TranslationCache,
+    pub scanner: ScannerStore,
+    pub book_snapshot: GroupedBookSnapshot,
+    pub trades: TradeTapeRing,
 }
