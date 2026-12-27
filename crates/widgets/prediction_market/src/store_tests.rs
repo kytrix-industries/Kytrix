@@ -289,7 +289,7 @@ fn book_engine_enforces_monotonic_ts_grouping_and_cutoff_skip() {
 }
 
 #[test]
-fn trade_tape_ring_bounds_at_512_dedups_tracks_o1_sums_and_filters() {
+fn trade_tape_ring_bounds_at_500_dedups_tracks_o1_sums_and_filters() {
     let mut ring = TradeTapeRing::new();
     let leg = leg_ref("m1", "yes");
 

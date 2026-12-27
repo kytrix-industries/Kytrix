@@ -302,12 +302,14 @@ pub fn format_local_clock(dt: OffsetDateTime, lang: &LanguageState) -> SmolStr {
     } else {
         (h24 - 12, "widget.prediction_market.date.pm")
     };
+    let h24_str = format_smolstr!("{h24:02}");
     let minute = format_smolstr!("{:02}", dt.minute());
     let meridiem = lang.text(meridiem_key);
     lang.translate().format(
         "widget.prediction_market.date.clock",
         &[
             ("hour12", &h12),
+            ("hour24", &h24_str),
             ("minute", &minute),
             ("meridiem", &meridiem),
         ],

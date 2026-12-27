@@ -4,7 +4,7 @@ use data_core::decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    animation::PropertyKind,
+    animation::{PropertyKind, SpringConfig, TransitionCurve},
     app::Window,
     color::Color,
     controls::{
@@ -43,7 +43,17 @@ const BOOK_MID_H_PX: f32 = 26.0;
 const BOOK_SLIPPAGE_H_PX: f32 = 24.0;
 const BOOK_CONTROLS_H_PX: f32 = 28.0;
 const BOOK_HOVER_CARD_W_PX: f32 = 216.0;
-const BOOK_POOL_CAP: usize = 28;
+const BOOK_POOL_CAP: usize = 16;
+const DEPTH_SPRING_STIFFNESS: f64 = 340.0;
+const DEPTH_SPRING_MIN_DELTA_PX: f32 = 4.0;
+const DEPTH_SNAP_DEADBAND_PX: f32 = 0.25;
+
+fn depth_bar_spring() -> TransitionCurve {
+    let mut cfg = SpringConfig::critical(DEPTH_SPRING_STIFFNESS, 1.0);
+    cfg.rest_displacement = 0.35;
+    cfg.rest_velocity = 4.0;
+    TransitionCurve::Spring(cfg)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum BookOverlayState {
@@ -60,11 +70,16 @@ struct BookRowSlot {
     size_text: FixedBoxText,
     total_text: FixedBoxText,
     active: bool,
+    bar_visible: bool,
     last_y: f32,
     last_bar_x: f32,
     last_bar_w: f32,
     last_bar_y: f32,
     last_bar_h: f32,
+    last_price_bits: u64,
+    last_qty_bits: u64,
+    last_cum_bits: u64,
+    last_unit: Option<OddsUnit>,
 }
 
 struct BookSidePool {
@@ -72,7 +87,9 @@ struct BookSidePool {
     slot: NodeId,
     rows: Vec<BookRowSlot>,
     pool: KeyedSlotPool<Decimal>,
+    last_visible_prices: Vec<Decimal>,
     scrollbar: OverlayScrollbarHandle,
+    last_sb_state: (f32, f32, f32),
     row_h_cell: Rc<Cell<f32>>,
     scroll_offset: usize,
     visible_count: usize,
@@ -114,6 +131,11 @@ pub struct BookView {
     last_version: u64,
     last_unit: OddsUnit,
     last_tick_size: Decimal,
+    last_grp_sel: usize,
+    last_mid_bits: u64,
+    last_last_bits: u64,
+    last_spread_bits: u64,
+    last_chip_sig: [(bool, bool, i32); 3],
 }
 
 impl BookView {
@@ -362,6 +384,11 @@ impl BookView {
             last_version: u64::MAX,
             last_unit: OddsUnit::Percent,
             last_tick_size: default_tick,
+            last_grp_sel: usize::MAX,
+            last_mid_bits: u64::MAX,
+            last_last_bits: u64::MAX,
+            last_spread_bits: u64::MAX,
+            last_chip_sig: [(false, false, i32::MIN); 3],
         };
         this.set_mode(ui.window, &theme, config.book_mode);
         this
@@ -615,12 +642,14 @@ impl BookView {
             s.price_text.invalidate_style();
             s.size_text.invalidate_style();
             s.total_text.invalidate_style();
+            s.last_unit = None;
         }
         for s in &mut self.bids.rows {
             let _ = ui.window.set_visual_style(s.bar_node, bid_bar_vis.clone());
             s.price_text.invalidate_style();
             s.size_text.invalidate_style();
             s.total_text.invalidate_style();
+            s.last_unit = None;
         }
         let lbl_keys = [
             "widget.prediction_market.book.hover_avg_price",
@@ -648,6 +677,10 @@ impl BookView {
         self.overlay_state = BookOverlayState::Ready;
         self.set_overlay_state(ui, lang, cur_ov);
         self.last_version = u64::MAX;
+        self.last_mid_bits = u64::MAX;
+        self.last_last_bits = u64::MAX;
+        self.last_spread_bits = u64::MAX;
+        self.last_chip_sig = [(false, false, i32::MIN); 3];
     }
 
     pub fn sync(
@@ -663,15 +696,18 @@ impl BookView {
             .iter()
             .position(|&m| m == config.book_grouping_mult)
             .unwrap_or(0);
-        if self.last_tick_size != snapshot.tick_size || self.last_unit != config.odds_unit {
+        let unit_changed = self.last_unit != config.odds_unit;
+        if self.last_tick_size != snapshot.tick_size || unit_changed {
             self.last_tick_size = snapshot.tick_size;
+            self.last_grp_sel = grp_sel;
             self.grouping_select.set_options(
                 window,
                 build_grouping_options(snapshot.tick_size, config.odds_unit),
                 Some(grp_sel),
                 theme,
             );
-        } else {
+        } else if self.last_grp_sel != grp_sel {
+            self.last_grp_sel = grp_sel;
             self.grouping_select
                 .set_selected(window, Some(grp_sel), theme);
         }
@@ -681,10 +717,7 @@ impl BookView {
         let rect_changed = !rects_close(asks_rect, self.asks.last_rect)
             || !rects_close(bids_rect, self.bids.last_rect);
 
-        if !rect_changed
-            && self.last_version == snapshot.version
-            && self.last_unit == config.odds_unit
-        {
+        if !rect_changed && self.last_version == snapshot.version && !unit_changed {
             return;
         }
         self.last_version = snapshot.version;
@@ -695,24 +728,32 @@ impl BookView {
             "widget.prediction_market.book.slippage_5k",
             "widget.prediction_market.book.slippage_25k",
         ];
-        let illiquid = lang.text("widget.prediction_market.book.slippage_unfillable");
         for i in 0..3 {
             let chip = snapshot.slippage.chips[i];
-            let prefix = lang.text(chip_keys[i]);
-            let (txt, col) = if snapshot.is_empty {
-                (format_smolstr!("{prefix} --"), theme.palette.text_dim)
-            } else if chip.buy_fillable {
-                let imp = chip.buy_impact_pp.unwrap_or(0.0);
-                let col = if imp.abs() >= 3.0 {
-                    theme.palette.warning
+            let imp = chip.buy_impact_pp.unwrap_or(0.0);
+            let sig = (
+                snapshot.is_empty,
+                chip.buy_fillable,
+                (imp * 10.0).round() as i32,
+            );
+            if self.last_chip_sig[i] != sig {
+                self.last_chip_sig[i] = sig;
+                let prefix = lang.text(chip_keys[i]);
+                let (txt, col) = if snapshot.is_empty {
+                    (format_smolstr!("{prefix} --"), theme.palette.text_dim)
+                } else if chip.buy_fillable {
+                    let col = if imp.abs() >= 3.0 {
+                        theme.palette.warning
+                    } else {
+                        theme.palette.text_secondary
+                    };
+                    (format_smolstr!("{prefix} +{imp:.1}pp"), col)
                 } else {
-                    theme.palette.text_secondary
+                    let illiquid = lang.text("widget.prediction_market.book.slippage_unfillable");
+                    (format_smolstr!("{prefix} {illiquid}"), theme.palette.danger)
                 };
-                (format_smolstr!("{prefix} +{imp:.1}pp"), col)
-            } else {
-                (format_smolstr!("{prefix} {illiquid}"), theme.palette.danger)
-            };
-            self.slippage_chips[i].sync_styled(window, txt, book_chip_style(theme, col));
+                self.slippage_chips[i].sync_styled(window, txt, book_chip_style(theme, col));
+            }
         }
 
         let wide_info = snapshot
@@ -755,39 +796,53 @@ impl BookView {
             }
         }
 
-        let mid_txt = snapshot
-            .headline
-            .map(|h| format_odds(h.price, config.odds_unit))
-            .or_else(|| snapshot.mid.map(|m| format_odds(m, config.odds_unit)))
-            .unwrap_or_else(|| SmolStr::new_static("--"));
-        self.mid_price_text.sync_styled(
-            window,
-            mid_txt,
-            book_mid_ts(theme, theme.palette.text_primary),
-        );
+        let mid_opt = snapshot.headline.map(|h| h.price).or(snapshot.mid);
+        let mid_bits = mid_opt.map_or(u64::MAX - 1, f64::to_bits);
+        if unit_changed || self.last_mid_bits != mid_bits {
+            self.last_mid_bits = mid_bits;
+            let mid_txt = mid_opt
+                .map(|m| format_odds(m, config.odds_unit))
+                .unwrap_or_else(|| SmolStr::new_static("--"));
+            self.mid_price_text.sync_styled(
+                window,
+                mid_txt,
+                book_mid_ts(theme, theme.palette.text_primary),
+            );
+        }
 
-        let last_txt = match snapshot.last_trade_price {
-            Some(lt) => format_smolstr!(
-                "{} {}",
-                lang.text("widget.prediction_market.book.last"),
-                format_odds(lt, config.odds_unit)
-            ),
-            None => SmolStr::new_static(""),
-        };
-        self.last_price_text
-            .sync_styled(window, last_txt, book_meta_ts(theme, TextAlign::Center));
+        let last_bits = snapshot.last_trade_price.map_or(u64::MAX - 1, f64::to_bits);
+        if unit_changed || self.last_last_bits != last_bits {
+            self.last_last_bits = last_bits;
+            let last_txt = match snapshot.last_trade_price {
+                Some(lt) => format_smolstr!(
+                    "{} {}",
+                    lang.text("widget.prediction_market.book.last"),
+                    format_odds(lt, config.odds_unit)
+                ),
+                None => SmolStr::new_static(""),
+            };
+            self.last_price_text.sync_styled(
+                window,
+                last_txt,
+                book_meta_ts(theme, TextAlign::Center),
+            );
+        }
 
-        let spread_txt = match snapshot.spread {
-            Some(sp) => {
-                let s = format_odds(sp, config.odds_unit);
-                lang.translate()
-                    .try_format("widget.prediction_market.book.spread", &[("spread", &s)])
-                    .unwrap_or(s)
-            }
-            None => SmolStr::new_static(""),
-        };
-        self.spread_text
-            .sync_styled(window, spread_txt, book_meta_ts(theme, TextAlign::End));
+        let spread_bits = snapshot.spread.map_or(u64::MAX - 1, f64::to_bits);
+        if unit_changed || self.last_spread_bits != spread_bits {
+            self.last_spread_bits = spread_bits;
+            let spread_txt = match snapshot.spread {
+                Some(sp) => {
+                    let s = format_odds(sp, config.odds_unit);
+                    lang.translate()
+                        .try_format("widget.prediction_market.book.spread", &[("spread", &s)])
+                        .unwrap_or(s)
+                }
+                None => SmolStr::new_static(""),
+            };
+            self.spread_text
+                .sync_styled(window, spread_txt, book_meta_ts(theme, TextAlign::End));
+        }
 
         sync_book_side_pool(
             window,
@@ -1025,11 +1080,16 @@ fn mount_side_pool(
             size_text: FixedBoxText::new(sn, SmolStr::new_static(""), &size_ts),
             total_text: FixedBoxText::new(tn, SmolStr::new_static(""), &total_ts),
             active: false,
+            bar_visible: false,
             last_y: f32::NAN,
             last_bar_x: f32::NAN,
             last_bar_w: f32::NAN,
             last_bar_y: f32::NAN,
             last_bar_h: f32::NAN,
+            last_price_bits: u64::MAX,
+            last_qty_bits: u64::MAX,
+            last_cum_bits: u64::MAX,
+            last_unit: None,
         });
     }
 
@@ -1038,7 +1098,9 @@ fn mount_side_pool(
         slot,
         rows,
         pool: KeyedSlotPool::with_capacity(BOOK_POOL_CAP),
+        last_visible_prices: Vec::with_capacity(BOOK_POOL_CAP),
         scrollbar,
+        last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
         row_h_cell,
         scroll_offset: 0,
         visible_count: 0,
@@ -1064,10 +1126,18 @@ fn sync_book_side_pool(
     if !pool.shown || all_levels.is_empty() {
         pool.visible_count = 0;
         pool.pool.clear();
+        pool.last_visible_prices.clear();
         for s in &mut pool.rows {
             deactivate_book_slot(window, s);
         }
-        pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
+        sync_scrollbar_cached(
+            window,
+            &mut pool.scrollbar,
+            &mut pool.last_sb_state,
+            0.0,
+            0.0,
+            0.0,
+        );
         return;
     }
 
@@ -1084,15 +1154,23 @@ fn sync_book_side_pool(
     let visible = &all_levels[pool.scroll_offset..end];
     pool.visible_count = visible.len();
 
-    pool.pool.reconcile(visible.iter().map(|l| l.price));
-    for &vac in pool.pool.vacated() {
-        deactivate_book_slot(window, &mut pool.rows[vac]);
+    let keys_same = pool.last_visible_prices.len() == visible.len()
+        && pool
+            .last_visible_prices
+            .iter()
+            .zip(visible.iter())
+            .all(|(p, l)| *p == l.price);
+    if !keys_same {
+        pool.last_visible_prices.clear();
+        pool.last_visible_prices
+            .extend(visible.iter().map(|l| l.price));
+        pool.pool.reconcile(visible.iter().map(|l| l.price));
+        for &vac in pool.pool.vacated() {
+            deactivate_book_slot(window, &mut pool.rows[vac]);
+        }
     }
 
     let side_col = theme.market_color(!pool.is_ask);
-    let price_ts = book_numeric_ts(theme, side_col, TextAlign::Start);
-    let size_ts = book_numeric_ts(theme, theme.palette.text_primary, TextAlign::End);
-    let total_ts = book_numeric_ts(theme, theme.palette.text_muted, TextAlign::End);
     let has_rect = slot_rect.size.width.0 > 1.0 && slot_rect.size.height.0 > 1.0;
     let right_edge = slot_rect.origin.x.0 + slot_rect.size.width.0;
 
@@ -1116,15 +1194,50 @@ fn sync_book_side_pool(
             window.set_a11y_hidden(slot.row_node, false);
         }
 
-        slot.price_text
-            .sync_styled(window, format_odds(level.price_f64, unit), price_ts.clone());
-        slot.size_text
-            .sync_styled(window, format_compact_qty(level.qty_f64), size_ts.clone());
-        slot.total_text.sync_styled(
-            window,
-            format_compact_usd(level.cum_notional_f64),
-            total_ts.clone(),
-        );
+        let p_bits = level.price_f64.to_bits();
+        let q_bits = level.qty_f64.to_bits();
+        let c_bits = level.cum_notional_f64.to_bits();
+        let row_unit_changed = slot.last_unit != Some(unit);
+        if row_unit_changed || slot.last_price_bits != p_bits {
+            slot.last_price_bits = p_bits;
+            if slot.last_unit.is_none() {
+                slot.price_text.sync_styled(
+                    window,
+                    format_odds(level.price_f64, unit),
+                    book_numeric_ts(theme, side_col, TextAlign::Start),
+                );
+            } else {
+                slot.price_text
+                    .sync_text(window, format_odds(level.price_f64, unit));
+            }
+        }
+        if row_unit_changed || slot.last_qty_bits != q_bits {
+            slot.last_qty_bits = q_bits;
+            if slot.last_unit.is_none() {
+                slot.size_text.sync_styled(
+                    window,
+                    format_compact_qty(level.qty_f64),
+                    book_numeric_ts(theme, theme.palette.text_primary, TextAlign::End),
+                );
+            } else {
+                slot.size_text
+                    .sync_text(window, format_compact_qty(level.qty_f64));
+            }
+        }
+        if row_unit_changed || slot.last_cum_bits != c_bits {
+            slot.last_cum_bits = c_bits;
+            if slot.last_unit.is_none() {
+                slot.total_text.sync_styled(
+                    window,
+                    format_compact_usd(level.cum_notional_f64),
+                    book_numeric_ts(theme, theme.palette.text_muted, TextAlign::End),
+                );
+            } else {
+                slot.total_text
+                    .sync_text(window, format_compact_usd(level.cum_notional_f64));
+            }
+        }
+        slot.last_unit = Some(unit);
 
         if has_rect && level.depth_ratio > 0.002 {
             let ratio = clamp_f32(level.depth_ratio, 0.0, 1.0);
@@ -1134,20 +1247,62 @@ fn sync_book_side_pool(
             let bar_x = right_edge - bar_w;
             let bar_y = slot_rect.origin.y.0 + local_y + inset;
             let bar_h = (eff_h - inset * 2.0).max(2.0);
-            if !slot.last_bar_w.is_finite()
-                || (slot.last_bar_x - bar_x).abs() > 0.05
-                || (slot.last_bar_w - bar_w).abs() > 0.05
-                || (slot.last_bar_y - bar_y).abs() > 0.05
-                || (slot.last_bar_h - bar_h).abs() > 0.05
-            {
+            let reused = keys_same || binding.reused;
+            let snap_bar = !reused
+                || !slot.last_bar_w.is_finite()
+                || slot.last_bar_w <= 0.0
+                || theme.config.reduce_motion
+                || (slot.last_bar_y - bar_y).abs() > 0.5
+                || (slot.last_bar_h - bar_h).abs() > 0.5;
+            if snap_bar {
+                window.cancel_node_animations(slot.bar_node);
                 window.set_motion_rect(slot.bar_node, [bar_x, bar_y, bar_w, bar_h]);
                 slot.last_bar_x = bar_x;
                 slot.last_bar_w = bar_w;
                 slot.last_bar_y = bar_y;
                 slot.last_bar_h = bar_h;
+            } else {
+                let dw = (slot.last_bar_w - bar_w).abs();
+                let dx = (slot.last_bar_x - bar_x).abs();
+                if dw >= DEPTH_SPRING_MIN_DELTA_PX {
+                    let curve = depth_bar_spring();
+                    window.set_motion_scalar(slot.bar_node, PropertyKind::RectY, bar_y);
+                    window.set_motion_scalar(slot.bar_node, PropertyKind::RectH, bar_h);
+                    window.animate_scalar(
+                        Some(slot.bar_node),
+                        PropertyKind::RectX,
+                        slot.last_bar_x,
+                        bar_x,
+                        curve,
+                        0.0,
+                    );
+                    window.animate_scalar(
+                        Some(slot.bar_node),
+                        PropertyKind::RectW,
+                        slot.last_bar_w,
+                        bar_w,
+                        curve,
+                        0.0,
+                    );
+                    slot.last_bar_x = bar_x;
+                    slot.last_bar_w = bar_w;
+                    slot.last_bar_y = bar_y;
+                    slot.last_bar_h = bar_h;
+                } else if dw >= DEPTH_SNAP_DEADBAND_PX || dx >= DEPTH_SNAP_DEADBAND_PX {
+                    window.set_motion_rect(slot.bar_node, [bar_x, bar_y, bar_w, bar_h]);
+                    slot.last_bar_x = bar_x;
+                    slot.last_bar_w = bar_w;
+                    slot.last_bar_y = bar_y;
+                    slot.last_bar_h = bar_h;
+                }
             }
-            window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 1.0);
-        } else {
+            if !slot.bar_visible {
+                slot.bar_visible = true;
+                window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 1.0);
+            }
+        } else if slot.bar_visible {
+            slot.bar_visible = false;
+            window.cancel_node_animations(slot.bar_node);
             window.set_motion_rect(slot.bar_node, [0.0; 4]);
             window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 0.0);
             slot.last_bar_w = 0.0;
@@ -1155,26 +1310,55 @@ fn sync_book_side_pool(
     }
 
     if slot_h > 0.5 {
-        pool.scrollbar.sync(
+        sync_scrollbar_cached(
             window,
+            &mut pool.scrollbar,
+            &mut pool.last_sb_state,
             cap as f32 * eff_h,
             all_levels.len() as f32 * eff_h,
             pool.scroll_offset as f32 * eff_h,
         );
     } else {
-        pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
+        sync_scrollbar_cached(
+            window,
+            &mut pool.scrollbar,
+            &mut pool.last_sb_state,
+            0.0,
+            0.0,
+            0.0,
+        );
     }
 }
 
+fn sync_scrollbar_cached(
+    window: &mut Window,
+    scrollbar: &mut OverlayScrollbarHandle,
+    last: &mut (f32, f32, f32),
+    vp: f32,
+    content: f32,
+    offset: f32,
+) {
+    if (last.0 - vp).abs() <= 0.25
+        && (last.1 - content).abs() <= 0.25
+        && (last.2 - offset).abs() <= 0.25
+    {
+        return;
+    }
+    *last = (vp, content, offset);
+    scrollbar.sync(window, vp, content, offset);
+}
+
 fn deactivate_book_slot(window: &mut Window, slot: &mut BookRowSlot) {
-    if !slot.active {
+    if !slot.active && !slot.bar_visible {
         return;
     }
     slot.active = false;
+    slot.bar_visible = false;
     slot.last_y = f32::NAN;
     slot.last_bar_w = f32::NAN;
     window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 0.0);
     window.set_a11y_hidden(slot.row_node, true);
+    window.cancel_node_animations(slot.bar_node);
     window.set_motion_rect(slot.bar_node, [0.0; 4]);
     window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 0.0);
 }
@@ -1392,6 +1576,7 @@ fn price_col_layout() -> LayoutStyle {
         .flex_grow(1.1)
         .flex_basis(px(0.0))
         .min_width(px(0.0))
+        .height(px(15.0))
         .overflow_hidden()
 }
 
@@ -1400,6 +1585,7 @@ fn size_col_layout() -> LayoutStyle {
         .flex_grow(1.0)
         .flex_basis(px(0.0))
         .min_width(px(0.0))
+        .height(px(15.0))
         .overflow_hidden()
 }
 
@@ -1408,6 +1594,7 @@ fn total_col_layout() -> LayoutStyle {
         .flex_grow(1.0)
         .flex_basis(px(0.0))
         .min_width(px(0.0))
+        .height(px(15.0))
         .overflow_hidden()
 }
 

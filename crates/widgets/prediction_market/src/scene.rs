@@ -1,5 +1,4 @@
 use market_model::prediction::PredictionLegRef;
-use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
@@ -30,7 +29,7 @@ pub const END_PILL_HEIGHT_PX: f32 = 18.0;
 pub const END_PILL_MIN_GAP_PX: f32 = 2.0;
 pub const MIDLINE_PROB: f64 = 0.5;
 pub const VOLUME_BAND_HEIGHT_FRAC: f32 = 0.18;
-pub const MIN_X_TICK_SPACING_PX: f32 = 76.0;
+pub const MIN_X_TICK_SPACING_PX: f32 = 96.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct PredictionSceneScratch {
@@ -42,6 +41,7 @@ pub struct PredictionSceneScratch {
     pub grid_ys: Vec<f32>,
     pub depth_bid_pts: Vec<LogicalPoint>,
     pub depth_ask_pts: Vec<LogicalPoint>,
+    x_tick_cache: Vec<((i64, u8, i32, i18n::locale::Locale), SmolStr)>,
 }
 
 impl PredictionSceneScratch {
@@ -272,6 +272,13 @@ pub struct BaseScene {
     pub is_empty: bool,
 }
 
+struct DecimateTarget<'a> {
+    viewport: &'a ChartViewport,
+    plot: PlotRect,
+    y_transform: &'a YScaleTransform,
+    bucket_px: f32,
+}
+
 pub fn decimate_series_4pt_into(
     timestamps_ms: &[i64],
     probs: &[f32],
@@ -281,6 +288,31 @@ pub fn decimate_series_4pt_into(
     y_transform: &YScaleTransform,
     out: &mut Vec<LogicalPoint>,
 ) {
+    decimate_series_with_step_into(
+        timestamps_ms,
+        probs,
+        prob_scale,
+        &DecimateTarget {
+            viewport,
+            plot,
+            y_transform,
+            bucket_px: 3.0,
+        },
+        out,
+    );
+}
+
+fn decimate_series_with_step_into(
+    timestamps_ms: &[i64],
+    probs: &[f32],
+    prob_scale: f64,
+    target: &DecimateTarget<'_>,
+    out: &mut Vec<LogicalPoint>,
+) {
+    let viewport = target.viewport;
+    let plot = target.plot;
+    let y_transform = target.y_transform;
+    let bucket_px = target.bucket_px;
     out.clear();
     let len = timestamps_ms.len().min(probs.len());
     if len == 0 || !(plot.width.is_finite() && plot.width > 0.0) {
@@ -298,31 +330,66 @@ pub fn decimate_series_4pt_into(
     }
 
     let vis_len = end - start;
-    let buckets = (plot.width.ceil() as usize).max(1);
-    let max_points = buckets.saturating_mul(4);
+    let buckets = ((plot.width / bucket_px.max(1.0)).ceil() as usize).max(1);
+    let max_points = buckets.saturating_mul(2);
     let scale = if prob_scale.is_finite() && prob_scale > 0.0 {
         prob_scale
     } else {
         1.0
+    };
+    let x_span = (viewport.x_max_ms - viewport.x_min_ms).max(1.0);
+    let x_inv_span = f64::from(plot.width) / x_span;
+    let x_min_f = viewport.x_min_ms;
+    let plot_x = plot.x;
+    let plot_y = plot.y;
+    let plot_h = plot.height;
+    let is_logit = y_transform.scale == ChartScale::Logit;
+    let y_lo = y_transform.lo;
+    let y_inv_span = if (y_transform.hi - y_lo).abs() > 1e-12 {
+        f64::from(plot_h) / (y_transform.hi - y_lo)
+    } else {
+        0.0
+    };
+    let map_x = |ts: i64| -> f32 { plot_x + ((ts as f64 - x_min_f) * x_inv_span) as f32 };
+    let map_y = |raw_p: f32| -> f32 {
+        let p = clamp_f64(f64::from(raw_p) * scale, 0.0, 1.0);
+        if is_logit {
+            y_transform.prob_to_y(p, plot)
+        } else {
+            plot_y + plot_h - ((p - y_lo) * y_inv_span) as f32
+        }
     };
 
     if vis_len <= max_points {
         if out.capacity() < vis_len {
             out.reserve(vis_len - out.capacity());
         }
+        let last_i = end - 1;
         for i in start..end {
-            let p = clamp_f64(f64::from(probs[i]) * scale, 0.0, 1.0);
-            let x = viewport.ts_to_x(timestamps_ms[i], plot);
-            let y = y_transform.prob_to_y(p, plot);
+            let x = map_x(timestamps_ms[i]);
+            let y = map_y(probs[i]);
+            if i != start && i != last_i {
+                let is_extrema = (probs[i] >= probs[i - 1] && probs[i] >= probs[i + 1])
+                    || (probs[i] <= probs[i - 1] && probs[i] <= probs[i + 1]);
+                if !is_extrema
+                    && let Some(&prev) = out.last()
+                    && (x - prev.x.0).abs() < 1.5
+                    && (y - prev.y.0).abs() < 0.6
+                {
+                    continue;
+                }
+            }
             out.push(LogicalPoint::new(px(x), px(y)));
         }
         return;
     }
 
-    if out.capacity() < max_points {
-        out.reserve(max_points - out.capacity());
+    let cap_needed = buckets.saturating_mul(2) + 2;
+    if out.capacity() < cap_needed {
+        out.reserve(cap_needed - out.capacity());
     }
 
+    let mut prev_emitted = usize::MAX;
     let mut bucket_start = start;
     for b in 0..buckets {
         let bucket_end = start + (((b + 1) * vis_len) / buckets);
@@ -348,18 +415,49 @@ pub fn decimate_series_4pt_into(
             }
         }
 
-        let mut picked = [first_idx, min_idx, max_idx, last_idx];
-        picked.sort_unstable();
-        let mut prev_emitted = usize::MAX;
-        for idx in picked {
-            if idx == prev_emitted {
-                continue;
+        if b == 0 && min_idx != first_idx && max_idx != first_idx {
+            out.push(LogicalPoint::new(
+                px(map_x(timestamps_ms[first_idx])),
+                px(map_y(probs[first_idx])),
+            ));
+            prev_emitted = first_idx;
+        }
+
+        let y_min = map_y(min_v);
+        let y_max = map_y(max_v);
+
+        if min_idx == max_idx || (y_max - y_min).abs() < 0.75 {
+            let (pick, py) = if b + 1 == buckets {
+                (last_idx, map_y(probs[last_idx]))
+            } else {
+                (max_idx, y_max)
+            };
+            if pick != prev_emitted {
+                out.push(LogicalPoint::new(px(map_x(timestamps_ms[pick])), px(py)));
+                prev_emitted = pick;
             }
-            prev_emitted = idx;
-            let p = clamp_f64(f64::from(probs[idx]) * scale, 0.0, 1.0);
-            let x = viewport.ts_to_x(timestamps_ms[idx], plot);
-            let y = y_transform.prob_to_y(p, plot);
-            out.push(LogicalPoint::new(px(x), px(y)));
+        } else {
+            let (a, ya, c, yc) = if min_idx < max_idx {
+                (min_idx, y_min, max_idx, y_max)
+            } else {
+                (max_idx, y_max, min_idx, y_min)
+            };
+            if a != prev_emitted {
+                out.push(LogicalPoint::new(px(map_x(timestamps_ms[a])), px(ya)));
+                prev_emitted = a;
+            }
+            if c != prev_emitted {
+                out.push(LogicalPoint::new(px(map_x(timestamps_ms[c])), px(yc)));
+                prev_emitted = c;
+            }
+        }
+
+        if b + 1 == buckets && last_idx != prev_emitted {
+            out.push(LogicalPoint::new(
+                px(map_x(timestamps_ms[last_idx])),
+                px(map_y(probs[last_idx])),
+            ));
+            prev_emitted = last_idx;
         }
         bucket_start = bucket_end;
     }
@@ -493,26 +591,36 @@ pub fn build_base_scene(
                 .partition_point(|&t| t < x_min_i)
                 .saturating_sub(1);
             let e = (ts[..len].partition_point(|&t| t <= x_max_i) + 1).min(len);
-            for &raw_p in &input.buffer.probs[s..e] {
-                let p = clamp_f64(f64::from(raw_p) * scale, 0.0, 1.0);
-                min_p = min_p.min(p);
-                max_p = max_p.max(p);
+            if s == 0 && e == len && input.buffer.has_prob_bounds {
+                min_p = min_p.min(clamp_f64(
+                    f64::from(input.buffer.min_prob) * scale,
+                    0.0,
+                    1.0,
+                ));
+                max_p = max_p.max(clamp_f64(
+                    f64::from(input.buffer.max_prob) * scale,
+                    0.0,
+                    1.0,
+                ));
+            } else {
+                for &raw_p in &input.buffer.probs[s..e] {
+                    let p = clamp_f64(f64::from(raw_p) * scale, 0.0, 1.0);
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                }
             }
         }
-        if opts.show_candles {
-            for c in &input.buffer.candles {
-                let ct = c.timestamp.as_i64();
-                if ct < x_min_i || ct > x_max_i {
-                    continue;
-                }
-                if let Some(lo) = c.low.to_f64()
-                    && lo.is_finite()
-                {
+        if opts.show_candles && !input.buffer.candles_f32.is_empty() {
+            let cf = &input.buffer.candles_f32;
+            let cs = cf.partition_point(|c| c.ts_ms < x_min_i);
+            let ce = cf.partition_point(|c| c.ts_ms <= x_max_i);
+            for c in &cf[cs..ce] {
+                let lo = f64::from(c.low);
+                if lo.is_finite() {
                     min_p = min_p.min(clamp_f64(lo * scale, 0.0, 1.0));
                 }
-                if let Some(hi) = c.high.to_f64()
-                    && hi.is_finite()
-                {
+                let hi = f64::from(c.high);
+                if hi.is_finite() {
                     max_p = max_p.max(clamp_f64(hi * scale, 0.0, 1.0));
                 }
             }
@@ -598,16 +706,16 @@ pub fn build_base_scene(
     }
 
     if let Some(primary) = series_inputs.first()
-        && !primary.buffer.candles.is_empty()
+        && !primary.buffer.candles_f32.is_empty()
     {
         let scale = if primary.prob_scale.is_finite() && primary.prob_scale > 0.0 {
             primary.prob_scale
         } else {
             1.0
         };
-        let candles = &primary.buffer.candles;
-        let vis_start = candles.partition_point(|c| c.timestamp.as_i64() < x_min_i);
-        let vis_end = candles.partition_point(|c| c.timestamp.as_i64() <= x_max_i);
+        let candles = &primary.buffer.candles_f32;
+        let vis_start = candles.partition_point(|c| c.ts_ms < x_min_i);
+        let vis_end = candles.partition_point(|c| c.ts_ms <= x_max_i);
         let vis_slice = &candles[vis_start..vis_end];
 
         if !vis_slice.is_empty() {
@@ -619,29 +727,29 @@ pub fn build_base_scene(
             };
 
             if opts.show_volume {
-                let max_vol = vis_slice
-                    .iter()
-                    .filter_map(|c| c.volume.to_f64())
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .fold(0.0f64, f64::max);
+                let mut max_vol = 0.0f64;
+                for c in vis_slice {
+                    let v = f64::from(c.volume);
+                    if v.is_finite() && v > max_vol {
+                        max_vol = v;
+                    }
+                }
                 if max_vol > 0.0 {
+                    let inv_max_vol = 1.0 / max_vol;
                     let base_y = plot.y + plot.height;
                     let max_h = plot.height * VOLUME_BAND_HEIGHT_FRAC;
+                    let up_col = theme.palette.market_up.with_opacity(0.26);
+                    let down_col = theme.palette.market_down.with_opacity(0.26);
                     scratch.volume_bars.clear();
                     for c in vis_slice {
-                        let vol = c.volume.to_f64().unwrap_or(0.0);
+                        let vol = f64::from(c.volume);
                         if !(vol.is_finite() && vol > 0.0) {
                             continue;
                         }
-                        let frac = clamp_f64(vol / max_vol, 0.0, 1.0) as f32;
+                        let frac = clamp_f64(vol * inv_max_vol, 0.0, 1.0) as f32;
                         let h = (frac * max_h).max(1.0);
-                        let xc = viewport.ts_to_x(c.timestamp.as_i64(), plot);
-                        let is_up = c.close >= c.open;
-                        let col = if is_up {
-                            theme.palette.market_up.with_opacity(0.26)
-                        } else {
-                            theme.palette.market_down.with_opacity(0.26)
-                        };
+                        let xc = viewport.ts_to_x(c.ts_ms, plot);
+                        let col = if c.close >= c.open { up_col } else { down_col };
                         scratch.volume_bars.push(BarInstance::volume_bar(
                             xc,
                             bar_w,
@@ -658,25 +766,24 @@ pub fn build_base_scene(
 
             if opts.show_candles {
                 scratch.bars.clear();
+                let up_col = theme.palette.market_up;
+                let down_col = theme.palette.market_down;
                 for c in vis_slice {
-                    let (Some(o), Some(h), Some(l), Some(cl)) = (
-                        c.open.to_f64(),
-                        c.high.to_f64(),
-                        c.low.to_f64(),
-                        c.close.to_f64(),
-                    ) else {
+                    let (o, h, l, cl) = (
+                        f64::from(c.open),
+                        f64::from(c.high),
+                        f64::from(c.low),
+                        f64::from(c.close),
+                    );
+                    if !(o.is_finite() && h.is_finite() && l.is_finite() && cl.is_finite()) {
                         continue;
-                    };
-                    let xc = viewport.ts_to_x(c.timestamp.as_i64(), plot);
+                    }
+                    let xc = viewport.ts_to_x(c.ts_ms, plot);
                     let oy = y_transform.prob_to_y(clamp_f64(o * scale, 0.0, 1.0), plot);
                     let cy = y_transform.prob_to_y(clamp_f64(cl * scale, 0.0, 1.0), plot);
                     let hy = y_transform.prob_to_y(clamp_f64(h * scale, 0.0, 1.0), plot);
                     let ly = y_transform.prob_to_y(clamp_f64(l * scale, 0.0, 1.0), plot);
-                    let col = if cl >= o {
-                        theme.palette.market_up
-                    } else {
-                        theme.palette.market_down
-                    };
+                    let col = if cl >= o { up_col } else { down_col };
                     scratch
                         .bars
                         .push(BarInstance::candle(xc, bar_w, oy, cy, hy, ly, col));
@@ -689,18 +796,22 @@ pub fn build_base_scene(
     }
 
     let single_series = series_inputs.len() == 1;
+    let bucket_px = if series_inputs.len() >= 3 { 4.5 } else { 3.0 };
     let mut end_pills = Vec::with_capacity(series_inputs.len());
     scratch.discs.clear();
 
     for input in series_inputs {
         let color = theme.series_color(usize::from(input.color_slot));
-        decimate_series_4pt_into(
+        decimate_series_with_step_into(
             &input.buffer.timestamps_ms,
             &input.buffer.probs,
             input.prob_scale,
-            viewport,
-            plot,
-            &y_transform,
+            &DecimateTarget {
+                viewport,
+                plot,
+                y_transform: &y_transform,
+                bucket_px,
+            },
             &mut scratch.decimated_pts,
         );
         if scratch.decimated_pts.is_empty() {
@@ -760,6 +871,17 @@ pub fn build_base_scene(
         content.push_discs(scratch.discs.clone());
     }
 
+    let max_fit_pills = if plot.height.is_finite() && plot.height > 0.0 {
+        (((plot.height + END_PILL_MIN_GAP_PX) / (END_PILL_HEIGHT_PX + END_PILL_MIN_GAP_PX)).floor()
+            as usize)
+            .max(1)
+    } else {
+        1
+    };
+    if end_pills.len() > max_fit_pills {
+        end_pills.truncate(max_fit_pills);
+    }
+
     resolve_end_pill_positions(
         &mut end_pills,
         plot.y,
@@ -768,7 +890,13 @@ pub fn build_base_scene(
         END_PILL_MIN_GAP_PX,
     );
 
-    let x_ticks = build_local_x_ticks(viewport, plot, opts.utc_offset, lang);
+    let x_ticks = build_local_x_ticks(
+        viewport,
+        plot,
+        opts.utc_offset,
+        lang,
+        &mut scratch.x_tick_cache,
+    );
 
     BaseScene {
         content,
@@ -782,12 +910,63 @@ pub fn build_base_scene(
     }
 }
 
+fn format_x_tick_cached(
+    ts_ms: i64,
+    span_i: i64,
+    utc_offset: UtcOffset,
+    lang: &LanguageState,
+    cache: &mut Vec<((i64, u8, i32, i18n::locale::Locale), SmolStr)>,
+) -> SmolStr {
+    const HOURS_36_MS: i64 = 36 * 3_600_000;
+    const DAYS_180_MS: i64 = 180 * 86_400_000;
+    let abs_span = span_i.abs();
+    let span_bucket = if abs_span <= HOURS_36_MS {
+        0u8
+    } else if abs_span <= DAYS_180_MS {
+        1u8
+    } else {
+        2u8
+    };
+    let key = (
+        ts_ms,
+        span_bucket,
+        utc_offset.whole_seconds(),
+        lang.current(),
+    );
+    if let Some((_, lbl)) = cache.iter().find(|(k, _)| *k == key) {
+        return lbl.clone();
+    }
+    let lbl = format_local_axis_tick(ts_ms, span_i, utc_offset, lang);
+    if cache.len() >= 32 {
+        cache.remove(0);
+    }
+    cache.push((key, lbl.clone()));
+    lbl
+}
+
 fn build_local_x_ticks(
     viewport: &ChartViewport,
     plot: PlotRect,
     utc_offset: UtcOffset,
     lang: &LanguageState,
+    cache: &mut Vec<((i64, u8, i32, i18n::locale::Locale), SmolStr)>,
 ) -> Vec<XTick> {
+    const NICE_STEPS_MS: [i64; 14] = [
+        60_000,
+        5 * 60_000,
+        15 * 60_000,
+        30 * 60_000,
+        3_600_000,
+        2 * 3_600_000,
+        4 * 3_600_000,
+        6 * 3_600_000,
+        12 * 3_600_000,
+        86_400_000,
+        2 * 86_400_000,
+        7 * 86_400_000,
+        14 * 86_400_000,
+        30 * 86_400_000,
+    ];
     if !viewport.has_data || !(plot.width.is_finite() && plot.width > 16.0) {
         return Vec::new();
     }
@@ -796,8 +975,37 @@ fn build_local_x_ticks(
         return Vec::new();
     }
     let max_ticks = ((plot.width / MIN_X_TICK_SPACING_PX).floor() as usize).clamp(2, 8);
-    let mut out = Vec::with_capacity(max_ticks);
     let span_i = span.round() as i64;
+    let min_step = (span / (max_ticks as f64)).max(1.0);
+    let chosen_step = NICE_STEPS_MS
+        .iter()
+        .copied()
+        .find(|&s| (s as f64) >= min_step);
+
+    if let Some(step) = chosen_step {
+        let offset_ms = i64::from(utc_offset.whole_seconds()) * 1_000;
+        let lo_local = (viewport.x_min_ms.ceil() as i64).saturating_add(offset_ms);
+        let hi_local = (viewport.x_max_ms.floor() as i64).saturating_add(offset_ms);
+        let first_local = lo_local.div_euclid(step).saturating_mul(step);
+        let mut cur_local = if first_local < lo_local {
+            first_local.saturating_add(step)
+        } else {
+            first_local
+        };
+        let mut out = Vec::with_capacity(max_ticks);
+        while cur_local <= hi_local && out.len() < max_ticks {
+            let ts_ms = cur_local.saturating_sub(offset_ms);
+            let x = viewport.ts_to_x(ts_ms, plot);
+            let label = format_x_tick_cached(ts_ms, span_i, utc_offset, lang, cache);
+            out.push(XTick { x, label });
+            cur_local = cur_local.saturating_add(step);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let mut out = Vec::with_capacity(max_ticks);
     for i in 0..max_ticks {
         let frac = if max_ticks == 1 {
             0.5
@@ -806,7 +1014,7 @@ fn build_local_x_ticks(
         };
         let ts_ms = (viewport.x_min_ms + frac * span).round() as i64;
         let x = viewport.ts_to_x(ts_ms, plot);
-        let label = format_local_axis_tick(ts_ms, span_i, utc_offset, lang);
+        let label = format_x_tick_cached(ts_ms, span_i, utc_offset, lang, cache);
         out.push(XTick { x, label });
     }
     out

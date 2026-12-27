@@ -99,6 +99,7 @@ impl SubPanelContainer {
         dispatcher: Dispatcher,
     ) -> Self {
         let theme = ui.theme.clone();
+        record_subpanel_mount();
         let p = theme.palette;
         let sp = theme.spacing;
 
@@ -366,7 +367,6 @@ impl SubPanelContainer {
         let slot = self.body_slots[tab_index(tab)];
         match tab {
             SubPanelTab::Outcomes if self.outcomes.is_none() => {
-                record_subpanel_mount();
                 self.outcomes = Some(OutcomesView::mount(
                     slot,
                     ui,
@@ -376,7 +376,6 @@ impl SubPanelContainer {
                 ));
             }
             SubPanelTab::Book if self.book.is_none() => {
-                record_subpanel_mount();
                 self.book = Some(BookView::mount(
                     slot,
                     ui,
@@ -387,7 +386,6 @@ impl SubPanelContainer {
                 ));
             }
             SubPanelTab::Depth if self.depth.is_none() => {
-                record_subpanel_mount();
                 self.depth = Some(DepthView::mount(
                     slot,
                     ui,
@@ -397,7 +395,6 @@ impl SubPanelContainer {
                 ));
             }
             SubPanelTab::Trades if self.trades.is_none() => {
-                record_subpanel_mount();
                 self.trades = Some(TradesView::mount(
                     slot,
                     ui,
@@ -408,7 +405,6 @@ impl SubPanelContainer {
                 ));
             }
             SubPanelTab::Rules if self.rules.is_none() => {
-                record_subpanel_mount();
                 self.rules = Some(RulesView::mount(
                     slot,
                     ui,

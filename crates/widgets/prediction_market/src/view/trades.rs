@@ -1,10 +1,5 @@
-use std::{
-    cell::Cell,
-    hash::{Hash, Hasher},
-    rc::Rc,
-};
+use std::{cell::Cell, rc::Rc};
 
-use ahash::AHasher;
 use market_model::market::TradeSide;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -16,7 +11,6 @@ use ui::{
         feedback::{RatioBar, RatioBarHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectHandle, SelectOption},
-        virtual_list::KeyedSlotPool,
     },
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
@@ -39,13 +33,25 @@ use crate::{
     },
 };
 
-const TRADES_POOL_CAPACITY: usize = 64;
+const TRADES_POOL_CAPACITY: usize = 26;
 const TRADES_ROW_H_PX: f32 = 24.0;
 const TRADES_HEADER_H_PX: f32 = 24.0;
 const WHALE_BAR_OPACITY: f32 = 0.22;
 
 const MIN_NOTIONAL_PRESETS: [f64; 6] = [0.0, 100.0, 500.0, 1_000.0, 5_000.0, 10_000.0];
 const WHALE_THRESHOLD_PRESETS: [f64; 5] = [500.0, 1_000.0, 5_000.0, 10_000.0, 25_000.0];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TradeSlotCache {
+    ts_sec: i64,
+    side: TradeSide,
+    price_bits: u64,
+    size_bits: u64,
+    notional_bits: u64,
+    is_whale: bool,
+    unit: OddsUnit,
+    tz_secs: i32,
+}
 
 struct TradeRowSlot {
     bar_node: NodeId,
@@ -57,6 +63,7 @@ struct TradeRowSlot {
     active: bool,
     whale_shown: bool,
     last_y: f32,
+    cache: Option<TradeSlotCache>,
 }
 
 pub struct TradesView {
@@ -77,8 +84,9 @@ pub struct TradesView {
     empty_slot: NodeId,
     empty_visible: bool,
     slots: Vec<TradeRowSlot>,
-    pool: KeyedSlotPool<u64>,
+    active_count: usize,
     scrollbar: OverlayScrollbarHandle,
+    last_sb_state: (f32, f32, f32),
     scroll_y: f32,
     row_h_cell: Rc<Cell<f32>>,
     last_rect: LogicalRect,
@@ -86,6 +94,11 @@ pub struct TradesView {
     last_unit: OddsUnit,
     last_whale_threshold: f64,
     last_tz_secs: i32,
+    last_buy_pct: Option<u32>,
+    last_ratio_bits: u32,
+    last_min_sel: usize,
+    last_whale_sel: usize,
+    last_sound_enabled: Option<bool>,
 }
 
 impl TradesView {
@@ -405,6 +418,7 @@ impl TradesView {
                 active: false,
                 whale_shown: false,
                 last_y: f32::NAN,
+                cache: None,
             });
         }
 
@@ -426,8 +440,9 @@ impl TradesView {
             empty_slot,
             empty_visible: true,
             slots,
-            pool: KeyedSlotPool::with_capacity(TRADES_POOL_CAPACITY),
+            active_count: 0,
             scrollbar,
+            last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
             scroll_y: 0.0,
             row_h_cell,
             last_rect: LogicalRect::ZERO,
@@ -435,6 +450,11 @@ impl TradesView {
             last_unit: OddsUnit::Percent,
             last_whale_threshold: -1.0,
             last_tz_secs: i32::MIN,
+            last_buy_pct: None,
+            last_ratio_bits: f32::NAN.to_bits(),
+            last_min_sel: usize::MAX,
+            last_whale_sel: usize::MAX,
+            last_sound_enabled: None,
         }
     }
 
@@ -460,26 +480,27 @@ impl TradesView {
     }
 
     pub fn visible_row_cells(&self) -> Vec<[NodeId; 4]> {
-        self.pool
-            .bindings()
+        self.slots
             .iter()
-            .filter_map(|b| {
-                let s = self.slots.get(b.slot)?;
-                s.active.then_some([
+            .take(self.active_count)
+            .filter(|s| s.active)
+            .map(|s| {
+                [
                     s.time_text.node(),
                     s.price_text.node(),
                     s.size_text.node(),
                     s.notional_text.node(),
-                ])
+                ]
             })
             .collect()
     }
 
     pub fn first_whale_bar_and_row(&self) -> Option<(NodeId, NodeId)> {
-        self.pool.bindings().iter().find_map(|b| {
-            let s = self.slots.get(b.slot)?;
-            (s.active && s.whale_shown).then_some((s.bar_node, s.row_node))
-        })
+        self.slots
+            .iter()
+            .take(self.active_count)
+            .find(|s| s.active && s.whale_shown)
+            .map(|s| (s.bar_node, s.row_node))
     }
 
     pub const fn scrollbar(&self) -> &OverlayScrollbarHandle {
@@ -560,12 +581,17 @@ impl TradesView {
             slot.price_text.invalidate_style();
             slot.size_text.invalidate_style();
             slot.notional_text.invalidate_style();
+            slot.cache = None;
         }
         ui.clear_children(self.empty_slot);
         EmptyState::new(lang.text("widget.prediction_market.trades_empty"))
             .icon(Some(IconName::Empty))
             .mount(ui, self.empty_slot);
         self.last_version = u64::MAX;
+        self.last_buy_pct = None;
+        self.last_min_sel = usize::MAX;
+        self.last_whale_sel = usize::MAX;
+        self.last_sound_enabled = None;
     }
 
     pub fn sync_controls(
@@ -575,22 +601,31 @@ impl TradesView {
         config: &PredictionMarketTabConfig,
     ) {
         let min_sel = nearest_preset_index(&MIN_NOTIONAL_PRESETS, config.trade_min_notional);
-        self.min_notional_select
-            .set_selected(window, Some(min_sel), theme);
+        if self.last_min_sel != min_sel {
+            self.last_min_sel = min_sel;
+            self.min_notional_select
+                .set_selected(window, Some(min_sel), theme);
+        }
         let whale_sel = nearest_preset_index(&WHALE_THRESHOLD_PRESETS, config.whale_threshold);
-        self.whale_select
-            .set_selected(window, Some(whale_sel), theme);
-        self.sound_btn
-            .set_active(window, config.whale_sound_enabled, theme);
-        self.sound_btn.set_icon(
-            window,
-            if config.whale_sound_enabled {
-                IconName::VolumeOn
-            } else {
-                IconName::VolumeOff
-            },
-            theme,
-        );
+        if self.last_whale_sel != whale_sel {
+            self.last_whale_sel = whale_sel;
+            self.whale_select
+                .set_selected(window, Some(whale_sel), theme);
+        }
+        if self.last_sound_enabled != Some(config.whale_sound_enabled) {
+            self.last_sound_enabled = Some(config.whale_sound_enabled);
+            self.sound_btn
+                .set_active(window, config.whale_sound_enabled, theme);
+            self.sound_btn.set_icon(
+                window,
+                if config.whale_sound_enabled {
+                    IconName::VolumeOn
+                } else {
+                    IconName::VolumeOff
+                },
+                theme,
+            );
+        }
     }
 
     pub fn sync(
@@ -624,43 +659,50 @@ impl TradesView {
 
         let buy_ratio = trades.buy_flow_ratio();
         let buy_pct = (buy_ratio * 100.0).round() as u32;
-        let sell_pct = 100u32.saturating_sub(buy_pct);
-        let buy_pct_str = format_smolstr!("{buy_pct}%");
-        let sell_pct_str = format_smolstr!("{sell_pct}%");
-        let buy_txt = lang
-            .translate()
-            .try_format(
-                "widget.prediction_market.trades.buy_flow",
-                &[("pct", &buy_pct_str)],
-            )
-            .unwrap_or(buy_pct_str);
-        let sell_txt = lang
-            .translate()
-            .try_format(
-                "widget.prediction_market.trades.sell_flow",
-                &[("pct", &sell_pct_str)],
-            )
-            .unwrap_or(sell_pct_str);
-        self.buy_flow_text.sync_styled(
-            window,
-            buy_txt,
-            trade_numeric_style(theme, theme.palette.market_up, TextAlign::Start),
-        );
-        self.sell_flow_text.sync_styled(
-            window,
-            sell_txt,
-            trade_numeric_style(theme, theme.palette.market_down, TextAlign::End),
-        );
-        self.ratio_bar.set_ratio(window, buy_ratio);
+        if self.last_buy_pct != Some(buy_pct) {
+            self.last_buy_pct = Some(buy_pct);
+            let sell_pct = 100u32.saturating_sub(buy_pct);
+            let buy_pct_str = format_smolstr!("{buy_pct}%");
+            let sell_pct_str = format_smolstr!("{sell_pct}%");
+            let buy_txt = lang
+                .translate()
+                .try_format(
+                    "widget.prediction_market.trades.buy_flow",
+                    &[("pct", &buy_pct_str)],
+                )
+                .unwrap_or(buy_pct_str);
+            let sell_txt = lang
+                .translate()
+                .try_format(
+                    "widget.prediction_market.trades.sell_flow",
+                    &[("pct", &sell_pct_str)],
+                )
+                .unwrap_or(sell_pct_str);
+            self.buy_flow_text.sync_styled(
+                window,
+                buy_txt,
+                trade_numeric_style(theme, theme.palette.market_up, TextAlign::Start),
+            );
+            self.sell_flow_text.sync_styled(
+                window,
+                sell_txt,
+                trade_numeric_style(theme, theme.palette.market_down, TextAlign::End),
+            );
+        }
+        let ratio_bits = buy_ratio.to_bits();
+        if self.last_ratio_bits != ratio_bits {
+            self.last_ratio_bits = ratio_bits;
+            self.ratio_bar.set_ratio(window, buy_ratio);
+        }
 
         let total_rows = trades.filtered_indices().len();
         if total_rows == 0 {
             self.set_empty_visible(window, true);
-            self.pool.clear();
-            for slot in &mut self.slots {
+            for slot in &mut self.slots[..self.active_count] {
                 deactivate_trade_slot(window, slot);
             }
-            self.scrollbar.sync(window, 0.0, 0.0, 0.0);
+            self.active_count = 0;
+            self.sync_scrollbar_cached(window, 0.0, 0.0, 0.0);
             return;
         }
         self.set_empty_visible(window, false);
@@ -679,16 +721,14 @@ impl TradesView {
             16.min(TRADES_POOL_CAPACITY)
         };
         let end_idx = (first_idx + vis_count).min(total_rows);
+        let used = end_idx.saturating_sub(first_idx);
 
-        self.pool.reconcile((first_idx..end_idx).filter_map(|vi| {
-            trades
-                .filtered_row(vi)
-                .map(|r| hash_trade_key(&r.trade_id, r.timestamp_ms))
-        }));
-
-        for &vac in self.pool.vacated() {
-            deactivate_trade_slot(window, &mut self.slots[vac]);
+        if used < self.active_count {
+            for slot in &mut self.slots[used..self.active_count] {
+                deactivate_trade_slot(window, slot);
+            }
         }
+        self.active_count = used;
 
         let p = theme.palette;
         let time_ts = trade_numeric_style(theme, p.text_muted, TextAlign::Start);
@@ -696,20 +736,18 @@ impl TradesView {
         let sell_price_ts = trade_numeric_style(theme, p.market_down, TextAlign::End);
         let size_ts = trade_numeric_style(theme, p.text_primary, TextAlign::End);
         let normal_notional_ts = trade_numeric_style(theme, p.text_secondary, TextAlign::End);
-        let whale_notional_ts =
-            trade_numeric_style(theme, p.warning, TextAlign::End).with_weight(600);
+        let whale_notional_ts = trade_numeric_style(theme, p.warning, TextAlign::End);
 
         let has_rect = slot_rect.size.width.0 > 1.0 && slot_rect.size.height.0 > 1.0;
-        let bindings_len = self.pool.bindings().len();
-        for bi in 0..bindings_len {
-            let binding = self.pool.bindings()[bi];
-            let row_idx = first_idx + binding.visible_index;
+        for si in 0..used {
+            let row_idx = first_idx + si;
             let Some(row) = trades.filtered_row(row_idx) else {
                 continue;
             };
-            let slot = &mut self.slots[binding.slot];
+            let slot = &mut self.slots[si];
             let local_y = row_idx as f32 * eff_h - self.scroll_y;
-            if !slot.active || (slot.last_y - local_y).abs() > 0.05 {
+            let y_changed = !slot.active || (slot.last_y - local_y).abs() > 0.05;
+            if y_changed {
                 window.set_motion_scalar(slot.row_node, PropertyKind::TranslateY, local_y);
                 slot.last_y = local_y;
             }
@@ -722,36 +760,93 @@ impl TradesView {
             let is_whale = config.whale_threshold.is_finite()
                 && config.whale_threshold > 0.0
                 && row.notional >= config.whale_threshold;
-            slot.time_text.sync_styled(
-                window,
-                format_local_hhmmss(row.timestamp_ms, utc_offset),
-                time_ts.clone(),
-            );
-            let p_ts = match row.side {
-                TradeSide::Buy => buy_price_ts.clone(),
-                TradeSide::Sell => sell_price_ts.clone(),
+            let next_cache = TradeSlotCache {
+                ts_sec: row.timestamp_ms.div_euclid(1_000),
+                side: row.side,
+                price_bits: row.price.to_bits(),
+                size_bits: row.size.to_bits(),
+                notional_bits: row.notional.to_bits(),
+                is_whale,
+                unit: config.odds_unit,
+                tz_secs,
             };
-            slot.price_text
-                .sync_styled(window, format_odds(row.price, config.odds_unit), p_ts);
-            slot.size_text
-                .sync_styled(window, format_compact_qty(row.size), size_ts.clone());
-            slot.notional_text.sync_styled(
-                window,
-                format_compact_usd(row.notional),
-                if is_whale {
-                    whale_notional_ts.clone()
-                } else {
-                    normal_notional_ts.clone()
-                },
-            );
+            let prev_cache = slot.cache;
+            if prev_cache != Some(next_cache) {
+                slot.cache = Some(next_cache);
+                if prev_cache.is_none_or(|c| c.ts_sec != next_cache.ts_sec || c.tz_secs != tz_secs)
+                {
+                    if prev_cache.is_none() {
+                        slot.time_text.sync_styled(
+                            window,
+                            format_local_hhmmss(row.timestamp_ms, utc_offset),
+                            time_ts.clone(),
+                        );
+                    } else {
+                        slot.time_text
+                            .sync_text(window, format_local_hhmmss(row.timestamp_ms, utc_offset));
+                    }
+                }
+                if prev_cache.is_none_or(|c| {
+                    c.price_bits != next_cache.price_bits
+                        || c.side != next_cache.side
+                        || c.unit != next_cache.unit
+                }) {
+                    if prev_cache.is_some_and(|c| c.side == next_cache.side) {
+                        slot.price_text
+                            .sync_text(window, format_odds(row.price, config.odds_unit));
+                    } else {
+                        let p_ts = match row.side {
+                            TradeSide::Buy => buy_price_ts.clone(),
+                            TradeSide::Sell => sell_price_ts.clone(),
+                        };
+                        slot.price_text.sync_styled(
+                            window,
+                            format_odds(row.price, config.odds_unit),
+                            p_ts,
+                        );
+                    }
+                }
+                if prev_cache.is_none_or(|c| c.size_bits != next_cache.size_bits) {
+                    if prev_cache.is_none() {
+                        slot.size_text.sync_styled(
+                            window,
+                            format_compact_qty(row.size),
+                            size_ts.clone(),
+                        );
+                    } else {
+                        slot.size_text
+                            .sync_text(window, format_compact_qty(row.size));
+                    }
+                }
+                if prev_cache.is_none_or(|c| {
+                    c.notional_bits != next_cache.notional_bits || c.is_whale != next_cache.is_whale
+                }) {
+                    if prev_cache.is_some_and(|c| c.is_whale == next_cache.is_whale) {
+                        slot.notional_text
+                            .sync_text(window, format_compact_usd(row.notional));
+                    } else {
+                        slot.notional_text.sync_styled(
+                            window,
+                            format_compact_usd(row.notional),
+                            if is_whale {
+                                whale_notional_ts.clone()
+                            } else {
+                                normal_notional_ts.clone()
+                            },
+                        );
+                    }
+                }
+            }
 
             if is_whale && has_rect {
-                let bar_y = slot_rect.origin.y.0 + local_y + 1.0;
-                let bar_h = (eff_h - 2.0).max(2.0);
-                window.set_motion_rect(
-                    slot.bar_node,
-                    [slot_rect.origin.x.0, bar_y, slot_rect.size.width.0, bar_h],
-                );
+                if !slot.whale_shown || y_changed || rect_changed {
+                    let bar_y = slot_rect.origin.y.0 + local_y + 1.0;
+                    let bar_h = (eff_h - 2.0).max(2.0);
+                    window.set_motion_rect(
+                        slot.bar_node,
+                        [slot_rect.origin.x.0, bar_y, slot_rect.size.width.0, bar_h],
+                    );
+                }
                 if !slot.whale_shown {
                     slot.whale_shown = true;
                     window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 1.0);
@@ -764,7 +859,18 @@ impl TradesView {
         }
 
         let _ = (self.bars_layer, self.rows_layer);
-        self.scrollbar.sync(window, vp_h, total_h, self.scroll_y);
+        self.sync_scrollbar_cached(window, vp_h, total_h, self.scroll_y);
+    }
+
+    fn sync_scrollbar_cached(&mut self, window: &mut Window, vp: f32, content: f32, offset: f32) {
+        if (self.last_sb_state.0 - vp).abs() <= 0.25
+            && (self.last_sb_state.1 - content).abs() <= 0.25
+            && (self.last_sb_state.2 - offset).abs() <= 0.25
+        {
+            return;
+        }
+        self.last_sb_state = (vp, content, offset);
+        self.scrollbar.sync(window, vp, content, offset);
     }
 
     fn set_empty_visible(&mut self, window: &mut Window, visible: bool) {
@@ -793,17 +899,11 @@ fn deactivate_trade_slot(window: &mut Window, slot: &mut TradeRowSlot) {
     slot.active = false;
     slot.whale_shown = false;
     slot.last_y = f32::NAN;
+    slot.cache = None;
     window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 0.0);
     window.set_a11y_hidden(slot.row_node, true);
     window.set_motion_rect(slot.bar_node, [0.0; 4]);
     window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 0.0);
-}
-
-fn hash_trade_key(id: &str, ts_ms: i64) -> u64 {
-    let mut h = AHasher::default();
-    id.hash(&mut h);
-    ts_ms.hash(&mut h);
-    h.finish()
 }
 
 fn nearest_preset_index(presets: &[f64], val: f64) -> usize {
@@ -867,6 +967,7 @@ fn trades_row_layout(h: f32) -> LayoutStyle {
 fn time_col_layout() -> LayoutStyle {
     LayoutStyle::default()
         .width(px(58.0))
+        .height(px(15.0))
         .flex_shrink(0.0)
         .overflow_hidden()
 }
@@ -876,6 +977,7 @@ fn price_col_layout() -> LayoutStyle {
         .flex_grow(1.0)
         .flex_basis(px(0.0))
         .min_width(px(0.0))
+        .height(px(15.0))
         .overflow_hidden()
 }
 
@@ -884,6 +986,7 @@ fn size_col_layout() -> LayoutStyle {
         .flex_grow(1.0)
         .flex_basis(px(0.0))
         .min_width(px(0.0))
+        .height(px(15.0))
         .overflow_hidden()
 }
 
@@ -892,6 +995,7 @@ fn notional_col_layout() -> LayoutStyle {
         .flex_grow(1.0)
         .flex_basis(px(0.0))
         .min_width(px(0.0))
+        .height(px(15.0))
         .overflow_hidden()
 }
 

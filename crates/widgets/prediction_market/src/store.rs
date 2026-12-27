@@ -33,7 +33,7 @@ pub const MAX_VISIBLE_SERIES: usize = 6;
 pub const DEFAULT_TOP_SERIES: usize = 4;
 pub const MAX_BOOK_LEVELS_PER_SIDE: usize = 5_000;
 pub const DEFAULT_BOOK_WINDOW_ROWS: usize = 24;
-pub const TRADE_TAPE_CAPACITY: usize = 512;
+pub const TRADE_TAPE_CAPACITY: usize = 500;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScannerEntry {
@@ -422,11 +422,38 @@ fn end_time_sort_key(end_time_ms: Option<i64>, now_ms: i64) -> (u8, i64) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CandleF32 {
+    pub ts_ms: i64,
+    pub open: f32,
+    pub high: f32,
+    pub low: f32,
+    pub close: f32,
+    pub volume: f32,
+}
+
+impl CandleF32 {
+    fn from_candle(c: &PredictionCandle) -> Self {
+        Self {
+            ts_ms: c.timestamp.as_i64(),
+            open: c.open.to_f64().unwrap_or(f64::NAN) as f32,
+            high: c.high.to_f64().unwrap_or(f64::NAN) as f32,
+            low: c.low.to_f64().unwrap_or(f64::NAN) as f32,
+            close: c.close.to_f64().unwrap_or(f64::NAN) as f32,
+            volume: c.volume.to_f64().unwrap_or(0.0) as f32,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeriesBuffer {
     pub timestamps_ms: Vec<i64>,
     pub probs: Vec<f32>,
     pub candles: Vec<PredictionCandle>,
+    pub candles_f32: Vec<CandleF32>,
+    pub min_prob: f32,
+    pub max_prob: f32,
+    pub has_prob_bounds: bool,
     pub version: u64,
 }
 
@@ -467,6 +494,10 @@ impl SeriesBuffer {
         self.timestamps_ms.clear();
         self.probs.clear();
         self.candles.clear();
+        self.candles_f32.clear();
+        self.min_prob = f32::INFINITY;
+        self.max_prob = f32::NEG_INFINITY;
+        self.has_prob_bounds = false;
 
         let mut pts: Vec<(i64, f32)> = series
             .points
@@ -493,11 +524,36 @@ impl SeriesBuffer {
             self.timestamps_ms.push(ts);
             self.probs.push(prob);
         }
+        self.recompute_prob_bounds();
 
         self.candles.extend_from_slice(&series.candles);
         self.candles.sort_by_key(|c| c.timestamp.as_i64());
         self.candles.dedup_by_key(|c| c.timestamp.as_i64());
+        self.candles_f32.reserve(self.candles.len());
+        for c in &self.candles {
+            self.candles_f32.push(CandleF32::from_candle(c));
+        }
         self.version = self.version.wrapping_add(1);
+    }
+
+    fn recompute_prob_bounds(&mut self) {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &p in &self.probs {
+            if p.is_finite() {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+        }
+        if lo.is_finite() && hi.is_finite() {
+            self.min_prob = lo;
+            self.max_prob = hi;
+            self.has_prob_bounds = true;
+        } else {
+            self.min_prob = f32::INFINITY;
+            self.max_prob = f32::NEG_INFINITY;
+            self.has_prob_bounds = false;
+        }
     }
 
     pub fn upsert_point(&mut self, ts_ms: i64, prob: f32) -> bool {
@@ -509,6 +565,14 @@ impl SeriesBuffer {
             if ts_ms > last_ts {
                 self.timestamps_ms.push(ts_ms);
                 self.probs.push(clamped);
+                if self.has_prob_bounds {
+                    self.min_prob = self.min_prob.min(clamped);
+                    self.max_prob = self.max_prob.max(clamped);
+                } else {
+                    self.min_prob = clamped;
+                    self.max_prob = clamped;
+                    self.has_prob_bounds = true;
+                }
                 self.version = self.version.wrapping_add(1);
                 return true;
             }
@@ -517,7 +581,14 @@ impl SeriesBuffer {
                     if (*last_p - clamped).abs() <= f32::EPSILON {
                         return false;
                     }
+                    let old = *last_p;
                     *last_p = clamped;
+                    if self.has_prob_bounds && (old <= self.min_prob || old >= self.max_prob) {
+                        self.recompute_prob_bounds();
+                    } else if self.has_prob_bounds {
+                        self.min_prob = self.min_prob.min(clamped);
+                        self.max_prob = self.max_prob.max(clamped);
+                    }
                     self.version = self.version.wrapping_add(1);
                     return true;
                 }
@@ -528,13 +599,28 @@ impl SeriesBuffer {
                     if (self.probs[idx] - clamped).abs() <= f32::EPSILON {
                         return false;
                     }
+                    let old = self.probs[idx];
                     self.probs[idx] = clamped;
+                    if self.has_prob_bounds && (old <= self.min_prob || old >= self.max_prob) {
+                        self.recompute_prob_bounds();
+                    } else if self.has_prob_bounds {
+                        self.min_prob = self.min_prob.min(clamped);
+                        self.max_prob = self.max_prob.max(clamped);
+                    }
                     self.version = self.version.wrapping_add(1);
                     true
                 }
                 Err(idx) => {
                     self.timestamps_ms.insert(idx, ts_ms);
                     self.probs.insert(idx, clamped);
+                    if self.has_prob_bounds {
+                        self.min_prob = self.min_prob.min(clamped);
+                        self.max_prob = self.max_prob.max(clamped);
+                    } else {
+                        self.min_prob = clamped;
+                        self.max_prob = clamped;
+                        self.has_prob_bounds = true;
+                    }
                     self.version = self.version.wrapping_add(1);
                     true
                 }
@@ -542,6 +628,9 @@ impl SeriesBuffer {
         } else {
             self.timestamps_ms.push(ts_ms);
             self.probs.push(clamped);
+            self.min_prob = clamped;
+            self.max_prob = clamped;
+            self.has_prob_bounds = true;
             self.version = self.version.wrapping_add(1);
             true
         }
@@ -549,10 +638,12 @@ impl SeriesBuffer {
 
     pub fn upsert_candle(&mut self, candle: PredictionCandle) -> bool {
         let ts = candle.timestamp.as_i64();
+        let cf = CandleF32::from_candle(&candle);
         if let Some(last) = self.candles.last_mut() {
             let last_ts = last.timestamp.as_i64();
             if ts > last_ts {
                 self.candles.push(candle);
+                self.candles_f32.push(cf);
                 self.version = self.version.wrapping_add(1);
                 return true;
             }
@@ -561,6 +652,9 @@ impl SeriesBuffer {
                     return false;
                 }
                 *last = candle;
+                if let Some(lf) = self.candles_f32.last_mut() {
+                    *lf = cf;
+                }
                 self.version = self.version.wrapping_add(1);
                 return true;
             }
@@ -573,17 +667,24 @@ impl SeriesBuffer {
                         return false;
                     }
                     self.candles[idx] = candle;
+                    if idx < self.candles_f32.len() {
+                        self.candles_f32[idx] = cf;
+                    }
                     self.version = self.version.wrapping_add(1);
                     true
                 }
                 Err(idx) => {
                     self.candles.insert(idx, candle);
+                    if idx <= self.candles_f32.len() {
+                        self.candles_f32.insert(idx, cf);
+                    }
                     self.version = self.version.wrapping_add(1);
                     true
                 }
             }
         } else {
             self.candles.push(candle);
+            self.candles_f32.push(cf);
             self.version = self.version.wrapping_add(1);
             true
         }
@@ -968,10 +1069,12 @@ impl GroupedBookSnapshot {
 
 #[derive(Clone, Debug)]
 pub struct PredictionBookEngine {
-    asks: BTreeMap<Decimal, Decimal>,
-    bids: BTreeMap<Decimal, Decimal>,
+    asks: BTreeMap<Decimal, (Decimal, f64, f64)>,
+    bids: BTreeMap<Decimal, (Decimal, f64, f64)>,
     tick_size: Decimal,
+    tick_size_f64: Option<f64>,
     last_trade_price: Option<Decimal>,
+    last_trade_f64: Option<f64>,
     last_timestamp_ms: Option<i64>,
     version: u64,
     asks_pq: Vec<BookPriceQty>,
@@ -990,7 +1093,9 @@ impl PredictionBookEngine {
             asks: BTreeMap::new(),
             bids: BTreeMap::new(),
             tick_size: Decimal::new(1, 2),
+            tick_size_f64: Some(0.01),
             last_trade_price: None,
+            last_trade_f64: None,
             last_timestamp_ms: None,
             version: 0,
             asks_pq: Vec::new(),
@@ -1002,7 +1107,9 @@ impl PredictionBookEngine {
         self.asks.clear();
         self.bids.clear();
         self.tick_size = Decimal::new(1, 2);
+        self.tick_size_f64 = Some(0.01);
         self.last_trade_price = None;
+        self.last_trade_f64 = None;
         self.last_timestamp_ms = None;
         self.version = self.version.wrapping_add(1);
     }
@@ -1060,9 +1167,11 @@ impl PredictionBookEngine {
         trim_bids(&mut self.bids);
         if snapshot.tick_size > Decimal::ZERO {
             self.tick_size = snapshot.tick_size.normalize();
+            self.tick_size_f64 = self.tick_size.to_f64();
         }
         if snapshot.last_trade_price.is_some() {
             self.last_trade_price = snapshot.last_trade_price;
+            self.last_trade_f64 = snapshot.last_trade_price.and_then(|d| d.to_f64());
         }
         self.last_timestamp_ms = Some(ts);
         self.version = self.version.wrapping_add(1);
@@ -1099,10 +1208,12 @@ impl PredictionBookEngine {
             PredictionOrderBookUpdate::TickSize { tick_size, .. } => {
                 if *tick_size > Decimal::ZERO {
                     self.tick_size = tick_size.normalize();
+                    self.tick_size_f64 = self.tick_size.to_f64();
                 }
             }
             PredictionOrderBookUpdate::LastTrade { price, .. } => {
                 self.last_trade_price = Some(*price);
+                self.last_trade_f64 = price.to_f64();
             }
         }
         self.last_timestamp_ms = Some(ts);
@@ -1146,34 +1257,50 @@ impl PredictionBookEngine {
         out: &mut GroupedBookSnapshot,
     ) {
         let step = self.grouping_step(grouping_mult);
+        let unit_power10_step = step.mantissa() == 1 && step.is_sign_positive();
 
+        let mut ask_out = GroupedSideOutputs {
+            levels: &mut out.asks,
+            prices: &mut out.ask_prices,
+            cum_notional: &mut out.ask_cum_notional,
+            cum_qty: &mut out.ask_cum_qty,
+        };
         let ask_max = group_side_into(
-            self.asks.iter().map(|(&p, &q)| (p, q)),
+            self.asks.iter().map(|(&p, &(q, pf, qf))| (p, q, pf, qf)),
             step,
+            unit_power10_step,
             window_rows,
             true,
-            &mut out.asks,
-            &mut out.ask_prices,
-            &mut out.ask_cum_notional,
-            &mut out.ask_cum_qty,
+            &mut ask_out,
         );
+        let mut bid_out = GroupedSideOutputs {
+            levels: &mut out.bids,
+            prices: &mut out.bid_prices,
+            cum_notional: &mut out.bid_cum_notional,
+            cum_qty: &mut out.bid_cum_qty,
+        };
         let bid_max = group_side_into(
-            self.bids.iter().rev().map(|(&p, &q)| (p, q)),
+            self.bids
+                .iter()
+                .rev()
+                .map(|(&p, &(q, pf, qf))| (p, q, pf, qf)),
             step,
+            unit_power10_step,
             window_rows,
             false,
-            &mut out.bids,
-            &mut out.bid_prices,
-            &mut out.bid_cum_notional,
-            &mut out.bid_cum_qty,
+            &mut bid_out,
         );
 
-        let best_bid = self.best_bid();
-        let best_ask = self.best_ask();
-        let best_bid_f = best_bid.and_then(|d| d.to_f64());
-        let best_ask_f = best_ask.and_then(|d| d.to_f64());
-        let last_trade_f = self.last_trade_price.and_then(|d| d.to_f64());
-        let tick_f = self.tick_size.to_f64();
+        let (best_bid, best_bid_f) = match self.bids.iter().next_back() {
+            Some((&p, &(_, pf, _))) => (Some(p), pf.is_finite().then_some(pf)),
+            None => (None, None),
+        };
+        let (best_ask, best_ask_f) = match self.asks.iter().next() {
+            Some((&p, &(_, pf, _))) => (Some(p), pf.is_finite().then_some(pf)),
+            None => (None, None),
+        };
+        let last_trade_f = self.last_trade_f64;
+        let tick_f = self.tick_size_f64;
 
         let (mid, spread) = match (best_bid_f, best_ask_f) {
             (Some(b), Some(a)) if b.is_finite() && a.is_finite() && a >= b => {
@@ -1187,8 +1314,8 @@ impl PredictionBookEngine {
             self.asks_pq
                 .reserve(self.asks.len() - self.asks_pq.capacity());
         }
-        for (&p, &q) in &self.asks {
-            if let (Some(pf), Some(qf)) = (p.to_f64(), q.to_f64()) {
+        for &(_, pf, qf) in self.asks.values() {
+            if pf.is_finite() && qf.is_finite() {
                 self.asks_pq.push(BookPriceQty { price: pf, qty: qf });
             }
         }
@@ -1198,8 +1325,8 @@ impl PredictionBookEngine {
             self.bids_pq
                 .reserve(self.bids.len() - self.bids_pq.capacity());
         }
-        for (&p, &q) in self.bids.iter().rev() {
-            if let (Some(pf), Some(qf)) = (p.to_f64(), q.to_f64()) {
+        for &(_, pf, qf) in self.bids.values().rev() {
+            if pf.is_finite() && qf.is_finite() {
                 self.bids_pq.push(BookPriceQty { price: pf, qty: qf });
             }
         }
@@ -1238,153 +1365,163 @@ impl PredictionBookEngine {
     }
 }
 
-fn apply_levels(side: &mut BTreeMap<Decimal, Decimal>, levels: &[OrderBookLevel]) {
+fn apply_levels(side: &mut BTreeMap<Decimal, (Decimal, f64, f64)>, levels: &[OrderBookLevel]) {
     for level in levels {
         if level.quantity <= Decimal::ZERO {
             side.remove(&level.price);
         } else {
-            side.insert(level.price, level.quantity);
+            let pf = level.price.to_f64().unwrap_or(f64::NAN);
+            let qf = level.quantity.to_f64().unwrap_or(f64::NAN);
+            side.insert(level.price, (level.quantity, pf, qf));
         }
     }
 }
 
-fn trim_asks(asks: &mut BTreeMap<Decimal, Decimal>) {
+fn trim_asks(asks: &mut BTreeMap<Decimal, (Decimal, f64, f64)>) {
     while asks.len() > MAX_BOOK_LEVELS_PER_SIDE {
         asks.pop_last();
     }
 }
 
-fn trim_bids(bids: &mut BTreeMap<Decimal, Decimal>) {
+fn trim_bids(bids: &mut BTreeMap<Decimal, (Decimal, f64, f64)>) {
     while bids.len() > MAX_BOOK_LEVELS_PER_SIDE {
         bids.pop_first();
     }
 }
 
+struct GroupedSideOutputs<'a> {
+    levels: &'a mut Vec<GroupedBookLevel>,
+    prices: &'a mut Vec<f64>,
+    cum_notional: &'a mut Vec<f64>,
+    cum_qty: &'a mut Vec<f64>,
+}
+
+impl GroupedSideOutputs<'_> {
+    fn clear_and_reserve(&mut self, window_rows: usize) {
+        self.levels.clear();
+        self.prices.clear();
+        self.cum_notional.clear();
+        self.cum_qty.clear();
+        if self.levels.capacity() < window_rows {
+            self.levels.reserve(window_rows - self.levels.capacity());
+        }
+        if self.prices.capacity() < window_rows {
+            self.prices.reserve(window_rows - self.prices.capacity());
+        }
+        if self.cum_notional.capacity() < window_rows {
+            self.cum_notional
+                .reserve(window_rows - self.cum_notional.capacity());
+        }
+        if self.cum_qty.capacity() < window_rows {
+            self.cum_qty.reserve(window_rows - self.cum_qty.capacity());
+        }
+    }
+
+    fn push(&mut self, level: GroupedBookLevel) {
+        self.prices.push(level.price_f64);
+        self.cum_notional.push(level.cum_notional_f64);
+        self.cum_qty.push(level.cum_qty_f64);
+        self.levels.push(level);
+    }
+}
+
 fn group_side_into(
-    iter: impl Iterator<Item = (Decimal, Decimal)>,
+    iter: impl Iterator<Item = (Decimal, Decimal, f64, f64)>,
     step: Decimal,
+    unit_power10_step: bool,
     window_rows: usize,
     ceil: bool,
-    out: &mut Vec<GroupedBookLevel>,
-    out_prices: &mut Vec<f64>,
-    out_cum_notional: &mut Vec<f64>,
-    out_cum_qty: &mut Vec<f64>,
+    out: &mut GroupedSideOutputs<'_>,
 ) -> f64 {
-    out.clear();
-    out_prices.clear();
-    out_cum_notional.clear();
-    out_cum_qty.clear();
-
+    out.clear_and_reserve(window_rows);
     if window_rows == 0 {
         return 0.0;
     }
-    if out.capacity() < window_rows {
-        out.reserve(window_rows - out.capacity());
-    }
-    if out_prices.capacity() < window_rows {
-        out_prices.reserve(window_rows - out_prices.capacity());
-    }
-    if out_cum_notional.capacity() < window_rows {
-        out_cum_notional.reserve(window_rows - out_cum_notional.capacity());
-    }
-    if out_cum_qty.capacity() < window_rows {
-        out_cum_qty.reserve(window_rows - out_cum_qty.capacity());
-    }
 
-    let mut cur: Option<(Decimal, Decimal)> = None;
+    let step_scale = step.scale();
+    let mut cur: Option<(Decimal, f64, Decimal, f64)> = None;
     let mut cum_qty = Decimal::ZERO;
     let mut cum_notional = Decimal::ZERO;
+    let mut cum_qty_f = 0.0f64;
+    let mut cum_notional_f = 0.0f64;
 
-    for (price, qty) in iter {
-        let bucket = if ceil {
-            decimal_ceil_to_tick(price, step).unwrap_or(price)
+    for (price, qty, price_f, qty_f) in iter {
+        let (bucket, bucket_f) = if unit_power10_step && price.scale() <= step_scale {
+            (price, price_f)
         } else {
-            decimal_floor_to_tick(price, step).unwrap_or(price)
+            let b = if ceil {
+                decimal_ceil_to_tick(price, step).unwrap_or(price)
+            } else {
+                decimal_floor_to_tick(price, step).unwrap_or(price)
+            };
+            let bf = if b == price {
+                price_f
+            } else {
+                b.to_f64().unwrap_or(0.0)
+            };
+            (b, bf)
         };
         match cur {
-            Some((bp, ref mut bq)) if bp == bucket => {
+            Some((bp, _, ref mut bq, ref mut bqf)) if bp == bucket => {
                 *bq = bq.saturating_add(qty);
+                *bqf += qty_f;
             }
-            Some((bp, bq)) => {
+            Some((bp, bpf, bq, bqf)) => {
                 cum_qty = cum_qty.saturating_add(bq);
                 cum_notional = cum_notional.saturating_add(bp.saturating_mul(bq));
-                push_grouped_level(
-                    bp,
-                    bq,
+                cum_qty_f += bqf;
+                cum_notional_f += bpf * bqf;
+                out.push(GroupedBookLevel {
+                    price: bp,
+                    price_f64: bpf,
+                    qty: bq,
+                    qty_f64: bqf,
                     cum_qty,
+                    cum_qty_f64: cum_qty_f,
                     cum_notional,
-                    out,
-                    out_prices,
-                    out_cum_notional,
-                    out_cum_qty,
-                );
-                if out.len() >= window_rows {
+                    cum_notional_f64: cum_notional_f,
+                    depth_ratio: 0.0,
+                });
+                if out.levels.len() >= window_rows {
                     cur = None;
                     break;
                 }
-                cur = Some((bucket, qty));
+                cur = Some((bucket, bucket_f, qty, qty_f));
             }
             None => {
-                cur = Some((bucket, qty));
+                cur = Some((bucket, bucket_f, qty, qty_f));
             }
         }
     }
 
-    if let Some((bp, bq)) = cur
-        && out.len() < window_rows
+    if let Some((bp, bpf, bq, bqf)) = cur
+        && out.levels.len() < window_rows
     {
         cum_qty = cum_qty.saturating_add(bq);
         cum_notional = cum_notional.saturating_add(bp.saturating_mul(bq));
-        push_grouped_level(
-            bp,
-            bq,
+        cum_qty_f += bqf;
+        cum_notional_f += bpf * bqf;
+        out.push(GroupedBookLevel {
+            price: bp,
+            price_f64: bpf,
+            qty: bq,
+            qty_f64: bqf,
             cum_qty,
+            cum_qty_f64: cum_qty_f,
             cum_notional,
-            out,
-            out_prices,
-            out_cum_notional,
-            out_cum_qty,
-        );
+            cum_notional_f64: cum_notional_f,
+            depth_ratio: 0.0,
+        });
     }
 
-    let max_notional = cum_notional.to_f64().unwrap_or(0.0);
+    let max_notional = cum_notional_f;
     if max_notional.is_finite() && max_notional > 0.0 {
         let inv = 1.0 / max_notional;
-        for lvl in out.iter_mut() {
+        for lvl in out.levels.iter_mut() {
             lvl.depth_ratio = clamp_f64(lvl.cum_notional_f64 * inv, 0.0, 1.0) as f32;
         }
     }
     max_notional
-}
-
-fn push_grouped_level(
-    price: Decimal,
-    qty: Decimal,
-    cum_qty: Decimal,
-    cum_notional: Decimal,
-    out: &mut Vec<GroupedBookLevel>,
-    out_prices: &mut Vec<f64>,
-    out_cum_notional: &mut Vec<f64>,
-    out_cum_qty: &mut Vec<f64>,
-) {
-    let price_f64 = price.to_f64().unwrap_or(0.0);
-    let qty_f64 = qty.to_f64().unwrap_or(0.0);
-    let cum_qty_f64 = cum_qty.to_f64().unwrap_or(0.0);
-    let cum_notional_f64 = cum_notional.to_f64().unwrap_or(0.0);
-    out.push(GroupedBookLevel {
-        price,
-        price_f64,
-        qty,
-        qty_f64,
-        cum_qty,
-        cum_qty_f64,
-        cum_notional,
-        cum_notional_f64,
-        depth_ratio: 0.0,
-    });
-    out_prices.push(price_f64);
-    out_cum_notional.push(cum_notional_f64);
-    out_cum_qty.push(cum_qty_f64);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1451,16 +1588,17 @@ impl TradeTapeRing {
             f64::INFINITY
         };
 
-        let mut order: Vec<usize> = (0..trades.len()).collect();
-        if order.len() > 1 {
-            order.sort_by_key(|&i| trades[i].timestamp.as_i64());
+        let already_sorted = trades.windows(2).all(|w| w[0].timestamp <= w[1].timestamp);
+        let mut sorted_order: Vec<usize> = Vec::new();
+        if !already_sorted {
+            sorted_order.extend(0..trades.len());
+            sorted_order.sort_by_key(|&i| trades[i].timestamp.as_i64());
         }
 
         let mut outcome = IngestTradesOutcome::default();
-        for idx in order {
-            let trade = &trades[idx];
+        let mut ingest_one = |trade: &PredictionTrade| {
             if !self.seen_ids.insert(trade.trade_id.clone()) {
-                continue;
+                return;
             }
             let price = trade.price.to_f64().unwrap_or(0.0);
             let size = trade.size.to_f64().unwrap_or(0.0);
@@ -1471,7 +1609,7 @@ impl TradeTapeRing {
                 .unwrap_or_else(|| (price * size).max(0.0));
             if !(price.is_finite() && size.is_finite() && notional.is_finite()) {
                 self.seen_ids.remove(&trade.trade_id);
-                continue;
+                return;
             }
 
             if self.rows.len() >= TRADE_TAPE_CAPACITY
@@ -1506,6 +1644,16 @@ impl TradeTapeRing {
                 timestamp_ms: trade.timestamp.as_i64(),
             });
             outcome.added_count += 1;
+        };
+
+        if already_sorted {
+            for trade in trades {
+                ingest_one(trade);
+            }
+        } else {
+            for &idx in &sorted_order {
+                ingest_one(&trades[idx]);
+            }
         }
 
         if outcome.added_count > 0 {
@@ -1572,8 +1720,20 @@ impl TradeTapeRing {
     }
 
     fn rebuild_filtered_indices(&mut self) {
-        self.filtered_indices.clear();
         let min_n = self.filter_min_notional;
+        if min_n <= 0.0 {
+            let n = self.rows.len();
+            if self.filtered_indices.len() == n
+                && self.filtered_indices.last().copied() == n.checked_sub(1)
+                && (n == 0 || self.filtered_indices[0] == 0)
+            {
+                return;
+            }
+            self.filtered_indices.clear();
+            self.filtered_indices.extend(0..n);
+            return;
+        }
+        self.filtered_indices.clear();
         for (idx, row) in self.rows.iter().enumerate() {
             if row.notional >= min_n {
                 self.filtered_indices.push(idx);

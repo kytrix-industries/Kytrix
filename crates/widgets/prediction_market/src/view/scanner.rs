@@ -51,7 +51,7 @@ use crate::{
     },
 };
 
-const SCANNER_POOL_CAP: usize = 36;
+const SCANNER_POOL_CAP: usize = 26;
 const SCANNER_ROW_H_PX: f32 = 34.0;
 const SCANNER_HEADER_H_PX: f32 = 24.0;
 const DOUBLE_CLICK_S: f64 = 0.35;
@@ -127,11 +127,13 @@ pub struct ScannerView {
     hdr_spread: FixedBoxText,
     hdr_apy: FixedBoxText,
     list_slot: NodeId,
+    rows_layer: NodeId,
     empty_slot: NodeId,
     last_empty: ScannerEmptyKind,
     slots: Vec<ScannerRowSlot>,
     pool: KeyedSlotPool<u64>,
     scrollbar: OverlayScrollbarHandle,
+    last_sb_state: (f32, f32, f32),
     scroll_y: f32,
     row_h_cell: Rc<Cell<f32>>,
     is_linked_follow: Rc<Cell<bool>>,
@@ -317,18 +319,63 @@ impl ScannerView {
         });
 
         let is_linked_follow = Rc::new(Cell::new(false));
+
+        Self {
+            root,
+            cta_banner_slot,
+            last_banner_sig: None,
+            hdr_event: FixedBoxText::new(he, ev_lbl, &h_start),
+            hdr_prob: FixedBoxText::new(hp, pr_lbl, &h_end),
+            hdr_change: FixedBoxText::new(hc, ch_lbl, &h_end),
+            hdr_vol: FixedBoxText::new(hv, vo_lbl, &h_end),
+            hdr_ends: FixedBoxText::new(hen, en_lbl, &h_end),
+            hdr_liq: FixedBoxText::new(hl, lq_lbl, &h_end),
+            hdr_spread: FixedBoxText::new(hs, sp_lbl, &h_end),
+            hdr_apy: FixedBoxText::new(ha, ap_lbl, &h_end),
+            list_slot,
+            rows_layer,
+            empty_slot,
+            last_empty: ScannerEmptyKind::None,
+            slots: Vec::with_capacity(SCANNER_POOL_CAP),
+            pool: KeyedSlotPool::with_capacity(0),
+            scrollbar,
+            last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
+            scroll_y: 0.0,
+            row_h_cell,
+            is_linked_follow,
+            last_cols: ScannerColumns {
+                show_change: true,
+                show_vol: true,
+                show_ends: true,
+                show_liq: true,
+                show_spread: true,
+                show_apy: true,
+            },
+            last_rect: LogicalRect::ZERO,
+            actions,
+            dispatcher,
+        }
+    }
+
+    fn ensure_slots(&mut self, ui: &mut UiContext<'_>, needed: usize) {
+        let target = needed.min(SCANNER_POOL_CAP);
+        if self.slots.len() >= target {
+            return;
+        }
+        let theme = ui.theme.clone();
+        let p = theme.palette;
+        let cols = self.last_cols;
         let title_ts = title_ts(&theme);
         let prob_ts = num_ts(&theme, p.text_primary, true);
         let muted_ts = num_ts(&theme, p.text_secondary, false);
 
-        let mut slots = Vec::with_capacity(SCANNER_POOL_CAP);
-        for _ in 0..SCANNER_POOL_CAP {
+        while self.slots.len() < target {
             let bound_event: Rc<RefCell<Option<(PredictionEventRef, SmolStr)>>> =
                 Rc::new(RefCell::new(None));
             let last_click_s = Rc::new(Cell::new(-10.0f64));
 
             let row_node = ui.mount_surface(
-                rows_layer,
+                self.rows_layer,
                 SurfaceRole::FlatRow,
                 scanner_row_layout(SCANNER_ROW_H_PX),
             );
@@ -357,9 +404,9 @@ impl ScannerView {
 
             let be = Rc::clone(&bound_event);
             let lc = Rc::clone(&last_click_s);
-            let linked = Rc::clone(&is_linked_follow);
-            let a_row = Rc::clone(&actions);
-            let d_row = dispatcher.clone();
+            let linked = Rc::clone(&self.is_linked_follow);
+            let a_row = Rc::clone(&self.actions);
+            let d_row = self.dispatcher.clone();
             ui.window
                 .on_event(row_node, EventPhase::Target, move |ev, win| {
                     match ev.event {
@@ -459,43 +506,43 @@ impl ScannerView {
                 row_node,
                 SmolStr::new_static(""),
                 muted_ts.clone(),
-                change_col_layout(true),
+                change_col_layout(cols.show_change),
             );
             let vn = ui.mount_text_styled(
                 row_node,
                 SmolStr::new_static(""),
                 muted_ts.clone(),
-                vol_col_layout(true),
+                vol_col_layout(cols.show_vol),
             );
             let en = ui.mount_text_styled(
                 row_node,
                 SmolStr::new_static(""),
                 muted_ts.clone(),
-                ends_col_layout(true),
+                ends_col_layout(cols.show_ends),
             );
             let ln = ui.mount_text_styled(
                 row_node,
                 SmolStr::new_static(""),
                 muted_ts.clone(),
-                liq_col_layout(true),
+                liq_col_layout(cols.show_liq),
             );
             let sn = ui.mount_text_styled(
                 row_node,
                 SmolStr::new_static(""),
                 muted_ts.clone(),
-                spread_col_layout(true),
+                spread_col_layout(cols.show_spread),
             );
             let an = ui.mount_text_styled(
                 row_node,
                 SmolStr::new_static(""),
                 muted_ts.clone(),
-                apy_col_layout(true),
+                apy_col_layout(cols.show_apy),
             );
             for cell_n in [pn, cn, vn, en, ln, sn, an] {
                 ui.window.set_pointer_transparent(cell_n, true);
             }
 
-            slots.push(ScannerRowSlot {
+            self.slots.push(ScannerRowSlot {
                 row_node,
                 event_cell,
                 venue_icon,
@@ -515,40 +562,7 @@ impl ScannerView {
                 last_y: f32::NAN,
             });
         }
-
-        Self {
-            root,
-            cta_banner_slot,
-            last_banner_sig: None,
-            hdr_event: FixedBoxText::new(he, ev_lbl, &h_start),
-            hdr_prob: FixedBoxText::new(hp, pr_lbl, &h_end),
-            hdr_change: FixedBoxText::new(hc, ch_lbl, &h_end),
-            hdr_vol: FixedBoxText::new(hv, vo_lbl, &h_end),
-            hdr_ends: FixedBoxText::new(hen, en_lbl, &h_end),
-            hdr_liq: FixedBoxText::new(hl, lq_lbl, &h_end),
-            hdr_spread: FixedBoxText::new(hs, sp_lbl, &h_end),
-            hdr_apy: FixedBoxText::new(ha, ap_lbl, &h_end),
-            list_slot,
-            empty_slot,
-            last_empty: ScannerEmptyKind::None,
-            slots,
-            pool: KeyedSlotPool::with_capacity(SCANNER_POOL_CAP),
-            scrollbar,
-            scroll_y: 0.0,
-            row_h_cell,
-            is_linked_follow,
-            last_cols: ScannerColumns {
-                show_change: true,
-                show_vol: true,
-                show_ends: true,
-                show_liq: true,
-                show_spread: true,
-                show_apy: true,
-            },
-            last_rect: LogicalRect::ZERO,
-            actions,
-            dispatcher,
-        }
+        self.pool.ensure_capacity(self.slots.len());
     }
 
     pub const fn root(&self) -> NodeId {
@@ -754,7 +768,7 @@ impl ScannerView {
             for s in &mut self.slots {
                 deactivate_scanner_slot(ui.window, s);
             }
-            self.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
+            self.sync_scrollbar_cached(ui.window, 0.0, 0.0, 0.0);
             let any_loading = PREDICTION_VENUES.iter().any(|&v| {
                 filter.matches_venue(v)
                     && (matches!(scanner.venue_status(v), VenueScannerStatus::Loading)
@@ -791,6 +805,7 @@ impl ScannerView {
             16.min(SCANNER_POOL_CAP)
         };
         let end_idx = (first_idx + vis_count).min(total_rows);
+        self.ensure_slots(ui, total_rows.min(vis_count).min(SCANNER_POOL_CAP));
 
         self.pool.reconcile((first_idx..end_idx).filter_map(|ri| {
             scanner
@@ -954,7 +969,18 @@ impl ScannerView {
             );
         }
 
-        self.scrollbar.sync(ui.window, vp_h, total_h, self.scroll_y);
+        self.sync_scrollbar_cached(ui.window, vp_h, total_h, self.scroll_y);
+    }
+
+    fn sync_scrollbar_cached(&mut self, window: &mut Window, vp: f32, content: f32, offset: f32) {
+        if (self.last_sb_state.0 - vp).abs() <= 0.25
+            && (self.last_sb_state.1 - content).abs() <= 0.25
+            && (self.last_sb_state.2 - offset).abs() <= 0.25
+        {
+            return;
+        }
+        self.last_sb_state = (vp, content, offset);
+        self.scrollbar.sync(window, vp, content, offset);
     }
 
     fn sync_venue_cta_banner(

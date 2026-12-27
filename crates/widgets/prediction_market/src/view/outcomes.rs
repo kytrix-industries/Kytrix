@@ -42,7 +42,7 @@ use crate::{
     },
 };
 
-const OUTCOMES_POOL_CAPACITY: usize = 32;
+const OUTCOMES_POOL_CAPACITY: usize = 24;
 const OUTCOMES_ROW_H_PX: f32 = 30.0;
 const OUTCOMES_HEADER_H_PX: f32 = 24.0;
 const PROB_BAR_OPACITY: f32 = 0.16;
@@ -111,16 +111,21 @@ pub struct OutcomesView {
     hdr_vol: FixedBoxText,
     hdr_spread: FixedBoxText,
     list_slot: NodeId,
+    bars_layer: NodeId,
+    rows_layer: NodeId,
     empty_slot: NodeId,
     empty_visible: bool,
     slots: Vec<OutcomeSlot>,
     pool: KeyedSlotPool<u32>,
     scrollbar: OverlayScrollbarHandle,
+    last_sb_state: (f32, f32, f32),
     scroll_y: f32,
     row_h_cell: Rc<Cell<f32>>,
     last_cols: OutcomeColumns,
     last_rect: LogicalRect,
     rows_scratch: Vec<OutcomeRowData>,
+    actions: ActionSink,
+    dispatcher: Dispatcher,
 }
 
 impl OutcomesView {
@@ -297,6 +302,44 @@ impl OutcomesView {
             push_action(&a_sb, &d_sb, ViewAction::OutcomesSetScroll(next_off));
         });
 
+        Self {
+            root,
+            hdr_name: FixedBoxText::new(hdr_name_n, name_lbl, &hdr_start),
+            hdr_prob: FixedBoxText::new(hdr_prob_n, prob_lbl, &hdr_end),
+            hdr_change: FixedBoxText::new(hdr_chg_n, chg_lbl, &hdr_end),
+            hdr_vol: FixedBoxText::new(hdr_vol_n, vol_lbl, &hdr_end),
+            hdr_spread: FixedBoxText::new(hdr_spr_n, spr_lbl, &hdr_end),
+            list_slot,
+            bars_layer,
+            rows_layer,
+            empty_slot,
+            empty_visible: true,
+            slots: Vec::with_capacity(OUTCOMES_POOL_CAPACITY),
+            pool: KeyedSlotPool::with_capacity(0),
+            scrollbar,
+            last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
+            scroll_y: 0.0,
+            row_h_cell,
+            last_cols: OutcomeColumns {
+                show_change: true,
+                show_vol: true,
+                show_spread_apy: true,
+            },
+            last_rect: LogicalRect::ZERO,
+            rows_scratch: Vec::with_capacity(32),
+            actions,
+            dispatcher,
+        }
+    }
+
+    fn ensure_slots(&mut self, ui: &mut UiContext<'_>, lang: &LanguageState, needed: usize) {
+        let target = needed.min(OUTCOMES_POOL_CAPACITY);
+        if self.slots.len() >= target {
+            return;
+        }
+        let theme = ui.theme.clone();
+        let p = theme.palette;
+        let cols = self.last_cols;
         let name_ts = outcome_name_ts(&theme);
         let prob_ts = outcome_num_ts(&theme, p.text_primary, true);
         let chg_ts = outcome_num_ts(&theme, p.text_secondary, false);
@@ -306,13 +349,12 @@ impl OutcomesView {
             VisualStyle::default().with_background(p.accent.with_opacity(PROB_BAR_OPACITY));
         let drill_tip = lang.text("widget.prediction_market.outcomes_drilldown");
 
-        let mut slots = Vec::with_capacity(OUTCOMES_POOL_CAPACITY);
-        for _ in 0..OUTCOMES_POOL_CAPACITY {
+        while self.slots.len() < target {
             let bound_market_id = Rc::new(RefCell::new(SmolStr::new_static("")));
             let last_click_s = Rc::new(Cell::new(-10.0f64));
 
             let bar_node = ui.mount_box(
-                bars_layer,
+                self.bars_layer,
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
@@ -326,7 +368,7 @@ impl OutcomesView {
                 .set_motion_scalar(bar_node, PropertyKind::Opacity, 0.0);
 
             let row_node = ui.mount_surface(
-                rows_layer,
+                self.rows_layer,
                 SurfaceRole::FlatRow,
                 outcomes_row_layout(OUTCOMES_ROW_H_PX),
             );
@@ -355,8 +397,8 @@ impl OutcomesView {
 
             let bid_row = Rc::clone(&bound_market_id);
             let lc_row = Rc::clone(&last_click_s);
-            let a_row = Rc::clone(&actions);
-            let d_row = dispatcher.clone();
+            let a_row = Rc::clone(&self.actions);
+            let d_row = self.dispatcher.clone();
             ui.window
                 .on_event(row_node, EventPhase::Target, move |ev, win| {
                     if let RoutedEvent::PointerDown {
@@ -386,8 +428,8 @@ impl OutcomesView {
 
             let pin_cell = ui.mount_box(row_node, pin_col_layout(), VisualStyle::default());
             let bid_cb = Rc::clone(&bound_market_id);
-            let a_cb = Rc::clone(&actions);
-            let d_cb = dispatcher.clone();
+            let a_cb = Rc::clone(&self.actions);
+            let d_cb = self.dispatcher.clone();
             let checkbox = Checkbox::new("", CheckState::Unchecked)
                 .size(ControlSize::Xs)
                 .mount_with(ui, pin_cell, move || {
@@ -437,28 +479,28 @@ impl OutcomesView {
                 row_node,
                 SmolStr::new_static(""),
                 chg_ts.clone(),
-                change_col_layout(true),
+                change_col_layout(cols.show_change),
             );
             ui.window.set_pointer_transparent(chg_n, true);
             let vol_n = ui.mount_text_styled(
                 row_node,
                 SmolStr::new_static(""),
                 vol_ts.clone(),
-                vol_col_layout(true),
+                vol_col_layout(cols.show_vol),
             );
             ui.window.set_pointer_transparent(vol_n, true);
             let spr_n = ui.mount_text_styled(
                 row_node,
                 SmolStr::new_static(""),
                 spr_ts.clone(),
-                spread_col_layout(true),
+                spread_col_layout(cols.show_spread_apy),
             );
             ui.window.set_pointer_transparent(spr_n, true);
 
             let drill_cell = ui.mount_box(row_node, drill_col_layout(), VisualStyle::default());
             let bid_dr = Rc::clone(&bound_market_id);
-            let a_dr = Rc::clone(&actions);
-            let d_dr = dispatcher.clone();
+            let a_dr = Rc::clone(&self.actions);
+            let d_dr = self.dispatcher.clone();
             let drill_btn = Button::icon(IconName::ChevronRight, drill_tip.clone())
                 .tone(ButtonTone::Ghost)
                 .size(ControlSize::Xs)
@@ -470,7 +512,7 @@ impl OutcomesView {
                     }
                 });
 
-            slots.push(OutcomeSlot {
+            self.slots.push(OutcomeSlot {
                 bar_node,
                 row_node,
                 checkbox,
@@ -491,30 +533,7 @@ impl OutcomesView {
                 last_focused: false,
             });
         }
-
-        Self {
-            root,
-            hdr_name: FixedBoxText::new(hdr_name_n, name_lbl, &hdr_start),
-            hdr_prob: FixedBoxText::new(hdr_prob_n, prob_lbl, &hdr_end),
-            hdr_change: FixedBoxText::new(hdr_chg_n, chg_lbl, &hdr_end),
-            hdr_vol: FixedBoxText::new(hdr_vol_n, vol_lbl, &hdr_end),
-            hdr_spread: FixedBoxText::new(hdr_spr_n, spr_lbl, &hdr_end),
-            list_slot,
-            empty_slot,
-            empty_visible: true,
-            slots,
-            pool: KeyedSlotPool::with_capacity(OUTCOMES_POOL_CAPACITY),
-            scrollbar,
-            scroll_y: 0.0,
-            row_h_cell,
-            last_cols: OutcomeColumns {
-                show_change: true,
-                show_vol: true,
-                show_spread_apy: true,
-            },
-            last_rect: LogicalRect::ZERO,
-            rows_scratch: Vec::with_capacity(32),
-        }
+        self.pool.ensure_capacity(self.slots.len());
     }
 
     pub const fn root(&self) -> NodeId {
@@ -650,8 +669,7 @@ impl OutcomesView {
 
     pub fn sync(
         &mut self,
-        window: &mut Window,
-        theme: &Theme,
+        ui: &mut UiContext<'_>,
         lang: &LanguageState,
         detail: Option<&PredictionEventDetail>,
         series: &SeriesStore,
@@ -659,7 +677,7 @@ impl OutcomesView {
         translations: &TranslationCache,
         now_ms: i64,
     ) {
-        let slot_rect = window.node_screen_rect(self.list_slot);
+        let slot_rect = ui.window.node_screen_rect(self.list_slot);
         self.last_rect = slot_rect;
         let cols = OutcomeColumns::from_width(if slot_rect.size.width.0 > 1.0 {
             slot_rect.size.width.0
@@ -668,11 +686,11 @@ impl OutcomesView {
         });
         if cols != self.last_cols {
             self.last_cols = cols;
-            self.apply_column_visibility(window, cols);
+            self.apply_column_visibility(ui.window, cols);
         }
 
         let Some(detail) = detail else {
-            self.clear_rows(window);
+            self.clear_rows(ui.window);
             return;
         };
 
@@ -680,18 +698,29 @@ impl OutcomesView {
         let active_group = config.active_group.as_deref();
         let locale = lang.current();
 
-        let mut raw_probs: Vec<f64> = Vec::with_capacity(detail.markets.len());
-        for m in &detail.markets {
-            if let Some(grp) = active_group
-                && m.group_key.as_str() != grp
-            {
-                continue;
+        let (raw_probs, is_binary) = if detail.markets.len() == 1 && active_group.is_none() {
+            let m = &detail.markets[0];
+            let lp: Vec<f64> = m
+                .legs
+                .iter()
+                .filter_map(|l| l.probability.and_then(|d| d.to_f64()))
+                .filter(|p| p.is_finite())
+                .collect();
+            (lp, m.legs.len() == 2)
+        } else {
+            let mut mp: Vec<f64> = Vec::with_capacity(detail.markets.len());
+            for m in &detail.markets {
+                if let Some(grp) = active_group
+                    && m.group_key.as_str() != grp
+                {
+                    continue;
+                }
+                if let Some(p) = market_primary_prob(m) {
+                    mp.push(p);
+                }
             }
-            if let Some(p) = market_primary_prob(m) {
-                raw_probs.push(p);
-            }
-        }
-        let is_binary = detail.markets.len() == 1 && detail.markets[0].legs.len() == 2;
+            (mp, false)
+        };
         let overround = compute_overround(detail.mutually_exclusive, &raw_probs, is_binary);
         let vig_inv = if config.vig_normalized {
             overround
@@ -788,12 +817,12 @@ impl OutcomesView {
 
         let total_rows = self.rows_scratch.len();
         if total_rows == 0 {
-            self.clear_rows(window);
+            self.clear_rows(ui.window);
             return;
         }
-        self.set_empty_visible(window, false);
+        self.set_empty_visible(ui.window, false);
 
-        let eff_h = effective_row_height(OUTCOMES_ROW_H_PX, window.scale().value());
+        let eff_h = effective_row_height(OUTCOMES_ROW_H_PX, ui.window.scale().value());
         self.row_h_cell.set(eff_h);
         let vp_h = slot_rect.size.height.0.max(0.0);
         let total_h = total_rows as f32 * eff_h;
@@ -807,6 +836,11 @@ impl OutcomesView {
             16.min(OUTCOMES_POOL_CAPACITY)
         };
         let end_idx = (first_idx + vis_count).min(total_rows);
+        let needed_slots = total_rows.min(vis_count).min(OUTCOMES_POOL_CAPACITY);
+        self.ensure_slots(ui, lang, needed_slots);
+
+        let theme = ui.theme.clone();
+        let window = &mut *ui.window;
 
         self.pool.reconcile(
             self.rows_scratch[first_idx..end_idx]
@@ -820,10 +854,10 @@ impl OutcomesView {
 
         let p = theme.palette;
         let has_rect = slot_rect.size.width.0 > 1.0 && slot_rect.size.height.0 > 1.0;
-        let name_ts = outcome_name_ts(theme);
-        let prob_ts = outcome_num_ts(theme, p.text_primary, true);
-        let vol_ts = outcome_num_ts(theme, p.text_muted, false);
-        let spr_ts = outcome_num_ts(theme, p.text_muted, false);
+        let name_ts = outcome_name_ts(&theme);
+        let prob_ts = outcome_num_ts(&theme, p.text_primary, true);
+        let vol_ts = outcome_num_ts(&theme, p.text_muted, false);
+        let spr_ts = outcome_num_ts(&theme, p.text_muted, false);
 
         let bindings_len = self.pool.bindings().len();
         for bi in 0..bindings_len {
@@ -873,7 +907,7 @@ impl OutcomesView {
                 } else {
                     CheckState::Unchecked
                 },
-                theme,
+                &theme,
             );
 
             let dot_col = match row.color_slot {
@@ -893,7 +927,7 @@ impl OutcomesView {
             let status_info = outcome_status_badge(row.status, row.oracle_status, lang);
             match status_info {
                 Some((txt, tone)) => {
-                    slot.status_badge.set_content(window, txt, tone, theme);
+                    slot.status_badge.set_content(window, txt, tone, &theme);
                     if !slot.status_shown {
                         slot.status_shown = true;
                         let _ = window.set_layout_style(
@@ -928,7 +962,7 @@ impl OutcomesView {
                 None => (SmolStr::new_static("--"), p.text_dim),
             };
             slot.change_text
-                .sync_styled(window, chg_txt, outcome_num_ts(theme, chg_col, false));
+                .sync_styled(window, chg_txt, outcome_num_ts(&theme, chg_col, false));
             slot.vol_text.sync_styled(
                 window,
                 row.volume
@@ -966,7 +1000,18 @@ impl OutcomesView {
             }
         }
 
-        self.scrollbar.sync(window, vp_h, total_h, self.scroll_y);
+        self.sync_scrollbar_cached(window, vp_h, total_h, self.scroll_y);
+    }
+
+    fn sync_scrollbar_cached(&mut self, window: &mut Window, vp: f32, content: f32, offset: f32) {
+        if (self.last_sb_state.0 - vp).abs() <= 0.25
+            && (self.last_sb_state.1 - content).abs() <= 0.25
+            && (self.last_sb_state.2 - offset).abs() <= 0.25
+        {
+            return;
+        }
+        self.last_sb_state = (vp, content, offset);
+        self.scrollbar.sync(window, vp, content, offset);
     }
 
     fn apply_column_visibility(&mut self, window: &mut Window, cols: OutcomeColumns) {
@@ -994,7 +1039,7 @@ impl OutcomesView {
         for slot in &mut self.slots {
             deactivate_outcome_slot(window, slot);
         }
-        self.scrollbar.sync(window, 0.0, 0.0, 0.0);
+        self.sync_scrollbar_cached(window, 0.0, 0.0, 0.0);
     }
 
     fn set_empty_visible(&mut self, window: &mut Window, visible: bool) {

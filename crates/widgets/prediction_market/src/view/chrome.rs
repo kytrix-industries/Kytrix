@@ -60,7 +60,7 @@ const SCANNER_SORT_BREAKPOINT_PX: f32 = 580.0;
 const SCANNER_CAT_BREAKPOINT_PX: f32 = 680.0;
 const SUMMARY_VOL_BREAKPOINT_PX: f32 = 560.0;
 const SUMMARY_LIQ_BREAKPOINT_PX: f32 = 680.0;
-const SUMMARY_QUANT_BREAKPOINT_PX: f32 = 820.0;
+const SUMMARY_QUANT_BREAKPOINT_PX: f32 = 900.0;
 
 pub struct SummaryStripData {
     pub title: SmolStr,
@@ -83,9 +83,7 @@ struct OracleBannerSig {
     message: SmolStr,
 }
 
-pub struct ChromeView {
-    body_root: NodeId,
-    toolbar_root: NodeId,
+struct ScannerChrome {
     scanner_bar: NodeId,
     scanner_back_slot: NodeId,
     scanner_back_btn: ButtonHandle,
@@ -101,19 +99,23 @@ pub struct ChromeView {
     scanner_overflow_btn: ButtonHandle,
     scanner_translate_btn: ButtonHandle,
     scanner_refresh_btn: ButtonHandle,
+    last_cat_sig: Vec<SmolStr>,
+}
+
+struct MonitorChrome {
     monitor_bar: NodeId,
     monitor_scanner_btn: ButtonHandle,
     monitor_drill_slot: NodeId,
     monitor_drill_btn: ButtonHandle,
     monitor_group_slot: NodeId,
-    monitor_group_select: SelectHandle,
+    monitor_group_select: Option<SelectHandle>,
     monitor_group_keys: Rc<RefCell<Vec<Option<SmolStr>>>>,
     range_seg_slot: NodeId,
     range_seg: SegmentedControlHandle,
     range_select_slot: NodeId,
     range_select: SelectHandle,
     chart_mode_slot: NodeId,
-    chart_mode_seg: SegmentedControlHandle,
+    chart_mode_seg: Option<SegmentedControlHandle>,
     chart_options_btn: ButtonHandle,
     monitor_translate_btn: ButtonHandle,
     dock_slot: NodeId,
@@ -124,7 +126,8 @@ pub struct ChromeView {
     summary_badge: BadgeHandle,
     summary_title: FixedBoxText,
     summary_prob: FixedBoxText,
-    summary_wide_badge: BadgeHandle,
+    summary_wide_slot: NodeId,
+    summary_wide_badge: Option<BadgeHandle>,
     summary_wide_shown: bool,
     summary_change: FixedBoxText,
     summary_vol_slot: NodeId,
@@ -143,18 +146,40 @@ pub struct ChromeView {
     summary_ext_btn: ButtonHandle,
     summary_rules_btn: ButtonHandle,
     oracle_banner_slot: NodeId,
-    oracle_banner: AlertBannerHandle,
+    oracle_banner: Option<AlertBannerHandle>,
     oracle_banner_visible: bool,
     last_oracle_sig: Option<OracleBannerSig>,
+    last_group_sig: Vec<SmolStr>,
+    last_drill_shown: bool,
+    last_group_shown: bool,
+    last_use_range_seg: bool,
+    last_chart_mode_shown: bool,
+    last_dock_shown: bool,
+    last_sub_toggle_shown: bool,
+    last_scanner_lbl_shown: bool,
+    last_vol_shown: bool,
+    last_liq_shown: bool,
+    last_cd_shown: bool,
+    last_oi_shown: bool,
+    last_ov_shown: bool,
+    last_apy_shown: bool,
+    last_ext_shown: bool,
+}
+
+pub struct ChromeView {
+    body_root: NodeId,
+    toolbar_root: NodeId,
+    toolbar_row: NodeId,
+    monitor_header_slot: NodeId,
     content_host: NodeId,
+    scanner: Option<ScannerChrome>,
+    monitor: Option<MonitorChrome>,
     options_popover: Option<PopoverHandle>,
     scanner_overflow_popover: Option<PopoverHandle>,
     actions: ActionSink,
     dispatcher: Dispatcher,
     last_mode: Option<WidgetMode>,
     last_width: f32,
-    last_cat_sig: Vec<SmolStr>,
-    last_group_sig: Vec<SmolStr>,
 }
 
 impl ChromeView {
@@ -167,9 +192,6 @@ impl ChromeView {
         dispatcher: Dispatcher,
     ) -> Self {
         record_toolbar_rebuild();
-        let theme = ui.theme.clone();
-        let p = theme.palette;
-        let sp = theme.spacing;
 
         let body_root = ui.mount_box(
             body_slot,
@@ -204,506 +226,11 @@ impl ChromeView {
             None,
         );
 
-        let scanner_bar = ui.mount_box(
-            toolbar_row,
-            toolbar_mode_layout(config.mode == WidgetMode::Scanner),
-            VisualStyle::default(),
-        );
-        let scanner_left = ui.mount_box(
-            scanner_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(0.0))
-                .align_center()
-                .gap(sp.xs, px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let scanner_right = ui.mount_box(
-            scanner_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_shrink(0.0)
-                .align_center()
-                .gap(sp.xs, px(0.0)),
-            VisualStyle::default(),
-        );
-
-        let scanner_back_slot = ui.mount_box(
-            scanner_left,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let back_lbl = lang.text("widget.prediction_market.scanner.open_monitor");
-        let a_bk = Rc::clone(&actions);
-        let d_bk = dispatcher.clone();
-        let scanner_back_btn = Button::icon(IconName::ArrowLeft, back_lbl.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .tooltip(back_lbl)
-            .mount_with(ui, scanner_back_slot, move || {
-                push_action(&a_bk, &d_bk, ViewAction::ReturnToMonitor);
-            });
-
-        let scanner_venue_slot = ui.mount_box(
-            scanner_left,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let venue_opts = build_venue_options(lang);
-        let venue_sel = venue_filter_to_idx(config.scanner.venue_filter);
-        let a_vn = Rc::clone(&actions);
-        let d_vn = dispatcher.clone();
-        let scanner_venue_select = Select::new(venue_opts, Some(venue_sel))
-            .size(ControlSize::Xs)
-            .fit_content(true)
-            .popup_min_width(px(124.0))
-            .popup_side(PopupSide::Bottom)
-            .popup_align(PopupAlign::Start)
-            .mount_with(ui, scanner_venue_slot, move |idx| {
-                push_action(
-                    &a_vn,
-                    &d_vn,
-                    ViewAction::ScannerSelectVenue(idx_to_venue_filter(idx)),
-                );
-            });
-
-        let scanner_cat_slot = ui.mount_box(
-            scanner_left,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let scanner_cat_keys: Rc<RefCell<Vec<Option<SmolStr>>>> = Rc::new(RefCell::new(vec![None]));
-        let cat_opts = vec![SelectOption::new(
-            "all",
-            lang.text("widget.prediction_market.scanner.all_categories"),
-        )];
-        let ck_cb = Rc::clone(&scanner_cat_keys);
-        let a_ct = Rc::clone(&actions);
-        let d_ct = dispatcher.clone();
-        let scanner_cat_select = Select::new(cat_opts, Some(0))
-            .size(ControlSize::Xs)
-            .fit_content(true)
-            .popup_min_width(px(136.0))
-            .popup_side(PopupSide::Bottom)
-            .popup_align(PopupAlign::Start)
-            .mount_with(ui, scanner_cat_slot, move |idx| {
-                let key = ck_cb.borrow().get(idx).cloned().flatten();
-                push_action(&a_ct, &d_ct, ViewAction::ScannerSelectCategory(key));
-            });
-
-        let a_sq = Rc::clone(&actions);
-        let d_sq = dispatcher.clone();
-        let a_ss = Rc::clone(&actions);
-        let d_ss = dispatcher.clone();
-        let scanner_search = SearchInput::new(config.scanner.search.clone())
-            .placeholder(lang.text("widget.prediction_market.scanner.search_placeholder"))
-            .size(ControlSize::Xs)
-            .width(px(132.0))
-            .mount_with(
-                ui,
-                scanner_left,
-                move |q| {
-                    push_action(&a_sq, &d_sq, ViewAction::ScannerSearchChanged(q));
-                },
-                move |q| {
-                    push_action(&a_ss, &d_ss, ViewAction::ScannerSearchChanged(q));
-                },
-            );
-
-        let scanner_sort_slot = ui.mount_box(
-            scanner_right,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let sort_opts = build_sort_options(lang);
-        let sort_sel = sort_to_idx(config.scanner.sort);
-        let a_so = Rc::clone(&actions);
-        let d_so = dispatcher.clone();
-        let scanner_sort_select = Select::new(sort_opts, Some(sort_sel))
-            .size(ControlSize::Xs)
-            .fit_content(true)
-            .popup_min_width(px(132.0))
-            .popup_side(PopupSide::Bottom)
-            .popup_align(PopupAlign::End)
-            .mount_with(ui, scanner_sort_slot, move |idx| {
-                push_action(
-                    &a_so,
-                    &d_so,
-                    ViewAction::ScannerSelectSort(idx_to_sort(idx)),
-                );
-            });
-
-        let scanner_overflow_slot = ui.mount_box(
-            scanner_right,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let ov_tip = lang.text("widget.prediction_market.chart.more_options");
-        let a_ov = Rc::clone(&actions);
-        let d_ov = dispatcher.clone();
-        let scanner_overflow_btn = Button::icon(IconName::Sliders, ov_tip.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .tooltip(ov_tip)
-            .mount_with(ui, scanner_overflow_slot, move || {
-                push_action(&a_ov, &d_ov, ViewAction::ScannerToggleOverflow);
-            });
-
-        let tr_tip = lang.text("widget.prediction_market.ai_translate");
-        let a_tr1 = Rc::clone(&actions);
-        let d_tr1 = dispatcher.clone();
-        let scanner_translate_btn = Button::icon(IconName::Translate, tr_tip.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .active(config.scanner.ai_translate_enabled)
-            .tooltip(tr_tip.clone())
-            .mount_with(ui, scanner_right, move || {
-                push_action(&a_tr1, &d_tr1, ViewAction::ToggleAiTranslate);
-            });
-
-        let ref_tip = lang.text("widget.prediction_market.scanner.refresh_tooltip");
-        let a_rf = Rc::clone(&actions);
-        let d_rf = dispatcher.clone();
-        let scanner_refresh_btn = Button::icon(IconName::Refresh, ref_tip.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .tooltip(ref_tip)
-            .mount_with(ui, scanner_right, move || {
-                push_action(&a_rf, &d_rf, ViewAction::ScannerRefresh);
-            });
-
-        let monitor_bar = ui.mount_box(
-            toolbar_row,
-            toolbar_mode_layout(config.mode == WidgetMode::Monitor),
-            VisualStyle::default(),
-        );
-        let monitor_left = ui.mount_box(
-            monitor_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(0.0))
-                .align_center()
-                .gap(sp.xs, px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let monitor_right = ui.mount_box(
-            monitor_bar,
-            LayoutStyle::default()
-                .row()
-                .flex_shrink(0.0)
-                .align_center()
-                .gap(sp.xs, px(0.0)),
-            VisualStyle::default(),
-        );
-
-        let sc_lbl = lang.text("widget.prediction_market.scanner.back_to_scanner");
-        let a_sc = Rc::clone(&actions);
-        let d_sc = dispatcher.clone();
-        let monitor_scanner_btn = Button::icon(IconName::Compass, sc_lbl.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .inline_label(Some(sc_lbl.clone()))
-            .tooltip(sc_lbl)
-            .mount_with(ui, monitor_left, move || {
-                push_action(&a_sc, &d_sc, ViewAction::SwitchToScanner);
-            });
-
-        let monitor_drill_slot = ui.mount_box(
-            monitor_left,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let drill_lbl = lang.text("widget.prediction_market.back_to_compare");
-        let a_dr = Rc::clone(&actions);
-        let d_dr = dispatcher.clone();
-        let monitor_drill_btn = Button::icon(IconName::ArrowLeft, drill_lbl.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .tooltip(drill_lbl)
-            .mount_with(ui, monitor_drill_slot, move || {
-                push_action(&a_dr, &d_dr, ViewAction::ExitDrilldown);
-            });
-
-        let monitor_group_slot = ui.mount_box(
-            monitor_left,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let monitor_group_keys: Rc<RefCell<Vec<Option<SmolStr>>>> =
-            Rc::new(RefCell::new(vec![None]));
-        let gk_cb = Rc::clone(&monitor_group_keys);
-        let a_grp = Rc::clone(&actions);
-        let d_grp = dispatcher.clone();
-        let monitor_group_select = Select::new(
-            vec![SelectOption::new(
-                "all",
-                lang.text("widget.prediction_market.all_groups"),
-            )],
-            Some(0),
-        )
-        .size(ControlSize::Xs)
-        .fit_content(true)
-        .popup_min_width(px(124.0))
-        .popup_side(PopupSide::Bottom)
-        .popup_align(PopupAlign::Start)
-        .mount_with(ui, monitor_group_slot, move |idx| {
-            let key = gk_cb.borrow().get(idx).cloned().flatten();
-            push_action(&a_grp, &d_grp, ViewAction::SelectGroup(key));
-        });
-
-        let range_seg_slot = ui.mount_box(
-            monitor_left,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let range_seg_opts: Vec<SegmentedOption> = PredictionRange::ALL
-            .iter()
-            .map(|&r| {
-                let lbl = lang.text(range_i18n_key(r));
-                SegmentedOption::new(range_i18n_key(r), lbl)
-            })
-            .collect();
-        let a_rs = Rc::clone(&actions);
-        let d_rs = dispatcher.clone();
-        let range_seg = SegmentedControl::new(range_seg_opts, range_to_idx(config.range))
-            .size(ControlSize::Xs)
-            .tabular(true)
-            .a11y_label(lang.text("widget.prediction_market.timeframe"))
-            .mount_with(ui, range_seg_slot, move |idx| {
-                push_action(&a_rs, &d_rs, ViewAction::SelectRange(idx_to_range(idx)));
-            });
-
-        let range_select_slot = ui.mount_box(
-            monitor_left,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let range_sel_opts = build_range_options(lang);
-        let a_rsl = Rc::clone(&actions);
-        let d_rsl = dispatcher.clone();
-        let range_select = Select::new(range_sel_opts, Some(range_to_idx(config.range)))
-            .size(ControlSize::Xs)
-            .fit_content(true)
-            .popup_min_width(px(80.0))
-            .popup_side(PopupSide::Bottom)
-            .popup_align(PopupAlign::Start)
-            .mount_with(ui, range_select_slot, move |idx| {
-                push_action(&a_rsl, &d_rsl, ViewAction::SelectRange(idx_to_range(idx)));
-            });
-
-        let chart_mode_slot = ui.mount_box(
-            monitor_left,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let cm_opts = vec![
-            SegmentedOption::new(
-                "trend",
-                lang.text("widget.prediction_market.chart.mode_trend"),
-            ),
-            SegmentedOption::new(
-                "dist",
-                lang.text("widget.prediction_market.chart.mode_distribution"),
-            ),
-        ];
-        let a_cm = Rc::clone(&actions);
-        let d_cm = dispatcher.clone();
-        let chart_mode_seg = SegmentedControl::new(cm_opts, chart_mode_to_idx(config.chart_mode))
-            .size(ControlSize::Xs)
-            .a11y_label(lang.text("widget.prediction_market.chart.mode_label"))
-            .mount_with(ui, chart_mode_slot, move |idx| {
-                push_action(
-                    &a_cm,
-                    &d_cm,
-                    ViewAction::SelectChartMode(idx_to_chart_mode(idx)),
-                );
-            });
-
-        let opt_tip = lang.text("widget.prediction_market.chart_options");
-        let a_opt = Rc::clone(&actions);
-        let d_opt = dispatcher.clone();
-        let chart_options_btn = Button::icon(IconName::Sliders, opt_tip.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .tooltip(opt_tip)
-            .mount_with(ui, monitor_right, move || {
-                push_action(&a_opt, &d_opt, ViewAction::ToggleChartOptionsPopover);
-            });
-
-        let a_tr2 = Rc::clone(&actions);
-        let d_tr2 = dispatcher.clone();
-        let monitor_translate_btn = Button::icon(IconName::Translate, tr_tip.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .active(config.ai_translate_enabled)
-            .tooltip(tr_tip)
-            .mount_with(ui, monitor_right, move || {
-                push_action(&a_tr2, &d_tr2, ViewAction::ToggleAiTranslate);
-            });
-
-        let dock_slot = ui.mount_box(
-            monitor_right,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let dock_tip = dock_tooltip(lang, config.subpanel_dock);
-        let a_dk = Rc::clone(&actions);
-        let d_dk = dispatcher.clone();
-        let dock_btn = Button::icon(dock_icon(config.subpanel_dock), dock_tip.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .tooltip(dock_tip)
-            .mount_with(ui, dock_slot, move || {
-                push_action(&a_dk, &d_dk, ViewAction::ToggleSubPanelDock);
-            });
-
-        let subpanel_toggle_slot = ui.mount_box(
-            monitor_right,
-            LayoutStyle::default().row().align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let sp_tip = subpanel_toggle_tooltip(lang, config.subpanel_open);
-        let a_sp = Rc::clone(&actions);
-        let d_sp = dispatcher.clone();
-        let subpanel_toggle_btn = Button::icon(IconName::SquareSplitHorizontal, sp_tip.clone())
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Xs)
-            .active(config.subpanel_open)
-            .tooltip(sp_tip)
-            .mount_with(ui, subpanel_toggle_slot, move || {
-                push_action(&a_sp, &d_sp, ViewAction::ToggleSubPanelOpen);
-            });
-
-        let summary_root = ui.mount_box(
+        let monitor_header_slot = ui.mount_box(
             body_root,
-            summary_root_layout(config.mode == WidgetMode::Monitor),
+            monitor_header_slot_layout(config.mode == WidgetMode::Monitor),
             VisualStyle::default(),
         );
-        let summary_row = ui.mount_box(
-            summary_root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(SUMMARY_STRIP_H_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(sp.sm, px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        Separator::horizontal().mount(ui, summary_root);
-
-        let sum_left = ui.mount_box(
-            summary_row,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(0.0))
-                .align_center()
-                .gap(sp.xs, px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let summary_badge = Badge::new(lang.text("widget.prediction_market.oracle.active"))
-            .tone(BadgeTone::Success)
-            .mount(ui, sum_left);
-        let title_ts = summary_title_ts(&theme);
-        let sum_title_n = ui.mount_text_styled(
-            sum_left,
-            SmolStr::new_static(""),
-            title_ts.clone(),
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-
-        let sum_right = ui.mount_box(
-            summary_row,
-            LayoutStyle::default()
-                .row()
-                .flex_shrink(0.0)
-                .align_center()
-                .gap(sp.xs, px(0.0)),
-            VisualStyle::default(),
-        );
-
-        let prob_ts = summary_prob_ts(&theme);
-        let sum_prob_n = ui.mount_text_styled(
-            sum_right,
-            SmolStr::new_static("--"),
-            prob_ts.clone(),
-            LayoutStyle::default().width(px(52.0)).flex_shrink(0.0),
-        );
-        let summary_wide_badge =
-            Badge::new(lang.text("widget.prediction_market.chart.headline_last_trade"))
-                .tone(BadgeTone::Warning)
-                .mount(ui, sum_right);
-        let _ = ui.window.set_layout_style(
-            summary_wide_badge.root(),
-            LayoutStyle::default().display_none(),
-        );
-
-        let chg_ts = summary_kpi_ts(&theme, p.text_secondary);
-        let sum_chg_n = ui.mount_text_styled(
-            sum_right,
-            SmolStr::new_static("--"),
-            chg_ts.clone(),
-            LayoutStyle::default().width(px(54.0)).flex_shrink(0.0),
-        );
-
-        let (summary_vol_slot, summary_vol) = mount_kpi_slot(ui, sum_right, px(76.0), &theme);
-        let (summary_liq_slot, summary_liq) = mount_kpi_slot(ui, sum_right, px(72.0), &theme);
-        let (summary_countdown_slot, summary_countdown) =
-            mount_kpi_slot(ui, sum_right, px(64.0), &theme);
-        let (summary_oi_slot, summary_oi) = mount_kpi_slot(ui, sum_right, px(68.0), &theme);
-        let (summary_overround_slot, summary_overround) =
-            mount_kpi_slot(ui, sum_right, px(64.0), &theme);
-        let (summary_apy_slot, summary_apy) = mount_kpi_slot(ui, sum_right, px(66.0), &theme);
-
-        let summary_ext_slot = ui.mount_box(
-            sum_right,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let ext_tip = lang.text("widget.prediction_market.rules.open_external_generic");
-        let a_ext = Rc::clone(&actions);
-        let d_ext = dispatcher.clone();
-        let summary_ext_btn = Button::icon(IconName::ExternalLink, ext_tip.clone())
-            .tone(ButtonTone::Ghost)
-            .size(ControlSize::Xs)
-            .tooltip(ext_tip)
-            .mount_with(ui, summary_ext_slot, move || {
-                push_action(&a_ext, &d_ext, ViewAction::OpenExternalUrl);
-            });
-
-        let rules_tip = lang.text("widget.prediction_market.rules_button");
-        let a_rl = Rc::clone(&actions);
-        let d_rl = dispatcher.clone();
-        let summary_rules_btn = Button::icon(IconName::Article, rules_tip.clone())
-            .tone(ButtonTone::Ghost)
-            .size(ControlSize::Xs)
-            .tooltip(rules_tip)
-            .mount_with(ui, sum_right, move || {
-                push_action(&a_rl, &d_rl, ViewAction::OpenRulesTab);
-            });
-
-        let oracle_banner_slot = ui.mount_box(
-            body_root,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default(),
-        );
-        let oracle_banner = AlertBanner::new("", AlertTone::Warning).mount(ui, oracle_banner_slot);
 
         let content_host = ui.mount_box(
             body_root,
@@ -716,78 +243,55 @@ impl ChromeView {
             VisualStyle::default(),
         );
 
-        Self {
+        let mut this = Self {
             body_root,
             toolbar_root,
-            scanner_bar,
-            scanner_back_slot,
-            scanner_back_btn,
-            scanner_venue_slot,
-            scanner_venue_select,
-            scanner_cat_slot,
-            scanner_cat_select,
-            scanner_cat_keys,
-            scanner_search,
-            scanner_sort_slot,
-            scanner_sort_select,
-            scanner_overflow_slot,
-            scanner_overflow_btn,
-            scanner_translate_btn,
-            scanner_refresh_btn,
-            monitor_bar,
-            monitor_scanner_btn,
-            monitor_drill_slot,
-            monitor_drill_btn,
-            monitor_group_slot,
-            monitor_group_select,
-            monitor_group_keys,
-            range_seg_slot,
-            range_seg,
-            range_select_slot,
-            range_select,
-            chart_mode_slot,
-            chart_mode_seg,
-            chart_options_btn,
-            monitor_translate_btn,
-            dock_slot,
-            dock_btn,
-            subpanel_toggle_slot,
-            subpanel_toggle_btn,
-            summary_root,
-            summary_badge,
-            summary_title: FixedBoxText::new(sum_title_n, SmolStr::new_static(""), &title_ts),
-            summary_prob: FixedBoxText::new(sum_prob_n, SmolStr::new_static("--"), &prob_ts),
-            summary_wide_badge,
-            summary_wide_shown: false,
-            summary_change: FixedBoxText::new(sum_chg_n, SmolStr::new_static("--"), &chg_ts),
-            summary_vol_slot,
-            summary_vol,
-            summary_liq_slot,
-            summary_liq,
-            summary_countdown_slot,
-            summary_countdown,
-            summary_oi_slot,
-            summary_oi,
-            summary_overround_slot,
-            summary_overround,
-            summary_apy_slot,
-            summary_apy,
-            summary_ext_slot,
-            summary_ext_btn,
-            summary_rules_btn,
-            oracle_banner_slot,
-            oracle_banner,
-            oracle_banner_visible: false,
-            last_oracle_sig: None,
+            toolbar_row,
+            monitor_header_slot,
             content_host,
+            scanner: None,
+            monitor: None,
             options_popover: None,
             scanner_overflow_popover: None,
             actions,
             dispatcher,
             last_mode: Some(config.mode),
             last_width: 1024.0,
-            last_cat_sig: Vec::new(),
-            last_group_sig: Vec::new(),
+        };
+        this.ensure_mode_bar(ui, lang, config, config.mode);
+        this
+    }
+
+    fn ensure_mode_bar(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        config: &PredictionMarketTabConfig,
+        mode: WidgetMode,
+    ) {
+        match mode {
+            WidgetMode::Scanner if self.scanner.is_none() => {
+                self.scanner = Some(mount_scanner_chrome(
+                    ui,
+                    self.toolbar_row,
+                    lang,
+                    config,
+                    &self.actions,
+                    &self.dispatcher,
+                ));
+            }
+            WidgetMode::Monitor if self.monitor.is_none() => {
+                self.monitor = Some(mount_monitor_chrome(
+                    ui,
+                    self.toolbar_row,
+                    self.monitor_header_slot,
+                    lang,
+                    config,
+                    &self.actions,
+                    &self.dispatcher,
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -803,34 +307,49 @@ impl ChromeView {
         self.content_host
     }
 
-    pub const fn chart_options_button(&self) -> NodeId {
-        self.chart_options_btn.root()
+    pub fn chart_options_button(&self) -> NodeId {
+        self.monitor
+            .as_ref()
+            .map_or(self.toolbar_root, |m| m.chart_options_btn.root())
     }
 
-    pub const fn monitor_scanner_button(&self) -> NodeId {
-        self.monitor_scanner_btn.root()
+    pub fn monitor_scanner_button(&self) -> NodeId {
+        self.monitor
+            .as_ref()
+            .map_or(self.toolbar_root, |m| m.monitor_scanner_btn.root())
     }
 
-    pub const fn range_seg_node(&self) -> NodeId {
-        self.range_seg.root()
+    pub fn range_seg_node(&self) -> NodeId {
+        self.monitor
+            .as_ref()
+            .map_or(self.toolbar_root, |m| m.range_seg.root())
     }
 
-    pub const fn chart_mode_seg_node(&self) -> NodeId {
-        self.chart_mode_seg.root()
+    pub fn chart_mode_seg_node(&self) -> NodeId {
+        self.monitor.as_ref().map_or(self.monitor_header_slot, |m| {
+            m.chart_mode_seg
+                .as_ref()
+                .map_or(m.chart_mode_slot, |s| s.root())
+        })
     }
 
-    pub const fn summary_root(&self) -> NodeId {
-        self.summary_root
+    pub fn summary_root(&self) -> NodeId {
+        self.monitor
+            .as_ref()
+            .map_or(self.monitor_header_slot, |m| m.summary_root)
     }
 
-    pub const fn oracle_banner_node(&self) -> NodeId {
-        self.oracle_banner.root()
+    pub fn oracle_banner_node(&self) -> NodeId {
+        self.monitor.as_ref().map_or(self.monitor_header_slot, |m| {
+            m.oracle_banner
+                .as_ref()
+                .map_or(m.oracle_banner_slot, |b| b.root())
+        })
     }
 
     pub fn sync_toolbar(
         &mut self,
-        window: &mut Window,
-        theme: &Theme,
+        ui: &mut UiContext<'_>,
         lang: &LanguageState,
         config: &PredictionMarketTabConfig,
         width_px: f32,
@@ -840,6 +359,9 @@ impl ChromeView {
         has_distribution: bool,
         translating: bool,
     ) {
+        self.ensure_mode_bar(ui, lang, config, config.mode);
+        let theme = ui.theme.clone();
+        let window = &mut *ui.window;
         let w = if width_px.is_finite() && width_px > 0.0 {
             width_px
         } else {
@@ -850,17 +372,25 @@ impl ChromeView {
         let mode_changed = self.last_mode != Some(config.mode);
         if mode_changed {
             self.last_mode = Some(config.mode);
+            if let Some(s) = &self.scanner {
+                let _ = window.set_layout_style(
+                    s.scanner_bar,
+                    toolbar_mode_layout(config.mode == WidgetMode::Scanner),
+                );
+            }
+            if let Some(m) = &self.monitor {
+                let _ = window.set_layout_style(
+                    m.monitor_bar,
+                    toolbar_mode_layout(config.mode == WidgetMode::Monitor),
+                );
+                let _ = window.set_layout_style(
+                    m.summary_root,
+                    summary_root_layout(config.mode == WidgetMode::Monitor),
+                );
+            }
             let _ = window.set_layout_style(
-                self.scanner_bar,
-                toolbar_mode_layout(config.mode == WidgetMode::Scanner),
-            );
-            let _ = window.set_layout_style(
-                self.monitor_bar,
-                toolbar_mode_layout(config.mode == WidgetMode::Monitor),
-            );
-            let _ = window.set_layout_style(
-                self.summary_root,
-                summary_root_layout(config.mode == WidgetMode::Monitor),
+                self.monitor_header_slot,
+                monitor_header_slot_layout(config.mode == WidgetMode::Monitor),
             );
             if config.mode == WidgetMode::Scanner {
                 self.hide_oracle_banner(window);
@@ -869,21 +399,21 @@ impl ChromeView {
         }
 
         if config.mode == WidgetMode::Scanner {
+            let Some(s) = &mut self.scanner else {
+                return;
+            };
             let show_back = has_selection;
-            let _ = window.set_layout_style(self.scanner_back_slot, inline_slot_layout(show_back));
+            let _ = window.set_layout_style(s.scanner_back_slot, inline_slot_layout(show_back));
             let show_venue = w >= SCANNER_VENUE_BREAKPOINT_PX;
             let show_sort = w >= SCANNER_SORT_BREAKPOINT_PX;
             let show_cat = w >= SCANNER_CAT_BREAKPOINT_PX;
             let show_overflow = !(show_venue && show_sort && show_cat);
 
+            let _ = window.set_layout_style(s.scanner_venue_slot, inline_slot_layout(show_venue));
+            let _ = window.set_layout_style(s.scanner_cat_slot, inline_slot_layout(show_cat));
+            let _ = window.set_layout_style(s.scanner_sort_slot, inline_slot_layout(show_sort));
             let _ =
-                window.set_layout_style(self.scanner_venue_slot, inline_slot_layout(show_venue));
-            let _ = window.set_layout_style(self.scanner_cat_slot, inline_slot_layout(show_cat));
-            let _ = window.set_layout_style(self.scanner_sort_slot, inline_slot_layout(show_sort));
-            let _ = window.set_layout_style(
-                self.scanner_overflow_slot,
-                inline_slot_layout(show_overflow),
-            );
+                window.set_layout_style(s.scanner_overflow_slot, inline_slot_layout(show_overflow));
 
             let search_w = if w >= 640.0 {
                 140.0
@@ -893,7 +423,7 @@ impl ChromeView {
                 82.0
             };
             let _ = window.set_layout_style(
-                self.scanner_search.root(),
+                s.scanner_search.root(),
                 LayoutStyle::default()
                     .row()
                     .align_center()
@@ -905,20 +435,20 @@ impl ChromeView {
                     .min_width(px(64.0)),
             );
 
-            self.scanner_venue_select.set_selected(
+            s.scanner_venue_select.set_selected(
                 window,
                 Some(venue_filter_to_idx(config.scanner.venue_filter)),
-                theme,
+                &theme,
             );
-            self.scanner_sort_select.set_selected(
+            s.scanner_sort_select.set_selected(
                 window,
                 Some(sort_to_idx(config.scanner.sort)),
-                theme,
+                &theme,
             );
 
             let cat_sig: Vec<SmolStr> = categories.iter().map(|c| c.key.clone()).collect();
-            if self.last_cat_sig != cat_sig {
-                self.last_cat_sig = cat_sig;
+            if s.last_cat_sig != cat_sig {
+                s.last_cat_sig = cat_sig;
                 let mut keys = Vec::with_capacity(categories.len() + 1);
                 let mut opts = Vec::with_capacity(categories.len() + 1);
                 keys.push(None);
@@ -936,52 +466,124 @@ impl ChromeView {
                     .as_ref()
                     .and_then(|c| keys.iter().position(|k| k.as_ref() == Some(c)))
                     .unwrap_or(0);
-                *self.scanner_cat_keys.borrow_mut() = keys;
-                self.scanner_cat_select
-                    .set_options(window, opts, Some(sel), theme);
+                *s.scanner_cat_keys.borrow_mut() = keys;
+                s.scanner_cat_select
+                    .set_options(window, opts, Some(sel), &theme);
             } else {
                 let sel = config
                     .scanner
                     .category
                     .as_ref()
                     .and_then(|c| {
-                        self.scanner_cat_keys
+                        s.scanner_cat_keys
                             .borrow()
                             .iter()
                             .position(|k| k.as_ref() == Some(c))
                     })
                     .unwrap_or(0);
-                self.scanner_cat_select
-                    .set_selected(window, Some(sel), theme);
+                s.scanner_cat_select.set_selected(window, Some(sel), &theme);
             }
 
-            self.scanner_translate_btn.set_active(
-                window,
-                config.scanner.ai_translate_enabled,
-                theme,
-            );
-            self.scanner_translate_btn
-                .set_loading(window, translating, theme);
+            s.scanner_translate_btn
+                .set_active(window, config.scanner.ai_translate_enabled, &theme);
+            s.scanner_translate_btn
+                .set_loading(window, translating, &theme);
         } else {
             let show_scanner_lbl = w >= 560.0;
-            let sc_lbl = lang.text("widget.prediction_market.scanner.back_to_scanner");
-            self.monitor_scanner_btn.set_inline_label(
-                window,
-                show_scanner_lbl.then_some(sc_lbl),
-                theme,
-            );
-
             let in_drilldown = config.drilldown_market_id.is_some();
-            let _ =
-                window.set_layout_style(self.monitor_drill_slot, inline_slot_layout(in_drilldown));
-
             let groups = collect_groups(detail);
             let has_groups = groups.len() >= 2 && w >= 460.0;
-            let _ =
-                window.set_layout_style(self.monitor_group_slot, inline_slot_layout(has_groups));
+            let use_range_seg = w >= RANGE_SELECT_BREAKPOINT_PX;
+            let show_chart_mode = has_distribution && w >= CHART_MODE_INLINE_BREAKPOINT_PX;
+            let show_dock = w >= WIDE_DOCK_BREAKPOINT_PX && config.subpanel_open;
+            let show_sub_toggle = w >= SUBPANEL_TOGGLE_BREAKPOINT_PX;
+
+            if has_groups
+                && let Some(m) = &mut self.monitor
+                && m.monitor_group_select.is_none()
+            {
+                let gk_cb = Rc::clone(&m.monitor_group_keys);
+                let a_grp = Rc::clone(&self.actions);
+                let d_grp = self.dispatcher.clone();
+                m.monitor_group_select = Some(
+                    Select::new(
+                        vec![SelectOption::new(
+                            "all",
+                            lang.text("widget.prediction_market.all_groups"),
+                        )],
+                        Some(0),
+                    )
+                    .size(ControlSize::Xs)
+                    .fit_content(true)
+                    .popup_min_width(px(124.0))
+                    .popup_side(PopupSide::Bottom)
+                    .popup_align(PopupAlign::Start)
+                    .mount_with(ui, m.monitor_group_slot, move |idx| {
+                        let key = gk_cb.borrow().get(idx).cloned().flatten();
+                        push_action(&a_grp, &d_grp, ViewAction::SelectGroup(key));
+                    }),
+                );
+            }
+            if has_distribution
+                && let Some(m) = &mut self.monitor
+                && m.chart_mode_seg.is_none()
+            {
+                let cm_opts = vec![
+                    SegmentedOption::new(
+                        "trend",
+                        lang.text("widget.prediction_market.chart.mode_trend"),
+                    ),
+                    SegmentedOption::new(
+                        "dist",
+                        lang.text("widget.prediction_market.chart.mode_distribution"),
+                    ),
+                ];
+                let a_cm = Rc::clone(&self.actions);
+                let d_cm = self.dispatcher.clone();
+                m.chart_mode_seg = Some(
+                    SegmentedControl::new(cm_opts, chart_mode_to_idx(config.chart_mode))
+                        .size(ControlSize::Xs)
+                        .a11y_label(lang.text("widget.prediction_market.chart.mode_label"))
+                        .mount_with(ui, m.chart_mode_slot, move |idx| {
+                            push_action(
+                                &a_cm,
+                                &d_cm,
+                                ViewAction::SelectChartMode(idx_to_chart_mode(idx)),
+                            );
+                        }),
+                );
+            }
+
+            let window = &mut *ui.window;
+            let Some(m) = &mut self.monitor else {
+                return;
+            };
+            if m.last_scanner_lbl_shown != show_scanner_lbl {
+                m.last_scanner_lbl_shown = show_scanner_lbl;
+                let sc_lbl = lang.text("widget.prediction_market.scanner.back_to_scanner");
+                m.monitor_scanner_btn.set_inline_label(
+                    window,
+                    show_scanner_lbl.then_some(sc_lbl),
+                    &theme,
+                );
+            }
+
+            if m.last_drill_shown != in_drilldown {
+                m.last_drill_shown = in_drilldown;
+                let _ =
+                    window.set_layout_style(m.monitor_drill_slot, inline_slot_layout(in_drilldown));
+            }
+
+            if m.last_group_shown != has_groups {
+                m.last_group_shown = has_groups;
+                let _ =
+                    window.set_layout_style(m.monitor_group_slot, inline_slot_layout(has_groups));
+            }
             let group_sig: Vec<SmolStr> = groups.iter().map(|(k, _)| k.clone()).collect();
-            if self.last_group_sig != group_sig {
-                self.last_group_sig = group_sig;
+            if m.last_group_sig != group_sig
+                && let Some(sel_h) = &mut m.monitor_group_select
+            {
+                m.last_group_sig = group_sig;
                 let mut keys = Vec::with_capacity(groups.len() + 1);
                 let mut opts = Vec::with_capacity(groups.len() + 1);
                 keys.push(None);
@@ -998,57 +600,61 @@ impl ChromeView {
                     .as_ref()
                     .and_then(|g| keys.iter().position(|k| k.as_ref() == Some(g)))
                     .unwrap_or(0);
-                *self.monitor_group_keys.borrow_mut() = keys;
-                self.monitor_group_select
-                    .set_options(window, opts, Some(sel), theme);
+                *m.monitor_group_keys.borrow_mut() = keys;
+                sel_h.set_options(window, opts, Some(sel), &theme);
             }
 
-            let use_range_seg = w >= RANGE_SELECT_BREAKPOINT_PX;
-            let _ = window.set_layout_style(self.range_seg_slot, inline_slot_layout(use_range_seg));
-            let _ =
-                window.set_layout_style(self.range_select_slot, inline_slot_layout(!use_range_seg));
+            if m.last_use_range_seg != use_range_seg {
+                m.last_use_range_seg = use_range_seg;
+                let _ =
+                    window.set_layout_style(m.range_seg_slot, inline_slot_layout(use_range_seg));
+                let _ = window
+                    .set_layout_style(m.range_select_slot, inline_slot_layout(!use_range_seg));
+            }
             let r_idx = range_to_idx(config.range);
-            self.range_seg.set_selected(window, r_idx, theme);
-            self.range_select.set_selected(window, Some(r_idx), theme);
+            m.range_seg.set_selected(window, r_idx, &theme);
+            m.range_select.set_selected(window, Some(r_idx), &theme);
 
-            let show_chart_mode = has_distribution && w >= CHART_MODE_INLINE_BREAKPOINT_PX;
-            let _ =
-                window.set_layout_style(self.chart_mode_slot, inline_slot_layout(show_chart_mode));
-            self.chart_mode_seg
-                .set_selected(window, chart_mode_to_idx(config.chart_mode), theme);
+            if m.last_chart_mode_shown != show_chart_mode {
+                m.last_chart_mode_shown = show_chart_mode;
+                let _ =
+                    window.set_layout_style(m.chart_mode_slot, inline_slot_layout(show_chart_mode));
+            }
+            if let Some(cm) = &mut m.chart_mode_seg {
+                cm.set_selected(window, chart_mode_to_idx(config.chart_mode), &theme);
+            }
 
-            self.monitor_translate_btn
-                .set_active(window, config.ai_translate_enabled, theme);
-            self.monitor_translate_btn
-                .set_loading(window, translating, theme);
+            m.monitor_translate_btn
+                .set_active(window, config.ai_translate_enabled, &theme);
+            m.monitor_translate_btn
+                .set_loading(window, translating, &theme);
 
-            let show_dock = w >= WIDE_DOCK_BREAKPOINT_PX && config.subpanel_open;
-            let _ = window.set_layout_style(self.dock_slot, inline_slot_layout(show_dock));
-            self.dock_btn
-                .set_icon(window, dock_icon(config.subpanel_dock), theme);
-            window.set_tooltip(
-                self.dock_btn.root(),
-                Some(dock_tooltip(lang, config.subpanel_dock)),
-            );
+            if m.last_dock_shown != show_dock {
+                m.last_dock_shown = show_dock;
+                let _ = window.set_layout_style(m.dock_slot, inline_slot_layout(show_dock));
+            }
+            m.dock_btn
+                .set_icon(window, dock_icon(config.subpanel_dock), &theme);
+            let dock_tip = dock_tooltip(lang, config.subpanel_dock);
+            m.dock_btn.set_label(window, dock_tip.clone());
+            window.set_tooltip(m.dock_btn.root(), Some(dock_tip));
 
-            let show_sub_toggle = w >= SUBPANEL_TOGGLE_BREAKPOINT_PX;
-            let _ = window.set_layout_style(
-                self.subpanel_toggle_slot,
-                inline_slot_layout(show_sub_toggle),
-            );
-            self.subpanel_toggle_btn
-                .set_active(window, config.subpanel_open, theme);
-            window.set_tooltip(
-                self.subpanel_toggle_btn.root(),
-                Some(subpanel_toggle_tooltip(lang, config.subpanel_open)),
-            );
+            if m.last_sub_toggle_shown != show_sub_toggle {
+                m.last_sub_toggle_shown = show_sub_toggle;
+                let _ = window
+                    .set_layout_style(m.subpanel_toggle_slot, inline_slot_layout(show_sub_toggle));
+            }
+            m.subpanel_toggle_btn
+                .set_active(window, config.subpanel_open, &theme);
+            let sp_tip = subpanel_toggle_tooltip(lang, config.subpanel_open);
+            m.subpanel_toggle_btn.set_label(window, sp_tip.clone());
+            window.set_tooltip(m.subpanel_toggle_btn.root(), Some(sp_tip));
         }
     }
 
     pub fn sync_summary_and_banner(
         &mut self,
-        window: &mut Window,
-        theme: &Theme,
+        ui: &mut UiContext<'_>,
         lang: &LanguageState,
         data: &SummaryStripData,
         unit: OddsUnit,
@@ -1056,161 +662,11 @@ impl ChromeView {
         body_height: f32,
     ) {
         let w = self.last_width;
-        let p = theme.palette;
-
+        let show_wide = data.headline.is_some_and(|h| h.is_wide_spread) && w >= 480.0;
         let closing_soon = data.oracle_status == PredictionOracleStatus::Active
             && data
                 .end_time_ms
                 .is_some_and(|e| e > now_ms && e.saturating_sub(now_ms) < 86_400_000);
-
-        let (badge_lbl, badge_tone) = match data.oracle_status {
-            PredictionOracleStatus::Disputed => (
-                lang.text("widget.prediction_market.oracle.disputed"),
-                BadgeTone::Danger,
-            ),
-            PredictionOracleStatus::Proposed => (
-                lang.text("widget.prediction_market.oracle.proposed"),
-                BadgeTone::Warning,
-            ),
-            PredictionOracleStatus::Resolved => (
-                lang.text("widget.prediction_market.oracle.resolved"),
-                BadgeTone::Neutral,
-            ),
-            PredictionOracleStatus::Active if closing_soon => (
-                lang.text("widget.prediction_market.oracle.closing_soon"),
-                BadgeTone::Warning,
-            ),
-            PredictionOracleStatus::Active => (
-                lang.text("widget.prediction_market.oracle.active"),
-                BadgeTone::Success,
-            ),
-        };
-        self.summary_badge
-            .set_content(window, badge_lbl, badge_tone, theme);
-
-        self.summary_title
-            .sync_styled(window, data.title.clone(), summary_title_ts(theme));
-        window.set_tooltip_when_truncated(
-            self.summary_title.node(),
-            self.summary_title.node(),
-            Some(data.title.clone()),
-        );
-
-        let prob_txt = data
-            .headline
-            .map_or_else(|| SmolStr::new_static("--"), |h| format_odds(h.price, unit));
-        self.summary_prob
-            .sync_styled(window, prob_txt, summary_prob_ts(theme));
-
-        let show_wide = data.headline.is_some_and(|h| h.is_wide_spread) && w >= 480.0;
-        if self.summary_wide_shown != show_wide {
-            self.summary_wide_shown = show_wide;
-            let _ = window.set_layout_style(
-                self.summary_wide_badge.root(),
-                if show_wide {
-                    LayoutStyle::default()
-                        .row()
-                        .align_center()
-                        .height(px(18.0))
-                        .padding(LogicalEdges::xy(px(5.0), px(0.0)))
-                        .flex_shrink(0.0)
-                } else {
-                    LayoutStyle::default().display_none()
-                },
-            );
-        }
-
-        let (chg_txt, chg_col) = match data.change_24h {
-            Some(d) => (format_delta_pp(d), theme.market_color(d >= 0.0)),
-            None => (SmolStr::new_static("--"), p.text_dim),
-        };
-        self.summary_change
-            .sync_styled(window, chg_txt, summary_kpi_ts(theme, chg_col));
-
-        let show_vol = w >= SUMMARY_VOL_BREAKPOINT_PX && data.volume_24h.is_some();
-        let _ = window.set_layout_style(self.summary_vol_slot, inline_slot_layout(show_vol));
-        if let Some(vol) = data.volume_24h {
-            let txt = format_smolstr!(
-                "{} {}",
-                lang.text("widget.prediction_market.volume"),
-                format_compact_usd(vol)
-            );
-            self.summary_vol
-                .sync_styled(window, txt, summary_kpi_ts(theme, p.text_secondary));
-        }
-
-        let show_liq = w >= SUMMARY_LIQ_BREAKPOINT_PX && data.liquidity.is_some();
-        let _ = window.set_layout_style(self.summary_liq_slot, inline_slot_layout(show_liq));
-        if let Some(liq) = data.liquidity {
-            let txt = format_smolstr!(
-                "{} {}",
-                lang.text("widget.prediction_market.liquidity"),
-                format_compact_usd(liq)
-            );
-            self.summary_liq
-                .sync_styled(window, txt, summary_kpi_ts(theme, p.text_muted));
-        }
-
-        let show_cd = w >= SUMMARY_LIQ_BREAKPOINT_PX && data.end_time_ms.is_some();
-        let _ = window.set_layout_style(self.summary_countdown_slot, inline_slot_layout(show_cd));
-        if let Some(end_ms) = data.end_time_ms {
-            let cd = format_countdown_localized(now_ms, end_ms, lang);
-            self.summary_countdown
-                .sync_styled(window, cd, summary_kpi_ts(theme, p.text_muted));
-        }
-
-        let show_oi = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.open_interest.is_some();
-        let _ = window.set_layout_style(self.summary_oi_slot, inline_slot_layout(show_oi));
-        if let Some(oi) = data.open_interest {
-            let txt = format_smolstr!(
-                "{} {}",
-                lang.text("widget.prediction_market.quant.open_interest_short"),
-                format_compact_usd(oi)
-            );
-            self.summary_oi
-                .sync_styled(window, txt, summary_kpi_ts(theme, p.text_muted));
-        }
-
-        let show_ov = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.overround.is_some();
-        let _ = window.set_layout_style(self.summary_overround_slot, inline_slot_layout(show_ov));
-        if let Some(ov) = data.overround {
-            let sum_s = format_overround_pct(ov.sum_prob);
-            let txt = lang
-                .translate()
-                .try_format(
-                    "widget.prediction_market.quant.overround_value",
-                    &[("sum", &sum_s)],
-                )
-                .unwrap_or(sum_s);
-            let col = if ov.vig_pp.abs() > 5.0 {
-                p.warning
-            } else {
-                p.text_muted
-            };
-            self.summary_overround
-                .sync_styled(window, txt, summary_kpi_ts(theme, col));
-        }
-
-        let show_apy = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.implied_apy.is_some();
-        let _ = window.set_layout_style(self.summary_apy_slot, inline_slot_layout(show_apy));
-        if let Some(apy) = data.implied_apy {
-            let apy_s = format_apy(apy.simple_annualized);
-            let txt = lang
-                .translate()
-                .try_format(
-                    "widget.prediction_market.quant.implied_apy_value",
-                    &[("apy", &apy_s)],
-                )
-                .unwrap_or(apy_s);
-            self.summary_apy
-                .sync_styled(window, txt, summary_kpi_ts(theme, p.accent));
-        }
-
-        let _ = window.set_layout_style(
-            self.summary_ext_slot,
-            inline_slot_layout(data.has_external_url),
-        );
-
         let compact_h = body_height.is_finite() && body_height > 0.0 && body_height < 260.0;
         let banner_spec = if compact_h {
             None
@@ -1263,22 +719,212 @@ impl ChromeView {
             }
         };
 
+        if show_wide
+            && let Some(m) = &mut self.monitor
+            && m.summary_wide_badge.is_none()
+        {
+            let b = Badge::new(lang.text("widget.prediction_market.chart.headline_last_trade"))
+                .tone(BadgeTone::Warning)
+                .mount(ui, m.summary_wide_slot);
+            m.summary_wide_badge = Some(b);
+        }
+        if banner_spec.is_some()
+            && let Some(m) = &mut self.monitor
+            && m.oracle_banner.is_none()
+        {
+            m.oracle_banner =
+                Some(AlertBanner::new("", AlertTone::Warning).mount(ui, m.oracle_banner_slot));
+        }
+
+        let theme = ui.theme.clone();
+        let window = &mut *ui.window;
+        let Some(m) = &mut self.monitor else {
+            return;
+        };
+        let p = theme.palette;
+
+        let (badge_lbl, badge_tone) = match data.oracle_status {
+            PredictionOracleStatus::Disputed => (
+                lang.text("widget.prediction_market.oracle.disputed"),
+                BadgeTone::Danger,
+            ),
+            PredictionOracleStatus::Proposed => (
+                lang.text("widget.prediction_market.oracle.proposed"),
+                BadgeTone::Warning,
+            ),
+            PredictionOracleStatus::Resolved => (
+                lang.text("widget.prediction_market.oracle.resolved"),
+                BadgeTone::Neutral,
+            ),
+            PredictionOracleStatus::Active if closing_soon => (
+                lang.text("widget.prediction_market.oracle.closing_soon"),
+                BadgeTone::Warning,
+            ),
+            PredictionOracleStatus::Active => (
+                lang.text("widget.prediction_market.oracle.active"),
+                BadgeTone::Success,
+            ),
+        };
+        m.summary_badge
+            .set_content(window, badge_lbl, badge_tone, &theme);
+
+        m.summary_title
+            .sync_styled(window, data.title.clone(), summary_title_ts(&theme));
+        window.set_tooltip_when_truncated(
+            m.summary_title.node(),
+            m.summary_title.node(),
+            Some(data.title.clone()),
+        );
+
+        let prob_txt = data
+            .headline
+            .map_or_else(|| SmolStr::new_static("--"), |h| format_odds(h.price, unit));
+        m.summary_prob
+            .sync_styled(window, prob_txt, summary_prob_ts(&theme));
+
+        if m.summary_wide_shown != show_wide {
+            m.summary_wide_shown = show_wide;
+            let _ = window.set_layout_style(
+                m.summary_wide_slot,
+                if show_wide {
+                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+
+        let (chg_txt, chg_col) = match data.change_24h {
+            Some(d) => (format_delta_pp(d), theme.market_color(d >= 0.0)),
+            None => (SmolStr::new_static("--"), p.text_dim),
+        };
+        m.summary_change
+            .sync_styled(window, chg_txt, summary_kpi_ts(&theme, chg_col));
+
+        let show_vol = w >= SUMMARY_VOL_BREAKPOINT_PX && data.volume_24h.is_some();
+        if m.last_vol_shown != show_vol {
+            m.last_vol_shown = show_vol;
+            let _ = window.set_layout_style(m.summary_vol_slot, inline_slot_layout(show_vol));
+        }
+        if let Some(vol) = data.volume_24h {
+            let txt = format_smolstr!(
+                "{} {}",
+                lang.text("widget.prediction_market.volume"),
+                format_compact_usd(vol)
+            );
+            m.summary_vol
+                .sync_styled(window, txt, summary_kpi_ts(&theme, p.text_secondary));
+        }
+
+        let show_liq = w >= SUMMARY_LIQ_BREAKPOINT_PX && data.liquidity.is_some();
+        if m.last_liq_shown != show_liq {
+            m.last_liq_shown = show_liq;
+            let _ = window.set_layout_style(m.summary_liq_slot, inline_slot_layout(show_liq));
+        }
+        if let Some(liq) = data.liquidity {
+            let txt = format_smolstr!(
+                "{} {}",
+                lang.text("widget.prediction_market.liquidity"),
+                format_compact_usd(liq)
+            );
+            m.summary_liq
+                .sync_styled(window, txt, summary_kpi_ts(&theme, p.text_muted));
+        }
+
+        let show_cd = w >= SUMMARY_LIQ_BREAKPOINT_PX && data.end_time_ms.is_some();
+        if m.last_cd_shown != show_cd {
+            m.last_cd_shown = show_cd;
+            let _ = window.set_layout_style(m.summary_countdown_slot, inline_slot_layout(show_cd));
+        }
+        if let Some(end_ms) = data.end_time_ms {
+            let cd = format_countdown_localized(now_ms, end_ms, lang);
+            m.summary_countdown
+                .sync_styled(window, cd, summary_kpi_ts(&theme, p.text_muted));
+        }
+
+        let show_oi = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.open_interest.is_some();
+        if m.last_oi_shown != show_oi {
+            m.last_oi_shown = show_oi;
+            let _ = window.set_layout_style(m.summary_oi_slot, inline_slot_layout(show_oi));
+        }
+        if let Some(oi) = data.open_interest {
+            let txt = format_smolstr!(
+                "{} {}",
+                lang.text("widget.prediction_market.quant.open_interest_short"),
+                format_compact_usd(oi)
+            );
+            m.summary_oi
+                .sync_styled(window, txt, summary_kpi_ts(&theme, p.text_muted));
+        }
+
+        let show_ov = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.overround.is_some();
+        if m.last_ov_shown != show_ov {
+            m.last_ov_shown = show_ov;
+            let _ = window.set_layout_style(m.summary_overround_slot, inline_slot_layout(show_ov));
+        }
+        if let Some(ov) = data.overround {
+            let sum_pct = format_overround_pct(ov.sum_prob);
+            let sum_s = if ov.vig_pp.abs() >= 0.05 {
+                let sign = if ov.vig_pp >= 0.0 { "+" } else { "-" };
+                let mag = ov.vig_pp.abs();
+                format_smolstr!("{sum_pct} ({sign}{mag:.1}%)")
+            } else {
+                sum_pct
+            };
+            let txt = lang
+                .translate()
+                .try_format(
+                    "widget.prediction_market.quant.overround_value",
+                    &[("sum", &sum_s)],
+                )
+                .unwrap_or(sum_s);
+            let col = if ov.vig_pp.abs() > 5.0 {
+                p.warning
+            } else {
+                p.text_muted
+            };
+            m.summary_overround
+                .sync_styled(window, txt, summary_kpi_ts(&theme, col));
+        }
+
+        let show_apy = w >= SUMMARY_QUANT_BREAKPOINT_PX && data.implied_apy.is_some();
+        if m.last_apy_shown != show_apy {
+            m.last_apy_shown = show_apy;
+            let _ = window.set_layout_style(m.summary_apy_slot, inline_slot_layout(show_apy));
+        }
+        if let Some(apy) = data.implied_apy {
+            let apy_s = format_apy(apy.simple_annualized);
+            let txt = lang
+                .translate()
+                .try_format(
+                    "widget.prediction_market.quant.implied_apy_value",
+                    &[("apy", &apy_s)],
+                )
+                .unwrap_or(apy_s);
+            m.summary_apy
+                .sync_styled(window, txt, summary_kpi_ts(&theme, p.accent));
+        }
+
+        if m.last_ext_shown != data.has_external_url {
+            m.last_ext_shown = data.has_external_url;
+            let _ = window.set_layout_style(
+                m.summary_ext_slot,
+                inline_slot_layout(data.has_external_url),
+            );
+        }
+
         match banner_spec {
             Some(spec) => {
-                if self.last_oracle_sig.as_ref() != Some(&spec) {
-                    self.oracle_banner.set_content(
-                        window,
-                        spec.tone,
-                        spec.message.clone(),
-                        None,
-                        theme,
-                    );
-                    self.last_oracle_sig = Some(spec);
+                if m.last_oracle_sig.as_ref() != Some(&spec)
+                    && let Some(banner) = &mut m.oracle_banner
+                {
+                    banner.set_content(window, spec.tone, spec.message.clone(), None, &theme);
+                    m.last_oracle_sig = Some(spec);
                 }
-                if !self.oracle_banner_visible {
-                    self.oracle_banner_visible = true;
+                if !m.oracle_banner_visible {
+                    m.oracle_banner_visible = true;
                     let _ = window.set_layout_style(
-                        self.oracle_banner_slot,
+                        m.oracle_banner_slot,
                         LayoutStyle::default()
                             .column()
                             .width_percent(1.0)
@@ -1301,11 +947,12 @@ impl ChromeView {
         end_time_ms: Option<i64>,
         now_ms: i64,
     ) {
-        if let Some(end_ms) = end_time_ms
+        if let Some(m) = &mut self.monitor
+            && let Some(end_ms) = end_time_ms
             && self.last_width >= SUMMARY_LIQ_BREAKPOINT_PX
         {
             let cd = format_countdown_localized(now_ms, end_ms, lang);
-            self.summary_countdown.sync_styled(
+            m.summary_countdown.sync_styled(
                 window,
                 cd,
                 summary_kpi_ts(theme, theme.palette.text_muted),
@@ -1328,7 +975,10 @@ impl ChromeView {
             h.dismiss(ui.window);
             return;
         }
-        let anchor = self.chart_options_btn.root();
+        let Some(m) = &self.monitor else {
+            return;
+        };
+        let anchor = m.chart_options_btn.root();
         let a = Rc::clone(&self.actions);
         let d = self.dispatcher.clone();
         let cfg = config.clone();
@@ -1575,7 +1225,10 @@ impl ChromeView {
             h.dismiss(ui.window);
             return;
         }
-        let anchor = self.scanner_overflow_btn.root();
+        let Some(s) = &self.scanner else {
+            return;
+        };
+        let anchor = s.scanner_overflow_btn.root();
         let a = Rc::clone(&self.actions);
         let d = self.dispatcher.clone();
         let filter = config.scanner.clone();
@@ -1685,82 +1338,717 @@ impl ChromeView {
         config: &PredictionMarketTabConfig,
     ) {
         self.close_popovers(window);
-        self.last_cat_sig.clear();
-        self.last_group_sig.clear();
-        self.last_oracle_sig = None;
 
-        self.scanner_back_btn.sync_theme(window, theme);
-        self.scanner_overflow_btn.sync_theme(window, theme);
-        self.scanner_translate_btn.sync_theme(window, theme);
-        self.scanner_refresh_btn.sync_theme(window, theme);
-        self.monitor_scanner_btn.sync_theme(window, theme);
-        self.monitor_drill_btn.sync_theme(window, theme);
-        self.chart_options_btn.sync_theme(window, theme);
-        self.monitor_translate_btn.sync_theme(window, theme);
-        self.dock_btn.sync_theme(window, theme);
-        self.subpanel_toggle_btn.sync_theme(window, theme);
-        self.summary_ext_btn.sync_theme(window, theme);
-        self.summary_rules_btn.sync_theme(window, theme);
+        let tr_tip = lang.text("widget.prediction_market.ai_translate");
 
-        self.scanner_search.set_placeholder(
-            window,
-            lang.text("widget.prediction_market.scanner.search_placeholder"),
-            theme,
-        );
-        self.scanner_venue_select.set_options(
-            window,
-            build_venue_options(lang),
-            Some(venue_filter_to_idx(config.scanner.venue_filter)),
-            theme,
-        );
-        self.scanner_sort_select.set_options(
-            window,
-            build_sort_options(lang),
-            Some(sort_to_idx(config.scanner.sort)),
-            theme,
-        );
-        let range_labels: Vec<SmolStr> = PredictionRange::ALL
-            .iter()
-            .map(|&r| lang.text(range_i18n_key(r)))
-            .collect();
-        self.range_seg.set_labels(window, &range_labels);
-        self.range_seg.sync_theme(window, theme);
-        self.range_select.set_options(
-            window,
-            build_range_options(lang),
-            Some(range_to_idx(config.range)),
-            theme,
-        );
-        self.chart_mode_seg.set_labels(
-            window,
-            &[
-                lang.text("widget.prediction_market.chart.mode_trend"),
-                lang.text("widget.prediction_market.chart.mode_distribution"),
-            ],
-        );
-        self.chart_mode_seg.sync_theme(window, theme);
+        if let Some(s) = &mut self.scanner {
+            s.last_cat_sig.clear();
+            s.scanner_back_btn.sync_theme(window, theme);
+            s.scanner_overflow_btn.sync_theme(window, theme);
+            s.scanner_translate_btn.sync_theme(window, theme);
+            s.scanner_refresh_btn.sync_theme(window, theme);
 
-        self.summary_title.invalidate_style();
-        self.summary_prob.invalidate_style();
-        self.summary_change.invalidate_style();
-        self.summary_vol.invalidate_style();
-        self.summary_liq.invalidate_style();
-        self.summary_countdown.invalidate_style();
-        self.summary_oi.invalidate_style();
-        self.summary_overround.invalidate_style();
-        self.summary_apy.invalidate_style();
+            let back_lbl = lang.text("widget.prediction_market.scanner.open_monitor");
+            s.scanner_back_btn.set_label(window, back_lbl.clone());
+            window.set_tooltip(s.scanner_back_btn.root(), Some(back_lbl));
+
+            let ov_tip = lang.text("widget.prediction_market.chart.more_options");
+            s.scanner_overflow_btn.set_label(window, ov_tip.clone());
+            window.set_tooltip(s.scanner_overflow_btn.root(), Some(ov_tip));
+
+            s.scanner_translate_btn.set_label(window, tr_tip.clone());
+            window.set_tooltip(s.scanner_translate_btn.root(), Some(tr_tip.clone()));
+
+            let ref_tip = lang.text("widget.prediction_market.scanner.refresh_tooltip");
+            s.scanner_refresh_btn.set_label(window, ref_tip.clone());
+            window.set_tooltip(s.scanner_refresh_btn.root(), Some(ref_tip));
+
+            s.scanner_search.set_placeholder(
+                window,
+                lang.text("widget.prediction_market.scanner.search_placeholder"),
+                theme,
+            );
+            s.scanner_venue_select.set_options(
+                window,
+                build_venue_options(lang),
+                Some(venue_filter_to_idx(config.scanner.venue_filter)),
+                theme,
+            );
+            s.scanner_sort_select.set_options(
+                window,
+                build_sort_options(lang),
+                Some(sort_to_idx(config.scanner.sort)),
+                theme,
+            );
+        }
+
+        if let Some(m) = &mut self.monitor {
+            m.last_group_sig.clear();
+            m.last_oracle_sig = None;
+            m.monitor_scanner_btn.sync_theme(window, theme);
+            m.monitor_drill_btn.sync_theme(window, theme);
+            m.chart_options_btn.sync_theme(window, theme);
+            m.monitor_translate_btn.sync_theme(window, theme);
+            m.dock_btn.sync_theme(window, theme);
+            m.subpanel_toggle_btn.sync_theme(window, theme);
+            m.summary_ext_btn.sync_theme(window, theme);
+            m.summary_rules_btn.sync_theme(window, theme);
+
+            m.monitor_translate_btn.set_label(window, tr_tip.clone());
+            window.set_tooltip(m.monitor_translate_btn.root(), Some(tr_tip));
+
+            let sc_lbl = lang.text("widget.prediction_market.scanner.back_to_scanner");
+            m.monitor_scanner_btn.set_label(window, sc_lbl.clone());
+            window.set_tooltip(m.monitor_scanner_btn.root(), Some(sc_lbl));
+
+            let drill_lbl = lang.text("widget.prediction_market.back_to_compare");
+            m.monitor_drill_btn.set_label(window, drill_lbl.clone());
+            window.set_tooltip(m.monitor_drill_btn.root(), Some(drill_lbl));
+
+            let opt_tip = lang.text("widget.prediction_market.chart_options");
+            m.chart_options_btn.set_label(window, opt_tip.clone());
+            window.set_tooltip(m.chart_options_btn.root(), Some(opt_tip));
+
+            let dock_tip = dock_tooltip(lang, config.subpanel_dock);
+            m.dock_btn.set_label(window, dock_tip.clone());
+            window.set_tooltip(m.dock_btn.root(), Some(dock_tip));
+
+            let sp_tip = subpanel_toggle_tooltip(lang, config.subpanel_open);
+            m.subpanel_toggle_btn.set_label(window, sp_tip.clone());
+            window.set_tooltip(m.subpanel_toggle_btn.root(), Some(sp_tip));
+
+            let ext_tip = lang.text("widget.prediction_market.rules.open_external_generic");
+            m.summary_ext_btn.set_label(window, ext_tip.clone());
+            window.set_tooltip(m.summary_ext_btn.root(), Some(ext_tip));
+
+            let rules_tip = lang.text("widget.prediction_market.rules_button");
+            m.summary_rules_btn.set_label(window, rules_tip.clone());
+            window.set_tooltip(m.summary_rules_btn.root(), Some(rules_tip));
+
+            let range_labels: Vec<SmolStr> = PredictionRange::ALL
+                .iter()
+                .map(|&r| lang.text(range_i18n_key(r)))
+                .collect();
+            m.range_seg.set_labels(window, &range_labels);
+            m.range_seg.sync_theme(window, theme);
+            m.range_select.set_options(
+                window,
+                build_range_options(lang),
+                Some(range_to_idx(config.range)),
+                theme,
+            );
+            if let Some(cm) = &mut m.chart_mode_seg {
+                cm.set_labels(
+                    window,
+                    &[
+                        lang.text("widget.prediction_market.chart.mode_trend"),
+                        lang.text("widget.prediction_market.chart.mode_distribution"),
+                    ],
+                );
+                cm.sync_theme(window, theme);
+            }
+            if let Some(wb) = &mut m.summary_wide_badge {
+                wb.set_content(
+                    window,
+                    lang.text("widget.prediction_market.chart.headline_last_trade"),
+                    BadgeTone::Warning,
+                    theme,
+                );
+            }
+
+            m.summary_title.invalidate_style();
+            m.summary_prob.invalidate_style();
+            m.summary_change.invalidate_style();
+            m.summary_vol.invalidate_style();
+            m.summary_liq.invalidate_style();
+            m.summary_countdown.invalidate_style();
+            m.summary_oi.invalidate_style();
+            m.summary_overround.invalidate_style();
+            m.summary_apy.invalidate_style();
+        }
     }
 
     fn hide_oracle_banner(&mut self, window: &mut Window) {
-        if self.oracle_banner_visible {
-            self.oracle_banner_visible = false;
-            self.last_oracle_sig = None;
-            let _ = window.set_layout_style(
-                self.oracle_banner_slot,
-                LayoutStyle::default().display_none(),
-            );
+        if let Some(m) = &mut self.monitor
+            && m.oracle_banner_visible
+        {
+            m.oracle_banner_visible = false;
+            m.last_oracle_sig = None;
+            let _ = window
+                .set_layout_style(m.oracle_banner_slot, LayoutStyle::default().display_none());
         }
     }
+}
+
+fn mount_scanner_chrome(
+    ui: &mut UiContext<'_>,
+    toolbar_row: NodeId,
+    lang: &LanguageState,
+    config: &PredictionMarketTabConfig,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> ScannerChrome {
+    let sp = ui.theme.spacing;
+    let scanner_bar = ui.mount_box(
+        toolbar_row,
+        toolbar_mode_layout(config.mode == WidgetMode::Scanner),
+        VisualStyle::default(),
+    );
+    let scanner_left = ui.mount_box(
+        scanner_bar,
+        LayoutStyle::default()
+            .row()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .gap(sp.xs, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    let scanner_right = ui.mount_box(
+        scanner_bar,
+        LayoutStyle::default()
+            .row()
+            .flex_shrink(0.0)
+            .align_center()
+            .gap(sp.xs, px(0.0)),
+        VisualStyle::default(),
+    );
+
+    let scanner_back_slot = ui.mount_box(
+        scanner_left,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    let back_lbl = lang.text("widget.prediction_market.scanner.open_monitor");
+    let a_bk = Rc::clone(actions);
+    let d_bk = dispatcher.clone();
+    let scanner_back_btn = Button::icon(IconName::ArrowLeft, back_lbl.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .tooltip(back_lbl)
+        .mount_with(ui, scanner_back_slot, move || {
+            push_action(&a_bk, &d_bk, ViewAction::ReturnToMonitor);
+        });
+
+    let scanner_venue_slot = ui.mount_box(
+        scanner_left,
+        LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        VisualStyle::default(),
+    );
+    let venue_opts = build_venue_options(lang);
+    let venue_sel = venue_filter_to_idx(config.scanner.venue_filter);
+    let a_vn = Rc::clone(actions);
+    let d_vn = dispatcher.clone();
+    let scanner_venue_select = Select::new(venue_opts, Some(venue_sel))
+        .size(ControlSize::Xs)
+        .fit_content(true)
+        .popup_min_width(px(124.0))
+        .popup_side(PopupSide::Bottom)
+        .popup_align(PopupAlign::Start)
+        .mount_with(ui, scanner_venue_slot, move |idx| {
+            push_action(
+                &a_vn,
+                &d_vn,
+                ViewAction::ScannerSelectVenue(idx_to_venue_filter(idx)),
+            );
+        });
+
+    let scanner_cat_slot = ui.mount_box(
+        scanner_left,
+        LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        VisualStyle::default(),
+    );
+    let scanner_cat_keys: Rc<RefCell<Vec<Option<SmolStr>>>> = Rc::new(RefCell::new(vec![None]));
+    let cat_opts = vec![SelectOption::new(
+        "all",
+        lang.text("widget.prediction_market.scanner.all_categories"),
+    )];
+    let ck_cb = Rc::clone(&scanner_cat_keys);
+    let a_ct = Rc::clone(actions);
+    let d_ct = dispatcher.clone();
+    let scanner_cat_select = Select::new(cat_opts, Some(0))
+        .size(ControlSize::Xs)
+        .fit_content(true)
+        .popup_min_width(px(136.0))
+        .popup_side(PopupSide::Bottom)
+        .popup_align(PopupAlign::Start)
+        .mount_with(ui, scanner_cat_slot, move |idx| {
+            let key = ck_cb.borrow().get(idx).cloned().flatten();
+            push_action(&a_ct, &d_ct, ViewAction::ScannerSelectCategory(key));
+        });
+
+    let a_sq = Rc::clone(actions);
+    let d_sq = dispatcher.clone();
+    let a_ss = Rc::clone(actions);
+    let d_ss = dispatcher.clone();
+    let scanner_search = SearchInput::new(config.scanner.search.clone())
+        .placeholder(lang.text("widget.prediction_market.scanner.search_placeholder"))
+        .size(ControlSize::Xs)
+        .width(px(132.0))
+        .mount_with(
+            ui,
+            scanner_left,
+            move |q| {
+                push_action(&a_sq, &d_sq, ViewAction::ScannerSearchChanged(q));
+            },
+            move |q| {
+                push_action(&a_ss, &d_ss, ViewAction::ScannerSearchChanged(q));
+            },
+        );
+
+    let scanner_sort_slot = ui.mount_box(
+        scanner_right,
+        LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        VisualStyle::default(),
+    );
+    let sort_opts = build_sort_options(lang);
+    let sort_sel = sort_to_idx(config.scanner.sort);
+    let a_so = Rc::clone(actions);
+    let d_so = dispatcher.clone();
+    let scanner_sort_select = Select::new(sort_opts, Some(sort_sel))
+        .size(ControlSize::Xs)
+        .fit_content(true)
+        .popup_min_width(px(132.0))
+        .popup_side(PopupSide::Bottom)
+        .popup_align(PopupAlign::End)
+        .mount_with(ui, scanner_sort_slot, move |idx| {
+            push_action(
+                &a_so,
+                &d_so,
+                ViewAction::ScannerSelectSort(idx_to_sort(idx)),
+            );
+        });
+
+    let scanner_overflow_slot = ui.mount_box(
+        scanner_right,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    let ov_tip = lang.text("widget.prediction_market.chart.more_options");
+    let a_ov = Rc::clone(actions);
+    let d_ov = dispatcher.clone();
+    let scanner_overflow_btn = Button::icon(IconName::Sliders, ov_tip.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .tooltip(ov_tip)
+        .mount_with(ui, scanner_overflow_slot, move || {
+            push_action(&a_ov, &d_ov, ViewAction::ScannerToggleOverflow);
+        });
+
+    let tr_tip = lang.text("widget.prediction_market.ai_translate");
+    let a_tr1 = Rc::clone(actions);
+    let d_tr1 = dispatcher.clone();
+    let scanner_translate_btn = Button::icon(IconName::Translate, tr_tip.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .active(config.scanner.ai_translate_enabled)
+        .tooltip(tr_tip)
+        .mount_with(ui, scanner_right, move || {
+            push_action(&a_tr1, &d_tr1, ViewAction::ToggleAiTranslate);
+        });
+
+    let ref_tip = lang.text("widget.prediction_market.scanner.refresh_tooltip");
+    let a_rf = Rc::clone(actions);
+    let d_rf = dispatcher.clone();
+    let scanner_refresh_btn = Button::icon(IconName::Refresh, ref_tip.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .tooltip(ref_tip)
+        .mount_with(ui, scanner_right, move || {
+            push_action(&a_rf, &d_rf, ViewAction::ScannerRefresh);
+        });
+
+    ScannerChrome {
+        scanner_bar,
+        scanner_back_slot,
+        scanner_back_btn,
+        scanner_venue_slot,
+        scanner_venue_select,
+        scanner_cat_slot,
+        scanner_cat_select,
+        scanner_cat_keys,
+        scanner_search,
+        scanner_sort_slot,
+        scanner_sort_select,
+        scanner_overflow_slot,
+        scanner_overflow_btn,
+        scanner_translate_btn,
+        scanner_refresh_btn,
+        last_cat_sig: Vec::new(),
+    }
+}
+
+fn mount_monitor_chrome(
+    ui: &mut UiContext<'_>,
+    toolbar_row: NodeId,
+    monitor_header_slot: NodeId,
+    lang: &LanguageState,
+    config: &PredictionMarketTabConfig,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> MonitorChrome {
+    let theme = ui.theme.clone();
+    let p = theme.palette;
+    let sp = theme.spacing;
+
+    let monitor_bar = ui.mount_box(
+        toolbar_row,
+        toolbar_mode_layout(config.mode == WidgetMode::Monitor),
+        VisualStyle::default(),
+    );
+    let monitor_left = ui.mount_box(
+        monitor_bar,
+        LayoutStyle::default()
+            .row()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .gap(sp.xs, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    let monitor_right = ui.mount_box(
+        monitor_bar,
+        LayoutStyle::default()
+            .row()
+            .flex_shrink(0.0)
+            .align_center()
+            .gap(sp.xs, px(0.0)),
+        VisualStyle::default(),
+    );
+
+    let sc_lbl = lang.text("widget.prediction_market.scanner.back_to_scanner");
+    let a_sc = Rc::clone(actions);
+    let d_sc = dispatcher.clone();
+    let monitor_scanner_btn = Button::icon(IconName::Compass, sc_lbl.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .inline_label(Some(sc_lbl.clone()))
+        .tooltip(sc_lbl)
+        .mount_with(ui, monitor_left, move || {
+            push_action(&a_sc, &d_sc, ViewAction::SwitchToScanner);
+        });
+
+    let monitor_drill_slot = ui.mount_box(
+        monitor_left,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    let drill_lbl = lang.text("widget.prediction_market.back_to_compare");
+    let a_dr = Rc::clone(actions);
+    let d_dr = dispatcher.clone();
+    let monitor_drill_btn = Button::icon(IconName::ArrowLeft, drill_lbl.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .tooltip(drill_lbl)
+        .mount_with(ui, monitor_drill_slot, move || {
+            push_action(&a_dr, &d_dr, ViewAction::ExitDrilldown);
+        });
+
+    let monitor_group_slot = ui.mount_box(
+        monitor_left,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    let monitor_group_keys: Rc<RefCell<Vec<Option<SmolStr>>>> = Rc::new(RefCell::new(vec![None]));
+
+    let range_seg_slot = ui.mount_box(
+        monitor_left,
+        LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        VisualStyle::default(),
+    );
+    let range_seg_opts: Vec<SegmentedOption> = PredictionRange::ALL
+        .iter()
+        .map(|&r| {
+            let lbl = lang.text(range_i18n_key(r));
+            SegmentedOption::new(range_i18n_key(r), lbl)
+        })
+        .collect();
+    let a_rs = Rc::clone(actions);
+    let d_rs = dispatcher.clone();
+    let range_seg = SegmentedControl::new(range_seg_opts, range_to_idx(config.range))
+        .size(ControlSize::Xs)
+        .tabular(true)
+        .a11y_label(lang.text("widget.prediction_market.timeframe"))
+        .mount_with(ui, range_seg_slot, move |idx| {
+            push_action(&a_rs, &d_rs, ViewAction::SelectRange(idx_to_range(idx)));
+        });
+
+    let range_select_slot = ui.mount_box(
+        monitor_left,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    let range_sel_opts = build_range_options(lang);
+    let a_rsl = Rc::clone(actions);
+    let d_rsl = dispatcher.clone();
+    let range_select = Select::new(range_sel_opts, Some(range_to_idx(config.range)))
+        .size(ControlSize::Xs)
+        .fit_content(true)
+        .popup_min_width(px(80.0))
+        .popup_side(PopupSide::Bottom)
+        .popup_align(PopupAlign::Start)
+        .mount_with(ui, range_select_slot, move |idx| {
+            push_action(&a_rsl, &d_rsl, ViewAction::SelectRange(idx_to_range(idx)));
+        });
+
+    let chart_mode_slot = ui.mount_box(
+        monitor_left,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+
+    let opt_tip = lang.text("widget.prediction_market.chart_options");
+    let a_opt = Rc::clone(actions);
+    let d_opt = dispatcher.clone();
+    let chart_options_btn = Button::icon(IconName::Sliders, opt_tip.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .tooltip(opt_tip)
+        .mount_with(ui, monitor_right, move || {
+            push_action(&a_opt, &d_opt, ViewAction::ToggleChartOptionsPopover);
+        });
+
+    let tr_tip = lang.text("widget.prediction_market.ai_translate");
+    let a_tr2 = Rc::clone(actions);
+    let d_tr2 = dispatcher.clone();
+    let monitor_translate_btn = Button::icon(IconName::Translate, tr_tip.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .active(config.ai_translate_enabled)
+        .tooltip(tr_tip)
+        .mount_with(ui, monitor_right, move || {
+            push_action(&a_tr2, &d_tr2, ViewAction::ToggleAiTranslate);
+        });
+
+    let dock_slot = ui.mount_box(
+        monitor_right,
+        LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        VisualStyle::default(),
+    );
+    let dock_tip = dock_tooltip(lang, config.subpanel_dock);
+    let a_dk = Rc::clone(actions);
+    let d_dk = dispatcher.clone();
+    let dock_btn = Button::icon(dock_icon(config.subpanel_dock), dock_tip.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .tooltip(dock_tip)
+        .mount_with(ui, dock_slot, move || {
+            push_action(&a_dk, &d_dk, ViewAction::ToggleSubPanelDock);
+        });
+
+    let subpanel_toggle_slot = ui.mount_box(
+        monitor_right,
+        LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        VisualStyle::default(),
+    );
+    let sp_tip = subpanel_toggle_tooltip(lang, config.subpanel_open);
+    let a_sp = Rc::clone(actions);
+    let d_sp = dispatcher.clone();
+    let subpanel_toggle_btn = Button::icon(IconName::SquareSplitHorizontal, sp_tip.clone())
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Xs)
+        .active(config.subpanel_open)
+        .tooltip(sp_tip)
+        .mount_with(ui, subpanel_toggle_slot, move || {
+            push_action(&a_sp, &d_sp, ViewAction::ToggleSubPanelOpen);
+        });
+
+    let summary_root = ui.mount_box(
+        monitor_header_slot,
+        summary_root_layout(config.mode == WidgetMode::Monitor),
+        VisualStyle::default(),
+    );
+    let summary_row = ui.mount_box(
+        summary_root,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .height(px(SUMMARY_STRIP_H_PX))
+            .flex_shrink(0.0)
+            .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+            .align_center()
+            .justify_between()
+            .gap(sp.sm, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    Separator::horizontal().mount(ui, summary_root);
+
+    let sum_left = ui.mount_box(
+        summary_row,
+        LayoutStyle::default()
+            .row()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .gap(sp.xs, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    let summary_badge = Badge::new(lang.text("widget.prediction_market.oracle.active"))
+        .tone(BadgeTone::Success)
+        .mount(ui, sum_left);
+    let title_ts = summary_title_ts(&theme);
+    let sum_title_n = ui.mount_text_styled(
+        sum_left,
+        SmolStr::new_static(""),
+        title_ts.clone(),
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .overflow_hidden(),
+    );
+
+    let sum_right = ui.mount_box(
+        summary_row,
+        LayoutStyle::default()
+            .row()
+            .flex_shrink(0.0)
+            .align_center()
+            .gap(sp.xs, px(0.0)),
+        VisualStyle::default(),
+    );
+
+    let prob_ts = summary_prob_ts(&theme);
+    let sum_prob_n = ui.mount_text_styled(
+        sum_right,
+        SmolStr::new_static("--"),
+        prob_ts.clone(),
+        LayoutStyle::default().width(px(52.0)).flex_shrink(0.0),
+    );
+    let summary_wide_slot = ui.mount_box(
+        sum_right,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+
+    let chg_ts = summary_kpi_ts(&theme, p.text_secondary);
+    let sum_chg_n = ui.mount_text_styled(
+        sum_right,
+        SmolStr::new_static("--"),
+        chg_ts.clone(),
+        LayoutStyle::default().width(px(54.0)).flex_shrink(0.0),
+    );
+
+    let (summary_vol_slot, summary_vol) = mount_kpi_slot(ui, sum_right, px(76.0), &theme);
+    let (summary_liq_slot, summary_liq) = mount_kpi_slot(ui, sum_right, px(72.0), &theme);
+    let (summary_countdown_slot, summary_countdown) =
+        mount_kpi_slot(ui, sum_right, px(64.0), &theme);
+    let (summary_oi_slot, summary_oi) = mount_kpi_slot(ui, sum_right, px(68.0), &theme);
+    let (summary_overround_slot, summary_overround) =
+        mount_kpi_slot(ui, sum_right, px(132.0), &theme);
+    let (summary_apy_slot, summary_apy) = mount_kpi_slot(ui, sum_right, px(66.0), &theme);
+
+    let summary_ext_slot = ui.mount_box(
+        sum_right,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    let ext_tip = lang.text("widget.prediction_market.rules.open_external_generic");
+    let a_ext = Rc::clone(actions);
+    let d_ext = dispatcher.clone();
+    let summary_ext_btn = Button::icon(IconName::ExternalLink, ext_tip.clone())
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .tooltip(ext_tip)
+        .mount_with(ui, summary_ext_slot, move || {
+            push_action(&a_ext, &d_ext, ViewAction::OpenExternalUrl);
+        });
+
+    let rules_tip = lang.text("widget.prediction_market.rules_button");
+    let a_rl = Rc::clone(actions);
+    let d_rl = dispatcher.clone();
+    let summary_rules_btn = Button::icon(IconName::Article, rules_tip.clone())
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .tooltip(rules_tip)
+        .mount_with(ui, sum_right, move || {
+            push_action(&a_rl, &d_rl, ViewAction::OpenRulesTab);
+        });
+
+    let oracle_banner_slot = ui.mount_box(
+        monitor_header_slot,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+
+    MonitorChrome {
+        monitor_bar,
+        monitor_scanner_btn,
+        monitor_drill_slot,
+        monitor_drill_btn,
+        monitor_group_slot,
+        monitor_group_select: None,
+        monitor_group_keys,
+        range_seg_slot,
+        range_seg,
+        range_select_slot,
+        range_select,
+        chart_mode_slot,
+        chart_mode_seg: None,
+        chart_options_btn,
+        monitor_translate_btn,
+        dock_slot,
+        dock_btn,
+        subpanel_toggle_slot,
+        subpanel_toggle_btn,
+        summary_root,
+        summary_badge,
+        summary_title: FixedBoxText::new(sum_title_n, SmolStr::new_static(""), &title_ts),
+        summary_prob: FixedBoxText::new(sum_prob_n, SmolStr::new_static("--"), &prob_ts),
+        summary_wide_slot,
+        summary_wide_badge: None,
+        summary_wide_shown: false,
+        summary_change: FixedBoxText::new(sum_chg_n, SmolStr::new_static("--"), &chg_ts),
+        summary_vol_slot,
+        summary_vol,
+        summary_liq_slot,
+        summary_liq,
+        summary_countdown_slot,
+        summary_countdown,
+        summary_oi_slot,
+        summary_oi,
+        summary_overround_slot,
+        summary_overround,
+        summary_apy_slot,
+        summary_apy,
+        summary_ext_slot,
+        summary_ext_btn,
+        summary_rules_btn,
+        oracle_banner_slot,
+        oracle_banner: None,
+        oracle_banner_visible: false,
+        last_oracle_sig: None,
+        last_group_sig: Vec::new(),
+        last_drill_shown: false,
+        last_group_shown: false,
+        last_use_range_seg: true,
+        last_chart_mode_shown: false,
+        last_dock_shown: true,
+        last_sub_toggle_shown: true,
+        last_scanner_lbl_shown: true,
+        last_vol_shown: false,
+        last_liq_shown: false,
+        last_cd_shown: false,
+        last_oi_shown: false,
+        last_ov_shown: false,
+        last_apy_shown: false,
+        last_ext_shown: false,
+    }
+}
+
+fn monitor_header_slot_layout(shown: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .column()
+        .width_percent(1.0)
+        .flex_shrink(0.0);
+    if shown { base } else { base.display_none() }
 }
 
 fn mount_switch_row(
@@ -1802,7 +2090,10 @@ fn mount_kpi_slot(
         slot,
         SmolStr::new_static(""),
         ts.clone(),
-        LayoutStyle::default().width(width).flex_shrink(0.0),
+        LayoutStyle::default()
+            .width(width)
+            .flex_shrink(0.0)
+            .overflow_hidden(),
     );
     (slot, FixedBoxText::new(n, SmolStr::new_static(""), &ts))
 }
