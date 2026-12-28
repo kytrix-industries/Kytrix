@@ -37,11 +37,12 @@ use crate::{
     store::{SeriesStore, TranslationCache, primary_leg_of_market},
     view::{
         actions::{ActionSink, ViewAction, push_action},
-        text_sync::{FixedBoxText, effective_row_height},
+        text_sync::{
+            FixedBoxText, MAX_VIRTUAL_POOL_SLOTS, compute_visible_pool_count, effective_row_height,
+        },
     },
 };
 
-const OUTCOMES_POOL_CAPACITY: usize = 24;
 const OUTCOMES_ROW_H_PX: f32 = 30.0;
 const OUTCOMES_HEADER_H_PX: f32 = 24.0;
 const PROB_BAR_OPACITY: f32 = 0.16;
@@ -228,6 +229,21 @@ impl OutcomesView {
             VisualStyle::default(),
         );
 
+        let prev_size = Rc::new(Cell::new((0.0f32, 0.0f32)));
+        let a_lay = Rc::clone(&actions);
+        let d_lay = dispatcher.clone();
+        ui.window.on_layout_change(list_slot, move |geom, _| {
+            let w = geom.world_rect.size.width.0;
+            let h = geom.world_rect.size.height.0;
+            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                let (pw, ph) = prev_size.get();
+                if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
+                    prev_size.set((w, h));
+                    push_action(&a_lay, &d_lay, ViewAction::OutcomesListResized);
+                }
+            }
+        });
+
         let a_sc_t = Rc::clone(&actions);
         let d_sc_t = dispatcher.clone();
         ui.window
@@ -269,11 +285,14 @@ impl OutcomesView {
         let rows_layer = ui.mount_box(
             list_slot,
             LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .relative()
                 .overflow_hidden(),
             VisualStyle::default(),
         );
+        ui.window.set_pointer_transparent(rows_layer, true);
 
         let empty_slot = ui.mount_box(
             list_slot,
@@ -309,7 +328,7 @@ impl OutcomesView {
             rows_layer,
             empty_slot,
             empty_visible: true,
-            slots: Vec::with_capacity(OUTCOMES_POOL_CAPACITY),
+            slots: Vec::new(),
             pool: KeyedSlotPool::with_capacity(0),
             scrollbar,
             last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
@@ -328,7 +347,7 @@ impl OutcomesView {
     }
 
     fn ensure_slots(&mut self, ui: &mut UiContext<'_>, needed: usize) {
-        let target = needed.min(OUTCOMES_POOL_CAPACITY);
+        let target = needed.min(MAX_VIRTUAL_POOL_SLOTS);
         if self.slots.len() >= target {
             return;
         }
@@ -500,6 +519,21 @@ impl OutcomesView {
 
     pub const fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn list_slot(&self) -> NodeId {
+        self.list_slot
+    }
+
+    pub fn visible_row_nodes(&self) -> Vec<NodeId> {
+        self.pool
+            .bindings()
+            .iter()
+            .filter_map(|b| {
+                let s = self.slots.get(b.slot)?;
+                s.active.then_some(s.row_node)
+            })
+            .collect()
     }
 
     pub fn rect_changed(&self, window: &Window) -> bool {
@@ -792,14 +826,9 @@ impl OutcomesView {
         self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll);
 
         let first_idx = ((self.scroll_y / eff_h).floor().max(0.0) as usize).min(total_rows);
-        let vis_count = if vp_h > 1.0 {
-            ((vp_h / eff_h).ceil() as usize + 2).min(OUTCOMES_POOL_CAPACITY)
-        } else {
-            16.min(OUTCOMES_POOL_CAPACITY)
-        };
+        let vis_count = compute_visible_pool_count(vp_h, eff_h, 2, 16);
         let end_idx = (first_idx + vis_count).min(total_rows);
-        let needed_slots = total_rows.min(vis_count).min(OUTCOMES_POOL_CAPACITY);
-        self.ensure_slots(ui, needed_slots);
+        self.ensure_slots(ui, vis_count);
 
         let theme = ui.theme.clone();
         let window = &mut *ui.window;

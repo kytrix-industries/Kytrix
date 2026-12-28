@@ -47,11 +47,12 @@ use crate::{
     store::{ScannerStore, TranslationCache, VenueScannerStatus},
     view::{
         actions::{ActionSink, ViewAction, push_action, record_scanner_mount},
-        text_sync::{FixedBoxText, effective_row_height},
+        text_sync::{
+            FixedBoxText, MAX_VIRTUAL_POOL_SLOTS, compute_visible_pool_count, effective_row_height,
+        },
     },
 };
 
-const SCANNER_POOL_CAP: usize = 26;
 const SCANNER_ROW_H_PX: f32 = 34.0;
 const SCANNER_HEADER_H_PX: f32 = 24.0;
 const DOUBLE_CLICK_S: f64 = 0.35;
@@ -175,7 +176,7 @@ impl ScannerView {
         let h_start = header_ts(&theme, TextAlign::Start);
         let h_end = header_ts(&theme, TextAlign::End);
 
-        let ev_lbl = lang.text("widget.prediction_market.scanner.title");
+        let ev_lbl = lang.text("widget.prediction_market.scanner.col_market");
         let pr_lbl = lang.text("widget.prediction_market.outcomes_prob");
         let ch_lbl = lang.text("widget.prediction_market.scanner.change_24h");
         let vo_lbl = lang.text("widget.prediction_market.volume_24h");
@@ -268,6 +269,21 @@ impl ScannerView {
             VisualStyle::default(),
         );
 
+        let prev_size = Rc::new(Cell::new((0.0f32, 0.0f32)));
+        let a_lay = Rc::clone(&actions);
+        let d_lay = dispatcher.clone();
+        ui.window.on_layout_change(list_slot, move |geom, _| {
+            let w = geom.world_rect.size.width.0;
+            let h = geom.world_rect.size.height.0;
+            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                let (pw, ph) = prev_size.get();
+                if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
+                    prev_size.set((w, h));
+                    push_action(&a_lay, &d_lay, ViewAction::ScannerListResized);
+                }
+            }
+        });
+
         let a_sc_t = Rc::clone(&actions);
         let d_sc_t = dispatcher.clone();
         ui.window
@@ -298,11 +314,14 @@ impl ScannerView {
         let rows_layer = ui.mount_box(
             list_slot,
             LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .relative()
                 .overflow_hidden(),
             VisualStyle::default(),
         );
+        ui.window.set_pointer_transparent(rows_layer, true);
 
         let empty_slot = ui.mount_box(
             list_slot,
@@ -336,7 +355,7 @@ impl ScannerView {
             rows_layer,
             empty_slot,
             last_empty: ScannerEmptyKind::None,
-            slots: Vec::with_capacity(SCANNER_POOL_CAP),
+            slots: Vec::new(),
             pool: KeyedSlotPool::with_capacity(0),
             scrollbar,
             last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
@@ -358,7 +377,7 @@ impl ScannerView {
     }
 
     fn ensure_slots(&mut self, ui: &mut UiContext<'_>, needed: usize) {
-        let target = needed.min(SCANNER_POOL_CAP);
+        let target = needed.min(MAX_VIRTUAL_POOL_SLOTS);
         if self.slots.len() >= target {
             return;
         }
@@ -569,6 +588,21 @@ impl ScannerView {
         self.root
     }
 
+    pub const fn list_slot(&self) -> NodeId {
+        self.list_slot
+    }
+
+    pub fn visible_row_nodes(&self) -> Vec<NodeId> {
+        self.pool
+            .bindings()
+            .iter()
+            .filter_map(|b| {
+                let s = self.slots.get(b.slot)?;
+                s.active.then_some(s.row_node)
+            })
+            .collect()
+    }
+
     pub fn rect_changed(&self, window: &Window) -> bool {
         let r = window.node_screen_rect(self.list_slot);
         (r.origin.x.0 - self.last_rect.origin.x.0).abs() > 0.25
@@ -688,7 +722,7 @@ impl ScannerView {
         self.hdr_apy.invalidate_style();
         self.hdr_event.sync_styled(
             ui.window,
-            lang.text("widget.prediction_market.scanner.title"),
+            lang.text("widget.prediction_market.scanner.col_market"),
             h_start,
         );
         self.hdr_prob.sync_styled(
@@ -799,13 +833,9 @@ impl ScannerView {
         self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll);
 
         let first_idx = ((self.scroll_y / eff_h).floor().max(0.0) as usize).min(total_rows);
-        let vis_count = if vp_h > 1.0 {
-            ((vp_h / eff_h).ceil() as usize + 2).min(SCANNER_POOL_CAP)
-        } else {
-            16.min(SCANNER_POOL_CAP)
-        };
+        let vis_count = compute_visible_pool_count(vp_h, eff_h, 2, 16);
         let end_idx = (first_idx + vis_count).min(total_rows);
-        self.ensure_slots(ui, total_rows.min(vis_count).min(SCANNER_POOL_CAP));
+        self.ensure_slots(ui, vis_count);
 
         self.pool.reconcile((first_idx..end_idx).filter_map(|ri| {
             scanner

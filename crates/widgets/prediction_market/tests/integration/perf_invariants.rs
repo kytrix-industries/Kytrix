@@ -411,7 +411,7 @@ fn inv_07_monitor_draw_calls_bounded_all_modes() {
     h.pump_until_idle(25);
 
     for (label, max_dc) in [
-        ("Yes/No Chart", 80usize),
+        ("Binary", 80usize),
         ("Order Book", 72),
         ("Depth", 72),
         ("Trades", 72),
@@ -1165,7 +1165,7 @@ fn inv_25_subtab_roundtrip_and_dock_toggle_zero_mount_churn() {
         "Order Book",
         "Depth",
         "Trades",
-        "Yes/No Chart",
+        "Binary",
         "Rules",
         "Outcomes",
     ] {
@@ -1186,16 +1186,16 @@ fn inv_25_subtab_roundtrip_and_dock_toggle_zero_mount_churn() {
         "Order Book",
         "Depth",
         "Trades",
-        "Yes/No Chart",
+        "Binary",
         "Rules",
         "Outcomes",
     ] {
         h.click_text(tab);
         h.pump_until_idle(20);
     }
-    h.click_a11y(accesskit::Role::RadioButton, "Top-bottom split");
+    h.click_a11y(accesskit::Role::Button, "Switch to top-bottom split");
     h.pump_until_idle(20);
-    h.click_a11y(accesskit::Role::RadioButton, "Side-by-side split");
+    h.click_a11y(accesskit::Role::Button, "Switch to side-by-side split");
     h.pump_until_idle(20);
     h.click_a11y(accesskit::Role::Button, "Collapse sub-panel");
     h.pump_until_idle(20);
@@ -1825,7 +1825,7 @@ fn inv_32_detail_modal_promote_and_dismiss_zero_node_leak() {
             h.window().has_open_modal(),
             "cycle {cycle}: Tier 3 click must open Detail Modal"
         );
-        for tab in ["Order Book", "Depth", "Trades", "Yes/No Chart"] {
+        for tab in ["Order Book", "Depth", "Trades", "Binary"] {
             h.click_text(tab);
             h.pump_until_idle(25);
         }
@@ -1853,7 +1853,7 @@ fn inv_32_detail_modal_promote_and_dismiss_zero_node_leak() {
         pm_widget(&h, &h.primary_pane).detail_host_mode(),
         DetailHostMode::DockRight
     );
-    for tab in ["Order Book", "Depth", "Trades", "Yes/No Chart"] {
+    for tab in ["Order Book", "Depth", "Trades", "Binary"] {
         h.click_text(tab);
         h.pump_until_idle(25);
     }
@@ -1871,7 +1871,7 @@ fn inv_32_detail_modal_promote_and_dismiss_zero_node_leak() {
         click_outcome_row_by_label(&mut h, "Outcome 00");
         h.pump_until_idle(25);
         assert!(h.window().has_open_modal());
-        for tab in ["Order Book", "Depth", "Trades", "Yes/No Chart"] {
+        for tab in ["Order Book", "Depth", "Trades", "Binary"] {
             h.click_text(tab);
             h.pump_until_idle(25);
         }

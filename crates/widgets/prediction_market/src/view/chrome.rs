@@ -174,6 +174,7 @@ struct MonitorChrome {
     subpanel_toggle_slot: NodeId,
     subpanel_toggle_btn: ButtonHandle,
     summary_root: NodeId,
+    summary_row: NodeId,
     summary_badge: BadgeHandle,
     last_badge_sig: Option<(SmolStr, BadgeTone)>,
     summary_title: FixedBoxText,
@@ -194,6 +195,7 @@ struct MonitorChrome {
     last_sub_toggle_shown: bool,
     last_scanner_lbl_shown: bool,
     last_ext_shown: bool,
+    last_summary_compact: bool,
 }
 
 pub struct ChromeView {
@@ -412,12 +414,14 @@ impl ChromeView {
                     m.monitor_bar,
                     toolbar_mode_layout(config.mode == WidgetMode::Monitor),
                 );
+                let summary_h = if m.last_summary_compact {
+                    theme.chrome.compact_row_height.0
+                } else {
+                    theme.chrome.pane_toolbar.0
+                };
                 let _ = ui.window.set_layout_style(
                     m.summary_root,
-                    summary_root_layout(
-                        config.mode == WidgetMode::Monitor,
-                        theme.chrome.pane_toolbar.0,
-                    ),
+                    summary_root_layout(config.mode == WidgetMode::Monitor, summary_h),
                 );
             }
             let _ = ui.window.set_layout_style(
@@ -786,6 +790,20 @@ impl ChromeView {
         };
         let p = theme.palette;
         let sp = theme.spacing;
+
+        if m.last_summary_compact != compact_h {
+            m.last_summary_compact = compact_h;
+            let bar_h = if compact_h {
+                theme.chrome.compact_row_height.0
+            } else {
+                theme.chrome.pane_toolbar.0
+            };
+            let _ = window.set_layout_style(
+                m.summary_root,
+                summary_root_layout(self.last_mode == Some(WidgetMode::Monitor), bar_h),
+            );
+            let _ = window.set_layout_style(m.summary_row, summary_row_layout(bar_h, sp));
+        }
 
         let (badge_lbl, badge_tone) = match data.oracle_status {
             PredictionOracleStatus::Disputed => (
@@ -2118,16 +2136,7 @@ fn mount_monitor_chrome(
     );
     let summary_row = ui.mount_box(
         summary_root,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .height(ch.pane_toolbar)
-            .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(sp.xs, px(0.0)))
-            .align_center()
-            .justify_between()
-            .gap(sp.sm, px(0.0))
-            .overflow_hidden(),
+        summary_row_layout(ch.pane_toolbar.0, sp),
         VisualStyle::default(),
     );
     Separator::horizontal().mount(ui, summary_root);
@@ -2237,6 +2246,7 @@ fn mount_monitor_chrome(
         subpanel_toggle_slot,
         subpanel_toggle_btn,
         summary_root,
+        summary_row,
         summary_badge,
         last_badge_sig: Some((init_badge_lbl, BadgeTone::Success)),
         summary_title: FixedBoxText::new(sum_title_n, SmolStr::new_static(""), &title_ts),
@@ -2257,6 +2267,7 @@ fn mount_monitor_chrome(
         last_sub_toggle_shown: true,
         last_scanner_lbl_shown: true,
         last_ext_shown: false,
+        last_summary_compact: false,
     }
 }
 
@@ -2660,6 +2671,19 @@ fn summary_root_layout(shown: bool, bar_h: f32) -> LayoutStyle {
         .flex_shrink(0.0)
         .overflow_hidden();
     if shown { base } else { base.display_none() }
+}
+
+fn summary_row_layout(bar_h: f32, sp: ui::theme::SpacingTokens) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(px(bar_h))
+        .flex_shrink(0.0)
+        .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+        .align_center()
+        .justify_between()
+        .gap(sp.sm, px(0.0))
+        .overflow_hidden()
 }
 
 fn inline_slot_layout(shown: bool) -> LayoutStyle {

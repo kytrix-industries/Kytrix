@@ -9,12 +9,17 @@ pub const BREAKPOINT_NARROW_MAX: f32 = 520.0;
 pub const BREAKPOINT_MEDIUM_MAX: f32 = 840.0;
 pub const DETAIL_DOCK_RIGHT_MIN_W_PX: f32 = 620.0;
 pub const DETAIL_DOCK_BOTTOM_MIN_H_PX: f32 = 380.0;
+pub const DETAIL_SPLITTER_HIT_PX: f32 = 6.0;
 pub const DETAIL_RIGHT_RATIO: f32 = 0.45;
 pub const DETAIL_RIGHT_MIN_W_PX: f32 = 280.0;
 pub const DETAIL_RIGHT_MAX_W_PX: f32 = 480.0;
+pub const DETAIL_RIGHT_DRAG_MAX_W_PX: f32 = 720.0;
+pub const DETAIL_RIGHT_OUTCOMES_MIN_W_PX: f32 = 280.0;
 pub const DETAIL_BOTTOM_RATIO: f32 = 0.48;
 pub const DETAIL_BOTTOM_MIN_H_PX: f32 = 200.0;
 pub const DETAIL_BOTTOM_MAX_H_PX: f32 = 320.0;
+pub const DETAIL_BOTTOM_DRAG_MAX_H_PX: f32 = 560.0;
+pub const DETAIL_BOTTOM_OUTCOMES_MIN_H_PX: f32 = 140.0;
 pub const MIN_VISIBLE_SPAN_MS: f64 = 60_000.0;
 pub const WHEEL_ZOOM_SENSITIVITY: f64 = 0.0018;
 pub const XAXIS_STRETCH_SENSITIVITY: f64 = 0.006;
@@ -39,6 +44,19 @@ impl BreakpointTier {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DetailInlineDock {
+    Right,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DetailInlinePrefs {
+    pub dock_pref: Option<DetailInlineDock>,
+    pub right_width_px: Option<f32>,
+    pub bottom_height_px: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DetailHostMode {
     #[default]
@@ -59,31 +77,110 @@ fn finite_pos(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
-pub fn resolve_detail_inline_tier(sub_w: f32, sub_h: f32) -> DetailHostLayout {
+pub fn can_toggle_detail_inline_dock(sub_w: f32, sub_h: f32) -> bool {
+    sub_w.is_finite()
+        && sub_w >= DETAIL_DOCK_RIGHT_MIN_W_PX
+        && sub_h.is_finite()
+        && sub_h >= DETAIL_DOCK_BOTTOM_MIN_H_PX
+}
+
+pub fn clamp_detail_right_width(desired_px: f32, sub_w: f32) -> f32 {
+    let w = finite_pos(sub_w);
+    let avail = (w - DETAIL_SPLITTER_HIT_PX).max(0.0);
+    let lo = DETAIL_RIGHT_MIN_W_PX.min(avail);
+    let hi = DETAIL_RIGHT_DRAG_MAX_W_PX
+        .min((avail - DETAIL_RIGHT_OUTCOMES_MIN_W_PX).max(0.0))
+        .max(lo);
+    let d = if desired_px.is_finite() {
+        desired_px
+    } else if desired_px.is_sign_positive() && desired_px.is_infinite() {
+        hi
+    } else {
+        lo
+    };
+    clamp_f32(d, lo, hi)
+}
+
+pub fn clamp_detail_bottom_height(desired_px: f32, sub_h: f32) -> f32 {
+    let h = finite_pos(sub_h);
+    let avail = (h - DETAIL_SPLITTER_HIT_PX).max(0.0);
+    let lo = DETAIL_BOTTOM_MIN_H_PX.min(avail);
+    let hi = DETAIL_BOTTOM_DRAG_MAX_H_PX
+        .min((avail - DETAIL_BOTTOM_OUTCOMES_MIN_H_PX).max(0.0))
+        .max(lo);
+    let d = if desired_px.is_finite() {
+        desired_px
+    } else if desired_px.is_sign_positive() && desired_px.is_infinite() {
+        hi
+    } else {
+        lo
+    };
+    clamp_f32(d, lo, hi)
+}
+
+fn detail_right_layout(w: f32, right_width_px: Option<f32>) -> DetailHostLayout {
+    let inline_extent_px = match right_width_px {
+        Some(desired) => clamp_detail_right_width(desired, w),
+        None => clamp_f32(
+            w * DETAIL_RIGHT_RATIO,
+            DETAIL_RIGHT_MIN_W_PX,
+            DETAIL_RIGHT_MAX_W_PX,
+        ),
+    };
+    DetailHostLayout {
+        mode: DetailHostMode::DockRight,
+        inline_extent_px,
+    }
+}
+
+fn detail_bottom_layout(h: f32, bottom_height_px: Option<f32>) -> DetailHostLayout {
+    let inline_extent_px = match bottom_height_px {
+        Some(desired) => clamp_detail_bottom_height(desired, h),
+        None => clamp_f32(
+            h * DETAIL_BOTTOM_RATIO,
+            DETAIL_BOTTOM_MIN_H_PX,
+            DETAIL_BOTTOM_MAX_H_PX,
+        ),
+    };
+    DetailHostLayout {
+        mode: DetailHostMode::DockBottom,
+        inline_extent_px,
+    }
+}
+
+pub fn resolve_detail_inline_tier(
+    sub_w: f32,
+    sub_h: f32,
+    prefs: DetailInlinePrefs,
+) -> DetailHostLayout {
     let w = finite_pos(sub_w);
     let h = finite_pos(sub_h);
-    if w >= DETAIL_DOCK_RIGHT_MIN_W_PX {
-        DetailHostLayout {
-            mode: DetailHostMode::DockRight,
-            inline_extent_px: clamp_f32(
-                w * DETAIL_RIGHT_RATIO,
-                DETAIL_RIGHT_MIN_W_PX,
-                DETAIL_RIGHT_MAX_W_PX,
-            ),
+    let fits_right = w >= DETAIL_DOCK_RIGHT_MIN_W_PX;
+    let fits_bottom = h >= DETAIL_DOCK_BOTTOM_MIN_H_PX;
+    match prefs.dock_pref {
+        Some(DetailInlineDock::Bottom) => {
+            if fits_bottom {
+                detail_bottom_layout(h, prefs.bottom_height_px)
+            } else if fits_right {
+                detail_right_layout(w, prefs.right_width_px)
+            } else {
+                DetailHostLayout {
+                    mode: DetailHostMode::Hidden,
+                    inline_extent_px: 0.0,
+                }
+            }
         }
-    } else if h >= DETAIL_DOCK_BOTTOM_MIN_H_PX {
-        DetailHostLayout {
-            mode: DetailHostMode::DockBottom,
-            inline_extent_px: clamp_f32(
-                h * DETAIL_BOTTOM_RATIO,
-                DETAIL_BOTTOM_MIN_H_PX,
-                DETAIL_BOTTOM_MAX_H_PX,
-            ),
-        }
-    } else {
-        DetailHostLayout {
-            mode: DetailHostMode::Hidden,
-            inline_extent_px: 0.0,
+        None | Some(DetailInlineDock::Right) => {
+            if fits_right {
+                detail_right_layout(w, prefs.right_width_px)
+            } else if fits_bottom {
+                detail_bottom_layout(h, prefs.bottom_height_px)
+            } else {
+                DetailHostLayout {
+                    mode: DetailHostMode::Hidden,
+                    inline_extent_px: 0.0,
+                }
+            }
         }
     }
 }
@@ -94,6 +191,7 @@ pub fn resolve_detail_host_mode(
     modal_requested: bool,
     sub_w: f32,
     sub_h: f32,
+    prefs: DetailInlinePrefs,
 ) -> DetailHostLayout {
     if !outcomes_visible || !has_detail_market {
         return DetailHostLayout {
@@ -101,7 +199,7 @@ pub fn resolve_detail_host_mode(
             inline_extent_px: 0.0,
         };
     }
-    let inline = resolve_detail_inline_tier(sub_w, sub_h);
+    let inline = resolve_detail_inline_tier(sub_w, sub_h, prefs);
     if inline.mode != DetailHostMode::Hidden {
         inline
     } else if modal_requested {

@@ -1,10 +1,11 @@
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
     app::{LocalLayer, Window},
     chart::ChartContent,
+    controls::pane::PaneToolbar,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, clamp_f32, clamp_f64, px},
@@ -39,6 +40,9 @@ const DEPTH_HOVER_PILL_H_PX: f32 = 20.0;
 
 pub struct DepthView {
     root: NodeId,
+    kpi_bar_root: NodeId,
+    y_axis_col: NodeId,
+    x_axis_row: NodeId,
     bid_2pp_label: FixedBoxText,
     bid_2pp_val: FixedBoxText,
     ask_2pp_label: FixedBoxText,
@@ -85,20 +89,10 @@ impl DepthView {
             VisualStyle::default(),
         );
 
-        let kpi_row = ui.mount_box(
-            root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(24.0))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(sp.sm, px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let (kpi_bar_root, kpi_row) = PaneToolbar::new().justify_between(true).mount(ui, root);
+        let _ = ui
+            .window
+            .set_layout_style(kpi_bar_root, LayoutStyle::default().display_none());
 
         let left_chip = ui.mount_box(
             kpi_row,
@@ -171,7 +165,7 @@ impl DepthView {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        ui.set_cursor(plot_host, Cursor::Crosshair);
+        ui.set_cursor(plot_host, Cursor::Default);
         ui.set_focusable(plot_host, FocusPolicy::None);
 
         let chart_node = ui.mount_chart(
@@ -236,22 +230,13 @@ impl DepthView {
                 .justify_center(),
             VisualStyle::default(),
         );
+        ui.set_cursor(empty_slot, Cursor::Default);
         ui.set_local_layer(empty_slot, LocalLayer::Hud);
         EmptyState::new(lang.text("widget.prediction_market.depth.empty"))
             .icon(Some(IconName::Empty))
             .mount(ui, empty_slot);
 
-        let y_axis_col = ui.mount_box(
-            body_row,
-            LayoutStyle::default()
-                .column()
-                .width(px(DEPTH_Y_AXIS_W_PX))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let y_axis_col = ui.mount_box(body_row, depth_y_axis_layout(false), VisualStyle::default());
         let y_tick_ts = depth_value_style(&theme, p.text_muted, TextAlign::Start);
         let y_tick_slots = std::array::from_fn(|_| {
             let n = ui.mount_text_styled(
@@ -269,17 +254,7 @@ impl DepthView {
             FixedBoxText::new(n, SmolStr::new_static(""), &y_tick_ts)
         });
 
-        let x_axis_row = ui.mount_box(
-            root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(DEPTH_X_AXIS_H_PX))
-                .flex_shrink(0.0)
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let x_axis_row = ui.mount_box(root, depth_x_axis_layout(false), VisualStyle::default());
         let x_tick_ts = depth_value_style(&theme, p.text_muted, TextAlign::Center);
         let x_tick_slots = std::array::from_fn(|_| {
             let n = ui.mount_text_styled(
@@ -297,10 +272,19 @@ impl DepthView {
             FixedBoxText::new(n, SmolStr::new_static(""), &x_tick_ts)
         });
 
+        let prev_size = Rc::new(Cell::new((0.0f32, 0.0f32)));
         let a_lay = Rc::clone(&actions);
         let d_lay = dispatcher.clone();
-        ui.window.on_layout_change(plot_host, move |_, _| {
-            push_action(&a_lay, &d_lay, ViewAction::DepthPlotResized);
+        ui.window.on_layout_change(plot_host, move |geom, _| {
+            let w = geom.world_rect.size.width.0;
+            let h = geom.world_rect.size.height.0;
+            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                let (pw, ph) = prev_size.get();
+                if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
+                    prev_size.set((w, h));
+                    push_action(&a_lay, &d_lay, ViewAction::DepthPlotResized);
+                }
+            }
         });
 
         let a_ev = actions;
@@ -330,6 +314,9 @@ impl DepthView {
 
         Self {
             root,
+            kpi_bar_root,
+            y_axis_col,
+            x_axis_row,
             bid_2pp_label: FixedBoxText::new(bid_lbl_node, bid_lbl_txt, &lbl_ts),
             bid_2pp_val: FixedBoxText::new(bid_val_node, SmolStr::new_static("--"), &bid_val_ts),
             ask_2pp_label: FixedBoxText::new(
@@ -365,6 +352,18 @@ impl DepthView {
 
     pub const fn root(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn kpi_bar_root(&self) -> NodeId {
+        self.kpi_bar_root
+    }
+
+    pub const fn y_axis_col(&self) -> NodeId {
+        self.y_axis_col
+    }
+
+    pub const fn x_axis_row(&self) -> NodeId {
+        self.x_axis_row
     }
 
     pub fn rect_changed(&self, window: &Window) -> bool {
@@ -472,7 +471,7 @@ impl DepthView {
 
         if book.is_empty || !(pw.is_finite() && pw > 4.0 && ph.is_finite() && ph > 4.0) {
             window.set_chart(self.chart_node, ChartContent::default());
-            self.set_empty_visible(window, true);
+            self.set_empty_visible(window, theme, true);
             self.hide_ticks(window);
             self.clear_hover(window);
             return;
@@ -482,13 +481,13 @@ impl DepthView {
         let scene: DepthScene = build_depth_scene(book, plot, unit, theme, scratch);
         if scene.is_empty {
             window.set_chart(self.chart_node, ChartContent::default());
-            self.set_empty_visible(window, true);
+            self.set_empty_visible(window, theme, true);
             self.hide_ticks(window);
             self.clear_hover(window);
             return;
         }
 
-        self.set_empty_visible(window, false);
+        self.set_empty_visible(window, theme, false);
         window.set_chart(self.chart_node, scene.content);
 
         let mut min_px = f64::INFINITY;
@@ -627,11 +626,28 @@ impl DepthView {
         }
     }
 
-    fn set_empty_visible(&mut self, window: &mut Window, visible: bool) {
+    fn set_empty_visible(&mut self, window: &mut Window, theme: &Theme, visible: bool) {
         if self.empty_visible == visible {
             return;
         }
         self.empty_visible = visible;
+        let _ = window.set_layout_style(
+            self.kpi_bar_root,
+            depth_kpi_bar_layout(!visible, theme.chrome.pane_toolbar.0),
+        );
+        let _ = window.set_layout_style(self.y_axis_col, depth_y_axis_layout(!visible));
+        let _ = window.set_layout_style(self.x_axis_row, depth_x_axis_layout(!visible));
+        let _ = window.merge_inherited_patch(
+            self.plot_host,
+            ui::style::InheritedPatch {
+                cursor: ui::style::InheritValue::Value(if visible {
+                    Cursor::Default
+                } else {
+                    Cursor::Crosshair
+                }),
+                ..Default::default()
+            },
+        );
         let lay = if visible {
             LayoutStyle::default()
                 .absolute()
@@ -678,6 +694,37 @@ fn lookup_cumulative_depth(book: &GroupedBookSnapshot, price: f64) -> f64 {
         }
         book.ask_cum_notional.last().copied().unwrap_or(0.0)
     }
+}
+
+fn depth_kpi_bar_layout(shown: bool, bar_h: f32) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .column()
+        .width_percent(1.0)
+        .height(px(bar_h + 1.0))
+        .flex_shrink(0.0);
+    if shown { base } else { base.display_none() }
+}
+
+fn depth_y_axis_layout(shown: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .column()
+        .width(px(DEPTH_Y_AXIS_W_PX))
+        .height_percent(1.0)
+        .flex_shrink(0.0)
+        .relative()
+        .overflow_hidden();
+    if shown { base } else { base.display_none() }
+}
+
+fn depth_x_axis_layout(shown: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(px(DEPTH_X_AXIS_H_PX))
+        .flex_shrink(0.0)
+        .relative()
+        .overflow_hidden();
+    if shown { base } else { base.display_none() }
 }
 
 fn depth_label_style(theme: &Theme, color: ui::color::Color, align: TextAlign) -> TextStyle {

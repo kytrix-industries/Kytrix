@@ -3299,12 +3299,12 @@ fn dec03_chart_options_popover_340px_and_odds_unit_zero_truncation() {
 }
 
 #[test]
-fn dec04_subpanel_fill_icons_effective_dock_toggle_and_dock_segmented_control() {
+fn dec04_subpanel_fill_icons_effective_dock_toggle_and_tint_only_button() {
     let hub = MockPredictionHub::new();
     let detail = make_multi_outcome_event(
         VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
         "ev-dec04",
-        "Subpanel Fill Icons & Dock Segmented Control Event",
+        "Subpanel Fill Icons & TintOnly Dock Toggle Event",
         &[
             ("f1", "Alpha", 0.56, "macro"),
             ("f2", "Beta", 0.44, "macro"),
@@ -3351,9 +3351,9 @@ fn dec04_subpanel_fill_icons_effective_dock_toggle_and_dock_segmented_control() 
         "Right dock must render SquareHalfFill on toolbar collapse button"
     );
 
-    let (hdr_node, dock_seg_node) = {
+    let (hdr_node, dock_toggle_node) = {
         let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
-        (sub.primary_tab_header(), sub.dock_seg_node())
+        (sub.primary_tab_header(), sub.dock_toggle_node())
     };
     let hdr_r = node_effective_screen_rect(h.window(), hdr_node).expect("primary header rect");
     assert!(
@@ -3361,72 +3361,64 @@ fn dec04_subpanel_fill_icons_effective_dock_toggle_and_dock_segmented_control() 
         "primary subpanel header height {:.2} != 33±0.5px",
         hdr_r.size.height.0
     );
-    let seg_r = node_effective_screen_rect(h.window(), dock_seg_node).expect("dock seg rect");
+    let radio_in_hdr = h.dom_nodes().into_iter().any(|n| {
+        n.visible
+            && n.a11y_role == Some(accesskit::Role::RadioButton)
+            && is_descendant_of(h.window(), n.id, hdr_node)
+    });
     assert!(
-        (seg_r.size.height.0 - 24.0).abs() <= 1.0,
-        "dock SegmentedControl height {:.2} != 24±1px",
-        seg_r.size.height.0
+        !radio_in_hdr,
+        "primary tab header must NOT contain SegmentedControl RadioButtons"
+    );
+    let btn_r = node_effective_screen_rect(h.window(), dock_toggle_node).expect("dock button rect");
+    assert!(
+        (btn_r.size.height.0 - 24.0).abs() <= 1.0,
+        "dock TintOnly button height {:.2} != 24±1px",
+        btn_r.size.height.0
     );
     assert!(
-        seg_r.right().0 >= hdr_r.right().0 - 10.0,
-        "dock SegmentedControl must be rightmost in primary tab bar"
+        btn_r.right().0 >= hdr_r.right().0 - 10.0,
+        "dock TintOnly button must be rightmost in primary tab bar"
     );
     assert!(subtree_has_icon(
         h.window(),
-        dock_seg_node,
-        IconName::SquareSplitHorizontalFill
-    ));
-    assert!(subtree_has_icon(
-        h.window(),
-        dock_seg_node,
+        dock_toggle_node,
         IconName::SquareSplitVerticalFill
     ));
-
-    let seg_right = find_node_by_a11y(
+    assert!(!subtree_has_icon(
         h.window(),
-        accesskit::Role::RadioButton,
-        "Side-by-side split",
-    )
-    .expect("side-by-side segment");
-    let seg_bottom =
-        find_node_by_a11y(h.window(), accesskit::Role::RadioButton, "Top-bottom split")
-            .expect("top-bottom segment");
+        dock_toggle_node,
+        IconName::SquareSplitHorizontalFill
+    ));
 
+    let btn_to_bottom = find_node_by_a11y(
+        h.window(),
+        accesskit::Role::Button,
+        "Switch to top-bottom split",
+    )
+    .expect("switch to top-bottom split button");
+    assert_eq!(btn_to_bottom.id, dock_toggle_node);
     hover_and_wait_tooltip(
         &mut h,
-        seg_right.x + seg_right.width * 0.5,
-        seg_right.y + seg_right.height * 0.5,
+        btn_to_bottom.x + btn_to_bottom.width * 0.5,
+        btn_to_bottom.y + btn_to_bottom.height * 0.5,
     );
-    assert_contains_text(h.window(), "Side-by-side split");
-    hover_and_wait_tooltip(
-        &mut h,
-        seg_bottom.x + seg_bottom.width * 0.5,
-        seg_bottom.y + seg_bottom.height * 0.5,
-    );
-    assert_contains_text(h.window(), "Top-bottom split");
+    assert_contains_text(h.window(), "Switch to top-bottom split");
 
     h.set_language(Locale::ZhCn);
     h.pump_until_idle(20);
-    let zh_right = find_node_by_a11y(h.window(), accesskit::Role::RadioButton, "左右分栏")
-        .expect("zh side-by-side segment");
-    let zh_bottom = find_node_by_a11y(h.window(), accesskit::Role::RadioButton, "上下分栏")
-        .expect("zh top-bottom segment");
+    let zh_to_bottom = find_node_by_a11y(h.window(), accesskit::Role::Button, "切换为上下分栏")
+        .expect("zh switch to bottom button");
     hover_and_wait_tooltip(
         &mut h,
-        zh_right.x + zh_right.width * 0.5,
-        zh_right.y + zh_right.height * 0.5,
+        zh_to_bottom.x + zh_to_bottom.width * 0.5,
+        zh_to_bottom.y + zh_to_bottom.height * 0.5,
     );
-    assert_contains_text(h.window(), "左右分栏");
-    hover_and_wait_tooltip(
-        &mut h,
-        zh_bottom.x + zh_bottom.width * 0.5,
-        zh_bottom.y + zh_bottom.height * 0.5,
-    );
-    assert_contains_text(h.window(), "上下分栏");
+    assert_contains_text(h.window(), "切换为上下分栏");
     h.set_language(Locale::En);
     h.pump_until_idle(20);
 
-    h.click_a11y(accesskit::Role::RadioButton, "Top-bottom split");
+    h.click_a11y(accesskit::Role::Button, "Switch to top-bottom split");
     h.pump_until_idle(25);
     let (chart_r, insp_r) = {
         let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
@@ -3436,6 +3428,37 @@ fn dec04_subpanel_fill_icons_effective_dock_toggle_and_dock_segmented_control() 
         insp_r.origin.y.0 >= chart_r.bottom().0 - 1.0,
         "Top-bottom split must position subpanel below main chart"
     );
+    assert!(subtree_has_icon(
+        h.window(),
+        dock_toggle_node,
+        IconName::SquareSplitHorizontalFill
+    ));
+    let btn_to_right = find_node_by_a11y(
+        h.window(),
+        accesskit::Role::Button,
+        "Switch to side-by-side split",
+    )
+    .expect("switch to side-by-side split button");
+    hover_and_wait_tooltip(
+        &mut h,
+        btn_to_right.x + btn_to_right.width * 0.5,
+        btn_to_right.y + btn_to_right.height * 0.5,
+    );
+    assert_contains_text(h.window(), "Switch to side-by-side split");
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(20);
+    let zh_to_right = find_node_by_a11y(h.window(), accesskit::Role::Button, "切换为左右分栏")
+        .expect("zh switch to right button");
+    hover_and_wait_tooltip(
+        &mut h,
+        zh_to_right.x + zh_to_right.width * 0.5,
+        zh_to_right.y + zh_to_right.height * 0.5,
+    );
+    assert_contains_text(h.window(), "切换为左右分栏");
+    h.set_language(Locale::En);
+    h.pump_until_idle(20);
+
     let collapse_btn_b =
         find_node_by_a11y(h.window(), accesskit::Role::Button, "Collapse sub-panel")
             .expect("collapse button after bottom switch");
@@ -3448,20 +3471,25 @@ fn dec04_subpanel_fill_icons_effective_dock_toggle_and_dock_segmented_control() 
         "Bottom dock must switch toolbar collapse icon to SquareHalfBottomFill"
     );
 
-    h.click_a11y(accesskit::Role::RadioButton, "Side-by-side split");
+    h.click_a11y(accesskit::Role::Button, "Switch to side-by-side split");
     h.pump_until_idle(25);
     assert!(subtree_has_icon(
         h.window(),
         collapse_btn_b.id,
         IconName::SquareHalfFill
     ));
+    assert!(subtree_has_icon(
+        h.window(),
+        dock_toggle_node,
+        IconName::SquareSplitVerticalFill
+    ));
 
     h.resize(700.0, 700.0);
     h.pump_until_idle(25);
     assert!(
-        node_effective_screen_rect(h.window(), dock_seg_node)
+        node_effective_screen_rect(h.window(), dock_toggle_node)
             .is_none_or(|r| r.size.width.0 < 1.0 || r.size.height.0 < 1.0),
-        "dock SegmentedControl must hide below 840px"
+        "dock TintOnly button must hide below 840px"
     );
     let (chart_r_m, insp_r_m) = {
         let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
@@ -3487,8 +3515,9 @@ fn dec04_subpanel_fill_icons_effective_dock_toggle_and_dock_segmented_control() 
         collapse_btn_b.id,
         IconName::SquareHalfFill
     ));
-    let seg_r2 = node_effective_screen_rect(h.window(), dock_seg_node).expect("dock seg restored");
-    assert!(seg_r2.size.width.0 > 30.0);
+    let btn_r2 =
+        node_effective_screen_rect(h.window(), dock_toggle_node).expect("dock button restored");
+    assert!(btn_r2.size.width.0 >= 20.0);
 }
 
 #[test]
@@ -3646,7 +3675,7 @@ fn dec05_06_two_level_subpanel_outcomes_click_pin_stop_propagation_and_no_drilld
         })
         .collect();
     assert_eq!(detail_tabs.len(), 4);
-    assert_eq!(detail_tabs[0].a11y_label.as_deref(), Some("Yes/No Chart"));
+    assert_eq!(detail_tabs[0].a11y_label.as_deref(), Some("Binary"));
     assert_eq!(detail_tabs[1].a11y_label.as_deref(), Some("Order Book"));
     assert_eq!(detail_tabs[2].a11y_label.as_deref(), Some("Depth"));
     assert_eq!(detail_tabs[3].a11y_label.as_deref(), Some("Trades"));
@@ -3659,7 +3688,7 @@ fn dec05_06_two_level_subpanel_outcomes_click_pin_stop_propagation_and_no_drilld
     assert!(
         node_effective_screen_rect(h.window(), leg_slot)
             .is_none_or(|r| r.size.width.0 < 1.0 || r.size.height.0 < 1.0),
-        "leg switcher must be hidden on Yes/No Chart tab"
+        "leg switcher must be hidden on Binary tab"
     );
 
     for tab_lbl in ["Order Book", "Depth", "Trades"] {
@@ -4404,7 +4433,7 @@ fn dec07_pm_hides_tab_inline_coins_and_context_menu_pick() {
     );
     hs.pump_until_idle(25);
     let solo_tab =
-        find_node_by_a11y(hs.window(), accesskit::Role::Tab, "Prediction Markets").expect("tab");
+        find_node_by_a11y(hs.window(), accesskit::Role::Tab, "Market Overview").expect("tab");
     right_click_point(
         &mut hs,
         solo_tab.x + solo_tab.width * 0.5,

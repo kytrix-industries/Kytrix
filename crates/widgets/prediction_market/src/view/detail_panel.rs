@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use i18n::locale::Locale;
 use market_model::prediction::PredictionMarket;
 use smol_str::SmolStr;
 use ui::{
@@ -31,9 +32,11 @@ use crate::{
         book::BookView,
         chart_surface::ChartSurface,
         depth::DepthView,
+        subpanel::split_toggle_target,
         text_sync::{FixedBoxText, TextSyncOutcome},
         trades::TradesView,
     },
+    viewport::DetailHostMode,
 };
 
 const MODAL_MIN_W_PX: f32 = 560.0;
@@ -51,13 +54,19 @@ enum DetailLegControl {
 }
 
 struct DetailHeaderDom {
+    root: NodeId,
     title_text: FixedBoxText,
+    dock_toggle_slot: NodeId,
+    dock_toggle_btn: ButtonHandle,
+    dock_toggle_visible: bool,
+    last_dock_toggle_sig: Option<(DetailHostMode, Locale)>,
     close_btn: ButtonHandle,
 }
 
 pub struct DetailPanelDom {
     root: NodeId,
     header: Option<DetailHeaderDom>,
+    tab_bar_root: NodeId,
     tab_bar_wrap: NodeId,
     tab_bar: TabBarHandle,
     leg_control_slot: NodeId,
@@ -135,6 +144,23 @@ impl DetailPanelDom {
                     .min_width(px(0.0))
                     .overflow_hidden(),
             );
+            let dock_toggle_slot = ui.mount_box(
+                hdr_row,
+                LayoutStyle::default().display_none(),
+                VisualStyle::default(),
+            );
+            let (init_dock_icon, init_dock_key) = split_toggle_target(true);
+            let init_dock_tip = lang.text(init_dock_key);
+            let a_dk = Rc::clone(&actions);
+            let d_dk = dispatcher.clone();
+            let dock_toggle_btn = Button::icon(init_dock_icon, init_dock_tip.clone())
+                .style(ButtonStyle::TintOnly)
+                .size(ControlSize::Xs)
+                .active(false)
+                .tooltip(init_dock_tip)
+                .mount_with(ui, dock_toggle_slot, move || {
+                    push_action(&a_dk, &d_dk, ViewAction::ToggleDetailInlineDock);
+                });
             let close_tip = lang.text("widget.prediction_market.detail_close");
             let a_cl = Rc::clone(&actions);
             let d_cl = dispatcher.clone();
@@ -147,7 +173,12 @@ impl DetailPanelDom {
                 });
             Separator::horizontal().mount(ui, hdr_root);
             DetailHeaderDom {
+                root: hdr_root,
                 title_text: FixedBoxText::new(title_node, SmolStr::new_static(""), &title_ts),
+                dock_toggle_slot,
+                dock_toggle_btn,
+                dock_toggle_visible: false,
+                last_dock_toggle_sig: None,
                 close_btn,
             }
         });
@@ -224,6 +255,7 @@ impl DetailPanelDom {
         Self {
             root,
             header,
+            tab_bar_root,
             tab_bar_wrap,
             tab_bar,
             leg_control_slot,
@@ -253,8 +285,57 @@ impl DetailPanelDom {
         self.leg_control_slot
     }
 
+    pub fn header_root(&self) -> Option<NodeId> {
+        self.header.as_ref().map(|h| h.root)
+    }
+
+    pub const fn tab_bar_root(&self) -> NodeId {
+        self.tab_bar_root
+    }
+
+    pub fn dock_toggle_button_node(&self) -> Option<NodeId> {
+        self.header.as_ref().map(|h| h.dock_toggle_btn.root())
+    }
+
     pub fn close_button_node(&self) -> Option<NodeId> {
         self.header.as_ref().map(|h| h.close_btn.root())
+    }
+
+    pub fn sync_dock_toggle(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        lang: &LanguageState,
+        mode: DetailHostMode,
+        can_toggle: bool,
+    ) {
+        let Some(hdr) = &mut self.header else {
+            return;
+        };
+        let show =
+            can_toggle && matches!(mode, DetailHostMode::DockRight | DetailHostMode::DockBottom);
+        if hdr.dock_toggle_visible != show {
+            hdr.dock_toggle_visible = show;
+            let _ = window.set_layout_style(
+                hdr.dock_toggle_slot,
+                if show {
+                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+        if show {
+            let sig = (mode, lang.current());
+            if hdr.last_dock_toggle_sig != Some(sig) {
+                hdr.last_dock_toggle_sig = Some(sig);
+                let (icon, tip_key) = split_toggle_target(mode == DetailHostMode::DockRight);
+                let tip = lang.text(tip_key);
+                hdr.dock_toggle_btn.set_icon(window, icon, theme);
+                hdr.dock_toggle_btn.set_label(window, tip.clone());
+                window.set_tooltip(hdr.dock_toggle_btn.root(), Some(tip));
+            }
+        }
     }
 
     pub fn chart(&self) -> Option<&ChartSurface> {
@@ -508,6 +589,8 @@ impl DetailPanelDom {
         let theme = ui.theme.clone();
         if let Some(hdr) = &mut self.header {
             hdr.title_text.invalidate_style();
+            hdr.dock_toggle_btn.sync_theme(ui.window, &theme);
+            hdr.last_dock_toggle_sig = None;
             hdr.close_btn.sync_theme(ui.window, &theme);
             let close_tip = lang.text("widget.prediction_market.detail_close");
             hdr.close_btn.set_label(ui.window, close_tip.clone());

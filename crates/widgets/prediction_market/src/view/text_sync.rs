@@ -106,6 +106,28 @@ fn node_has_valid_box(window: &Window, node: NodeId) -> bool {
     })
 }
 
+pub(crate) const MAX_VIRTUAL_POOL_SLOTS: usize = 256;
+
+pub(crate) fn compute_visible_pool_count(
+    viewport_h: f32,
+    eff_row_h: f32,
+    overscan: usize,
+    fallback: usize,
+) -> usize {
+    let raw =
+        if viewport_h.is_finite() && viewport_h > 1.0 && eff_row_h.is_finite() && eff_row_h > 0.5 {
+            let ratio = viewport_h / eff_row_h;
+            if ratio.is_finite() && ratio > 0.0 {
+                (ratio.ceil() as usize).saturating_add(overscan)
+            } else {
+                fallback
+            }
+        } else {
+            fallback
+        };
+    raw.clamp(1, MAX_VIRTUAL_POOL_SLOTS)
+}
+
 pub fn effective_row_height(logical_px: f32, dpr: f32) -> f32 {
     let scale = if dpr.is_finite() && dpr > 1.0 {
         dpr

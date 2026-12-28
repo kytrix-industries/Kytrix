@@ -45,7 +45,7 @@ use crate::{
     clock::{PredictionClock, SystemPredictionClock},
     config::{
         ChartMode, DetailTab, MAX_PINNED_MARKETS, NarrowTab, PinToggleResult,
-        PredictionMarketTabConfig, PrimarySubpanelTab, WidgetMode,
+        PredictionMarketTabConfig, PrimarySubpanelTab, SubPanelDock, WidgetMode,
     },
     distribution::{ImpliedDistribution, detect_implied_distribution},
     math::format_odds,
@@ -77,10 +77,12 @@ use crate::{
         chrome::{ChartOptionsAvailability, ChromeView, SummaryStripData},
         scanner::ScannerView,
         subpanel::SubPanelContainer,
+        text_sync::MAX_VIRTUAL_POOL_SLOTS,
     },
     viewport::{
-        BreakpointTier, ChartViewport, DetailHostMode, compute_safe_plot_rect,
-        resolve_detail_host_mode, resolve_detail_inline_tier,
+        BreakpointTier, ChartViewport, DetailHostMode, DetailInlineDock, DetailInlinePrefs,
+        can_toggle_detail_inline_dock, clamp_detail_bottom_height, clamp_detail_right_width,
+        compute_safe_plot_rect, resolve_detail_host_mode, resolve_detail_inline_tier,
     },
 };
 
@@ -258,12 +260,15 @@ struct PredictionMarketBody {
     subpanel_body_h: f32,
     detail_modal_requested: bool,
     detail_host_mode: DetailHostMode,
+    detail_inline_prefs: DetailInlinePrefs,
     narrow_tab: NarrowTab,
     dirty: DirtyFlags,
     seen_venue_gen: u64,
     last_countdown_sec: i64,
     last_whale_cue_ms: Option<i64>,
     book_overlay: BookOverlayState,
+    book_loading: bool,
+    last_book_window_rows: usize,
     translating: bool,
     tabs_dirty: bool,
     pending_tab_op: Option<PendingTabOp>,
@@ -658,12 +663,15 @@ impl PredictionMarketBody {
             subpanel_body_h: 0.0,
             detail_modal_requested: false,
             detail_host_mode: DetailHostMode::Hidden,
+            detail_inline_prefs: DetailInlinePrefs::default(),
             narrow_tab: NarrowTab::Trend,
             dirty: DirtyFlags::ALL,
             seen_venue_gen: ctx.host.venue_tracker_generation(),
             last_countdown_sec: now_sec,
             last_whale_cue_ms: None,
             book_overlay: BookOverlayState::Ready,
+            book_loading: false,
+            last_book_window_rows: DEFAULT_BOOK_WINDOW_ROWS,
             translating: false,
             tabs_dirty: false,
             pending_tab_op: None,
@@ -841,6 +849,17 @@ impl PredictionMarketBody {
         }
     }
 
+    fn active_book_window_rows(&self, window: &ui::app::Window) -> usize {
+        let required = self
+            .subpanel
+            .as_ref()
+            .and_then(SubPanelContainer::book)
+            .map_or(DEFAULT_BOOK_WINDOW_ROWS, |b| b.required_window_rows(window));
+        required
+            .saturating_add(4)
+            .clamp(DEFAULT_BOOK_WINDOW_ROWS, MAX_VIRTUAL_POOL_SLOTS)
+    }
+
     fn sync_streams_for_monitor(
         &mut self,
         tab: &InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
@@ -848,14 +867,17 @@ impl PredictionMarketBody {
     ) {
         if tab.config.mode != WidgetMode::Monitor {
             self.service.stop_monitor_streams();
+            self.book_loading = false;
             return;
         }
         let Some(event) = Self::resolve_target_event(tab) else {
             self.service.stop_monitor_streams();
+            self.book_loading = false;
             return;
         };
         if !ctx.host.venue_states.is_loaded(event.route.venue) {
             self.service.stop_monitor_streams();
+            self.book_loading = false;
             return;
         }
         let Some(source) = ctx.host.service::<dyn MarketDataSource>() else {
@@ -886,18 +908,25 @@ impl PredictionMarketBody {
 
         match self.stream_target_leg(&tab.config) {
             Some(leg) => {
-                self.service.sync_book_subscription(
+                let started_book = self.service.sync_book_subscription(
                     Arc::clone(&source),
                     event.clone(),
                     all_legs.clone(),
                     leg.clone(),
                     book_active,
                 );
+                if !book_active {
+                    self.book_loading = false;
+                } else if started_book {
+                    self.book_loading = true;
+                    self.dirty.insert(DirtyFlags::BOOK);
+                }
                 self.service
                     .sync_trades_subscription(source, event, all_legs, leg, trades_active);
             }
             None => {
                 self.service.stop_book_subscription();
+                self.book_loading = false;
                 self.service.stop_trades_subscription();
             }
         }
@@ -1026,7 +1055,11 @@ impl PredictionMarketBody {
         if tab.config.detail_market_id.is_some() || tab.config.detail_dismissed_by_user {
             return;
         }
-        let inline = resolve_detail_inline_tier(self.subpanel_body_w, self.subpanel_body_h);
+        let inline = resolve_detail_inline_tier(
+            self.subpanel_body_w,
+            self.subpanel_body_h,
+            self.detail_inline_prefs,
+        );
         if inline.mode == DetailHostMode::Hidden {
             return;
         }
@@ -1049,7 +1082,11 @@ impl PredictionMarketBody {
         ctx: &mut WidgetContext<'_>,
     ) {
         tab.config.detail_dismissed_by_user = false;
-        let inline = resolve_detail_inline_tier(self.subpanel_body_w, self.subpanel_body_h);
+        let inline = resolve_detail_inline_tier(
+            self.subpanel_body_w,
+            self.subpanel_body_h,
+            self.detail_inline_prefs,
+        );
         if from_user_click && inline.mode == DetailHostMode::Hidden {
             self.detail_modal_requested = true;
         } else if inline.mode != DetailHostMode::Hidden {
@@ -1482,12 +1519,17 @@ impl PredictionMarketBody {
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
+                    self.book_loading = false;
                     self.book_overlay = BookOverlayState::Ready;
+                    let win_rows = self
+                        .active_book_window_rows(ctx.ui.window)
+                        .max(self.last_book_window_rows);
+                    self.last_book_window_rows = win_rows;
                     if self.book.apply_snapshot(&book) {
                         let fallback = self.stream_leg_fallback_prob(&tab.config);
                         self.book.group_into(
                             tab.config.book_grouping_mult,
-                            DEFAULT_BOOK_WINDOW_ROWS,
+                            win_rows,
                             fallback,
                             &mut self.book_snapshot,
                         );
@@ -1500,6 +1542,8 @@ impl PredictionMarketBody {
                                 DirtyFlags::MAIN_BASE_CHART | DirtyFlags::DETAIL_BASE_CHART,
                             );
                         }
+                    } else {
+                        self.dirty.insert(DirtyFlags::BOOK);
                     }
                 }
                 PredictionServiceEvent::BookFailed { leg, error } => {
@@ -1507,6 +1551,7 @@ impl PredictionMarketBody {
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
+                    self.book_loading = false;
                     self.book_overlay = match error {
                         MarketError::NoOrderBook => BookOverlayState::NoOrderBook,
                         other => BookOverlayState::Error(SmolStr::new(other.to_string())),
@@ -1518,13 +1563,18 @@ impl PredictionMarketBody {
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
+                    let was_loading = self.book_loading;
+                    self.book_loading = false;
+                    let win_rows = self
+                        .active_book_window_rows(ctx.ui.window)
+                        .max(self.last_book_window_rows);
+                    self.last_book_window_rows = win_rows;
                     let prev_bbo = (
                         self.book.best_bid(),
                         self.book.best_ask(),
                         self.book.last_trade_price(),
                     );
-                    let (ask_cut, bid_cut) =
-                        self.book_snapshot.window_cutoffs(DEFAULT_BOOK_WINDOW_ROWS);
+                    let (ask_cut, bid_cut) = self.book_snapshot.window_cutoffs(win_rows);
                     let mut affects_window = false;
                     let mut any_applied = false;
                     for upd in &updates {
@@ -1535,7 +1585,7 @@ impl PredictionMarketBody {
                         let fallback = self.stream_leg_fallback_prob(&tab.config);
                         self.book.group_into(
                             tab.config.book_grouping_mult,
-                            DEFAULT_BOOK_WINDOW_ROWS,
+                            win_rows,
                             fallback,
                             &mut self.book_snapshot,
                         );
@@ -1555,6 +1605,8 @@ impl PredictionMarketBody {
                                 );
                             }
                         }
+                    } else if was_loading {
+                        self.dirty.insert(DirtyFlags::BOOK);
                     }
                 }
                 PredictionServiceEvent::TradesLoaded { leg, trades } => {
@@ -1690,6 +1742,30 @@ impl PredictionMarketBody {
                 ViewAction::DepthPlotResized => {
                     self.dirty.insert(DirtyFlags::DEPTH);
                 }
+                ViewAction::ScannerListResized => {
+                    self.dirty.insert(DirtyFlags::SCANNER);
+                }
+                ViewAction::OutcomesListResized => {
+                    self.dirty.insert(DirtyFlags::OUTCOMES);
+                }
+                ViewAction::TradesListResized => {
+                    self.dirty.insert(DirtyFlags::TRADES);
+                }
+                ViewAction::BookListResized => {
+                    let needed = self.active_book_window_rows(ctx.ui.window);
+                    if needed > self.last_book_window_rows && !self.book.is_empty() {
+                        self.last_book_window_rows = needed;
+                        let fallback = self.stream_leg_fallback_prob(&tab.config);
+                        self.book.group_into(
+                            tab.config.book_grouping_mult,
+                            needed,
+                            fallback,
+                            &mut self.book_snapshot,
+                        );
+                        self.dirty.insert(DirtyFlags::DEPTH);
+                    }
+                    self.dirty.insert(DirtyFlags::BOOK);
+                }
                 ViewAction::SwitchToScanner => {
                     if tab.config.mode != WidgetMode::Scanner {
                         tab.config.mode = WidgetMode::Scanner;
@@ -1700,6 +1776,7 @@ impl PredictionMarketBody {
                         }
                         self.detail_host_mode = DetailHostMode::Hidden;
                         self.service.stop_monitor_streams();
+                        self.book_loading = false;
                         self.clear_hover_state(ChartSurfaceId::Main, ctx);
                         self.clear_hover_state(ChartSurfaceId::Detail, ctx);
                         self.ensure_mode_views(WidgetMode::Scanner, &tab.config, ctx);
@@ -2068,13 +2145,14 @@ impl PredictionMarketBody {
                     self.tabs_dirty = true;
                     ctx.mark_config_dirty();
                 }
-                ViewAction::SetSubPanelDock(dock) => {
-                    if tab.config.subpanel_dock != dock {
-                        tab.config.subpanel_dock = dock;
-                        self.dirty
-                            .insert(DirtyFlags::TOOLBAR | DirtyFlags::SUBPANEL_LAYOUT);
-                        ctx.mark_config_dirty();
-                    }
+                ViewAction::ToggleSubPanelDock => {
+                    tab.config.subpanel_dock = match tab.config.subpanel_dock {
+                        SubPanelDock::Right => SubPanelDock::Bottom,
+                        SubPanelDock::Bottom => SubPanelDock::Right,
+                    };
+                    self.dirty
+                        .insert(DirtyFlags::TOOLBAR | DirtyFlags::SUBPANEL_LAYOUT);
+                    ctx.mark_config_dirty();
                 }
                 ViewAction::ToggleSubPanelOpen => {
                     tab.config.subpanel_open = !tab.config.subpanel_open;
@@ -2090,6 +2168,91 @@ impl PredictionMarketBody {
                             | DirtyFlags::POPOVER_SYNC,
                     );
                     ctx.mark_config_dirty();
+                }
+                ViewAction::ToggleDetailInlineDock => {
+                    if can_toggle_detail_inline_dock(self.subpanel_body_w, self.subpanel_body_h) {
+                        let next_pref = match self.detail_host_mode {
+                            DetailHostMode::DockRight => DetailInlineDock::Bottom,
+                            DetailHostMode::DockBottom => DetailInlineDock::Right,
+                            DetailHostMode::Hidden | DetailHostMode::Modal => {
+                                match self.detail_inline_prefs.dock_pref {
+                                    Some(DetailInlineDock::Bottom) => DetailInlineDock::Right,
+                                    None | Some(DetailInlineDock::Right) => {
+                                        DetailInlineDock::Bottom
+                                    }
+                                }
+                            }
+                        };
+                        self.detail_inline_prefs.dock_pref = Some(next_pref);
+                        self.dirty.insert(
+                            DirtyFlags::SUBPANEL_LAYOUT
+                                | DirtyFlags::OUTCOMES
+                                | DirtyFlags::DETAIL_BASE_CHART
+                                | DirtyFlags::BOOK
+                                | DirtyFlags::DEPTH
+                                | DirtyFlags::TRADES,
+                        );
+                    }
+                }
+                ViewAction::DetailSplitterDragExtent { dock, extent_px } => {
+                    let (clamped, current) = match dock {
+                        DetailInlineDock::Right => {
+                            let c = clamp_detail_right_width(extent_px, self.subpanel_body_w);
+                            let cur = match self.detail_inline_prefs.right_width_px {
+                                Some(prev) => clamp_detail_right_width(prev, self.subpanel_body_w),
+                                None => {
+                                    resolve_detail_inline_tier(
+                                        self.subpanel_body_w,
+                                        self.subpanel_body_h,
+                                        DetailInlinePrefs {
+                                            dock_pref: Some(DetailInlineDock::Right),
+                                            ..DetailInlinePrefs::default()
+                                        },
+                                    )
+                                    .inline_extent_px
+                                }
+                            };
+                            (c, cur)
+                        }
+                        DetailInlineDock::Bottom => {
+                            let c = clamp_detail_bottom_height(extent_px, self.subpanel_body_h);
+                            let cur = match self.detail_inline_prefs.bottom_height_px {
+                                Some(prev) => {
+                                    clamp_detail_bottom_height(prev, self.subpanel_body_h)
+                                }
+                                None => {
+                                    resolve_detail_inline_tier(
+                                        self.subpanel_body_w,
+                                        self.subpanel_body_h,
+                                        DetailInlinePrefs {
+                                            dock_pref: Some(DetailInlineDock::Bottom),
+                                            ..DetailInlinePrefs::default()
+                                        },
+                                    )
+                                    .inline_extent_px
+                                }
+                            };
+                            (c, cur)
+                        }
+                    };
+                    if clamped.is_finite() && (clamped - current).abs() > 0.5 {
+                        match dock {
+                            DetailInlineDock::Right => {
+                                self.detail_inline_prefs.right_width_px = Some(clamped);
+                            }
+                            DetailInlineDock::Bottom => {
+                                self.detail_inline_prefs.bottom_height_px = Some(clamped);
+                            }
+                        }
+                        self.dirty.insert(
+                            DirtyFlags::SUBPANEL_LAYOUT
+                                | DirtyFlags::OUTCOMES
+                                | DirtyFlags::DETAIL_BASE_CHART
+                                | DirtyFlags::BOOK
+                                | DirtyFlags::DEPTH
+                                | DirtyFlags::TRADES,
+                        );
+                    }
                 }
                 ViewAction::ChartHoverMove { surface, x, y } => {
                     let next_ts = self.peek_snapped_ts(surface, x, tab.config.range);
@@ -2432,13 +2595,13 @@ impl PredictionMarketBody {
                     let norm = PredictionMarketTabConfig::normalize_grouping_mult(mult);
                     if tab.config.book_grouping_mult != norm {
                         tab.config.book_grouping_mult = norm;
+                        let win_rows = self
+                            .active_book_window_rows(ctx.ui.window)
+                            .max(self.last_book_window_rows);
+                        self.last_book_window_rows = win_rows;
                         let fallback = self.stream_leg_fallback_prob(&tab.config);
-                        self.book.group_into(
-                            norm,
-                            DEFAULT_BOOK_WINDOW_ROWS,
-                            fallback,
-                            &mut self.book_snapshot,
-                        );
+                        self.book
+                            .group_into(norm, win_rows, fallback, &mut self.book_snapshot);
                         self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
                         ctx.mark_config_dirty();
                     }
@@ -2498,6 +2661,7 @@ impl PredictionMarketBody {
                 }
                 ViewAction::BookRetry => {
                     self.book_overlay = BookOverlayState::Ready;
+                    self.book_loading = false;
                     self.service.stop_book_subscription();
                     self.dirty.insert(DirtyFlags::STREAMS | DirtyFlags::BOOK);
                 }
@@ -2738,7 +2902,10 @@ impl PredictionMarketBody {
                 self.detail_modal_requested,
                 self.subpanel_body_w,
                 self.subpanel_body_h,
+                self.detail_inline_prefs,
             );
+            let can_toggle_detail_dock =
+                can_toggle_detail_inline_dock(self.subpanel_body_w, self.subpanel_body_h);
             let prev_mode = self.detail_host_mode;
             if prev_mode == DetailHostMode::Modal
                 && matches!(
@@ -2772,6 +2939,14 @@ impl PredictionMarketBody {
                             | DirtyFlags::STREAMS
                             | DirtyFlags::POPOVER_SYNC,
                     );
+                } else {
+                    self.dirty.insert(
+                        DirtyFlags::OUTCOMES
+                            | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::BOOK
+                            | DirtyFlags::DEPTH
+                            | DirtyFlags::TRADES,
+                    );
                 }
             }
 
@@ -2790,6 +2965,7 @@ impl PredictionMarketBody {
                 sub.sync_layout(
                     ctx.ui.window,
                     &ctx.ui.theme,
+                    &ctx.host.language,
                     tier,
                     &tab.config,
                     self.narrow_tab,
@@ -2802,6 +2978,7 @@ impl PredictionMarketBody {
                     &ctx.host.language,
                     &tab.config,
                     next_detail_layout,
+                    can_toggle_detail_dock,
                     detail_mkt.as_ref(),
                     translated_mkt.as_deref(),
                 );
@@ -2911,17 +3088,46 @@ impl PredictionMarketBody {
                             DetailTab::Book => {
                                 if self.dirty.contains(DirtyFlags::BOOK) {
                                     self.dirty.remove(DirtyFlags::BOOK);
+                                    let needed = self.active_book_window_rows(ctx.ui.window);
+                                    if needed > self.last_book_window_rows && !self.book.is_empty()
+                                    {
+                                        self.last_book_window_rows = needed;
+                                        let fallback = self.stream_leg_fallback_prob(&tab.config);
+                                        self.book.group_into(
+                                            tab.config.book_grouping_mult,
+                                            needed,
+                                            fallback,
+                                            &mut self.book_snapshot,
+                                        );
+                                    }
+                                    let effective_overlay = match &self.book_overlay {
+                                        BookOverlayState::NoOrderBook => {
+                                            BookOverlayState::NoOrderBook
+                                        }
+                                        BookOverlayState::Error(e) => {
+                                            BookOverlayState::Error(e.clone())
+                                        }
+                                        BookOverlayState::Loading => BookOverlayState::Loading,
+                                        BookOverlayState::Ready => {
+                                            if !self.book_snapshot.is_empty {
+                                                BookOverlayState::Ready
+                                            } else if self.book_loading {
+                                                BookOverlayState::Loading
+                                            } else {
+                                                BookOverlayState::NoOrderBook
+                                            }
+                                        }
+                                    };
                                     if let Some(sub) = &mut self.subpanel
                                         && let Some(bv) = sub.book_mut()
                                     {
                                         bv.set_overlay_state(
                                             &mut ctx.ui,
                                             &ctx.host.language,
-                                            self.book_overlay.clone(),
+                                            effective_overlay,
                                         );
                                         bv.sync(
-                                            ctx.ui.window,
-                                            &ctx.ui.theme,
+                                            &mut ctx.ui,
                                             &ctx.host.language,
                                             &self.book_snapshot,
                                             &tab.config,
@@ -2953,8 +3159,7 @@ impl PredictionMarketBody {
                                     {
                                         tv.sync_controls(ctx.ui.window, &ctx.ui.theme, &tab.config);
                                         tv.sync(
-                                            ctx.ui.window,
-                                            &ctx.ui.theme,
+                                            &mut ctx.ui,
                                             &ctx.host.language,
                                             &self.trades,
                                             &tab.config,
@@ -3570,6 +3775,8 @@ impl PredictionMarketBody {
         self.book_snapshot = GroupedBookSnapshot::default();
         self.trades.clear();
         self.book_overlay = BookOverlayState::Ready;
+        self.book_loading = false;
+        self.last_book_window_rows = DEFAULT_BOOK_WINDOW_ROWS;
         self.projected_book_price = None;
     }
 
@@ -3999,12 +4206,15 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         self.projected_book_price = None;
         self.book.clear();
         self.book_overlay = BookOverlayState::Ready;
+        self.book_loading = false;
+        self.last_book_window_rows = DEFAULT_BOOK_WINDOW_ROWS;
 
         if let Some(warm) = tab.warm.take() {
             self.event_detail = warm.event_detail;
             self.series = warm.series;
             self.main_chart.viewport = warm.viewport;
             self.detail_chart.viewport = warm.detail_viewport;
+            self.detail_inline_prefs = warm.detail_inline_prefs;
             self.translations = warm.translations;
             if !warm.scanner.entries().is_empty() {
                 self.scanner = warm.scanner;
@@ -4014,6 +4224,7 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         } else {
             self.event_detail = None;
             self.series.clear();
+            self.detail_inline_prefs = DetailInlinePrefs::default();
             self.book_snapshot = GroupedBookSnapshot::default();
             self.trades.clear();
         }
@@ -4084,12 +4295,15 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         self.clear_hover_state(ChartSurfaceId::Main, ctx);
         self.clear_hover_state(ChartSurfaceId::Detail, ctx);
         self.service.stop_monitor_streams();
+        self.book_loading = false;
+        self.last_book_window_rows = DEFAULT_BOOK_WINDOW_ROWS;
 
         tab.warm = Some(PredictionMarketWarm {
             event_detail: self.event_detail.take(),
             series: std::mem::take(&mut self.series),
             viewport: self.main_chart.viewport,
             detail_viewport: self.detail_chart.viewport,
+            detail_inline_prefs: std::mem::take(&mut self.detail_inline_prefs),
             translations: std::mem::take(&mut self.translations),
             scanner: std::mem::take(&mut self.scanner),
             book_snapshot: std::mem::take(&mut self.book_snapshot),

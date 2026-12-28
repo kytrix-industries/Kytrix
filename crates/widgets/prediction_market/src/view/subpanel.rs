@@ -1,11 +1,12 @@
 use std::{cell::Cell, rc::Rc};
 
+use i18n::locale::Locale;
 use market_model::prediction::PredictionMarket;
 use smol_str::SmolStr;
 use ui::{
     app::Window,
     controls::{
-        button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
+        button::{Button, ButtonHandle, ButtonStyle},
         tabs::{TabBar, TabBarHandle, TabItem},
     },
     event::PointerButton,
@@ -13,7 +14,7 @@ use ui::{
     kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, clamp_f32, px},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     theme::{ControlSize, Theme},
     tree::NodeId,
 };
@@ -34,10 +35,27 @@ use crate::{
         rules::RulesView,
         trades::TradesView,
     },
-    viewport::{BreakpointTier, DetailHostLayout, DetailHostMode, effective_subpanel_dock},
+    viewport::{
+        BreakpointTier, DETAIL_SPLITTER_HIT_PX, DetailHostLayout, DetailHostMode, DetailInlineDock,
+        clamp_detail_bottom_height, clamp_detail_right_width, effective_subpanel_dock,
+    },
 };
 
 const SPLITTER_HIT_PX: f32 = 6.0;
+
+pub(crate) const fn split_toggle_target(is_side_by_side: bool) -> (IconName, &'static str) {
+    if is_side_by_side {
+        (
+            IconName::SquareSplitVerticalFill,
+            "widget.prediction_market.dock_bottom",
+        )
+    } else {
+        (
+            IconName::SquareSplitHorizontalFill,
+            "widget.prediction_market.dock_right",
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LayoutStateSig {
@@ -66,18 +84,23 @@ pub struct SubPanelContainer {
     splitter: NodeId,
     splitter_hairline: NodeId,
     splitter_is_row: Rc<Cell<bool>>,
+    splitter_dragging: Rc<Cell<bool>>,
     inspector_slot: NodeId,
     primary_tab_header: NodeId,
     primary_tab_wrap: NodeId,
     primary_tab_bar: TabBarHandle,
     primary_tab_visible: bool,
-    dock_seg_slot: NodeId,
-    dock_seg: SegmentedControlHandle,
-    dock_seg_visible: bool,
+    dock_toggle_slot: NodeId,
+    dock_toggle_btn: ButtonHandle,
+    dock_toggle_visible: bool,
+    last_dock_toggle_sig: Option<(SubPanelDock, Locale)>,
     bodies_host: NodeId,
     outcomes_body_slot: NodeId,
     outcomes_list_slot: NodeId,
     detail_divider: NodeId,
+    detail_divider_hairline: NodeId,
+    detail_divider_is_row: Rc<Cell<bool>>,
+    detail_divider_dragging: Rc<Cell<bool>>,
     detail_inline_slot: NodeId,
     rules_body_slot: NodeId,
     active_primary: PrimarySubpanelTab,
@@ -128,10 +151,11 @@ impl SubPanelContainer {
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(ch.control_xs)
+                .height(ch.pane_toolbar)
                 .flex_shrink(0.0)
                 .padding(LogicalEdges::xy(sp.xs, px(0.0)))
                 .align_center()
+                .gap(sp.xs, px(0.0))
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -184,19 +208,31 @@ impl SubPanelContainer {
             VisualStyle::default(),
         );
         ui.set_cursor(splitter, Cursor::ResizeEw);
+        ui.set_a11y(
+            splitter,
+            accesskit::Role::Splitter,
+            SmolStr::new_static(""),
+            None,
+        );
         let splitter_hairline = ui.mount_box(
             splitter,
             hairline_layout(true),
             VisualStyle::default().with_background(p.divider),
         );
         ui.window.set_pointer_transparent(splitter_hairline, true);
+        ui.window.set_state_style(
+            splitter_hairline,
+            splitter_hairline_state_style(splitter, &theme),
+        );
 
         let splitter_is_row = Rc::new(Cell::new(true));
+        let splitter_dragging = Rc::new(Cell::new(false));
         wire_splitter_events(
             ui,
             splitter,
             split_container,
             Rc::clone(&splitter_is_row),
+            Rc::clone(&splitter_dragging),
             &actions,
             &dispatcher,
         );
@@ -250,33 +286,23 @@ impl SubPanelContainer {
             &actions,
             &dispatcher,
         );
-        let dock_seg_slot = ui.mount_box(
+        let dock_toggle_slot = ui.mount_box(
             primary_tab_row,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
             VisualStyle::default(),
         );
-        let right_tip = lang.text("widget.prediction_market.dock_right");
-        let bottom_tip = lang.text("widget.prediction_market.dock_bottom");
-        let dock_opts = vec![
-            SegmentedOption::icon(
-                "right",
-                IconName::SquareSplitHorizontalFill,
-                right_tip.clone(),
-            )
-            .tooltip(right_tip),
-            SegmentedOption::icon(
-                "bottom",
-                IconName::SquareSplitVerticalFill,
-                bottom_tip.clone(),
-            )
-            .tooltip(bottom_tip),
-        ];
+        let (init_dock_icon, init_dock_key) =
+            split_toggle_target(config.subpanel_dock == SubPanelDock::Right);
+        let init_dock_tip = lang.text(init_dock_key);
         let a_dk = Rc::clone(&actions);
         let d_dk = dispatcher.clone();
-        let dock_seg = SegmentedControl::new(dock_opts, dock_to_idx(config.subpanel_dock))
+        let dock_toggle_btn = Button::icon(init_dock_icon, init_dock_tip.clone())
+            .style(ButtonStyle::TintOnly)
             .size(ControlSize::Xs)
-            .mount_with(ui, dock_seg_slot, move |idx| {
-                push_action(&a_dk, &d_dk, ViewAction::SetSubPanelDock(idx_to_dock(idx)));
+            .active(false)
+            .tooltip(init_dock_tip)
+            .mount_with(ui, dock_toggle_slot, move || {
+                push_action(&a_dk, &d_dk, ViewAction::ToggleSubPanelDock);
             });
         Separator::horizontal().mount(ui, primary_tab_header);
 
@@ -317,9 +343,37 @@ impl SubPanelContainer {
         let detail_divider = ui.mount_box(
             outcomes_body_slot,
             LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        ui.set_cursor(detail_divider, Cursor::ResizeEw);
+        ui.set_a11y(
+            detail_divider,
+            accesskit::Role::Splitter,
+            SmolStr::new_static(""),
+            None,
+        );
+        let detail_divider_hairline = ui.mount_box(
+            detail_divider,
+            hairline_layout(true),
             VisualStyle::default().with_background(p.divider),
         );
-        ui.window.set_pointer_transparent(detail_divider, true);
+        ui.window
+            .set_pointer_transparent(detail_divider_hairline, true);
+        ui.window.set_state_style(
+            detail_divider_hairline,
+            splitter_hairline_state_style(detail_divider, &theme),
+        );
+        let detail_divider_is_row = Rc::new(Cell::new(true));
+        let detail_divider_dragging = Rc::new(Cell::new(false));
+        wire_detail_splitter_events(
+            ui,
+            detail_divider,
+            outcomes_body_slot,
+            Rc::clone(&detail_divider_is_row),
+            Rc::clone(&detail_divider_dragging),
+            &actions,
+            &dispatcher,
+        );
         let detail_inline_slot = ui.mount_box(
             outcomes_body_slot,
             LayoutStyle::default().display_none(),
@@ -343,18 +397,23 @@ impl SubPanelContainer {
             splitter,
             splitter_hairline,
             splitter_is_row,
+            splitter_dragging,
             inspector_slot,
             primary_tab_header,
             primary_tab_wrap,
             primary_tab_bar,
             primary_tab_visible: true,
-            dock_seg_slot,
-            dock_seg,
-            dock_seg_visible: true,
+            dock_toggle_slot,
+            dock_toggle_btn,
+            dock_toggle_visible: true,
+            last_dock_toggle_sig: Some((config.subpanel_dock, lang.current())),
             bodies_host,
             outcomes_body_slot,
             outcomes_list_slot,
             detail_divider,
+            detail_divider_hairline,
+            detail_divider_is_row,
+            detail_divider_dragging,
             detail_inline_slot,
             rules_body_slot,
             active_primary: config.primary_tab,
@@ -386,6 +445,14 @@ impl SubPanelContainer {
         self.splitter
     }
 
+    pub const fn splitter_hairline(&self) -> NodeId {
+        self.splitter_hairline
+    }
+
+    pub const fn narrow_bar_slot(&self) -> NodeId {
+        self.narrow_bar_slot
+    }
+
     pub const fn inspector_slot(&self) -> NodeId {
         self.inspector_slot
     }
@@ -394,12 +461,24 @@ impl SubPanelContainer {
         self.primary_tab_header
     }
 
-    pub const fn dock_seg_node(&self) -> NodeId {
-        self.dock_seg.root()
+    pub const fn dock_toggle_node(&self) -> NodeId {
+        self.dock_toggle_btn.root()
     }
 
     pub const fn bodies_host(&self) -> NodeId {
         self.bodies_host
+    }
+
+    pub const fn outcomes_list_slot(&self) -> NodeId {
+        self.outcomes_list_slot
+    }
+
+    pub const fn detail_splitter(&self) -> NodeId {
+        self.detail_divider
+    }
+
+    pub const fn detail_divider_hairline(&self) -> NodeId {
+        self.detail_divider_hairline
     }
 
     pub const fn detail_inline_slot(&self) -> NodeId {
@@ -519,6 +598,7 @@ impl SubPanelContainer {
         &mut self,
         window: &mut Window,
         theme: &Theme,
+        lang: &LanguageState,
         tier: BreakpointTier,
         config: &PredictionMarketTabConfig,
         narrow_tab: NarrowTab,
@@ -549,20 +629,29 @@ impl SubPanelContainer {
         self.narrow_bar
             .set_active(window, narrow_tab.index(), theme);
 
-        let show_dock_seg = tier == BreakpointTier::Wide;
-        if self.dock_seg_visible != show_dock_seg {
-            self.dock_seg_visible = show_dock_seg;
+        let show_dock_toggle = tier == BreakpointTier::Wide;
+        if self.dock_toggle_visible != show_dock_toggle {
+            self.dock_toggle_visible = show_dock_toggle;
             let _ = window.set_layout_style(
-                self.dock_seg_slot,
-                if show_dock_seg {
+                self.dock_toggle_slot,
+                if show_dock_toggle {
                     LayoutStyle::default().row().align_center().flex_shrink(0.0)
                 } else {
                     LayoutStyle::default().display_none()
                 },
             );
         }
-        self.dock_seg
-            .set_selected(window, dock_to_idx(config.subpanel_dock), theme);
+        if show_dock_toggle {
+            let next_dock_sig = (eff_dock, lang.current());
+            if self.last_dock_toggle_sig != Some(next_dock_sig) {
+                self.last_dock_toggle_sig = Some(next_dock_sig);
+                let (icon, tip_key) = split_toggle_target(eff_dock == SubPanelDock::Right);
+                let tip = lang.text(tip_key);
+                self.dock_toggle_btn.set_icon(window, icon, theme);
+                self.dock_toggle_btn.set_label(window, tip.clone());
+                window.set_tooltip(self.dock_toggle_btn.root(), Some(tip));
+            }
+        }
 
         if self.last_layout_sig == Some(sig) {
             return;
@@ -570,15 +659,15 @@ impl SubPanelContainer {
         self.last_layout_sig = Some(sig);
 
         let bar_h = theme.chrome.pane_toolbar.0;
-        let narrow_bar_h = theme.chrome.control_xs.0;
         match tier {
             BreakpointTier::Narrow => {
+                if self.splitter_dragging.replace(false) {
+                    window.release_pointer(self.splitter);
+                }
                 if !self.narrow_bar_visible {
                     self.narrow_bar_visible = true;
-                    let _ = window.set_layout_style(
-                        self.narrow_bar_slot,
-                        header_bar_layout(true, narrow_bar_h),
-                    );
+                    let _ = window
+                        .set_layout_style(self.narrow_bar_slot, header_bar_layout(true, bar_h));
                 }
                 if self.primary_tab_visible {
                     self.primary_tab_visible = false;
@@ -624,10 +713,8 @@ impl SubPanelContainer {
             BreakpointTier::Medium | BreakpointTier::Wide => {
                 if self.narrow_bar_visible {
                     self.narrow_bar_visible = false;
-                    let _ = window.set_layout_style(
-                        self.narrow_bar_slot,
-                        header_bar_layout(false, narrow_bar_h),
-                    );
+                    let _ = window
+                        .set_layout_style(self.narrow_bar_slot, header_bar_layout(false, bar_h));
                 }
                 if !self.primary_tab_visible {
                     self.primary_tab_visible = true;
@@ -635,7 +722,12 @@ impl SubPanelContainer {
                         .set_layout_style(self.primary_tab_header, header_bar_layout(true, bar_h));
                 }
                 let is_row = eff_dock == SubPanelDock::Right;
-                self.splitter_is_row.set(is_row);
+                let prev_row = self.splitter_is_row.replace(is_row);
+                if (prev_row != is_row || !config.subpanel_open)
+                    && self.splitter_dragging.replace(false)
+                {
+                    window.release_pointer(self.splitter);
+                }
 
                 let container_lay = if is_row {
                     LayoutStyle::default()
@@ -730,6 +822,7 @@ impl SubPanelContainer {
         lang: &LanguageState,
         config: &PredictionMarketTabConfig,
         layout: DetailHostLayout,
+        can_toggle_detail_dock: bool,
         market: Option<&PredictionMarket>,
         translated_market_label: Option<&str>,
     ) {
@@ -746,6 +839,7 @@ impl SubPanelContainer {
         match layout.mode {
             DetailHostMode::Hidden => {
                 if let Some(det) = &mut self.inline_detail {
+                    det.sync_dock_toggle(ui.window, &theme, lang, DetailHostMode::Hidden, false);
                     det.clear_hover_and_popups(ui.window, &theme);
                 }
             }
@@ -769,6 +863,13 @@ impl SubPanelContainer {
                         config.detail_tab,
                         config.detail_leg_id.as_deref(),
                         translated_market_label,
+                    );
+                    det.sync_dock_toggle(
+                        ui.window,
+                        &theme,
+                        lang,
+                        layout.mode,
+                        can_toggle_detail_dock,
                     );
                 }
             }
@@ -842,9 +943,17 @@ impl SubPanelContainer {
             self.splitter_hairline,
             VisualStyle::default().with_background(theme.palette.divider),
         );
+        ui.window.set_state_style(
+            self.splitter_hairline,
+            splitter_hairline_state_style(self.splitter, &theme),
+        );
         let _ = ui.window.set_visual_style(
-            self.detail_divider,
+            self.detail_divider_hairline,
             VisualStyle::default().with_background(theme.palette.divider),
+        );
+        ui.window.set_state_style(
+            self.detail_divider_hairline,
+            splitter_hairline_state_style(self.detail_divider, &theme),
         );
 
         ui.clear_children(self.narrow_bar_wrap);
@@ -866,17 +975,8 @@ impl SubPanelContainer {
             &self.dispatcher,
         );
 
-        let right_tip = lang.text("widget.prediction_market.dock_right");
-        let bottom_tip = lang.text("widget.prediction_market.dock_bottom");
-        self.dock_seg
-            .set_labels(ui.window, &[right_tip.clone(), bottom_tip.clone()]);
-        if let Some(&btn0) = self.dock_seg.buttons().first() {
-            ui.window.set_tooltip(btn0, Some(right_tip));
-        }
-        if let Some(&btn1) = self.dock_seg.buttons().get(1) {
-            ui.window.set_tooltip(btn1, Some(bottom_tip));
-        }
-        self.dock_seg.sync_theme(ui.window, &theme);
+        self.dock_toggle_btn.sync_theme(ui.window, &theme);
+        self.last_dock_toggle_sig = None;
 
         if let Some(o) = &mut self.outcomes {
             o.apply_theme_or_locale(ui, lang);
@@ -893,6 +993,12 @@ impl SubPanelContainer {
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
+        if self.splitter_dragging.replace(false) {
+            window.release_pointer(self.splitter);
+        }
+        if self.detail_divider_dragging.replace(false) {
+            window.release_pointer(self.detail_divider);
+        }
         self.close_detail_modal(window);
         if let Some(det) = &mut self.inline_detail {
             det.unmount(window);
@@ -933,17 +1039,28 @@ impl SubPanelContainer {
             outcomes_body_layout(outcomes_active, inline_mode),
         );
         if !outcomes_active {
+            if self.detail_divider_dragging.replace(false) {
+                window.release_pointer(self.detail_divider);
+            }
             return;
         }
         let _ = window.set_layout_style(self.outcomes_list_slot, outcomes_list_layout(inline_mode));
         match inline_mode {
             DetailHostMode::DockRight => {
-                let _ = window.set_layout_style(
+                let prev_row = self.detail_divider_is_row.replace(true);
+                if !prev_row && self.detail_divider_dragging.replace(false) {
+                    window.release_pointer(self.detail_divider);
+                }
+                let _ = window
+                    .set_layout_style(self.detail_divider, detail_splitter_layout(true, true));
+                let _ =
+                    window.set_layout_style(self.detail_divider_hairline, hairline_layout(true));
+                let _ = window.merge_inherited_patch(
                     self.detail_divider,
-                    LayoutStyle::default()
-                        .width(px(1.0))
-                        .height_percent(1.0)
-                        .flex_shrink(0.0),
+                    ui::style::InheritedPatch {
+                        cursor: ui::style::InheritValue::Value(Cursor::ResizeEw),
+                        ..Default::default()
+                    },
                 );
                 let _ = window.set_layout_style(
                     self.detail_inline_slot,
@@ -957,12 +1074,20 @@ impl SubPanelContainer {
                 );
             }
             DetailHostMode::DockBottom => {
-                let _ = window.set_layout_style(
+                let prev_row = self.detail_divider_is_row.replace(false);
+                if prev_row && self.detail_divider_dragging.replace(false) {
+                    window.release_pointer(self.detail_divider);
+                }
+                let _ = window
+                    .set_layout_style(self.detail_divider, detail_splitter_layout(true, false));
+                let _ =
+                    window.set_layout_style(self.detail_divider_hairline, hairline_layout(false));
+                let _ = window.merge_inherited_patch(
                     self.detail_divider,
-                    LayoutStyle::default()
-                        .width_percent(1.0)
-                        .height(px(1.0))
-                        .flex_shrink(0.0),
+                    ui::style::InheritedPatch {
+                        cursor: ui::style::InheritValue::Value(Cursor::ResizeNs),
+                        ..Default::default()
+                    },
                 );
                 let _ = window.set_layout_style(
                     self.detail_inline_slot,
@@ -976,6 +1101,9 @@ impl SubPanelContainer {
                 );
             }
             DetailHostMode::Hidden | DetailHostMode::Modal => {
+                if self.detail_divider_dragging.replace(false) {
+                    window.release_pointer(self.detail_divider);
+                }
                 let _ = window
                     .set_layout_style(self.detail_divider, LayoutStyle::default().display_none());
                 let _ = window.set_layout_style(
@@ -987,15 +1115,24 @@ impl SubPanelContainer {
     }
 }
 
+fn splitter_hairline_state_style(hit_node: NodeId, theme: &Theme) -> NodeStateStyle {
+    NodeStateStyle::default()
+        .with_state_source(hit_node)
+        .with_rest(StateStyleTarget::default().with_fill(theme.palette.divider))
+        .with_hover(StateStyleTarget::default().with_fill(theme.palette.accent))
+        .with_pressed(StateStyleTarget::default().with_fill(theme.palette.accent))
+        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s)
+}
+
 fn wire_splitter_events(
     ui: &mut UiContext<'_>,
     splitter: NodeId,
     container: NodeId,
     is_row: Rc<Cell<bool>>,
+    dragging: Rc<Cell<bool>>,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) {
-    let dragging = Rc::new(Cell::new(false));
     let a = Rc::clone(actions);
     let d = dispatcher.clone();
     ui.window
@@ -1029,6 +1166,92 @@ fn wire_splitter_events(
                     let clamped =
                         clamp_f32(ratio, MIN_SUBPANEL_SPLIT_RATIO, MAX_SUBPANEL_SPLIT_RATIO);
                     push_action(&a, &d, ViewAction::SplitterDragRatio(clamped));
+                    Propagation::Stop
+                }
+                RoutedEvent::PointerUp {
+                    button: PointerButton::Primary,
+                    ..
+                } if dragging.get() => {
+                    dragging.set(false);
+                    win.release_pointer(splitter);
+                    Propagation::Stop
+                }
+                RoutedEvent::PointerCancel if dragging.get() => {
+                    dragging.set(false);
+                    win.release_pointer(splitter);
+                    Propagation::Stop
+                }
+                _ => Propagation::Continue,
+            }
+        });
+}
+
+fn wire_detail_splitter_events(
+    ui: &mut UiContext<'_>,
+    splitter: NodeId,
+    container: NodeId,
+    is_row: Rc<Cell<bool>>,
+    dragging: Rc<Cell<bool>>,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) {
+    let a = Rc::clone(actions);
+    let d = dispatcher.clone();
+    ui.window
+        .on_event(splitter, EventPhase::Target, move |ev, win| {
+            match ev.event {
+                RoutedEvent::PointerDown {
+                    button: PointerButton::Primary,
+                    ..
+                } => {
+                    dragging.set(true);
+                    win.capture_pointer(splitter);
+                    Propagation::Stop
+                }
+                RoutedEvent::PointerMove { position, .. } if dragging.get() => {
+                    let rect = win.node_screen_rect(container);
+                    let half_hit = DETAIL_SPLITTER_HIT_PX * 0.5;
+                    if is_row.get() {
+                        let sub_w = rect.size.width.0;
+                        let origin_x = rect.origin.x.0;
+                        let px_x = position.x.0;
+                        if sub_w.is_finite()
+                            && sub_w > 1.0
+                            && origin_x.is_finite()
+                            && px_x.is_finite()
+                        {
+                            let desired = (origin_x + sub_w) - px_x - half_hit;
+                            let clamped = clamp_detail_right_width(desired, sub_w);
+                            push_action(
+                                &a,
+                                &d,
+                                ViewAction::DetailSplitterDragExtent {
+                                    dock: DetailInlineDock::Right,
+                                    extent_px: clamped,
+                                },
+                            );
+                        }
+                    } else {
+                        let sub_h = rect.size.height.0;
+                        let origin_y = rect.origin.y.0;
+                        let px_y = position.y.0;
+                        if sub_h.is_finite()
+                            && sub_h > 1.0
+                            && origin_y.is_finite()
+                            && px_y.is_finite()
+                        {
+                            let desired = (origin_y + sub_h) - px_y - half_hit;
+                            let clamped = clamp_detail_bottom_height(desired, sub_h);
+                            push_action(
+                                &a,
+                                &d,
+                                ViewAction::DetailSplitterDragExtent {
+                                    dock: DetailInlineDock::Bottom,
+                                    extent_px: clamped,
+                                },
+                            );
+                        }
+                    }
                     Propagation::Stop
                 }
                 RoutedEvent::PointerUp {
@@ -1111,20 +1334,6 @@ fn mount_primary_tab_bar(
         })
 }
 
-const fn dock_to_idx(dock: SubPanelDock) -> usize {
-    match dock {
-        SubPanelDock::Right => 0,
-        SubPanelDock::Bottom => 1,
-    }
-}
-
-const fn idx_to_dock(idx: usize) -> SubPanelDock {
-    match idx {
-        1 => SubPanelDock::Bottom,
-        _ => SubPanelDock::Right,
-    }
-}
-
 fn header_bar_layout(shown: bool, bar_h: f32) -> LayoutStyle {
     let base = LayoutStyle::default()
         .column()
@@ -1202,6 +1411,29 @@ fn splitter_layout(shown: bool, is_row: bool) -> LayoutStyle {
             .column()
             .width_percent(1.0)
             .height(px(SPLITTER_HIT_PX))
+            .justify_center()
+            .align_center()
+            .flex_shrink(0.0)
+    }
+}
+
+fn detail_splitter_layout(shown: bool, is_row: bool) -> LayoutStyle {
+    if !shown {
+        return LayoutStyle::default().display_none();
+    }
+    if is_row {
+        LayoutStyle::default()
+            .row()
+            .width(px(DETAIL_SPLITTER_HIT_PX))
+            .height_percent(1.0)
+            .justify_center()
+            .align_center()
+            .flex_shrink(0.0)
+    } else {
+        LayoutStyle::default()
+            .column()
+            .width_percent(1.0)
+            .height(px(DETAIL_SPLITTER_HIT_PX))
             .justify_center()
             .align_center()
             .flex_shrink(0.0)

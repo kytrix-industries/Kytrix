@@ -10,9 +10,12 @@ use market_model::{
 use smol_str::SmolStr;
 use ui::{interaction::PopupId, math::LogicalPoint, runtime::types::Dispatcher};
 
-use crate::config::{
-    BookMode, ChartMode, ChartScale, CurveStyle, DetailTab, NarrowTab, OddsUnit, OutcomeSortField,
-    PrimarySubpanelTab, SubPanelDock,
+use crate::{
+    config::{
+        BookMode, ChartMode, ChartScale, CurveStyle, DetailTab, NarrowTab, OddsUnit,
+        OutcomeSortField, PrimarySubpanelTab,
+    },
+    viewport::DetailInlineDock,
 };
 
 pub(crate) type ActionSink = Rc<RefCell<Vec<ViewAction>>>;
@@ -189,6 +192,10 @@ pub(crate) enum ViewAction {
     SubpanelBodyResized(f32, f32),
     PlotResized(ChartSurfaceId),
     DepthPlotResized,
+    ScannerListResized,
+    OutcomesListResized,
+    TradesListResized,
+    BookListResized,
     SwitchToScanner,
     ReturnToMonitor,
     OpenExternalUrl,
@@ -226,8 +233,13 @@ pub(crate) enum ViewAction {
     ToggleRuler,
     ResetZoom(Option<ChartSurfaceId>),
     ToggleAiTranslate,
-    SetSubPanelDock(SubPanelDock),
+    ToggleSubPanelDock,
     ToggleSubPanelOpen,
+    ToggleDetailInlineDock,
+    DetailSplitterDragExtent {
+        dock: DetailInlineDock,
+        extent_px: f32,
+    },
     ChartHoverMove {
         surface: ChartSurfaceId,
         x: f32,

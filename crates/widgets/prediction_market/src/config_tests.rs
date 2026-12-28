@@ -225,3 +225,16 @@ fn pin_toggle_and_collapsed_stream_keep_alive_work() {
     assert!(cfg.is_book_stream_active());
     assert!(cfg.is_trades_stream_active());
 }
+
+#[test]
+fn detail_dock_pref_and_splitter_extents_are_not_persisted() {
+    let cfg = PredictionMarketTabConfig::default().sanitized();
+    let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode");
+    let json = serde_json::to_string(&encoded).expect("serialize");
+    assert!(!json.contains("detail_dock_pref"));
+    assert!(!json.contains("detail_inline_prefs"));
+    assert!(!json.contains("detail_right_width_px"));
+    assert!(!json.contains("detail_bottom_height_px"));
+    assert!(!json.contains("right_width_px"));
+    assert!(!json.contains("bottom_height_px"));
+}

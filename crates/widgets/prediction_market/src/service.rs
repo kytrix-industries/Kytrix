@@ -508,13 +508,13 @@ impl PredictionMarketService {
         all_legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
         should_be_active: bool,
-    ) {
+    ) -> bool {
         if !should_be_active {
             self.stop_book_subscription();
-            return;
+            return false;
         }
         if self.active_book_leg.as_ref() == Some(&leg) && self.streams.is_active(&StreamKey::Book) {
-            return;
+            return false;
         }
         self.active_book_leg = Some(leg.clone());
 
@@ -645,6 +645,7 @@ impl PredictionMarketService {
                     }
                 }
             });
+        true
     }
 
     pub fn stop_trades_subscription(&mut self) {

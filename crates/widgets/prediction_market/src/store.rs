@@ -26,7 +26,7 @@ use crate::{
         BookPriceQty, DEFAULT_SLIPPAGE_SIZES_USD, HeadlinePrice, SlippageGauge,
         compute_headline_price, compute_implied_apy, compute_slippage_chips,
     },
-    viewport::ChartViewport,
+    viewport::{ChartViewport, DetailInlinePrefs},
 };
 
 pub const MAX_VISIBLE_SERIES: usize = 6;
@@ -1901,6 +1901,7 @@ pub struct PredictionMarketWarm {
     pub series: SeriesStore,
     pub viewport: ChartViewport,
     pub detail_viewport: ChartViewport,
+    pub detail_inline_prefs: DetailInlinePrefs,
     pub translations: TranslationCache,
     pub scanner: ScannerStore,
     pub book_snapshot: GroupedBookSnapshot,
