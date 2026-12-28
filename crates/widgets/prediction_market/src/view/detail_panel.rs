@@ -44,7 +44,6 @@ const MODAL_MAX_W_PX: f32 = 640.0;
 const MODAL_MIN_H_PX: f32 = 360.0;
 const MODAL_MAX_H_PX: f32 = 560.0;
 const MODAL_HEADER_AND_DIVIDER_PX: f32 = 45.0;
-const MODAL_BODY_VERTICAL_PAD_PX: f32 = 24.0;
 const MODAL_MIN_BODY_H_PX: f32 = 260.0;
 
 enum DetailLegControl {
@@ -126,7 +125,7 @@ impl DetailPanelDom {
                     .width_percent(1.0)
                     .height(ch.pane_toolbar)
                     .flex_shrink(0.0)
-                    .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+                    .padding(LogicalEdges::new(sp.sm, px(0.0), sp.xs, px(0.0)))
                     .align_center()
                     .justify_between()
                     .gap(sp.xs, px(0.0))
@@ -670,6 +669,7 @@ impl ModalDetailDom {
             .preset(ModalPreset::Form)
             .width(px(modal_w))
             .max_height(px(modal_h))
+            .flush_body(true)
             .animate_enter(false)
             .mount(
                 ui,
@@ -767,7 +767,7 @@ fn modal_bounds_for_viewport(window: &Window) -> (f32, f32) {
 }
 
 fn modal_body_height(modal_h: f32) -> f32 {
-    (modal_h - MODAL_HEADER_AND_DIVIDER_PX - MODAL_BODY_VERTICAL_PAD_PX).max(MODAL_MIN_BODY_H_PX)
+    (modal_h - MODAL_HEADER_AND_DIVIDER_PX).max(MODAL_MIN_BODY_H_PX)
 }
 
 fn mount_detail_tab_bar(
@@ -789,48 +789,17 @@ fn mount_detail_tab_bar(
     ];
     let a = Rc::clone(actions);
     let d = dispatcher.clone();
-    let handle = TabBar::new(items, active.index())
+    TabBar::new(items, active.index())
         .size(ControlSize::Xs)
         .flush_bottom(true)
+        .fit_content(true)
         .mount_with(ui, parent, move |idx| {
             push_action(
                 &a,
                 &d,
                 ViewAction::SelectDetailTab(DetailTab::from_index(idx)),
             );
-        });
-    let sp = ui.theme.spacing;
-    let _ = ui.window.set_layout_style(
-        handle.root(),
-        LayoutStyle::default()
-            .row()
-            .align_center()
-            .gap(sp.xxs, px(0.0))
-            .height_percent(1.0)
-            .flex_shrink(0.0),
-    );
-    for &tab in handle.tabs() {
-        let _ = ui.window.set_layout_style(
-            tab,
-            LayoutStyle::default()
-                .column()
-                .justify_between()
-                .align_center()
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-        );
-        if let Some(&row) = ui.window.children(tab).first() {
-            let _ = ui.window.set_layout_style(
-                row,
-                LayoutStyle::default()
-                    .row()
-                    .align_center()
-                    .padding(LogicalEdges::xy(sp.xs, px(0.0)))
-                    .flex_grow(1.0),
-            );
-        }
-    }
-    handle
+        })
 }
 
 fn leg_control_slot_layout(shown: bool, gap_x: ui::math::LogicalPx) -> LayoutStyle {

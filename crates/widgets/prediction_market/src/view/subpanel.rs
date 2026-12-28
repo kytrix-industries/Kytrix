@@ -4,7 +4,7 @@ use i18n::locale::Locale;
 use market_model::prediction::PredictionMarket;
 use smol_str::SmolStr;
 use ui::{
-    app::Window,
+    app::{LocalLayer, Window},
     controls::{
         button::{Button, ButtonHandle, ButtonStyle},
         tabs::{TabBar, TabBarHandle, TabItem},
@@ -36,8 +36,9 @@ use crate::{
         trades::TradesView,
     },
     viewport::{
-        BreakpointTier, DETAIL_SPLITTER_HIT_PX, DetailHostLayout, DetailHostMode, DetailInlineDock,
-        clamp_detail_bottom_height, clamp_detail_right_width, effective_subpanel_dock,
+        BreakpointTier, DETAIL_SPLITTER_FLOW_PX, DETAIL_SPLITTER_HIT_PX, DetailHostLayout,
+        DetailHostMode, DetailInlineDock, clamp_detail_bottom_height, clamp_detail_right_width,
+        effective_subpanel_dock,
     },
 };
 
@@ -186,6 +187,7 @@ impl SubPanelContainer {
                 .flex_grow(1.0)
                 .width_percent(1.0)
                 .min_size(px(0.0), px(0.0))
+                .relative()
                 .overflow_hidden(),
             VisualStyle::default(),
         );
@@ -202,24 +204,27 @@ impl SubPanelContainer {
             VisualStyle::default(),
         );
 
-        let splitter = ui.mount_box(
+        let splitter_hairline = ui.mount_box(
             split_container,
-            splitter_layout(true, true),
-            VisualStyle::default(),
+            hairline_layout(true, true),
+            VisualStyle::default().with_background(p.divider),
         );
-        ui.set_cursor(splitter, Cursor::ResizeEw);
+        ui.window.set_pointer_transparent(splitter_hairline, true);
         ui.set_a11y(
-            splitter,
+            splitter_hairline,
             accesskit::Role::Splitter,
             SmolStr::new_static(""),
             None,
         );
-        let splitter_hairline = ui.mount_box(
-            splitter,
-            hairline_layout(true),
-            VisualStyle::default().with_background(p.divider),
+        let splitter = ui.mount_box(
+            split_container,
+            overlay_hit_layout(true),
+            VisualStyle::default(),
         );
-        ui.window.set_pointer_transparent(splitter_hairline, true);
+        ui.set_local_layer(splitter, LocalLayer::Overlay);
+        ui.set_a11y_hidden(splitter, true);
+        ui.set_cursor(splitter, Cursor::ResizeEw);
+        ui.window.set_motion_rect(splitter, [0.0; 4]);
         ui.window.set_state_style(
             splitter_hairline,
             splitter_hairline_state_style(splitter, &theme),
@@ -227,6 +232,18 @@ impl SubPanelContainer {
 
         let splitter_is_row = Rc::new(Cell::new(true));
         let splitter_dragging = Rc::new(Cell::new(false));
+        let main_is_row_obs = Rc::clone(&splitter_is_row);
+        ui.window
+            .on_layout_change(splitter_hairline, move |_, win| {
+                sync_splitter_hit_rect(
+                    win,
+                    splitter_hairline,
+                    split_container,
+                    splitter,
+                    main_is_row_obs.get(),
+                    SPLITTER_HIT_PX,
+                );
+            });
         wire_splitter_events(
             ui,
             splitter,
@@ -340,31 +357,46 @@ impl SubPanelContainer {
             outcomes_list_layout(DetailHostMode::Hidden),
             VisualStyle::default(),
         );
+        let detail_divider_hairline = ui.mount_box(
+            outcomes_body_slot,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default().with_background(p.divider),
+        );
+        ui.window
+            .set_pointer_transparent(detail_divider_hairline, true);
+        ui.set_a11y(
+            detail_divider_hairline,
+            accesskit::Role::Splitter,
+            SmolStr::new_static(""),
+            None,
+        );
         let detail_divider = ui.mount_box(
             outcomes_body_slot,
             LayoutStyle::default().display_none(),
             VisualStyle::default(),
         );
+        ui.set_local_layer(detail_divider, LocalLayer::Overlay);
+        ui.set_a11y_hidden(detail_divider, true);
         ui.set_cursor(detail_divider, Cursor::ResizeEw);
-        ui.set_a11y(
-            detail_divider,
-            accesskit::Role::Splitter,
-            SmolStr::new_static(""),
-            None,
-        );
-        let detail_divider_hairline = ui.mount_box(
-            detail_divider,
-            hairline_layout(true),
-            VisualStyle::default().with_background(p.divider),
-        );
-        ui.window
-            .set_pointer_transparent(detail_divider_hairline, true);
+        ui.window.set_motion_rect(detail_divider, [0.0; 4]);
         ui.window.set_state_style(
             detail_divider_hairline,
             splitter_hairline_state_style(detail_divider, &theme),
         );
         let detail_divider_is_row = Rc::new(Cell::new(true));
         let detail_divider_dragging = Rc::new(Cell::new(false));
+        let det_is_row_obs = Rc::clone(&detail_divider_is_row);
+        ui.window
+            .on_layout_change(detail_divider_hairline, move |_, win| {
+                sync_splitter_hit_rect(
+                    win,
+                    detail_divider_hairline,
+                    outcomes_body_slot,
+                    detail_divider,
+                    det_is_row_obs.get(),
+                    DETAIL_SPLITTER_HIT_PX,
+                );
+            });
         wire_detail_splitter_events(
             ui,
             detail_divider,
@@ -446,6 +478,10 @@ impl SubPanelContainer {
     }
 
     pub const fn splitter_hairline(&self) -> NodeId {
+        self.splitter_hairline
+    }
+
+    pub const fn main_splitter_hairline(&self) -> NodeId {
         self.splitter_hairline
     }
 
@@ -681,10 +717,35 @@ impl SubPanelContainer {
                         .flex_grow(1.0)
                         .width_percent(1.0)
                         .min_size(px(0.0), px(0.0))
+                        .relative()
                         .overflow_hidden(),
                 );
-                let _ = window.set_layout_style(self.splitter, splitter_layout(false, false));
+                let _ =
+                    window.set_layout_style(self.splitter_hairline, hairline_layout(false, false));
+                let _ = window.set_layout_style(self.splitter, overlay_hit_layout(false));
+                window.set_motion_rect(self.splitter, [0.0; 4]);
                 let show_chart = narrow_tab == NarrowTab::Trend;
+                if show_chart {
+                    if self.detail_divider_dragging.replace(false) {
+                        window.release_pointer(self.detail_divider);
+                    }
+                    window.set_motion_rect(self.detail_divider, [0.0; 4]);
+                } else if let Some(det_sig) = self.last_outcomes_detail_sig
+                    && det_sig.outcomes_active
+                    && matches!(
+                        det_sig.mode,
+                        DetailHostMode::DockRight | DetailHostMode::DockBottom
+                    )
+                {
+                    sync_splitter_hit_rect(
+                        window,
+                        self.detail_divider_hairline,
+                        self.outcomes_body_slot,
+                        self.detail_divider,
+                        self.detail_divider_is_row.get(),
+                        DETAIL_SPLITTER_HIT_PX,
+                    );
+                }
                 let _ = window.set_layout_style(
                     self.chart_slot,
                     if show_chart {
@@ -735,6 +796,7 @@ impl SubPanelContainer {
                         .flex_grow(1.0)
                         .width_percent(1.0)
                         .min_size(px(0.0), px(0.0))
+                        .relative()
                         .overflow_hidden()
                 } else {
                     LayoutStyle::default()
@@ -742,11 +804,15 @@ impl SubPanelContainer {
                         .flex_grow(1.0)
                         .width_percent(1.0)
                         .min_size(px(0.0), px(0.0))
+                        .relative()
                         .overflow_hidden()
                 };
                 let _ = window.set_layout_style(self.split_container, container_lay);
 
                 if !config.subpanel_open {
+                    if self.detail_divider_dragging.replace(false) {
+                        window.release_pointer(self.detail_divider);
+                    }
                     let _ = window.set_layout_style(
                         self.chart_slot,
                         LayoutStyle::default()
@@ -755,7 +821,11 @@ impl SubPanelContainer {
                             .min_size(px(0.0), px(0.0))
                             .overflow_hidden(),
                     );
-                    let _ = window.set_layout_style(self.splitter, splitter_layout(false, is_row));
+                    let _ = window
+                        .set_layout_style(self.splitter_hairline, hairline_layout(false, is_row));
+                    let _ = window.set_layout_style(self.splitter, overlay_hit_layout(false));
+                    window.set_motion_rect(self.splitter, [0.0; 4]);
+                    window.set_motion_rect(self.detail_divider, [0.0; 4]);
                     let _ = window.set_layout_style(
                         self.inspector_slot,
                         LayoutStyle::default().display_none(),
@@ -796,9 +866,17 @@ impl SubPanelContainer {
                             .overflow_hidden()
                     };
                     let _ = window.set_layout_style(self.chart_slot, chart_lay);
-                    let _ = window.set_layout_style(self.splitter, splitter_layout(true, is_row));
-                    let _ =
-                        window.set_layout_style(self.splitter_hairline, hairline_layout(is_row));
+                    let _ = window
+                        .set_layout_style(self.splitter_hairline, hairline_layout(true, is_row));
+                    let _ = window.set_layout_style(self.splitter, overlay_hit_layout(true));
+                    sync_splitter_hit_rect(
+                        window,
+                        self.splitter_hairline,
+                        self.split_container,
+                        self.splitter,
+                        is_row,
+                        SPLITTER_HIT_PX,
+                    );
                     let _ = window.merge_inherited_patch(
                         self.splitter,
                         ui::style::InheritedPatch {
@@ -811,6 +889,22 @@ impl SubPanelContainer {
                         },
                     );
                     let _ = window.set_layout_style(self.inspector_slot, insp_lay);
+                    if let Some(det_sig) = self.last_outcomes_detail_sig
+                        && det_sig.outcomes_active
+                        && matches!(
+                            det_sig.mode,
+                            DetailHostMode::DockRight | DetailHostMode::DockBottom
+                        )
+                    {
+                        sync_splitter_hit_rect(
+                            window,
+                            self.detail_divider_hairline,
+                            self.outcomes_body_slot,
+                            self.detail_divider,
+                            self.detail_divider_is_row.get(),
+                            DETAIL_SPLITTER_HIT_PX,
+                        );
+                    }
                 }
             }
         }
@@ -992,13 +1086,19 @@ impl SubPanelContainer {
         }
     }
 
-    pub fn unmount(&mut self, window: &mut Window) {
+    pub fn cancel_active_drags(&self, window: &mut Window) {
         if self.splitter_dragging.replace(false) {
             window.release_pointer(self.splitter);
         }
         if self.detail_divider_dragging.replace(false) {
             window.release_pointer(self.detail_divider);
         }
+    }
+
+    pub fn unmount(&mut self, window: &mut Window) {
+        self.cancel_active_drags(window);
+        window.set_motion_rect(self.splitter, [0.0; 4]);
+        window.set_motion_rect(self.detail_divider, [0.0; 4]);
         self.close_detail_modal(window);
         if let Some(det) = &mut self.inline_detail {
             det.unmount(window);
@@ -1042,6 +1142,10 @@ impl SubPanelContainer {
             if self.detail_divider_dragging.replace(false) {
                 window.release_pointer(self.detail_divider);
             }
+            let _ =
+                window.set_layout_style(self.detail_divider_hairline, hairline_layout(false, true));
+            let _ = window.set_layout_style(self.detail_divider, overlay_hit_layout(false));
+            window.set_motion_rect(self.detail_divider, [0.0; 4]);
             return;
         }
         let _ = window.set_layout_style(self.outcomes_list_slot, outcomes_list_layout(inline_mode));
@@ -1052,9 +1156,16 @@ impl SubPanelContainer {
                     window.release_pointer(self.detail_divider);
                 }
                 let _ = window
-                    .set_layout_style(self.detail_divider, detail_splitter_layout(true, true));
-                let _ =
-                    window.set_layout_style(self.detail_divider_hairline, hairline_layout(true));
+                    .set_layout_style(self.detail_divider_hairline, hairline_layout(true, true));
+                let _ = window.set_layout_style(self.detail_divider, overlay_hit_layout(true));
+                sync_splitter_hit_rect(
+                    window,
+                    self.detail_divider_hairline,
+                    self.outcomes_body_slot,
+                    self.detail_divider,
+                    true,
+                    DETAIL_SPLITTER_HIT_PX,
+                );
                 let _ = window.merge_inherited_patch(
                     self.detail_divider,
                     ui::style::InheritedPatch {
@@ -1079,9 +1190,16 @@ impl SubPanelContainer {
                     window.release_pointer(self.detail_divider);
                 }
                 let _ = window
-                    .set_layout_style(self.detail_divider, detail_splitter_layout(true, false));
-                let _ =
-                    window.set_layout_style(self.detail_divider_hairline, hairline_layout(false));
+                    .set_layout_style(self.detail_divider_hairline, hairline_layout(true, false));
+                let _ = window.set_layout_style(self.detail_divider, overlay_hit_layout(true));
+                sync_splitter_hit_rect(
+                    window,
+                    self.detail_divider_hairline,
+                    self.outcomes_body_slot,
+                    self.detail_divider,
+                    false,
+                    DETAIL_SPLITTER_HIT_PX,
+                );
                 let _ = window.merge_inherited_patch(
                     self.detail_divider,
                     ui::style::InheritedPatch {
@@ -1105,7 +1223,9 @@ impl SubPanelContainer {
                     window.release_pointer(self.detail_divider);
                 }
                 let _ = window
-                    .set_layout_style(self.detail_divider, LayoutStyle::default().display_none());
+                    .set_layout_style(self.detail_divider_hairline, hairline_layout(false, true));
+                let _ = window.set_layout_style(self.detail_divider, overlay_hit_layout(false));
+                window.set_motion_rect(self.detail_divider, [0.0; 4]);
                 let _ = window.set_layout_style(
                     self.detail_inline_slot,
                     LayoutStyle::default().display_none(),
@@ -1113,6 +1233,48 @@ impl SubPanelContainer {
             }
         }
     }
+}
+
+fn sync_splitter_hit_rect(
+    win: &mut Window,
+    hairline: NodeId,
+    container: NodeId,
+    hit_node: NodeId,
+    is_row: bool,
+    hit_px: f32,
+) {
+    let r = win.node_screen_rect(hairline);
+    let c = win.node_screen_rect(container);
+    let alive = r.origin.x.0.is_finite()
+        && r.origin.y.0.is_finite()
+        && r.size.width.0.is_finite()
+        && r.size.height.0.is_finite()
+        && c.origin.x.0.is_finite()
+        && c.origin.y.0.is_finite()
+        && c.size.width.0.is_finite()
+        && c.size.height.0.is_finite()
+        && r.size.width.0 > 0.1
+        && r.size.height.0 > 0.1
+        && c.size.width.0 > 1.0
+        && c.size.height.0 > 1.0;
+    if !alive {
+        win.set_motion_rect(hit_node, [0.0; 4]);
+        return;
+    }
+    let rect = if is_row {
+        let cx = r.origin.x.0 + r.size.width.0 * 0.5;
+        let hw = hit_px.min(c.size.width.0);
+        let max_x = c.origin.x.0 + (c.size.width.0 - hw).max(0.0);
+        let x = clamp_f32(cx - hw * 0.5, c.origin.x.0, max_x.max(c.origin.x.0));
+        [x, r.origin.y.0, hw, r.size.height.0]
+    } else {
+        let cy = r.origin.y.0 + r.size.height.0 * 0.5;
+        let hh = hit_px.min(c.size.height.0);
+        let max_y = c.origin.y.0 + (c.size.height.0 - hh).max(0.0);
+        let y = clamp_f32(cy - hh * 0.5, c.origin.y.0, max_y.max(c.origin.y.0));
+        [r.origin.x.0, y, r.size.width.0, hh]
+    };
+    win.set_motion_rect(hit_node, rect);
 }
 
 fn splitter_hairline_state_style(hit_node: NodeId, theme: &Theme) -> NodeStateStyle {
@@ -1210,7 +1372,7 @@ fn wire_detail_splitter_events(
                 }
                 RoutedEvent::PointerMove { position, .. } if dragging.get() => {
                     let rect = win.node_screen_rect(container);
-                    let half_hit = DETAIL_SPLITTER_HIT_PX * 0.5;
+                    let half_flow = DETAIL_SPLITTER_FLOW_PX * 0.5;
                     if is_row.get() {
                         let sub_w = rect.size.width.0;
                         let origin_x = rect.origin.x.0;
@@ -1220,7 +1382,7 @@ fn wire_detail_splitter_events(
                             && origin_x.is_finite()
                             && px_x.is_finite()
                         {
-                            let desired = (origin_x + sub_w) - px_x - half_hit;
+                            let desired = (origin_x + sub_w) - px_x - half_flow;
                             let clamped = clamp_detail_right_width(desired, sub_w);
                             push_action(
                                 &a,
@@ -1240,7 +1402,7 @@ fn wire_detail_splitter_events(
                             && origin_y.is_finite()
                             && px_y.is_finite()
                         {
-                            let desired = (origin_y + sub_h) - px_y - half_hit;
+                            let desired = (origin_y + sub_h) - px_y - half_flow;
                             let clamped = clamp_detail_bottom_height(desired, sub_h);
                             push_action(
                                 &a,
@@ -1353,12 +1515,14 @@ fn outcomes_body_layout(active: bool, mode: DetailHostMode) -> LayoutStyle {
             .row()
             .fill()
             .min_size(px(0.0), px(0.0))
+            .relative()
             .overflow_hidden(),
         DetailHostMode::DockBottom | DetailHostMode::Hidden | DetailHostMode::Modal => {
             LayoutStyle::default()
                 .column()
                 .fill()
                 .min_size(px(0.0), px(0.0))
+                .relative()
                 .overflow_hidden()
         }
     }
@@ -1394,62 +1558,29 @@ fn rules_body_layout(active: bool) -> LayoutStyle {
     if active { base } else { base.display_none() }
 }
 
-fn splitter_layout(shown: bool, is_row: bool) -> LayoutStyle {
+fn overlay_hit_layout(shown: bool) -> LayoutStyle {
+    if !shown {
+        return LayoutStyle::default().display_none();
+    }
+    LayoutStyle::default()
+        .absolute()
+        .inset_xy(px(0.0), px(0.0))
+        .size(px(1.0), px(1.0))
+}
+
+fn hairline_layout(shown: bool, is_row: bool) -> LayoutStyle {
     if !shown {
         return LayoutStyle::default().display_none();
     }
     if is_row {
         LayoutStyle::default()
-            .row()
-            .width(px(SPLITTER_HIT_PX))
-            .height_percent(1.0)
-            .justify_center()
-            .align_center()
-            .flex_shrink(0.0)
-    } else {
-        LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .height(px(SPLITTER_HIT_PX))
-            .justify_center()
-            .align_center()
-            .flex_shrink(0.0)
-    }
-}
-
-fn detail_splitter_layout(shown: bool, is_row: bool) -> LayoutStyle {
-    if !shown {
-        return LayoutStyle::default().display_none();
-    }
-    if is_row {
-        LayoutStyle::default()
-            .row()
-            .width(px(DETAIL_SPLITTER_HIT_PX))
-            .height_percent(1.0)
-            .justify_center()
-            .align_center()
-            .flex_shrink(0.0)
-    } else {
-        LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .height(px(DETAIL_SPLITTER_HIT_PX))
-            .justify_center()
-            .align_center()
-            .flex_shrink(0.0)
-    }
-}
-
-fn hairline_layout(is_row: bool) -> LayoutStyle {
-    if is_row {
-        LayoutStyle::default()
-            .width(px(1.0))
+            .width(px(DETAIL_SPLITTER_FLOW_PX))
             .height_percent(1.0)
             .flex_shrink(0.0)
     } else {
         LayoutStyle::default()
             .width_percent(1.0)
-            .height(px(1.0))
+            .height(px(DETAIL_SPLITTER_FLOW_PX))
             .flex_shrink(0.0)
     }
 }

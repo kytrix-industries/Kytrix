@@ -58,11 +58,12 @@ fn depth_bar_spring() -> TransitionCurve {
     TransitionCurve::Spring(cfg)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum BookOverlayState {
     #[default]
-    Ready,
     Loading,
+    Ready,
+    Empty,
     NoOrderBook,
     Error(SmolStr),
 }
@@ -75,7 +76,7 @@ struct BookRowSlot {
     total_text: FixedBoxText,
     active: bool,
     bar_visible: bool,
-    last_y: f32,
+    last_translate_y: f32,
     last_bar_x: f32,
     last_bar_w: f32,
     last_bar_y: f32,
@@ -135,7 +136,7 @@ pub struct BookView {
     mid_divider_bottom: NodeId,
     bids: BookSidePool,
     overlay_slot: NodeId,
-    overlay_state: BookOverlayState,
+    rendered_overlay: Option<BookOverlayState>,
     hover_card: BookHoverCardState,
     actions: ActionSink,
     dispatcher: Dispatcher,
@@ -172,8 +173,11 @@ impl BookView {
             VisualStyle::default(),
         );
 
-        let content_host =
-            ui.mount_box(root, book_content_host_layout(true), VisualStyle::default());
+        let content_host = ui.mount_box(
+            root,
+            book_content_host_layout(false),
+            VisualStyle::default(),
+        );
 
         let (ctrl_bar_root, ctrl_row) = PaneToolbar::new()
             .justify_between(true)
@@ -389,7 +393,7 @@ impl BookView {
             mid_divider_bottom,
             bids,
             overlay_slot,
-            overlay_state: BookOverlayState::Ready,
+            rendered_overlay: None,
             hover_card,
             actions,
             dispatcher,
@@ -435,12 +439,17 @@ impl BookView {
     }
 
     pub fn rect_changed(&self, window: &Window) -> bool {
-        if self.overlay_state != BookOverlayState::Ready {
+        if self.rendered_overlay != Some(BookOverlayState::Ready) {
             return false;
         }
         let asks_rect = window.node_screen_rect(self.asks.slot);
         let bids_rect = window.node_screen_rect(self.bids.slot);
-        !rects_close(asks_rect, self.asks.last_rect) || !rects_close(bids_rect, self.bids.last_rect)
+        let dpr = window.scale().value().max(1.0);
+        let inset = snap_hairline_px(1.0, dpr) / dpr;
+        !rects_close(asks_rect, self.asks.last_rect)
+            || !rects_close(bids_rect, self.bids.last_rect)
+            || side_bar_alignment_stale(window, &self.asks, inset)
+            || side_bar_alignment_stale(window, &self.bids, inset)
     }
 
     pub const fn header_nodes(&self) -> [NodeId; 3] {
@@ -582,17 +591,23 @@ impl BookView {
         self.last_version = u64::MAX;
     }
 
+    pub fn suspend_loading(&mut self, window: &mut Window) {
+        window.clear_children(self.overlay_slot);
+        self.rendered_overlay = None;
+        let _ = window.set_layout_style(self.overlay_slot, LayoutStyle::default().display_none());
+    }
+
     pub fn set_overlay_state(
         &mut self,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         state: BookOverlayState,
     ) {
-        if self.overlay_state == state {
+        if self.rendered_overlay.as_ref() == Some(&state) {
             return;
         }
         let theme = ui.theme.clone();
-        self.overlay_state = state.clone();
+        self.rendered_overlay = Some(state.clone());
         ui.clear_children(self.overlay_slot);
         match state {
             BookOverlayState::Ready => {
@@ -617,13 +632,34 @@ impl BookView {
                         .fill()
                         .min_size(px(0.0), px(0.0))
                         .align_center()
-                        .justify_center()
-                        .gap(px(0.0), theme.spacing.sm),
+                        .justify_center(),
                 );
                 let _ = ui
                     .window
                     .set_visual_style(self.overlay_slot, VisualStyle::default());
-                BrandLoader::new(px(28.0)).mount(ui, self.overlay_slot);
+                BrandLoader::new(px(24.0)).mount(ui, self.overlay_slot);
+            }
+            BookOverlayState::Empty => {
+                let _ = self.grouping_select.close(ui.window);
+                self.hide_hover(ui.window, &theme);
+                let _ = ui
+                    .window
+                    .set_layout_style(self.content_host, book_content_host_layout(false));
+                let _ = ui.window.set_layout_style(
+                    self.overlay_slot,
+                    LayoutStyle::default()
+                        .column()
+                        .fill()
+                        .min_size(px(0.0), px(0.0))
+                        .align_center()
+                        .justify_center(),
+                );
+                let _ = ui
+                    .window
+                    .set_visual_style(self.overlay_slot, VisualStyle::default());
+                EmptyState::new(lang.text("widget.prediction_market.book_empty"))
+                    .icon(Some(IconName::Empty))
+                    .mount(ui, self.overlay_slot);
             }
             BookOverlayState::NoOrderBook => {
                 let _ = self.grouping_select.close(ui.window);
@@ -666,12 +702,16 @@ impl BookView {
                 let _ = ui
                     .window
                     .set_visual_style(self.overlay_slot, VisualStyle::default());
-                let box_n = EmptyState::new(msg)
-                    .icon(Some(IconName::AlertTriangle))
-                    .mount(ui, self.overlay_slot);
+                let mut empty =
+                    EmptyState::new(lang.text("widget.prediction_market.book_load_failed"))
+                        .icon(Some(IconName::AlertTriangle));
+                if !msg.is_empty() {
+                    empty = empty.description(msg);
+                }
+                let box_n = empty.mount(ui, self.overlay_slot);
                 let a = Rc::clone(&self.actions);
                 let d = self.dispatcher.clone();
-                Button::new(lang.text("widget.prediction_market.book_retry"))
+                Button::new(lang.text("common.retry"))
                     .tone(ButtonTone::Default)
                     .size(ControlSize::Xs)
                     .mount_with(ui, box_n, move || {
@@ -751,9 +791,9 @@ impl BookView {
             Some(grp_sel),
             &theme,
         );
-        let cur_ov = self.overlay_state.clone();
-        self.overlay_state = BookOverlayState::Ready;
-        self.set_overlay_state(ui, lang, cur_ov);
+        if let Some(cur_ov) = self.rendered_overlay.take() {
+            self.set_overlay_state(ui, lang, cur_ov);
+        }
         self.last_version = u64::MAX;
         self.last_mid_bits = u64::MAX;
         self.last_last_bits = u64::MAX;
@@ -768,7 +808,7 @@ impl BookView {
         snapshot: &GroupedBookSnapshot,
         config: &PredictionMarketTabConfig,
     ) {
-        if self.overlay_state != BookOverlayState::Ready {
+        if self.rendered_overlay != Some(BookOverlayState::Ready) {
             return;
         }
         let theme = ui.theme.clone();
@@ -795,8 +835,12 @@ impl BookView {
 
         let asks_rect = ui.window.node_screen_rect(self.asks.slot);
         let bids_rect = ui.window.node_screen_rect(self.bids.slot);
+        let dpr = ui.window.scale().value().max(1.0);
+        let inset = snap_hairline_px(1.0, dpr) / dpr;
         let rect_changed = !rects_close(asks_rect, self.asks.last_rect)
-            || !rects_close(bids_rect, self.bids.last_rect);
+            || !rects_close(bids_rect, self.bids.last_rect)
+            || side_bar_alignment_stale(ui.window, &self.asks, inset)
+            || side_bar_alignment_stale(ui.window, &self.bids, inset);
 
         if !rect_changed && self.last_version == snapshot.version && !unit_changed {
             return;
@@ -1017,6 +1061,7 @@ impl BookView {
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
+        self.suspend_loading(window);
         let _ = self.grouping_select.close(window);
         self.hover_card.handle.unmount(window);
     }
@@ -1031,16 +1076,22 @@ fn mount_side_pool(
 ) -> BookSidePool {
     let slot = ui.mount_box(parent, side_slot_layout(true), VisualStyle::default());
 
-    let prev_size = Rc::new(Cell::new((0.0f32, 0.0f32)));
+    let prev_rect = Rc::new(Cell::new([0.0f32; 4]));
     let a_lay = Rc::clone(actions);
     let d_lay = dispatcher.clone();
     ui.window.on_layout_change(slot, move |geom, _| {
+        let x = geom.world_rect.origin.x.0;
+        let y = geom.world_rect.origin.y.0;
         let w = geom.world_rect.size.width.0;
         let h = geom.world_rect.size.height.0;
-        if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
-            let (pw, ph) = prev_size.get();
-            if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
-                prev_size.set((w, h));
+        if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+            let prev = prev_rect.get();
+            if (x - prev[0]).abs() > 0.25
+                || (y - prev[1]).abs() > 0.25
+                || (w - prev[2]).abs() > 0.25
+                || (h - prev[3]).abs() > 0.25
+            {
+                prev_rect.set([x, y, w, h]);
                 push_action(&a_lay, &d_lay, ViewAction::BookListResized);
             }
         }
@@ -1089,16 +1140,20 @@ fn mount_side_pool(
     ui.window.set_pointer_transparent(bars_layer, true);
     ui.set_a11y_hidden(bars_layer, true);
 
-    let rows_layer = ui.mount_box(
-        slot,
+    let rows_layout = if is_ask {
+        LayoutStyle::default()
+            .column_reverse()
+            .fill()
+            .min_size(px(0.0), px(0.0))
+            .overflow_hidden()
+    } else {
         LayoutStyle::default()
             .column()
             .fill()
             .min_size(px(0.0), px(0.0))
-            .relative()
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
+            .overflow_hidden()
+    };
+    let rows_layer = ui.mount_box(slot, rows_layout, VisualStyle::default());
     ui.window.set_pointer_transparent(rows_layer, true);
 
     let eff_h = effective_row_height(BOOK_ROW_H_PX, ui.window.scale().value());
@@ -1197,7 +1252,7 @@ fn ensure_book_side_slots(ui: &mut UiContext<'_>, pool: &mut BookSidePool, neede
             total_text: FixedBoxText::new(tn, SmolStr::new_static(""), &total_ts),
             active: false,
             bar_visible: false,
-            last_y: f32::NAN,
+            last_translate_y: 0.0,
             last_bar_x: f32::NAN,
             last_bar_w: f32::NAN,
             last_bar_y: f32::NAN,
@@ -1218,6 +1273,7 @@ fn sync_book_side_pool(
     unit: OddsUnit,
 ) {
     let slot_rect = ui.window.node_screen_rect(pool.slot);
+    let side_rect_changed = !rects_close(slot_rect, pool.last_rect);
     pool.last_rect = slot_rect;
     let dpr = ui.window.scale().value().max(1.0);
     let eff_h = effective_row_height(BOOK_ROW_H_PX, dpr);
@@ -1286,21 +1342,42 @@ fn sync_book_side_pool(
     let bindings_len = pool.pool.bindings().len().min(visible.len());
     for bi in 0..bindings_len {
         let binding = pool.pool.bindings()[bi];
-        let level = &visible[binding.visible_index];
-        let slot = &mut pool.rows[binding.slot];
-        let local_y = if pool.is_ask {
-            (slot_h - (binding.visible_index + 1) as f32 * eff_h).max(0.0)
-        } else {
-            binding.visible_index as f32 * eff_h
-        };
-        if !slot.active || (slot.last_y - local_y).abs() > 0.05 {
-            window.set_motion_scalar(slot.row_node, PropertyKind::TranslateY, local_y);
-            slot.last_y = local_y;
-        }
-        if !slot.active {
+        let phys_slot = binding.slot;
+        let vis_idx = binding.visible_index;
+        let level = &visible[vis_idx];
+        let (vis_y, vis_h) = row_node_vertical_span(
+            window,
+            pool.rows.get(vis_idx).map(|s| s.row_node),
+            pool.is_ask,
+            slot_rect,
+            eff_h,
+            vis_idx,
+        );
+        let (phys_y, _) = row_node_vertical_span(
+            window,
+            pool.rows.get(phys_slot).map(|s| s.row_node),
+            pool.is_ask,
+            slot_rect,
+            eff_h,
+            phys_slot,
+        );
+        let translate_y = if has_rect { vis_y - phys_y } else { 0.0 };
+
+        let slot = &mut pool.rows[phys_slot];
+        let was_inactive = !slot.active;
+        if was_inactive {
             slot.active = true;
             window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 1.0);
             window.set_a11y_hidden(slot.row_node, false);
+        }
+        if was_inactive || (slot.last_translate_y - translate_y).abs() > 0.05 {
+            if translate_y.abs() <= 0.05 {
+                window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
+                slot.last_translate_y = 0.0;
+            } else {
+                window.set_motion_scalar(slot.row_node, PropertyKind::TranslateY, translate_y);
+                slot.last_translate_y = translate_y;
+            }
         }
 
         let p_bits = level.price_f64.to_bits();
@@ -1354,13 +1431,15 @@ fn sync_book_side_pool(
                 .max(2.0)
                 .min(slot_rect.size.width.0);
             let bar_x = right_edge - bar_w;
-            let bar_y = slot_rect.origin.y.0 + local_y + inset;
-            let bar_h = (eff_h - inset * 2.0).max(2.0);
+            let bar_y = vis_y + inset;
+            let bar_h = (vis_h - inset * 2.0).max(2.0);
             let reused = keys_same || binding.reused;
-            let snap_bar = !reused
+            let snap_bar = side_rect_changed
+                || !reused
                 || !slot.last_bar_w.is_finite()
                 || slot.last_bar_w <= 0.0
                 || theme.config.reduce_motion
+                || window.reduce_motion()
                 || (slot.last_bar_y - bar_y).abs() > 0.5
                 || (slot.last_bar_h - bar_h).abs() > 0.5;
             if snap_bar {
@@ -1403,6 +1482,13 @@ fn sync_book_side_pool(
                     slot.last_bar_w = bar_w;
                     slot.last_bar_y = bar_y;
                     slot.last_bar_h = bar_h;
+                } else if (slot.last_bar_y - bar_y).abs() > 0.05
+                    || (slot.last_bar_h - bar_h).abs() > 0.05
+                {
+                    window.set_motion_scalar(slot.bar_node, PropertyKind::RectY, bar_y);
+                    window.set_motion_scalar(slot.bar_node, PropertyKind::RectH, bar_h);
+                    slot.last_bar_y = bar_y;
+                    slot.last_bar_h = bar_h;
                 }
             }
             if !slot.bar_visible {
@@ -1415,6 +1501,8 @@ fn sync_book_side_pool(
             window.set_motion_rect(slot.bar_node, [0.0; 4]);
             window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 0.0);
             slot.last_bar_w = 0.0;
+            slot.last_bar_y = f32::NAN;
+            slot.last_bar_h = f32::NAN;
         }
     }
 
@@ -1463,13 +1551,72 @@ fn deactivate_book_slot(window: &mut Window, slot: &mut BookRowSlot) {
     }
     slot.active = false;
     slot.bar_visible = false;
-    slot.last_y = f32::NAN;
+    slot.last_translate_y = 0.0;
     slot.last_bar_w = f32::NAN;
+    slot.last_bar_y = f32::NAN;
+    slot.last_bar_h = f32::NAN;
+    window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
     window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 0.0);
     window.set_a11y_hidden(slot.row_node, true);
     window.cancel_node_animations(slot.bar_node);
     window.set_motion_rect(slot.bar_node, [0.0; 4]);
     window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 0.0);
+}
+
+fn side_row_y(is_ask: bool, slot_rect: LogicalRect, eff_row_h: f32, slot_idx: usize) -> f32 {
+    if is_ask {
+        slot_rect.origin.y.0 + slot_rect.size.height.0 - (slot_idx + 1) as f32 * eff_row_h
+    } else {
+        slot_rect.origin.y.0 + slot_idx as f32 * eff_row_h
+    }
+}
+
+fn row_node_vertical_span(
+    window: &Window,
+    row_node: Option<NodeId>,
+    is_ask: bool,
+    slot_rect: LogicalRect,
+    eff_row_h: f32,
+    slot_idx: usize,
+) -> (f32, f32) {
+    if let Some(node) = row_node {
+        let r = window.node_screen_rect(node);
+        if r.size.height.0.is_finite() && r.size.height.0 > 1.0 && r.origin.y.0.is_finite() {
+            return (r.origin.y.0, r.size.height.0);
+        }
+    }
+    (
+        side_row_y(is_ask, slot_rect, eff_row_h, slot_idx),
+        eff_row_h,
+    )
+}
+
+fn side_bar_alignment_stale(window: &Window, pool: &BookSidePool, inset: f32) -> bool {
+    if !pool.shown || pool.visible_count == 0 {
+        return false;
+    }
+    let check = |vis_idx: usize| {
+        let Some(binding) = pool.pool.bindings().get(vis_idx) else {
+            return false;
+        };
+        let Some(slot) = pool.rows.get(binding.slot) else {
+            return false;
+        };
+        if !slot.bar_visible || !slot.last_bar_y.is_finite() || !slot.last_bar_h.is_finite() {
+            return false;
+        }
+        let Some(layout_row) = pool.rows.get(vis_idx) else {
+            return false;
+        };
+        let r = window.node_screen_rect(layout_row.row_node);
+        if !(r.size.height.0.is_finite() && r.size.height.0 > 1.0 && r.origin.y.0.is_finite()) {
+            return false;
+        }
+        let expected_y = r.origin.y.0 + inset;
+        let expected_h = (r.size.height.0 - inset * 2.0).max(2.0);
+        (slot.last_bar_y - expected_y).abs() > 0.05 || (slot.last_bar_h - expected_h).abs() > 0.05
+    };
+    check(0) || check(pool.visible_count - 1)
 }
 
 fn mount_mode_segmented(
@@ -1679,10 +1826,9 @@ fn book_header_layout() -> LayoutStyle {
 fn book_row_layout(h: f32) -> LayoutStyle {
     LayoutStyle::default()
         .row()
-        .absolute()
-        .inset_xy(px(0.0), px(0.0))
         .width_percent(1.0)
         .height(px(h))
+        .flex_shrink(0.0)
         .padding(LogicalEdges::xy(px(8.0), px(0.0)))
         .align_center()
         .gap(px(4.0), px(0.0))

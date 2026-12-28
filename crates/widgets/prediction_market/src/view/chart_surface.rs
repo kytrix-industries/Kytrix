@@ -22,7 +22,7 @@ use ui::{
         icon::IconName,
         surface::{EmptyState, Separator},
     },
-    math::{LogicalEdges, LogicalPoint, clamp_f32, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
@@ -38,13 +38,16 @@ use crate::{
     store::MAX_VISIBLE_SERIES,
     view::{
         actions::{ActionSink, ChartSurfaceId, ViewAction, push_action},
-        text_sync::{FixedBoxText, IntrinsicText},
+        text_sync::{FixedBoxText, IntrinsicText, TextSyncOutcome},
     },
 };
 
 const RIGHT_AXIS_W_PX: f32 = 54.0;
 const LEFT_AXIS_W_PX: f32 = 46.0;
 const X_AXIS_H_PX: f32 = 22.0;
+const LEGEND_LABEL_MAX_W_PX: f32 = 148.0;
+const COMPACT_LEGEND_ROW_H_PX: f32 = 22.0;
+const COMPACT_LEGEND_CHIP_H_PX: f32 = 18.0;
 const MAX_Y_TICKS: usize = 8;
 const MAX_X_TICKS: usize = 10;
 const Y_TICK_H_PX: f32 = 15.0;
@@ -120,7 +123,8 @@ pub struct ChartSurface {
     root: NodeId,
     legend_bar: NodeId,
     legend_scroll: NodeId,
-    legend_divider: Option<NodeId>,
+    legend_divider: NodeId,
+    compact_legend: bool,
     legend_chips: Vec<LegendChipSlot>,
     left_axis_col: NodeId,
     left_axis_visible: bool,
@@ -153,7 +157,7 @@ pub struct ChartSurface {
     dist_kpi_text: FixedBoxText,
     dist_kpi_visible: bool,
     overlay_slot: NodeId,
-    overlay_state: ChartOverlayState,
+    rendered_overlay: Option<ChartOverlayState>,
     chrome_hidden_for_overlay: bool,
     overlay_active_flag: Rc<Cell<bool>>,
     plot_drag_mode: Rc<Cell<u8>>,
@@ -209,19 +213,16 @@ impl ChartSurface {
 
         let legend_bar = ui.mount_box(
             root,
-            legend_bar_layout(surface_id, &theme),
+            legend_bar_layout(surface_id, false, &theme),
             VisualStyle::default(),
         );
         let legend_scroll = ui.mount_box(
             legend_bar,
-            legend_scroll_layout(surface_id, &theme),
+            legend_scroll_layout(surface_id, false, &theme),
             VisualStyle::default(),
         );
         ui.enable_scroll(legend_scroll, ScrollAxes::Horizontal);
-        let legend_divider = match surface_id {
-            ChartSurfaceId::Detail => Some(Separator::horizontal().mount(ui, legend_bar)),
-            ChartSurfaceId::Main => None,
-        };
+        let legend_divider = Separator::horizontal().mount(ui, legend_bar);
 
         let mut legend_chips = Vec::with_capacity(MAX_VISIBLE_SERIES);
         let chip_lbl_ts = legend_label_ts(&theme, p.text_secondary);
@@ -340,9 +341,9 @@ impl ChartSurface {
                 SmolStr::new_static(""),
                 chip_lbl_ts.clone(),
                 LayoutStyle::default()
-                    .max_size(px(110.0), px(18.0))
-                    .flex_shrink(1.0)
-                    .overflow_hidden(),
+                    .min_width(px(0.0))
+                    .max_size(px(LEGEND_LABEL_MAX_W_PX), px(18.0))
+                    .flex_shrink(1.0),
             );
             ui.window.set_pointer_transparent(lbl_n, true);
             let val_n = ui.mount_text_styled(
@@ -772,6 +773,7 @@ impl ChartSurface {
             legend_bar,
             legend_scroll,
             legend_divider,
+            compact_legend: false,
             legend_chips,
             left_axis_col,
             left_axis_visible: false,
@@ -804,7 +806,7 @@ impl ChartSurface {
             dist_kpi_text: FixedBoxText::new(dk_txt_n, SmolStr::new_static(""), &dk_ts),
             dist_kpi_visible: false,
             overlay_slot,
-            overlay_state: ChartOverlayState::None,
+            rendered_overlay: None,
             chrome_hidden_for_overlay: false,
             overlay_active_flag,
             plot_drag_mode,
@@ -940,13 +942,44 @@ impl ChartSurface {
         }
         let left_w = if has_left_axis { LEFT_AXIS_W_PX } else { 0.0 };
         let sub_w = RIGHT_AXIS_W_PX + 1.0 + left_w;
-        let sub_h = legend_bar_total_h(self.surface_id, theme) + 1.0 + X_AXIS_H_PX;
+        let sub_h =
+            legend_bar_total_h(self.surface_id, self.compact_legend, theme) + 1.0 + X_AXIS_H_PX;
         ((pw - sub_w).max(0.0), (ph - sub_h).max(0.0))
+    }
+
+    pub fn set_compact_legend(&mut self, window: &mut Window, theme: &Theme, compact: bool) {
+        let eff = compact && self.surface_id == ChartSurfaceId::Main;
+        if self.compact_legend == eff {
+            return;
+        }
+        self.compact_legend = eff;
+        let _ = window.set_layout_style(
+            self.legend_scroll,
+            legend_scroll_layout(self.surface_id, self.compact_legend, theme),
+        );
+        if !self.chrome_hidden_for_overlay {
+            let _ = window.set_layout_style(
+                self.legend_bar,
+                legend_bar_layout(self.surface_id, self.compact_legend, theme),
+            );
+        }
+        let chip_h = legend_chip_h(self.surface_id, self.compact_legend);
+        for slot in &self.legend_chips {
+            if slot.active {
+                let _ = window.set_layout_style(slot.root, legend_chip_layout(chip_h));
+            }
+        }
     }
 
     pub fn rect_changed(&self, window: &Window) -> bool {
         let (pw, ph) = self.plot_size(window);
         (pw - self.last_plot_w).abs() > 0.5 || (ph - self.last_plot_h).abs() > 0.5
+    }
+
+    pub fn suspend_loading(&mut self, window: &mut Window) {
+        window.clear_children(self.overlay_slot);
+        self.rendered_overlay = None;
+        let _ = window.set_layout_style(self.overlay_slot, LayoutStyle::default().display_none());
     }
 
     pub fn set_overlay_state(
@@ -955,10 +988,10 @@ impl ChartSurface {
         lang: &LanguageState,
         state: ChartOverlayState,
     ) {
-        if self.overlay_state == state {
+        if self.rendered_overlay.as_ref() == Some(&state) {
             return;
         }
-        self.overlay_state = state.clone();
+        self.rendered_overlay = Some(state.clone());
         let overlay_active = !matches!(state, ChartOverlayState::None);
         if self.chrome_hidden_for_overlay != overlay_active {
             self.chrome_hidden_for_overlay = overlay_active;
@@ -996,9 +1029,10 @@ impl ChartSurface {
                 );
             } else {
                 let theme = ui.theme.clone();
-                let _ = ui
-                    .window
-                    .set_layout_style(self.legend_bar, legend_bar_layout(self.surface_id, &theme));
+                let _ = ui.window.set_layout_style(
+                    self.legend_bar,
+                    legend_bar_layout(self.surface_id, self.compact_legend, &theme),
+                );
                 let _ = ui
                     .window
                     .set_layout_style(self.right_axis_divider, right_axis_divider_layout());
@@ -1033,17 +1067,13 @@ impl ChartSurface {
                         .inset_all(px(0.0))
                         .column()
                         .align_center()
-                        .justify_center()
-                        .gap(px(0.0), ui.theme.spacing.sm),
+                        .justify_center(),
                 );
-                BrandLoader::new(px(32.0)).mount(ui, self.overlay_slot);
-                ui.mount_text(
-                    self.overlay_slot,
-                    lang.text("widget.prediction_market.loading_series"),
-                    TextRole::Meta,
-                    ui.theme.palette.text_muted,
-                    LayoutStyle::default(),
-                );
+                let loader_size = match self.surface_id {
+                    ChartSurfaceId::Main => px(32.0),
+                    ChartSurfaceId::Detail => px(24.0),
+                };
+                BrandLoader::new(loader_size).mount(ui, self.overlay_slot);
             }
             ChartOverlayState::Empty(msg) => {
                 let _ = ui.window.set_layout_style(
@@ -1075,7 +1105,7 @@ impl ChartSurface {
                 let a = Rc::clone(&self.actions);
                 let d = self.dispatcher.clone();
                 let sid = self.surface_id;
-                Button::new(lang.text("widget.prediction_market.retry"))
+                Button::new(lang.text("common.retry"))
                     .tone(ButtonTone::Default)
                     .size(ControlSize::Xs)
                     .mount_with(ui, box_n, move || {
@@ -1087,26 +1117,15 @@ impl ChartSurface {
 
     pub fn sync_legend(&mut self, window: &mut Window, theme: &Theme, chips: &[LegendChipInfo]) {
         let p = theme.palette;
-        let chip_h = match self.surface_id {
-            ChartSurfaceId::Detail => ControlSize::Xs.height(),
-            ChartSurfaceId::Main => px(20.0),
-        };
+        let chip_h = legend_chip_h(self.surface_id, self.compact_legend);
         let used = chips.len().min(self.legend_chips.len());
         for i in 0..used {
             let info = &chips[i];
             let slot = &mut self.legend_chips[i];
-            if !slot.active {
+            let newly_activated = !slot.active;
+            if newly_activated {
                 slot.active = true;
-                let _ = window.set_layout_style(
-                    slot.root,
-                    LayoutStyle::default()
-                        .row()
-                        .height(chip_h)
-                        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                        .align_center()
-                        .gap(px(4.0), px(0.0))
-                        .flex_shrink(0.0),
-                );
+                let _ = window.set_layout_style(slot.root, legend_chip_layout(chip_h));
             }
             *slot.bound_leg.borrow_mut() = Some(info.leg.clone());
             let (bg, opacity, dot_col, lbl_col, val_col) = if info.hidden {
@@ -1148,11 +1167,18 @@ impl ChartSurface {
                         .with_radius(theme.radius.pill),
                 );
             }
-            slot.label_text.sync_styled(
+            let lbl_outcome = slot.label_text.sync_styled(
                 window,
                 info.label.clone(),
                 legend_label_ts(theme, lbl_col),
             );
+            if newly_activated || lbl_outcome != TextSyncOutcome::Unchanged {
+                window.set_tooltip_when_truncated(
+                    slot.root,
+                    slot.label_text.node(),
+                    Some(info.label.clone()),
+                );
+            }
             slot.value_text
                 .sync_styled(window, info.value.clone(), legend_val_ts(theme, val_col));
             if slot.last_a11y_label != info.label || slot.last_a11y_val != info.value {
@@ -1170,6 +1196,7 @@ impl ChartSurface {
             if slot.active {
                 slot.active = false;
                 *slot.bound_leg.borrow_mut() = None;
+                window.set_tooltip_when_truncated(slot.root, slot.label_text.node(), None);
                 let _ = window.set_layout_style(slot.root, LayoutStyle::default().display_none());
             }
         }
@@ -1770,9 +1797,7 @@ impl ChartSurface {
         let _ = ui
             .window
             .set_visual_style(self.x_axis_divider, div_vis.clone());
-        if let Some(sep) = self.legend_divider {
-            let _ = ui.window.set_visual_style(sep, div_vis);
-        }
+        let _ = ui.window.set_visual_style(self.legend_divider, div_vis);
         self.last_ruler_up = None;
         self.hover_y_text.invalidate_style();
         self.hover_x_text.invalidate_style();
@@ -1793,12 +1818,13 @@ impl ChartSurface {
         for t in &mut self.x_ticks {
             t.invalidate_style();
         }
-        let cur_ov = self.overlay_state.clone();
-        self.overlay_state = ChartOverlayState::None;
-        self.set_overlay_state(ui, lang, cur_ov);
+        if let Some(cur_ov) = self.rendered_overlay.take() {
+            self.set_overlay_state(ui, lang, cur_ov);
+        }
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
+        self.suspend_loading(window);
         self.plot_drag_mode.set(0);
         self.xaxis_dragging.set(false);
         window.release_pointer(self.plot_host);
@@ -2011,32 +2037,51 @@ impl ChartSurface {
     }
 }
 
-fn legend_bar_total_h(surface_id: ChartSurfaceId, theme: &Theme) -> f32 {
-    match surface_id {
-        ChartSurfaceId::Detail => theme.chrome.pane_toolbar.0 + 1.0,
-        ChartSurfaceId::Main => theme.chrome.compact_row_height.0,
+fn legend_row_h(surface_id: ChartSurfaceId, compact: bool, theme: &Theme) -> LogicalPx {
+    if surface_id == ChartSurfaceId::Main && compact {
+        px(COMPACT_LEGEND_ROW_H_PX)
+    } else {
+        theme.chrome.pane_toolbar
     }
 }
 
-fn legend_bar_layout(surface_id: ChartSurfaceId, theme: &Theme) -> LayoutStyle {
+fn legend_chip_h(surface_id: ChartSurfaceId, compact: bool) -> LogicalPx {
+    if surface_id == ChartSurfaceId::Main && compact {
+        px(COMPACT_LEGEND_CHIP_H_PX)
+    } else {
+        ControlSize::Xs.height()
+    }
+}
+
+fn legend_chip_layout(chip_h: LogicalPx) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .height(chip_h)
+        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+        .align_center()
+        .gap(px(4.0), px(0.0))
+        .flex_shrink(0.0)
+}
+
+fn legend_bar_total_h(surface_id: ChartSurfaceId, compact: bool, theme: &Theme) -> f32 {
+    legend_row_h(surface_id, compact, theme).0 + 1.0
+}
+
+fn legend_bar_layout(surface_id: ChartSurfaceId, compact: bool, theme: &Theme) -> LayoutStyle {
     LayoutStyle::default()
         .column()
         .width_percent(1.0)
-        .height(px(legend_bar_total_h(surface_id, theme)))
+        .height(px(legend_bar_total_h(surface_id, compact, theme)))
         .flex_shrink(0.0)
         .overflow_hidden()
 }
 
-fn legend_scroll_layout(surface_id: ChartSurfaceId, theme: &Theme) -> LayoutStyle {
-    let h = match surface_id {
-        ChartSurfaceId::Detail => theme.chrome.pane_toolbar,
-        ChartSurfaceId::Main => theme.chrome.compact_row_height,
-    };
+fn legend_scroll_layout(surface_id: ChartSurfaceId, compact: bool, theme: &Theme) -> LayoutStyle {
     let sp = theme.spacing;
     LayoutStyle::default()
         .row()
         .width_percent(1.0)
-        .height(h)
+        .height(legend_row_h(surface_id, compact, theme))
         .flex_shrink(0.0)
         .padding(LogicalEdges::xy(sp.xs, px(0.0)))
         .align_center()
