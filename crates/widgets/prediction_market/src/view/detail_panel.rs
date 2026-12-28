@@ -446,16 +446,24 @@ impl DetailPanelDom {
                 && let Some(ch) = &mut self.chart
             {
                 ch.clear_hover(ui.window, &theme);
+                ch.suspend_loading(ui.window);
             }
             if prev == DetailTab::Book.index()
                 && let Some(b) = &mut self.book
             {
                 b.hide_hover(ui.window, &theme);
+                b.suspend_loading(ui.window);
             }
             if prev == DetailTab::Depth.index()
                 && let Some(d) = &mut self.depth
             {
                 d.clear_hover(ui.window);
+                d.suspend_loading(ui.window);
+            }
+            if prev == DetailTab::Trades.index()
+                && let Some(t) = &mut self.trades
+            {
+                t.suspend_loading(ui.window);
             }
         }
         self.tab_bar.set_active(ui.window, tab.index(), &theme);
@@ -625,6 +633,44 @@ impl DetailPanelDom {
         }
     }
 
+    pub fn suspend_loading(&mut self, window: &mut Window) {
+        if let Some(ch) = &mut self.chart {
+            ch.suspend_loading(window);
+        }
+        if let Some(b) = &mut self.book {
+            b.suspend_loading(window);
+        }
+        if let Some(d) = &mut self.depth {
+            d.suspend_loading(window);
+        }
+        if let Some(t) = &mut self.trades {
+            t.suspend_loading(window);
+        }
+    }
+
+    pub fn suspend_inactive_tab_loading(&mut self, window: &mut Window, active: DetailTab) {
+        if active != DetailTab::YesNoChart
+            && let Some(ch) = &mut self.chart
+        {
+            ch.suspend_loading(window);
+        }
+        if active != DetailTab::Book
+            && let Some(b) = &mut self.book
+        {
+            b.suspend_loading(window);
+        }
+        if active != DetailTab::Depth
+            && let Some(d) = &mut self.depth
+        {
+            d.suspend_loading(window);
+        }
+        if active != DetailTab::Trades
+            && let Some(t) = &mut self.trades
+        {
+            t.suspend_loading(window);
+        }
+    }
+
     pub fn unmount(&mut self, window: &mut Window) {
         if let DetailLegControl::Select(sel) = &mut self.leg_control {
             let _ = sel.close(window);
@@ -634,6 +680,9 @@ impl DetailPanelDom {
         }
         if let Some(b) = &mut self.book {
             b.unmount(window);
+        }
+        if let Some(d) = &mut self.depth {
+            d.suspend_loading(window);
         }
         if let Some(t) = &mut self.trades {
             t.unmount(window);

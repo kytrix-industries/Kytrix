@@ -734,6 +734,10 @@ impl OutcomesView {
         }
     }
 
+    pub fn overlay_state(&self) -> Option<&OutcomesOverlayState> {
+        self.rendered_overlay.as_ref()
+    }
+
     pub fn suspend_loading(&mut self, window: &mut Window) {
         if self.rendered_overlay.take().is_some() {
             window.clear_children(self.empty_slot);

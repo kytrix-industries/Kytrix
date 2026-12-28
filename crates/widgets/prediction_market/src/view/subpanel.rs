@@ -22,8 +22,8 @@ use widget::services::LanguageState;
 
 use crate::{
     config::{
-        MAX_SUBPANEL_SPLIT_RATIO, MIN_SUBPANEL_SPLIT_RATIO, NarrowTab, PredictionMarketTabConfig,
-        PrimarySubpanelTab, SubPanelDock,
+        DetailTab, MAX_SUBPANEL_SPLIT_RATIO, MIN_SUBPANEL_SPLIT_RATIO, NarrowTab,
+        PredictionMarketTabConfig, PrimarySubpanelTab, SubPanelDock,
     },
     view::{
         actions::{ActionSink, ViewAction, push_action, record_subpanel_mount},
@@ -638,7 +638,7 @@ impl SubPanelContainer {
         tier: BreakpointTier,
         config: &PredictionMarketTabConfig,
         narrow_tab: NarrowTab,
-    ) {
+    ) -> bool {
         let ratio = PredictionMarketTabConfig::clamp_split_ratio(config.split_ratio);
         let eff_dock = effective_subpanel_dock(tier, config.subpanel_dock);
         let sig = LayoutStateSig {
@@ -649,16 +649,19 @@ impl SubPanelContainer {
             split_ratio_bp: (ratio * 1000.0).round() as u16,
         };
 
+        let mut layout_changed = false;
         let target_primary = match tier {
             BreakpointTier::Narrow => narrow_tab.to_primary().unwrap_or(config.primary_tab),
             BreakpointTier::Medium | BreakpointTier::Wide => config.primary_tab,
         };
         if self.active_primary != target_primary {
             self.active_primary = target_primary;
+            layout_changed = true;
             let outcomes_active = target_primary == PrimarySubpanelTab::Outcomes;
             let _ =
                 window.set_layout_style(self.rules_body_slot, rules_body_layout(!outcomes_active));
-            self.apply_outcomes_detail_layout(window, outcomes_active, self.last_detail_layout);
+            let _ =
+                self.apply_outcomes_detail_layout(window, outcomes_active, self.last_detail_layout);
         }
         self.primary_tab_bar
             .set_active(window, target_primary.index(), theme);
@@ -668,6 +671,7 @@ impl SubPanelContainer {
         let show_dock_toggle = tier == BreakpointTier::Wide;
         if self.dock_toggle_visible != show_dock_toggle {
             self.dock_toggle_visible = show_dock_toggle;
+            layout_changed = true;
             let _ = window.set_layout_style(
                 self.dock_toggle_slot,
                 if show_dock_toggle {
@@ -690,9 +694,10 @@ impl SubPanelContainer {
         }
 
         if self.last_layout_sig == Some(sig) {
-            return;
+            return layout_changed;
         }
         self.last_layout_sig = Some(sig);
+        layout_changed = true;
 
         let bar_h = theme.chrome.pane_toolbar.0;
         match tier {
@@ -908,6 +913,7 @@ impl SubPanelContainer {
                 }
             }
         }
+        layout_changed
     }
 
     pub fn sync_detail_host(
@@ -919,22 +925,25 @@ impl SubPanelContainer {
         can_toggle_detail_dock: bool,
         market: Option<&PredictionMarket>,
         translated_market_label: Option<&str>,
-    ) {
+    ) -> bool {
         let theme = ui.theme.clone();
         self.last_detail_layout = layout;
         let outcomes_active = self.active_primary == PrimarySubpanelTab::Outcomes;
+        let mut layout_changed = false;
 
-        if layout.mode != DetailHostMode::Modal {
+        if layout.mode != DetailHostMode::Modal && self.modal_detail.is_some() {
             self.close_detail_modal(ui.window);
+            layout_changed = true;
         }
 
-        self.apply_outcomes_detail_layout(ui.window, outcomes_active, layout);
+        layout_changed |= self.apply_outcomes_detail_layout(ui.window, outcomes_active, layout);
 
         match layout.mode {
             DetailHostMode::Hidden => {
                 if let Some(det) = &mut self.inline_detail {
                     det.sync_dock_toggle(ui.window, &theme, lang, DetailHostMode::Hidden, false);
                     det.clear_hover_and_popups(ui.window, &theme);
+                    det.suspend_loading(ui.window);
                 }
             }
             DetailHostMode::DockRight | DetailHostMode::DockBottom => {
@@ -948,8 +957,12 @@ impl SubPanelContainer {
                         Rc::clone(&self.actions),
                         self.dispatcher.clone(),
                     ));
+                    layout_changed = true;
                 }
                 if let Some(det) = &mut self.inline_detail {
+                    if det.active_tab() != config.detail_tab {
+                        layout_changed = true;
+                    }
                     det.ensure_tab_mounted(ui, lang, config, config.detail_tab);
                     det.sync_tab_and_market(
                         ui,
@@ -970,6 +983,7 @@ impl SubPanelContainer {
             DetailHostMode::Modal => {
                 if let Some(det) = &mut self.inline_detail {
                     det.clear_hover_and_popups(ui.window, &theme);
+                    det.suspend_loading(ui.window);
                 }
                 let alive = self
                     .modal_detail
@@ -990,10 +1004,14 @@ impl SubPanelContainer {
                         Rc::clone(&self.actions),
                         self.dispatcher.clone(),
                     ));
+                    layout_changed = true;
                 }
                 if let Some(modal) = &mut self.modal_detail {
                     modal.sync_viewport(ui.window);
                     let det = modal.detail_mut();
+                    if det.active_tab() != config.detail_tab {
+                        layout_changed = true;
+                    }
                     det.ensure_tab_mounted(ui, lang, config, config.detail_tab);
                     det.sync_tab_and_market(
                         ui,
@@ -1005,6 +1023,7 @@ impl SubPanelContainer {
                 }
             }
         }
+        layout_changed
     }
 
     pub fn sync_modal_viewport(&mut self, window: &mut Window) {
@@ -1095,6 +1114,31 @@ impl SubPanelContainer {
         }
     }
 
+    pub fn suspend_detail_loading(&mut self, window: &mut Window) {
+        if let Some(det) = &mut self.inline_detail {
+            det.suspend_loading(window);
+        }
+        if let Some(modal) = &mut self.modal_detail {
+            modal.detail_mut().suspend_loading(window);
+        }
+    }
+
+    pub fn suspend_inactive_detail_tab_loading(&mut self, window: &mut Window, active: DetailTab) {
+        if let Some(det) = self.active_detail_mut() {
+            det.suspend_inactive_tab_loading(window, active);
+        }
+    }
+
+    pub fn suspend_all_loading(&mut self, window: &mut Window) {
+        if let Some(o) = &mut self.outcomes {
+            o.suspend_loading(window);
+        }
+        if let Some(r) = &mut self.rules {
+            r.suspend_loading(window);
+        }
+        self.suspend_detail_loading(window);
+    }
+
     pub fn unmount(&mut self, window: &mut Window) {
         self.cancel_active_drags(window);
         window.set_motion_rect(self.splitter, [0.0; 4]);
@@ -1111,7 +1155,7 @@ impl SubPanelContainer {
         window: &mut Window,
         outcomes_active: bool,
         layout: DetailHostLayout,
-    ) {
+    ) -> bool {
         let inline_mode = match layout.mode {
             DetailHostMode::DockRight | DetailHostMode::DockBottom => layout.mode,
             DetailHostMode::Hidden | DetailHostMode::Modal => DetailHostMode::Hidden,
@@ -1130,7 +1174,7 @@ impl SubPanelContainer {
             extent_px,
         };
         if self.last_outcomes_detail_sig == Some(next_sig) {
-            return;
+            return false;
         }
         self.last_outcomes_detail_sig = Some(next_sig);
 
@@ -1146,7 +1190,7 @@ impl SubPanelContainer {
                 window.set_layout_style(self.detail_divider_hairline, hairline_layout(false, true));
             let _ = window.set_layout_style(self.detail_divider, overlay_hit_layout(false));
             window.set_motion_rect(self.detail_divider, [0.0; 4]);
-            return;
+            return true;
         }
         let _ = window.set_layout_style(self.outcomes_list_slot, outcomes_list_layout(inline_mode));
         match inline_mode {
@@ -1232,6 +1276,7 @@ impl SubPanelContainer {
                 );
             }
         }
+        true
     }
 }
 

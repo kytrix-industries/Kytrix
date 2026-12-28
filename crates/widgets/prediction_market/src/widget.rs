@@ -2,15 +2,19 @@ use std::{any::Any, rc::Rc, sync::Arc};
 
 use ahash::AHashSet;
 use audio::types::{AudioPriority, SoundCueId, SoundPresetId};
-use data_core::translation::LocalTranslationService;
+use data_core::{
+    decimal::Decimal,
+    translation::{LocalTranslationService, LocalTranslationStatus},
+};
 use i18n::locale::Locale;
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     instrument::{InstrumentSelection, ListingKey},
     ports::MarketDataSource,
     prediction::{
         PredictionEventDetail, PredictionEventRef, PredictionLegRef, PredictionMarket,
-        PredictionOracleStatus, PredictionRange, aggregate_oracle_status,
+        PredictionOracleStatus, PredictionOrderBookUpdate, PredictionRange,
+        aggregate_oracle_status,
     },
     venue::{CapabilityId, VenueId, VenueMask, venues_supporting_mask},
 };
@@ -44,7 +48,7 @@ use widget::{
 use crate::{
     clock::{PredictionClock, SystemPredictionClock},
     config::{
-        ChartMode, DetailTab, MAX_PINNED_MARKETS, NarrowTab, PinToggleResult,
+        ChartMode, DetailTab, MAX_PINNED_MARKETS, NarrowTab, PREDICTION_VENUES, PinToggleResult,
         PredictionMarketTabConfig, PrimarySubpanelTab, SubPanelDock, WidgetMode,
     },
     distribution::{ImpliedDistribution, detect_implied_distribution},
@@ -57,6 +61,7 @@ use crate::{
     },
     service::{
         PredictionMarketService, PredictionServiceEvent, SeriesSlotKind, TranslationFailureKind,
+        TranslationRequestOutcome,
     },
     store::{
         DEFAULT_BOOK_WINDOW_ROWS, GroupedBookSnapshot, PredictionBookEngine, PredictionMarketWarm,
@@ -75,6 +80,8 @@ use crate::{
         book::BookOverlayState,
         chart_surface::{ChartOverlayState, ChartSurface, LegendChipInfo},
         chrome::{ChartOptionsAvailability, ChromeView, SummaryStripData},
+        outcomes::OutcomesOverlayState,
+        rules::RulesOverlayState,
         scanner::ScannerView,
         subpanel::SubPanelContainer,
         text_sync::MAX_VIRTUAL_POOL_SLOTS,
@@ -204,6 +211,7 @@ struct ChartRuntimeState {
     ruler_eval: Option<RangeRulerEval>,
     xaxis_stretch_bounds: Option<(f64, f64)>,
     series_loading: bool,
+    loading_range: Option<PredictionRange>,
     series_error: Option<SmolStr>,
 }
 
@@ -220,6 +228,7 @@ impl ChartRuntimeState {
         self.ruler_eval = None;
         self.xaxis_stretch_bounds = None;
         self.series_loading = false;
+        self.loading_range = None;
         self.series_error = None;
     }
 }
@@ -263,12 +272,21 @@ struct PredictionMarketBody {
     detail_inline_prefs: DetailInlinePrefs,
     narrow_tab: NarrowTab,
     dirty: DirtyFlags,
+    pending_post_layout_sync: bool,
+    post_layout_pass: u8,
     seen_venue_gen: u64,
     last_countdown_sec: i64,
     last_whale_cue_ms: Option<i64>,
+    event_detail_loading: bool,
+    event_detail_error: Option<SmolStr>,
+    scanner_manual_refreshing: bool,
     book_overlay: BookOverlayState,
     book_loading: bool,
+    trades_loading: bool,
+    trades_error: Option<SmolStr>,
     last_book_window_rows: usize,
+    translation_status: LocalTranslationStatus,
+    pending_translate_after_load: bool,
     translating: bool,
     tabs_dirty: bool,
     pending_tab_op: Option<PendingTabOp>,
@@ -524,6 +542,10 @@ impl Widget for PredictionMarketWidget {
         }
     }
 
+    fn on_layout_ready(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.tabs.on_layout_ready(&mut self.body, ctx);
+    }
+
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.tabs.retry(&mut self.body, ctx);
     }
@@ -626,11 +648,19 @@ impl PredictionMarketBody {
             LayoutStyle::default().display_none(),
             VisualStyle::default(),
         );
-        let service = PredictionMarketService::new(
+        let mut service = PredictionMarketService::new(
             ctx.host.runtime.clone(),
             ctx.host.dispatcher.clone(),
             Arc::clone(&clock),
         );
+        let translation_status =
+            if let Some(tr_svc) = ctx.host.service::<dyn LocalTranslationService>() {
+                let st = tr_svc.status();
+                service.start_translation_status(tr_svc);
+                st
+            } else {
+                LocalTranslationStatus::Unavailable
+            };
         let now_sec = clock.now_ms() / 1_000;
         let vp = ctx.ui.window.viewport();
         Self {
@@ -666,12 +696,21 @@ impl PredictionMarketBody {
             detail_inline_prefs: DetailInlinePrefs::default(),
             narrow_tab: NarrowTab::Trend,
             dirty: DirtyFlags::ALL,
+            pending_post_layout_sync: false,
+            post_layout_pass: 0,
             seen_venue_gen: ctx.host.venue_tracker_generation(),
             last_countdown_sec: now_sec,
             last_whale_cue_ms: None,
-            book_overlay: BookOverlayState::Ready,
+            event_detail_loading: false,
+            event_detail_error: None,
+            scanner_manual_refreshing: false,
+            book_overlay: BookOverlayState::Loading,
             book_loading: false,
+            trades_loading: false,
+            trades_error: None,
             last_book_window_rows: DEFAULT_BOOK_WINDOW_ROWS,
+            translation_status,
+            pending_translate_after_load: false,
             translating: false,
             tabs_dirty: false,
             pending_tab_op: None,
@@ -728,6 +767,12 @@ impl PredictionMarketBody {
     ) {
         match mode {
             WidgetMode::Scanner => {
+                if let Some(ch) = &mut self.chart {
+                    ch.suspend_loading(ctx.ui.window);
+                }
+                if let Some(sub) = &mut self.subpanel {
+                    sub.suspend_all_loading(ctx.ui.window);
+                }
                 let _ = ctx
                     .ui
                     .window
@@ -751,6 +796,10 @@ impl PredictionMarketBody {
                 }
             }
             WidgetMode::Monitor => {
+                self.scanner_manual_refreshing = false;
+                if let Some(sv) = &mut self.scanner_view {
+                    sv.suspend_loading(ctx.ui.window);
+                }
                 let _ = ctx
                     .ui
                     .window
@@ -772,7 +821,7 @@ impl PredictionMarketBody {
                         Rc::clone(&self.actions),
                         ctx.host.dispatcher.clone(),
                     );
-                    let chart = ChartSurface::mount(
+                    let mut chart = ChartSurface::mount(
                         sub.chart_slot(),
                         ChartSurfaceId::Main,
                         &mut ctx.ui,
@@ -780,6 +829,10 @@ impl PredictionMarketBody {
                         Rc::clone(&self.actions),
                         ctx.host.dispatcher.clone(),
                     );
+                    let compact_h = self.body_height.is_finite()
+                        && self.body_height > 0.0
+                        && self.body_height < 260.0;
+                    chart.set_compact_legend(ctx.ui.window, &ctx.ui.theme, compact_h);
                     self.subpanel = Some(sub);
                     self.chart = Some(chart);
                 }
@@ -860,6 +913,63 @@ impl PredictionMarketBody {
             .clamp(DEFAULT_BOOK_WINDOW_ROWS, MAX_VIRTUAL_POOL_SLOTS)
     }
 
+    fn mark_scanner_venues_loading(&mut self, venues: Vec<VenueId>, manual: bool) {
+        if venues.is_empty() {
+            return;
+        }
+        for venue in venues {
+            self.scanner
+                .set_venue_status(venue, VenueScannerStatus::Loading);
+        }
+        if manual {
+            self.scanner_manual_refreshing = true;
+            self.dirty.insert(DirtyFlags::TOOLBAR);
+        }
+        if self.scanner.visible_len() == 0 {
+            self.dirty.insert(DirtyFlags::SCANNER);
+        }
+    }
+
+    fn effective_book_overlay(&self) -> BookOverlayState {
+        match &self.book_overlay {
+            BookOverlayState::NoOrderBook => BookOverlayState::NoOrderBook,
+            BookOverlayState::Error(e) => BookOverlayState::Error(e.clone()),
+            BookOverlayState::Loading => {
+                if !self.book_snapshot.is_empty {
+                    BookOverlayState::Ready
+                } else {
+                    BookOverlayState::Loading
+                }
+            }
+            BookOverlayState::Empty | BookOverlayState::Ready => {
+                if !self.book_snapshot.is_empty {
+                    BookOverlayState::Ready
+                } else if self.book_loading {
+                    BookOverlayState::Loading
+                } else {
+                    BookOverlayState::Empty
+                }
+            }
+        }
+    }
+
+    fn suspend_all_inner_loading(
+        &mut self,
+        window: &mut ui::app::Window,
+        theme: &ui::theme::Theme,
+    ) {
+        self.chrome.suspend_loading(window, theme);
+        if let Some(sv) = &mut self.scanner_view {
+            sv.suspend_loading(window);
+        }
+        if let Some(ch) = &mut self.chart {
+            ch.suspend_loading(window);
+        }
+        if let Some(sub) = &mut self.subpanel {
+            sub.suspend_all_loading(window);
+        }
+    }
+
     fn sync_streams_for_monitor(
         &mut self,
         tab: &InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
@@ -868,16 +978,19 @@ impl PredictionMarketBody {
         if tab.config.mode != WidgetMode::Monitor {
             self.service.stop_monitor_streams();
             self.book_loading = false;
+            self.trades_loading = false;
             return;
         }
         let Some(event) = Self::resolve_target_event(tab) else {
             self.service.stop_monitor_streams();
             self.book_loading = false;
+            self.trades_loading = false;
             return;
         };
         if !ctx.host.venue_states.is_loaded(event.route.venue) {
             self.service.stop_monitor_streams();
             self.book_loading = false;
+            self.trades_loading = false;
             return;
         }
         let Some(source) = ctx.host.service::<dyn MarketDataSource>() else {
@@ -916,18 +1029,43 @@ impl PredictionMarketBody {
                     book_active,
                 );
                 if !book_active {
-                    self.book_loading = false;
+                    if self.book_loading {
+                        self.book_loading = false;
+                        self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
+                    }
                 } else if started_book {
                     self.book_loading = true;
-                    self.dirty.insert(DirtyFlags::BOOK);
+                    self.book_overlay = BookOverlayState::Loading;
+                    self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
                 }
-                self.service
-                    .sync_trades_subscription(source, event, all_legs, leg, trades_active);
+                let started_trades = self.service.sync_trades_subscription(
+                    source,
+                    event,
+                    all_legs,
+                    leg,
+                    trades_active,
+                );
+                if !trades_active {
+                    if self.trades_loading {
+                        self.trades_loading = false;
+                        self.dirty.insert(DirtyFlags::TRADES);
+                    }
+                } else if started_trades {
+                    self.trades_loading = true;
+                    self.trades_error = None;
+                    self.dirty.insert(DirtyFlags::TRADES);
+                }
             }
             None => {
                 self.service.stop_book_subscription();
                 self.book_loading = false;
+                if self.event_detail.is_some() && self.detail_market(&tab.config).is_some() {
+                    self.book_overlay = BookOverlayState::NoOrderBook;
+                    self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
+                }
                 self.service.stop_trades_subscription();
+                self.trades_loading = false;
+                self.trades_error = None;
             }
         }
     }
@@ -939,44 +1077,67 @@ impl PredictionMarketBody {
         force_refetch: bool,
     ) {
         let Some(event) = Self::resolve_target_event(tab) else {
+            self.event_detail_loading = false;
+            self.event_detail_error = None;
             tab.status = WidgetStatusState::Ready;
             tab.has_content = true;
             return;
         };
 
         let venue = event.route.venue;
-        if !ctx.host.venue_states.is_loaded(venue) {
-            if self.event_detail.as_ref().is_none_or(|d| d.event != event) {
+        let has_detail = self.event_detail.as_ref().is_some_and(|d| d.event == event);
+        if !ctx.host.venue_states.is_loaded(venue) && !has_detail {
+            self.event_detail_loading = false;
+            self.event_detail_error = None;
+            let state = ctx.host.venue_state(venue);
+            if matches!(state, VenueLoadState::Loading) {
+                tab.status = WidgetStatusState::Connecting;
+            } else {
                 let notice = venue_waiting_notice(
                     venue,
-                    &ctx.host.venue_state(venue),
+                    &state,
                     ctx.host.needs_credentials(venue),
                     &ctx.host.language,
                     None,
                 );
                 tab.status = WidgetStatusState::Waiting(notice);
-                tab.has_content = false;
-                return;
             }
-        } else {
-            tab.status = WidgetStatusState::Ready;
-            tab.has_content = true;
+            tab.has_content = false;
+            return;
         }
 
         let Some(source) = ctx.host.service::<dyn MarketDataSource>() else {
+            if has_detail {
+                tab.status = WidgetStatusState::Ready;
+                tab.has_content = true;
+            }
             return;
         };
 
-        let has_detail = self.event_detail.as_ref().is_some_and(|d| d.event == event);
         if !has_detail || force_refetch {
+            self.event_detail_loading = true;
+            self.event_detail_error = None;
+            if !has_detail {
+                tab.status = WidgetStatusState::Loading;
+                tab.has_content = false;
+            } else {
+                tab.status = WidgetStatusState::Ready;
+                tab.has_content = true;
+            }
             self.main_chart.series_loading = true;
+            self.main_chart.loading_range = Some(tab.config.range);
             self.main_chart.series_error = None;
             self.service
                 .fetch_event_detail(Arc::clone(&source), event.clone());
         } else {
-            self.maybe_fetch_missing_main_series(&source, &event, &tab.config, force_refetch);
-            self.maybe_fetch_missing_detail_series(&source, &event, &tab.config, force_refetch);
+            self.event_detail_loading = false;
+            self.event_detail_error = None;
+            tab.status = WidgetStatusState::Ready;
+            tab.has_content = true;
+            self.maybe_fetch_missing_main_series(&source, &event, &tab.config, false);
+            self.maybe_fetch_missing_detail_series(&source, &event, &tab.config, false);
             self.sync_streams_for_monitor(tab, ctx);
+            self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
         }
     }
 
@@ -989,6 +1150,9 @@ impl PredictionMarketBody {
     ) {
         let vis = self.series.visible_legs();
         if vis.is_empty() {
+            self.main_chart.series_loading = false;
+            self.main_chart.loading_range = None;
+            self.main_chart.viewport.clear();
             return;
         }
         let to_fetch = if force {
@@ -998,6 +1162,7 @@ impl PredictionMarketBody {
         };
         if to_fetch.is_empty() {
             self.main_chart.series_loading = false;
+            self.main_chart.loading_range = None;
             if let Some((lo, hi)) = self.series.visible_time_bounds(config.range) {
                 self.main_chart.viewport.set_data_bounds(lo, hi);
             } else {
@@ -1006,6 +1171,7 @@ impl PredictionMarketBody {
             return;
         }
         self.main_chart.series_loading = true;
+        self.main_chart.loading_range = Some(config.range);
         self.main_chart.series_error = None;
         self.service
             .fetch_series(Arc::clone(source), event.clone(), to_fetch, config.range);
@@ -1021,6 +1187,8 @@ impl PredictionMarketBody {
         let vis = self.series.detail_visible_legs();
         if vis.is_empty() {
             self.detail_chart.series_loading = false;
+            self.detail_chart.loading_range = None;
+            self.detail_chart.viewport.clear();
             return;
         }
         let to_fetch = if force {
@@ -1030,6 +1198,7 @@ impl PredictionMarketBody {
         };
         if to_fetch.is_empty() {
             self.detail_chart.series_loading = false;
+            self.detail_chart.loading_range = None;
             if let Some((lo, hi)) = self.series.detail_time_bounds(config.range) {
                 self.detail_chart.viewport.set_data_bounds(lo, hi);
             } else {
@@ -1038,6 +1207,7 @@ impl PredictionMarketBody {
             return;
         }
         self.detail_chart.series_loading = true;
+        self.detail_chart.loading_range = Some(config.range);
         self.detail_chart.series_error = None;
         self.service
             .fetch_detail_series(Arc::clone(source), event.clone(), to_fetch, config.range);
@@ -1165,77 +1335,167 @@ impl PredictionMarketBody {
         ctx.mark_config_dirty();
     }
 
+    fn cancel_translation_state(&mut self) {
+        let was_active = self.translating || self.pending_translate_after_load;
+        self.service.cancel_translation();
+        self.translating = false;
+        self.pending_translate_after_load = false;
+        if was_active {
+            self.dirty.insert(DirtyFlags::TOOLBAR);
+        }
+    }
+
+    fn revert_active_translate_toggle(
+        &mut self,
+        config: &mut PredictionMarketTabConfig,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let changed = match config.mode {
+            WidgetMode::Scanner => {
+                let prev = config.scanner.ai_translate_enabled;
+                config.scanner.ai_translate_enabled = false;
+                prev
+            }
+            WidgetMode::Monitor => {
+                let prev = config.ai_translate_enabled;
+                config.ai_translate_enabled = false;
+                prev
+            }
+        };
+        if changed {
+            ctx.mark_config_dirty();
+            self.tabs_dirty = true;
+            self.dirty.insert(
+                DirtyFlags::TOOLBAR
+                    | DirtyFlags::SCANNER
+                    | DirtyFlags::SUMMARY
+                    | DirtyFlags::MAIN_BASE_CHART
+                    | DirtyFlags::MAIN_LEGEND
+                    | DirtyFlags::DETAIL_BASE_CHART
+                    | DirtyFlags::DETAIL_LEGEND
+                    | DirtyFlags::SUBPANEL_LAYOUT
+                    | DirtyFlags::OUTCOMES
+                    | DirtyFlags::RULES,
+            );
+        } else {
+            self.dirty.insert(DirtyFlags::TOOLBAR);
+        }
+    }
+
+    fn collect_scanner_translation_items(
+        &self,
+        locale: Locale,
+        window: &ui::app::Window,
+    ) -> Vec<(SmolStr, String)> {
+        let total = self.scanner.visible_len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let vis_range = self
+            .scanner_view
+            .as_ref()
+            .map_or(0..total, |sv| sv.visible_row_range(window, total));
+        let mut items = Vec::new();
+        let mut push_row = |row: usize| {
+            if let Some(entry) = self.scanner.visible_entry(row) {
+                let k = format_smolstr!("ev:{}", entry.card.event.event_id);
+                if self.translations.get(locale, k.as_str()).is_none() {
+                    items.push((k, entry.card.title.to_string()));
+                }
+            }
+        };
+        for row in vis_range.clone() {
+            push_row(row);
+        }
+        for row in 0..vis_range.start {
+            push_row(row);
+        }
+        for row in vis_range.end..total {
+            push_row(row);
+        }
+        items
+    }
+
+    fn collect_monitor_translation_items(&self, locale: Locale) -> Vec<(SmolStr, String)> {
+        let mut items = Vec::new();
+        if let Some(detail) = &self.event_detail {
+            let ev_k = format_smolstr!("ev:{}", detail.event.event_id);
+            if self.translations.get(locale, ev_k.as_str()).is_none() {
+                items.push((ev_k, detail.title.to_string()));
+            }
+            if let Some(desc) = detail.description.as_deref()
+                && !desc.trim().is_empty()
+            {
+                let dk = format_smolstr!("ev_desc:{}", detail.event.event_id);
+                if self.translations.get(locale, dk.as_str()).is_none() {
+                    items.push((dk, desc.to_owned()));
+                }
+            }
+            for m in &detail.markets {
+                let mk = format_smolstr!("mkt:{}", m.market.market_id);
+                if self.translations.get(locale, mk.as_str()).is_none() {
+                    items.push((mk, m.label.to_string()));
+                }
+                if let Some(md) = m.description.as_deref()
+                    && !md.trim().is_empty()
+                {
+                    let mdk = format_smolstr!("mkt_desc:{}", m.market.market_id);
+                    if self.translations.get(locale, mdk.as_str()).is_none() {
+                        items.push((mdk, md.to_owned()));
+                    }
+                }
+            }
+        }
+        items
+    }
+
     fn trigger_translation_if_enabled(
         &mut self,
-        config: &PredictionMarketTabConfig,
-        ctx: &WidgetContext<'_>,
+        config: &mut PredictionMarketTabConfig,
+        ctx: &mut WidgetContext<'_>,
+        user_initiated: bool,
     ) {
         let enabled = match config.mode {
             WidgetMode::Scanner => config.scanner.ai_translate_enabled,
             WidgetMode::Monitor => config.ai_translate_enabled,
         };
-        if !enabled {
-            self.translating = false;
-            return;
-        }
         let locale = ctx.host.language.current();
-        if locale == Locale::En {
-            self.translating = false;
+        if !enabled || locale == Locale::En {
+            self.cancel_translation_state();
             return;
         }
-        let mut items: Vec<(SmolStr, String)> = Vec::new();
-        match config.mode {
-            WidgetMode::Scanner => {
-                for entry in self.scanner.entries() {
-                    let k = format_smolstr!("ev:{}", entry.card.event.event_id);
-                    if self.translations.get(locale, k.as_str()).is_none() {
-                        items.push((k, entry.card.title.to_string()));
-                    }
-                }
-            }
-            WidgetMode::Monitor => {
-                if let Some(detail) = &self.event_detail {
-                    let ev_k = format_smolstr!("ev:{}", detail.event.event_id);
-                    if self.translations.get(locale, ev_k.as_str()).is_none() {
-                        items.push((ev_k, detail.title.to_string()));
-                    }
-                    if let Some(desc) = detail.description.as_deref()
-                        && !desc.trim().is_empty()
-                    {
-                        let dk = format_smolstr!("ev_desc:{}", detail.event.event_id);
-                        if self.translations.get(locale, dk.as_str()).is_none() {
-                            items.push((dk, desc.to_owned()));
-                        }
-                    }
-                    for m in &detail.markets {
-                        let mk = format_smolstr!("mkt:{}", m.market.market_id);
-                        if self.translations.get(locale, mk.as_str()).is_none() {
-                            items.push((mk, m.label.to_string()));
-                        }
-                        if let Some(md) = m.description.as_deref()
-                            && !md.trim().is_empty()
-                        {
-                            let mdk = format_smolstr!("mkt_desc:{}", m.market.market_id);
-                            if self.translations.get(locale, mdk.as_str()).is_none() {
-                                items.push((mdk, md.to_owned()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if items.is_empty() {
-            self.translating = false;
-            return;
-        }
+        let items = match config.mode {
+            WidgetMode::Scanner => self.collect_scanner_translation_items(locale, ctx.ui.window),
+            WidgetMode::Monitor => self.collect_monitor_translation_items(locale),
+        };
         let translator = ctx.host.service::<dyn LocalTranslationService>();
-        match self.service.request_translation(translator, locale, items) {
-            Some(failure) => {
+        match self
+            .service
+            .request_translation(translator, locale, items, user_initiated)
+        {
+            TranslationRequestOutcome::NoOp => {
+                let was_busy = self.translating || self.pending_translate_after_load;
                 self.translating = false;
-                push_translation_failure_toast(ctx, &failure);
+                self.pending_translate_after_load = false;
+                if was_busy {
+                    self.dirty.insert(DirtyFlags::TOOLBAR);
+                }
             }
-            None => {
+            TranslationRequestOutcome::LoadingModel => {
+                self.pending_translate_after_load = true;
                 self.translating = true;
+                self.dirty.insert(DirtyFlags::TOOLBAR);
+            }
+            TranslationRequestOutcome::Started(_) => {
+                self.pending_translate_after_load = false;
+                self.translating = true;
+                self.dirty.insert(DirtyFlags::TOOLBAR);
+            }
+            TranslationRequestOutcome::Failure(failure) => {
+                self.translating = false;
+                self.pending_translate_after_load = false;
+                self.revert_active_translate_toggle(config, ctx);
+                push_translation_failure_toast(ctx, &failure);
             }
         }
     }
@@ -1251,6 +1511,7 @@ impl PredictionMarketBody {
         }
         let now_ms = self.clock.now_ms();
         let mut scanner_dirty = false;
+        let mut scanner_status_updated = false;
         let active_event = Self::resolve_target_event(tab);
 
         let mut events = std::mem::take(&mut self.events_scratch);
@@ -1259,18 +1520,23 @@ impl PredictionMarketBody {
                 PredictionServiceEvent::ScannerVenueLoaded { venue, page } => {
                     self.scanner.replace_venue_page(venue, page, now_ms);
                     scanner_dirty = true;
+                    scanner_status_updated = true;
                 }
                 PredictionServiceEvent::ScannerVenueFailed { venue, error } => {
                     self.scanner.set_venue_status(
                         venue,
                         VenueScannerStatus::Error(SmolStr::new(error.to_string())),
                     );
+                    scanner_status_updated = true;
                     self.dirty.insert(DirtyFlags::SCANNER);
                 }
                 PredictionServiceEvent::EventDetailLoaded { event, detail } => {
                     if active_event.as_ref() != Some(&event) {
                         continue;
                     }
+                    let was_no_content = !tab.has_content;
+                    self.event_detail_loading = false;
+                    self.event_detail_error = None;
                     let _ = self
                         .series
                         .sync_event_detail(&detail, &tab.config.pinned_market_ids);
@@ -1301,6 +1567,10 @@ impl PredictionMarketBody {
                     tab.status = WidgetStatusState::Ready;
                     tab.has_content = true;
                     self.tabs_dirty = true;
+                    if was_no_content {
+                        self.pending_post_layout_sync = true;
+                        ctx.ui.window.request_post_layout_sync();
+                    }
                     if let Some(source) = ctx.host.service::<dyn MarketDataSource>() {
                         self.maybe_fetch_missing_main_series(&source, &event, &tab.config, false);
                         self.maybe_fetch_missing_detail_series(&source, &event, &tab.config, false);
@@ -1319,19 +1589,27 @@ impl PredictionMarketBody {
                             | DirtyFlags::STREAMS
                             | DirtyFlags::POPOVER_SYNC,
                     );
-                    self.trigger_translation_if_enabled(&tab.config, ctx);
+                    self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
                 }
                 PredictionServiceEvent::EventDetailFailed { event, error } => {
                     if active_event.as_ref() != Some(&event) {
                         continue;
                     }
+                    let err_str = SmolStr::new(error.to_string());
+                    self.event_detail_loading = false;
+                    self.event_detail_error = Some(err_str.clone());
                     self.main_chart.series_loading = false;
+                    self.main_chart.loading_range = None;
                     if self.event_detail.is_none() {
                         tab.status = WidgetStatusState::Failed(FailureSpec::new(
                             "prediction_detail",
-                            LocalizedText::literal(error.to_string()),
+                            LocalizedText::literal(err_str),
                         ));
                         tab.has_content = false;
+                    } else {
+                        self.dirty.insert(
+                            DirtyFlags::MAIN_BASE_CHART | DirtyFlags::OUTCOMES | DirtyFlags::RULES,
+                        );
                     }
                 }
                 PredictionServiceEvent::SeriesLoaded {
@@ -1361,30 +1639,35 @@ impl PredictionMarketBody {
 
                     self.series.ingest_snapshot(range, &requested_legs, &series);
 
-                    if slot == SeriesSlotKind::Main
-                        || self
-                            .series
-                            .missing_legs(self.series.visible_legs(), tab.config.range)
-                            .is_empty()
-                    {
-                        self.main_chart.series_loading = false;
-                        if slot == SeriesSlotKind::Main {
-                            self.main_chart.series_error = None;
-                        }
-                    }
-                    if slot == SeriesSlotKind::Detail
-                        || self
-                            .series
-                            .missing_legs(self.series.detail_visible_legs(), tab.config.range)
-                            .is_empty()
-                    {
-                        self.detail_chart.series_loading = false;
-                        if slot == SeriesSlotKind::Detail {
-                            self.detail_chart.series_error = None;
-                        }
-                    }
-
                     if range == tab.config.range {
+                        if (slot == SeriesSlotKind::Main
+                            || self
+                                .series
+                                .missing_legs(self.series.visible_legs(), range)
+                                .is_empty())
+                            && (self.main_chart.loading_range.is_none()
+                                || self.main_chart.loading_range == Some(range))
+                        {
+                            self.main_chart.series_loading = false;
+                            self.main_chart.loading_range = None;
+                            if slot == SeriesSlotKind::Main {
+                                self.main_chart.series_error = None;
+                            }
+                        }
+                        if self
+                            .series
+                            .missing_legs(self.series.detail_visible_legs(), range)
+                            .is_empty()
+                            && (self.detail_chart.loading_range.is_none()
+                                || self.detail_chart.loading_range == Some(range))
+                        {
+                            self.detail_chart.series_loading = false;
+                            self.detail_chart.loading_range = None;
+                            if slot == SeriesSlotKind::Detail {
+                                self.detail_chart.series_error = None;
+                            }
+                        }
+
                         if touches_main {
                             if let Some((lo, hi)) = self.series.visible_time_bounds(range) {
                                 self.main_chart.viewport.set_data_bounds(lo, hi);
@@ -1424,6 +1707,7 @@ impl PredictionMarketBody {
                     };
                     let st = self.chart_state_mut(surface);
                     st.series_loading = false;
+                    st.loading_range = None;
                     st.series_error = Some(SmolStr::new(error.to_string()));
                     self.dirty.insert(DirtyFlags::base_chart(surface));
                 }
@@ -1520,7 +1804,6 @@ impl PredictionMarketBody {
                         continue;
                     }
                     self.book_loading = false;
-                    self.book_overlay = BookOverlayState::Ready;
                     let win_rows = self
                         .active_book_window_rows(ctx.ui.window)
                         .max(self.last_book_window_rows);
@@ -1533,7 +1816,6 @@ impl PredictionMarketBody {
                             fallback,
                             &mut self.book_snapshot,
                         );
-                        self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
                         if self.leg_matches_summary_lead(&leg) {
                             self.dirty.insert(DirtyFlags::SUMMARY);
                         }
@@ -1542,9 +1824,13 @@ impl PredictionMarketBody {
                                 DirtyFlags::MAIN_BASE_CHART | DirtyFlags::DETAIL_BASE_CHART,
                             );
                         }
-                    } else {
-                        self.dirty.insert(DirtyFlags::BOOK);
                     }
+                    self.book_overlay = if self.book_snapshot.is_empty {
+                        BookOverlayState::Empty
+                    } else {
+                        BookOverlayState::Ready
+                    };
+                    self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
                 }
                 PredictionServiceEvent::BookFailed { leg, error } => {
                     let active_leg = self.stream_target_leg(&tab.config);
@@ -1556,15 +1842,23 @@ impl PredictionMarketBody {
                         MarketError::NoOrderBook => BookOverlayState::NoOrderBook,
                         other => BookOverlayState::Error(SmolStr::new(other.to_string())),
                     };
-                    self.dirty.insert(DirtyFlags::BOOK);
+                    self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
                 }
                 PredictionServiceEvent::BookLive { leg, updates } => {
                     let active_leg = self.stream_target_leg(&tab.config);
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
+                    let has_positive_levels = updates.iter().any(|upd| match upd {
+                        PredictionOrderBookUpdate::Replace { bids, asks, .. }
+                        | PredictionOrderBookUpdate::Levels { bids, asks, .. } => bids
+                            .iter()
+                            .chain(asks.iter())
+                            .any(|l| l.quantity > Decimal::ZERO),
+                        PredictionOrderBookUpdate::TickSize { .. }
+                        | PredictionOrderBookUpdate::LastTrade { .. } => false,
+                    });
                     let was_loading = self.book_loading;
-                    self.book_loading = false;
                     let win_rows = self
                         .active_book_window_rows(ctx.ui.window)
                         .max(self.last_book_window_rows);
@@ -1580,6 +1874,10 @@ impl PredictionMarketBody {
                     for upd in &updates {
                         affects_window |= self.book.update_affects_window(upd, ask_cut, bid_cut);
                         any_applied |= self.book.apply_update(upd);
+                    }
+                    if has_positive_levels && !self.book.is_empty() {
+                        self.book_loading = false;
+                        self.book_overlay = BookOverlayState::Ready;
                     }
                     if any_applied && affects_window {
                         let fallback = self.stream_leg_fallback_prob(&tab.config);
@@ -1605,8 +1903,8 @@ impl PredictionMarketBody {
                                 );
                             }
                         }
-                    } else if was_loading {
-                        self.dirty.insert(DirtyFlags::BOOK);
+                    } else if was_loading && !self.book_loading {
+                        self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
                     }
                 }
                 PredictionServiceEvent::TradesLoaded { leg, trades } => {
@@ -1614,8 +1912,21 @@ impl PredictionMarketBody {
                     if active_leg.as_ref() != Some(&leg) {
                         continue;
                     }
+                    self.trades_loading = false;
+                    self.trades_error = None;
                     self.trades
                         .ingest_batch(&trades, tab.config.whale_threshold, false);
+                    self.dirty.insert(DirtyFlags::TRADES);
+                }
+                PredictionServiceEvent::TradesFailed { leg, error } => {
+                    let active_leg = self.stream_target_leg(&tab.config);
+                    if active_leg.as_ref() != Some(&leg) {
+                        continue;
+                    }
+                    self.trades_loading = false;
+                    if self.trades.is_empty() {
+                        self.trades_error = Some(SmolStr::new(error.to_string()));
+                    }
                     self.dirty.insert(DirtyFlags::TRADES);
                 }
                 PredictionServiceEvent::TradesLive { leg, trades } => {
@@ -1627,6 +1938,8 @@ impl PredictionMarketBody {
                         self.trades
                             .ingest_batch(&trades, tab.config.whale_threshold, true);
                     if outcome.added_count > 0 {
+                        self.trades_loading = false;
+                        self.trades_error = None;
                         self.dirty.insert(DirtyFlags::TRADES);
                     }
                     if outcome.whale_triggered
@@ -1640,7 +1953,14 @@ impl PredictionMarketBody {
                         let _ = audio.play_cue(CUE_WHALE_TRADE.as_str());
                     }
                 }
-                PredictionServiceEvent::TranslationChunk { locale, items, .. } => {
+                PredictionServiceEvent::TranslationChunk {
+                    locale,
+                    generation,
+                    items,
+                } => {
+                    if generation != self.service.translation_generation() {
+                        continue;
+                    }
                     self.translations.insert_batch(locale, items);
                     self.tabs_dirty = true;
                     self.dirty.insert(
@@ -1655,84 +1975,170 @@ impl PredictionMarketBody {
                             | DirtyFlags::RULES,
                     );
                 }
-                PredictionServiceEvent::TranslationCompleted { .. } => {
+                PredictionServiceEvent::TranslationCompleted { generation, .. } => {
+                    if generation != self.service.translation_generation() {
+                        continue;
+                    }
                     self.translating = false;
                     self.dirty.insert(DirtyFlags::TOOLBAR);
                 }
-                PredictionServiceEvent::TranslationStatus { failure, .. } => {
+                PredictionServiceEvent::TranslationStatus {
+                    generation,
+                    failure,
+                } => {
+                    if generation != self.service.translation_generation() {
+                        continue;
+                    }
                     self.translating = false;
-                    self.dirty.insert(DirtyFlags::TOOLBAR);
+                    self.pending_translate_after_load = false;
+                    self.revert_active_translate_toggle(&mut tab.config, ctx);
                     push_translation_failure_toast(ctx, &failure);
+                }
+                PredictionServiceEvent::TranslationRuntimeStatus(next) => {
+                    if next == self.translation_status && !self.pending_translate_after_load {
+                        continue;
+                    }
+                    self.translation_status = next;
+                    if next.is_ready() {
+                        if self.pending_translate_after_load {
+                            self.pending_translate_after_load = false;
+                            self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
+                        }
+                    } else if next.is_loading() {
+                        if self.pending_translate_after_load {
+                            self.translating = true;
+                            self.dirty.insert(DirtyFlags::TOOLBAR);
+                        }
+                    } else {
+                        let was_waiting = self.pending_translate_after_load;
+                        let was_translating = self.translating;
+                        self.cancel_translation_state();
+                        let should_revert = was_waiting
+                            || (was_translating
+                                && matches!(
+                                    next,
+                                    LocalTranslationStatus::Unavailable
+                                        | LocalTranslationStatus::ModelUnset
+                                        | LocalTranslationStatus::ModelFileMissing
+                                        | LocalTranslationStatus::Failed
+                                ));
+                        if should_revert {
+                            self.revert_active_translate_toggle(&mut tab.config, ctx);
+                            if let Some(failure) = failure_kind_from_status(next) {
+                                push_translation_failure_toast(ctx, &failure);
+                            }
+                        }
+                        if was_waiting || was_translating {
+                            self.dirty.insert(DirtyFlags::TOOLBAR);
+                        }
+                    }
                 }
                 PredictionServiceEvent::SeriesGapDetected { .. }
                 | PredictionServiceEvent::SeriesStreamStatus { .. }
                 | PredictionServiceEvent::BookGapDetected { .. }
                 | PredictionServiceEvent::BookStreamStatus { .. }
-                | PredictionServiceEvent::TradesFailed { .. }
                 | PredictionServiceEvent::TradesGapDetected { .. }
                 | PredictionServiceEvent::TradesStreamStatus { .. } => {}
             }
         }
         self.events_scratch = events;
 
+        if scanner_status_updated && self.scanner_manual_refreshing {
+            let any_loading = PREDICTION_VENUES
+                .iter()
+                .any(|&v| matches!(self.scanner.venue_status(v), VenueScannerStatus::Loading));
+            if !any_loading {
+                self.scanner_manual_refreshing = false;
+                self.dirty.insert(DirtyFlags::TOOLBAR);
+            }
+        }
+
         if scanner_dirty {
             self.scanner
                 .apply_filter_and_sort(&tab.config.scanner, now_ms);
             self.dirty.insert(DirtyFlags::SCANNER | DirtyFlags::TOOLBAR);
-            self.trigger_translation_if_enabled(&tab.config, ctx);
+            self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
         }
     }
 
-    fn drain_view_actions(
+    fn apply_subpanel_body_resize(
+        &mut self,
+        w: f32,
+        h: f32,
+        tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        let nw = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+        let nh = if h.is_finite() && h > 0.0 { h } else { 0.0 };
+        if (nw - self.subpanel_body_w).abs() > 0.5 || (nh - self.subpanel_body_h).abs() > 0.5 {
+            self.subpanel_body_w = nw;
+            self.subpanel_body_h = nh;
+            self.maybe_auto_open_binary_detail(tab, ctx);
+            self.dirty.insert(
+                DirtyFlags::SUBPANEL_LAYOUT
+                    | DirtyFlags::OUTCOMES
+                    | DirtyFlags::STREAMS
+                    | DirtyFlags::POPOVER_SYNC,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_book_list_resized(
+        &mut self,
+        tab: &InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
+        ctx: &WidgetContext<'_>,
+    ) {
+        let needed = self.active_book_window_rows(ctx.ui.window);
+        if needed > self.last_book_window_rows && !self.book.is_empty() {
+            self.last_book_window_rows = needed;
+            let fallback = self.stream_leg_fallback_prob(&tab.config);
+            self.book.group_into(
+                tab.config.book_grouping_mult,
+                needed,
+                fallback,
+                &mut self.book_snapshot,
+            );
+            self.dirty.insert(DirtyFlags::DEPTH);
+        }
+        self.dirty.insert(DirtyFlags::BOOK);
+    }
+
+    fn drain_post_layout_geometry_actions(
         &mut self,
         tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
         ctx: &mut WidgetContext<'_>,
-    ) {
-        self.actions_scratch.clear();
-        self.actions_scratch
-            .extend(self.actions.borrow_mut().drain(..));
-        if self.actions_scratch.is_empty() {
-            return;
+    ) -> bool {
+        let mut actions = self.actions.borrow_mut();
+        if actions.is_empty() {
+            return false;
         }
-        let now_ms = self.clock.now_ms();
-        let actions = std::mem::take(&mut self.actions_scratch);
-        for action in actions {
+        self.actions_scratch.clear();
+        let mut drained = std::mem::take(&mut *actions);
+        for action in drained.drain(..) {
+            if is_post_layout_geom_action(&action) {
+                self.actions_scratch.push(action);
+            } else {
+                actions.push(action);
+            }
+        }
+        if actions.is_empty() {
+            *actions = drained;
+        }
+        drop(actions);
+
+        if self.actions_scratch.is_empty() {
+            return false;
+        }
+        let mut subpanel_body_changed = false;
+        let geom_actions = std::mem::take(&mut self.actions_scratch);
+        for action in geom_actions {
             match action {
-                ViewAction::BodyResized(w, h) => {
-                    if w.is_finite() && w > 0.0 && (w - self.body_width).abs() > 0.5
-                        || h.is_finite() && h > 0.0 && (h - self.body_height).abs() > 0.5
-                    {
-                        self.body_width = w.max(1.0);
-                        self.body_height = h.max(1.0);
-                        if let Some(sub) = &mut self.subpanel {
-                            sub.sync_modal_viewport(ctx.ui.window);
-                        }
-                        self.dirty.insert(
-                            DirtyFlags::TOOLBAR
-                                | DirtyFlags::SUMMARY
-                                | DirtyFlags::SCANNER
-                                | DirtyFlags::SUBPANEL_LAYOUT
-                                | DirtyFlags::OUTCOMES
-                                | DirtyFlags::BOOK
-                                | DirtyFlags::TRADES,
-                        );
-                    }
-                }
                 ViewAction::SubpanelBodyResized(w, h) => {
-                    let nw = if w.is_finite() && w > 0.0 { w } else { 0.0 };
-                    let nh = if h.is_finite() && h > 0.0 { h } else { 0.0 };
-                    if (nw - self.subpanel_body_w).abs() > 0.5
-                        || (nh - self.subpanel_body_h).abs() > 0.5
-                    {
-                        self.subpanel_body_w = nw;
-                        self.subpanel_body_h = nh;
-                        self.maybe_auto_open_binary_detail(tab, ctx);
-                        self.dirty.insert(
-                            DirtyFlags::SUBPANEL_LAYOUT
-                                | DirtyFlags::OUTCOMES
-                                | DirtyFlags::STREAMS
-                                | DirtyFlags::POPOVER_SYNC,
-                        );
+                    if self.apply_subpanel_body_resize(w, h, tab, ctx) {
+                        subpanel_body_changed = true;
                     }
                 }
                 ViewAction::PlotResized(surface) => {
@@ -1752,40 +2158,119 @@ impl PredictionMarketBody {
                     self.dirty.insert(DirtyFlags::TRADES);
                 }
                 ViewAction::BookListResized => {
-                    let needed = self.active_book_window_rows(ctx.ui.window);
-                    if needed > self.last_book_window_rows && !self.book.is_empty() {
-                        self.last_book_window_rows = needed;
-                        let fallback = self.stream_leg_fallback_prob(&tab.config);
-                        self.book.group_into(
-                            tab.config.book_grouping_mult,
-                            needed,
-                            fallback,
-                            &mut self.book_snapshot,
+                    self.handle_book_list_resized(tab, ctx);
+                }
+                _ => {}
+            }
+        }
+        subpanel_body_changed
+    }
+
+    fn drain_view_actions(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        self.actions_scratch.clear();
+        self.actions_scratch
+            .extend(self.actions.borrow_mut().drain(..));
+        if self.actions_scratch.is_empty() {
+            return;
+        }
+        let now_ms = self.clock.now_ms();
+        let actions = std::mem::take(&mut self.actions_scratch);
+        for action in actions {
+            match action {
+                ViewAction::BodyResized(w, h) => {
+                    if (w.is_finite() && w > 0.0 && (w - self.body_width).abs() > 0.5)
+                        || (h.is_finite() && h > 0.0 && (h - self.body_height).abs() > 0.5)
+                    {
+                        let prev_tier = BreakpointTier::from_width(self.body_width);
+                        if w.is_finite() && w > 0.0 {
+                            self.body_width = w.max(1.0);
+                        }
+                        if h.is_finite() && h > 0.0 {
+                            self.body_height = h.max(1.0);
+                        }
+                        let next_tier = BreakpointTier::from_width(self.body_width);
+                        let compact_h = self.body_height.is_finite()
+                            && self.body_height > 0.0
+                            && self.body_height < 260.0;
+                        if let Some(ch) = &mut self.chart {
+                            ch.set_compact_legend(ctx.ui.window, &ctx.ui.theme, compact_h);
+                        }
+                        if let Some(sub) = &mut self.subpanel {
+                            sub.sync_modal_viewport(ctx.ui.window);
+                        }
+                        self.dirty.insert(
+                            DirtyFlags::TOOLBAR
+                                | DirtyFlags::SUMMARY
+                                | DirtyFlags::SCANNER
+                                | DirtyFlags::SUBPANEL_LAYOUT
+                                | DirtyFlags::OUTCOMES
+                                | DirtyFlags::BOOK
+                                | DirtyFlags::TRADES,
                         );
-                        self.dirty.insert(DirtyFlags::DEPTH);
+                        if next_tier != prev_tier {
+                            self.dirty.insert(
+                                DirtyFlags::MAIN_BASE_CHART
+                                    | DirtyFlags::DETAIL_BASE_CHART
+                                    | DirtyFlags::DEPTH
+                                    | DirtyFlags::RULES,
+                            );
+                        }
                     }
-                    self.dirty.insert(DirtyFlags::BOOK);
+                }
+                ViewAction::SubpanelBodyResized(w, h) => {
+                    let _ = self.apply_subpanel_body_resize(w, h, tab, ctx);
+                }
+                ViewAction::PlotResized(surface) => {
+                    self.dirty
+                        .insert(DirtyFlags::base_chart(surface) | DirtyFlags::hover_chart(surface));
+                }
+                ViewAction::DepthPlotResized => {
+                    self.dirty.insert(DirtyFlags::DEPTH);
+                }
+                ViewAction::ScannerListResized => {
+                    self.dirty.insert(DirtyFlags::SCANNER);
+                }
+                ViewAction::OutcomesListResized => {
+                    self.dirty.insert(DirtyFlags::OUTCOMES);
+                }
+                ViewAction::TradesListResized => {
+                    self.dirty.insert(DirtyFlags::TRADES);
+                }
+                ViewAction::BookListResized => {
+                    self.handle_book_list_resized(tab, ctx);
                 }
                 ViewAction::SwitchToScanner => {
                     if tab.config.mode != WidgetMode::Scanner {
                         tab.config.mode = WidgetMode::Scanner;
                         self.chrome.close_popovers(ctx.ui.window);
+                        self.pending_post_layout_sync = false;
                         self.detail_modal_requested = false;
                         if let Some(sub) = &mut self.subpanel {
+                            sub.cancel_active_drags(ctx.ui.window);
                             sub.close_detail_modal(ctx.ui.window);
                         }
                         self.detail_host_mode = DetailHostMode::Hidden;
                         self.service.stop_monitor_streams();
                         self.book_loading = false;
+                        self.trades_loading = false;
+                        self.cancel_translation_state();
                         self.clear_hover_state(ChartSurfaceId::Main, ctx);
                         self.clear_hover_state(ChartSurfaceId::Detail, ctx);
                         self.ensure_mode_views(WidgetMode::Scanner, &tab.config, ctx);
                         if let Some(src) = ctx.host.service::<dyn MarketDataSource>() {
-                            let _ = self.service.fetch_scanner_venues(
+                            let launched = self.service.fetch_scanner_venues(
                                 &src,
                                 &ctx.host.venue_states,
                                 &tab.config.scanner,
                             );
+                            self.mark_scanner_venues_loading(launched, false);
+                        }
+                        if !self.scanner.entries().is_empty() {
+                            self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
                         }
                         self.dirty.insert(DirtyFlags::TOOLBAR | DirtyFlags::SCANNER);
                         self.tabs_dirty = true;
@@ -1798,6 +2283,8 @@ impl PredictionMarketBody {
                     {
                         tab.config.mode = WidgetMode::Monitor;
                         self.chrome.close_popovers(ctx.ui.window);
+                        self.scanner_manual_refreshing = false;
+                        self.cancel_translation_state();
                         self.ensure_mode_views(WidgetMode::Monitor, &tab.config, ctx);
                         self.start_monitor_fetches(tab, ctx, false);
                         self.dirty.insert(DirtyFlags::ALL);
@@ -1816,6 +2303,9 @@ impl PredictionMarketBody {
                         self.scanner
                             .apply_filter_and_sort(&tab.config.scanner, now_ms);
                         self.dirty.insert(DirtyFlags::TOOLBAR | DirtyFlags::SCANNER);
+                        if tab.config.scanner.ai_translate_enabled {
+                            self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
+                        }
                         ctx.mark_config_dirty();
                     }
                 }
@@ -1825,6 +2315,9 @@ impl PredictionMarketBody {
                         self.scanner
                             .apply_filter_and_sort(&tab.config.scanner, now_ms);
                         self.dirty.insert(DirtyFlags::TOOLBAR | DirtyFlags::SCANNER);
+                        if tab.config.scanner.ai_translate_enabled {
+                            self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
+                        }
                         ctx.mark_config_dirty();
                     }
                 }
@@ -1834,6 +2327,9 @@ impl PredictionMarketBody {
                         self.scanner
                             .apply_filter_and_sort(&tab.config.scanner, now_ms);
                         self.dirty.insert(DirtyFlags::SCANNER);
+                        if tab.config.scanner.ai_translate_enabled {
+                            self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
+                        }
                         ctx.mark_config_dirty();
                     }
                 }
@@ -1843,16 +2339,20 @@ impl PredictionMarketBody {
                         self.scanner
                             .apply_filter_and_sort(&tab.config.scanner, now_ms);
                         self.dirty.insert(DirtyFlags::TOOLBAR | DirtyFlags::SCANNER);
+                        if tab.config.scanner.ai_translate_enabled {
+                            self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
+                        }
                         ctx.mark_config_dirty();
                     }
                 }
                 ViewAction::ScannerRefresh => {
                     if let Some(src) = ctx.host.service::<dyn MarketDataSource>() {
-                        let _ = self.service.fetch_scanner_venues(
+                        let launched = self.service.fetch_scanner_venues(
                             &src,
                             &ctx.host.venue_states,
                             &tab.config.scanner,
                         );
+                        self.mark_scanner_venues_loading(launched, true);
                     }
                     self.dirty.insert(DirtyFlags::SCANNER);
                 }
@@ -1890,6 +2390,8 @@ impl PredictionMarketBody {
                     } else if force_local {
                         if tab.selection.as_ref() == Some(&sel) {
                             tab.config.mode = WidgetMode::Monitor;
+                            self.scanner_manual_refreshing = false;
+                            self.cancel_translation_state();
                             self.ensure_mode_views(WidgetMode::Monitor, &tab.config, ctx);
                             self.start_monitor_fetches(tab, ctx, false);
                             self.dirty = DirtyFlags::ALL;
@@ -1919,8 +2421,16 @@ impl PredictionMarketBody {
                 ViewAction::SelectRange(range) => {
                     if tab.config.range != range {
                         tab.config.range = range;
+                        self.service.cancel_main_series_except(Some(range));
+                        self.service.cancel_detail_series_except(Some(range));
                         self.main_chart.viewport.clear();
                         self.detail_chart.viewport.clear();
+                        self.main_chart.series_error = None;
+                        self.detail_chart.series_error = None;
+                        self.main_chart.series_loading = false;
+                        self.main_chart.loading_range = None;
+                        self.detail_chart.series_loading = false;
+                        self.detail_chart.loading_range = None;
                         self.clear_hover_state(ChartSurfaceId::Main, ctx);
                         self.clear_hover_state(ChartSurfaceId::Detail, ctx);
                         if let Some(event) = Self::resolve_target_event(tab)
@@ -2120,16 +2630,22 @@ impl PredictionMarketBody {
                     }
                 },
                 ViewAction::ToggleAiTranslate => {
-                    match tab.config.mode {
+                    let next_enabled = match tab.config.mode {
                         WidgetMode::Scanner => {
                             tab.config.scanner.ai_translate_enabled =
                                 !tab.config.scanner.ai_translate_enabled;
+                            tab.config.scanner.ai_translate_enabled
                         }
                         WidgetMode::Monitor => {
                             tab.config.ai_translate_enabled = !tab.config.ai_translate_enabled;
+                            tab.config.ai_translate_enabled
                         }
+                    };
+                    if next_enabled {
+                        self.trigger_translation_if_enabled(&mut tab.config, ctx, true);
+                    } else {
+                        self.cancel_translation_state();
                     }
-                    self.trigger_translation_if_enabled(&tab.config, ctx);
                     self.dirty.insert(
                         DirtyFlags::TOOLBAR
                             | DirtyFlags::SCANNER
@@ -2160,6 +2676,14 @@ impl PredictionMarketBody {
                         self.detail_modal_requested = false;
                     } else {
                         self.maybe_auto_open_binary_detail(tab, ctx);
+                        self.dirty.insert(
+                            DirtyFlags::OUTCOMES
+                                | DirtyFlags::RULES
+                                | DirtyFlags::DETAIL_BASE_CHART
+                                | DirtyFlags::BOOK
+                                | DirtyFlags::DEPTH
+                                | DirtyFlags::TRADES,
+                        );
                     }
                     self.dirty.insert(
                         DirtyFlags::TOOLBAR
@@ -2423,12 +2947,34 @@ impl PredictionMarketBody {
                     );
                 }
                 ViewAction::ChartRetry(surface) => match surface {
-                    ChartSurfaceId::Main => self.start_monitor_fetches(tab, ctx, true),
+                    ChartSurfaceId::Main => {
+                        if let Some(event) = Self::resolve_target_event(tab)
+                            && self.event_detail.as_ref().is_some_and(|d| d.event == event)
+                            && let Some(src) = ctx.host.service::<dyn MarketDataSource>()
+                        {
+                            if tab.config.chart_mode == ChartMode::Distribution
+                                && self.cached_dist.is_none()
+                            {
+                                self.start_monitor_fetches(tab, ctx, true);
+                            } else {
+                                self.maybe_fetch_missing_main_series(
+                                    &src,
+                                    &event,
+                                    &tab.config,
+                                    true,
+                                );
+                                self.dirty.insert(DirtyFlags::MAIN_BASE_CHART);
+                            }
+                        } else {
+                            self.start_monitor_fetches(tab, ctx, true);
+                        }
+                    }
                     ChartSurfaceId::Detail => {
                         if let Some(event) = Self::resolve_target_event(tab)
                             && let Some(src) = ctx.host.service::<dyn MarketDataSource>()
                         {
                             self.maybe_fetch_missing_detail_series(&src, &event, &tab.config, true);
+                            self.dirty.insert(DirtyFlags::DETAIL_BASE_CHART);
                         }
                     }
                 },
@@ -2447,6 +2993,9 @@ impl PredictionMarketBody {
                             | DirtyFlags::MAIN_BASE_CHART
                             | DirtyFlags::DETAIL_BASE_CHART
                             | DirtyFlags::OUTCOMES
+                            | DirtyFlags::BOOK
+                            | DirtyFlags::DEPTH
+                            | DirtyFlags::TRADES
                             | DirtyFlags::RULES
                             | DirtyFlags::STREAMS
                             | DirtyFlags::POPOVER_SYNC,
@@ -2463,6 +3012,10 @@ impl PredictionMarketBody {
                         self.dirty.insert(
                             DirtyFlags::SUBPANEL_LAYOUT
                                 | DirtyFlags::OUTCOMES
+                                | DirtyFlags::DETAIL_BASE_CHART
+                                | DirtyFlags::BOOK
+                                | DirtyFlags::DEPTH
+                                | DirtyFlags::TRADES
                                 | DirtyFlags::RULES
                                 | DirtyFlags::STREAMS
                                 | DirtyFlags::POPOVER_SYNC,
@@ -2520,8 +3073,7 @@ impl PredictionMarketBody {
                     let clamped = PredictionMarketTabConfig::clamp_split_ratio(ratio);
                     if (tab.config.split_ratio - clamped).abs() > 0.002 {
                         tab.config.split_ratio = clamped;
-                        self.dirty
-                            .insert(DirtyFlags::SUBPANEL_LAYOUT | DirtyFlags::MAIN_BASE_CHART);
+                        self.dirty.insert(DirtyFlags::SUBPANEL_LAYOUT);
                         ctx.mark_config_dirty();
                     }
                 }
@@ -2646,10 +3198,11 @@ impl PredictionMarketBody {
                     self.sync_book_projection_line(ctx);
                 }
                 ViewAction::BookRetry => {
-                    self.book_overlay = BookOverlayState::Ready;
-                    self.book_loading = false;
+                    self.book_overlay = BookOverlayState::Loading;
+                    self.book_loading = true;
                     self.service.stop_book_subscription();
-                    self.dirty.insert(DirtyFlags::STREAMS | DirtyFlags::BOOK);
+                    self.dirty
+                        .insert(DirtyFlags::STREAMS | DirtyFlags::BOOK | DirtyFlags::DEPTH);
                 }
                 ViewAction::DepthHoverMove { x, y } => {
                     if let Some(sub) = &mut self.subpanel
@@ -2703,6 +3256,12 @@ impl PredictionMarketBody {
                         tv.set_scroll_y(off, self.trades.filtered_indices().len(), ctx.ui.window);
                         self.dirty.insert(DirtyFlags::TRADES);
                     }
+                }
+                ViewAction::TradesRetry => {
+                    self.trades_error = None;
+                    self.trades_loading = true;
+                    self.service.stop_trades_subscription();
+                    self.dirty.insert(DirtyFlags::STREAMS | DirtyFlags::TRADES);
                 }
                 ViewAction::CopyText(text) => {
                     ctx.host.set_clipboard(text.as_str());
@@ -2812,11 +3371,141 @@ impl PredictionMarketBody {
         }
     }
 
+    fn flush_subpanel_layout_only(
+        &mut self,
+        tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) -> bool {
+        self.dirty.remove(DirtyFlags::SUBPANEL_LAYOUT);
+        let tier = BreakpointTier::from_width(self.body_width);
+        let outcomes_visible = self.is_outcomes_visible(&tab.config, tier);
+        if !outcomes_visible && self.detail_modal_requested {
+            self.detail_modal_requested = false;
+        }
+        let detail_mkt = self.detail_market(&tab.config).cloned();
+        let translated_mkt = detail_mkt.as_ref().and_then(|m| {
+            if tab.config.ai_translate_enabled {
+                let key = format_smolstr!("mkt:{}", m.market.market_id);
+                self.translations
+                    .get(ctx.host.language.current(), key.as_str())
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        });
+        let next_detail_layout = resolve_detail_host_mode(
+            outcomes_visible,
+            detail_mkt.is_some(),
+            self.detail_modal_requested,
+            self.subpanel_body_w,
+            self.subpanel_body_h,
+            self.detail_inline_prefs,
+        );
+        let can_toggle_detail_dock =
+            can_toggle_detail_inline_dock(self.subpanel_body_w, self.subpanel_body_h);
+        let prev_mode = self.detail_host_mode;
+        if prev_mode == DetailHostMode::Modal
+            && matches!(
+                next_detail_layout.mode,
+                DetailHostMode::DockRight | DetailHostMode::DockBottom
+            )
+        {
+            self.detail_modal_requested = false;
+        }
+        self.detail_host_mode = next_detail_layout.mode;
+
+        if prev_mode != next_detail_layout.mode {
+            if next_detail_layout.mode == DetailHostMode::Hidden {
+                self.detail_chart.hover_local = None;
+                self.detail_chart.last_hover_snapped_ts = None;
+                self.detail_chart.hover_active = false;
+                self.dirty
+                    .insert(DirtyFlags::OUTCOMES | DirtyFlags::STREAMS | DirtyFlags::POPOVER_SYNC);
+            } else if prev_mode == DetailHostMode::Hidden
+                || prev_mode == DetailHostMode::Modal
+                || next_detail_layout.mode == DetailHostMode::Modal
+            {
+                self.dirty.insert(
+                    DirtyFlags::DETAIL_BASE_CHART
+                        | DirtyFlags::DETAIL_LEGEND
+                        | DirtyFlags::BOOK
+                        | DirtyFlags::DEPTH
+                        | DirtyFlags::TRADES
+                        | DirtyFlags::OUTCOMES
+                        | DirtyFlags::STREAMS
+                        | DirtyFlags::POPOVER_SYNC,
+                );
+            }
+        }
+
+        let target_prim = match tier {
+            BreakpointTier::Narrow => self
+                .narrow_tab
+                .to_primary()
+                .unwrap_or(tab.config.primary_tab),
+            BreakpointTier::Medium | BreakpointTier::Wide => tab.config.primary_tab,
+        };
+        let inspector_visible = match tier {
+            BreakpointTier::Narrow => self.narrow_tab != NarrowTab::Trend,
+            BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_open,
+        };
+        let mut layout_changed = prev_mode != next_detail_layout.mode;
+        if let Some(sub) = &mut self.subpanel {
+            layout_changed |= sub.sync_layout(
+                ctx.ui.window,
+                &ctx.ui.theme,
+                &ctx.host.language,
+                tier,
+                &tab.config,
+                self.narrow_tab,
+            );
+            if inspector_visible {
+                sub.ensure_primary_mounted(&mut ctx.ui, &ctx.host.language, target_prim);
+            }
+            layout_changed |= sub.sync_detail_host(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &tab.config,
+                next_detail_layout,
+                can_toggle_detail_dock,
+                detail_mkt.as_ref(),
+                translated_mkt.as_deref(),
+            );
+        }
+        layout_changed && ctx.ui.window.is_layout_dirty()
+    }
+
+    fn flush_main_chart_dirty(
+        &mut self,
+        config: &PredictionMarketTabConfig,
+        ctx: &mut WidgetContext<'_>,
+        utc_offset: time::UtcOffset,
+    ) {
+        if self.dirty.contains(DirtyFlags::MAIN_BASE_CHART) {
+            let sync_legend = self.dirty.contains(DirtyFlags::MAIN_LEGEND);
+            self.dirty.remove(DirtyFlags::MAIN_BASE_CHART);
+            self.dirty.remove(DirtyFlags::MAIN_LEGEND);
+            self.sync_base_chart(ChartSurfaceId::Main, config, ctx, utc_offset, sync_legend);
+        } else if self.dirty.contains(DirtyFlags::MAIN_LEGEND) {
+            self.dirty.remove(DirtyFlags::MAIN_LEGEND);
+            self.sync_legend_only(ChartSurfaceId::Main, config, ctx);
+        }
+        self.flush_chart_hover_dirty(ChartSurfaceId::Main, config, ctx, utc_offset);
+    }
+
     fn flush_dirty(
         &mut self,
         tab: &mut InstrumentTabSlot<PredictionMarketTabConfig, PredictionMarketWarm>,
         ctx: &mut WidgetContext<'_>,
+        allow_defer: bool,
     ) {
+        if !tab.has_content {
+            let theme = ctx.ui.theme.clone();
+            self.suspend_all_inner_loading(ctx.ui.window, &theme);
+            self.pending_post_layout_sync = false;
+            self.dirty = DirtyFlags::NONE;
+            return;
+        }
         if self.dirty.is_empty() {
             return;
         }
@@ -2828,6 +3517,8 @@ impl PredictionMarketBody {
         if self.dirty.contains(DirtyFlags::TOOLBAR) {
             self.dirty.remove(DirtyFlags::TOOLBAR);
             let has_selection = Self::resolve_target_event(tab).is_some();
+            let scanner_refreshing =
+                self.scanner_manual_refreshing && self.scanner.visible_len() > 0;
             self.chrome.sync_toolbar(
                 &mut ctx.ui,
                 &ctx.host.language,
@@ -2838,6 +3529,7 @@ impl PredictionMarketBody {
                 self.event_detail.as_ref(),
                 self.cached_dist.is_some(),
                 self.translating,
+                scanner_refreshing,
             );
         }
 
@@ -2866,100 +3558,10 @@ impl PredictionMarketBody {
         }
 
         if self.dirty.contains(DirtyFlags::SUBPANEL_LAYOUT) {
-            self.dirty.remove(DirtyFlags::SUBPANEL_LAYOUT);
-            let outcomes_visible = self.is_outcomes_visible(&tab.config, tier);
-            if !outcomes_visible && self.detail_modal_requested {
-                self.detail_modal_requested = false;
-            }
-            let detail_mkt = self.detail_market(&tab.config).cloned();
-            let translated_mkt = detail_mkt.as_ref().and_then(|m| {
-                if tab.config.ai_translate_enabled {
-                    let key = format_smolstr!("mkt:{}", m.market.market_id);
-                    self.translations
-                        .get(ctx.host.language.current(), key.as_str())
-                        .map(str::to_owned)
-                } else {
-                    None
-                }
-            });
-            let next_detail_layout = resolve_detail_host_mode(
-                outcomes_visible,
-                detail_mkt.is_some(),
-                self.detail_modal_requested,
-                self.subpanel_body_w,
-                self.subpanel_body_h,
-                self.detail_inline_prefs,
-            );
-            let can_toggle_detail_dock =
-                can_toggle_detail_inline_dock(self.subpanel_body_w, self.subpanel_body_h);
-            let prev_mode = self.detail_host_mode;
-            if prev_mode == DetailHostMode::Modal
-                && matches!(
-                    next_detail_layout.mode,
-                    DetailHostMode::DockRight | DetailHostMode::DockBottom
-                )
-            {
-                self.detail_modal_requested = false;
-            }
-            self.detail_host_mode = next_detail_layout.mode;
-
-            if prev_mode != next_detail_layout.mode {
-                if next_detail_layout.mode == DetailHostMode::Hidden {
-                    self.detail_chart.hover_local = None;
-                    self.detail_chart.last_hover_snapped_ts = None;
-                    self.detail_chart.hover_active = false;
-                    self.dirty.insert(
-                        DirtyFlags::OUTCOMES | DirtyFlags::STREAMS | DirtyFlags::POPOVER_SYNC,
-                    );
-                } else if prev_mode == DetailHostMode::Hidden
-                    || prev_mode == DetailHostMode::Modal
-                    || next_detail_layout.mode == DetailHostMode::Modal
-                {
-                    self.dirty.insert(
-                        DirtyFlags::DETAIL_BASE_CHART
-                            | DirtyFlags::DETAIL_LEGEND
-                            | DirtyFlags::BOOK
-                            | DirtyFlags::DEPTH
-                            | DirtyFlags::TRADES
-                            | DirtyFlags::OUTCOMES
-                            | DirtyFlags::STREAMS
-                            | DirtyFlags::POPOVER_SYNC,
-                    );
-                }
-            }
-
-            let target_prim = match tier {
-                BreakpointTier::Narrow => self
-                    .narrow_tab
-                    .to_primary()
-                    .unwrap_or(tab.config.primary_tab),
-                BreakpointTier::Medium | BreakpointTier::Wide => tab.config.primary_tab,
-            };
-            let inspector_visible = match tier {
-                BreakpointTier::Narrow => self.narrow_tab != NarrowTab::Trend,
-                BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_open,
-            };
-            if let Some(sub) = &mut self.subpanel {
-                sub.sync_layout(
-                    ctx.ui.window,
-                    &ctx.ui.theme,
-                    &ctx.host.language,
-                    tier,
-                    &tab.config,
-                    self.narrow_tab,
-                );
-                if inspector_visible {
-                    sub.ensure_primary_mounted(&mut ctx.ui, &ctx.host.language, target_prim);
-                }
-                sub.sync_detail_host(
-                    &mut ctx.ui,
-                    &ctx.host.language,
-                    &tab.config,
-                    next_detail_layout,
-                    can_toggle_detail_dock,
-                    detail_mkt.as_ref(),
-                    translated_mkt.as_deref(),
-                );
+            let layout_mutated = self.flush_subpanel_layout_only(tab, ctx);
+            if allow_defer && layout_mutated {
+                self.pending_post_layout_sync = true;
+                ctx.ui.window.request_post_layout_sync();
             }
         }
 
@@ -2970,6 +3572,11 @@ impl PredictionMarketBody {
 
         if self.dirty.contains(DirtyFlags::SUMMARY) {
             self.dirty.remove(DirtyFlags::SUMMARY);
+            let compact_h =
+                self.body_height.is_finite() && self.body_height > 0.0 && self.body_height < 260.0;
+            if let Some(ch) = &mut self.chart {
+                ch.set_compact_legend(ctx.ui.window, &ctx.ui.theme, compact_h);
+            }
             let summary = self.build_summary_data(&tab.config, &ctx.host.language, now_ms);
             self.chrome.sync_summary_and_banner(
                 &mut ctx.ui,
@@ -2981,29 +3588,32 @@ impl PredictionMarketBody {
             );
         }
 
-        if self.dirty.contains(DirtyFlags::MAIN_BASE_CHART) {
-            let sync_legend = self.dirty.contains(DirtyFlags::MAIN_LEGEND);
-            self.dirty.remove(DirtyFlags::MAIN_BASE_CHART);
-            self.dirty.remove(DirtyFlags::MAIN_LEGEND);
-            self.sync_base_chart(
-                ChartSurfaceId::Main,
-                &tab.config,
-                ctx,
-                utc_offset,
-                sync_legend,
-            );
-        } else if self.dirty.contains(DirtyFlags::MAIN_LEGEND) {
-            self.dirty.remove(DirtyFlags::MAIN_LEGEND);
-            self.sync_legend_only(ChartSurfaceId::Main, &tab.config, ctx);
+        let defer_geom = allow_defer && self.pending_post_layout_sync;
+        let main_chart_visible =
+            tier != BreakpointTier::Narrow || self.narrow_tab == NarrowTab::Trend;
+        if !main_chart_visible {
+            if let Some(ch) = &mut self.chart {
+                ch.suspend_loading(ctx.ui.window);
+            }
+        } else if !defer_geom {
+            self.flush_main_chart_dirty(&tab.config, ctx, utc_offset);
+        } else if !self.dirty.contains(DirtyFlags::MAIN_BASE_CHART) {
+            if self.dirty.contains(DirtyFlags::MAIN_LEGEND) {
+                self.dirty.remove(DirtyFlags::MAIN_LEGEND);
+                self.sync_legend_only(ChartSurfaceId::Main, &tab.config, ctx);
+            }
+            self.flush_chart_hover_dirty(ChartSurfaceId::Main, &tab.config, ctx, utc_offset);
         }
-
-        self.flush_chart_hover_dirty(ChartSurfaceId::Main, &tab.config, ctx, utc_offset);
 
         let inspector_visible = match tier {
             BreakpointTier::Narrow => self.narrow_tab != NarrowTab::Trend,
             BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_open,
         };
-        if inspector_visible {
+        if !inspector_visible {
+            if let Some(sub) = &mut self.subpanel {
+                sub.suspend_all_loading(ctx.ui.window);
+            }
+        } else {
             let active_prim = match tier {
                 BreakpointTier::Narrow => self
                     .narrow_tab
@@ -3016,7 +3626,12 @@ impl PredictionMarketBody {
             }
             match active_prim {
                 PrimarySubpanelTab::Outcomes => {
-                    if self.dirty.contains(DirtyFlags::OUTCOMES) {
+                    if let Some(sub) = &mut self.subpanel
+                        && let Some(rv) = sub.rules_mut()
+                    {
+                        rv.suspend_loading(ctx.ui.window);
+                    }
+                    if !defer_geom && self.dirty.contains(DirtyFlags::OUTCOMES) {
                         self.dirty.remove(DirtyFlags::OUTCOMES);
                         let selected_mid = (self.detail_host_mode != DetailHostMode::Hidden)
                             .then_some(tab.config.detail_market_id.as_deref())
@@ -3024,6 +3639,30 @@ impl PredictionMarketBody {
                         if let Some(sub) = &mut self.subpanel
                             && let Some(ov) = sub.outcomes_mut()
                         {
+                            if self.event_detail.is_none() {
+                                let defensive_ov = if self.event_detail_loading {
+                                    OutcomesOverlayState::Loading
+                                } else if let Some(err) = &self.event_detail_error {
+                                    OutcomesOverlayState::Error(err.clone())
+                                } else {
+                                    OutcomesOverlayState::Empty
+                                };
+                                ov.set_overlay_state(&mut ctx.ui, &ctx.host.language, defensive_ov);
+                            } else if !self.event_detail_loading
+                                && matches!(
+                                    ov.overlay_state(),
+                                    Some(
+                                        OutcomesOverlayState::Loading
+                                            | OutcomesOverlayState::Error(_)
+                                    )
+                                )
+                            {
+                                ov.set_overlay_state(
+                                    &mut ctx.ui,
+                                    &ctx.host.language,
+                                    OutcomesOverlayState::None,
+                                );
+                            }
                             ov.sync(
                                 &mut ctx.ui,
                                 &ctx.host.language,
@@ -3037,112 +3676,125 @@ impl PredictionMarketBody {
                         }
                     }
 
-                    if self.detail_host_mode != DetailHostMode::Hidden {
-                        match tab.config.detail_tab {
-                            DetailTab::YesNoChart => {
-                                if self.dirty.contains(DirtyFlags::DETAIL_BASE_CHART) {
-                                    let sync_legend =
-                                        self.dirty.contains(DirtyFlags::DETAIL_LEGEND);
-                                    self.dirty.remove(DirtyFlags::DETAIL_BASE_CHART);
-                                    self.dirty.remove(DirtyFlags::DETAIL_LEGEND);
-                                    self.sync_base_chart(
+                    if self.detail_host_mode == DetailHostMode::Hidden {
+                        if let Some(sub) = &mut self.subpanel {
+                            sub.suspend_detail_loading(ctx.ui.window);
+                        }
+                    } else {
+                        if let Some(sub) = &mut self.subpanel {
+                            sub.suspend_inactive_detail_tab_loading(
+                                ctx.ui.window,
+                                tab.config.detail_tab,
+                            );
+                        }
+                        if !defer_geom {
+                            match tab.config.detail_tab {
+                                DetailTab::YesNoChart => {
+                                    if self.dirty.contains(DirtyFlags::DETAIL_BASE_CHART) {
+                                        let sync_legend =
+                                            self.dirty.contains(DirtyFlags::DETAIL_LEGEND);
+                                        self.dirty.remove(DirtyFlags::DETAIL_BASE_CHART);
+                                        self.dirty.remove(DirtyFlags::DETAIL_LEGEND);
+                                        self.sync_base_chart(
+                                            ChartSurfaceId::Detail,
+                                            &tab.config,
+                                            ctx,
+                                            utc_offset,
+                                            sync_legend,
+                                        );
+                                    } else if self.dirty.contains(DirtyFlags::DETAIL_LEGEND) {
+                                        self.dirty.remove(DirtyFlags::DETAIL_LEGEND);
+                                        self.sync_legend_only(
+                                            ChartSurfaceId::Detail,
+                                            &tab.config,
+                                            ctx,
+                                        );
+                                    }
+                                    self.flush_chart_hover_dirty(
                                         ChartSurfaceId::Detail,
                                         &tab.config,
                                         ctx,
                                         utc_offset,
-                                        sync_legend,
                                     );
-                                } else if self.dirty.contains(DirtyFlags::DETAIL_LEGEND) {
-                                    self.dirty.remove(DirtyFlags::DETAIL_LEGEND);
-                                    self.sync_legend_only(ChartSurfaceId::Detail, &tab.config, ctx);
                                 }
-                                self.flush_chart_hover_dirty(
-                                    ChartSurfaceId::Detail,
-                                    &tab.config,
-                                    ctx,
-                                    utc_offset,
-                                );
-                            }
-                            DetailTab::Book => {
-                                if self.dirty.contains(DirtyFlags::BOOK) {
-                                    self.dirty.remove(DirtyFlags::BOOK);
-                                    let needed = self.active_book_window_rows(ctx.ui.window);
-                                    if needed > self.last_book_window_rows && !self.book.is_empty()
-                                    {
-                                        self.last_book_window_rows = needed;
-                                        let fallback = self.stream_leg_fallback_prob(&tab.config);
-                                        self.book.group_into(
-                                            tab.config.book_grouping_mult,
-                                            needed,
-                                            fallback,
-                                            &mut self.book_snapshot,
-                                        );
-                                    }
-                                    let effective_overlay = match &self.book_overlay {
-                                        BookOverlayState::NoOrderBook => {
-                                            BookOverlayState::NoOrderBook
+                                DetailTab::Book => {
+                                    if self.dirty.contains(DirtyFlags::BOOK) {
+                                        self.dirty.remove(DirtyFlags::BOOK);
+                                        let needed = self.active_book_window_rows(ctx.ui.window);
+                                        if needed > self.last_book_window_rows
+                                            && !self.book.is_empty()
+                                        {
+                                            self.last_book_window_rows = needed;
+                                            let fallback =
+                                                self.stream_leg_fallback_prob(&tab.config);
+                                            self.book.group_into(
+                                                tab.config.book_grouping_mult,
+                                                needed,
+                                                fallback,
+                                                &mut self.book_snapshot,
+                                            );
                                         }
-                                        BookOverlayState::Error(e) => {
-                                            BookOverlayState::Error(e.clone())
+                                        let effective_overlay = self.effective_book_overlay();
+                                        if let Some(sub) = &mut self.subpanel
+                                            && let Some(bv) = sub.book_mut()
+                                        {
+                                            bv.set_overlay_state(
+                                                &mut ctx.ui,
+                                                &ctx.host.language,
+                                                effective_overlay,
+                                            );
+                                            bv.sync(
+                                                &mut ctx.ui,
+                                                &ctx.host.language,
+                                                &self.book_snapshot,
+                                                &tab.config,
+                                            );
                                         }
-                                        BookOverlayState::Loading => BookOverlayState::Loading,
-                                        BookOverlayState::Ready => {
-                                            if !self.book_snapshot.is_empty {
-                                                BookOverlayState::Ready
-                                            } else if self.book_loading {
-                                                BookOverlayState::Loading
-                                            } else {
-                                                BookOverlayState::NoOrderBook
-                                            }
-                                        }
-                                    };
-                                    if let Some(sub) = &mut self.subpanel
-                                        && let Some(bv) = sub.book_mut()
-                                    {
-                                        bv.set_overlay_state(
-                                            &mut ctx.ui,
-                                            &ctx.host.language,
-                                            effective_overlay,
-                                        );
-                                        bv.sync(
-                                            &mut ctx.ui,
-                                            &ctx.host.language,
-                                            &self.book_snapshot,
-                                            &tab.config,
-                                        );
                                     }
                                 }
-                            }
-                            DetailTab::Depth => {
-                                if self.dirty.contains(DirtyFlags::DEPTH) {
-                                    self.dirty.remove(DirtyFlags::DEPTH);
-                                    if let Some(sub) = &mut self.subpanel
-                                        && let Some(dv) = sub.depth_mut()
-                                    {
-                                        dv.sync(
-                                            ctx.ui.window,
-                                            &ctx.ui.theme,
-                                            &self.book_snapshot,
-                                            tab.config.odds_unit,
-                                            &mut self.scene_scratch,
-                                        );
+                                DetailTab::Depth => {
+                                    if self.dirty.contains(DirtyFlags::DEPTH) {
+                                        self.dirty.remove(DirtyFlags::DEPTH);
+                                        let effective_overlay = self.effective_book_overlay();
+                                        if let Some(sub) = &mut self.subpanel
+                                            && let Some(dv) = sub.depth_mut()
+                                        {
+                                            dv.set_overlay_state(
+                                                &mut ctx.ui,
+                                                &ctx.host.language,
+                                                effective_overlay,
+                                            );
+                                            dv.sync(
+                                                ctx.ui.window,
+                                                &ctx.ui.theme,
+                                                &self.book_snapshot,
+                                                tab.config.odds_unit,
+                                                &mut self.scene_scratch,
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            DetailTab::Trades => {
-                                if self.dirty.contains(DirtyFlags::TRADES) {
-                                    self.dirty.remove(DirtyFlags::TRADES);
-                                    if let Some(sub) = &mut self.subpanel
-                                        && let Some(tv) = sub.trades_mut()
-                                    {
-                                        tv.sync_controls(ctx.ui.window, &ctx.ui.theme, &tab.config);
-                                        tv.sync(
-                                            &mut ctx.ui,
-                                            &ctx.host.language,
-                                            &self.trades,
-                                            &tab.config,
-                                            utc_offset,
-                                        );
+                                DetailTab::Trades => {
+                                    if self.dirty.contains(DirtyFlags::TRADES) {
+                                        self.dirty.remove(DirtyFlags::TRADES);
+                                        if let Some(sub) = &mut self.subpanel
+                                            && let Some(tv) = sub.trades_mut()
+                                        {
+                                            tv.sync_controls(
+                                                ctx.ui.window,
+                                                &ctx.ui.theme,
+                                                &tab.config,
+                                            );
+                                            tv.sync(
+                                                &mut ctx.ui,
+                                                &ctx.host.language,
+                                                &self.trades,
+                                                &tab.config,
+                                                utc_offset,
+                                                self.trades_loading,
+                                                self.trades_error.as_deref(),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -3150,6 +3802,12 @@ impl PredictionMarketBody {
                     }
                 }
                 PrimarySubpanelTab::Rules => {
+                    if let Some(sub) = &mut self.subpanel {
+                        if let Some(ov) = sub.outcomes_mut() {
+                            ov.suspend_loading(ctx.ui.window);
+                        }
+                        sub.suspend_detail_loading(ctx.ui.window);
+                    }
                     if self.dirty.contains(DirtyFlags::RULES) {
                         self.dirty.remove(DirtyFlags::RULES);
                         let rules_mkt = detail_market_of(self.event_detail.as_ref(), &tab.config)
@@ -3162,6 +3820,27 @@ impl PredictionMarketBody {
                         if let Some(sub) = &mut self.subpanel
                             && let Some(rv) = sub.rules_mut()
                         {
+                            if self.event_detail.is_none() {
+                                let defensive_ov = if self.event_detail_loading {
+                                    RulesOverlayState::Loading
+                                } else if let Some(err) = &self.event_detail_error {
+                                    RulesOverlayState::Error(err.clone())
+                                } else {
+                                    RulesOverlayState::Empty
+                                };
+                                rv.set_overlay_state(&mut ctx.ui, &ctx.host.language, defensive_ov);
+                            } else if !self.event_detail_loading
+                                && matches!(
+                                    rv.overlay_state(),
+                                    Some(RulesOverlayState::Loading | RulesOverlayState::Error(_))
+                                )
+                            {
+                                rv.set_overlay_state(
+                                    &mut ctx.ui,
+                                    &ctx.host.language,
+                                    RulesOverlayState::Content,
+                                );
+                            }
                             rv.sync(
                                 &mut ctx.ui,
                                 &ctx.host.language,
@@ -3292,12 +3971,78 @@ impl PredictionMarketBody {
         else {
             return;
         };
+
+        let is_dist =
+            surface == ChartSurfaceId::Main && config.chart_mode == ChartMode::Distribution;
+        let awaiting_detail_legs = surface == ChartSurfaceId::Detail
+            && self.detail_chart.series_loading
+            && self.detail_chart.loading_range == Some(config.range)
+            && !self
+                .series
+                .missing_legs(self.series.detail_visible_legs(), config.range)
+                .is_empty();
+
+        let pre_overlay = if is_dist {
+            if self.event_detail_loading {
+                Some(ChartOverlayState::Loading)
+            } else if let Some(err) = &self.event_detail_error
+                && self.cached_dist.is_none()
+            {
+                Some(ChartOverlayState::Error(err.clone()))
+            } else {
+                None
+            }
+        } else if awaiting_detail_legs {
+            Some(ChartOverlayState::Loading)
+        } else {
+            let st = self.chart_state(surface);
+            let has_any_visible_points = self.legs_for_surface(surface).iter().any(|leg| {
+                !st.hidden_legs.contains(leg)
+                    && self
+                        .series
+                        .get(leg, config.range)
+                        .is_some_and(|b| !b.is_empty() || !b.candles_f32.is_empty())
+            });
+            if !has_any_visible_points {
+                if st.series_loading
+                    && (st.loading_range.is_none() || st.loading_range == Some(config.range))
+                {
+                    Some(ChartOverlayState::Loading)
+                } else {
+                    st.series_error.clone().map(ChartOverlayState::Error)
+                }
+            } else {
+                None
+            }
+        };
+
         if !(pw.is_finite() && pw > 1.0 && ph.is_finite() && ph > 1.0) {
+            if let Some(ov) = pre_overlay
+                && let Some(chart) = self.chart_surface_mut(surface)
+            {
+                chart.set_overlay_state(&mut ctx.ui, &ctx.host.language, ov);
+            }
             if sync_legend {
                 self.sync_legend_only(surface, config, ctx);
             }
             return;
         }
+
+        if awaiting_detail_legs {
+            if sync_legend {
+                self.sync_legend_only(surface, config, ctx);
+            }
+            if let Some(chart) = self.chart_surface_mut(surface) {
+                chart.set_overlay_state(
+                    &mut ctx.ui,
+                    &ctx.host.language,
+                    ChartOverlayState::Loading,
+                );
+            }
+            self.detail_chart.cached_base_scene = None;
+            return;
+        }
+
         match surface {
             ChartSurfaceId::Main => record_base_chart_build(),
             ChartSurfaceId::Detail => record_detail_base_chart_build(),
@@ -3312,7 +4057,7 @@ impl PredictionMarketBody {
             self.sync_legend_only(surface, config, ctx);
         }
 
-        if surface == ChartSurfaceId::Main && config.chart_mode == ChartMode::Distribution {
+        if is_dist {
             let (ready_w, ready_h) = self.chart.as_ref().map_or((pw, ph), |c| {
                 c.effective_ready_plot_size(ctx.ui.window, &ctx.ui.theme, true)
             });
@@ -3329,12 +4074,18 @@ impl PredictionMarketBody {
                 &ctx.ui.theme,
                 &mut self.scene_scratch,
             );
-            let ov = if dist_scene.is_empty {
+            let ov = if self.event_detail_loading {
+                ChartOverlayState::Loading
+            } else if let Some(err) = &self.event_detail_error
+                && self.cached_dist.is_none()
+            {
+                ChartOverlayState::Error(err.clone())
+            } else if dist_scene.is_empty {
                 ChartOverlayState::Empty(ctx.text("widget.prediction_market.chart.dist_empty"))
             } else {
                 ChartOverlayState::None
             };
-            let (sync_w, sync_h) = if dist_scene.is_empty {
+            let (sync_w, sync_h) = if !matches!(ov, ChartOverlayState::None) {
                 (pw, ph)
             } else {
                 (build_w, build_h)
@@ -3749,11 +4500,15 @@ impl PredictionMarketBody {
     }
 
     fn reset_detail_book_trades(&mut self) {
+        self.service.stop_book_subscription();
+        self.service.stop_trades_subscription();
         self.book.clear();
         self.book_snapshot = GroupedBookSnapshot::default();
         self.trades.clear();
-        self.book_overlay = BookOverlayState::Ready;
+        self.book_overlay = BookOverlayState::Loading;
         self.book_loading = false;
+        self.trades_loading = false;
+        self.trades_error = None;
         self.last_book_window_rows = DEFAULT_BOOK_WINDOW_ROWS;
         self.projected_book_price = None;
     }
@@ -4172,6 +4927,14 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             tab.selection = tab.config.event.as_ref().map(selection_from_event_ref);
         }
 
+        self.pending_post_layout_sync = false;
+        self.post_layout_pass = 0;
+        self.event_detail_loading = false;
+        self.event_detail_error = None;
+        self.scanner_manual_refreshing = false;
+        self.trades_loading = false;
+        self.trades_error = None;
+        self.cancel_translation_state();
         self.detail_modal_requested = false;
         self.detail_host_mode = DetailHostMode::Hidden;
         if let Some(sub) = &mut self.subpanel {
@@ -4183,7 +4946,6 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         self.detail_chart.reset_all();
         self.projected_book_price = None;
         self.book.clear();
-        self.book_overlay = BookOverlayState::Ready;
         self.book_loading = false;
         self.last_book_window_rows = DEFAULT_BOOK_WINDOW_ROWS;
 
@@ -4206,6 +4968,11 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             self.book_snapshot = GroupedBookSnapshot::default();
             self.trades.clear();
         }
+        self.book_overlay = if self.book_snapshot.is_empty {
+            BookOverlayState::Loading
+        } else {
+            BookOverlayState::Ready
+        };
 
         if let Some(detail) = &self.event_detail {
             let _ = self
@@ -4243,11 +5010,15 @@ impl InstrumentTabBehavior for PredictionMarketBody {
                 tab.status = WidgetStatusState::Ready;
                 tab.has_content = true;
                 if let Some(src) = ctx.host.service::<dyn MarketDataSource>() {
-                    let _ = self.service.fetch_scanner_venues(
+                    let launched = self.service.fetch_scanner_venues(
                         &src,
                         &ctx.host.venue_states,
                         &tab.config.scanner,
                     );
+                    self.mark_scanner_venues_loading(launched, false);
+                }
+                if !self.scanner.entries().is_empty() {
+                    self.trigger_translation_if_enabled(&mut tab.config, ctx, false);
                 }
             }
             WidgetMode::Monitor => {
@@ -4256,7 +5027,7 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             }
         }
         self.dirty = DirtyFlags::ALL;
-        self.flush_dirty(tab, ctx);
+        self.flush_dirty(tab, ctx, true);
     }
 
     fn deactivate_tab(
@@ -4265,9 +5036,20 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         ctx: &mut WidgetContext<'_>,
     ) {
         self.chrome.close_popovers(ctx.ui.window);
+        let theme = ctx.ui.theme.clone();
+        self.suspend_all_inner_loading(ctx.ui.window, &theme);
+        self.pending_post_layout_sync = false;
+        self.post_layout_pass = 0;
+        self.scanner_manual_refreshing = false;
+        self.event_detail_loading = false;
+        self.event_detail_error = None;
+        self.trades_loading = false;
+        self.trades_error = None;
+        self.cancel_translation_state();
         self.detail_modal_requested = false;
         self.detail_host_mode = DetailHostMode::Hidden;
         if let Some(sub) = &mut self.subpanel {
+            sub.cancel_active_drags(ctx.ui.window);
             sub.close_detail_modal(ctx.ui.window);
         }
         self.clear_hover_state(ChartSurfaceId::Main, ctx);
@@ -4298,17 +5080,22 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
+        self.post_layout_pass = 0;
+        if !ctx.ui.window.is_layout_dirty() {
+            self.pending_post_layout_sync = false;
+        }
         let venue_gen = ctx.host.venue_tracker_generation();
         if venue_gen != self.seen_venue_gen {
             self.seen_venue_gen = venue_gen;
             match active_tab.config.mode {
                 WidgetMode::Scanner => {
                     if let Some(src) = ctx.host.service::<dyn MarketDataSource>() {
-                        let _ = self.service.fetch_scanner_venues(
+                        let launched = self.service.fetch_scanner_venues(
                             &src,
                             &ctx.host.venue_states,
                             &active_tab.config.scanner,
                         );
+                        self.mark_scanner_venues_loading(launched, false);
                     }
                     self.dirty.insert(DirtyFlags::SCANNER);
                 }
@@ -4322,12 +5109,13 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         if active_tab.config.mode == WidgetMode::Scanner
             && let Some(src) = ctx.host.service::<dyn MarketDataSource>()
         {
-            let _ = self.service.poll_scanner_auto_refresh(
+            let launched = self.service.poll_scanner_auto_refresh(
                 ctx.is_visible(),
                 &src,
                 &ctx.host.venue_states,
                 &active_tab.config.scanner,
             );
+            self.mark_scanner_venues_loading(launched, false);
         }
 
         self.drain_service_events(active_tab, ctx);
@@ -4357,7 +5145,52 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         }
 
         self.check_layout_rects(active_tab, ctx);
-        self.flush_dirty(active_tab, ctx);
+        self.flush_dirty(active_tab, ctx, true);
+    }
+
+    fn post_layout_active(
+        &mut self,
+        active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        if !self.pending_post_layout_sync {
+            return;
+        }
+        self.pending_post_layout_sync = false;
+        let pass = self.post_layout_pass;
+        self.post_layout_pass = self.post_layout_pass.saturating_add(1);
+
+        let _ = self.drain_post_layout_geometry_actions(active_tab, ctx);
+
+        if active_tab.config.mode == WidgetMode::Monitor
+            && active_tab.has_content
+            && pass == 0
+            && self.dirty.contains(DirtyFlags::SUBPANEL_LAYOUT)
+        {
+            let layout_mutated = self.flush_subpanel_layout_only(active_tab, ctx);
+            if layout_mutated {
+                self.pending_post_layout_sync = true;
+                ctx.ui.window.request_post_layout_sync();
+                let tier = BreakpointTier::from_width(self.body_width);
+                let main_visible =
+                    tier != BreakpointTier::Narrow || self.narrow_tab == NarrowTab::Trend;
+                if main_visible {
+                    if self
+                        .chart
+                        .as_ref()
+                        .is_some_and(|c| c.rect_changed(ctx.ui.window))
+                    {
+                        self.dirty.insert(DirtyFlags::MAIN_BASE_CHART);
+                    }
+                    let utc_offset = ctx.host.current_time_zone(ctx.reactive);
+                    self.flush_main_chart_dirty(&active_tab.config, ctx, utc_offset);
+                }
+                return;
+            }
+        }
+
+        self.check_layout_rects(active_tab, ctx);
+        self.flush_dirty(active_tab, ctx, false);
     }
 
     fn take_tabs_dirty(&mut self) -> bool {
@@ -4374,11 +5207,12 @@ impl InstrumentTabBehavior for PredictionMarketBody {
         match active_tab.config.mode {
             WidgetMode::Scanner => {
                 if let Some(src) = ctx.host.service::<dyn MarketDataSource>() {
-                    let _ = self.service.fetch_scanner_venues(
+                    let launched = self.service.fetch_scanner_venues(
                         &src,
                         &ctx.host.venue_states,
                         &active_tab.config.scanner,
                     );
+                    self.mark_scanner_venues_loading(launched, true);
                 }
                 self.dirty.insert(DirtyFlags::SCANNER);
             }
@@ -4387,7 +5221,7 @@ impl InstrumentTabBehavior for PredictionMarketBody {
             }
         }
         self.check_layout_rects(active_tab, ctx);
-        self.flush_dirty(active_tab, ctx);
+        self.flush_dirty(active_tab, ctx, true);
     }
 
     fn on_theme_or_locale(
@@ -4415,10 +5249,10 @@ impl InstrumentTabBehavior for PredictionMarketBody {
                 self.narrow_tab,
             );
         }
-        self.trigger_translation_if_enabled(&active_tab.config, ctx);
+        self.trigger_translation_if_enabled(&mut active_tab.config, ctx, false);
         self.dirty = DirtyFlags::ALL;
         self.check_layout_rects(active_tab, ctx);
-        self.flush_dirty(active_tab, ctx);
+        self.flush_dirty(active_tab, ctx, true);
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -4527,10 +5361,40 @@ fn fallback_venue_url(ev: &PredictionEventRef) -> Option<SmolStr> {
     }
 }
 
+fn is_post_layout_geom_action(action: &ViewAction) -> bool {
+    matches!(
+        action,
+        ViewAction::SubpanelBodyResized(..)
+            | ViewAction::PlotResized(..)
+            | ViewAction::DepthPlotResized
+            | ViewAction::OutcomesListResized
+            | ViewAction::BookListResized
+            | ViewAction::TradesListResized
+            | ViewAction::ScannerListResized
+    )
+}
+
+fn failure_kind_from_status(status: LocalTranslationStatus) -> Option<TranslationFailureKind> {
+    match status {
+        LocalTranslationStatus::Unavailable => Some(TranslationFailureKind::Unavailable),
+        LocalTranslationStatus::ModelUnset => Some(TranslationFailureKind::ModelUnset),
+        LocalTranslationStatus::ModelFileMissing => Some(TranslationFailureKind::ModelFileMissing),
+        LocalTranslationStatus::Failed => Some(TranslationFailureKind::Failed(
+            SmolStr::new_static("model load failed"),
+        )),
+        LocalTranslationStatus::Standby
+        | LocalTranslationStatus::Loading
+        | LocalTranslationStatus::Ready => None,
+    }
+}
+
 fn push_translation_failure_toast(ctx: &WidgetContext<'_>, failure: &TranslationFailureKind) {
     let key = match failure {
         TranslationFailureKind::Unavailable => "widget.prediction_market.ai.toast_unavailable",
         TranslationFailureKind::ModelUnset => "widget.prediction_market.ai.toast_model_unset",
+        TranslationFailureKind::ModelFileMissing => {
+            "widget.prediction_market.ai.toast_model_file_missing"
+        }
         TranslationFailureKind::Failed(_) => "widget.prediction_market.ai.toast_failed",
     };
     ctx.push_toast(ToastItem::new(ToastTone::Warning, ctx.text(key)));

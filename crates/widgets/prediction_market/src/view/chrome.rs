@@ -390,6 +390,7 @@ impl ChromeView {
         detail: Option<&PredictionEventDetail>,
         has_distribution: bool,
         translating: bool,
+        scanner_refreshing: bool,
     ) {
         self.ensure_mode_bar(ui, lang, config, config.mode);
         let theme = ui.theme.clone();
@@ -403,17 +404,26 @@ impl ChromeView {
         let mode_changed = self.last_mode != Some(config.mode);
         if mode_changed {
             self.last_mode = Some(config.mode);
-            if let Some(s) = &self.scanner {
+            if let Some(s) = &mut self.scanner {
                 let _ = ui.window.set_layout_style(
                     s.scanner_bar,
                     toolbar_mode_layout(config.mode == WidgetMode::Scanner),
                 );
+                if config.mode != WidgetMode::Scanner {
+                    s.scanner_refresh_btn.set_loading(ui.window, false, &theme);
+                    s.scanner_translate_btn
+                        .set_loading(ui.window, false, &theme);
+                }
             }
-            if let Some(m) = &self.monitor {
+            if let Some(m) = &mut self.monitor {
                 let _ = ui.window.set_layout_style(
                     m.monitor_bar,
                     toolbar_mode_layout(config.mode == WidgetMode::Monitor),
                 );
+                if config.mode != WidgetMode::Monitor {
+                    m.monitor_translate_btn
+                        .set_loading(ui.window, false, &theme);
+                }
                 let summary_h = if m.last_summary_compact {
                     theme.chrome.compact_row_height.0
                 } else {
@@ -536,6 +546,8 @@ impl ChromeView {
                 .set_active(window, config.scanner.ai_translate_enabled, &theme);
             s.scanner_translate_btn
                 .set_loading(window, translating, &theme);
+            s.scanner_refresh_btn
+                .set_loading(window, scanner_refreshing, &theme);
         } else {
             let show_scanner_lbl = w >= INLINE_LABEL_BREAKPOINT_PX;
             let groups = collect_groups(detail);
@@ -1603,6 +1615,16 @@ impl ChromeView {
             .is_some_and(|st| st.handle.id() == pid)
         {
             self.scanner_overflow_popover = None;
+        }
+    }
+
+    pub fn suspend_loading(&mut self, window: &mut Window, theme: &Theme) {
+        if let Some(s) = &mut self.scanner {
+            s.scanner_refresh_btn.set_loading(window, false, theme);
+            s.scanner_translate_btn.set_loading(window, false, theme);
+        }
+        if let Some(m) = &mut self.monitor {
+            m.monitor_translate_btn.set_loading(window, false, theme);
         }
     }
 

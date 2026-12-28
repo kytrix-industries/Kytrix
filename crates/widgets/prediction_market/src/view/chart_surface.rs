@@ -977,9 +977,11 @@ impl ChartSurface {
     }
 
     pub fn suspend_loading(&mut self, window: &mut Window) {
-        window.clear_children(self.overlay_slot);
-        self.rendered_overlay = None;
-        let _ = window.set_layout_style(self.overlay_slot, LayoutStyle::default().display_none());
+        if self.rendered_overlay.take().is_some() {
+            window.clear_children(self.overlay_slot);
+            let _ =
+                window.set_layout_style(self.overlay_slot, LayoutStyle::default().display_none());
+        }
     }
 
     pub fn set_overlay_state(
