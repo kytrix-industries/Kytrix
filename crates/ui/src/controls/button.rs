@@ -401,6 +401,7 @@ pub struct ButtonHandle {
     active: bool,
     disabled: bool,
     loading: bool,
+    allow_click_while_loading: bool,
     tabular: bool,
 }
 
@@ -684,7 +685,7 @@ impl ButtonHandle {
     }
 
     fn sync_visuals(&self, window: &mut Window, theme: &Theme) {
-        let is_blocked = self.disabled || self.loading;
+        let is_blocked = self.disabled || (self.loading && !self.allow_click_while_loading);
         self.blocked.set(is_blocked);
         let icon_sz = self.resolved_icon_px();
         let spinner_color = match self.style {
@@ -801,6 +802,7 @@ widget_struct! {
         active: bool = false,
         disabled: bool = false,
         loading: bool = false,
+        allow_click_while_loading: bool = false,
         full_width: bool = false,
         tabular: bool = false,
         tooltip: Option<SmolStr> = None,
@@ -818,6 +820,7 @@ widget_struct! {
         const active: bool;
         const disabled: bool;
         const loading: bool;
+        const allow_click_while_loading: bool;
         const full_width: bool;
         const tabular: bool;
         into_some tooltip: SmolStr;
@@ -866,7 +869,7 @@ impl Button {
         if self.inline_label_slot && !self.full_width {
             layout = layout.flex_shrink(0.0);
         }
-        let is_blocked = self.disabled || self.loading;
+        let is_blocked = self.disabled || (self.loading && !self.allow_click_while_loading);
         let blocked = Rc::new(Cell::new(is_blocked));
         let icon_sz = self.resolved_icon_px();
         let (node, fg, tint_colors_opt) = match self.style {
@@ -1028,6 +1031,7 @@ impl Button {
             active: self.active,
             disabled: self.disabled,
             loading: self.loading,
+            allow_click_while_loading: self.allow_click_while_loading,
             tabular: self.tabular,
         }
     }

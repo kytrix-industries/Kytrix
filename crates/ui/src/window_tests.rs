@@ -18,7 +18,7 @@ use crate::{
     chart::ChartContent,
     color::Color,
     controls::{
-        button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
+        button::{Button, ButtonStyle, ButtonTone, SegmentedControl, SegmentedOption},
         input::{SearchInput, TextInput},
         navigation::ScrollArea,
         overlay::{HoverCard, ModalPreset, ModalShell, Popover},
@@ -49,7 +49,8 @@ use crate::{
     resources::{DecodedImage, ImageContent, ResourceId},
     scene::DisplayList,
     style::{
-        InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, TransformStyle, VisualStyle,
+        Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, TransformStyle,
+        VisualStyle,
     },
     text::{
         atlas::GlyphAtlas,
@@ -6172,4 +6173,193 @@ fn segmented_control_text_and_tab_bar_fit_content_preserve_intrinsic_width() {
     assert!(bar_fixed_r.size.width.0 > 120.0);
     assert!((bar_fixed_r.size.height.0 - 24.0).abs() < 0.5);
     assert!(w.scroll_max_offset(wrap_fixed).x.0 > 0.0);
+}
+
+#[test]
+fn button_allow_click_while_loading_controls_click_cursor_focus_and_enabled() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = headless
+        .create_window(
+            "button-click-while-loading",
+            LogicalSize::new(px(320.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let default_clicks = Rc::new(Cell::new(0u32));
+    let cancel_clicks = Rc::new(Cell::new(0u32));
+    let tint_default_clicks = Rc::new(Cell::new(0u32));
+    let tint_cancel_clicks = Rc::new(Cell::new(0u32));
+
+    let (mut default_btn, mut cancel_btn, tint_default_btn, tint_cancel_btn) = {
+        let w = headless.window_mut(wid).expect("win");
+        let root = w.root();
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let row = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .row()
+                .padding(LogicalEdges::all(px(8.0)))
+                .gap(px(8.0), px(0.0)),
+        );
+        let c1 = Rc::clone(&default_clicks);
+        let default_btn = Button::icon(IconName::Refresh, "Refresh")
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .mount_with(&mut ctx, row, move || c1.set(c1.get() + 1));
+
+        let c2 = Rc::clone(&cancel_clicks);
+        let cancel_btn = Button::icon(IconName::Translate, "Translate")
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .allow_click_while_loading(true)
+            .mount_with(&mut ctx, row, move || c2.set(c2.get() + 1));
+
+        let c3 = Rc::clone(&tint_default_clicks);
+        let tint_default_btn = Button::icon(IconName::Refresh, "Tint Loading Blocked")
+            .style(ButtonStyle::TintOnly)
+            .size(ControlSize::Xs)
+            .loading(true)
+            .mount_with(&mut ctx, row, move || c3.set(c3.get() + 1));
+
+        let c4 = Rc::clone(&tint_cancel_clicks);
+        let tint_cancel_btn = Button::icon(IconName::Translate, "Tint Loading Clickable")
+            .style(ButtonStyle::TintOnly)
+            .size(ControlSize::Xs)
+            .loading(true)
+            .allow_click_while_loading(true)
+            .mount_with(&mut ctx, row, move || c4.set(c4.get() + 1));
+
+        (default_btn, cancel_btn, tint_default_btn, tint_cancel_btn)
+    };
+
+    let _ = headless.step_window(wid, 16.0).expect("init");
+
+    let (def_rect, can_rect, tdef_rect, tcan_rect) = {
+        let w = headless.window(wid).expect("win");
+        let tdef_inh = w
+            .tree()
+            .inherited_style(tint_default_btn.root())
+            .expect("tdef inh");
+        assert_eq!(tdef_inh.cursor, Cursor::NotAllowed);
+        assert!(!tdef_inh.enabled);
+        assert!(!tdef_inh.pointer_events);
+        assert_eq!(w.focus_policy(tint_default_btn.root()), FocusPolicy::None);
+        assert_eq!(
+            w.visual_style(tint_default_btn.root())
+                .expect("tdef vis")
+                .opacity,
+            0.50
+        );
+
+        let tcan_inh = w
+            .tree()
+            .inherited_style(tint_cancel_btn.root())
+            .expect("tcan inh");
+        assert_eq!(tcan_inh.cursor, Cursor::Pointer);
+        assert!(tcan_inh.enabled);
+        assert!(tcan_inh.pointer_events);
+        assert_eq!(w.focus_policy(tint_cancel_btn.root()), FocusPolicy::TabStop);
+        assert_eq!(
+            w.visual_style(tint_cancel_btn.root())
+                .expect("tcan vis")
+                .opacity,
+            1.0
+        );
+
+        (
+            w.node_rect(default_btn.root()).expect("def rect"),
+            w.node_rect(cancel_btn.root()).expect("can rect"),
+            w.node_rect(tint_default_btn.root()).expect("tdef rect"),
+            w.node_rect(tint_cancel_btn.root()).expect("tcan rect"),
+        )
+    };
+
+    headless.click(wid, tdef_rect.center().x.0, tdef_rect.center().y.0);
+    headless.click(wid, tcan_rect.center().x.0, tcan_rect.center().y.0);
+    headless.click(wid, def_rect.center().x.0, def_rect.center().y.0);
+    headless.click(wid, can_rect.center().x.0, can_rect.center().y.0);
+    let _ = headless.step_window(wid, 16.0).expect("initial clicks");
+    assert_eq!(tint_default_clicks.get(), 0);
+    assert_eq!(tint_cancel_clicks.get(), 1);
+    assert_eq!(default_clicks.get(), 1);
+    assert_eq!(cancel_clicks.get(), 1);
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(default_btn.set_loading(w, true, &theme));
+        assert!(cancel_btn.set_loading(w, true, &theme));
+    }
+    let _ = headless.step_window(wid, 16.0).expect("loading step");
+
+    {
+        let w = headless.window(wid).expect("win");
+        let def_inh = w
+            .tree()
+            .inherited_style(default_btn.root())
+            .expect("def inh");
+        assert_eq!(def_inh.cursor, Cursor::NotAllowed);
+        assert!(!def_inh.enabled);
+        assert!(!def_inh.pointer_events);
+        assert_eq!(w.focus_policy(default_btn.root()), FocusPolicy::None);
+        assert_eq!(
+            w.visual_style(default_btn.root()).expect("def vis").opacity,
+            0.50
+        );
+
+        let can_inh = w
+            .tree()
+            .inherited_style(cancel_btn.root())
+            .expect("can inh");
+        assert_eq!(can_inh.cursor, Cursor::Pointer);
+        assert!(can_inh.enabled);
+        assert!(can_inh.pointer_events);
+        assert_eq!(w.focus_policy(cancel_btn.root()), FocusPolicy::TabStop);
+        assert_eq!(
+            w.visual_style(cancel_btn.root()).expect("can vis").opacity,
+            1.0
+        );
+    }
+
+    headless.click(wid, def_rect.center().x.0, def_rect.center().y.0);
+    headless.click(wid, can_rect.center().x.0, can_rect.center().y.0);
+    let _ = headless.step_window(wid, 16.0).expect("loading clicks");
+    assert_eq!(default_clicks.get(), 1);
+    assert_eq!(cancel_clicks.get(), 2);
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(cancel_btn.set_disabled(w, true, &theme));
+    }
+    let _ = headless.step_window(wid, 16.0).expect("disabled step");
+    {
+        let w = headless.window(wid).expect("win");
+        let can_inh = w
+            .tree()
+            .inherited_style(cancel_btn.root())
+            .expect("can inh");
+        assert_eq!(can_inh.cursor, Cursor::NotAllowed);
+        assert!(!can_inh.enabled);
+        assert!(!can_inh.pointer_events);
+        assert_eq!(w.focus_policy(cancel_btn.root()), FocusPolicy::None);
+        assert_eq!(
+            w.visual_style(cancel_btn.root()).expect("can vis").opacity,
+            0.50
+        );
+    }
+    headless.click(wid, can_rect.center().x.0, can_rect.center().y.0);
+    let _ = headless.step_window(wid, 16.0).expect("disabled click");
+    assert_eq!(cancel_clicks.get(), 2);
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(cancel_btn.set_disabled(w, false, &theme));
+        assert!(default_btn.set_loading(w, false, &theme));
+    }
+    let _ = headless.step_window(wid, 16.0).expect("restored step");
+    headless.click(wid, def_rect.center().x.0, def_rect.center().y.0);
+    headless.click(wid, can_rect.center().x.0, can_rect.center().y.0);
+    let _ = headless.step_window(wid, 16.0).expect("restored clicks");
+    assert_eq!(default_clicks.get(), 2);
+    assert_eq!(cancel_clicks.get(), 3);
 }

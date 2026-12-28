@@ -1968,6 +1968,7 @@ fn mount_scanner_chrome(
         .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .active(config.scanner.ai_translate_enabled)
+        .allow_click_while_loading(true)
         .tooltip(tr_tip)
         .mount_with(ui, scanner_right, move || {
             push_action(&a_tr1, &d_tr1, ViewAction::ToggleAiTranslate);
@@ -2128,6 +2129,7 @@ fn mount_monitor_chrome(
         .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .active(config.ai_translate_enabled)
+        .allow_click_while_loading(true)
         .tooltip(tr_tip)
         .mount_with(ui, monitor_right, move || {
             push_action(&a_tr2, &d_tr2, ViewAction::ToggleAiTranslate);

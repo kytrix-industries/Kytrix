@@ -648,3 +648,121 @@ fn series_live_zero_point_does_not_poison_missing_legs() {
     ));
     assert!(store.missing_legs(&req, PredictionRange::Day1).is_empty());
 }
+
+#[test]
+fn book_cold_empty_levels_delta_does_not_drop_initial_rest_snapshot() {
+    let mut engine = PredictionBookEngine::new();
+    let leg = leg_ref("m-cold-levels", "yes");
+
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::Levels {
+        bids: Vec::new(),
+        asks: Vec::new(),
+        timestamp: UnixMillis::new(1_100).expect("empty levels ts"),
+    }));
+    assert!(engine.is_empty());
+    assert_eq!(engine.last_levels_timestamp_ms(), None);
+
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::Levels {
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(49, 2),
+            quantity: Decimal::ZERO,
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(51, 2),
+            quantity: Decimal::ZERO,
+        }],
+        timestamp: UnixMillis::new(1_150).expect("zero cancel levels ts"),
+    }));
+    assert!(engine.is_empty());
+    assert_eq!(engine.last_levels_timestamp_ms(), None);
+
+    assert!(engine.apply_snapshot(&PredictionOrderBook {
+        leg: leg.clone(),
+        tick_size: Decimal::new(1, 2),
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(49, 2),
+            quantity: Decimal::new(400, 0),
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(51, 2),
+            quantity: Decimal::new(500, 0),
+        }],
+        last_trade_price: Some(Decimal::new(50, 2)),
+        timestamp: UnixMillis::new(1_000).expect("initial rest ts"),
+    }));
+    assert!(!engine.is_empty());
+    assert_eq!(engine.best_bid(), Some(Decimal::new(49, 2)));
+    assert_eq!(engine.best_ask(), Some(Decimal::new(51, 2)));
+    assert_eq!(engine.last_levels_timestamp_ms(), Some(1_000));
+
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::Levels {
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(49, 2),
+            quantity: Decimal::ZERO,
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(51, 2),
+            quantity: Decimal::ZERO,
+        }],
+        timestamp: UnixMillis::new(1_200).expect("drain cancel ts"),
+    }));
+    assert!(engine.is_empty());
+    assert_eq!(engine.last_levels_timestamp_ms(), Some(1_200));
+
+    assert!(!engine.apply_snapshot(&PredictionOrderBook {
+        leg: leg.clone(),
+        tick_size: Decimal::new(1, 2),
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(45, 2),
+            quantity: Decimal::new(100, 0),
+        }],
+        asks: Vec::new(),
+        last_trade_price: None,
+        timestamp: UnixMillis::new(1_180).expect("stale rest ts"),
+    }));
+    assert!(engine.is_empty());
+
+    engine.clear();
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::Replace {
+        bids: Vec::new(),
+        asks: Vec::new(),
+        timestamp: UnixMillis::new(2_100).expect("empty replace ts"),
+    }));
+    assert!(engine.is_empty());
+    assert_eq!(engine.last_levels_timestamp_ms(), Some(2_100));
+    assert!(!engine.apply_snapshot(&PredictionOrderBook {
+        leg: leg.clone(),
+        tick_size: Decimal::new(1, 2),
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(48, 2),
+            quantity: Decimal::new(200, 0),
+        }],
+        asks: Vec::new(),
+        last_trade_price: None,
+        timestamp: UnixMillis::new(2_000).expect("older rest after replace ts"),
+    }));
+
+    engine.clear();
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::Levels {
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(52, 2),
+            quantity: Decimal::new(300, 0),
+        }],
+        asks: Vec::new(),
+        timestamp: UnixMillis::new(3_100).expect("positive levels ts"),
+    }));
+    assert!(!engine.is_empty());
+    assert_eq!(engine.last_levels_timestamp_ms(), Some(3_100));
+    assert!(!engine.apply_snapshot(&PredictionOrderBook {
+        leg,
+        tick_size: Decimal::new(1, 2),
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(40, 2),
+            quantity: Decimal::new(100, 0),
+        }],
+        asks: Vec::new(),
+        last_trade_price: None,
+        timestamp: UnixMillis::new(3_000).expect("stale rest after live levels ts"),
+    }));
+    assert_eq!(engine.best_bid(), Some(Decimal::new(52, 2)));
+}

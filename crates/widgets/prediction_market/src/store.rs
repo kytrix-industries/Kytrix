@@ -1336,12 +1336,16 @@ impl PredictionBookEngine {
                 apply_levels(&mut self.bids, bids);
                 trim_asks(&mut self.asks);
                 trim_bids(&mut self.bids);
+                self.last_levels_timestamp_ms = Some(ts);
             }
             PredictionOrderBookUpdate::Levels { bids, asks, .. } => {
                 apply_levels(&mut self.asks, asks);
                 apply_levels(&mut self.bids, bids);
                 trim_asks(&mut self.asks);
                 trim_bids(&mut self.bids);
+                if !self.is_empty() || self.last_levels_timestamp_ms.is_some() {
+                    self.last_levels_timestamp_ms = Some(ts);
+                }
             }
             PredictionOrderBookUpdate::TickSize { tick_size, .. } => {
                 if *tick_size > Decimal::ZERO {
@@ -1354,9 +1358,6 @@ impl PredictionBookEngine {
                 self.last_trade_price = Some(*price);
                 self.last_trade_f64 = price.to_f64();
             }
-        }
-        if is_levels {
-            self.last_levels_timestamp_ms = Some(ts);
         }
         self.last_timestamp_ms = Some(self.last_timestamp_ms.map_or(ts, |prev| prev.max(ts)));
         self.version = self.version.wrapping_add(1);
