@@ -105,6 +105,7 @@ pub fn entitled_session(news_enabled: bool) -> SessionEntitlements {
 pub struct MockLocalTranslationService {
     status_tx: watch::Sender<LocalTranslationStatus>,
     calls: AtomicUsize,
+    ensure_calls: AtomicUsize,
     last_items: Mutex<Vec<(SmolStr, String)>>,
     delay: Mutex<Option<Duration>>,
     fail_with: Mutex<Option<SmolStr>>,
@@ -116,6 +117,7 @@ impl MockLocalTranslationService {
         Self {
             status_tx,
             calls: AtomicUsize::new(0),
+            ensure_calls: AtomicUsize::new(0),
             last_items: Mutex::new(Vec::new()),
             delay: Mutex::new(None),
             fail_with: Mutex::new(None),
@@ -136,6 +138,10 @@ impl MockLocalTranslationService {
 
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::Acquire)
+    }
+
+    pub fn ensure_calls(&self) -> usize {
+        self.ensure_calls.load(Ordering::Acquire)
     }
 
     pub fn reset_calls(&self) {
@@ -181,6 +187,22 @@ impl LocalTranslationService for MockLocalTranslationService {
 
     fn subscribe_status(&self) -> watch::Receiver<LocalTranslationStatus> {
         self.status_tx.subscribe()
+    }
+
+    fn ensure_model_loaded(&self) -> LocalTranslationStatus {
+        self.ensure_calls.fetch_add(1, Ordering::AcqRel);
+        let current = *self.status_tx.borrow();
+        if matches!(
+            current,
+            LocalTranslationStatus::Standby
+                | LocalTranslationStatus::Failed
+                | LocalTranslationStatus::ModelFileMissing
+        ) {
+            let _ = self.status_tx.send(LocalTranslationStatus::Loading);
+            LocalTranslationStatus::Loading
+        } else {
+            current
+        }
     }
 }
 

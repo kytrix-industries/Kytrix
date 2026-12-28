@@ -210,7 +210,7 @@ pub fn build_production_services(
         Arc::clone(&downloads),
         installer,
     );
-    let ai_translator = SwappableLocalTranslator::new(runtime.clone());
+    let ai_translator = SwappableLocalTranslator::new(runtime.clone(), Arc::clone(&config));
     let initial_audio_policy = audio_policy_from_settings(&config.current().audio);
     let audio_hub = match AudioHub::new(
         Arc::new(NativeAudioBackend::new()),

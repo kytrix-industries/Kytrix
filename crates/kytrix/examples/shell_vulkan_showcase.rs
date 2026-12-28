@@ -717,7 +717,7 @@ fn main() {
         Arc::clone(&downloads),
         installer,
     );
-    let ai_translator = SwappableLocalTranslator::new(handle.clone());
+    let ai_translator = SwappableLocalTranslator::new(handle.clone(), Arc::clone(&config));
     let audio = Arc::new(
         AudioHub::new(
             Arc::new(NullAudioBackend),

@@ -23,18 +23,30 @@ pub trait LocalTranslator: Send + Sync {
 pub enum LocalTranslationStatus {
     #[default]
     Unavailable,
-    ModelNotLoaded,
+    ModelUnset,
+    ModelFileMissing,
+    Standby,
     Loading,
     Ready,
+    Failed,
 }
 
 impl LocalTranslationStatus {
     pub const fn is_ready(self) -> bool {
         matches!(self, Self::Ready)
     }
+
+    pub const fn is_loading(self) -> bool {
+        matches!(self, Self::Loading)
+    }
+
+    pub const fn can_auto_load(self) -> bool {
+        matches!(self, Self::Standby)
+    }
 }
 
 pub trait LocalTranslationService: LocalTranslator {
     fn status(&self) -> LocalTranslationStatus;
     fn subscribe_status(&self) -> watch::Receiver<LocalTranslationStatus>;
+    fn ensure_model_loaded(&self) -> LocalTranslationStatus;
 }

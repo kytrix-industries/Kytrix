@@ -1566,6 +1566,7 @@ widget:
       no_content: 暂无可翻译内容
       original_badge: 原文
       toast_failed: 翻译失败，请稍后重试。
+      toast_model_file_missing: 已选翻译模型文件缺失，请在 设置 > AI > 翻译 中检查或重新下载。
       toast_model_unset: 请先在 设置 > AI > 翻译 中选择翻译模型。
       toast_unavailable: 当前版本不支持本地 AI 翻译。
       translated_badge: 译文
@@ -1602,7 +1603,9 @@ widget:
     book_all: 买卖盘
     book_asks: 卖盘
     book_bids: 买盘
+    book_empty: 当前盘口为空
     book_imbalance: 盘口失衡度
+    book_load_failed: 加载订单簿失败
     book_no_book: 该市场暂无订单簿
     book_price: 价格
     book_retry: 重试
@@ -1661,6 +1664,8 @@ widget:
       ask_2pp: 卖盘 +2pp
       bid_2pp: 买盘 -2pp
       empty: 暂无深度数据
+      empty_levels: 当前深度为空
+      load_failed: 加载深度数据失败
     depth_avg_price: 平均价格
     depth_cumulative: 累计深度
     depth_shares: 份额
@@ -1830,6 +1835,8 @@ widget:
       whale_threshold_tooltip: 标记为大单并触发提示音的最小成交额
     trades_buy: 买入
     trades_empty: 暂无近期成交
+    trades_filtered_empty: 暂无符合筛选条件的成交
+    trades_load_failed: 加载近期成交失败
     trades_min_filter: 最小金额
     trades_net_flow: 净流向
     trades_notional: 成交额
@@ -1942,6 +1949,9 @@ widget:
     translate_bilingual_original: 原文
     translate_bilingual_translated: 译文
     translate_failed: 翻译失败
+    translate_model_file_missing_hint: 已配置的翻译模型文件缺失，请前往 设置 → AI → 翻译 检查或重新下载。
+    translate_model_load_failed_hint: 本地 AI 翻译模型加载失败，请前往 设置 → AI → 翻译 重新加载或更换模型。
+    translate_model_loading_hint: 正在加载本地 AI 翻译模型…
     translate_model_missing_hint: 请前往 设置 → AI → 翻译 下载并选择本地翻译模型。
     translate_model_missing_title: 未加载本地 AI 翻译模型
     translate_original_badge: 译
@@ -2165,6 +2175,9 @@ widget:
     today: 今天
     translate_action: 翻译
     translate_failed: 翻译失败
+    translate_model_file_missing_hint: 已配置的翻译模型文件缺失，请前往 设置 → AI → 翻译 检查或重新下载。
+    translate_model_load_failed_hint: 本地 AI 翻译模型加载失败，请前往 设置 → AI → 翻译 重新加载或更换模型。
+    translate_model_loading_hint: 正在加载本地 AI 翻译模型…
     translate_model_missing_hint: 请前往 设置 → AI → 翻译 下载并选择本地翻译模型。
     translate_unavailable: 本地 AI 翻译不可用
     translating: 翻译中...
@@ -2595,8 +2608,14 @@ settings_ui:
     pause: 暂停
     paused_progress: 已暂停 %{percent}%
     pausing: 正在暂停…
+    reload: 重新加载
     resume: 继续
     retry: 重试
+    runtime_failed: 加载失败
+    runtime_loaded: 已加载
+    runtime_loading: 加载中
+    runtime_missing: 文件缺失
+    runtime_standby: 按需加载
     size: 大小
     status: 状态
     terminate: 终止

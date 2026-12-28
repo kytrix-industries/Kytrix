@@ -1566,6 +1566,7 @@ widget:
       no_content: Nothing to translate
       original_badge: Original
       toast_failed: Translation failed. Please try again.
+      toast_model_file_missing: Selected translation model file is missing. Check or re-download it in Settings > AI > Translation.
       toast_model_unset: Select a translation model in Settings > AI > Translation.
       toast_unavailable: Local AI translation is not available in this build.
       translated_badge: Translated
@@ -1602,7 +1603,9 @@ widget:
     book_all: All
     book_asks: Asks
     book_bids: Bids
+    book_empty: Order book is empty
     book_imbalance: Depth Imbalance
+    book_load_failed: Failed to load order book
     book_no_book: No order book available for this market
     book_price: Price
     book_retry: Retry
@@ -1661,6 +1664,8 @@ widget:
       ask_2pp: Ask +2pp
       bid_2pp: Bid -2pp
       empty: No depth data available
+      empty_levels: Depth is empty
+      load_failed: Failed to load depth data
     depth_avg_price: Avg Price
     depth_cumulative: Cumulative
     depth_shares: Shares
@@ -1830,6 +1835,8 @@ widget:
       whale_threshold_tooltip: Minimum trade notional flagged as a whale trade
     trades_buy: Buy
     trades_empty: No recent trades
+    trades_filtered_empty: No trades match the current filter
+    trades_load_failed: Failed to load recent trades
     trades_min_filter: Min Notional
     trades_net_flow: Net Flow
     trades_notional: Notional
@@ -1942,6 +1949,9 @@ widget:
     translate_bilingual_original: Original
     translate_bilingual_translated: Translation
     translate_failed: Translation failed
+    translate_model_file_missing_hint: Configured translation model file is missing. Check or re-download it in Settings → AI → Translation.
+    translate_model_load_failed_hint: Failed to load local AI translation model. Reload or select another model in Settings → AI → Translation.
+    translate_model_loading_hint: Loading local AI translation model…
     translate_model_missing_hint: Download and select a translation model in Settings → AI → Translation.
     translate_model_missing_title: Local AI model not loaded
     translate_original_badge: 译
@@ -2165,6 +2175,9 @@ widget:
     today: Today
     translate_action: Translate
     translate_failed: Translation failed
+    translate_model_file_missing_hint: Configured translation model file is missing. Check or re-download it in Settings → AI → Translation.
+    translate_model_load_failed_hint: Failed to load local AI translation model. Reload or select another model in Settings → AI → Translation.
+    translate_model_loading_hint: Loading local AI translation model…
     translate_model_missing_hint: Download and select a translation model in Settings → AI → Translation.
     translate_unavailable: Local AI translation is unavailable
     translating: Translating...
@@ -2595,8 +2608,14 @@ settings_ui:
     pause: Pause
     paused_progress: Paused %{percent}%
     pausing: Pausing…
+    reload: Reload
     resume: Resume
     retry: Retry
+    runtime_failed: Load failed
+    runtime_loaded: Loaded
+    runtime_loading: Loading
+    runtime_missing: File missing
+    runtime_standby: Standby
     size: Size
     status: Status
     terminate: Stop

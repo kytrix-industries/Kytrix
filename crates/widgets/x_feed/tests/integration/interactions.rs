@@ -1554,7 +1554,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
     let clock = Arc::new(ManualXFeedClock::new(now));
     let audio = make_test_audio_hub();
     let translator = Arc::new(MockLocalTranslationService::new(
-        LocalTranslationStatus::ModelNotLoaded,
+        LocalTranslationStatus::ModelUnset,
     ));
 
     let p1 = make_profile(
@@ -4141,4 +4141,220 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
         widget_ref(&h).toolbar().expect("tb").alerts_button_icon(),
         Some(IconName::BellSlash)
     );
+}
+
+#[test]
+fn lazy_auto_load_from_standby_manual_and_auto_translate_shows_loading_and_translates_on_ready() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::Standby,
+    ));
+
+    let author = make_profile(
+        950,
+        "macro_lazy",
+        "Macro Lazy",
+        "https://pbs.twimg.com/profile_images/950/avatar.png",
+        true,
+    );
+    let post = XPostBuilder::new(
+        11_001,
+        950,
+        now.as_i64() - 10_000,
+        "Federal Reserve liquidity outlook for spot markets",
+    )
+    .build();
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            author.clone(),
+            XSelectionStatus::Active,
+            0,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![post],
+            profiles: vec![author],
+        });
+    }
+
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        Arc::clone(&market_hub),
+        Arc::clone(&clock),
+        Arc::clone(&audio),
+        HarnessOptions {
+            translator: Some(Arc::clone(&translator)),
+            size: (980.0, 720.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 1);
+
+    assert_eq!(translator.ensure_calls(), 0);
+    assert_eq!(translator.calls(), 0);
+
+    let slot = find_slot_for_post_id(&h, 11_001).expect("slot 11_001");
+    click_slot_body(&mut h, slot);
+    assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
+    h.pump_until_idle(20);
+
+    let dock_root = widget_ref(&h).docked_inspector().expect("docked").root();
+    let tr_btn = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && is_descendant(h.window(), n.id, dock_root)
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Translate")
+        })
+        .map(|n| n.id)
+        .expect("inspector translate button");
+    h.click_node(tr_btn);
+    h.pump_frames(4, 16.0);
+
+    assert_eq!(translator.ensure_calls(), 1);
+    assert_eq!(translator.calls(), 0);
+    assert_not_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+    assert_contains_text(h.window(), "Translating...");
+
+    translator.set_status(LocalTranslationStatus::Ready);
+    h.pump_until(Duration::from_secs(3), |_| translator.calls() > 0);
+    h.pump_until_idle(40);
+    assert_contains_text(h.window(), "[TR:en]");
+
+    let hub2 = setup_kytrix_hub(10);
+    let author2 = make_profile(
+        951,
+        "macro_auto",
+        "Macro Auto",
+        "https://pbs.twimg.com/profile_images/951/avatar.png",
+        true,
+    );
+    let post2 = XPostBuilder::new(
+        11_002,
+        951,
+        now.as_i64() - 10_000,
+        "Treasury auction demand strengthens across curve",
+    )
+    .build();
+    {
+        let mut st = hub2.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            author2.clone(),
+            XSelectionStatus::Active,
+            0,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![post2],
+            profiles: vec![author2],
+        });
+    }
+    let translator2 = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::Standby,
+    ));
+    let mut h2 = make_x_feed_harness(
+        Arc::clone(&hub2),
+        Arc::clone(&market_hub),
+        clock,
+        audio,
+        HarnessOptions {
+            translator: Some(Arc::clone(&translator2)),
+            size: (980.0, 720.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h2, &hub2);
+    wait_for_posts(&mut h2, 1);
+    h2.set_language(Locale::ZhCn);
+    h2.pump_until_idle(60);
+    assert_eq!(translator2.ensure_calls(), 0);
+
+    let ai_pop = open_toolbar_popover(&mut h2, ToolbarPopoverKind::Ai);
+    click_switch_in_popover(&mut h2, ai_pop, "自动翻译");
+    h2.pump_until_idle(60);
+    assert_eq!(translator2.ensure_calls(), 1);
+    assert_contains_text(h2.window(), "正在加载本地 AI 翻译模型…");
+    close_toolbar_popover(&mut h2);
+
+    translator2.set_status(LocalTranslationStatus::Ready);
+    h2.pump_until(Duration::from_secs(3), |_| translator2.calls() > 0);
+    h2.pump_until_idle(40);
+    assert_contains_text(h2.window(), "[TR:zh]");
+}
+
+#[test]
+fn failed_translation_status_does_not_loop_ensure_model_loaded() {
+    let now = default_now_ms();
+    let hub = setup_kytrix_hub(10);
+    let (market_hub, _) = setup_market_hub(now);
+    let clock = Arc::new(ManualXFeedClock::new(now));
+    let audio = make_test_audio_hub();
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::Failed,
+    ));
+
+    let author = make_profile(
+        952,
+        "macro_fail",
+        "Macro Fail",
+        "https://pbs.twimg.com/profile_images/952/avatar.png",
+        true,
+    );
+    let post = XPostBuilder::new(
+        11_003,
+        952,
+        now.as_i64() - 10_000,
+        "Inflation release arrives in line with consensus",
+    )
+    .build();
+    {
+        let mut st = hub.state.write();
+        st.x_selections = Ok(vec![make_selection(
+            author.clone(),
+            XSelectionStatus::Active,
+            0,
+            30,
+        )]);
+        st.x_posts = Ok(XPostsBatch {
+            posts: vec![post],
+            profiles: vec![author],
+        });
+    }
+
+    let cfg = XFeedConfig {
+        auto_translate: true,
+        ..XFeedConfig::default()
+    };
+    let mut h = make_x_feed_harness(
+        Arc::clone(&hub),
+        market_hub,
+        clock,
+        audio,
+        HarnessOptions {
+            config: cfg,
+            translator: Some(Arc::clone(&translator)),
+            size: (980.0, 720.0),
+            ..HarnessOptions::default()
+        },
+    );
+    wait_for_x_subscription(&mut h, &hub);
+    wait_for_posts(&mut h, 1);
+    h.set_language(Locale::ZhCn);
+    for _ in 0..20 {
+        h.pump_frame(16.0);
+    }
+
+    assert_eq!(translator.ensure_calls(), 0);
+    assert_eq!(translator.calls(), 0);
 }

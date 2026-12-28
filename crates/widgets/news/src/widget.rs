@@ -323,7 +323,7 @@ impl NewsWidget {
         }
     }
 
-    fn handle_translate_or_toggle(&mut self, wire_id: SmolStr) {
+    fn handle_translate_or_toggle(&mut self, wire_id: SmolStr, ctx: &WidgetContext<'_>) {
         match self.translations.peek_state(wire_id.as_str(), self.locale) {
             TranslationEntryRef::Ready(_) => {
                 self.translations.toggle_show_original(wire_id.as_str());
@@ -341,10 +341,23 @@ impl NewsWidget {
             TranslationEntryRef::Pending => {}
             TranslationEntryRef::Idle | TranslationEntryRef::Failed(_) => {
                 self.manual_translation_ids.insert(wire_id.clone());
+                if matches!(
+                    self.translation_status,
+                    LocalTranslationStatus::Standby
+                        | LocalTranslationStatus::Failed
+                        | LocalTranslationStatus::ModelFileMissing
+                ) && let Some(tr_svc) = ctx.host.service::<dyn LocalTranslationService>()
+                {
+                    let next_status = tr_svc.ensure_model_loaded();
+                    if self.translation_status != next_status {
+                        self.translation_status = next_status;
+                        self.popover_dirty = true;
+                    }
+                }
                 if self.translation_status.is_ready() {
                     self.translations
                         .enqueue_manual(wire_id.clone(), self.locale);
-                } else if matches!(self.translation_status, LocalTranslationStatus::Loading) {
+                } else if self.translation_status.is_loading() {
                     self.deferred_manual_ids.insert(wire_id.clone());
                 }
                 self.auto_tr_dirty = true;
@@ -465,6 +478,20 @@ impl NewsWidget {
                 }
                 NewsUiAction::ToggleAutoTranslate => {
                     self.config.auto_translate = !self.config.auto_translate;
+                    if self.config.auto_translate
+                        && matches!(
+                            self.translation_status,
+                            LocalTranslationStatus::Standby
+                                | LocalTranslationStatus::Failed
+                                | LocalTranslationStatus::ModelFileMissing
+                        )
+                        && let Some(tr_svc) = ctx.host.service::<dyn LocalTranslationService>()
+                    {
+                        let next_status = tr_svc.ensure_model_loaded();
+                        if self.translation_status != next_status {
+                            self.translation_status = next_status;
+                        }
+                    }
                     self.auto_tr_dirty = true;
                     self.popover_dirty = true;
                     self.feed_dirty = true;
@@ -481,7 +508,7 @@ impl NewsWidget {
                     self.open_detail_for(wire_id, ctx.ui.window);
                 }
                 NewsUiAction::ToggleRowTranslation(wire_id) => {
-                    self.handle_translate_or_toggle(wire_id);
+                    self.handle_translate_or_toggle(wire_id, ctx);
                 }
                 NewsUiAction::CopyRow(wire_id) => {
                     self.copy_wire_to_clipboard(ctx, tr, wire_id.as_str());
@@ -567,7 +594,7 @@ impl NewsWidget {
                 }
                 NewsUiAction::Inspector(insp_action) => match insp_action {
                     InspectorAction::TranslateOrToggle(wid) => {
-                        self.handle_translate_or_toggle(wid);
+                        self.handle_translate_or_toggle(wid, ctx);
                     }
                     InspectorAction::Copy(wid) => {
                         self.copy_wire_to_clipboard(ctx, tr, wid.as_str());
@@ -685,6 +712,9 @@ impl NewsWidget {
                     if let Some(view) = &mut self.view {
                         view.mark_window_dirty();
                     }
+                }
+                if !status.is_ready() && !status.is_loading() {
+                    self.deferred_manual_ids.clear();
                 }
                 if self.presentation != InspectorPresentation::Closed {
                     self.inspector_dirty = true;
@@ -808,18 +838,40 @@ impl NewsWidget {
     }
 
     fn schedule_translations(&mut self, ctx: &WidgetContext<'_>) {
-        if !self.translation_status.is_ready() {
-            return;
-        }
         let has_pending_work = self.config.auto_translate
             || self.translations.manual_queue_len() > 0
-            || self.translations.auto_queue_len() > 0;
+            || self.translations.auto_queue_len() > 0
+            || !self.deferred_manual_ids.is_empty();
         if !has_pending_work {
             return;
         }
         let Some(tr_svc) = ctx.host.service::<dyn LocalTranslationService>() else {
             return;
         };
+        if !self.translation_status.is_ready() {
+            if self.translation_status.can_auto_load()
+                && ((self.config.auto_translate && !self.engine.items.is_empty())
+                    || !self.deferred_manual_ids.is_empty())
+            {
+                let next_status = tr_svc.ensure_model_loaded();
+                if self.translation_status != next_status {
+                    self.translation_status = next_status;
+                    self.popover_dirty = true;
+                    if self.presentation != InspectorPresentation::Closed {
+                        self.inspector_dirty = true;
+                    }
+                }
+            }
+            if !self.translation_status.is_ready() {
+                return;
+            }
+            if !self.deferred_manual_ids.is_empty() {
+                let pending_manual: Vec<SmolStr> = self.deferred_manual_ids.drain().collect();
+                for wire_id in pending_manual {
+                    self.translations.enqueue_manual(wire_id, self.locale);
+                }
+            }
+        }
         let translator: Arc<dyn LocalTranslator> = tr_svc;
 
         if self.config.auto_translate {
@@ -1401,13 +1453,24 @@ impl Widget for NewsWidget {
             let force_rebuild = self.force_inspector_rebuild;
             self.force_inspector_rebuild = false;
             if let Some(item) = selected_item {
-                let tr_state = self
+                let raw_tr_state = self
                     .translations
                     .peek_state(item.wire_id.as_str(), self.locale);
+                let tr_state = if self.translation_status.is_loading()
+                    && self.deferred_manual_ids.contains(&item.wire_id)
+                    && matches!(
+                        raw_tr_state,
+                        TranslationEntryRef::Idle | TranslationEntryRef::Failed(_)
+                    ) {
+                    TranslationEntryRef::Pending
+                } else {
+                    raw_tr_state
+                };
                 let show_translated = !self.translations.is_showing_original(item.wire_id.as_str());
                 let time_label = format_full_timestamp(item.raw.published_at_ms, self.zone);
                 let model_missing = !self.translation_status.is_ready()
-                    && !matches!(self.translation_status, LocalTranslationStatus::Loading)
+                    && !self.translation_status.is_loading()
+                    && !self.translation_status.can_auto_load()
                     && (self.manual_translation_ids.contains(&item.wire_id)
                         || !matches!(tr_state, TranslationEntryRef::Idle));
                 let data = InspectorRenderData {

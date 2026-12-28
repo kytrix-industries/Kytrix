@@ -40,9 +40,15 @@ use super::modal::{
     ActionQueue, AsyncResult, AsyncResultSender, FocusRegistry, FocusedField, SettingsAction,
     SettingsContext, SettingsEvent, push_action,
 };
-use crate::app::ai_runtime::{AiModelRuntimeState, SwappableLocalTranslator};
 #[cfg(not(ai_translation))]
 use crate::app::services::ROUTE_MODEL_DOWNLOAD;
+use crate::app::{
+    ai_catalog::{
+        AiModelCatalogEntry, catalog_entries, effective_models_dir, find_catalog_entry,
+        is_model_file_installed, model_file_path,
+    },
+    ai_runtime::{AiModelRuntimeState, AiRuntimeError, SwappableLocalTranslator},
+};
 
 #[derive(Clone, Debug)]
 pub enum AiAction {
@@ -51,6 +57,7 @@ pub enum AiAction {
     ResetModelDir,
     SetDownloadSite(DownloadSite),
     SelectActiveModel(Option<SmolStr>),
+    ReloadActiveModel,
     StartDownload(SmolStr),
     PauseDownload(DownloadId),
     ResumeDownload(DownloadId),
@@ -81,160 +88,15 @@ impl AiModelsState {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CatalogEntry {
-    id: &'static str,
-    display_name: &'static str,
-    filename: &'static str,
-    size_bytes: u64,
-    #[cfg(not(ai_translation))]
-    hugging_face_url: &'static str,
-    #[cfg(not(ai_translation))]
-    model_scope_url: &'static str,
-}
-
 #[cfg(not(ai_translation))]
 const FALLBACK_MODEL_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-
-#[cfg(not(ai_translation))]
-const FALLBACK_MODELS: [CatalogEntry; 8] = [
-    CatalogEntry {
-        id: "hy_mt2_1_8b_q4_k_m",
-        display_name: "HY-MT2-1.8B-Q4_K_M",
-        filename: "HY-MT2-1.8B-Q4_K_M.gguf",
-        size_bytes: 1_133_080_448,
-        hugging_face_url: "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-Q4_K_M.gguf",
-        model_scope_url: "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF/resolve/master/Hy-MT2-Q4_K_M.gguf",
-    },
-    CatalogEntry {
-        id: "hy_mt2_1_8b_q6_k",
-        display_name: "HY-MT2-1.8B-Q6_K",
-        filename: "HY-MT2-1.8B-Q6_K.gguf",
-        size_bytes: 1_474_785_120,
-        hugging_face_url: "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-Q6_K.gguf",
-        model_scope_url: "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF/resolve/master/Hy-MT2-Q6_K.gguf",
-    },
-    CatalogEntry {
-        id: "hy_mt2_1_8b_q8_0",
-        display_name: "HY-MT2-1.8B-Q8_0",
-        filename: "HY-MT2-1.8B-Q8_0.gguf",
-        size_bytes: 1_908_528_192,
-        hugging_face_url: "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-Q8_0.gguf",
-        model_scope_url: "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF/resolve/master/Hy-MT2-Q8_0.gguf",
-    },
-    CatalogEntry {
-        id: "hy_mt2_1_8b_2bit",
-        display_name: "HY-MT2-1.8B-2Bit",
-        filename: "HY-MT2-1.8B-2Bit.gguf",
-        size_bytes: 600_534_880,
-        hugging_face_url: "https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF/resolve/main/Hy-MT2-1.8B-2Bit.gguf",
-        model_scope_url: "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-2bit-GGUF/resolve/master/Hy-MT2-1.8B-2Bit.gguf",
-    },
-    CatalogEntry {
-        id: "hy_mt2_1_8b_1_25bit",
-        display_name: "HY-MT2-1.8B-1.25Bit",
-        filename: "HY-MT2-1.8B-1.25Bit.gguf",
-        size_bytes: 461_860_800,
-        hugging_face_url: "https://huggingface.co/tencent/Hy-MT2-1.8B-1.25Bit-GGUF/resolve/main/Hy-MT2-1.8B-1.25Bit.gguf",
-        model_scope_url: "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-1.25bit-GGUF/resolve/master/Hy-MT2-1.8B-1.25Bit.gguf",
-    },
-    CatalogEntry {
-        id: "hy_mt2_7b_q4_k_m",
-        display_name: "HY-MT2-7B-Q4_K_M",
-        filename: "HY-MT2-7B-Q4_K_M.gguf",
-        size_bytes: 4_624_648_896,
-        hugging_face_url: "https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/main/Hy-MT2-7B-Q4_K_M.gguf",
-        model_scope_url: "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-7B-GGUF/resolve/master/Hy-MT2-7B-Q4_K_M.gguf",
-    },
-    CatalogEntry {
-        id: "hy_mt2_7b_q6_k",
-        display_name: "HY-MT2-7B-Q6_K",
-        filename: "HY-MT2-7B-Q6_K.gguf",
-        size_bytes: 6_164_482_720,
-        hugging_face_url: "https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/main/Hy-MT2-7B-Q6_K.gguf",
-        model_scope_url: "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-7B-GGUF/resolve/master/Hy-MT2-7B-Q6_K.gguf",
-    },
-    CatalogEntry {
-        id: "hy_mt2_7b_q8_0",
-        display_name: "HY-MT2-7B-Q8_0",
-        filename: "HY-MT2-7B-Q8_0.gguf",
-        size_bytes: 7_981_928_896,
-        hugging_face_url: "https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/main/Hy-MT2-7B-Q8_0.gguf",
-        model_scope_url: "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-7B-GGUF/resolve/master/Hy-MT2-7B-Q8_0.gguf",
-    },
-];
-
-fn catalog_entries() -> SmallVec<[CatalogEntry; 8]> {
-    #[cfg(ai_translation)]
-    {
-        local_ai::catalog::all_models()
-            .iter()
-            .map(|spec| CatalogEntry {
-                id: spec.id,
-                display_name: spec.display_name,
-                filename: spec.filename,
-                size_bytes: spec.size_bytes,
-            })
-            .collect()
-    }
-    #[cfg(not(ai_translation))]
-    {
-        SmallVec::from_slice(&FALLBACK_MODELS)
-    }
-}
-
-fn find_catalog_entry(id: &str) -> Option<CatalogEntry> {
-    #[cfg(ai_translation)]
-    {
-        local_ai::catalog::model_by_id(id).map(|spec| CatalogEntry {
-            id: spec.id,
-            display_name: spec.display_name,
-            filename: spec.filename,
-            size_bytes: spec.size_bytes,
-        })
-    }
-    #[cfg(not(ai_translation))]
-    {
-        FALLBACK_MODELS.iter().copied().find(|entry| entry.id == id)
-    }
-}
-
-pub(super) fn effective_models_dir(cfg: &AppConfig) -> PathBuf {
-    cfg.translation
-        .model_directory
-        .clone()
-        .unwrap_or_else(config::paths::default_models_dir)
-}
-
-fn entry_path(dir: &Path, entry: &CatalogEntry) -> PathBuf {
-    #[cfg(ai_translation)]
-    {
-        if let Some(spec) = local_ai::catalog::model_by_id(entry.id) {
-            return local_ai::catalog::model_path(dir, spec);
-        }
-    }
-    dir.join(entry.filename)
-}
-
-fn is_entry_installed(dir: &Path, entry: &CatalogEntry) -> bool {
-    #[cfg(ai_translation)]
-    {
-        if let Some(spec) = local_ai::catalog::model_by_id(entry.id) {
-            return local_ai::catalog::is_model_installed(dir, spec);
-        }
-    }
-    let Ok(meta) = fs::metadata(dir.join(entry.filename)) else {
-        return false;
-    };
-    meta.is_file() && meta.len() == entry.size_bytes
-}
 
 fn scan_models_dir_blocking(dir: &Path) -> Vec<(&'static str, ModelDiskStatus)> {
     let entries = catalog_entries();
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
-        let dest = entry_path(dir, &entry);
-        let installed = is_entry_installed(dir, &entry);
+        let dest = model_file_path(dir, &entry);
+        let installed = is_model_file_installed(dir, &entry);
         let has_partial = if installed {
             false
         } else {
@@ -251,18 +113,21 @@ fn scan_models_dir_blocking(dir: &Path) -> Vec<(&'static str, ModelDiskStatus)> 
     out
 }
 
-pub(super) fn trigger_disk_scan(
+fn trigger_disk_scan(
     dir: PathBuf,
     state: &mut AiModelsState,
     runtime: &Handle,
+    translator: &Arc<SwappableLocalTranslator>,
     async_tx: &AsyncResultSender,
 ) {
     state.scan_generation = state.scan_generation.wrapping_add(1).max(1);
     let generation = state.scan_generation;
     state.scanned_dir = Some(dir.clone());
     let tx = async_tx.clone();
+    let translator = Arc::clone(translator);
     runtime.spawn_blocking(move || {
         let statuses = scan_models_dir_blocking(&dir);
+        translator.refresh_status();
         tx.send(AsyncResult::AiDiskScanFinished {
             generation,
             dir,
@@ -272,7 +137,7 @@ pub(super) fn trigger_disk_scan(
 }
 
 fn build_download_request(
-    entry: &CatalogEntry,
+    entry: &AiModelCatalogEntry,
     site: DownloadSite,
     dir: &Path,
 ) -> Result<DownloadRequest, SmolStr> {
@@ -344,6 +209,72 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+fn apply_model_dir_change(
+    next_opt: Option<PathBuf>,
+    cfg: &AppConfig,
+    state: &mut AiModelsState,
+    ctx: &SettingsContext<'_>,
+    async_tx: &AsyncResultSender,
+    events: &mut Vec<SettingsEvent>,
+) -> Result<(), SmolStr> {
+    let old_dir = effective_models_dir(cfg);
+    let next_dir = next_opt
+        .clone()
+        .unwrap_or_else(config::paths::default_models_dir);
+    ctx.services
+        .config
+        .update(|c| {
+            c.translation.model_directory = next_opt;
+            Ok(())
+        })
+        .map_err(|err| SmolStr::new(err.to_string()))?;
+    events.push(SettingsEvent::ConfigChanged);
+
+    if old_dir != next_dir {
+        state.disk_statuses.clear();
+    }
+    state.scan_generation = state.scan_generation.wrapping_add(1).max(1);
+    let generation = state.scan_generation;
+    state.scanned_dir = Some(next_dir.clone());
+    let selected_id = cfg.translation.selected_model_id.clone();
+    let config = Arc::clone(&ctx.services.config);
+    let translator = Arc::clone(&ctx.services.ai_translator);
+    let runtime = ctx.services.runtime.clone();
+    let tx = async_tx.clone();
+    ctx.services.runtime.spawn(async move {
+        let scan_dir = next_dir.clone();
+        let statuses = runtime
+            .spawn_blocking(move || scan_models_dir_blocking(&scan_dir))
+            .await
+            .unwrap_or_default();
+        let still_installed = selected_id.as_deref().is_some_and(|id| {
+            statuses
+                .iter()
+                .any(|(entry_id, st)| *entry_id == id && st.installed)
+        });
+        if let Some(expected_id) = selected_id
+            && !still_installed
+        {
+            let _ = config.update(|c| {
+                if c.translation.selected_model_id.as_ref() == Some(&expected_id) {
+                    c.translation.selected_model_id = None;
+                }
+                Ok(())
+            });
+            let _ = translator.unload_with_timeout().await;
+        } else if old_dir != next_dir && translator.loaded_model_id().is_some() {
+            let _ = translator.unload_with_timeout().await;
+        }
+        translator.refresh_status();
+        tx.send(AsyncResult::AiDiskScanFinished {
+            generation,
+            dir: next_dir,
+            statuses,
+        });
+    });
+    Ok(())
+}
+
 pub(super) fn apply_action(
     action: AiAction,
     state: &mut AiModelsState,
@@ -371,63 +302,12 @@ pub(super) fn apply_action(
             } else {
                 Some(PathBuf::from(trimmed))
             };
-            let next_dir = next_opt.clone().unwrap_or(default_dir);
-            ctx.services
-                .config
-                .update(|c| {
-                    c.translation.model_directory = next_opt;
-                    Ok(())
-                })
-                .map_err(|err| SmolStr::new(err.to_string()))?;
-            events.push(SettingsEvent::ConfigChanged);
-
-            state.scan_generation = state.scan_generation.wrapping_add(1).max(1);
-            let generation = state.scan_generation;
-            state.scanned_dir = Some(next_dir.clone());
-            let selected_id = cfg.translation.selected_model_id.clone();
-            let config = Arc::clone(&ctx.services.config);
-            let translator = Arc::clone(&ctx.services.ai_translator);
-            let runtime = ctx.services.runtime.clone();
-            let tx = async_tx.clone();
-            ctx.services.runtime.spawn(async move {
-                let scan_dir = next_dir.clone();
-                let statuses = runtime
-                    .spawn_blocking(move || scan_models_dir_blocking(&scan_dir))
-                    .await
-                    .unwrap_or_default();
-                let still_installed = selected_id.as_deref().is_some_and(|id| {
-                    statuses
-                        .iter()
-                        .any(|(entry_id, st)| *entry_id == id && st.installed)
-                });
-                if selected_id.is_some() && !still_installed {
-                    let _ = config.update(|c| {
-                        c.translation.selected_model_id = None;
-                        Ok(())
-                    });
-                    let _ = translator.unload_with_timeout().await;
-                }
-                tx.send(AsyncResult::AiDiskScanFinished {
-                    generation,
-                    dir: next_dir,
-                    statuses,
-                });
-            });
-            Ok(())
+            apply_model_dir_change(next_opt, &cfg, state, ctx, async_tx, events)
         }
         AiAction::ResetModelDir => {
             state.dir_draft = None;
             state.dir_draft_rev = state.dir_draft_rev.wrapping_add(1);
-            ctx.services
-                .config
-                .update(|c| {
-                    c.translation.model_directory = None;
-                    Ok(())
-                })
-                .map_err(|err| SmolStr::new(err.to_string()))?;
-            state.scanned_dir = None;
-            events.push(SettingsEvent::ConfigChanged);
-            Ok(())
+            apply_model_dir_change(None, &cfg, state, ctx, async_tx, events)
         }
         AiAction::SetDownloadSite(site) => {
             ctx.services
@@ -451,7 +331,7 @@ pub(super) fn apply_action(
                     if !state.disk_status(entry.id).installed {
                         return Ok(());
                     }
-                    Some((id.clone(), entry_path(&dir, &entry)))
+                    Some((id.clone(), model_file_path(&dir, &entry)))
                 }
                 None => None,
             };
@@ -471,9 +351,32 @@ pub(super) fn apply_action(
                     Some((id, path)) => translator.load_model(id, path).await,
                     None => translator.unload_with_timeout().await,
                 };
-                tx.send(AsyncResult::ModelLoadFinished {
-                    error: res.err().map(|e| SmolStr::new(e.to_string())),
-                });
+                let error = match res {
+                    Ok(()) | Err(AiRuntimeError::Cancelled) => None,
+                    Err(err) => Some(SmolStr::new(err.to_string())),
+                };
+                tx.send(AsyncResult::ModelLoadFinished { error });
+            });
+            Ok(())
+        }
+        AiAction::ReloadActiveModel => {
+            state.status_error = None;
+            let Some(selected_id) = cfg.translation.selected_model_id.clone() else {
+                return Ok(());
+            };
+            let Some(entry) = find_catalog_entry(selected_id.as_str()) else {
+                return Ok(());
+            };
+            let dir = effective_models_dir(&cfg);
+            let path = model_file_path(&dir, &entry);
+            let translator = Arc::clone(&ctx.services.ai_translator);
+            let tx = async_tx.clone();
+            ctx.services.runtime.spawn(async move {
+                let error = match translator.load_model(selected_id, path).await {
+                    Ok(()) | Err(AiRuntimeError::Cancelled) => None,
+                    Err(err) => Some(SmolStr::new(err.to_string())),
+                };
+                tx.send(AsyncResult::ModelLoadFinished { error });
             });
             Ok(())
         }
@@ -483,7 +386,7 @@ pub(super) fn apply_action(
             };
             state.status_error = None;
             let dir = effective_models_dir(&cfg);
-            let dest = entry_path(&dir, &entry);
+            let dest = model_file_path(&dir, &entry);
             let existing_failed = ctx
                 .downloads
                 .iter()
@@ -546,7 +449,7 @@ pub(super) fn apply_action(
             state.deleting.insert(model_id.clone());
 
             let dir = effective_models_dir(&cfg);
-            let dest = entry_path(&dir, &entry);
+            let dest = model_file_path(&dir, &entry);
             let part = download::partial::partial_path(&dest);
             let active_task_id = ctx
                 .downloads
@@ -634,8 +537,18 @@ enum RowDisplayMode {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RuntimeBadgeKind {
+    Hidden,
+    Standby,
+    Missing,
+    Loading,
+    Loaded,
+    Failed,
+}
+
 struct AiModelRowHandles {
-    entry: CatalogEntry,
+    entry: AiModelCatalogEntry,
     active_badge_node: NodeId,
     active_badge_visible: bool,
     status_col: NodeId,
@@ -661,7 +574,9 @@ pub(super) struct AiModelsView {
     last_site: DownloadSite,
     runtime_badge_wrap: NodeId,
     runtime_badge: BadgeHandle,
-    last_runtime_tag: u8,
+    last_runtime_badge_kind: RuntimeBadgeKind,
+    reload_btn_wrap: NodeId,
+    last_reload_visible: bool,
     active_model_select: SelectHandle,
     active_model_ids: Rc<RefCell<Vec<SmolStr>>>,
     last_installed_mask: u64,
@@ -689,7 +604,14 @@ impl AiModelsView {
     ) {
         let dir = effective_models_dir(cfg);
         if state.scanned_dir.as_ref() != Some(&dir) {
-            trigger_disk_scan(dir.clone(), state, &ctx.services.runtime, async_tx);
+            state.disk_statuses.clear();
+            trigger_disk_scan(
+                dir.clone(),
+                state,
+                &ctx.services.runtime,
+                &ctx.services.ai_translator,
+                async_tx,
+            );
         }
 
         let unchanged = Arc::ptr_eq(&self.last_cfg, cfg)
@@ -762,9 +684,13 @@ impl AiModelsView {
             self.last_site = cfg.translation.download_site;
         }
 
-        let runtime_tag = global_runtime_tag(ctx.ai_state);
-        if self.last_runtime_tag != runtime_tag {
-            if let Some((text, tone)) = runtime_badge_spec(ctx.ai_state, locale) {
+        let selected_id = cfg.translation.selected_model_id.as_deref();
+        let selected_installed = selected_id.is_some_and(|id| state.disk_status(id).installed);
+        let scan_ready = state.disk_status_rev > 0 && !state.disk_statuses.is_empty();
+        let runtime_badge_kind =
+            compute_runtime_badge_kind(ctx.ai_state, selected_id, selected_installed, scan_ready);
+        if self.last_runtime_badge_kind != runtime_badge_kind {
+            if let Some((text, tone)) = runtime_badge_spec(runtime_badge_kind, tr) {
                 self.runtime_badge.set_content(window, text, tone, theme);
                 let _ = window.set_layout_style(self.runtime_badge_wrap, LayoutStyle::default());
             } else {
@@ -773,11 +699,24 @@ impl AiModelsView {
                     LayoutStyle::default().display_none(),
                 );
             }
-            self.last_runtime_tag = runtime_tag;
+            self.last_runtime_badge_kind = runtime_badge_kind;
+        }
+
+        let reload_visible = self.supported
+            && matches!(ctx.ai_state, AiModelRuntimeState::Failed { .. })
+            && selected_id.is_some()
+            && selected_installed;
+        if self.last_reload_visible != reload_visible {
+            let lay = if reload_visible {
+                LayoutStyle::default()
+            } else {
+                LayoutStyle::default().display_none()
+            };
+            let _ = window.set_layout_style(self.reload_btn_wrap, lay);
+            self.last_reload_visible = reload_visible;
         }
 
         let installed_mask = compute_installed_mask(&self.rows, state);
-        let selected_id = cfg.translation.selected_model_id.as_deref();
         if self.last_installed_mask != installed_mask {
             let (options, ids, selected_idx) =
                 build_active_model_select_options(&self.rows, state, selected_id, locale);
@@ -807,7 +746,7 @@ impl AiModelsView {
 
         let mut need_rescan = false;
         for row in &mut self.rows {
-            let dest = entry_path(&dir, &row.entry);
+            let dest = model_file_path(&dir, &row.entry);
             let task = ctx.downloads.iter().find(|t| t.destination == dest);
             let active_now = task.is_some_and(|t| !matches!(t.status, DownloadStatus::Completed));
             if row.had_active_task && !active_now {
@@ -847,7 +786,13 @@ impl AiModelsView {
         }
 
         if need_rescan {
-            trigger_disk_scan(dir.clone(), state, &ctx.services.runtime, async_tx);
+            trigger_disk_scan(
+                dir.clone(),
+                state,
+                &ctx.services.runtime,
+                &ctx.services.ai_translator,
+                async_tx,
+            );
         }
 
         self.last_cfg = Arc::clone(cfg);
@@ -906,7 +851,14 @@ pub(super) fn mount_ai_models(
 
     let dir = effective_models_dir(cfg);
     if state.scanned_dir.as_ref() != Some(&dir) {
-        trigger_disk_scan(dir.clone(), state, &ctx.services.runtime, async_tx);
+        state.disk_statuses.clear();
+        trigger_disk_scan(
+            dir.clone(),
+            state,
+            &ctx.services.runtime,
+            &ctx.services.ai_translator,
+            async_tx,
+        );
     }
 
     let dir_display = state
@@ -1089,8 +1041,12 @@ pub(super) fn mount_ai_models(
         .description(tr.text("settings_ui.ai.model_in_use_description"))
         .mount(ui, cfg_card);
 
-    let runtime_tag = global_runtime_tag(ctx.ai_state);
-    let init_badge_spec = runtime_badge_spec(ctx.ai_state, locale);
+    let selected_id = cfg.translation.selected_model_id.as_deref();
+    let selected_installed = selected_id.is_some_and(|id| state.disk_status(id).installed);
+    let scan_ready = state.disk_status_rev > 0 && !state.disk_statuses.is_empty();
+    let runtime_badge_kind =
+        compute_runtime_badge_kind(ctx.ai_state, selected_id, selected_installed, scan_ready);
+    let init_badge_spec = runtime_badge_spec(runtime_badge_kind, tr);
     let runtime_badge_wrap = ui.mount_box(
         active_slot,
         if init_badge_spec.is_some() {
@@ -1106,7 +1062,30 @@ pub(super) fn mount_ai_models(
         .tone(init_badge_tone)
         .mount(ui, runtime_badge_wrap);
 
-    let selected_id = cfg.translation.selected_model_id.as_deref();
+    let reload_visible = supported
+        && matches!(ctx.ai_state, AiModelRuntimeState::Failed { .. })
+        && selected_id.is_some()
+        && selected_installed;
+    let reload_btn_wrap = ui.mount_box(
+        active_slot,
+        if reload_visible {
+            LayoutStyle::default()
+        } else {
+            LayoutStyle::default().display_none()
+        },
+        VisualStyle::default(),
+    );
+    let reload_actions = actions.clone();
+    let _ = Button::new(tr.text("settings_ui.ai.reload"))
+        .tone(ButtonTone::Default)
+        .size(ControlSize::Sm)
+        .mount_with(ui, reload_btn_wrap, move || {
+            push_action(
+                &reload_actions,
+                SettingsAction::Ai(AiAction::ReloadActiveModel),
+            );
+        });
+
     let (init_options, init_ids, init_sel_idx) =
         build_active_model_select_options_entries(&entries, state, selected_id, locale);
     let init_empty = init_ids.is_empty();
@@ -1168,14 +1147,14 @@ pub(super) fn mount_ai_models(
     );
     ui.mount_box(
         hdr,
-        LayoutStyle::default().width(px(124.0)),
+        LayoutStyle::default().width(px(148.0)),
         VisualStyle::default(),
     );
 
     let mut rows = SmallVec::with_capacity(entries.len());
     for entry in entries {
         Separator::horizontal().mount(ui, table_card);
-        let dest = entry_path(&dir, &entry);
+        let dest = model_file_path(&dir, &entry);
         let task = ctx.downloads.iter().find(|t| t.destination == dest);
         let disk = state.disk_status(entry.id);
         let is_deleting = state.deleting.contains(entry.id);
@@ -1217,7 +1196,9 @@ pub(super) fn mount_ai_models(
         last_site: cfg.translation.download_site,
         runtime_badge_wrap,
         runtime_badge,
-        last_runtime_tag: runtime_tag,
+        last_runtime_badge_kind: runtime_badge_kind,
+        reload_btn_wrap,
+        last_reload_visible: reload_visible,
         active_model_select,
         active_model_ids,
         last_installed_mask,
@@ -1233,12 +1214,21 @@ pub(super) fn mount_ai_models(
     }
 }
 
-fn global_runtime_tag(ai_state: &AiModelRuntimeState) -> u8 {
+fn compute_runtime_badge_kind(
+    ai_state: &AiModelRuntimeState,
+    selected_id: Option<&str>,
+    selected_installed: bool,
+    scan_ready: bool,
+) -> RuntimeBadgeKind {
     match ai_state {
-        AiModelRuntimeState::Unloaded => 0,
-        AiModelRuntimeState::Loading(_) => 1,
-        AiModelRuntimeState::Loaded(_) => 2,
-        AiModelRuntimeState::Failed { .. } => 3,
+        AiModelRuntimeState::Loading(_) => RuntimeBadgeKind::Loading,
+        AiModelRuntimeState::Loaded(_) => RuntimeBadgeKind::Loaded,
+        AiModelRuntimeState::Failed { .. } => RuntimeBadgeKind::Failed,
+        AiModelRuntimeState::Unloaded => match selected_id {
+            None => RuntimeBadgeKind::Hidden,
+            Some(_) if scan_ready && !selected_installed => RuntimeBadgeKind::Missing,
+            Some(_) => RuntimeBadgeKind::Standby,
+        },
     }
 }
 
@@ -1251,33 +1241,26 @@ fn row_runtime_tag(ai_state: &AiModelRuntimeState, model_id: &str) -> u8 {
     }
 }
 
-fn runtime_badge_spec(
-    ai_state: &AiModelRuntimeState,
-    locale: Locale,
-) -> Option<(SmolStr, BadgeTone)> {
-    match ai_state {
-        AiModelRuntimeState::Unloaded => None,
-        AiModelRuntimeState::Loading(_) => Some((
-            match locale {
-                Locale::En => SmolStr::new_static("Loading"),
-                Locale::ZhCn => SmolStr::new_static("加载中"),
-            },
-            BadgeTone::Info,
+fn runtime_badge_spec(kind: RuntimeBadgeKind, tr: &Translate) -> Option<(SmolStr, BadgeTone)> {
+    match kind {
+        RuntimeBadgeKind::Hidden => None,
+        RuntimeBadgeKind::Standby => Some((
+            tr.text("settings_ui.ai.runtime_standby"),
+            BadgeTone::Neutral,
         )),
-        AiModelRuntimeState::Loaded(_) => Some((
-            match locale {
-                Locale::En => SmolStr::new_static("Loaded"),
-                Locale::ZhCn => SmolStr::new_static("已加载"),
-            },
-            BadgeTone::Success,
+        RuntimeBadgeKind::Missing => Some((
+            tr.text("settings_ui.ai.runtime_missing"),
+            BadgeTone::Warning,
         )),
-        AiModelRuntimeState::Failed { .. } => Some((
-            match locale {
-                Locale::En => SmolStr::new_static("Load failed"),
-                Locale::ZhCn => SmolStr::new_static("加载失败"),
-            },
-            BadgeTone::Danger,
-        )),
+        RuntimeBadgeKind::Loading => {
+            Some((tr.text("settings_ui.ai.runtime_loading"), BadgeTone::Info))
+        }
+        RuntimeBadgeKind::Loaded => {
+            Some((tr.text("settings_ui.ai.runtime_loaded"), BadgeTone::Success))
+        }
+        RuntimeBadgeKind::Failed => {
+            Some((tr.text("settings_ui.ai.runtime_failed"), BadgeTone::Danger))
+        }
     }
 }
 
@@ -1297,17 +1280,17 @@ fn build_active_model_select_options(
     selected_id: Option<&str>,
     locale: Locale,
 ) -> (Vec<SelectOption>, Vec<SmolStr>, Option<usize>) {
-    let entries: SmallVec<[CatalogEntry; 8]> = rows.iter().map(|r| r.entry).collect();
+    let entries: SmallVec<[AiModelCatalogEntry; 8]> = rows.iter().map(|r| r.entry).collect();
     build_active_model_select_options_entries(&entries, state, selected_id, locale)
 }
 
 fn build_active_model_select_options_entries(
-    entries: &[CatalogEntry],
+    entries: &[AiModelCatalogEntry],
     state: &AiModelsState,
     selected_id: Option<&str>,
     locale: Locale,
 ) -> (Vec<SelectOption>, Vec<SmolStr>, Option<usize>) {
-    let mut installed_entries: SmallVec<[CatalogEntry; 8]> = SmallVec::new();
+    let mut installed_entries: SmallVec<[AiModelCatalogEntry; 8]> = SmallVec::new();
     for &entry in entries {
         if state.disk_status(entry.id).installed {
             installed_entries.push(entry);
@@ -1349,7 +1332,7 @@ struct ModelRowInput<'a> {
 fn mount_model_row(
     ui: &mut UiContext<'_>,
     parent: NodeId,
-    entry: CatalogEntry,
+    entry: AiModelCatalogEntry,
     input: ModelRowInput<'_>,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
@@ -1422,7 +1405,7 @@ fn mount_model_row(
         row,
         LayoutStyle::default()
             .row()
-            .width(px(124.0))
+            .width(px(148.0))
             .flex_shrink(0.0)
             .justify_end()
             .align_center()
@@ -1558,7 +1541,7 @@ fn patch_model_row(
 
 fn mount_row_dynamic_slots(
     ui: &mut UiContext<'_>,
-    entry: &CatalogEntry,
+    entry: &AiModelCatalogEntry,
     status_col: NodeId,
     btn_col: NodeId,
     input: &ModelRowInput<'_>,
@@ -1747,26 +1730,12 @@ fn mount_row_dynamic_slots(
     if installed {
         let rt_tag = row_runtime_tag(ctx.ai_state, entry.id);
         let (badge_text, tone) = match rt_tag {
-            1 => (
-                match tr.locale() {
-                    Locale::En => SmolStr::new_static("Loaded"),
-                    Locale::ZhCn => SmolStr::new_static("已加载"),
-                },
-                BadgeTone::Success,
-            ),
-            2 => (
-                match tr.locale() {
-                    Locale::En => SmolStr::new_static("Loading"),
-                    Locale::ZhCn => SmolStr::new_static("加载中"),
-                },
-                BadgeTone::Info,
-            ),
-            3 => (
-                match tr.locale() {
-                    Locale::En => SmolStr::new_static("Load failed"),
-                    Locale::ZhCn => SmolStr::new_static("加载失败"),
-                },
-                BadgeTone::Danger,
+            1 => (tr.text("settings_ui.ai.runtime_loaded"), BadgeTone::Success),
+            2 => (tr.text("settings_ui.ai.runtime_loading"), BadgeTone::Info),
+            3 => (tr.text("settings_ui.ai.runtime_failed"), BadgeTone::Danger),
+            _ if is_selected => (
+                tr.text("settings_ui.ai.runtime_standby"),
+                BadgeTone::Neutral,
             ),
             _ => (
                 match tr.locale() {
@@ -1792,6 +1761,17 @@ fn mount_row_dynamic_slots(
                     push_action(
                         &use_actions,
                         SettingsAction::Ai(AiAction::SelectActiveModel(Some(use_id.clone()))),
+                    );
+                });
+        } else if is_selected && rt_tag == 3 && supported {
+            let reload_actions = actions.clone();
+            Button::new(tr.text("settings_ui.ai.reload"))
+                .tone(ButtonTone::Default)
+                .size(ControlSize::Xs)
+                .mount_with(ui, btn_col, move || {
+                    push_action(
+                        &reload_actions,
+                        SettingsAction::Ai(AiAction::ReloadActiveModel),
                     );
                 });
         }

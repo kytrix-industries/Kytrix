@@ -788,7 +788,7 @@ fn toolbar_all_popovers_cycle_zero_node_leak_and_clean_unmount() {
 #[test]
 fn toolbar_locale_switch_and_live_ai_status_sync_zero_rebuild() {
     let translator = Arc::new(MockLocalTranslationService::new(
-        LocalTranslationStatus::ModelNotLoaded,
+        LocalTranslationStatus::ModelUnset,
     ));
     let (mut h, _, _, _) = build_1k_harness(
         (960.0, 700.0),
@@ -856,10 +856,7 @@ fn toolbar_locale_switch_and_live_ai_status_sync_zero_rebuild() {
         widget_ref(harness).translation_status() == LocalTranslationStatus::Loading
     });
     h.pump_until_idle(20);
-    assert_contains_text(
-        h.window(),
-        "Download and select a translation model in Settings → AI → Translation.",
-    );
+    assert_contains_text(h.window(), "Loading local AI translation model…");
 
     let counters = news_render_counters();
     assert_eq!(counters.popover_rebuilds, 0);

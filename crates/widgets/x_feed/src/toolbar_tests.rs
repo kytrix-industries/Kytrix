@@ -183,13 +183,22 @@ fn alerts_icon_and_ai_hint_and_asset_class_mapping() {
     );
 
     assert_eq!(ai_status_hint_key(LocalTranslationStatus::Ready), None);
+    assert_eq!(ai_status_hint_key(LocalTranslationStatus::Standby), None);
     assert_eq!(
-        ai_status_hint_key(LocalTranslationStatus::ModelNotLoaded),
+        ai_status_hint_key(LocalTranslationStatus::Loading),
+        Some("widget.x_feed.translate_model_loading_hint")
+    );
+    assert_eq!(
+        ai_status_hint_key(LocalTranslationStatus::ModelUnset),
         Some("widget.x_feed.translate_model_missing_hint")
     );
     assert_eq!(
-        ai_status_hint_key(LocalTranslationStatus::Loading),
-        Some("widget.x_feed.translate_model_missing_hint")
+        ai_status_hint_key(LocalTranslationStatus::ModelFileMissing),
+        Some("widget.x_feed.translate_model_file_missing_hint")
+    );
+    assert_eq!(
+        ai_status_hint_key(LocalTranslationStatus::Failed),
+        Some("widget.x_feed.translate_model_load_failed_hint")
     );
     assert_eq!(
         ai_status_hint_key(LocalTranslationStatus::Unavailable),

@@ -98,10 +98,13 @@ pub const fn alerts_icon_for(alerts: &XFeedAlertConfig) -> IconName {
 
 pub const fn ai_status_hint_key(status: LocalTranslationStatus) -> Option<&'static str> {
     match status {
-        LocalTranslationStatus::Ready => None,
-        LocalTranslationStatus::ModelNotLoaded | LocalTranslationStatus::Loading => {
-            Some("widget.x_feed.translate_model_missing_hint")
+        LocalTranslationStatus::Ready | LocalTranslationStatus::Standby => None,
+        LocalTranslationStatus::Loading => Some("widget.x_feed.translate_model_loading_hint"),
+        LocalTranslationStatus::ModelUnset => Some("widget.x_feed.translate_model_missing_hint"),
+        LocalTranslationStatus::ModelFileMissing => {
+            Some("widget.x_feed.translate_model_file_missing_hint")
         }
+        LocalTranslationStatus::Failed => Some("widget.x_feed.translate_model_load_failed_hint"),
         LocalTranslationStatus::Unavailable => Some("widget.x_feed.translate_unavailable"),
     }
 }

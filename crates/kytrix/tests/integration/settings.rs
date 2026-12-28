@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs::File, sync::Arc, time::Duration};
 
 use audio::catalog::{BUILTIN_PRESETS, DEFAULT_PRESET};
 use config::{
@@ -15,6 +15,9 @@ use i18n::{locale::Locale, translate::Translate};
 use jiff::Timestamp;
 use kytrix::{
     app::{
+        ai_catalog::{
+            catalog_entries, find_catalog_entry, is_model_file_installed, model_file_path,
+        },
         ai_runtime::{AiModelRuntimeState, SwappableLocalTranslator},
         avatar::AVATAR_RESOURCE_ID_BASE,
         services::build_proxy_table,
@@ -2077,7 +2080,12 @@ fn local_translation_service_is_mounted_and_tracks_runtime_status() {
         .service::<dyn LocalTranslationService>()
         .expect("LocalTranslationService mounted on host");
     let expected_unloaded = if SwappableLocalTranslator::is_build_supported() {
-        LocalTranslationStatus::ModelNotLoaded
+        LocalTranslationStatus::ModelUnset
+    } else {
+        LocalTranslationStatus::Unavailable
+    };
+    let expected_failed = if SwappableLocalTranslator::is_build_supported() {
+        LocalTranslationStatus::Failed
     } else {
         LocalTranslationStatus::Unavailable
     };
@@ -2121,7 +2129,7 @@ fn local_translation_service_is_mounted_and_tracks_runtime_status() {
         h.shell.services().ai_translator.state(),
         AiModelRuntimeState::Failed { .. }
     ));
-    assert_eq!(svc.status(), expected_unloaded);
+    assert_eq!(svc.status(), expected_failed);
 
     if SwappableLocalTranslator::is_build_supported() {
         h.shell.services().ai_translator.set_custom_backend(
@@ -2135,8 +2143,196 @@ fn local_translation_service_is_mounted_and_tracks_runtime_status() {
                 .load_model(SmolStr::new_static("missing-model"), missing_path),
         );
         assert!(err_with_loaded.is_err());
-        assert_eq!(svc.status(), LocalTranslationStatus::Ready);
+        assert_eq!(svc.status(), LocalTranslationStatus::Failed);
     }
+}
+
+fn has_visible_text_in_subtree(win: &ui::app::Window, root: NodeId, expected: &str) -> bool {
+    widget::headless::assertions::dom_nodes(win)
+        .into_iter()
+        .any(|n| n.visible && is_descendant(win, n.id, root) && n.text.as_deref() == Some(expected))
+}
+
+fn has_visible_text_containing(win: &ui::app::Window, root: NodeId, needle: &str) -> bool {
+    widget::headless::assertions::dom_nodes(win)
+        .into_iter()
+        .any(|n| {
+            n.visible
+                && is_descendant(win, n.id, root)
+                && n.text.as_deref().is_some_and(|t| t.contains(needle))
+        })
+}
+
+#[test]
+fn settings_ai_runtime_badges_standby_missing_failed_and_reload_cta() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 900.0);
+
+    let entry = find_catalog_entry("hy_mt2_1_8b_1_25bit").expect("catalog entry");
+    let installed_dir = tempfile::tempdir().expect("installed dir");
+    let installed_path = model_file_path(installed_dir.path(), &entry);
+    let f = File::create(&installed_path).expect("create model file");
+    f.set_len(entry.size_bytes).expect("set model length");
+    drop(f);
+
+    let missing_dir = tempfile::tempdir().expect("missing dir");
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.translation.model_directory = Some(installed_dir.path().to_path_buf());
+            cfg.translation.selected_model_id = Some(SmolStr::new_static(entry.id));
+            Ok(())
+        })
+        .expect("configure installed model");
+    h.sync_config();
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::AiTranslation);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+
+    let detail_pane = settings_detail_pane(&h);
+    h.wait_until(Duration::from_secs(5), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        has_visible_text_in_subtree(win, detail_pane, "Standby")
+            && !has_visible_text_in_subtree(win, detail_pane, "No downloaded models")
+    });
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(find_visible_button_by_text(win, detail_pane, "Reload").is_none());
+    }
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.translation.model_directory = Some(missing_dir.path().to_path_buf());
+            Ok(())
+        })
+        .expect("switch to empty dir");
+    h.sync_config();
+    h.wait_until(Duration::from_secs(5), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        has_visible_text_in_subtree(win, detail_pane, "File missing")
+    });
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(find_visible_button_by_text(win, detail_pane, "Reload").is_none());
+    }
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.translation.model_directory = Some(installed_dir.path().to_path_buf());
+            Ok(())
+        })
+        .expect("switch back to installed dir");
+    h.sync_config();
+    h.wait_until(Duration::from_secs(5), |h| {
+        let win = h.headless.window(h.win_id).expect("win");
+        has_visible_text_in_subtree(win, detail_pane, "Standby")
+            && !has_visible_text_in_subtree(win, detail_pane, "No downloaded models")
+    });
+
+    if SwappableLocalTranslator::is_build_supported() {
+        let bogus_path = missing_dir.path().join("does-not-exist.gguf");
+        let err = h.rt.block_on(
+            h.shell
+                .services()
+                .ai_translator
+                .load_model(SmolStr::new_static(entry.id), bogus_path),
+        );
+        assert!(err.is_err());
+
+        h.wait_until(Duration::from_secs(5), |h| {
+            let win = h.headless.window(h.win_id).expect("win");
+            has_visible_text_in_subtree(win, detail_pane, "Load failed")
+                && find_visible_button_by_text(win, detail_pane, "Reload").is_some()
+        });
+
+        let reload_btn = {
+            let win = h.headless.window(h.win_id).expect("win");
+            assert!(!has_visible_text_containing(
+                win,
+                detail_pane,
+                "local AI load error"
+            ));
+            find_visible_button_by_text(win, detail_pane, "Reload").expect("reload btn")
+        };
+        h.click_node(reload_btn);
+        h.wait_until(Duration::from_secs(5), |h| {
+            let win = h.headless.window(h.win_id).expect("win");
+            has_visible_text_containing(win, detail_pane, "local AI load error")
+        });
+    }
+}
+
+#[test]
+fn settings_ai_reset_model_dir_clears_missing_selected_model_and_unloads() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.resize(1280.0, 900.0);
+
+    let default_dir = config::paths::default_models_dir();
+    let entries = catalog_entries();
+    let entry = entries
+        .iter()
+        .copied()
+        .find(|e| !is_model_file_installed(&default_dir, e))
+        .expect("at least one catalog model absent from default dir");
+
+    let custom_dir = tempfile::tempdir().expect("custom dir");
+    let custom_path = model_file_path(custom_dir.path(), &entry);
+    let f = File::create(&custom_path).expect("create model file");
+    f.set_len(entry.size_bytes).expect("set model length");
+    drop(f);
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.translation.model_directory = Some(custom_dir.path().to_path_buf());
+            cfg.translation.selected_model_id = Some(SmolStr::new_static(entry.id));
+            Ok(())
+        })
+        .expect("set custom dir and model");
+    h.shell
+        .services()
+        .ai_translator
+        .set_custom_backend(SmolStr::new_static(entry.id), Arc::new(StubLocalTranslator));
+    h.sync_config();
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::AiTranslation);
+    h.step_ms(16.0);
+    h.step_ms(160.0);
+
+    let detail_pane = settings_detail_pane(&h);
+    let reset_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_visible_button_by_text(win, detail_pane, "Default").expect("Default reset btn")
+    };
+    h.click_node(reset_btn);
+
+    let expected_unloaded = if SwappableLocalTranslator::is_build_supported() {
+        LocalTranslationStatus::ModelUnset
+    } else {
+        LocalTranslationStatus::Unavailable
+    };
+    h.wait_until(Duration::from_secs(5), |h| {
+        let cfg = h.shell.services().config.current();
+        cfg.translation.model_directory.is_none()
+            && cfg.translation.selected_model_id.is_none()
+            && h.shell.services().ai_translator.loaded_model_id().is_none()
+            && h.shell.services().ai_translator.state() == AiModelRuntimeState::Unloaded
+            && h.shell.services().ai_translator.status() == expected_unloaded
+    });
 }
 
 #[test]

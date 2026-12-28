@@ -672,7 +672,7 @@ impl TestHarness {
             Arc::clone(&downloads) as Arc<dyn DownloadManager>,
             Arc::clone(&installer) as Arc<dyn InstallerBackend>,
         );
-        let ai_translator = SwappableLocalTranslator::new(handle.clone());
+        let ai_translator = SwappableLocalTranslator::new(handle.clone(), Arc::clone(&config));
         let audio_backend = Arc::new(MemoryAudioBackend::new());
         let audio_ctrl = audio_backend.controller();
         let audio = Arc::new(

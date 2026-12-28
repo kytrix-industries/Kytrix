@@ -228,6 +228,10 @@ impl LocalTranslationService for MockTranslationService {
     fn subscribe_status(&self) -> watch::Receiver<LocalTranslationStatus> {
         self.status_rx.clone()
     }
+
+    fn ensure_model_loaded(&self) -> LocalTranslationStatus {
+        *self.status_rx.borrow()
+    }
 }
 
 fn sample_entitlements(news: bool) -> SessionEntitlements {
@@ -401,7 +405,7 @@ fn translation_status_watch_and_batch_completion() {
     let rt = build_runtime(false);
     let handle = rt.handle().clone();
     rt.block_on(async move {
-        let (status_tx, status_rx) = watch::channel(LocalTranslationStatus::ModelNotLoaded);
+        let (status_tx, status_rx) = watch::channel(LocalTranslationStatus::ModelUnset);
         let translator = Arc::new(MockTranslationService {
             status_rx,
             delay: None,
@@ -415,7 +419,7 @@ fn translation_status_watch_and_batch_completion() {
         tokio::task::yield_now().await;
         assert_eq!(
             service.drain_translation_status(),
-            vec![LocalTranslationStatus::ModelNotLoaded]
+            vec![LocalTranslationStatus::ModelUnset]
         );
 
         status_tx

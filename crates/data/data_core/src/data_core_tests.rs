@@ -1230,6 +1230,16 @@ impl LocalTranslationService for TestLocalTranslationService {
     fn subscribe_status(&self) -> tokio::sync::watch::Receiver<LocalTranslationStatus> {
         self.status_tx.subscribe()
     }
+
+    fn ensure_model_loaded(&self) -> LocalTranslationStatus {
+        let current = *self.status_tx.borrow();
+        if current.can_auto_load() {
+            let _ = self.status_tx.send(LocalTranslationStatus::Loading);
+            LocalTranslationStatus::Loading
+        } else {
+            current
+        }
+    }
 }
 
 #[tokio::test]
@@ -1238,26 +1248,66 @@ async fn local_translation_status_and_service_lifecycle() {
         LocalTranslationStatus::default(),
         LocalTranslationStatus::Unavailable
     );
-    assert!(!LocalTranslationStatus::Unavailable.is_ready());
-    assert!(!LocalTranslationStatus::ModelNotLoaded.is_ready());
-    assert!(!LocalTranslationStatus::Loading.is_ready());
-    assert!(LocalTranslationStatus::Ready.is_ready());
+    let all_statuses = [
+        LocalTranslationStatus::Unavailable,
+        LocalTranslationStatus::ModelUnset,
+        LocalTranslationStatus::ModelFileMissing,
+        LocalTranslationStatus::Standby,
+        LocalTranslationStatus::Loading,
+        LocalTranslationStatus::Ready,
+        LocalTranslationStatus::Failed,
+    ];
+    for status in all_statuses {
+        assert_eq!(status.is_ready(), status == LocalTranslationStatus::Ready);
+        assert_eq!(
+            status.is_loading(),
+            status == LocalTranslationStatus::Loading
+        );
+        assert_eq!(
+            status.can_auto_load(),
+            status == LocalTranslationStatus::Standby
+        );
+    }
 
-    let svc = TestLocalTranslationService::new(LocalTranslationStatus::ModelNotLoaded, false);
-    assert_eq!(svc.status(), LocalTranslationStatus::ModelNotLoaded);
+    let svc = TestLocalTranslationService::new(LocalTranslationStatus::ModelUnset, false);
+    assert_eq!(svc.status(), LocalTranslationStatus::ModelUnset);
+    assert_eq!(
+        svc.ensure_model_loaded(),
+        LocalTranslationStatus::ModelUnset
+    );
     let mut rx = svc.subscribe_status();
-    assert_eq!(*rx.borrow(), LocalTranslationStatus::ModelNotLoaded);
+    assert_eq!(*rx.borrow(), LocalTranslationStatus::ModelUnset);
 
-    svc.set_status(LocalTranslationStatus::Loading);
+    svc.set_status(LocalTranslationStatus::ModelFileMissing);
+    rx.changed().await.unwrap();
+    assert_eq!(*rx.borrow(), LocalTranslationStatus::ModelFileMissing);
+    assert_eq!(
+        svc.ensure_model_loaded(),
+        LocalTranslationStatus::ModelFileMissing
+    );
+
+    svc.set_status(LocalTranslationStatus::Standby);
+    rx.changed().await.unwrap();
+    assert_eq!(*rx.borrow(), LocalTranslationStatus::Standby);
+    assert!(svc.status().can_auto_load());
+
+    assert_eq!(svc.ensure_model_loaded(), LocalTranslationStatus::Loading);
     rx.changed().await.unwrap();
     assert_eq!(*rx.borrow(), LocalTranslationStatus::Loading);
     assert_eq!(svc.status(), LocalTranslationStatus::Loading);
+    assert!(svc.status().is_loading());
     assert!(!svc.status().is_ready());
+
+    svc.set_status(LocalTranslationStatus::Failed);
+    rx.changed().await.unwrap();
+    assert_eq!(*rx.borrow(), LocalTranslationStatus::Failed);
+    assert_eq!(svc.ensure_model_loaded(), LocalTranslationStatus::Failed);
 
     svc.set_status(LocalTranslationStatus::Ready);
     rx.changed().await.unwrap();
     assert_eq!(*rx.borrow(), LocalTranslationStatus::Ready);
     assert!(svc.status().is_ready());
+    assert_eq!(svc.ensure_model_loaded(), LocalTranslationStatus::Ready);
 
     let batch = svc
         .translate_batch(

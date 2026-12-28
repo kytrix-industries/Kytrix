@@ -605,7 +605,7 @@ impl XFeedWidget {
         self.lightbox_dirty = true;
     }
 
-    fn handle_translate_or_toggle(&mut self, post_id: u64) {
+    fn handle_translate_or_toggle(&mut self, post_id: u64, ctx: &WidgetContext<'_>) {
         match self.translations.peek_state(post_id, self.locale) {
             TranslationEntryRef::Ready(_) => {
                 self.translations.toggle_show_original(post_id);
@@ -623,9 +623,22 @@ impl XFeedWidget {
             TranslationEntryRef::Pending => {}
             TranslationEntryRef::Idle | TranslationEntryRef::Failed(_) => {
                 self.manual_translation_ids.insert(post_id);
+                if matches!(
+                    self.translation_status,
+                    LocalTranslationStatus::Standby
+                        | LocalTranslationStatus::Failed
+                        | LocalTranslationStatus::ModelFileMissing
+                ) && let Some(tr_svc) = ctx.host.service::<dyn LocalTranslationService>()
+                {
+                    let next_status = tr_svc.ensure_model_loaded();
+                    if self.translation_status != next_status {
+                        self.translation_status = next_status;
+                        self.popover_dirty = true;
+                    }
+                }
                 if self.translation_status.is_ready() {
                     self.translations.enqueue_manual(post_id, self.locale);
-                } else if matches!(self.translation_status, LocalTranslationStatus::Loading) {
+                } else if self.translation_status.is_loading() {
                     self.deferred_manual_ids.insert(post_id);
                 }
                 self.auto_tr_dirty = true;
@@ -716,7 +729,7 @@ impl XFeedWidget {
         let tr = ctx.host.language.translate();
         match action {
             InspectorAction::TranslateOrToggle(pid) => {
-                self.handle_translate_or_toggle(pid);
+                self.handle_translate_or_toggle(pid, ctx);
             }
             InspectorAction::CopyText(pid) => {
                 if let Some(post) = self.engine.get_by_id(pid) {
@@ -1207,6 +1220,20 @@ impl XFeedWidget {
                 }
                 XFeedUiAction::ToggleAutoTranslate => {
                     self.config.auto_translate = !self.config.auto_translate;
+                    if self.config.auto_translate
+                        && matches!(
+                            self.translation_status,
+                            LocalTranslationStatus::Standby
+                                | LocalTranslationStatus::Failed
+                                | LocalTranslationStatus::ModelFileMissing
+                        )
+                        && let Some(tr_svc) = ctx.host.service::<dyn LocalTranslationService>()
+                    {
+                        let next_status = tr_svc.ensure_model_loaded();
+                        if self.translation_status != next_status {
+                            self.translation_status = next_status;
+                        }
+                    }
                     self.auto_tr_dirty = true;
                     self.popover_dirty = true;
                     self.feed_dirty = true;
@@ -1267,7 +1294,7 @@ impl XFeedWidget {
                     ctx.mark_config_dirty();
                 }
                 XFeedUiAction::TogglePostTranslation(post_id) => {
-                    self.handle_translate_or_toggle(post_id);
+                    self.handle_translate_or_toggle(post_id, ctx);
                 }
                 XFeedUiAction::CopyPostText(post_id) => {
                     if let Some(post) = self.engine.get_by_id(post_id) {
@@ -1653,6 +1680,9 @@ impl XFeedWidget {
                         view.mark_window_dirty();
                     }
                 }
+                if !status.is_ready() && !status.is_loading() {
+                    self.deferred_manual_ids.clear();
+                }
                 self.popover_dirty = true;
                 self.feed_dirty = true;
                 if self.presentation != InspectorPresentation::Closed {
@@ -1781,18 +1811,40 @@ impl XFeedWidget {
     }
 
     fn schedule_translations(&mut self, ctx: &WidgetContext<'_>) {
-        if !self.translation_status.is_ready() {
-            return;
-        }
         let has_work = self.config.auto_translate
             || self.translations.manual_queue_len() > 0
-            || self.translations.auto_queue_len() > 0;
+            || self.translations.auto_queue_len() > 0
+            || !self.deferred_manual_ids.is_empty();
         if !has_work {
             return;
         }
-        let translator: Option<Arc<dyn LocalTranslator>> = ctx
-            .host
-            .service::<dyn LocalTranslationService>()
+        let tr_svc = ctx.host.service::<dyn LocalTranslationService>();
+        if !self.translation_status.is_ready() {
+            if self.translation_status.can_auto_load()
+                && ((self.config.auto_translate && !self.engine.posts.is_empty())
+                    || !self.deferred_manual_ids.is_empty())
+                && let Some(svc) = tr_svc.as_ref()
+            {
+                let next_status = svc.ensure_model_loaded();
+                if self.translation_status != next_status {
+                    self.translation_status = next_status;
+                    self.popover_dirty = true;
+                    if self.presentation != InspectorPresentation::Closed {
+                        self.inspector_dirty = true;
+                    }
+                }
+            }
+            if !self.translation_status.is_ready() {
+                return;
+            }
+            if !self.deferred_manual_ids.is_empty() {
+                let deferred: Vec<u64> = self.deferred_manual_ids.drain().collect();
+                for pid in deferred {
+                    self.translations.enqueue_manual(pid, self.locale);
+                }
+            }
+        }
+        let translator: Option<Arc<dyn LocalTranslator>> = tr_svc
             .map(|svc| svc as Arc<dyn LocalTranslator>)
             .or_else(|| ctx.host.service::<dyn LocalTranslator>());
         let Some(translator) = translator else {
@@ -2008,7 +2060,17 @@ impl XFeedWidget {
             }
         }
 
-        let tr_state = self.translations.peek_state(post.canonical_id, self.locale);
+        let raw_tr_state = self.translations.peek_state(post.canonical_id, self.locale);
+        let tr_state = if self.translation_status.is_loading()
+            && self.deferred_manual_ids.contains(&post.canonical_id)
+            && matches!(
+                raw_tr_state,
+                TranslationEntryRef::Idle | TranslationEntryRef::Failed(_)
+            ) {
+            TranslationEntryRef::Pending
+        } else {
+            raw_tr_state
+        };
         let show_translated = !self.translations.is_showing_original(post.canonical_id);
         let post_ts = post.raw.content.timestamp_ms;
         let time_hms = format_hms_local(post_ts, self.zone);
@@ -2018,7 +2080,8 @@ impl XFeedWidget {
             .post_url_for(post.canonical_id)
             .unwrap_or_else(|| post_x_url("", post.canonical_id));
         let model_missing = !self.translation_status.is_ready()
-            && !matches!(self.translation_status, LocalTranslationStatus::Loading)
+            && !self.translation_status.is_loading()
+            && !self.translation_status.can_auto_load()
             && (self.manual_translation_ids.contains(&post.canonical_id)
                 || !matches!(tr_state, TranslationEntryRef::Idle));
 

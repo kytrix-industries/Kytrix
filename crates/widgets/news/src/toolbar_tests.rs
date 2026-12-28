@@ -79,15 +79,24 @@ fn alerts_icon_switches_only_when_both_channels_disabled() {
 }
 
 #[test]
-fn ai_status_hint_key_covers_all_four_states() {
+fn ai_status_hint_key_covers_all_seven_states() {
     assert_eq!(ai_status_hint_key(LocalTranslationStatus::Ready), None);
+    assert_eq!(ai_status_hint_key(LocalTranslationStatus::Standby), None);
     assert_eq!(
-        ai_status_hint_key(LocalTranslationStatus::ModelNotLoaded),
+        ai_status_hint_key(LocalTranslationStatus::Loading),
+        Some("widget.news.translate_model_loading_hint")
+    );
+    assert_eq!(
+        ai_status_hint_key(LocalTranslationStatus::ModelUnset),
         Some("widget.news.translate_model_missing_hint")
     );
     assert_eq!(
-        ai_status_hint_key(LocalTranslationStatus::Loading),
-        Some("widget.news.translate_model_missing_hint")
+        ai_status_hint_key(LocalTranslationStatus::ModelFileMissing),
+        Some("widget.news.translate_model_file_missing_hint")
+    );
+    assert_eq!(
+        ai_status_hint_key(LocalTranslationStatus::Failed),
+        Some("widget.news.translate_model_load_failed_hint")
     );
     assert_eq!(
         ai_status_hint_key(LocalTranslationStatus::Unavailable),

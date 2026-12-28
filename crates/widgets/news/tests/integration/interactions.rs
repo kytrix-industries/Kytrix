@@ -362,7 +362,7 @@ fn local_ai_translation_ui_locale_skip_bilingual_cancel_and_passive_no_model() {
     let clock = Arc::new(ManualNewsClock::new(now));
     let audio = make_test_audio_hub();
     let translator = Arc::new(MockLocalTranslationService::new(
-        LocalTranslationStatus::ModelNotLoaded,
+        LocalTranslationStatus::ModelUnset,
     ));
 
     let mut h = make_news_harness(
@@ -1368,7 +1368,7 @@ fn ai_popover_setting_row_sparkle_live_model_status_and_neutral_button() {
     let clock = Arc::new(ManualNewsClock::new(now));
     let audio = make_test_audio_hub();
     let translator = Arc::new(MockLocalTranslationService::new(
-        LocalTranslationStatus::ModelNotLoaded,
+        LocalTranslationStatus::ModelUnset,
     ));
 
     let mut h = make_news_harness(
@@ -1408,14 +1408,41 @@ fn ai_popover_setting_row_sparkle_live_model_status_and_neutral_button() {
         "Download and select a translation model in Settings → AI → Translation.",
     );
 
+    translator.set_status(LocalTranslationStatus::Standby);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::Standby
+    });
+    h.pump_until_idle(20);
+    assert_not_contains_text(
+        h.window(),
+        "Download and select a translation model in Settings → AI → Translation.",
+    );
+
     translator.set_status(LocalTranslationStatus::Loading);
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).translation_status() == LocalTranslationStatus::Loading
     });
     h.pump_until_idle(20);
+    assert_contains_text(h.window(), "Loading local AI translation model…");
+
+    translator.set_status(LocalTranslationStatus::ModelFileMissing);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::ModelFileMissing
+    });
+    h.pump_until_idle(20);
     assert_contains_text(
         h.window(),
-        "Download and select a translation model in Settings → AI → Translation.",
+        "Configured translation model file is missing. Check or re-download it in Settings → AI → Translation.",
+    );
+
+    translator.set_status(LocalTranslationStatus::Failed);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).translation_status() == LocalTranslationStatus::Failed
+    });
+    h.pump_until_idle(20);
+    assert_contains_text(
+        h.window(),
+        "Failed to load local AI translation model. Reload or select another model in Settings → AI → Translation.",
     );
 
     translator.set_status(LocalTranslationStatus::Unavailable);
@@ -1436,9 +1463,9 @@ fn ai_popover_setting_row_sparkle_live_model_status_and_neutral_button() {
     );
     assert_not_contains_text(h.window(), "Local AI translation is unavailable");
 
-    translator.set_status(LocalTranslationStatus::ModelNotLoaded);
+    translator.set_status(LocalTranslationStatus::ModelUnset);
     h.pump_until(Duration::from_secs(3), |harness| {
-        widget_ref(harness).translation_status() == LocalTranslationStatus::ModelNotLoaded
+        widget_ref(harness).translation_status() == LocalTranslationStatus::ModelUnset
     });
     h.pump_until_idle(20);
     assert_contains_text(
@@ -1468,7 +1495,7 @@ fn toolbar_popovers_mutual_exclusion_outside_click_and_short_viewport_scroll() {
     let clock = Arc::new(ManualNewsClock::new(now));
     let audio = make_test_audio_hub();
     let translator = Arc::new(MockLocalTranslationService::new(
-        LocalTranslationStatus::ModelNotLoaded,
+        LocalTranslationStatus::ModelUnset,
     ));
 
     let mut h = make_news_harness(
@@ -2916,4 +2943,167 @@ fn gate2_probe_degenerate_inputs_long_unspaced_tokens_and_unmount_leaks() {
     assert_eq!(h.window().open_overlay_count(), 0);
     assert!(h.window().children(h.window().portal_root()).is_empty());
     assert!(!h.window().has_active_animations());
+}
+
+#[test]
+fn lazy_auto_load_from_standby_manual_and_auto_translate_shows_loading_and_translates_on_ready() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::Standby,
+    ));
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        Some(Arc::clone(&translator)),
+        NewsConfig::default(),
+        (1040.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new(
+                "lazy_1",
+                now.as_i64() - 5_000,
+                "Federal Reserve holds interest rates unchanged",
+            )
+            .build(),
+        ],
+    );
+    wait_for_items(&mut h, 1);
+
+    assert_eq!(translator.ensure_calls(), 0);
+    assert_eq!(translator.calls(), 0);
+
+    let slot = find_slot_for_wire(&h, "lazy_1").expect("lazy_1 slot");
+    click_slot_visual(&mut h, slot);
+    assert!(widget_ref(&h).inspector_open());
+
+    let insp_tr_btn = node_by_a11y_label(&h, "Translate");
+    h.click_node(insp_tr_btn);
+    h.pump_frames(4, 16.0);
+    assert_eq!(translator.ensure_calls(), 1);
+    assert_eq!(
+        widget_ref(&h).translation_status(),
+        LocalTranslationStatus::Loading
+    );
+    assert_not_contains_text(h.window(), "Local AI model not loaded");
+    assert_contains_text(h.window(), "Translating...");
+    assert_eq!(translator.calls(), 0);
+
+    translator.set_status(LocalTranslationStatus::Ready);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        matches!(
+            widget_ref(harness)
+                .translations()
+                .state_for("lazy_1", Locale::En),
+            TranslationEntryState::Ready(_)
+        )
+    });
+    assert_eq!(translator.calls(), 1);
+
+    let hub2 = setup_hub();
+    let clock2 = Arc::new(ManualNewsClock::new(now));
+    let audio2 = make_test_audio_hub();
+    let translator2 = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::Standby,
+    ));
+    let mut h2 = make_news_harness(
+        Arc::clone(&hub2),
+        clock2,
+        audio2,
+        Some(Arc::clone(&translator2)),
+        NewsConfig::default(),
+        (1040.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h2, &hub2, 1);
+    push_news_snapshot(
+        &hub2,
+        vec![
+            NewsItemBuilder::new(
+                "lazy_auto_1",
+                now.as_i64() - 5_000,
+                "Federal Reserve holds interest rates unchanged",
+            )
+            .build(),
+        ],
+    );
+    wait_for_items(&mut h2, 1);
+    h2.set_language(Locale::ZhCn);
+    h2.pump_until_idle(60);
+    assert_eq!(translator2.ensure_calls(), 0);
+
+    let pop = open_toolbar_popover(&mut h2, ToolbarPopoverKind::Ai);
+    click_switch_in_popover(&mut h2, pop, "AI 翻译");
+    h2.pump_until_idle(60);
+    assert_eq!(translator2.ensure_calls(), 1);
+    assert_eq!(
+        widget_ref(&h2).translation_status(),
+        LocalTranslationStatus::Loading
+    );
+    assert_contains_text(h2.window(), "正在加载本地 AI 翻译模型…");
+    close_toolbar_popover(&mut h2);
+
+    translator2.set_status(LocalTranslationStatus::Ready);
+    h2.pump_until(Duration::from_secs(3), |harness| {
+        matches!(
+            widget_ref(harness)
+                .translations()
+                .state_for("lazy_auto_1", Locale::ZhCn),
+            TranslationEntryState::Ready(_)
+        )
+    });
+    assert!(translator2.calls() >= 1);
+}
+
+#[test]
+fn failed_translation_status_does_not_loop_ensure_model_loaded() {
+    let now = default_now_ms();
+    let hub = setup_hub();
+    let clock = Arc::new(ManualNewsClock::new(now));
+    let audio = make_test_audio_hub();
+    let translator = Arc::new(MockLocalTranslationService::new(
+        LocalTranslationStatus::Failed,
+    ));
+    let cfg = NewsConfig {
+        auto_translate: true,
+        ..NewsConfig::default()
+    };
+
+    let mut h = make_news_harness(
+        Arc::clone(&hub),
+        clock,
+        audio,
+        Some(Arc::clone(&translator)),
+        cfg,
+        (1040.0, 720.0),
+        Some("acct_1"),
+    );
+    wait_for_subscription(&mut h, &hub, 1);
+    push_news_snapshot(
+        &hub,
+        vec![
+            NewsItemBuilder::new(
+                "fail_1",
+                now.as_i64() - 5_000,
+                "Federal Reserve holds interest rates unchanged",
+            )
+            .build(),
+        ],
+    );
+    wait_for_items(&mut h, 1);
+    h.set_language(Locale::ZhCn);
+    for _ in 0..20 {
+        h.pump_frame(16.0);
+    }
+
+    assert_eq!(translator.ensure_calls(), 0);
+    assert_eq!(translator.calls(), 0);
 }
