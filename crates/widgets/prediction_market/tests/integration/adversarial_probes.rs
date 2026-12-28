@@ -12,8 +12,11 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    event::{InputKind, Modifiers, PointerButton},
+    color::Color,
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    theme::Theme,
+    tree::NodeId,
 };
 use widget::{
     headless::assertions::{assert_contains_text, assert_no_zero_size_charts, assert_not_blank},
@@ -21,7 +24,8 @@ use widget::{
 };
 use widget_prediction_market::{
     clock::ManualPredictionClock,
-    config::{DetailTab, PredictionMarketTabConfig, PrimarySubpanelTab, WidgetMode},
+    config::{DetailTab, PredictionMarketTabConfig, PrimarySubpanelTab, SubPanelDock, WidgetMode},
+    viewport::DetailHostMode,
 };
 
 use crate::fixtures::{
@@ -576,5 +580,333 @@ fn series_loading_error_empty_and_single_point_states() {
         plot_r.origin.y.0 + plot_r.size.height.0 * 0.5,
     );
     h.pump_until_idle(20);
+    h.assert_rendered_text_integrity();
+}
+
+fn effective_node_fill(window: &ui::app::Window, node: NodeId) -> Color {
+    window
+        .node_motion(node)
+        .fill
+        .or_else(|| window.visual_style(node).map(|v| v.background))
+        .unwrap_or(Color::TRANSPARENT)
+}
+
+fn colors_close(a: Color, b: Color) -> bool {
+    let ca = a.to_srgb_u8();
+    let cb = b.to_srgb_u8();
+    ca[0].abs_diff(cb[0]) <= 3
+        && ca[1].abs_diff(cb[1]) <= 3
+        && ca[2].abs_diff(cb[2]) <= 3
+        && ca[3].abs_diff(cb[3]) <= 3
+}
+
+#[test]
+fn d6_detail_splitter_pointer_capture_release_on_hide_modal_and_cancel() {
+    let hub = MockPredictionHub::new();
+    let specs: Vec<(String, String)> = (0..10)
+        .map(|i| (format!("m-{i:02}"), format!("Outcome {i:02}")))
+        .collect();
+    let spec_refs: Vec<(&str, &str, f64, &str)> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, (id, lbl))| (id.as_str(), lbl.as_str(), 0.55 - (i as f64) * 0.04, "macro"))
+        .collect();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d6-cancel",
+        "Detail Splitter Capture Release Probe",
+        &spec_refs,
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let all_legs: Vec<_> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    hub.set_event_detail(detail);
+    let series = make_series_for_range(&all_legs, PredictionRange::All, 64, BASE_NOW_MS, false);
+    hub.set_series_default(ev.clone(), series.clone());
+    hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
+    for l in &all_legs {
+        hub.set_book(
+            l.clone(),
+            Ok(make_book(l.clone(), 24, Decimal::new(1, 2), BASE_NOW_MS)),
+        );
+    }
+
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.42,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("m-00")),
+                detail_tab: DetailTab::YesNoChart,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        hub,
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+            && pm_widget(harness, &harness.primary_pane).detail_host_mode()
+                == DetailHostMode::DockRight
+    });
+    h.pump_until_idle(25);
+
+    let theme = Theme::dark();
+    let (det_spl, det_hl, det_slot) = {
+        let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
+        (
+            sub.detail_splitter(),
+            sub.detail_divider_hairline(),
+            sub.detail_inline_slot(),
+        )
+    };
+
+    let spl_r = h.rect_of(det_spl);
+    let sp_start = LogicalPoint::new(
+        px(spl_r.origin.x.0 + spl_r.size.width.0 * 0.5),
+        px(spl_r.origin.y.0 + spl_r.size.height.0 * 0.5),
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: sp_start,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: sp_start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    assert_eq!(
+        h.window().pointer_capture(),
+        Some(det_spl),
+        "PointerDown on detail_splitter must capture pointer"
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sp_start.x.0 - 80.0), sp_start.y),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(30);
+    assert!(
+        colors_close(
+            effective_node_fill(h.window(), det_hl),
+            theme.palette.accent
+        ),
+        "dragging detail_splitter must keep hairline accent-highlighted"
+    );
+    let w_at_cancel = h.rect_of(det_slot).size.width.0;
+
+    h.headless.inject_input(h.win, InputKind::PointerCancel);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(4.0), px(4.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(30);
+    assert_eq!(
+        h.window().pointer_capture(),
+        None,
+        "PointerCancel must release detail_splitter pointer capture"
+    );
+    assert!(
+        colors_close(
+            effective_node_fill(h.window(), det_hl),
+            theme.palette.divider
+        ),
+        "hairline must revert to palette.divider after PointerCancel"
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sp_start.x.0 + 180.0), sp_start.y),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(20);
+    assert!(
+        (h.rect_of(det_slot).size.width.0 - w_at_cancel).abs() < 1.0,
+        "detail splitter drag must stay stopped after PointerCancel"
+    );
+
+    let spl_r2 = h.rect_of(det_spl);
+    let sp2 = LogicalPoint::new(
+        px(spl_r2.origin.x.0 + spl_r2.size.width.0 * 0.5),
+        px(spl_r2.origin.y.0 + spl_r2.size.height.0 * 0.5),
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: sp2,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: sp2,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    assert_eq!(h.window().pointer_capture(), Some(det_spl));
+
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(600.0), px(420.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_until_idle(30);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::Hidden,
+        "narrow resize must transition inline detail into Tier 3 Hidden"
+    );
+    assert_eq!(
+        h.window().pointer_capture(),
+        None,
+        "transition to Hidden during drag must release detail_splitter pointer capture"
+    );
+
+    let (_, row0) = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.outcomes())
+        .and_then(|o| o.first_bar_and_row())
+        .expect("outcome row in Tier 3");
+    let r0 = h.visual_rect_of(row0);
+    h.click(
+        r0.origin.x.0 + r0.size.width.0 * 0.5,
+        r0.origin.y.0 + r0.size.height.0 * 0.5,
+    );
+    h.pump_until_idle(25);
+    assert!(
+        h.window().has_open_modal(),
+        "subsequent outcome click must not be blocked and must open Detail Modal"
+    );
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+    assert!(!h.window().has_open_modal());
+
+    h.headless.resize_window(
+        h.win,
+        LogicalSize::new(px(1400.0), px(900.0)),
+        ScaleFactor::ONE,
+    );
+    h.pump_until_idle(30);
+    let (_, reopen_row) = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.outcomes())
+        .and_then(|o| o.first_bar_and_row())
+        .expect("outcome row to reopen detail");
+    let rr = h.visual_rect_of(reopen_row);
+    h.click(
+        rr.origin.x.0 + rr.size.width.0 * 0.5,
+        rr.origin.y.0 + rr.size.height.0 * 0.5,
+    );
+    h.pump_until_idle(30);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight
+    );
+
+    let spl_r3 = h.rect_of(det_spl);
+    let sp3 = LogicalPoint::new(
+        px(spl_r3.origin.x.0 + spl_r3.size.width.0 * 0.5),
+        px(spl_r3.origin.y.0 + spl_r3.size.height.0 * 0.5),
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: sp3,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: sp3,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    assert_eq!(h.window().pointer_capture(), Some(det_spl));
+
+    h.headless.activate_a11y(h.win);
+    h.pump_frame(16.6);
+    let a11y_update = h.headless.take_a11y_update(h.win).expect("a11y tree");
+    let rules_ak_id = a11y_update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == accesskit::Role::Tab && n.label() == Some("Rules"))
+        .map(|(id, _)| *id)
+        .expect("Rules tab accesskit node");
+    assert!(h.headless.dispatch_a11y_action(
+        h.win,
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: rules_ak_id,
+            data: None,
+        },
+    ));
+    h.pump_until_idle(30);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane)
+            .active_tab_config()
+            .expect("cfg")
+            .primary_tab,
+        PrimarySubpanelTab::Rules
+    );
+    assert_eq!(
+        h.window().pointer_capture(),
+        None,
+        "switching to Rules tab mid-drag must release detail_splitter pointer capture"
+    );
+
+    h.click_text("Outcomes");
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(30);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane)
+            .active_tab_config()
+            .expect("cfg")
+            .primary_tab,
+        PrimarySubpanelTab::Outcomes
+    );
+    assert!(
+        colors_close(
+            effective_node_fill(h.window(), det_hl),
+            theme.palette.divider
+        ),
+        "hairline must be back to palette.divider after Rules roundtrip"
+    );
     h.assert_rendered_text_integrity();
 }

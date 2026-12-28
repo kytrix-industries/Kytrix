@@ -835,7 +835,7 @@ impl ScannerView {
         let first_idx = ((self.scroll_y / eff_h).floor().max(0.0) as usize).min(total_rows);
         let vis_count = compute_visible_pool_count(vp_h, eff_h, 2, 16);
         let end_idx = (first_idx + vis_count).min(total_rows);
-        self.ensure_slots(ui, vis_count);
+        self.ensure_slots(ui, total_rows.min(vis_count));
 
         self.pool.reconcile((first_idx..end_idx).filter_map(|ri| {
             scanner

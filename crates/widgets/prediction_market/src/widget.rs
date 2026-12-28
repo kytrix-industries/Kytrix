@@ -2184,14 +2184,7 @@ impl PredictionMarketBody {
                             }
                         };
                         self.detail_inline_prefs.dock_pref = Some(next_pref);
-                        self.dirty.insert(
-                            DirtyFlags::SUBPANEL_LAYOUT
-                                | DirtyFlags::OUTCOMES
-                                | DirtyFlags::DETAIL_BASE_CHART
-                                | DirtyFlags::BOOK
-                                | DirtyFlags::DEPTH
-                                | DirtyFlags::TRADES,
-                        );
+                        self.dirty.insert(DirtyFlags::SUBPANEL_LAYOUT);
                     }
                 }
                 ViewAction::DetailSplitterDragExtent { dock, extent_px } => {
@@ -2244,14 +2237,7 @@ impl PredictionMarketBody {
                                 self.detail_inline_prefs.bottom_height_px = Some(clamped);
                             }
                         }
-                        self.dirty.insert(
-                            DirtyFlags::SUBPANEL_LAYOUT
-                                | DirtyFlags::OUTCOMES
-                                | DirtyFlags::DETAIL_BASE_CHART
-                                | DirtyFlags::BOOK
-                                | DirtyFlags::DEPTH
-                                | DirtyFlags::TRADES,
-                        );
+                        self.dirty.insert(DirtyFlags::SUBPANEL_LAYOUT);
                     }
                 }
                 ViewAction::ChartHoverMove { surface, x, y } => {
@@ -2938,14 +2924,6 @@ impl PredictionMarketBody {
                             | DirtyFlags::OUTCOMES
                             | DirtyFlags::STREAMS
                             | DirtyFlags::POPOVER_SYNC,
-                    );
-                } else {
-                    self.dirty.insert(
-                        DirtyFlags::OUTCOMES
-                            | DirtyFlags::DETAIL_BASE_CHART
-                            | DirtyFlags::BOOK
-                            | DirtyFlags::DEPTH
-                            | DirtyFlags::TRADES,
                     );
                 }
             }

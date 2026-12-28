@@ -6,6 +6,7 @@ use market_model::{
     error::{MarketError, VenueLoadState},
     instrument::{InstrumentSelection, ListingKey},
     market::{OrderBookLevel, TradeSide},
+    ports::{CatalogReader, MarketDataSource, VenueDirectory},
     prediction::{
         PredictionCategory, PredictionEventRef, PredictionEventsPage, PredictionEventsSort,
         PredictionLegRef, PredictionOracleStatus, PredictionOrderBook, PredictionPricePoint,
@@ -16,14 +17,15 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
+    color::Color,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{
-        DomDumpNode, RenderedTextSample, effective_opacity, node_effective_screen_rect,
-        node_text_style,
+        DomDumpNode, HeadlessBackend, RenderedTextSample, effective_opacity,
+        node_effective_screen_rect, node_text_style,
     },
     kit::{context::UiContext, icon::IconName},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
-    theme::MarketColorScheme,
+    theme::{MarketColorScheme, Theme},
     tree::NodeId,
 };
 use widget::{
@@ -39,18 +41,23 @@ use widget::{
     },
     identity::WidgetInstanceId,
     instrument_tabs::{InstrumentTabEntry, InstrumentTabsConfig},
-    persistence::{FollowGroup, TabId},
+    persistence::{
+        FollowGroup, PaneContentSpec, PaneId, PaneSpec, SplitOrientation, SplitRatio, TabId,
+        VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
+        WorkspaceLayout, WorkspacesDocument,
+    },
+    registry::WidgetRegistry,
     services::VenueHostRequest,
     status::WidgetSurface,
 };
 use widget_prediction_market::{
-    clock::ManualPredictionClock,
+    clock::{ManualPredictionClock, PredictionClock},
     config::{
         BookMode, ChartMode, ChartScale, CurveStyle, DetailTab, MAX_PINNED_MARKETS, OddsUnit,
         PredictionMarketTabConfig, PrimarySubpanelTab, SubPanelDock, WidgetMode,
     },
     viewport::DetailHostMode,
-    widget::{CUE_WHALE_TRADE, PredictionMarketWidget},
+    widget::{CUE_WHALE_TRADE, PredictionMarketWidget, WIDGET_ID},
 };
 
 use crate::fixtures::{
@@ -3326,8 +3333,8 @@ fn dec04_subpanel_fill_icons_effective_dock_toggle_and_tint_only_button() {
                 ..PredictionMarketTabConfig::default()
             },
         ),
-        hub,
-        clock,
+        Arc::clone(&hub),
+        Arc::clone(&clock),
         None,
         None,
         LogicalSize::new(px(1200.0), px(700.0)),
@@ -3518,6 +3525,47 @@ fn dec04_subpanel_fill_icons_effective_dock_toggle_and_tint_only_button() {
     let btn_r2 =
         node_effective_screen_rect(h.window(), dock_toggle_node).expect("dock button restored");
     assert!(btn_r2.size.width.0 >= 20.0);
+
+    h.click_a11y(accesskit::Role::Button, "Switch to top-bottom split");
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane)
+            .active_tab_config()
+            .expect("cfg")
+            .subpanel_dock,
+        SubPanelDock::Bottom
+    );
+    let saved_raw = VersionedWidgetConfig::encode(&Widget::config(pm_widget(&h, &h.primary_pane)))
+        .expect("encode config");
+    let decoded_cfg: InstrumentTabsConfig<PredictionMarketTabConfig> =
+        saved_raw.decode().expect("decode config");
+    let mut h_reload = mount_single_pane(
+        decoded_cfg,
+        hub,
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1200.0), px(700.0)),
+    );
+    wait_monitor_ready(&mut h_reload);
+    assert_eq!(
+        pm_widget(&h_reload, &h_reload.primary_pane)
+            .active_tab_config()
+            .expect("reloaded cfg")
+            .subpanel_dock,
+        SubPanelDock::Bottom,
+        "subpanel_dock must persist across reload"
+    );
+    let (cr_rel, ir_rel) = {
+        let sub = pm_widget(&h_reload, &h_reload.primary_pane)
+            .subpanel()
+            .expect("subpanel");
+        (
+            h_reload.rect_of(sub.chart_slot()),
+            h_reload.rect_of(sub.inspector_slot()),
+        )
+    };
+    assert!(ir_rel.origin.y.0 >= cr_rel.bottom().0 - 1.0);
 }
 
 #[test]
@@ -4953,4 +5001,2381 @@ fn dec10_monitor_toolbar_x_order_elastic_category_and_group_sig_sync() {
     );
 
     h.run_standard_ui_gates();
+}
+
+fn effective_node_fill(window: &ui::app::Window, node: NodeId) -> Color {
+    window
+        .node_motion(node)
+        .fill
+        .or_else(|| window.visual_style(node).map(|v| v.background))
+        .unwrap_or(Color::TRANSPARENT)
+}
+
+fn colors_close(a: Color, b: Color) -> bool {
+    let ca = a.to_srgb_u8();
+    let cb = b.to_srgb_u8();
+    ca[0].abs_diff(cb[0]) <= 3
+        && ca[1].abs_diff(cb[1]) <= 3
+        && ca[2].abs_diff(cb[2]) <= 3
+        && ca[3].abs_diff(cb[3]) <= 3
+}
+
+fn assert_node_hidden(window: &ui::app::Window, node: NodeId, name: &str) {
+    let rect = node_effective_screen_rect(window, node);
+    assert!(
+        rect.is_none_or(|r| r.size.width.0 < 1.0 || r.size.height.0 < 1.0),
+        "{name} expected hidden, got visible rect {rect:?}"
+    );
+}
+
+fn assert_bar_geometry(
+    window: &ui::app::Window,
+    bar_root: NodeId,
+    expected_h: f32,
+    expected_pad_x: f32,
+    has_bottom_divider: bool,
+    label: &str,
+) {
+    let bar_r = node_effective_screen_rect(window, bar_root)
+        .unwrap_or_else(|| panic!("{label}: bar_root not visible"));
+    assert!(
+        (bar_r.size.height.0 - expected_h).abs() <= 0.5,
+        "{label}: bar height {:.2} != {expected_h:.1}±0.5",
+        bar_r.size.height.0
+    );
+    let children = window.children(bar_root);
+    assert!(
+        !children.is_empty(),
+        "{label}: bar_root must have inner row child"
+    );
+    let row_node = children[0];
+    let row_r = node_effective_screen_rect(window, row_node)
+        .unwrap_or_else(|| panic!("{label}: inner row not visible"));
+    let expected_row_h = if has_bottom_divider {
+        expected_h - 1.0
+    } else {
+        expected_h
+    };
+    assert!(
+        (row_r.size.height.0 - expected_row_h).abs() <= 0.5,
+        "{label}: inner row height {:.2} != {expected_row_h:.1}±0.5",
+        row_r.size.height.0
+    );
+    let first_vis_child = window.children(row_node).into_iter().find_map(|c| {
+        node_effective_screen_rect(window, c)
+            .filter(|r| r.size.width.0 >= 1.0 && r.size.height.0 >= 1.0)
+    });
+    if let Some(first_r) = first_vis_child {
+        let left_pad = first_r.origin.x.0 - row_r.origin.x.0;
+        assert!(
+            (left_pad - expected_pad_x).abs() <= 0.6,
+            "{label}: left pad_x {left_pad:.2} != {expected_pad_x:.1}±0.6"
+        );
+    }
+    if has_bottom_divider {
+        assert!(
+            children.len() >= 2,
+            "{label}: expected bottom 1px divider child"
+        );
+        let div_node = *children.last().expect("divider");
+        let div_r = node_effective_screen_rect(window, div_node)
+            .unwrap_or_else(|| panic!("{label}: bottom divider not visible"));
+        assert!(
+            (div_r.size.height.0 - 1.0).abs() <= 0.5,
+            "{label}: divider height {:.2} != 1.0±0.5",
+            div_r.size.height.0
+        );
+        assert!(
+            (div_r.bottom().0 - bar_r.bottom().0).abs() <= 0.6,
+            "{label}: divider bottom {:.2} != bar bottom {:.2}",
+            div_r.bottom().0,
+            bar_r.bottom().0
+        );
+        assert!(
+            (div_r.size.width.0 - bar_r.size.width.0).abs() <= 0.6,
+            "{label}: divider width {:.2} != bar width {:.2}",
+            div_r.size.width.0,
+            bar_r.size.width.0
+        );
+    }
+}
+
+fn subtree_texts(window: &ui::app::Window, root: NodeId) -> Vec<String> {
+    ui::headless::dump_dom_nodes(window)
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && effective_opacity(window, n.id) > 0.05
+                && is_descendant_of(window, n.id, root)
+        })
+        .filter_map(|n| n.text)
+        .filter(|t| !t.trim().is_empty())
+        .collect()
+}
+
+fn max_visible_row_bottom(h: &WidgetHarness, rows: &[NodeId]) -> f32 {
+    rows.iter()
+        .map(|&n| h.visual_rect_of(n).bottom().0)
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+#[test]
+fn d1_staggered_hover_peek_parity_and_ruler_vig_norm() {
+    let hub = MockPredictionHub::new();
+    let day_ms: i64 = 86_400_000;
+    let dec13_ms = BASE_NOW_MS - 15 * day_ms;
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d1-thunder",
+        "Thunder vs. Rockets",
+        &[
+            ("m-ou1", "O/U 220.5", 0.20, "totals"),
+            ("m-thunder", "Thunder", 0.55, "winner"),
+            ("m-ou2", "O/U 225.5", 0.18, "totals"),
+            ("m-ou3", "O/U 230.5", 0.17, "totals"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let ou1_leg = detail.markets[0].default_leg.clone().expect("ou1 leg");
+    let thunder_leg = detail.markets[1].default_leg.clone().expect("thunder leg");
+    let ou2_leg = detail.markets[2].default_leg.clone().expect("ou2 leg");
+    let ou3_leg = detail.markets[3].default_leg.clone().expect("ou3 leg");
+    hub.set_event_detail(detail);
+
+    let thunder_pts: Vec<PredictionPricePoint> = (0..=15)
+        .map(|d| {
+            let p = if d <= 9 {
+                0.44 + (d as f64) * (0.11 / 9.0)
+            } else {
+                0.55 + ((d - 9) as f64) * 0.005
+            };
+            PredictionPricePoint {
+                timestamp: ts(dec13_ms + d * day_ms),
+                probability: dec(p),
+            }
+        })
+        .collect();
+    let late_pts = |val: f64| -> Vec<PredictionPricePoint> {
+        (13..=15)
+            .map(|d| PredictionPricePoint {
+                timestamp: ts(dec13_ms + d * day_ms),
+                probability: dec(val),
+            })
+            .collect()
+    };
+    let series = vec![
+        PredictionSeries {
+            leg: ou1_leg,
+            points: late_pts(0.92),
+            candles: Vec::new(),
+        },
+        PredictionSeries {
+            leg: thunder_leg,
+            points: thunder_pts,
+            candles: Vec::new(),
+        },
+        PredictionSeries {
+            leg: ou2_leg,
+            points: late_pts(0.55),
+            candles: Vec::new(),
+        },
+        PredictionSeries {
+            leg: ou3_leg,
+            points: late_pts(0.55),
+            candles: Vec::new(),
+        },
+    ];
+    hub.set_series_default(ev.clone(), series.clone());
+    hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
+
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                pinned_market_ids: vec![
+                    SmolStr::new_static("m-ou1"),
+                    SmolStr::new_static("m-thunder"),
+                    SmolStr::new_static("m-ou2"),
+                    SmolStr::new_static("m-ou3"),
+                ],
+                vig_normalized: true,
+                curve_style: CurveStyle::Linear,
+                chart_scale: ChartScale::Auto,
+                subpanel_open: false,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        hub,
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1200.0), px(700.0)),
+    );
+    wait_monitor_ready(&mut h);
+
+    let plot_r = h.rect_of(
+        pm_widget(&h, &h.primary_pane)
+            .chart_surface()
+            .expect("chart")
+            .plot_host(),
+    );
+    let dec22_x = plot_r.origin.x.0 + 6.0 + (plot_r.size.width.0 - 12.0) * (9.0 / 15.0);
+    let mid_y = plot_r.origin.y.0 + plot_r.size.height.0 * 0.45;
+    h.hover(dec22_x, mid_y);
+    h.pump_until_idle(20);
+
+    let card_dec22 = pm_widget(&h, &h.primary_pane)
+        .chart_surface()
+        .and_then(|c| c.hover_card_node())
+        .expect("HoverCard must show on Dec 22 for Thunder");
+    let card_texts_dec22 = subtree_texts(h.window(), card_dec22);
+    assert!(
+        card_texts_dec22.iter().any(|t| t == "Thunder"),
+        "Dec 22 HoverCard must include Thunder, got {card_texts_dec22:?}"
+    );
+    assert!(
+        card_texts_dec22.iter().any(|t| t == "50.0%"),
+        "Dec 22 Thunder vig-normalized value must be 50.0% (0.55/1.10), got {card_texts_dec22:?}"
+    );
+    for absent in ["O/U 220.5", "O/U 225.5", "O/U 230.5"] {
+        assert!(
+            !card_texts_dec22.iter().any(|t| t == absent),
+            "not-yet-started series {absent} must be omitted on Dec 22, got {card_texts_dec22:?}"
+        );
+    }
+    let y_pill = pm_widget(&h, &h.primary_pane)
+        .chart_surface()
+        .expect("chart")
+        .hover_y_pill();
+    assert!(effective_opacity(h.window(), y_pill) > 0.5);
+
+    let br0 = h.headless.batch_rebuilds(h.win);
+    let base0 = pm_widget(&h, &h.primary_pane).base_chart_builds();
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(
+                px(dec22_x),
+                px(plot_r.origin.y.0 + plot_r.size.height.0 * 0.72),
+            ),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let y_out = h.pump_frame(16.6);
+    assert!(
+        !y_out.did_layout && !y_out.did_paint && y_out.motion_only_update,
+        "Y move in staggered zone must hit pure motion_only_update (peek_snapped_ts parity), got {y_out:?}"
+    );
+    assert_eq!(h.headless.batch_rebuilds(h.win) - br0, 0);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).base_chart_builds() - base0,
+        0
+    );
+
+    let dec27_x = plot_r.origin.x.0 + 6.0 + (plot_r.size.width.0 - 12.0) * (14.0 / 15.0);
+    h.hover(dec27_x, mid_y);
+    h.pump_until_idle(20);
+    let card_dec27 = pm_widget(&h, &h.primary_pane)
+        .chart_surface()
+        .and_then(|c| c.hover_card_node())
+        .expect("HoverCard must show on Dec 27");
+    let card_texts_dec27 = subtree_texts(h.window(), card_dec27);
+    for expected in ["Thunder", "O/U 220.5", "O/U 225.5", "O/U 230.5"] {
+        assert!(
+            card_texts_dec27.iter().any(|t| t == expected),
+            "Dec 27 HoverCard must include {expected}, got {card_texts_dec27:?}"
+        );
+    }
+
+    let legend_chips = pm_widget(&h, &h.primary_pane)
+        .chart_surface()
+        .expect("chart")
+        .legend_chip_nodes();
+    assert_eq!(legend_chips.len(), 4);
+    h.click_node(legend_chips[1]);
+    h.pump_until_idle(20);
+
+    h.hover(dec22_x, mid_y);
+    h.pump_until_idle(20);
+    assert!(
+        pm_widget(&h, &h.primary_pane)
+            .chart_surface()
+            .and_then(|c| c.hover_card_node())
+            .is_none(),
+        "out-of-range hover must suppress HoverCard when zero visible series cover timestamp"
+    );
+    assert!(
+        effective_opacity(h.window(), y_pill) < 0.05,
+        "out-of-range hover must hide hover_y_pill"
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(
+                px(dec22_x),
+                px(plot_r.origin.y.0 + plot_r.size.height.0 * 0.25),
+            ),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    assert!(
+        pm_widget(&h, &h.primary_pane)
+            .chart_surface()
+            .and_then(|c| c.hover_card_node())
+            .is_none(),
+        "vertical Y move in out-of-range zone must NOT resurrect empty HoverCard"
+    );
+
+    h.click_node(legend_chips[1]);
+    h.pump_until_idle(20);
+
+    let dec13_x = plot_r.origin.x.0 + 6.0;
+    let p_start = LogicalPoint::new(px(dec13_x), px(mid_y));
+    let p_end = LogicalPoint::new(px(dec22_x), px(mid_y));
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: p_start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: p_end,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    h.pump_until_idle(20);
+    let ruler_txt = h
+        .visible_texts()
+        .into_iter()
+        .find(|t| t.contains("pp") && t.contains('·'))
+        .expect("ruler delta pill text");
+    let delta_str = ruler_txt
+        .trim_start_matches('Δ')
+        .trim()
+        .split("pp")
+        .next()
+        .expect("pp prefix")
+        .trim();
+    let delta_pp: f64 = delta_str
+        .parse()
+        .unwrap_or_else(|e| panic!("failed to parse ruler delta from {ruler_txt:?}: {e}"));
+    assert!(
+        (delta_pp - 10.0).abs() < 0.1,
+        "ruler must skip out-of-range O/U leg and apply vig_scale_factor (expected +10.0pp, got {delta_pp:.2}pp from {ruler_txt:?})"
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: p_end,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::SHIFT,
+        },
+    );
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(20);
+
+    let left_anchor_x = plot_r.origin.x.0 + 6.0 + (plot_r.size.width.0 - 12.0) * 0.25;
+    for _ in 0..8 {
+        h.wheel_px(left_anchor_x, mid_y, 0.0, -240.0, Modifiers::empty());
+    }
+    h.pump_until_idle(20);
+    let vp_zoomed = *pm_widget(&h, &h.primary_pane).viewport();
+    assert!(
+        vp_zoomed.x_max_ms < (dec13_ms + 12 * day_ms) as f64,
+        "expected zoomed viewport strictly left of Dec 26, got x_max_ms={}",
+        vp_zoomed.x_max_ms
+    );
+    let right_axis_node = pm_widget(&h, &h.primary_pane)
+        .chart_surface()
+        .expect("chart")
+        .right_axis_col();
+    let right_axis_texts = subtree_texts(h.window(), right_axis_node);
+    assert!(
+        !right_axis_texts
+            .iter()
+            .any(|t| t == "83.6%" || t == "92.0%"),
+        "zooming strictly left of Dec 26 must hide out-of-view O/U end pill and keep Auto Y bounds clean: {right_axis_texts:?}"
+    );
+    for t in &right_axis_texts {
+        if let Some(pct_s) = t.strip_suffix('%')
+            && let Ok(v) = pct_s.parse::<f64>()
+        {
+            assert!(
+                v < 70.0,
+                "Auto Y tick {t} was polluted by off-screen Dec 26 92% O/U series: {right_axis_texts:?}"
+            );
+        }
+    }
+    h.assert_rendered_text_integrity();
+}
+
+#[test]
+fn d2_clean_full_area_empty_states_all_five_surfaces_and_ok_empty_no_loop() {
+    let hub = MockPredictionHub::new();
+    let main_empty_detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d2-main-empty",
+        "Main Empty Series Event",
+        &[("me-1", "Empty Outcome", 0.50, "macro")],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev_main_empty = main_empty_detail.event.clone();
+    hub.set_event_detail(main_empty_detail);
+    hub.queue_series_response(160, Err(MarketError::RateLimited));
+    hub.queue_series_response(0, Ok(Vec::new()));
+
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut h_main = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev_main_empty)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev_main_empty),
+                detail_dismissed_by_user: true,
+                subpanel_open: false,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        None,
+        None,
+        LogicalSize::new(px(1024.0), px(640.0)),
+    );
+    h_main.pump_until(Duration::from_secs(2), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .event_detail()
+            .is_some()
+    });
+    assert_contains_text(h_main.window(), "Loading probability history");
+    {
+        let cs = pm_widget(&h_main, &h_main.primary_pane)
+            .chart_surface()
+            .expect("main chart");
+        assert_node_hidden(h_main.window(), cs.legend_bar_node(), "main loading legend");
+        assert_node_hidden(h_main.window(), cs.right_axis_col(), "main loading y-axis");
+        assert_node_hidden(h_main.window(), cs.x_bar_node(), "main loading x-bar");
+    }
+
+    h_main.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "Retry")
+    });
+    h_main.pump_until_idle(20);
+    {
+        let cs = pm_widget(&h_main, &h_main.primary_pane)
+            .chart_surface()
+            .expect("main chart");
+        assert_node_hidden(h_main.window(), cs.legend_bar_node(), "main error legend");
+        assert_node_hidden(h_main.window(), cs.right_axis_col(), "main error y-axis");
+        assert_node_hidden(h_main.window(), cs.x_bar_node(), "main error x-bar");
+    }
+
+    h_main.click_text("Retry");
+    h_main.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("No probability history available"))
+    });
+    h_main.pump_until_idle(20);
+    let main_empty_rpcs = hub.rpc_counts().series;
+    {
+        let cs = pm_widget(&h_main, &h_main.primary_pane)
+            .chart_surface()
+            .expect("main chart");
+        assert_node_hidden(h_main.window(), cs.legend_bar_node(), "main empty legend");
+        assert_node_hidden(h_main.window(), cs.right_axis_col(), "main empty y-axis");
+        assert_node_hidden(h_main.window(), cs.x_bar_node(), "main empty x-bar");
+        let root_r = h_main.rect_of(cs.root());
+        let plot_r = h_main.rect_of(cs.plot_host());
+        assert!(
+            (plot_r.size.width.0 - root_r.size.width.0).abs() <= 2.0
+                && (plot_r.size.height.0 - root_r.size.height.0).abs() <= 2.0,
+            "main empty plot_host must span full chart area: plot={plot_r:?} root={root_r:?}"
+        );
+    }
+    h_main.pump_frames(60, 16.6);
+    assert_eq!(
+        hub.rpc_counts().series,
+        main_empty_rpcs,
+        "Main Ok(vec![]) must fire zero extra series RPCs across 60 frames"
+    );
+    drop(h_main);
+
+    let hub2 = MockPredictionHub::new();
+    let detail2 = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d2-detail-surfaces",
+        "Detail Empty Surfaces Event",
+        &[
+            ("m-pop", "Populated Outcome", 0.60, "macro"),
+            ("m-empty", "Empty Series NoBook", 0.25, "macro"),
+            ("m-zero", "Zero Levels Empty", 0.15, "macro"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev2 = detail2.event.clone();
+    let pop_yes = detail2.markets[0].legs[0].leg.clone();
+    let pop_no = detail2.markets[0].legs[1].leg.clone();
+    let empty_yes = detail2.markets[1].legs[0].leg.clone();
+    let zero_yes = detail2.markets[2].legs[0].leg.clone();
+    hub2.set_event_detail(detail2);
+
+    let pop_series = make_series_for_range(
+        &[pop_yes.clone(), pop_no],
+        PredictionRange::All,
+        48,
+        BASE_NOW_MS,
+        false,
+    );
+    hub2.set_series_default(ev2.clone(), pop_series.clone());
+    hub2.set_series_for_range(ev2.clone(), PredictionRange::All, Ok(pop_series));
+
+    hub2.set_book(
+        pop_yes.clone(),
+        Ok(make_book(
+            pop_yes.clone(),
+            24,
+            Decimal::new(1, 2),
+            BASE_NOW_MS,
+        )),
+    );
+    hub2.set_book(empty_yes.clone(), Err(MarketError::NoOrderBook));
+    hub2.set_book(
+        zero_yes.clone(),
+        Ok(PredictionOrderBook {
+            leg: zero_yes.clone(),
+            tick_size: Decimal::new(1, 2),
+            bids: Vec::new(),
+            asks: Vec::new(),
+            last_trade_price: None,
+            timestamp: ts(BASE_NOW_MS),
+        }),
+    );
+
+    hub2.set_trades(
+        pop_yes.clone(),
+        Ok(make_trades(&pop_yes, 16, BASE_NOW_MS, 0)),
+    );
+    hub2.set_trades(empty_yes.clone(), Ok(Vec::new()));
+    hub2.set_trades(zero_yes, Ok(Vec::new()));
+
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev2)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev2),
+                pinned_market_ids: vec![SmolStr::new_static("m-pop")],
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.42,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("m-empty")),
+                detail_tab: DetailTab::YesNoChart,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub2),
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("No probability history available"))
+    });
+    h.pump_until_idle(25);
+    let det_empty_rpcs = hub2.rpc_counts().series;
+    {
+        let w = pm_widget(&h, &h.primary_pane);
+        let main_cs = w.chart_surface().expect("main chart");
+        assert!(node_effective_screen_rect(h.window(), main_cs.legend_bar_node()).is_some());
+        let det_cs = w.detail_chart_surface().expect("detail chart");
+        assert_node_hidden(h.window(), det_cs.legend_bar_node(), "detail empty legend");
+        assert_node_hidden(h.window(), det_cs.right_axis_col(), "detail empty y-axis");
+        assert_node_hidden(h.window(), det_cs.x_bar_node(), "detail empty x-bar");
+    }
+    h.pump_frames(60, 16.6);
+    assert_eq!(
+        hub2.rpc_counts().series,
+        det_empty_rpcs,
+        "Detail Ok(vec![]) must fire zero refetch RPCs across 60 frames"
+    );
+
+    h.click_text("Order Book");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("No order book available for this market"))
+    });
+    h.pump_until_idle(20);
+    {
+        let bv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book view");
+        assert_node_hidden(h.window(), bv.ctrl_bar_root(), "book NoOrderBook ctrl");
+        assert_node_hidden(h.window(), bv.slip_bar_root(), "book NoOrderBook slip");
+        assert_node_hidden(h.window(), bv.hdr_row(), "book NoOrderBook hdr");
+        assert_node_hidden(h.window(), bv.mid_bar(), "book NoOrderBook mid");
+    }
+
+    click_outcome_row_by_label(&mut h, "Zero Levels Empty");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .active_tab_config()
+            .and_then(|c| c.detail_market_id.as_deref())
+            == Some("m-zero")
+            && harness
+                .visible_texts()
+                .iter()
+                .any(|t| t.contains("No order book available for this market"))
+    });
+    h.pump_until_idle(20);
+    {
+        let bv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book view");
+        assert_node_hidden(h.window(), bv.ctrl_bar_root(), "book 0-levels ctrl");
+        assert_node_hidden(h.window(), bv.slip_bar_root(), "book 0-levels slip");
+        assert_node_hidden(h.window(), bv.hdr_row(), "book 0-levels hdr");
+        assert_node_hidden(h.window(), bv.mid_bar(), "book 0-levels mid");
+    }
+
+    h.click_text("Depth");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("No depth data available"))
+    });
+    h.pump_until_idle(20);
+    {
+        let dv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.depth())
+            .expect("depth view");
+        assert_node_hidden(h.window(), dv.kpi_bar_root(), "depth empty kpi");
+        assert_node_hidden(h.window(), dv.y_axis_col(), "depth empty y-axis");
+        assert_node_hidden(h.window(), dv.x_axis_row(), "depth empty x-axis");
+    }
+
+    h.click_text("Order Book");
+    h.pump_until_idle(20);
+    hub2.set_book(empty_yes.clone(), Err(MarketError::RateLimited));
+    click_outcome_row_by_label(&mut h, "Empty Series NoBook");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t == "Retry")
+    });
+    h.pump_until_idle(20);
+    {
+        let bv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book view");
+        assert_node_hidden(h.window(), bv.ctrl_bar_root(), "book error ctrl");
+        assert_node_hidden(h.window(), bv.slip_bar_root(), "book error slip");
+        assert_node_hidden(h.window(), bv.hdr_row(), "book error hdr");
+        assert_node_hidden(h.window(), bv.mid_bar(), "book error mid");
+    }
+    hub2.set_book(
+        empty_yes.clone(),
+        Ok(make_book(empty_yes, 24, Decimal::new(1, 2), BASE_NOW_MS)),
+    );
+    h.click_text("Retry");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !pm_widget(harness, &harness.primary_pane)
+            .book_snapshot()
+            .bids
+            .is_empty()
+    });
+    h.pump_until_idle(20);
+    {
+        let bv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book view");
+        assert!(node_effective_screen_rect(h.window(), bv.ctrl_bar_root()).is_some());
+        assert!(node_effective_screen_rect(h.window(), bv.slip_bar_root()).is_some());
+        assert!(node_effective_screen_rect(h.window(), bv.hdr_row()).is_some());
+        assert!(node_effective_screen_rect(h.window(), bv.mid_bar()).is_some());
+    }
+
+    h.click_text("Trades");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("No recent trades"))
+    });
+    h.pump_until_idle(20);
+    {
+        let tv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.trades())
+            .expect("trades view");
+        assert_node_hidden(h.window(), tv.ctrl_bar_root(), "trades raw-empty ctrl");
+        assert_node_hidden(h.window(), tv.flow_bar_root(), "trades raw-empty flow");
+        assert_node_hidden(h.window(), tv.hdr_bar_root(), "trades raw-empty hdr");
+    }
+
+    click_outcome_row_by_label(&mut h, "Populated Outcome");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !pm_widget(harness, &harness.primary_pane)
+            .trades()
+            .is_empty()
+    });
+    h.pump_until_idle(20);
+    {
+        let tv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.trades())
+            .expect("trades view");
+        assert!(node_effective_screen_rect(h.window(), tv.ctrl_bar_root()).is_some());
+        assert!(node_effective_screen_rect(h.window(), tv.flow_bar_root()).is_some());
+        assert!(node_effective_screen_rect(h.window(), tv.hdr_bar_root()).is_some());
+    }
+
+    let trades_root = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.trades())
+        .expect("trades")
+        .ctrl_bar_root();
+    let min_filter_cb = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::ComboBox)
+                && is_descendant_of(h.window(), n.id, trades_root)
+                && subtree_texts(h.window(), n.id).iter().any(|t| t == "All")
+        })
+        .expect("trades min-notional combobox");
+    h.click(
+        min_filter_cb.x + min_filter_cb.width * 0.5,
+        min_filter_cb.y + min_filter_cb.height * 0.5,
+    );
+    h.pump_until_idle(20);
+    let lb = find_node_by_a11y(h.window(), accesskit::Role::ListBox, "").expect("filter listbox");
+    let opt_10k = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::ListBoxOption)
+                && n.a11y_label.as_deref() == Some("≥$10K")
+                && is_descendant_of(h.window(), n.id, lb.id)
+        })
+        .expect("≥$10K option");
+    h.click(
+        opt_10k.x + opt_10k.width * 0.5,
+        opt_10k.y + opt_10k.height * 0.5,
+    );
+    h.pump_until_idle(20);
+    assert_contains_text(h.window(), "No recent trades");
+    {
+        let tv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.trades())
+            .expect("trades view");
+        assert!(
+            node_effective_screen_rect(h.window(), tv.ctrl_bar_root()).is_some(),
+            "filtered-empty trades MUST keep ctrl_bar_root visible so user can reset filter"
+        );
+        assert_node_hidden(h.window(), tv.flow_bar_root(), "trades filtered-empty flow");
+        assert_node_hidden(h.window(), tv.hdr_bar_root(), "trades filtered-empty hdr");
+    }
+
+    let min_filter_10k = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::ComboBox)
+                && is_descendant_of(h.window(), n.id, trades_root)
+                && subtree_texts(h.window(), n.id).iter().any(|t| t == "≥$10K")
+        })
+        .expect("trades ≥$10K combobox");
+    h.click(
+        min_filter_10k.x + min_filter_10k.width * 0.5,
+        min_filter_10k.y + min_filter_10k.height * 0.5,
+    );
+    h.pump_until_idle(20);
+    let lb2 = find_node_by_a11y(h.window(), accesskit::Role::ListBox, "").expect("filter listbox");
+    let opt_all = h
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::ListBoxOption)
+                && n.a11y_label.as_deref() == Some("All")
+                && is_descendant_of(h.window(), n.id, lb2.id)
+        })
+        .expect("All option");
+    h.click(
+        opt_all.x + opt_all.width * 0.5,
+        opt_all.y + opt_all.height * 0.5,
+    );
+    h.pump_until_idle(20);
+    {
+        let tv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.trades())
+            .expect("trades view");
+        assert!(node_effective_screen_rect(h.window(), tv.flow_bar_root()).is_some());
+        assert!(node_effective_screen_rect(h.window(), tv.hdr_bar_root()).is_some());
+        assert!(!tv.visible_row_nodes().is_empty());
+    }
+    h.assert_rendered_text_integrity();
+}
+
+#[test]
+fn d3_all_bars_match_pane_toolbar_33px_pad_x_4px_and_1px_dividers() {
+    let hub = MockPredictionHub::new();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d3-bars",
+        "PaneToolbar Geometry Alignment Event",
+        &[
+            ("b-1", "Outcome Alpha", 0.58, "macro"),
+            ("b-2", "Outcome Beta", 0.42, "macro"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let (ev, _) = seed_full_event(&hub, detail, BASE_NOW_MS, false);
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.42,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("b-1")),
+                detail_tab: DetailTab::YesNoChart,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        hub,
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+    });
+    h.pump_until_idle(25);
+
+    {
+        let w = pm_widget(&h, &h.primary_pane);
+        let sub = w.subpanel().expect("subpanel");
+        let det = sub.inline_detail().expect("inline detail");
+        let main_cs = w.chart_surface().expect("main chart");
+        let det_cs = w.detail_chart_surface().expect("detail chart");
+
+        assert_bar_geometry(h.window(), w.toolbar_node(), 33.0, 4.0, true, "PaneToolbar");
+        assert_bar_geometry(
+            h.window(),
+            w.summary_root_node(),
+            33.0,
+            4.0,
+            true,
+            "SummaryStrip",
+        );
+        assert_bar_geometry(
+            h.window(),
+            sub.primary_tab_header(),
+            33.0,
+            4.0,
+            true,
+            "Primary tab bar",
+        );
+        assert_bar_geometry(
+            h.window(),
+            main_cs.legend_bar_node(),
+            24.0,
+            4.0,
+            false,
+            "Main legend",
+        );
+        assert_bar_geometry(
+            h.window(),
+            det.header_root().expect("detail header"),
+            33.0,
+            4.0,
+            true,
+            "Detail header",
+        );
+        assert_bar_geometry(
+            h.window(),
+            det.tab_bar_root(),
+            33.0,
+            4.0,
+            true,
+            "Detail tab bar",
+        );
+        assert_bar_geometry(
+            h.window(),
+            det_cs.legend_bar_node(),
+            33.0,
+            4.0,
+            true,
+            "Detail Binary legend",
+        );
+    }
+
+    h.click_text("Order Book");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !pm_widget(harness, &harness.primary_pane)
+            .book_snapshot()
+            .bids
+            .is_empty()
+    });
+    h.pump_until_idle(20);
+    {
+        let bv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book view");
+        assert_bar_geometry(
+            h.window(),
+            bv.ctrl_bar_root(),
+            33.0,
+            4.0,
+            true,
+            "Book ctrl_row",
+        );
+        assert_bar_geometry(
+            h.window(),
+            bv.slip_bar_root(),
+            25.0,
+            4.0,
+            true,
+            "Book slip_row",
+        );
+        let hdr_r = node_effective_screen_rect(h.window(), bv.hdr_row()).expect("book hdr");
+        assert!((hdr_r.size.height.0 - 24.0).abs() <= 0.5);
+    }
+
+    h.click_text("Depth");
+    h.pump_until_idle(20);
+    {
+        let dv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.depth())
+            .expect("depth view");
+        assert_bar_geometry(
+            h.window(),
+            dv.kpi_bar_root(),
+            33.0,
+            4.0,
+            true,
+            "Depth kpi_row",
+        );
+    }
+
+    h.click_text("Trades");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !pm_widget(harness, &harness.primary_pane)
+            .trades()
+            .is_empty()
+    });
+    h.pump_until_idle(20);
+    {
+        let tv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.trades())
+            .expect("trades view");
+        assert_bar_geometry(
+            h.window(),
+            tv.ctrl_bar_root(),
+            33.0,
+            4.0,
+            true,
+            "Trades ctrl_row",
+        );
+        assert_bar_geometry(
+            h.window(),
+            tv.flow_bar_root(),
+            23.0,
+            4.0,
+            true,
+            "Trades flow_row",
+        );
+    }
+
+    h.resize(420.0, 480.0);
+    h.pump_until_idle(25);
+    {
+        let narrow_slot = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .expect("subpanel")
+            .narrow_bar_slot();
+        assert_bar_geometry(
+            h.window(),
+            narrow_slot,
+            33.0,
+            4.0,
+            true,
+            "Narrow bar 420x480",
+        );
+    }
+
+    for dpr in [1.0f32, 1.75f32] {
+        h.headless.resize_window(
+            h.win,
+            LogicalSize::new(px(320.0), px(260.0)),
+            ScaleFactor::new(dpr),
+        );
+        h.pump_until_idle(25);
+        let w = pm_widget(&h, &h.primary_pane);
+        let narrow_slot = w.subpanel().expect("subpanel").narrow_bar_slot();
+        assert_bar_geometry(
+            h.window(),
+            narrow_slot,
+            33.0,
+            4.0,
+            true,
+            "Narrow bar 320x260",
+        );
+        let plot_r = h.rect_of(w.chart_surface().expect("main chart").plot_host());
+        let plot_h = plot_r.size.height.0 - 8.0;
+        assert!(
+            plot_h >= 80.0,
+            "320x260 @ {dpr}x DPR must preserve plot_h >= 80px (got {plot_h:.2})"
+        );
+        h.assert_rendered_text_integrity();
+    }
+}
+
+#[test]
+fn d5_detail_dock_button_visibility_runtime_priority_and_single_frame_flip() {
+    let hub = MockPredictionHub::new();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d5-dock",
+        "Detail Dock Runtime Priority Event",
+        &[
+            ("d5-1", "Candidate One", 0.54, "macro"),
+            ("d5-2", "Candidate Two", 0.31, "macro"),
+            ("d5-3", "Candidate Three", 0.15, "macro"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let (ev, _) = seed_full_event(&hub, detail, BASE_NOW_MS, false);
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.42,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("d5-1")),
+                detail_tab: DetailTab::YesNoChart,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+            && pm_widget(harness, &harness.primary_pane).detail_host_mode()
+                == DetailHostMode::DockRight
+    });
+    h.pump_until_idle(25);
+
+    let (det_dock_btn, det_close_btn) = {
+        let det = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.inline_detail())
+            .expect("inline detail");
+        (
+            det.dock_toggle_button_node().expect("detail dock btn"),
+            det.close_button_node().expect("detail close btn"),
+        )
+    };
+    let dock_r = node_effective_screen_rect(h.window(), det_dock_btn).expect("dock btn visible");
+    let close_r = node_effective_screen_rect(h.window(), det_close_btn).expect("close btn visible");
+    assert!(
+        dock_r.right().0 <= close_r.origin.x.0 + 0.5,
+        "detail dock toggle button must sit strictly left of close button: dock={dock_r:?} close={close_r:?}"
+    );
+    assert!(subtree_has_icon(
+        h.window(),
+        det_dock_btn,
+        IconName::SquareSplitVerticalFill
+    ));
+
+    let cx = dock_r.origin.x.0 + dock_r.size.width.0 * 0.5;
+    let cy = dock_r.origin.y.0 + dock_r.size.height.0 * 0.5;
+    h.headless.click(h.win, cx, cy);
+    let _ = h.pump_frame(16.6);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockBottom,
+        "clicking detail dock button must flip DockRight -> DockBottom in 1 single frame"
+    );
+    assert!(subtree_has_icon(
+        h.window(),
+        det_dock_btn,
+        IconName::SquareSplitHorizontalFill
+    ));
+    h.pump_until_idle(20);
+
+    let dock_r_b = node_effective_screen_rect(h.window(), det_dock_btn).expect("dock btn bottom");
+    h.headless.click(
+        h.win,
+        dock_r_b.origin.x.0 + dock_r_b.size.width.0 * 0.5,
+        dock_r_b.origin.y.0 + dock_r_b.size.height.0 * 0.5,
+    );
+    let _ = h.pump_frame(16.6);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight,
+        "clicking detail dock button again must flip DockBottom -> DockRight in 1 single frame"
+    );
+    h.pump_until_idle(20);
+
+    let dock_r_r = node_effective_screen_rect(h.window(), det_dock_btn).expect("dock btn right");
+    h.click(
+        dock_r_r.origin.x.0 + dock_r_r.size.width.0 * 0.5,
+        dock_r_r.origin.y.0 + dock_r_r.size.height.0 * 0.5,
+    );
+    h.pump_until_idle(20);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockBottom
+    );
+
+    h.resize(1400.0, 560.0);
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight,
+        "when sub_h < 380 but sub_w >= 620, Bottom preference must fall back to DockRight"
+    );
+    assert_node_hidden(
+        h.window(),
+        det_dock_btn,
+        "detail dock button when only Right fits",
+    );
+
+    h.resize(1400.0, 900.0);
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockBottom,
+        "when sub_h >= 380 returns, runtime Bottom preference must auto-restore"
+    );
+    assert!(node_effective_screen_rect(h.window(), det_dock_btn).is_some());
+
+    let saved_raw = VersionedWidgetConfig::encode(&Widget::config(pm_widget(&h, &h.primary_pane)))
+        .expect("encode config");
+    let decoded_cfg: InstrumentTabsConfig<PredictionMarketTabConfig> =
+        saved_raw.decode().expect("decode config");
+
+    let sub_dock_btn = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .expect("subpanel")
+        .dock_toggle_node();
+    h.click_node(sub_dock_btn);
+    h.resize(1000.0, 720.0);
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockBottom,
+        "when only Bottom fits (sub_w < 620, sub_h >= 380), mode must be DockBottom"
+    );
+    assert_node_hidden(
+        h.window(),
+        det_dock_btn,
+        "detail dock button when only Bottom fits",
+    );
+
+    h.resize(1000.0, 440.0);
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::Hidden
+    );
+    click_outcome_row_by_label(&mut h, "Candidate One");
+    h.pump_until_idle(25);
+    assert!(h.window().has_open_modal());
+    let modal_dock_btn = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.active_detail())
+        .and_then(|d| d.dock_toggle_button_node());
+    assert!(
+        modal_dock_btn.is_none(),
+        "Modal detail host must NOT render inline dock toggle button"
+    );
+    h.key_tap(KeyCode::Escape, Modifiers::empty());
+    h.pump_until_idle(40);
+
+    let mut h_reload = mount_single_pane(
+        decoded_cfg,
+        hub,
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    wait_monitor_ready(&mut h_reload);
+    h_reload.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+    });
+    h_reload.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h_reload, &h_reload.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight,
+        "runtime detail_dock_pref must NOT persist across reload (must start at default DockRight)"
+    );
+}
+
+#[test]
+fn d6_detail_splitter_drag_dual_axis_memory_clamping_and_accent_highlight() {
+    let hub = MockPredictionHub::new();
+    let owned: Vec<(String, String)> = (0..12)
+        .map(|i| (format!("s-{i:02}"), format!("Outcome {i:02}")))
+        .collect();
+    let specs: Vec<(&str, &str, f64, &str)> = owned
+        .iter()
+        .enumerate()
+        .map(|(i, (id, lbl))| (id.as_str(), lbl.as_str(), 0.50 - (i as f64) * 0.03, "macro"))
+        .collect();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d6-drag",
+        "Detail Splitter Drag & Dual-Axis Memory Event",
+        &specs,
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let (ev, _) = seed_full_event(&hub, detail, BASE_NOW_MS, false);
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.30,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("s-00")),
+                detail_tab: DetailTab::YesNoChart,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(1200.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+            && pm_widget(harness, &harness.primary_pane).detail_host_mode()
+                == DetailHostMode::DockRight
+    });
+    h.pump_until_idle(25);
+
+    let theme = Theme::dark();
+    let (main_spl, main_hl, det_spl, det_hl, det_slot, bodies_host, det_dock_btn) = {
+        let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
+        let det = sub.inline_detail().expect("inline detail");
+        (
+            sub.splitter(),
+            sub.splitter_hairline(),
+            sub.detail_splitter(),
+            sub.detail_divider_hairline(),
+            sub.detail_inline_slot(),
+            sub.bodies_host(),
+            det.dock_toggle_button_node().expect("det dock btn"),
+        )
+    };
+
+    let main_spl_r = h.rect_of(main_spl);
+    let main_hl_r = h.rect_of(main_hl);
+    assert!((main_spl_r.size.height.0 - 6.0).abs() <= 0.5);
+    assert!((main_hl_r.size.height.0 - 1.0).abs() <= 0.5);
+
+    let det_spl_r = h.rect_of(det_spl);
+    let det_hl_r = h.rect_of(det_hl);
+    assert!((det_spl_r.size.width.0 - 6.0).abs() <= 0.5);
+    assert!((det_hl_r.size.width.0 - 1.0).abs() <= 0.5);
+
+    assert!(colors_close(
+        effective_node_fill(h.window(), main_hl),
+        theme.palette.divider
+    ));
+    assert!(colors_close(
+        effective_node_fill(h.window(), det_hl),
+        theme.palette.divider
+    ));
+
+    h.hover(
+        main_spl_r.origin.x.0 + main_spl_r.size.width.0 * 0.5,
+        main_spl_r.origin.y.0 + main_spl_r.size.height.0 * 0.5,
+    );
+    h.pump_until_idle(30);
+    assert!(
+        colors_close(
+            effective_node_fill(h.window(), main_hl),
+            theme.palette.accent
+        ),
+        "hovering main splitter must highlight hairline with palette.accent"
+    );
+
+    h.hover(
+        det_spl_r.origin.x.0 + det_spl_r.size.width.0 * 0.5,
+        det_spl_r.origin.y.0 + det_spl_r.size.height.0 * 0.5,
+    );
+    h.pump_until_idle(30);
+    assert!(
+        colors_close(
+            effective_node_fill(h.window(), det_hl),
+            theme.palette.accent
+        ),
+        "hovering detail splitter must highlight hairline with palette.accent"
+    );
+    assert!(
+        colors_close(
+            effective_node_fill(h.window(), main_hl),
+            theme.palette.divider
+        ),
+        "leaving main splitter must restore palette.divider"
+    );
+
+    let body_r = h.rect_of(bodies_host);
+    let right_edge = body_r.origin.x.0 + body_r.size.width.0;
+    let cy = det_spl_r.origin.y.0 + det_spl_r.size.height.0 * 0.5;
+    let default_right_w = h.rect_of(det_slot).size.width.0;
+
+    let sp_start = LogicalPoint::new(
+        px(det_spl_r.origin.x.0 + det_spl_r.size.width.0 * 0.5),
+        px(cy),
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: sp_start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(right_edge - 950.0), px(cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(30);
+    assert!(
+        colors_close(
+            effective_node_fill(h.window(), det_hl),
+            theme.palette.accent
+        ),
+        "dragging detail splitter must keep hairline accent-highlighted"
+    );
+    let max_right_expected = 720.0f32.min(body_r.size.width.0 - 6.0 - 280.0);
+    assert!(
+        (h.rect_of(det_slot).size.width.0 - max_right_expected).abs() <= 1.5,
+        "right drag max clamp expected {max_right_expected:.1}, got {:.1}",
+        h.rect_of(det_slot).size.width.0
+    );
+
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(right_edge - 80.0), px(cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(25);
+    assert!(
+        (h.rect_of(det_slot).size.width.0 - 280.0).abs() <= 1.5,
+        "right drag min clamp expected 280.0, got {:.1}",
+        h.rect_of(det_slot).size.width.0
+    );
+
+    let target_right_x = right_edge - 560.0 - 3.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(target_right_x), px(cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(target_right_x), px(cy)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(30);
+    let remembered_right_w = h.rect_of(det_slot).size.width.0;
+    assert!(
+        (remembered_right_w - 560.0).abs() <= 2.0,
+        "expected dragged right width ~560px, got {remembered_right_w:.1}"
+    );
+    assert!(
+        (remembered_right_w - default_right_w).abs() > 40.0,
+        "dragged width {remembered_right_w:.1} must differ clearly from default {default_right_w:.1}"
+    );
+    assert!(colors_close(
+        effective_node_fill(h.window(), det_hl),
+        theme.palette.divider
+    ));
+
+    h.click_node(det_dock_btn);
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockBottom
+    );
+    let det_spl_b = h.rect_of(det_spl);
+    let det_hl_b = h.rect_of(det_hl);
+    assert!((det_spl_b.size.height.0 - 6.0).abs() <= 0.5);
+    assert!((det_hl_b.size.height.0 - 1.0).abs() <= 0.5);
+
+    let body_rb = h.rect_of(bodies_host);
+    let bottom_edge = body_rb.origin.y.0 + body_rb.size.height.0;
+    let bx = det_spl_b.origin.x.0 + det_spl_b.size.width.0 * 0.5;
+    let b_start = LogicalPoint::new(
+        px(bx),
+        px(det_spl_b.origin.y.0 + det_spl_b.size.height.0 * 0.5),
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: b_start,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(bx), px(bottom_edge - 700.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(25);
+    let max_bottom_expected = 560.0f32.min(body_rb.size.height.0 - 6.0 - 140.0);
+    assert!(
+        (h.rect_of(det_slot).size.height.0 - max_bottom_expected).abs() <= 1.5,
+        "bottom drag max clamp expected {max_bottom_expected:.1}, got {:.1}",
+        h.rect_of(det_slot).size.height.0
+    );
+
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(bx), px(bottom_edge - 60.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(25);
+    assert!(
+        (h.rect_of(det_slot).size.height.0 - 200.0).abs() <= 1.5,
+        "bottom drag min clamp expected 200.0, got {:.1}",
+        h.rect_of(det_slot).size.height.0
+    );
+
+    let target_bottom_y = bottom_edge - 410.0 - 3.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(bx), px(target_bottom_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(bx), px(target_bottom_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(25);
+    let remembered_bottom_h = h.rect_of(det_slot).size.height.0;
+    assert!(
+        (remembered_bottom_h - 410.0).abs() <= 2.0,
+        "expected dragged bottom height ~410px, got {remembered_bottom_h:.1}"
+    );
+
+    h.click_node(det_dock_btn);
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight
+    );
+    assert!(
+        (h.rect_of(det_slot).size.width.0 - remembered_right_w).abs() <= 1.5,
+        "flipping back to DockRight must restore remembered right width {remembered_right_w:.1}, got {:.1}",
+        h.rect_of(det_slot).size.width.0
+    );
+
+    h.click_node(det_dock_btn);
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockBottom
+    );
+    assert!(
+        (h.rect_of(det_slot).size.height.0 - remembered_bottom_h).abs() <= 1.5,
+        "flipping back to DockBottom must restore remembered bottom height {remembered_bottom_h:.1}, got {:.1}",
+        h.rect_of(det_slot).size.height.0
+    );
+
+    let saved_raw = VersionedWidgetConfig::encode(&Widget::config(pm_widget(&h, &h.primary_pane)))
+        .expect("encode config");
+    let decoded_cfg: InstrumentTabsConfig<PredictionMarketTabConfig> =
+        saved_raw.decode().expect("decode config");
+    let mut h_reload = mount_single_pane(
+        decoded_cfg,
+        hub,
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(1200.0)),
+    );
+    wait_monitor_ready(&mut h_reload);
+    h_reload.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+    });
+    h_reload.pump_until_idle(25);
+    let reloaded_det_slot = pm_widget(&h_reload, &h_reload.primary_pane)
+        .subpanel()
+        .expect("subpanel")
+        .detail_inline_slot();
+    assert_eq!(
+        pm_widget(&h_reload, &h_reload.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight
+    );
+    assert!(
+        (h_reload.rect_of(reloaded_det_slot).size.width.0 - default_right_w).abs() <= 2.0,
+        "detail splitter extents must NOT persist across reload: got {:.1}, expected default {default_right_w:.1}",
+        h_reload.rect_of(reloaded_det_slot).size.width.0
+    );
+}
+
+#[test]
+fn d7_d8_d9_locales_binary_overview_decoupled_column_logit_and_dock_tooltips() {
+    let hub = MockPredictionHub::new();
+    seed_scanner_100(&hub, BASE_NOW_MS);
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d789",
+        "Locale Verification Event",
+        &[
+            ("l-1", "Outcome One", 0.62, "macro"),
+            ("l-2", "Outcome Two", 0.38, "macro"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let (ev, _) = seed_full_event(&hub, detail, BASE_NOW_MS, false);
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+
+    let mut h_scan = mount_single_pane(
+        InstrumentTabsConfig::empty(),
+        Arc::clone(&hub),
+        Arc::clone(&clock),
+        None,
+        None,
+        LogicalSize::new(px(1200.0), px(700.0)),
+    );
+    wait_scanner_ready(&mut h_scan, 100);
+    assert!(
+        find_node_by_a11y(h_scan.window(), accesskit::Role::Tab, "Market Overview").is_some(),
+        "EN empty scanner tab must be titled Market Overview"
+    );
+    let col0_en = pm_widget(&h_scan, &h_scan.primary_pane)
+        .scanner_view()
+        .expect("scanner")
+        .visible_headers()[0];
+    assert_eq!(
+        h_scan.window().text(col0_en),
+        Some("Market"),
+        "EN scanner col 0 header must be decoupled to Market"
+    );
+    h_scan.assert_rendered_text_integrity();
+
+    h_scan.set_language(Locale::ZhCn);
+    h_scan.pump_until_idle(20);
+    assert!(
+        find_node_by_a11y(h_scan.window(), accesskit::Role::Tab, "市场总览").is_some(),
+        "ZH empty scanner tab must be titled 市场总览"
+    );
+    assert_eq!(
+        h_scan.window().text(col0_en),
+        Some("市场"),
+        "ZH scanner col 0 header must be decoupled to 市场"
+    );
+    h_scan.assert_rendered_text_integrity();
+    drop(h_scan);
+
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.42,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("l-1")),
+                detail_tab: DetailTab::YesNoChart,
+                chart_scale: ChartScale::Auto,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        hub,
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+    });
+    h.pump_until_idle(25);
+
+    let sc_btn = pm_widget(&h, &h.primary_pane).monitor_scanner_button();
+    assert!(
+        subtree_texts(h.window(), sc_btn)
+            .iter()
+            .any(|t| t == "Markets"),
+        "EN monitor toolbar back-to-scanner button must display Markets"
+    );
+    assert_contains_text(h.window(), "Binary");
+    assert_not_contains_text(h.window(), "Yes/No Chart");
+
+    let (sub_dock_btn, det_dock_btn) = {
+        let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
+        let det = sub.inline_detail().expect("inline detail");
+        (
+            sub.dock_toggle_node(),
+            det.dock_toggle_button_node().expect("det dock btn"),
+        )
+    };
+    let sdr = h.rect_of(sub_dock_btn);
+    hover_and_wait_tooltip(
+        &mut h,
+        sdr.origin.x.0 + sdr.size.width.0 * 0.5,
+        sdr.origin.y.0 + sdr.size.height.0 * 0.5,
+    );
+    assert_contains_text(h.window(), "Switch to side-by-side split");
+    let ddr = h.rect_of(det_dock_btn);
+    hover_and_wait_tooltip(
+        &mut h,
+        ddr.origin.x.0 + ddr.size.width.0 * 0.5,
+        ddr.origin.y.0 + ddr.size.height.0 * 0.5,
+    );
+    assert_contains_text(h.window(), "Switch to top-bottom split");
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(20);
+
+    let opt_btn = pm_widget(&h, &h.primary_pane).chart_options_button();
+    h.click_node(opt_btn);
+    h.pump_until_idle(20);
+    h.click_text("Auto");
+    h.pump_until_idle(20);
+    h.click_text("Logit");
+    h.pump_until_idle(20);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane)
+            .active_tab_config()
+            .expect("cfg")
+            .chart_scale,
+        ChartScale::Logit
+    );
+    h.click_text("Logit");
+    h.pump_until_idle(20);
+    h.click_text("Auto");
+    h.pump_until_idle(20);
+    h.click_node(opt_btn);
+    h.pump_until_idle(30);
+    h.assert_rendered_text_integrity();
+
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(25);
+    assert!(
+        subtree_texts(h.window(), sc_btn)
+            .iter()
+            .any(|t| t == "市场总览"),
+        "ZH monitor toolbar back-to-scanner button must display 市场总览"
+    );
+    assert_contains_text(h.window(), "二元概率");
+    assert_not_contains_text(h.window(), "Yes/No 图表");
+
+    let sdr_zh = h.rect_of(sub_dock_btn);
+    hover_and_wait_tooltip(
+        &mut h,
+        sdr_zh.origin.x.0 + sdr_zh.size.width.0 * 0.5,
+        sdr_zh.origin.y.0 + sdr_zh.size.height.0 * 0.5,
+    );
+    assert_contains_text(h.window(), "切换为左右分栏");
+    let ddr_zh = h.rect_of(det_dock_btn);
+    hover_and_wait_tooltip(
+        &mut h,
+        ddr_zh.origin.x.0 + ddr_zh.size.width.0 * 0.5,
+        ddr_zh.origin.y.0 + ddr_zh.size.height.0 * 0.5,
+    );
+    assert_contains_text(h.window(), "切换为上下分栏");
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(20);
+
+    h.click_node(opt_btn);
+    h.pump_until_idle(20);
+    h.click_text("自动");
+    h.pump_until_idle(20);
+    h.click_text("对数");
+    h.pump_until_idle(20);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane)
+            .active_tab_config()
+            .expect("cfg")
+            .chart_scale,
+        ChartScale::Logit,
+        "selecting 对数 in ZH locale must set ChartScale::Logit"
+    );
+    h.click_node(opt_btn);
+    h.pump_until_idle(30);
+    h.assert_rendered_text_integrity();
+}
+
+#[test]
+fn d10_tall_4k_and_maximized_all_four_virtual_lists_fill_to_bottom_zero_gap() {
+    let hub_scan = MockPredictionHub::new();
+    hub_scan.set_venue_loaded(VenueId::Polymarket, true);
+    hub_scan.set_venue_loaded(VenueId::Kalshi, true);
+    hub_scan.set_venue_loaded(VenueId::Hyperliquid, true);
+    let cards_120 = make_scanner_cards(120, BASE_NOW_MS);
+    for venue in [VenueId::Polymarket, VenueId::Kalshi, VenueId::Hyperliquid] {
+        let vc: Vec<_> = cards_120
+            .iter()
+            .filter(|c| c.event.route.venue == venue)
+            .cloned()
+            .collect();
+        hub_scan.set_scanner_page(
+            venue,
+            PredictionEventsPage {
+                events: vc,
+                categories: Vec::new(),
+                next_cursor: None,
+            },
+        );
+    }
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut h_scan = mount_single_pane(
+        InstrumentTabsConfig::empty(),
+        Arc::clone(&hub_scan),
+        Arc::clone(&clock),
+        None,
+        None,
+        LogicalSize::new(px(1280.0), px(860.0)),
+    );
+    wait_scanner_ready(&mut h_scan, 120);
+
+    for dpr in [1.0f32, 1.25f32, 1.75f32] {
+        h_scan.headless.resize_window(
+            h_scan.win,
+            LogicalSize::new(px(2560.0), px(1440.0)),
+            ScaleFactor::new(dpr),
+        );
+        h_scan.pump_until_idle(25);
+        let sv = pm_widget(&h_scan, &h_scan.primary_pane)
+            .scanner_view()
+            .expect("scanner view");
+        let rows = sv.visible_row_nodes();
+        let slot_r = h_scan.rect_of(sv.list_slot());
+        assert!(
+            rows.len() > 26,
+            "4K scanner @ {dpr}x must exceed legacy 26-row cap, got {}",
+            rows.len()
+        );
+        let max_b = max_visible_row_bottom(&h_scan, &rows);
+        assert!(
+            max_b >= slot_r.bottom().0 - 1.5,
+            "4K scanner @ {dpr}x has bottom gap: max_row_bottom={max_b:.1} < list_slot.bottom={:.1}",
+            slot_r.bottom().0
+        );
+        h_scan.assert_rendered_text_integrity();
+    }
+
+    h_scan.headless.resize_window(
+        h_scan.win,
+        LogicalSize::new(px(2560.0), px(1440.0)),
+        ScaleFactor::ONE,
+    );
+    h_scan.pump_until_idle(20);
+    let slot_h_no_cta = h_scan
+        .rect_of(
+            pm_widget(&h_scan, &h_scan.primary_pane)
+                .scanner_view()
+                .expect("sv")
+                .list_slot(),
+        )
+        .size
+        .height
+        .0;
+
+    hub_scan.set_venue_needs_credentials(VenueId::Kalshi, true);
+    hub_scan.set_venue_loaded(VenueId::Kalshi, false);
+    h_scan.set_venue_needs_credentials(VenueId::Kalshi, true);
+    h_scan.set_venue_state(VenueId::Kalshi, VenueLoadState::Unloaded);
+    h_scan.pump_frames(4, 16.6);
+    assert_contains_text(h_scan.window(), "Configure Credentials");
+    {
+        let sv = pm_widget(&h_scan, &h_scan.primary_pane)
+            .scanner_view()
+            .expect("sv");
+        let slot_r = h_scan.rect_of(sv.list_slot());
+        assert!(
+            slot_r.size.height.0 < slot_h_no_cta - 10.0,
+            "showing Kalshi CTA banner must immediately shrink list_slot"
+        );
+        let max_b = max_visible_row_bottom(&h_scan, &sv.visible_row_nodes());
+        assert!(max_b >= slot_r.bottom().0 - 1.5);
+    }
+
+    hub_scan.set_venue_needs_credentials(VenueId::Kalshi, false);
+    hub_scan.set_venue_loaded(VenueId::Kalshi, true);
+    h_scan.set_venue_needs_credentials(VenueId::Kalshi, false);
+    h_scan.set_venue_state(VenueId::Kalshi, VenueLoadState::Loaded);
+    h_scan.pump_frames(4, 16.6);
+    assert_not_contains_text(h_scan.window(), "Configure Credentials");
+    {
+        let sv = pm_widget(&h_scan, &h_scan.primary_pane)
+            .scanner_view()
+            .expect("sv");
+        let slot_r = h_scan.rect_of(sv.list_slot());
+        assert!(
+            (slot_r.size.height.0 - slot_h_no_cta).abs() <= 1.5,
+            "hiding Kalshi CTA banner must immediately expand list_slot without 1s timer"
+        );
+        let max_b = max_visible_row_bottom(&h_scan, &sv.visible_row_nodes());
+        assert!(
+            max_b >= slot_r.bottom().0 - 1.5,
+            "hiding Kalshi CTA banner must immediately refill scanner to bottom edge (max_b={max_b:.1}, bottom={:.1})",
+            slot_r.bottom().0
+        );
+    }
+    drop(h_scan);
+
+    let hub_mon = MockPredictionHub::new();
+    let owned: Vec<(String, String)> = (0..80)
+        .map(|i| (format!("out-{i:02}"), format!("Outcome Row #{i:02}")))
+        .collect();
+    let specs: Vec<(&str, &str, f64, &str)> = owned
+        .iter()
+        .enumerate()
+        .map(|(i, (id, lbl))| {
+            let p = (0.85 - (i as f64) * 0.009).max(0.05);
+            (id.as_str(), lbl.as_str(), p, "macro")
+        })
+        .collect();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d10-4k",
+        "4K Virtual Lists Stress Event",
+        &specs,
+        Some(false),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let first_leg = detail.markets[0].default_leg.clone().expect("leg 0");
+    let series_legs: Vec<_> = detail
+        .markets
+        .iter()
+        .take(4)
+        .filter_map(|m| m.default_leg.clone())
+        .collect();
+    hub_mon.set_event_detail(detail);
+    let series = make_series_for_range(&series_legs, PredictionRange::All, 48, BASE_NOW_MS, false);
+    hub_mon.set_series_default(ev.clone(), series.clone());
+    hub_mon.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
+    hub_mon.set_book(
+        first_leg.clone(),
+        Ok(make_book(
+            first_leg.clone(),
+            100,
+            Decimal::new(1, 3),
+            BASE_NOW_MS,
+        )),
+    );
+    hub_mon.set_trades(
+        first_leg.clone(),
+        Ok(make_trades(&first_leg, 150, BASE_NOW_MS, 10)),
+    );
+
+    let mut h_mon = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Right,
+                split_ratio: 0.35,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("out-00")),
+                detail_tab: DetailTab::Trades,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub_mon),
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1280.0), px(860.0)),
+    );
+    wait_monitor_ready(&mut h_mon);
+    h_mon.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane).trades().len() >= 120
+            && hub_mon.active_trades_streams() >= 1
+    });
+    hub_mon.push_trades_live(make_trades(&first_leg, 30, BASE_NOW_MS + 60_000, 10));
+    h_mon.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane).trades().len() >= 150
+    });
+    h_mon.pump_until_idle(25);
+
+    for dpr in [1.0f32, 1.25f32, 1.75f32] {
+        h_mon.headless.resize_window(
+            h_mon.win,
+            LogicalSize::new(px(2560.0), px(1440.0)),
+            ScaleFactor::new(dpr),
+        );
+        h_mon.pump_until_idle(25);
+        let sub = pm_widget(&h_mon, &h_mon.primary_pane)
+            .subpanel()
+            .expect("subpanel");
+        let ov = sub.outcomes().expect("outcomes");
+        let ov_rows = ov.visible_row_nodes();
+        let ov_slot = h_mon.rect_of(ov.list_slot());
+        assert!(
+            ov_rows.len() > 24,
+            "4K outcomes @ {dpr}x must exceed legacy 24-row cap, got {}",
+            ov_rows.len()
+        );
+        let ov_max_b = max_visible_row_bottom(&h_mon, &ov_rows);
+        assert!(
+            ov_max_b >= ov_slot.bottom().0 - 1.5,
+            "4K outcomes @ {dpr}x bottom gap: {ov_max_b:.1} < {:.1}",
+            ov_slot.bottom().0
+        );
+
+        let tv = sub.trades().expect("trades");
+        let tv_rows = tv.visible_row_nodes();
+        let tv_slot = h_mon.rect_of(tv.list_slot());
+        assert!(
+            tv_rows.len() > 26,
+            "4K trades @ {dpr}x must exceed legacy 26-row cap, got {}",
+            tv_rows.len()
+        );
+        let tv_max_b = max_visible_row_bottom(&h_mon, &tv_rows);
+        assert!(
+            tv_max_b >= tv_slot.bottom().0 - 1.5,
+            "4K trades @ {dpr}x bottom gap: {tv_max_b:.1} < {:.1}",
+            tv_slot.bottom().0
+        );
+        h_mon.assert_rendered_text_integrity();
+    }
+
+    h_mon.click_text("Order Book");
+    h_mon.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .book_snapshot()
+            .bids
+            .len()
+            >= 24
+    });
+    h_mon.pump_until_idle(25);
+
+    for dpr in [1.0f32, 1.25f32, 1.75f32] {
+        h_mon.headless.resize_window(
+            h_mon.win,
+            LogicalSize::new(px(2560.0), px(1440.0)),
+            ScaleFactor::new(dpr),
+        );
+        h_mon.pump_until_idle(25);
+        {
+            let bv = pm_widget(&h_mon, &h_mon.primary_pane)
+                .subpanel()
+                .and_then(|s| s.book())
+                .expect("book");
+            let asks_n = bv.visible_side_rows(true).len();
+            let bids_n = bv.visible_side_rows(false).len();
+            assert!(
+                asks_n > 16 && bids_n > 16,
+                "4K Book Both @ {dpr}x must exceed legacy 16-row cap: asks={asks_n} bids={bids_n}"
+            );
+            let bids_slot_r = h_mon.rect_of(bv.bids_slot());
+            let (_, last_bid_row) = bv
+                .side_bar_and_row(false, bids_n - 1)
+                .expect("last visible bid");
+            let last_bid_b = h_mon.visual_rect_of(last_bid_row).bottom().0;
+            assert!(
+                bids_slot_r.bottom().0 - last_bid_b <= 24.0,
+                "4K Book Both bids @ {dpr}x must fill to within 1 row of bottom: last={last_bid_b:.1} slot_bottom={:.1}",
+                bids_slot_r.bottom().0
+            );
+        }
+
+        h_mon.click_a11y(accesskit::Role::RadioButton, "Bids");
+        h_mon.pump_until_idle(25);
+        {
+            let bv = pm_widget(&h_mon, &h_mon.primary_pane)
+                .subpanel()
+                .and_then(|s| s.book())
+                .expect("book");
+            let bids_n = bv.visible_side_rows(false).len();
+            assert!(
+                bids_n >= 50,
+                "4K Book BidsOnly @ {dpr}x must render >= 50 rows, got {bids_n}"
+            );
+            let bids_slot_r = h_mon.rect_of(bv.bids_slot());
+            let (_, last_bid_row) = bv
+                .side_bar_and_row(false, bids_n - 1)
+                .expect("last bid row");
+            let last_bid_b = h_mon.visual_rect_of(last_bid_row).bottom().0;
+            assert!(
+                bids_slot_r.bottom().0 - last_bid_b <= 24.0,
+                "4K Book BidsOnly @ {dpr}x gap: last={last_bid_b:.1} bottom={:.1}",
+                bids_slot_r.bottom().0
+            );
+        }
+
+        h_mon.click_a11y(accesskit::Role::RadioButton, "Asks");
+        h_mon.pump_until_idle(25);
+        {
+            let bv = pm_widget(&h_mon, &h_mon.primary_pane)
+                .subpanel()
+                .and_then(|s| s.book())
+                .expect("book");
+            let asks_n = bv.visible_side_rows(true).len();
+            assert!(
+                asks_n >= 50,
+                "4K Book AsksOnly @ {dpr}x must render >= 50 rows, got {asks_n}"
+            );
+            let asks_slot_r = h_mon.rect_of(bv.asks_slot());
+            let (_, top_ask_row) = bv.side_bar_and_row(true, asks_n - 1).expect("top ask row");
+            let top_ask_y = h_mon.visual_rect_of(top_ask_row).origin.y.0;
+            assert!(
+                top_ask_y - asks_slot_r.origin.y.0 <= 24.0,
+                "4K Book AsksOnly @ {dpr}x top gap: top_ask_y={top_ask_y:.1} slot_y={:.1}",
+                asks_slot_r.origin.y.0
+            );
+        }
+
+        h_mon.click_a11y(accesskit::Role::RadioButton, "All");
+        h_mon.pump_until_idle(20);
+        h_mon.assert_rendered_text_integrity();
+    }
+}
+
+#[test]
+fn d10_split_pane_toggle_maximize_immediately_fills_scanner_and_monitor_lists() {
+    let hub = MockPredictionHub::new();
+    hub.set_venue_loaded(VenueId::Polymarket, true);
+    hub.set_venue_loaded(VenueId::Kalshi, true);
+    hub.set_venue_loaded(VenueId::Hyperliquid, true);
+    let cards = make_scanner_cards(120, BASE_NOW_MS);
+    for venue in [VenueId::Polymarket, VenueId::Kalshi, VenueId::Hyperliquid] {
+        let vc: Vec<_> = cards
+            .iter()
+            .filter(|c| c.event.route.venue == venue)
+            .cloned()
+            .collect();
+        hub.set_scanner_page(
+            venue,
+            PredictionEventsPage {
+                events: vc,
+                categories: Vec::new(),
+                next_cursor: None,
+            },
+        );
+    }
+
+    let owned: Vec<(String, String)> = (0..80)
+        .map(|i| (format!("sm-{i:02}"), format!("Split Outcome #{i:02}")))
+        .collect();
+    let specs: Vec<(&str, &str, f64, &str)> = owned
+        .iter()
+        .enumerate()
+        .map(|(i, (id, lbl))| {
+            let p = (0.85 - (i as f64) * 0.009).max(0.05);
+            (id.as_str(), lbl.as_str(), p, "macro")
+        })
+        .collect();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-d10-split",
+        "Split Maximize Event",
+        &specs,
+        Some(false),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let series_legs: Vec<_> = detail
+        .markets
+        .iter()
+        .take(4)
+        .filter_map(|m| m.default_leg.clone())
+        .collect();
+    hub.set_event_detail(detail);
+    let series = make_series_for_range(&series_legs, PredictionRange::All, 48, BASE_NOW_MS, false);
+    hub.set_series_default(ev.clone(), series.clone());
+    hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
+
+    let scanner_cfg = InstrumentTabsConfig::<PredictionMarketTabConfig>::empty();
+    let monitor_cfg = InstrumentTabsConfig::single_with_config(
+        Some(event_selection(&ev)),
+        PredictionMarketTabConfig {
+            mode: WidgetMode::Monitor,
+            event: Some(ev),
+            subpanel_dock: SubPanelDock::Right,
+            split_ratio: 0.45,
+            primary_tab: PrimarySubpanelTab::Outcomes,
+            detail_dismissed_by_user: true,
+            ..PredictionMarketTabConfig::default()
+        },
+    );
+
+    let mut registry = WidgetRegistry::new();
+    registry
+        .register_widget::<PredictionMarketWidget>()
+        .expect("register prediction market widget");
+    let scan_pane_id = PaneId::generate();
+    let mon_pane_id = PaneId::generate();
+    let ws_id = WorkspaceId::generate();
+    let doc = WorkspacesDocument {
+        schema_version: WORKSPACES_SCHEMA_VERSION,
+        active: Some(ws_id.clone()),
+        entries: vec![WorkspaceEntry {
+            id: ws_id,
+            name: SmolStr::new_static("PM-SplitMax"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Vertical,
+                ratio: SplitRatio::HALF,
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: scan_pane_id.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new(WIDGET_ID.as_str()),
+                            config: Some(
+                                VersionedWidgetConfig::encode(&scanner_cfg).expect("encode scan"),
+                            ),
+                        },
+                        follow_group: None,
+                    },
+                }),
+                tail: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec {
+                        id: mon_pane_id.clone(),
+                        content: PaneContentSpec::Widget {
+                            widget_id: SmolStr::new(WIDGET_ID.as_str()),
+                            config: Some(
+                                VersionedWidgetConfig::encode(&monitor_cfg).expect("encode mon"),
+                            ),
+                        },
+                        follow_group: None,
+                    },
+                }),
+            },
+        }],
+        widget_defaults: Default::default(),
+    };
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let hub_c = Arc::clone(&hub);
+    let mut h = WidgetHarness::for_workspace(
+        i18n_locales::catalog::embedded(),
+        registry,
+        doc,
+        LogicalSize::new(px(2560.0), px(1440.0)),
+        HeadlessBackend::Auto,
+        move |_, services, host| {
+            host.venue_states.sync_from_directory(hub_c.as_ref());
+            services.insert::<dyn PredictionClock>(clock as Arc<dyn PredictionClock>);
+            services
+                .insert::<dyn MarketDataSource>(Arc::clone(&hub_c) as Arc<dyn MarketDataSource>);
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_c) as Arc<dyn CatalogReader>);
+            services.insert::<dyn VenueDirectory>(hub_c as Arc<dyn VenueDirectory>);
+        },
+    );
+
+    h.pump_until(Duration::from_secs(4), |harness| {
+        pm_widget(harness, &scan_pane_id).scanner().visible_len() >= 120
+            && pm_widget(harness, &mon_pane_id).viewport().has_data
+    });
+    h.pump_until_idle(30);
+
+    let scan_split_h = h
+        .rect_of(
+            pm_widget(&h, &scan_pane_id)
+                .scanner_view()
+                .expect("sv")
+                .list_slot(),
+        )
+        .size
+        .height
+        .0;
+    let mon_split_h = h
+        .rect_of(
+            pm_widget(&h, &mon_pane_id)
+                .subpanel()
+                .and_then(|s| s.outcomes())
+                .expect("ov")
+                .list_slot(),
+        )
+        .size
+        .height
+        .0;
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("window");
+        assert!(
+            h.manager
+                .stage_mut()
+                .toggle_maximize(&scan_pane_id, window, reactive, &h.host)
+        );
+    }
+    h.pump_frames(3, 16.6);
+    {
+        let sv = pm_widget(&h, &scan_pane_id).scanner_view().expect("sv");
+        let slot_r = h.rect_of(sv.list_slot());
+        let rows = sv.visible_row_nodes();
+        assert!(
+            slot_r.size.height.0 > scan_split_h * 1.6,
+            "maximizing scanner pane must expand list_slot height ({:.1} vs split {scan_split_h:.1})",
+            slot_r.size.height.0
+        );
+        assert!(
+            rows.len() > 35,
+            "maximized 4K scanner must immediately render > 35 rows, got {}",
+            rows.len()
+        );
+        let max_b = max_visible_row_bottom(&h, &rows);
+        assert!(
+            max_b >= slot_r.bottom().0 - 1.5,
+            "maximized scanner must immediately fill to bottom without 1s timer: {max_b:.1} < {:.1}",
+            slot_r.bottom().0
+        );
+    }
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("window");
+        assert!(
+            h.manager
+                .stage_mut()
+                .toggle_maximize(&scan_pane_id, window, reactive, &h.host)
+        );
+    }
+    h.pump_frames(3, 16.6);
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("window");
+        assert!(
+            h.manager
+                .stage_mut()
+                .toggle_maximize(&mon_pane_id, window, reactive, &h.host)
+        );
+    }
+    h.pump_frames(3, 16.6);
+    {
+        let ov = pm_widget(&h, &mon_pane_id)
+            .subpanel()
+            .and_then(|s| s.outcomes())
+            .expect("ov");
+        let slot_r = h.rect_of(ov.list_slot());
+        let rows = ov.visible_row_nodes();
+        assert!(
+            slot_r.size.height.0 > mon_split_h * 1.6,
+            "maximizing monitor pane must expand outcomes list_slot ({:.1} vs split {mon_split_h:.1})",
+            slot_r.size.height.0
+        );
+        assert!(
+            rows.len() > 40,
+            "maximized 4K outcomes must immediately render > 40 rows, got {}",
+            rows.len()
+        );
+        let max_b = max_visible_row_bottom(&h, &rows);
+        assert!(
+            max_b >= slot_r.bottom().0 - 1.5,
+            "maximized monitor outcomes must immediately fill to bottom without 1s timer: {max_b:.1} < {:.1}",
+            slot_r.bottom().0
+        );
+    }
+    h.assert_rendered_text_integrity();
 }
