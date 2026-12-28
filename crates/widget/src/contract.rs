@@ -163,6 +163,8 @@ pub trait Widget: Sized + 'static {
 
     fn poll_async(&mut self, _ctx: &mut WidgetContext<'_>) {}
 
+    fn on_layout_ready(&mut self, _ctx: &mut WidgetContext<'_>) {}
+
     fn retry(&mut self, _ctx: &mut WidgetContext<'_>) {}
 
     fn on_surface_action(&mut self, _action_id: u16, _ctx: &mut WidgetContext<'_>) {}
@@ -223,6 +225,7 @@ pub trait Widget: Sized + 'static {
 pub(crate) trait ErasedWidget {
     fn descriptor(&self) -> WidgetDescriptor;
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>);
+    fn on_layout_ready(&mut self, ctx: &mut WidgetContext<'_>);
     fn retry(&mut self, ctx: &mut WidgetContext<'_>);
     fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>);
     fn referenced_venues(&self) -> VenueMask;
@@ -271,6 +274,10 @@ impl<W: Widget> ErasedWidget for WidgetAdapter<W> {
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
         self.inner.poll_async(ctx);
+    }
+
+    fn on_layout_ready(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.inner.on_layout_ready(ctx);
     }
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {

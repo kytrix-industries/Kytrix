@@ -35,7 +35,11 @@ pub fn underline_tab_container_layout(
 }
 
 pub fn underline_tab_item_layout(size: ControlSize, flush_bottom: bool) -> LayoutStyle {
-    let base = ls().column().justify_between().align_center();
+    let base = ls()
+        .column()
+        .justify_between()
+        .align_center()
+        .flex_shrink(0.0);
     if flush_bottom {
         base.height_percent(1.0)
     } else {
@@ -273,12 +277,14 @@ widget_struct! {
     pub struct TabBar {
         size: ControlSize = ControlSize::Sm,
         flush_bottom: bool = false,
+        fit_content: bool = false,
         disabled: bool = false,
     }
     new(items: Vec<TabItem> => items: Vec<TabItem> = items, active: usize => active: usize = active)
     setters {
         const size: ControlSize;
         const flush_bottom: bool;
+        const fit_content: bool;
         const disabled: bool;
     }
 }
@@ -286,10 +292,17 @@ widget_struct! {
 impl TabBar {
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> TabBarHandle {
         let sp = ctx.theme.spacing;
-        let bar = ctx.mount_box_plain(
-            parent,
-            underline_tab_container_layout(&ctx.theme, self.size, self.flush_bottom),
-        );
+        let bar_layout = if self.fit_content {
+            let base = row_c(sp.xs.0).flex_shrink(0.0);
+            if self.flush_bottom {
+                base.height_percent(1.0)
+            } else {
+                base.height(self.size.height())
+            }
+        } else {
+            underline_tab_container_layout(&ctx.theme, self.size, self.flush_bottom)
+        };
+        let bar = ctx.mount_box_plain(parent, bar_layout);
         ctx.set_a11y(bar, accesskit::Role::TabList, "tabs", None);
         let active_idx = if self.items.is_empty() {
             0

@@ -71,6 +71,12 @@ impl WindowDelegate for KytrixDelegate {
             .is_some_and(|s| s.tick_frame(window, reactive, dt_s))
     }
 
+    fn post_layout(&mut self, window: &mut Window, reactive: &mut ReactiveRuntime) {
+        if let Some(shell) = self.shell.as_mut() {
+            shell.post_layout(window, reactive);
+        }
+    }
+
     fn chrome_regions(&self, window: &Window) -> ChromeRegions {
         let Some(shell) = self.shell.as_ref() else {
             return ChromeRegions::default();

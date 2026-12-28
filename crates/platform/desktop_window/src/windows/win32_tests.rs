@@ -373,10 +373,38 @@ fn win32_event_loop_wait_classification_timer_and_wake() {
     host.wait_for_next_frame(false, 25.0);
     assert!(t_idle.elapsed() >= Duration::from_millis(12));
 
+    disp.wake();
+    let t_wake = Instant::now();
+    host.wait_for_next_frame(false, 200.0);
+    assert!(t_wake.elapsed() < Duration::from_millis(50));
+
+    let t_after_wake = Instant::now();
+    host.wait_for_next_frame(false, 25.0);
+    assert!(t_after_wake.elapsed() >= Duration::from_millis(12));
+
+    disp.wake();
+    assert!(host.pump());
+    let t_after_pump = Instant::now();
+    host.wait_for_next_frame(false, 25.0);
+    assert!(t_after_pump.elapsed() >= Duration::from_millis(12));
+
     disp.post(|| {});
+    let _ = disp.take_wake();
     let t_pending = Instant::now();
     host.wait_for_next_frame(false, 200.0);
     assert!(t_pending.elapsed() < Duration::from_millis(50));
+    assert!(host.pump());
+
+    host.bridge().push_input(WindowEvent::PointerLeave);
+    let t_bridge = Instant::now();
+    host.wait_for_next_frame(false, 200.0);
+    assert!(t_bridge.elapsed() < Duration::from_millis(50));
+    let _ = host.drain_inputs();
+
+    host.close();
+    let t_closed = Instant::now();
+    host.wait_for_next_frame(false, 200.0);
+    assert!(t_closed.elapsed() < Duration::from_millis(50));
 }
 
 #[test]

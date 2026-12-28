@@ -228,6 +228,7 @@ pub struct Window {
     motion_present_pending: bool,
     has_ever_painted: bool,
     reconcile_dirty: bool,
+    post_layout_sync_requested: bool,
     locale: Option<SmolStr>,
 }
 
@@ -317,6 +318,7 @@ impl Window {
             motion_present_pending: false,
             has_ever_painted: false,
             reconcile_dirty: true,
+            post_layout_sync_requested: false,
             locale: None,
         }
     }
@@ -3333,6 +3335,19 @@ impl Window {
             || self.pacer.redraw_requested
     }
 
+    pub const fn is_layout_dirty(&self) -> bool {
+        self.tree.dirty.layout_dirty
+    }
+
+    pub fn request_post_layout_sync(&mut self) {
+        self.post_layout_sync_requested = true;
+        self.pacer.request_redraw();
+    }
+
+    pub(crate) fn take_post_layout_sync_requested(&mut self) -> bool {
+        std::mem::replace(&mut self.post_layout_sync_requested, false)
+    }
+
     pub fn step_frame(
         &mut self,
         now_s: f64,
@@ -3340,6 +3355,29 @@ impl Window {
         shaper: &mut TextShaper,
         atlas: &mut GlyphAtlas,
         renderer: &mut dyn RendererBackend,
+    ) -> Result<FrameOutcome, RenderError> {
+        self.step_frame_inner(now_s, shaper, atlas, renderer, None)
+    }
+
+    pub(crate) fn step_frame_with_post_layout(
+        &mut self,
+        now_s: f64,
+        _: f64,
+        shaper: &mut TextShaper,
+        atlas: &mut GlyphAtlas,
+        renderer: &mut dyn RendererBackend,
+        post_layout: &mut dyn FnMut(&mut Window),
+    ) -> Result<FrameOutcome, RenderError> {
+        self.step_frame_inner(now_s, shaper, atlas, renderer, Some(post_layout))
+    }
+
+    fn step_frame_inner(
+        &mut self,
+        now_s: f64,
+        shaper: &mut TextShaper,
+        atlas: &mut GlyphAtlas,
+        renderer: &mut dyn RendererBackend,
+        post_layout: Option<&mut dyn FnMut(&mut Window)>,
     ) -> Result<FrameOutcome, RenderError> {
         self.interaction.set_clock(now_s);
         self.timeline.sync_clock(now_s);
@@ -3411,6 +3449,7 @@ impl Window {
             || self.tree.dirty.layout_dirty
             || !self.tree.dirty.style_cascade.is_empty();
         if !structural && !motion_pending {
+            self.post_layout_sync_requested = false;
             self.pacer.redraw_requested = false;
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
@@ -3422,6 +3461,7 @@ impl Window {
         self.frame_index += 1;
         atlas.begin_frame(self.frame_index, renderer.completed_fence());
         if !structural {
+            self.post_layout_sync_requested = false;
             let retry_motion = self.motion_present_pending;
             let mut refresh = if motion_pending {
                 self.motion.refresh_from_timeline_damage(&self.timeline)
@@ -3537,7 +3577,27 @@ impl Window {
         } else {
             self.pending_popup_damage = None;
         }
-        let (did_cascade, did_layout, layout_report) = self.run_layout_phase(shaper);
+        let (mut did_cascade, did_layout, mut layout_report) = self.run_layout_phase(shaper);
+        const MAX_POST_LAYOUT_PASSES: usize = 2;
+        if let Some(post_layout) = post_layout {
+            let mut pass = 0usize;
+            while did_layout
+                && pass < MAX_POST_LAYOUT_PASSES
+                && self.take_post_layout_sync_requested()
+            {
+                post_layout(self);
+                pass += 1;
+                if self.tree.dirty.layout_dirty || !self.tree.dirty.style_cascade.is_empty() {
+                    let (extra_cascade, _, extra_rep) = self.run_layout_phase(shaper);
+                    did_cascade |= extra_cascade;
+                    layout_report.roots_computed += extra_rep.roots_computed;
+                    layout_report.nodes_snapped += extra_rep.nodes_snapped;
+                    layout_report.cache_hits += extra_rep.cache_hits;
+                    layout_report.cache_misses += extra_rep.cache_misses;
+                }
+            }
+        }
+        self.post_layout_sync_requested = false;
         let has_changed_layout = !self.layout.changed_nodes().is_empty();
         if !full_damage {
             if let Some(pr) = self.pending_popup_damage.take() {
@@ -3947,6 +4007,35 @@ impl Window {
     }
 }
 
+fn definite_lp(v: taffy::LengthPercentage) -> f32 {
+    match v.expand() {
+        taffy::ExpandedLengthPercentage::Length(x) if x.is_finite() && x > 0.0 => x,
+        _ => 0.0,
+    }
+}
+
+fn resolve_leaf_max_extent(
+    max_dim: taffy::LengthPercentageAuto,
+    min_dim: taffy::LengthPercentageAuto,
+    inset_sum: f32,
+) -> Option<f32> {
+    let taffy::ExpandedLengthPercentageAuto::Length(max_v) = max_dim.expand() else {
+        return None;
+    };
+    if !(max_v.is_finite() && max_v >= 0.0) {
+        return None;
+    }
+    let outer = match min_dim.expand() {
+        taffy::ExpandedLengthPercentageAuto::Length(min_v)
+            if min_v.is_finite() && min_v > max_v =>
+        {
+            min_v
+        }
+        _ => max_v,
+    };
+    Some((outer - inset_sum).max(0.0))
+}
+
 pub(crate) fn measure_leaf(
     tree: &DomTree,
     texts: &TextStore,
@@ -3968,10 +4057,49 @@ pub(crate) fn measure_leaf(
                 AvailableSpace::MinContent => Some(0.0),
                 AvailableSpace::MaxContent => None,
             });
-            let sh = shaper.shape(&c.text, &c.spans, &st, mw);
+            let (max_w, max_h) = tree
+                .layout_style(node)
+                .filter(|ls| {
+                    !ls.taffy.max_size.width.is_auto() || !ls.taffy.max_size.height.is_auto()
+                })
+                .map_or((None, None), |ls| {
+                    let pad = &ls.taffy.padding;
+                    let brd = &ls.taffy.border;
+                    let horiz_inset = definite_lp(pad.left)
+                        + definite_lp(pad.right)
+                        + definite_lp(brd.left)
+                        + definite_lp(brd.right);
+                    let vert_inset = definite_lp(pad.top)
+                        + definite_lp(pad.bottom)
+                        + definite_lp(brd.top)
+                        + definite_lp(brd.bottom);
+                    (
+                        resolve_leaf_max_extent(
+                            ls.taffy.max_size.width,
+                            ls.taffy.min_size.width,
+                            horiz_inset,
+                        ),
+                        resolve_leaf_max_extent(
+                            ls.taffy.max_size.height,
+                            ls.taffy.min_size.height,
+                            vert_inset,
+                        ),
+                    )
+                });
+            let shape_mw = match (mw, max_w) {
+                (Some(w), Some(c)) => Some(w.min(c)),
+                (Some(w), None) => Some(w),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            let sh = shaper.shape(&c.text, &c.spans, &st, shape_mw);
             LogicalSize::new(
-                px(known.width.unwrap_or(sh.width)),
-                px(known.height.unwrap_or(sh.height)),
+                px(known
+                    .width
+                    .unwrap_or_else(|| max_w.map_or(sh.width, |c| sh.width.min(c)))),
+                px(known
+                    .height
+                    .unwrap_or_else(|| max_h.map_or(sh.height, |c| sh.height.min(c)))),
             )
         }
         NodeKind::Image(_) => {
@@ -4099,14 +4227,7 @@ impl App {
         let Some(w) = self.windows.get_mut(id.index(), id.generation()) else {
             return 0;
         };
-        for sc in w.take_disposed_scopes() {
-            self.reactive.dispose_scope(sc);
-        }
-        let ran = self.reactive.flush(w);
-        for sc in w.take_disposed_scopes() {
-            self.reactive.dispose_scope(sc);
-        }
-        ran
+        flush_reactive_on(&mut self.reactive, w)
     }
     pub fn window_needs_work(&self, id: WindowId) -> bool {
         self.reactive.has_pending_work() || self.window(id).is_some_and(Window::needs_work)
@@ -4132,6 +4253,35 @@ impl App {
                 .get_mut(id.index(), id.generation())
                 .ok_or_else(|| RenderError::Surface("invalid or closed window id".into()))?;
             w.step_frame(now_s, dt_s, &mut self.shaper, &mut self.atlas, renderer)?
+        };
+        if out.did_render && !out.motion_only_update {
+            self.sync_atlas_acknowledgement();
+        }
+        Ok(out)
+    }
+
+    pub fn step_window_with_post_layout(
+        &mut self,
+        id: WindowId,
+        now_s: f64,
+        dt_s: f64,
+        renderer: &mut dyn RendererBackend,
+        mut post_layout: impl FnMut(&mut Window, &mut ReactiveRuntime),
+    ) -> Result<FrameOutcome, RenderError> {
+        let _ = self.flush_reactive(id);
+        let out = {
+            let reactive = &mut self.reactive;
+            let shaper = &mut self.shaper;
+            let atlas = &mut self.atlas;
+            let w = self
+                .windows
+                .get_mut(id.index(), id.generation())
+                .ok_or_else(|| RenderError::Surface("invalid or closed window id".into()))?;
+            let mut hook = |win: &mut Window| {
+                post_layout(win, reactive);
+                let _ = flush_reactive_on(reactive, win);
+            };
+            w.step_frame_with_post_layout(now_s, dt_s, shaper, atlas, renderer, &mut hook)?
         };
         if out.did_render && !out.motion_only_update {
             self.sync_atlas_acknowledgement();
@@ -4174,6 +4324,17 @@ impl App {
         self.window(id)
             .is_some_and(Window::has_pending_structural_or_motion)
     }
+}
+
+fn flush_reactive_on(reactive: &mut ReactiveRuntime, w: &mut Window) -> usize {
+    for sc in w.take_disposed_scopes() {
+        reactive.dispose_scope(sc);
+    }
+    let ran = reactive.flush(w);
+    for sc in w.take_disposed_scopes() {
+        reactive.dispose_scope(sc);
+    }
+    ran
 }
 
 fn damage_rect_for(state: DamageState, vp: [u32; 2]) -> Option<[f32; 4]> {

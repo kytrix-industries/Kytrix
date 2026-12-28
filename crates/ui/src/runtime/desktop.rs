@@ -240,7 +240,7 @@ impl DesktopApp {
             match state.step_frame_body(host)? {
                 StepAction::Break => break,
                 StepAction::Minimized => {
-                    if !host.dispatcher().has_pending() {
+                    if !host.dispatcher().has_pending() && !host.dispatcher().take_wake() {
                         let wait_ms = if state.animating { 250.0 } else { IDLE_WAIT_MS };
                         host.wait_for_next_frame(false, wait_ms);
                     }
@@ -275,6 +275,8 @@ impl DesktopApp {
                 }
                 host.wait_for_next_frame(true, wait_ms);
                 state.was_active_wait = true;
+            } else if host.dispatcher().take_wake() {
+                continue;
             } else {
                 let mut wait_ms = window
                     .next_wake_deadline_s(now_after)
@@ -497,9 +499,16 @@ impl DesktopRunState<'_, '_> {
             Some(prep) if !self.app.window_has_pending_mutation(self.win_id) => self
                 .app
                 .submit_prepared_first_frame(self.win_id, now_s, prep, self.renderer.as_mut())?,
-            _ => self
-                .app
-                .step_window_with(self.win_id, now_s, dt_s, self.renderer.as_mut())?,
+            _ => {
+                let delegate = &mut self.delegate;
+                self.app.step_window_with_post_layout(
+                    self.win_id,
+                    now_s,
+                    dt_s,
+                    self.renderer.as_mut(),
+                    |window, reactive| delegate.post_layout(window, reactive),
+                )?
+            }
         };
         if outcome.did_render {
             let cpu_ms = outcome.render_stats.frame_time_us as f64 / 1000.0;

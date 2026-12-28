@@ -1558,7 +1558,8 @@ impl SegmentedControl {
                 let layout = row_c(ctx.theme.spacing.xs.0)
                     .height_percent(1.0)
                     .padding(LogicalEdges::xy(self.size.pad_x(), px(0.0)))
-                    .justify_center();
+                    .justify_center()
+                    .flex_shrink(0.0);
                 let (btn, fg) = mount_segment_shell(ctx, track, layout, opt, is_sel, &disabled, cb);
                 let lbl = ctx.text_plain(
                     btn,

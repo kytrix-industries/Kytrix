@@ -1180,6 +1180,7 @@ impl Win32Host {
     }
 
     pub fn pump(&mut self) -> bool {
+        let _ = self.event_loop.dispatcher().take_wake();
         self.event_loop.drain_dispatcher();
         self.bridge.is_alive()
     }
@@ -1238,8 +1239,9 @@ impl Win32Host {
         if !active {
             self.bridge.wake_signaled.store(false, Ordering::SeqCst);
             self.event_loop.reset_wake();
-            if self.bridge.has_pending_work(self.last_geom_gen)
+            if self.event_loop.dispatcher().take_wake()
                 || self.event_loop.dispatcher().has_pending()
+                || self.bridge.has_pending_work(self.last_geom_gen)
                 || self.bridge.close_requested.load(Ordering::Acquire)
             {
                 return;

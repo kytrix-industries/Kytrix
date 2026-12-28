@@ -1049,3 +1049,68 @@ fn select_fill_width_expands_and_ellipsizes_narrow() {
         assert!(bare_fill_sel.close(w));
     }
 }
+
+#[test]
+fn modal_shell_flush_body_removes_body_padding() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "modal-flush-body",
+            LogicalSize::new(px(640.0), px(480.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+
+    let (default_modal, default_child) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let _root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let modal = ModalShell::new("Default")
+            .preset(ModalPreset::Form)
+            .animate_enter(false)
+            .mount(&mut ctx, None);
+        let child = ctx.mount_box(
+            modal.body(),
+            LayoutStyle::default().width_percent(1.0).height(px(80.0)),
+            Default::default(),
+        );
+        (modal, child)
+    };
+    let _ = app.step_window(wid, 16.0).expect("default modal");
+    {
+        let w = app.window_mut(wid).expect("w");
+        let body_r = w.node_rect(default_modal.body()).expect("default body");
+        let child_r = w.node_rect(default_child).expect("default child");
+        assert!((child_r.origin.x.0 - body_r.origin.x.0 - 12.0).abs() < 0.5);
+        assert!((child_r.origin.y.0 - body_r.origin.y.0 - 12.0).abs() < 0.5);
+        assert!((body_r.size.width.0 - child_r.size.width.0 - 24.0).abs() < 0.5);
+        assert!(default_modal.dismiss(w));
+    }
+    let _ = app.step_window(wid, 250.0).expect("dismiss default");
+
+    let (flush_modal, flush_child) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let modal = ModalShell::new("Flush")
+            .preset(ModalPreset::Form)
+            .flush_body(true)
+            .animate_enter(false)
+            .mount(&mut ctx, None);
+        let child = ctx.mount_box(
+            modal.body(),
+            LayoutStyle::default().width_percent(1.0).height(px(80.0)),
+            Default::default(),
+        );
+        (modal, child)
+    };
+    let _ = app.step_window(wid, 16.0).expect("flush modal");
+    {
+        let w = app.window(wid).expect("w");
+        let body_r = w.node_rect(flush_modal.body()).expect("flush body");
+        let child_r = w.node_rect(flush_child).expect("flush child");
+        assert!((child_r.origin.x.0 - body_r.origin.x.0).abs() < 0.5);
+        assert!((child_r.origin.y.0 - body_r.origin.y.0).abs() < 0.5);
+        assert!((child_r.size.width.0 - body_r.size.width.0).abs() < 0.5);
+    }
+}

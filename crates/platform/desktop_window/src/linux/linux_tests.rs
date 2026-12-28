@@ -649,10 +649,17 @@ fn linux_wayland_dispatch_handlers_and_mock_host() {
     host.minimize();
     host.wait_for_next_frame(true, 1.0);
     host.wait_for_next_frame(false, 1.0);
+    host.dispatcher().wake();
+    host.wait_for_next_frame(false, 200.0);
+    host.dispatcher().post(|| {});
+    let _ = host.dispatcher().take_wake();
+    host.wait_for_next_frame(false, 200.0);
+    assert_eq!(host.dispatcher().run_pending(), 1);
     let _ = host.drain_inputs();
     let _ = host.drain_a11y_actions();
     host.close();
     assert!(host.close_requested());
+    host.wait_for_next_frame(false, 200.0);
     drop(host);
     let _ = srv_handle.join();
 

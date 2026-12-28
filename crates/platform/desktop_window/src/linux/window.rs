@@ -1069,6 +1069,13 @@ impl WaylandHost {
     }
 
     pub fn wait_for_next_frame(&mut self, active: bool, timeout_ms: f64) {
+        if !active
+            && (self.event_loop.dispatcher().take_wake()
+                || self.event_loop.dispatcher().has_pending()
+                || self.state.close_requested)
+        {
+            return;
+        }
         if active {
             self.state
                 .request_frame_callback(&self.surface, &self.queue_handle);

@@ -1565,6 +1565,11 @@ impl ShellApp {
             .refresh_theme_or_locale(window, reactive, &self.host);
     }
 
+    pub fn post_layout(&mut self, window: &mut Window, reactive: &mut ReactiveRuntime) {
+        self.manager
+            .post_layout_pending(window, reactive, &self.host);
+    }
+
     fn on_auth_state_updated(&mut self, auth: &AuthSessionState) {
         match auth {
             AuthSessionState::SignedIn(identity) => {

@@ -25,7 +25,7 @@ use crate::{
         scrollbar::OverlayScrollbar,
         slider::Slider,
         tabs::{
-            animate_underline_tab_indicator, underline_tab_container_layout,
+            TabBar, TabItem, animate_underline_tab_indicator, underline_tab_container_layout,
             underline_tab_indicator_layout, underline_tab_indicator_visual,
             underline_tab_item_layout, underline_tab_state_style, underline_tab_visual,
         },
@@ -54,7 +54,10 @@ use crate::{
     text::{
         atlas::GlyphAtlas,
         edit::TextEditor,
-        shaper::{TextAlign, TextContent, TextShaper, TextSpan, TextStore, TextStyle},
+        shaper::{
+            TextAlign, TextContent, TextOverflow, TextShaper, TextSpan, TextStore, TextStyle,
+            TextWrap,
+        },
     },
     theme::{ControlSize, OverlaySurfaceRole, Theme, ThemeConfig},
     tooltip::{TooltipContent, mount_tooltip_nodes},
@@ -5685,4 +5688,488 @@ fn headless_effective_opacity_screen_rect_and_rendered_texts_cover_all_branches(
         .expect("portal sample");
     assert_eq!(portal_sample.stacking_key, (1001, 1001));
     assert!(!portal_sample.nearest_bg_clips);
+}
+
+#[test]
+fn auto_width_flex_row_max_size_overflow_hidden_text_no_tail_inflation() {
+    let theme = Theme::dark();
+    let base_ts = theme.text_style(
+        crate::theme::TextRole::CompactLabel,
+        theme.palette.text_primary,
+    );
+    let ellipsis_ts = TextStyle {
+        wrap: TextWrap::NoWrap,
+        overflow: TextOverflow::Ellipsis,
+        max_lines: Some(1),
+        ..base_ts.clone()
+    };
+    let clip_ts = TextStyle {
+        wrap: TextWrap::NoWrap,
+        overflow: TextOverflow::Clip,
+        max_lines: Some(1),
+        ..base_ts
+    };
+
+    for dpr in [1.0f32, 1.25f32] {
+        let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+        let wid = headless
+            .create_window(
+                "max-size-text",
+                LogicalSize::new(px(640.0), px(320.0)),
+                ScaleFactor::new(dpr),
+            )
+            .expect("win");
+        let (
+            long_row,
+            long_lbl,
+            short_row,
+            clip_row,
+            clip_lbl,
+            min_wins_lbl,
+            padded_lbl,
+            neg_max_lbl,
+            auto_h_lbl,
+        ) = {
+            let w = headless.window_mut(wid).expect("win");
+            let root = w.root();
+            let mut col_style = LayoutStyle::default().column().gap(px(0.0), px(6.0));
+            col_style.taffy.align_items = taffy::style::AlignItems::FLEX_START;
+            let col = w
+                .create_box(root, col_style, VisualStyle::default())
+                .expect("col");
+
+            let make_chip = |w: &mut Window, text: &str, ts: TextStyle| -> (NodeId, NodeId) {
+                let row = w
+                    .create_box(
+                        col,
+                        LayoutStyle::default()
+                            .row()
+                            .align_center()
+                            .height(px(24.0))
+                            .gap(px(4.0), px(0.0))
+                            .padding(LogicalEdges::xy(px(6.0), px(0.0))),
+                        VisualStyle::default(),
+                    )
+                    .expect("row");
+                let _dot = w
+                    .create_box(
+                        row,
+                        LayoutStyle::default()
+                            .size(px(6.0), px(6.0))
+                            .flex_shrink(0.0),
+                        VisualStyle::default(),
+                    )
+                    .expect("dot");
+                let lbl = w
+                    .create_text(
+                        row,
+                        UiContext::alloc_text_id(),
+                        LayoutStyle::default()
+                            .max_size(px(110.0), px(18.0))
+                            .flex_shrink(1.0)
+                            .overflow_hidden(),
+                        VisualStyle::default(),
+                        TextContent::styled(text, ts),
+                    )
+                    .expect("lbl");
+                let _val = w
+                    .create_box(
+                        row,
+                        LayoutStyle::default()
+                            .size(px(42.0), px(16.0))
+                            .flex_shrink(0.0),
+                        VisualStyle::default(),
+                    )
+                    .expect("val");
+                (row, lbl)
+            };
+
+            let (long_row, long_lbl) = make_chip(
+                w,
+                "Hike 25 bps or No change - Federal Reserve FOMC May 2026 Decision",
+                ellipsis_ts.clone(),
+            );
+            let (short_row, _) = make_chip(w, "Yes", ellipsis_ts.clone());
+            let (clip_row, clip_lbl) = make_chip(
+                w,
+                "Hike 25 bps or No change - Federal Reserve FOMC May 2026 Decision",
+                clip_ts.clone(),
+            );
+
+            let min_wins_lbl = w
+                .create_text(
+                    col,
+                    UiContext::alloc_text_id(),
+                    LayoutStyle::default()
+                        .min_size(px(140.0), px(22.0))
+                        .max_size(px(100.0), px(14.0)),
+                    VisualStyle::default(),
+                    TextContent::styled(
+                        "Very long label where min_size exceeds max_size",
+                        ellipsis_ts.clone(),
+                    ),
+                )
+                .expect("min_wins");
+
+            let mut padded_style = LayoutStyle::default()
+                .max_size(px(110.0), px(24.0))
+                .padding(LogicalEdges::xy(px(8.0), px(2.0)));
+            padded_style.taffy.border = taffy::Rect::length(1.0);
+            let padded_lbl = w
+                .create_text(
+                    col,
+                    UiContext::alloc_text_id(),
+                    padded_style,
+                    VisualStyle::default(),
+                    TextContent::styled(
+                        "Padded and bordered long text clipped cleanly",
+                        ellipsis_ts.clone(),
+                    ),
+                )
+                .expect("padded");
+
+            let neg_max_lbl = w
+                .create_text(
+                    col,
+                    UiContext::alloc_text_id(),
+                    LayoutStyle::default().max_size(px(f32::NAN), px(-1.0)),
+                    VisualStyle::default(),
+                    TextContent::styled("Negative max fallback", ellipsis_ts.clone()),
+                )
+                .expect("neg_max");
+
+            let mut auto_h_style = LayoutStyle::default().max_size(px(80.0), px(18.0));
+            auto_h_style.taffy.max_size.height = taffy::LengthPercentageAuto::auto();
+            let auto_h_lbl = w
+                .create_text(
+                    col,
+                    UiContext::alloc_text_id(),
+                    auto_h_style,
+                    VisualStyle::default(),
+                    TextContent::styled("Single axis definite max width", ellipsis_ts.clone()),
+                )
+                .expect("auto_h");
+
+            (
+                long_row,
+                long_lbl,
+                short_row,
+                clip_row,
+                clip_lbl,
+                min_wins_lbl,
+                padded_lbl,
+                neg_max_lbl,
+                auto_h_lbl,
+            )
+        };
+        let _ = headless.step_window(wid, 16.0).expect("step");
+        let w = headless.window(wid).expect("win");
+        let max_row_w = if dpr > 1.05 { 180.5 } else { 178.5 };
+        let long_lbl_r = w.node_rect(long_lbl).expect("long_lbl");
+        let long_row_r = w.node_rect(long_row).expect("long_row");
+        assert!(long_lbl_r.size.width.0 <= 110.5);
+        assert!(long_row_r.size.width.0 <= max_row_w);
+
+        let short_row_r = w.node_rect(short_row).expect("short_row");
+        assert!(short_row_r.size.width.0 < 110.0);
+
+        let clip_lbl_r = w.node_rect(clip_lbl).expect("clip_lbl");
+        let clip_row_r = w.node_rect(clip_row).expect("clip_row");
+        assert!(clip_lbl_r.size.width.0 <= 110.5);
+        assert!(clip_row_r.size.width.0 <= max_row_w);
+
+        let min_wins_r = w.node_rect(min_wins_lbl).expect("min_wins");
+        assert!(min_wins_r.size.width.0 >= 139.0);
+        assert!(min_wins_r.size.height.0 >= 21.0);
+
+        let padded_r = w.node_rect(padded_lbl).expect("padded");
+        assert!(padded_r.size.width.0 <= 110.5);
+        assert!(padded_r.size.height.0 <= 24.5);
+
+        let neg_r = w.node_rect(neg_max_lbl).expect("neg_max");
+        assert!(neg_r.size.width.0.is_finite() && neg_r.size.height.0.is_finite());
+
+        let auto_h_r = w.node_rect(auto_h_lbl).expect("auto_h");
+        assert!(auto_h_r.size.width.0 <= 81.0);
+    }
+}
+
+#[test]
+fn post_layout_sync_one_and_two_hop_same_frame() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = headless
+        .create_window(
+            "post-layout-sync",
+            LogicalSize::new(px(480.0), px(240.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (pane, bar, follower, hop2_box) = {
+        let w = headless.window_mut(wid).expect("win");
+        let root = w.root();
+        let pane = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(200.0), px(80.0)),
+                VisualStyle::default().with_background(Color::rgb8(30, 34, 42)),
+            )
+            .expect("pane");
+        let bar = w
+            .create_box(
+                pane,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(10.0)),
+                VisualStyle::default().with_background(Color::rgb8(90, 180, 120)),
+            )
+            .expect("bar");
+        let follower = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(60.0), px(24.0)),
+                VisualStyle::default().with_background(Color::rgb8(60, 70, 90)),
+            )
+            .expect("follower");
+        let hop2_box = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(40.0), px(20.0)),
+                VisualStyle::default(),
+            )
+            .expect("hop2");
+        (pane, bar, follower, hop2_box)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    let _ = headless.step_window(wid, 16.0).expect("settle");
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(!w.is_layout_dirty());
+        let _ = w.set_layout_style(pane, LayoutStyle::default().size(px(320.0), px(80.0)));
+        assert!(w.is_layout_dirty());
+        w.request_post_layout_sync();
+    }
+    let mut hop1_runs = 0usize;
+    let out1 = headless
+        .step_window_with_post_layout(wid, 16.0, |w, _r| {
+            hop1_runs += 1;
+            let pr = w.node_screen_rect(pane);
+            w.set_motion_rect(bar, [pr.origin.x.0, pr.origin.y.0, pr.size.width.0, 10.0]);
+            let _ = w.set_layout_style(
+                follower,
+                LayoutStyle::default().size(px(pr.size.width.0 * 0.5), px(24.0)),
+            );
+            let _ = w.merge_inherited_patch(
+                follower,
+                InheritedPatch {
+                    cursor: InheritValue::Value(crate::style::Cursor::Pointer),
+                    ..Default::default()
+                },
+            );
+        })
+        .expect("hop1");
+    assert_eq!(hop1_runs, 1);
+    assert!(out1.did_layout);
+    assert!(out1.did_cascade);
+    assert!(out1.did_render);
+    {
+        let w = headless.window(wid).expect("win");
+        let fr = w.node_rect(follower).expect("follower");
+        assert!((fr.size.width.0 - 160.0).abs() < 0.5);
+        assert_eq!(
+            w.node_motion(bar).rect_override(),
+            Some([0.0, 0.0, 320.0, 10.0])
+        );
+    }
+    let idle_after = headless
+        .step_window_with_post_layout(wid, 16.0, |_, _| panic!("must not run on idle frame"))
+        .expect("idle");
+    assert!(idle_after.idle);
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        let _ = w.set_layout_style(pane, LayoutStyle::default().size(px(280.0), px(80.0)));
+        w.request_post_layout_sync();
+    }
+    let mut hop2_runs = 0usize;
+    let _ = headless
+        .step_window_with_post_layout(wid, 16.0, |w, _r| {
+            hop2_runs += 1;
+            let target_w = 100.0 + hop2_runs as f32 * 20.0;
+            let _ = w.set_layout_style(
+                hop2_box,
+                LayoutStyle::default().size(px(target_w), px(20.0)),
+            );
+            w.request_post_layout_sync();
+        })
+        .expect("hop2");
+    assert_eq!(hop2_runs, 2);
+    {
+        let w = headless.window_mut(wid).expect("win");
+        let hr = w.node_rect(hop2_box).expect("hop2 rect");
+        assert!((hr.size.width.0 - 140.0).abs() < 0.5);
+        assert!(!w.take_post_layout_sync_requested());
+    }
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        w.request_post_layout_sync();
+    }
+    let mut stale_runs = 0usize;
+    let out_idle = headless
+        .step_window_with_post_layout(wid, 16.0, |_, _| stale_runs += 1)
+        .expect("stale idle");
+    assert!(out_idle.idle);
+    assert_eq!(stale_runs, 0);
+    assert!(
+        !headless
+            .window_mut(wid)
+            .expect("win")
+            .take_post_layout_sync_requested()
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        w.set_motion_scalar(bar, PropertyKind::Opacity, 0.75);
+        w.request_post_layout_sync();
+    }
+    let out_motion = headless
+        .step_window_with_post_layout(wid, 16.0, |_, _| stale_runs += 1)
+        .expect("stale motion");
+    assert!(out_motion.motion_only_update);
+    assert_eq!(stale_runs, 0);
+    assert!(
+        !headless
+            .window_mut(wid)
+            .expect("win")
+            .take_post_layout_sync_requested()
+    );
+
+    let bad_wid = WindowId::new(999, 1);
+    assert!(
+        headless
+            .step_window_with_post_layout(bad_wid, 16.0, |_, _| {})
+            .is_err()
+    );
+    let mut raw_app = App::new();
+    let mut skip_r = MockSkipRenderer;
+    assert!(
+        raw_app
+            .step_window_with_post_layout(bad_wid, 0.0, 0.0, &mut skip_r, |_, _| {})
+            .is_err()
+    );
+}
+
+#[test]
+fn segmented_control_text_and_tab_bar_fit_content_preserve_intrinsic_width() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = headless
+        .create_window(
+            "controls-shrink",
+            LogicalSize::new(px(400.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let (seg, wrap_flush, bar_flush, wrap_fixed, bar_fixed) = {
+        let w = headless.window_mut(wid).expect("win");
+        let root = w.root();
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let col = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .gap(px(0.0), px(8.0)),
+        );
+        let narrow_seg_host = ctx.mount_box_plain(
+            col,
+            LayoutStyle::default()
+                .row()
+                .width(px(80.0))
+                .height(px(28.0)),
+        );
+        let seg = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("yes", "Yes Outcome"),
+                SegmentedOption::new("no", "No Outcome"),
+            ],
+            0,
+        )
+        .size(ControlSize::Xs)
+        .mount(&mut ctx, narrow_seg_host);
+
+        let wrap_flush = ctx.mount_box_plain(
+            col,
+            LayoutStyle::default()
+                .row()
+                .width(px(120.0))
+                .height(px(32.0))
+                .min_width(px(0.0)),
+        );
+        ctx.enable_scroll(wrap_flush, ScrollAxes::Horizontal);
+        let bar_flush = TabBar::new(
+            vec![
+                TabItem::new("bin", "Binary"),
+                TabItem::new("book", "Order Book"),
+                TabItem::new("depth", "Depth"),
+                TabItem::new("trades", "Trades"),
+            ],
+            0,
+        )
+        .size(ControlSize::Xs)
+        .flush_bottom(true)
+        .fit_content(true)
+        .mount(&mut ctx, wrap_flush);
+
+        let wrap_fixed = ctx.mount_box_plain(
+            col,
+            LayoutStyle::default()
+                .row()
+                .width(px(120.0))
+                .height(px(32.0))
+                .min_width(px(0.0)),
+        );
+        ctx.enable_scroll(wrap_fixed, ScrollAxes::Horizontal);
+        let bar_fixed = TabBar::new(
+            vec![
+                TabItem::new("a", "Order Book"),
+                TabItem::new("b", "Depth Chart"),
+                TabItem::new("c", "Recent Trades"),
+            ],
+            0,
+        )
+        .size(ControlSize::Xs)
+        .fit_content(true)
+        .mount(&mut ctx, wrap_fixed);
+
+        (seg, wrap_flush, bar_flush, wrap_fixed, bar_fixed)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("step");
+    let w = headless.window(wid).expect("win");
+    let seg_r = w.node_rect(seg.root()).expect("seg rect");
+    assert!(seg_r.size.width.0 > 80.0);
+    for &btn in seg.buttons() {
+        assert_eq!(
+            w.layout_style(btn).expect("btn style").taffy.flex_shrink,
+            0.0
+        );
+    }
+
+    let bar_flush_r = w.node_rect(bar_flush.root()).expect("bar_flush");
+    assert!(bar_flush_r.size.width.0 > 120.0);
+    assert!((bar_flush_r.size.height.0 - 32.0).abs() < 0.5);
+    assert!(w.scroll_max_offset(wrap_flush).x.0 > 0.0);
+    for &tab in bar_flush.tabs() {
+        assert_eq!(
+            w.layout_style(tab).expect("tab style").taffy.flex_shrink,
+            0.0
+        );
+    }
+
+    let bar_fixed_r = w.node_rect(bar_fixed.root()).expect("bar_fixed");
+    assert!(bar_fixed_r.size.width.0 > 120.0);
+    assert!((bar_fixed_r.size.height.0 - 24.0).abs() < 0.5);
+    assert!(w.scroll_max_offset(wrap_fixed).x.0 > 0.0);
 }

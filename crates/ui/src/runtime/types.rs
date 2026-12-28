@@ -97,6 +97,7 @@ pub trait WindowDelegate {
         input: &InputKind,
     ) -> bool;
     fn tick(&mut self, window: &mut Window, reactive: &mut ReactiveRuntime, dt_s: f64) -> bool;
+    fn post_layout(&mut self, _window: &mut Window, _reactive: &mut ReactiveRuntime) {}
     fn chrome_regions(&self, window: &Window) -> ChromeRegions;
     fn current_cursor(&self) -> Cursor;
     fn set_maximized(&mut self, maximized: bool);

@@ -677,6 +677,7 @@ widget_struct! {
         dismissible: bool = true,
         show_close_button: bool = true,
         show_footer: bool = false,
+        flush_body: bool = false,
         animate_enter: bool = true,
     }
     new(title: impl Into<SmolStr> => title: SmolStr = title.into())
@@ -688,6 +689,7 @@ widget_struct! {
         const dismissible: bool;
         const show_close_button: bool;
         const show_footer: bool;
+        const flush_body: bool;
         const animate_enter: bool;
     }
 }
@@ -778,13 +780,14 @@ impl ModalShell {
                 });
         }
         Separator::horizontal().mount(ctx, panel);
-        let body = ctx.mount_box_plain(
-            panel,
-            col_w(sp.md.0)
-                .padding(LogicalEdges::all(sp.md))
-                .flex_grow(1.0)
-                .min_height(px(0.0)),
-        );
+        let body_layout = if self.flush_body {
+            col_w(0.0)
+        } else {
+            col_w(sp.md.0).padding(LogicalEdges::all(sp.md))
+        }
+        .flex_grow(1.0)
+        .min_height(px(0.0));
+        let body = ctx.mount_box_plain(panel, body_layout);
         let footer = self.show_footer.then(|| {
             Separator::horizontal().mount(ctx, panel);
             ctx.mount_box_plain(

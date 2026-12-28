@@ -186,9 +186,13 @@ impl WidgetHarness {
             self.manager
                 .tick_pending(window, reactive, &self.registry, &self.host);
         }
+        let manager = &mut self.manager;
+        let host = &self.host;
         let outcome = self
             .headless
-            .step_window(self.win, dt_ms)
+            .step_window_with_post_layout(self.win, dt_ms, |window, reactive| {
+                manager.post_layout_pending(window, reactive, host);
+            })
             .expect("step window");
         self.host.dispatcher.run_pending();
         outcome

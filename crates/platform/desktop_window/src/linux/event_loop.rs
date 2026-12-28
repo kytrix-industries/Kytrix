@@ -54,6 +54,7 @@ impl<S: 'static> WaylandEventLoop<S> {
     }
 
     pub fn pump(&mut self, state: &mut S) -> bool {
+        let _ = self.dispatcher.take_wake();
         let ok = self
             .event_loop
             .dispatch(Some(Duration::ZERO), state)

@@ -153,6 +153,7 @@ struct DispatcherInner {
     queue: Mutex<Vec<TaskFn>>,
     waker: Mutex<Option<WakeFn>>,
     pending_wake: AtomicBool,
+    woken: AtomicBool,
 }
 
 impl Dispatcher {
@@ -177,6 +178,7 @@ impl Dispatcher {
     }
 
     pub fn wake(&self) {
+        self.inner.woken.store(true, Ordering::SeqCst);
         self.inner.pending_wake.store(true, Ordering::SeqCst);
         let waker = self.inner.waker.lock().clone();
         if let Some(w) = waker
@@ -184,6 +186,14 @@ impl Dispatcher {
         {
             w();
         }
+    }
+
+    pub fn has_wake(&self) -> bool {
+        self.inner.woken.load(Ordering::SeqCst)
+    }
+
+    pub fn take_wake(&self) -> bool {
+        self.inner.woken.swap(false, Ordering::SeqCst)
     }
 
     pub fn run_pending(&self) -> usize {

@@ -273,6 +273,13 @@ pub trait InstrumentTabBehavior {
     ) {
     }
 
+    fn post_layout_active(
+        &mut self,
+        _active_tab: &mut InstrumentTabSlot<Self::TabConfig, Self::TabWarm>,
+        _ctx: &mut WidgetContext<'_>,
+    ) {
+    }
+
     fn take_tabs_dirty(&mut self) -> bool {
         false
     }
@@ -499,6 +506,22 @@ impl<C: WidgetConfig, W: 'static> InstrumentTabs<C, W> {
             self.last_catalog_generation = catalog_gen;
         }
         if catalog_changed || body.take_tabs_dirty() {
+            self.sync_strip(body, ctx, false);
+        }
+    }
+
+    pub fn on_layout_ready<B: InstrumentTabBehavior<TabConfig = C, TabWarm = W>>(
+        &mut self,
+        body: &mut B,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        if let Some(active) = self.tabs.get_mut(self.active_tab) {
+            body.post_layout_active(active, ctx);
+            let status = active.status.clone();
+            let has_content = active.has_content;
+            ctx.set_status(status, has_content);
+        }
+        if body.take_tabs_dirty() {
             self.sync_strip(body, ctx, false);
         }
     }

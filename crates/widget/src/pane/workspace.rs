@@ -3028,6 +3028,46 @@ impl WorkspaceStage {
         self.flush_follow_hub(window, reactive, host);
     }
 
+    pub fn post_layout_pending(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let mut pane_ids = std::mem::take(&mut self.pane_ids_scratch);
+        pane_ids.clear();
+        pane_ids.extend(self.panes.keys().cloned());
+        let tick_theme = host.current_theme(reactive);
+        for pid in &pane_ids {
+            if !self.is_pane_visible(pid, window) {
+                continue;
+            }
+            let mut outbox = WidgetOutbox::default();
+            if let Some(pane) = self.panes.get_mut(pid)
+                && let Some(widget) = pane.widget.as_mut()
+            {
+                let mut ctx = WidgetContext {
+                    ui: UiContext::new(window, Arc::clone(&tick_theme)),
+                    reactive,
+                    host,
+                    scope: pane.scope,
+                    pane_id: pane.id.clone(),
+                    instance_id: pane.instance_id,
+                    surface: &mut pane.surface,
+                    outbox: &mut outbox,
+                    missing_tab_policy: self.missing_tab_policy,
+                    detach_sink: Rc::clone(&self.detach_requests),
+                    visible: true,
+                    follow_group: pane.follow_group,
+                };
+                widget.on_layout_ready(&mut ctx);
+            }
+            self.handle_pane_outbox(pid, outbox, window, reactive, host);
+        }
+        self.pane_ids_scratch = pane_ids;
+        self.flush_follow_hub(window, reactive, host);
+    }
+
     fn poll_newly_revealed_panes(
         &mut self,
         window: &mut Window,
@@ -4761,6 +4801,19 @@ impl WorkspaceManager {
     ) {
         self.active_stage
             .process_pending(window, reactive, registry, host, &mut self.warm_cache);
+        if self.active_stage.take_document_dirty() {
+            self.emit_save();
+        }
+    }
+
+    pub fn post_layout_pending(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        self.active_stage
+            .post_layout_pending(window, reactive, host);
         if self.active_stage.take_document_dirty() {
             self.emit_save();
         }

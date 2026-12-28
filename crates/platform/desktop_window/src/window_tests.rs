@@ -68,11 +68,18 @@ fn geometry_and_scale_helpers() {
 fn dispatcher_post_wake_and_run_pending() {
     let disp = Dispatcher::new();
     assert!(!disp.has_pending());
+    assert!(!disp.has_wake());
+    assert!(!disp.take_wake());
 
     let wake_count = Arc::new(AtomicUsize::new(0));
     let ran_count = Arc::new(AtomicUsize::new(0));
 
     disp.wake();
+    assert!(disp.has_wake());
+    assert!(disp.take_wake());
+    assert!(!disp.has_wake());
+    assert!(!disp.take_wake());
+
     let wake_count_cb = Arc::clone(&wake_count);
     disp.attach_waker(Arc::new(move || {
         wake_count_cb.fetch_add(1, Ordering::SeqCst);
@@ -84,6 +91,9 @@ fn dispatcher_post_wake_and_run_pending() {
         ran_cb.fetch_add(1, Ordering::SeqCst);
     });
     assert!(disp.has_pending());
+    assert!(disp.has_wake());
+    assert!(disp.take_wake());
+    assert!(!disp.has_wake());
     assert_eq!(wake_count.load(Ordering::SeqCst), 2);
     assert_eq!(disp.run_pending(), 1);
     assert!(!disp.has_pending());
@@ -91,6 +101,8 @@ fn dispatcher_post_wake_and_run_pending() {
 
     disp.detach_waker();
     disp.wake();
+    assert!(disp.has_wake());
+    assert!(disp.take_wake());
     assert_eq!(wake_count.load(Ordering::SeqCst), 2);
 
     let fresh_disp = Dispatcher::new();
@@ -101,6 +113,8 @@ fn dispatcher_post_wake_and_run_pending() {
     }));
     assert_eq!(fresh_count.load(Ordering::SeqCst), 0);
     fresh_disp.wake();
+    assert!(fresh_disp.has_wake());
+    assert!(fresh_disp.take_wake());
     assert_eq!(fresh_count.load(Ordering::SeqCst), 1);
 }
 

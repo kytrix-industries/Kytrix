@@ -2379,3 +2379,181 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
         }
     }
 }
+
+#[test]
+fn desktop_app_sticky_wake_from_on_layout_change_and_post_layout_hook() {
+    struct WakeAndPostLayoutHost {
+        disp: Dispatcher,
+        minimized_steps: VecDeque<bool>,
+        minimized: bool,
+        close_req: bool,
+        waits: Vec<(bool, f64)>,
+    }
+
+    impl PlatformHost for WakeAndPostLayoutHost {
+        fn size(&self) -> LogicalSize {
+            LogicalSize::new(px(320.0), px(240.0))
+        }
+        fn scale_factor(&self) -> ScaleFactor {
+            ScaleFactor::ONE
+        }
+        fn refresh_rate_hz(&self) -> f64 {
+            60.0
+        }
+        fn is_maximized(&self) -> bool {
+            false
+        }
+        fn is_minimized(&self) -> bool {
+            self.minimized
+        }
+        fn close_requested(&self) -> bool {
+            self.close_req
+        }
+        fn uses_macos_chrome(&self) -> bool {
+            false
+        }
+        fn dispatcher(&self) -> Dispatcher {
+            self.disp.clone()
+        }
+        fn take_clipboard(&mut self) -> Box<dyn Clipboard> {
+            Box::new(String::new())
+        }
+        fn set_clipboard_text(&mut self, _: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn open_external_url(&mut self, _: &str) {}
+        fn set_title(&mut self, _: &str) {}
+        fn set_dark_mode(&mut self, _: bool) {}
+        fn set_cursor(&mut self, _: Cursor) {}
+        fn set_chrome_layout(&mut self, _: ChromeLayout) {}
+        fn sync_ime_state(&mut self, _: Option<&EditorImeSnapshot>) {}
+        fn sync_a11y(&mut self, _: &mut Window) {}
+        fn drain_inputs(&mut self) -> Vec<InputKind> {
+            if let Some(m) = self.minimized_steps.pop_front() {
+                self.minimized = m;
+            }
+            Vec::new()
+        }
+        fn drain_a11y_actions(&mut self) -> Vec<ActionRequest> {
+            Vec::new()
+        }
+        fn pump(&mut self) -> bool {
+            let _ = self.disp.take_wake();
+            self.disp.run_pending();
+            true
+        }
+        fn minimize(&mut self) {}
+        fn toggle_maximize(&mut self) {}
+        fn close(&mut self) {
+            self.close_req = true;
+        }
+        fn wait_for_next_frame(&mut self, active: bool, wait_ms: f64) {
+            self.waits.push((active, wait_ms));
+        }
+    }
+
+    struct WakePostLayoutDelegate {
+        disp: Option<Dispatcher>,
+        box_node: Option<NodeId>,
+        ticks: usize,
+        post_layout_calls: usize,
+        saw_layout_width: f32,
+        close_pending: bool,
+    }
+
+    impl WindowDelegate for WakePostLayoutDelegate {
+        fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, ctx: &RuntimeContext) {
+            let disp = ctx.dispatcher().clone();
+            self.disp = Some(disp.clone());
+            let b = window
+                .create_box(
+                    window.root(),
+                    LayoutStyle::default().size(px(120.0), px(60.0)),
+                    VisualStyle::default().with_background(Color::hex(0x223344)),
+                )
+                .expect("box");
+            let fired = Rc::new(std::cell::Cell::new(false));
+            window.on_layout_change(b, move |geom, _| {
+                if geom.world_rect.size.width.0 > 180.0 && !fired.replace(true) {
+                    disp.wake();
+                }
+            });
+            self.box_node = Some(b);
+        }
+        fn handle_input(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: &InputKind) -> bool {
+            false
+        }
+        fn tick(&mut self, window: &mut Window, _: &mut ReactiveRuntime, _: f64) -> bool {
+            self.ticks += 1;
+            match self.ticks {
+                1 => {
+                    let b = self.box_node.expect("box");
+                    let _ = window
+                        .set_layout_style(b, LayoutStyle::default().size(px(200.0), px(60.0)));
+                    window.request_post_layout_sync();
+                }
+                2 => {
+                    if let Some(d) = self.disp.as_ref() {
+                        d.wake();
+                    }
+                }
+                3 => {}
+                _ => {
+                    self.close_pending = true;
+                }
+            }
+            false
+        }
+        fn post_layout(&mut self, window: &mut Window, _: &mut ReactiveRuntime) {
+            self.post_layout_calls += 1;
+            let b = self.box_node.expect("box");
+            self.saw_layout_width = window.node_screen_rect(b).size.width.0;
+        }
+        fn chrome_regions(&self, _: &Window) -> ChromeRegions {
+            ChromeRegions::default()
+        }
+        fn current_cursor(&self) -> Cursor {
+            Cursor::Default
+        }
+        fn set_maximized(&mut self, _: bool) {}
+        fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+            if std::mem::take(&mut self.close_pending) {
+                vec![HostCommand::CloseWindow]
+            } else {
+                Vec::new()
+            }
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    let mut host = WakeAndPostLayoutHost {
+        disp: Dispatcher::new(),
+        minimized_steps: VecDeque::from([false, true, true, false]),
+        minimized: false,
+        close_req: false,
+        waits: Vec::new(),
+    };
+    let mut renderer = OkMockRenderer;
+    let mut del = WakePostLayoutDelegate {
+        disp: None,
+        box_node: None,
+        ticks: 0,
+        post_layout_calls: 0,
+        saw_layout_width: 0.0,
+        close_pending: false,
+    };
+    DesktopApp::run_with_host_trim(
+        &mut host,
+        &mut renderer,
+        &WindowConfig::default(),
+        &mut del,
+        Duration::ZERO,
+    )
+    .expect("run");
+
+    assert_eq!(del.post_layout_calls, 1);
+    assert!((del.saw_layout_width - 200.0).abs() < 0.5);
+    assert_eq!(del.ticks, 4);
+    assert_eq!(host.waits.len(), 1);
+    assert!(!host.waits[0].0);
+}

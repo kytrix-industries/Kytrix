@@ -328,6 +328,7 @@ impl MacOsEventLoop {
 
     pub fn pump_events(&self, on_event: &mut dyn FnMut(&NSEvent) -> bool) -> bool {
         self.woken.store(false, Ordering::SeqCst);
+        let _ = self.dispatcher.take_wake();
         while let Some(ev) = default_next_event(&self.app) {
             if !on_event(&ev) {
                 self.app.sendEvent(&ev);
@@ -350,6 +351,7 @@ impl MacOsEventLoop {
         dispatch_event: &mut dyn FnMut(&NSApplication, &NSEvent, Option<&ModalObserverGuard<'_>>),
     ) -> bool {
         self.woken.store(false, Ordering::SeqCst);
+        let _ = self.dispatcher.take_wake();
         while let Some(ev) = next_event(&self.app) {
             if !on_event(window, &ev) {
                 let win_ptr: *mut W = window;
@@ -384,7 +386,7 @@ impl MacOsEventLoop {
     ) {
         if !active {
             set_link_paused(true);
-            if self.woken.swap(false, Ordering::SeqCst)
+            if (self.woken.swap(false, Ordering::SeqCst) | self.dispatcher.take_wake())
                 || self.dispatcher.has_pending()
                 || is_closed()
             {

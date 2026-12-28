@@ -982,6 +982,25 @@ impl HeadlessApp {
             .ok_or_else(|| RenderError::Surface("unknown headless window".into()))?;
         self.app.step_window_with(id, self.now_s, dt_s, r)
     }
+    pub fn step_window_with_post_layout(
+        &mut self,
+        id: WindowId,
+        dt_ms: f64,
+        post_layout: impl FnMut(&mut Window, &mut ReactiveRuntime),
+    ) -> Result<FrameOutcome, RenderError> {
+        let dt_s = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms / 1000.0
+        } else {
+            0.0
+        };
+        self.now_s += dt_s;
+        let r = self
+            .renderers
+            .get_mut(&id)
+            .ok_or_else(|| RenderError::Surface("unknown headless window".into()))?;
+        self.app
+            .step_window_with_post_layout(id, self.now_s, dt_s, r, post_layout)
+    }
     pub fn step_until_idle(
         &mut self,
         id: WindowId,
