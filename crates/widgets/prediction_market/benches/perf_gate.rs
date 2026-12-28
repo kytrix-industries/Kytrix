@@ -1,6 +1,9 @@
 use std::{
     hint::black_box,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,7 +39,7 @@ use tokio::sync::watch;
 use ui::{
     event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     finance::plot_frame::PlotRect,
-    headless::HeadlessBackend,
+    headless::{HeadlessBackend, node_effective_screen_rect},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
     reactive::ReactiveRuntime,
@@ -115,6 +118,12 @@ struct BenchHub {
     series_producers: Mutex<Vec<StreamProducer<Vec<PredictionSeries>>>>,
     book_producers: Mutex<Vec<StreamProducer<Vec<PredictionOrderBookUpdate>>>>,
     trades_producers: Mutex<Vec<StreamProducer<Vec<PredictionTrade>>>>,
+    series_gate: Mutex<Option<watch::Receiver<bool>>>,
+    book_gate: Mutex<Option<watch::Receiver<bool>>>,
+    series_waiting: Arc<AtomicUsize>,
+    book_waiting: Arc<AtomicUsize>,
+    series_done: Arc<AtomicUsize>,
+    book_done: Arc<AtomicUsize>,
 }
 
 impl BenchHub {
@@ -128,7 +137,52 @@ impl BenchHub {
             series_producers: Mutex::new(Vec::new()),
             book_producers: Mutex::new(Vec::new()),
             trades_producers: Mutex::new(Vec::new()),
+            series_gate: Mutex::new(None),
+            book_gate: Mutex::new(None),
+            series_waiting: Arc::new(AtomicUsize::new(0)),
+            book_waiting: Arc::new(AtomicUsize::new(0)),
+            series_done: Arc::new(AtomicUsize::new(0)),
+            book_done: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn arm_loading_gates(&self) -> (watch::Sender<bool>, watch::Sender<bool>) {
+        let (s_tx, s_rx) = watch::channel(false);
+        let (b_tx, b_rx) = watch::channel(false);
+        self.series_waiting.store(0, Ordering::Release);
+        self.book_waiting.store(0, Ordering::Release);
+        self.series_done.store(0, Ordering::Release);
+        self.book_done.store(0, Ordering::Release);
+        *self.series_gate.lock().expect("series_gate") = Some(s_rx);
+        *self.book_gate.lock().expect("book_gate") = Some(b_rx);
+        (s_tx, b_tx)
+    }
+
+    fn release_loading_gates(
+        &self,
+        series_tx: &watch::Sender<bool>,
+        book_tx: &watch::Sender<bool>,
+    ) {
+        *self.series_gate.lock().expect("series_gate") = None;
+        *self.book_gate.lock().expect("book_gate") = None;
+        let _ = series_tx.send(true);
+        let _ = book_tx.send(true);
+    }
+
+    fn series_waiting_count(&self) -> usize {
+        self.series_waiting.load(Ordering::Acquire)
+    }
+
+    fn book_waiting_count(&self) -> usize {
+        self.book_waiting.load(Ordering::Acquire)
+    }
+
+    fn all_gated_done(&self) -> bool {
+        let sw = self.series_waiting.load(Ordering::Acquire);
+        let bw = self.book_waiting.load(Ordering::Acquire);
+        let sd = self.series_done.load(Ordering::Acquire);
+        let bd = self.book_done.load(Ordering::Acquire);
+        sw >= 1 && bw >= 1 && sd >= sw && bd >= bw
     }
 
     fn set_scanner_page(&self, venue: VenueId, page: PredictionEventsPage) {
@@ -405,7 +459,29 @@ impl MarketDataSource for BenchHub {
         legs: Vec<PredictionLegRef>,
         range: PredictionRange,
     ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
-        self.inner.prediction_series(event, legs, range)
+        let gate = self.series_gate.lock().expect("series_gate").clone();
+        let waiting = Arc::clone(&self.series_waiting);
+        let done = Arc::clone(&self.series_done);
+        let requested = legs.clone();
+        let fut = self.inner.prediction_series(event, legs, range);
+        Box::pin(async move {
+            if let Some(mut rx) = gate {
+                waiting.fetch_add(1, Ordering::AcqRel);
+                let _ = rx.wait_for(|&open| open).await;
+                let res = fut.await.map(|all| {
+                    if requested.is_empty() {
+                        all
+                    } else {
+                        all.into_iter()
+                            .filter(|s| requested.contains(&s.leg))
+                            .collect()
+                    }
+                });
+                done.fetch_add(1, Ordering::AcqRel);
+                return res;
+            }
+            fut.await
+        })
     }
 
     fn subscribe_prediction_series(
@@ -428,7 +504,20 @@ impl MarketDataSource for BenchHub {
         legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
-        self.inner.prediction_order_book(event, legs, leg)
+        let gate = self.book_gate.lock().expect("book_gate").clone();
+        let waiting = Arc::clone(&self.book_waiting);
+        let done = Arc::clone(&self.book_done);
+        let fut = self.inner.prediction_order_book(event, legs, leg);
+        Box::pin(async move {
+            if let Some(mut rx) = gate {
+                waiting.fetch_add(1, Ordering::AcqRel);
+                let _ = rx.wait_for(|&open| open).await;
+                let res = fut.await;
+                done.fetch_add(1, Ordering::AcqRel);
+                return res;
+            }
+            fut.await
+        })
     }
 
     fn subscribe_prediction_order_book(
@@ -2174,7 +2263,8 @@ fn main() {
     let drag_mounts0 = pm_widget(&drag_h, &drag_pane).detail_panel_mounts();
     let drag_body_r = drag_h.rect_of(drag_bodies);
     let drag_right_edge = drag_body_r.origin.x.0 + drag_body_r.size.width.0;
-    let drag_spl_r = drag_h.rect_of(drag_spl);
+    let drag_spl_r =
+        node_effective_screen_rect(drag_h.window(), drag_spl).expect("detail splitter hit rect");
     let drag_cy = drag_spl_r.origin.y.0 + drag_spl_r.size.height.0 * 0.5;
     drag_h.headless.inject_input(
         drag_h.win,
@@ -2197,7 +2287,7 @@ fn main() {
             -120.0
         };
         let target_w = 480.0 + offset;
-        let x = drag_right_edge - target_w - 3.0;
+        let x = drag_right_edge - target_w - 0.5;
         drag_h.headless.inject_input(
             drag_h.win,
             InputKind::PointerMove {
@@ -2214,7 +2304,7 @@ fn main() {
     drag_h.headless.inject_input(
         drag_h.win,
         InputKind::PointerUp {
-            position: LogicalPoint::new(px(drag_right_edge - 480.0), px(drag_cy)),
+            position: LogicalPoint::new(px(drag_right_edge - 480.0 - 0.5), px(drag_cy)),
             button: PointerButton::Primary,
             modifiers: Modifiers::empty(),
         },
@@ -2463,6 +2553,492 @@ fn main() {
         pm_widget(&er_h, &er_pane).detail_panel_mounts() - er_mounts0,
         0
     );
+    drop(er_h);
+
+    let bdrag_hub = BenchHub::new();
+    let bdrag_detail = make_monitor_event("ev-bench-book-drag", 48);
+    let bdrag_ev = bdrag_detail.event.clone();
+    let bdrag_all_legs: Vec<PredictionLegRef> = bdrag_detail
+        .markets
+        .iter()
+        .take(6)
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    let bdrag_book_leg = bdrag_detail.markets[0]
+        .default_leg
+        .clone()
+        .expect("bdrag book leg");
+    bdrag_hub.set_event_detail(bdrag_detail);
+    bdrag_hub.set_series(
+        bdrag_ev.clone(),
+        make_series(&bdrag_all_legs, 256, BASE_NOW_MS - 256 * 60_000, 60_000),
+    );
+    bdrag_hub.set_book(
+        bdrag_book_leg.clone(),
+        make_book(bdrag_book_leg, 64, 0.005, Decimal::new(1, 2)),
+    );
+    let bdrag_clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut bdrag_h = build_harness(
+        single_pane_doc(InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&bdrag_ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(bdrag_ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.38,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("m-0")),
+                detail_tab: DetailTab::Book,
+                ..PredictionMarketTabConfig::default()
+            },
+        )),
+        Arc::clone(&bdrag_hub),
+        Arc::clone(&bdrag_clock),
+    );
+    bdrag_h.headless.resize_window(
+        bdrag_h.win,
+        LogicalSize::new(px(1400.0), px(900.0)),
+        ScaleFactor::ONE,
+    );
+    bdrag_h.pump_until(Duration::from_secs(5), |h| {
+        let w = pm_widget(h, &h.primary_pane);
+        w.viewport().has_data
+            && w.detail_host_mode() == DetailHostMode::DockRight
+            && !w.book_snapshot().bids.is_empty()
+            && !w.book_snapshot().asks.is_empty()
+    });
+    bdrag_h.pump_until_idle(30);
+    let bdrag_pane = bdrag_h.primary_pane.clone();
+    let (bdrag_spl, bdrag_bodies, bdrag_inline_slot) = {
+        let sub = pm_widget(&bdrag_h, &bdrag_pane)
+            .subpanel()
+            .expect("subpanel");
+        (
+            sub.detail_splitter(),
+            sub.bodies_host(),
+            sub.detail_inline_slot(),
+        )
+    };
+    let bdrag_mounts0 = pm_widget(&bdrag_h, &bdrag_pane).detail_panel_mounts();
+    let bdrag_main_base0 = pm_widget(&bdrag_h, &bdrag_pane).base_chart_builds();
+    let bdrag_det_base0 = pm_widget(&bdrag_h, &bdrag_pane).detail_base_chart_builds();
+    let bdrag_nodes0 = bdrag_h.dom_nodes().len();
+    let bdrag_body_r = bdrag_h.rect_of(bdrag_bodies);
+    let bdrag_right_edge = bdrag_body_r.origin.x.0 + bdrag_body_r.size.width.0;
+    let bdrag_spl_r =
+        node_effective_screen_rect(bdrag_h.window(), bdrag_spl).expect("book drag splitter rect");
+    assert!(bdrag_spl_r.size.width.0 >= 5.5);
+    let bdrag_cy = bdrag_spl_r.origin.y.0 + bdrag_spl_r.size.height.0 * 0.5;
+    bdrag_h.headless.inject_input(
+        bdrag_h.win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(
+                px(bdrag_spl_r.origin.x.0 + bdrag_spl_r.size.width.0 * 0.5),
+                px(bdrag_cy),
+            ),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    bdrag_h.pump_until_idle(20);
+    let mut bdrag_step = 0usize;
+    suite.measure_us(
+        "pm_detail_splitter_drag_book_sync_frame_us",
+        4,
+        21,
+        2_200.0,
+        || {
+            bdrag_step += 1;
+            let offset = if bdrag_step.is_multiple_of(2) {
+                120.0
+            } else {
+                -120.0
+            };
+            let target_w = 480.0 + offset;
+            let x = bdrag_right_edge - target_w - 0.5;
+            bdrag_h.headless.inject_input(
+                bdrag_h.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(x), px(bdrag_cy)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = bdrag_h.pump_frame(16.6);
+            assert!(
+                out.did_paint,
+                "pm_detail_splitter_drag_book_sync_frame_us expected did_paint, got {out:?}"
+            );
+        },
+    );
+    let verify_target_w = 540.0f32;
+    bdrag_h.headless.inject_input(
+        bdrag_h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(bdrag_right_edge - verify_target_w - 0.5), px(bdrag_cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let verify_out = bdrag_h.pump_frame(16.6);
+    assert!(verify_out.did_paint);
+    let slot_r = bdrag_h.rect_of(bdrag_inline_slot);
+    assert!(
+        (slot_r.size.width.0 - verify_target_w).abs() <= 1.5,
+        "book drag slot width {} != expected {}",
+        slot_r.size.width.0,
+        verify_target_w
+    );
+    {
+        let bv = pm_widget(&bdrag_h, &bdrag_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book view");
+        assert!(
+            !bv.rect_changed(bdrag_h.window()),
+            "book view must converge on the same drag frame"
+        );
+        let ask_slot_r = bdrag_h.rect_of(bv.asks_slot());
+        let bid_slot_r = bdrag_h.rect_of(bv.bids_slot());
+        let (ask_bar, ask_row) = bv.side_bar_and_row(true, 0).expect("ask top row");
+        let (bid_bar, _) = bv.side_bar_and_row(false, 0).expect("bid top row");
+        let ask_bar_r = node_effective_screen_rect(bdrag_h.window(), ask_bar).expect("ask bar");
+        let ask_row_r = node_effective_screen_rect(bdrag_h.window(), ask_row).expect("ask row");
+        let bid_bar_r = node_effective_screen_rect(bdrag_h.window(), bid_bar).expect("bid bar");
+        assert!(
+            ((ask_bar_r.origin.x.0 + ask_bar_r.size.width.0)
+                - (ask_slot_r.origin.x.0 + ask_slot_r.size.width.0))
+                .abs()
+                <= 1.0
+        );
+        assert!(
+            ((bid_bar_r.origin.x.0 + bid_bar_r.size.width.0)
+                - (bid_slot_r.origin.x.0 + bid_slot_r.size.width.0))
+                .abs()
+                <= 1.0
+        );
+        assert!(
+            ((ask_row_r.origin.y.0 + ask_row_r.size.height.0)
+                - (ask_slot_r.origin.y.0 + ask_slot_r.size.height.0))
+                .abs()
+                <= 1.5
+        );
+    }
+    assert!(
+        !bdrag_h.window().has_active_animations(),
+        "book drag snap_bar must leave zero active spring animations"
+    );
+    let next_idle = bdrag_h.pump_frame(16.6);
+    assert!(
+        !next_idle.did_layout && !next_idle.did_paint && !next_idle.motion_only_update,
+        "book drag must settle in 0 frames with zero spring tail, got {next_idle:?}"
+    );
+    bdrag_h.headless.inject_input(
+        bdrag_h.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(bdrag_right_edge - verify_target_w - 0.5), px(bdrag_cy)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    bdrag_h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&bdrag_h, &bdrag_pane).detail_panel_mounts() - bdrag_mounts0,
+        0
+    );
+    assert_eq!(
+        pm_widget(&bdrag_h, &bdrag_pane).base_chart_builds() - bdrag_main_base0,
+        0
+    );
+    assert_eq!(
+        pm_widget(&bdrag_h, &bdrag_pane).detail_base_chart_builds() - bdrag_det_base0,
+        0
+    );
+    assert_eq!(bdrag_h.dom_nodes().len(), bdrag_nodes0);
+    drop(bdrag_h);
+
+    let bl_hub = BenchHub::new();
+    let bl_detail_0 = make_monitor_event("ev-bench-bl-0", 6);
+    let bl_detail_1 = make_monitor_event("ev-bench-bl-1", 6);
+    let bl_cards = vec![
+        PredictionEventCard {
+            event: bl_detail_0.event.clone(),
+            title: SmolStr::new_static("Loader Bench Event Alpha"),
+            category: PredictionCategory {
+                key: SmolStr::new_static("macro"),
+                label: SmolStr::new_static("Macro"),
+            },
+            tags: vec![SmolStr::new_static("macro")],
+            volume: Some(dec(500_000.0)),
+            volume_24h: Some(dec(120_000.0)),
+            liquidity: Some(dec(80_000.0)),
+            open_interest: Some(dec(140_000.0)),
+            end_time: Some(ts(BASE_NOW_MS + 15 * 86_400_000)),
+            best_bid: Some(dec(0.49)),
+            best_ask: Some(dec(0.51)),
+            spread: Some(dec(0.02)),
+            change_24h: Some(dec(0.03)),
+            oracle_status: PredictionOracleStatus::Active,
+            options: vec![PredictionOptionSummary {
+                label: SmolStr::new_static("Candidate 0"),
+                probability: Some(dec(0.38)),
+                change_24h: Some(dec(0.02)),
+            }],
+        },
+        PredictionEventCard {
+            event: bl_detail_1.event.clone(),
+            title: SmolStr::new_static("Loader Bench Event Beta"),
+            category: PredictionCategory {
+                key: SmolStr::new_static("macro"),
+                label: SmolStr::new_static("Macro"),
+            },
+            tags: vec![SmolStr::new_static("macro")],
+            volume: Some(dec(480_000.0)),
+            volume_24h: Some(dec(110_000.0)),
+            liquidity: Some(dec(75_000.0)),
+            open_interest: Some(dec(130_000.0)),
+            end_time: Some(ts(BASE_NOW_MS + 15 * 86_400_000)),
+            best_bid: Some(dec(0.48)),
+            best_ask: Some(dec(0.52)),
+            spread: Some(dec(0.04)),
+            change_24h: Some(dec(-0.02)),
+            oracle_status: PredictionOracleStatus::Active,
+            options: vec![PredictionOptionSummary {
+                label: SmolStr::new_static("Candidate 0"),
+                probability: Some(dec(0.38)),
+                change_24h: Some(dec(-0.02)),
+            }],
+        },
+    ];
+    bl_hub.set_scanner_page(
+        VenueId::Polymarket,
+        PredictionEventsPage {
+            events: bl_cards,
+            categories: vec![PredictionCategory {
+                key: SmolStr::new_static("macro"),
+                label: SmolStr::new_static("Macro"),
+            }],
+            next_cursor: None,
+        },
+    );
+    bl_hub.set_scanner_page(
+        VenueId::Kalshi,
+        PredictionEventsPage {
+            events: Vec::new(),
+            categories: Vec::new(),
+            next_cursor: None,
+        },
+    );
+    bl_hub.set_scanner_page(
+        VenueId::Hyperliquid,
+        PredictionEventsPage {
+            events: Vec::new(),
+            categories: Vec::new(),
+            next_cursor: None,
+        },
+    );
+    for detail in [&bl_detail_0, &bl_detail_1] {
+        bl_hub.set_event_detail(detail.clone());
+        let all_legs: Vec<PredictionLegRef> = detail
+            .markets
+            .iter()
+            .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+            .collect();
+        bl_hub.set_series(
+            detail.event.clone(),
+            make_series(&all_legs, 256, BASE_NOW_MS - 256 * 60_000, 60_000),
+        );
+        for leg in &all_legs {
+            bl_hub.set_book(
+                leg.clone(),
+                make_book(leg.clone(), 64, 0.005, Decimal::new(1, 2)),
+            );
+        }
+    }
+    let bl_pinned: Vec<SmolStr> = bl_detail_0
+        .markets
+        .iter()
+        .map(|m| m.market.market_id.clone())
+        .collect();
+    let bl_cfg = InstrumentTabsConfig::single_with_config(
+        Some(event_selection(&bl_detail_0.event)),
+        PredictionMarketTabConfig {
+            mode: WidgetMode::Monitor,
+            event: Some(bl_detail_0.event.clone()),
+            pinned_market_ids: bl_pinned,
+            subpanel_dock: SubPanelDock::Bottom,
+            split_ratio: 0.42,
+            primary_tab: PrimarySubpanelTab::Outcomes,
+            detail_market_id: Some(SmolStr::new_static("m-0")),
+            detail_tab: DetailTab::Book,
+            ..PredictionMarketTabConfig::default()
+        },
+    );
+    let bl_clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut bl_h = build_harness(
+        single_pane_doc(bl_cfg),
+        Arc::clone(&bl_hub),
+        Arc::clone(&bl_clock),
+    );
+    bl_h.headless.resize_window(
+        bl_h.win,
+        LogicalSize::new(px(1400.0), px(900.0)),
+        ScaleFactor::ONE,
+    );
+    bl_h.pump_until(Duration::from_secs(5), |h| {
+        let w = pm_widget(h, &h.primary_pane);
+        w.viewport().has_data
+            && w.detail_host_mode() == DetailHostMode::DockRight
+            && !w.book_snapshot().bids.is_empty()
+    });
+    bl_h.pump_until_idle(30);
+    let bl_pane = bl_h.primary_pane.clone();
+    let bl_mounts0 = pm_widget(&bl_h, &bl_pane).detail_panel_mounts();
+    let bl_sub0 = pm_widget(&bl_h, &bl_pane).subpanel_mounts();
+    let mut bl_iter = 0usize;
+    suite.measure_probe_us(
+        "pm_brand_loader_enter_exit_transition_frame_us",
+        2_200.0,
+        || {
+            sample_probe_median(
+                2,
+                11,
+                &mut bl_h,
+                |h| {
+                    bl_iter += 1;
+                    let (target_title, target_ev) = if bl_iter.is_multiple_of(2) {
+                        ("Loader Bench Event Alpha", &bl_detail_0.event)
+                    } else {
+                        ("Loader Bench Event Beta", &bl_detail_1.event)
+                    };
+                    let scan_btn = pm_widget(h, &bl_pane).monitor_scanner_button();
+                    let scan_btn_r = h.rect_of(scan_btn);
+                    h.click(
+                        scan_btn_r.origin.x.0 + scan_btn_r.size.width.0 * 0.5,
+                        scan_btn_r.origin.y.0 + scan_btn_r.size.height.0 * 0.5,
+                    );
+                    h.pump_until(Duration::from_secs(5), |harness| {
+                        harness
+                            .visible_texts()
+                            .iter()
+                            .any(|t| t.contains(target_title))
+                    });
+                    h.pump_until_idle(15);
+                    let (series_tx, book_tx) = bl_hub.arm_loading_gates();
+                    let card_pos = h
+                        .dom_nodes()
+                        .into_iter()
+                        .find(|n| {
+                            n.visible
+                                && n.text
+                                    .as_deref()
+                                    .is_some_and(|t| t.contains(target_title))
+                        })
+                        .and_then(|n| node_effective_screen_rect(h.window(), n.id))
+                        .map(|r| {
+                            (
+                                r.origin.x.0 + r.size.width.0 * 0.5,
+                                r.origin.y.0 + r.size.height.0 * 0.5,
+                            )
+                        })
+                        .expect("scanner target card");
+                    h.double_click(card_pos.0, card_pos.1);
+                    h.pump_until(Duration::from_secs(5), |harness| {
+                        let w = pm_widget(harness, &bl_pane);
+                        w.event_detail().is_some_and(|d| &d.event == target_ev)
+                            && w.subpanel()
+                                .and_then(|s| s.outcomes())
+                                .and_then(|o| o.first_bar_and_row())
+                                .is_some()
+                    });
+                    h.pump_frame(16.6);
+                    let (_, out_row0) = pm_widget(h, &bl_pane)
+                        .subpanel()
+                        .and_then(|s| s.outcomes())
+                        .and_then(|o| o.first_bar_and_row())
+                        .expect("outcomes row 0");
+                    let out_r = h.visual_rect_of(out_row0);
+                    h.click(
+                        out_r.origin.x.0 + out_r.size.width.0 * 0.5,
+                        out_r.origin.y.0 + out_r.size.height.0 * 0.5,
+                    );
+                    h.pump_until(Duration::from_secs(5), |harness| {
+                        pm_widget(harness, &bl_pane).detail_host_mode() == DetailHostMode::DockRight
+                    });
+                    h.click_text("Order Book");
+                    h.pump_until(Duration::from_secs(5), |harness| {
+                        let w = pm_widget(harness, &bl_pane);
+                        w.event_detail().is_some_and(|d| &d.event == target_ev)
+                            && w.detail_host_mode() == DetailHostMode::DockRight
+                            && bl_hub.series_waiting_count() >= 1
+                            && bl_hub.book_waiting_count() >= 1
+                            && harness
+                                .headless
+                                .inspect_scene(harness.win)
+                                .is_some_and(|s| s.brand_loader_count == 2)
+                    });
+                    let _ = h.pump_frame(16.6);
+                    assert_eq!(
+                        h.headless
+                            .inspect_scene(h.win)
+                            .expect("loading scene")
+                            .brand_loader_count,
+                        2
+                    );
+                    assert!(h.window().has_active_animations());
+                    bl_hub.release_loading_gates(&series_tx, &book_tx);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !bl_hub.all_gated_done()
+                        || !pm_widget(h, &bl_pane).has_pending_service_events()
+                    {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    assert!(bl_hub.all_gated_done());
+                    std::thread::sleep(Duration::from_millis(2));
+                },
+                |h| {
+                    let out = h.pump_frame(16.6);
+                    assert!(
+                        out.did_paint,
+                        "pm_brand_loader_enter_exit_transition_frame_us expected did_paint, got {out:?}"
+                    );
+                    assert_eq!(
+                        h.headless
+                            .inspect_scene(h.win)
+                            .expect("ready scene")
+                            .brand_loader_count,
+                        0
+                    );
+                    let w = pm_widget(h, &bl_pane);
+                    assert!(w.viewport().has_data);
+                    assert!(!w.book_snapshot().bids.is_empty());
+                },
+            )
+        },
+    );
+    bl_h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&bl_h, &bl_pane).detail_panel_mounts() - bl_mounts0,
+        0
+    );
+    assert_eq!(pm_widget(&bl_h, &bl_pane).subpanel_mounts() - bl_sub0, 0);
+    assert_eq!(
+        bl_h.headless
+            .inspect_scene(bl_h.win)
+            .expect("settled scene")
+            .brand_loader_count,
+        0
+    );
+    assert!(!bl_h.window().has_active_animations());
+    for _ in 0..10 {
+        let idle = bl_h.pump_frame(16.6);
+        assert!(
+            !idle.did_layout && !idle.did_paint && !idle.motion_only_update,
+            "BrandLoader exit must leave zero idle animations, got {idle:?}"
+        );
+    }
+    drop(bl_h);
 
     suite.finish();
 }
