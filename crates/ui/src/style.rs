@@ -451,6 +451,7 @@ pub struct CascadeReport {
     pub updated: usize,
     pub text_dirtied: usize,
     pub paint_dirtied: usize,
+    pub visual_changed: bool,
 }
 
 pub fn resolve_dirty_subtrees(tree: &mut DomTree) -> CascadeReport {
@@ -478,6 +479,14 @@ pub fn resolve_dirty_subtrees(tree: &mut DomTree) -> CascadeReport {
             !prev.visible && next.visible,
             prev.text_metrics_changed(&next),
         );
+        if prev.foreground != next.foreground
+            || prev.visible != next.visible
+            || prev.enabled != next.enabled
+            || text_chg
+            || (became_vis && stale)
+        {
+            report.visual_changed = true;
+        }
         tree.commit_inherited_style(node, Arc::clone(&next));
         report.updated += usize::from(changed);
         if !next.visible {

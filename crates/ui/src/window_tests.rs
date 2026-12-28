@@ -6363,3 +6363,324 @@ fn button_allow_click_while_loading_controls_click_cursor_focus_and_enabled() {
     assert_eq!(default_clicks.get(), 2);
     assert_eq!(cancel_clicks.get(), 3);
 }
+
+#[test]
+fn truncate_tooltip_caches_layout_width_and_invalidates_on_text_style_scale_and_removal() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = headless
+        .create_window(
+            "truncate-tooltip-cache",
+            LogicalSize::new(px(400.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let ell_style = TextStyle::default()
+        .with_size(px(12.0))
+        .with_wrap(TextWrap::NoWrap)
+        .with_overflow(TextOverflow::Ellipsis);
+    let (anchor, lbl, inh_anchor, inh_lbl, sibling) = {
+        let w = headless.window_mut(wid).expect("win");
+        let root = w.root();
+        let col = w
+            .create_box(
+                root,
+                LayoutStyle::default().column().fill(),
+                VisualStyle::default(),
+            )
+            .expect("col");
+        let anchor = w
+            .create_box(
+                col,
+                LayoutStyle::default()
+                    .row()
+                    .width(px(64.0))
+                    .height(px(24.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            )
+            .expect("anchor");
+        let lbl = w
+            .create_text(
+                anchor,
+                crate::tree::TextNodeId(1),
+                LayoutStyle::default().width(px(64.0)).height(px(20.0)),
+                VisualStyle::default(),
+                TextContent::styled(
+                    "Very Long Truncated Market Outcome Label",
+                    ell_style.clone(),
+                ),
+            )
+            .expect("lbl");
+        w.set_tooltip_when_truncated(
+            anchor,
+            lbl,
+            Some("Very Long Truncated Market Outcome Label".into()),
+        );
+        let inh_anchor = w
+            .create_box(
+                col,
+                LayoutStyle::default()
+                    .row()
+                    .width(px(64.0))
+                    .height(px(24.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            )
+            .expect("inh_anchor");
+        let inh_lbl = w
+            .create_text(
+                inh_anchor,
+                crate::tree::TextNodeId(2),
+                LayoutStyle::default().width(px(64.0)).height(px(20.0)),
+                VisualStyle::default(),
+                TextContent::plain("Medium Label Text"),
+            )
+            .expect("inh_lbl");
+        let _ = w.set_inherited_patch(
+            inh_anchor,
+            InheritedPatch {
+                font_size: InheritValue::Value(px(11.0)),
+                ..Default::default()
+            },
+        );
+        w.set_tooltip_when_truncated(inh_anchor, inh_lbl, Some("Medium Label Text".into()));
+        let sibling = w
+            .create_box(
+                col,
+                LayoutStyle::default().size(px(40.0), px(20.0)),
+                VisualStyle::default().with_background(Color::rgb8(40, 50, 60)),
+            )
+            .expect("sibling");
+        (anchor, lbl, inh_anchor, inh_lbl, sibling)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    assert_eq!(
+        headless.window(wid).expect("win").tooltip(anchor),
+        Some("Very Long Truncated Market Outcome Label")
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        let _ = w.set_layout_style(sibling, LayoutStyle::default().size(px(90.0), px(20.0)));
+    }
+    let out_unchanged = headless.step_window(wid, 16.0).expect("sibling resize");
+    assert!(out_unchanged.did_layout);
+    assert_eq!(
+        headless.window(wid).expect("win").tooltip(anchor),
+        Some("Very Long Truncated Market Outcome Label")
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(w.set_text_paint_only(lbl, "Ok"));
+    }
+    let _ = headless.step_window(wid, 16.0).expect("paint-only short");
+    assert_eq!(headless.window(wid).expect("win").tooltip(anchor), None);
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(w.set_text_content_paint_only(
+            lbl,
+            TextContent::styled("Very Long Truncated Market Outcome Label", ell_style),
+        ));
+    }
+    let _ = headless.step_window(wid, 16.0).expect("paint-only long");
+    assert_eq!(
+        headless.window(wid).expect("win").tooltip(anchor),
+        Some("Very Long Truncated Market Outcome Label")
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        w.update_text_spans_paint_only(
+            lbl,
+            vec![crate::text::shaper::TextSpan {
+                start: 0,
+                end: 4,
+                color: Some(Color::WHITE),
+                font_weight: Some(700),
+                font_slant: None,
+                underline: None,
+            }],
+        );
+    }
+    let _ = headless.step_window(wid, 16.0).expect("spans update");
+    assert_eq!(
+        headless.window(wid).expect("win").tooltip(anchor),
+        Some("Very Long Truncated Market Outcome Label")
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        let _ = w.set_layout_style(anchor, LayoutStyle::default().size(px(360.0), px(24.0)));
+        let _ = w.set_layout_style(lbl, LayoutStyle::default().size(px(360.0), px(20.0)));
+    }
+    let _ = headless.step_window(wid, 16.0).expect("widened");
+    assert_eq!(headless.window(wid).expect("win").tooltip(anchor), None);
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        let _ = w.set_layout_style(anchor, LayoutStyle::default().size(px(56.0), px(24.0)));
+        let _ = w.set_layout_style(lbl, LayoutStyle::default().size(px(56.0), px(20.0)));
+    }
+    let _ = headless.step_window(wid, 16.0).expect("narrowed");
+    assert_eq!(
+        headless.window(wid).expect("win").tooltip(anchor),
+        Some("Very Long Truncated Market Outcome Label")
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(w.set_locale(Some("zh-CN")));
+    }
+    let _ = headless.step_window(wid, 16.0).expect("locale");
+    assert_eq!(
+        headless.window(wid).expect("win").tooltip(anchor),
+        Some("Very Long Truncated Market Outcome Label")
+    );
+
+    headless.resize_window(
+        wid,
+        LogicalSize::new(px(400.0), px(200.0)),
+        ScaleFactor::new(2.0),
+    );
+    let _ = headless.step_window(wid, 16.0).expect("scale change");
+    assert_eq!(
+        headless.window(wid).expect("win").tooltip(anchor),
+        Some("Very Long Truncated Market Outcome Label")
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        let _ = w.merge_inherited_patch(
+            inh_anchor,
+            InheritedPatch {
+                font_size: InheritValue::Value(px(22.0)),
+                ..Default::default()
+            },
+        );
+    }
+    let _ = headless
+        .step_window(wid, 16.0)
+        .expect("inherited font size");
+    assert!(headless.window(wid).expect("win").is_alive(inh_lbl));
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        w.remove_node(lbl);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("text removed");
+    assert_eq!(headless.window(wid).expect("win").tooltip(anchor), None);
+}
+
+#[test]
+fn non_visual_cursor_cascade_preserves_partial_damage_and_cached_scroll_affine_walk() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = headless
+        .create_window(
+            "cursor-cascade-partial-damage",
+            LogicalSize::new(px(600.0), px(400.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let (scroll_box, moved_parent, child_box, cursor_node) = {
+        let w = headless.window_mut(wid).expect("win");
+        let root = w.root();
+        let scroll_box = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .column()
+                    .size(px(300.0), px(150.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            )
+            .expect("scroll_box");
+        w.enable_scroll(scroll_box, ScrollAxes::Vertical);
+        let moved_parent = w
+            .create_box(
+                scroll_box,
+                LayoutStyle::default()
+                    .column()
+                    .size(px(280.0), px(400.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            )
+            .expect("moved_parent");
+        let child_box = w
+            .create_box(
+                moved_parent,
+                LayoutStyle::default().size(px(120.0), px(40.0)),
+                VisualStyle::default().with_background(Color::rgb8(70, 120, 200)),
+            )
+            .expect("child_box");
+        let _child_b = w
+            .create_box(
+                moved_parent,
+                LayoutStyle::default().size(px(120.0), px(40.0)),
+                VisualStyle::default().with_background(Color::rgb8(90, 140, 220)),
+            )
+            .expect("child_b");
+        let cursor_node = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+            )
+            .expect("cursor_node");
+        let _ = w.set_inherited_patch(
+            cursor_node,
+            InheritedPatch {
+                cursor: InheritValue::Value(Cursor::ResizeEw),
+                ..Default::default()
+            },
+        );
+        (scroll_box, moved_parent, child_box, cursor_node)
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+    let _ = headless.step_window(wid, 16.0).expect("settle");
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(w.set_scroll_offset(scroll_box, LogicalPoint::new(px(0.0), px(24.0))));
+        w.set_motion_scalar(moved_parent, PropertyKind::TranslateY, 12.0);
+    }
+    let _ = headless.step_window(wid, 16.0).expect("scrolled");
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        let _ = w.merge_inherited_patch(
+            cursor_node,
+            InheritedPatch {
+                cursor: InheritValue::Value(Cursor::ResizeNs),
+                ..Default::default()
+            },
+        );
+        let _ = w.set_layout_style(child_box, LayoutStyle::default().size(px(160.0), px(40.0)));
+    }
+    let out = headless.step_window(wid, 16.0).expect("cursor + child");
+    assert!(out.did_cascade);
+    assert!(out.did_layout);
+    let dmg = out.damage_rect.expect("partial damage");
+    assert!(
+        dmg[2] < 600.0 && dmg[3] < 400.0,
+        "cursor-only cascade must not escalate to full viewport damage: {dmg:?}"
+    );
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        let _ = w.merge_inherited_patch(
+            cursor_node,
+            InheritedPatch {
+                foreground: InheritValue::Value(Color::rgb8(240, 230, 220)),
+                ..Default::default()
+            },
+        );
+    }
+    let out_vis = headless.step_window(wid, 16.0).expect("foreground cascade");
+    assert!(out_vis.did_cascade);
+    assert_eq!(out_vis.damage_rect, Some([0.0, 0.0, 600.0, 400.0]));
+}

@@ -79,6 +79,8 @@ pub struct TruncateTooltip {
     pub text_node: NodeId,
     pub content: TooltipContent,
     pub truncated: bool,
+    pub last_checked_w: f32,
+    pub dirty: bool,
 }
 
 #[derive(Clone)]

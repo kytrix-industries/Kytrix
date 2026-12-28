@@ -131,7 +131,11 @@ impl RulesView {
     pub fn apply_theme(&mut self, window: &mut Window, theme: &Theme) {
         self.scroll.sync_theme(window, theme);
         self.last_sig = None;
-        self.suspend_loading(window);
+        if self.rendered_overlay.take().is_some() {
+            window.clear_children(self.overlay_slot);
+            let _ =
+                window.set_layout_style(self.overlay_slot, LayoutStyle::default().display_none());
+        }
     }
 
     pub fn set_overlay_state(
@@ -200,7 +204,8 @@ impl RulesView {
     }
 
     pub fn suspend_loading(&mut self, window: &mut Window) {
-        if self.rendered_overlay.take().is_some() {
+        if matches!(self.rendered_overlay, Some(RulesOverlayState::Loading)) {
+            self.rendered_overlay = None;
             window.clear_children(self.overlay_slot);
             let _ =
                 window.set_layout_style(self.overlay_slot, LayoutStyle::default().display_none());

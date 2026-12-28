@@ -90,6 +90,23 @@ struct OutcomeRowData {
     oracle_status: PredictionOracleStatus,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutcomeSlotCache {
+    market_id: SmolStr,
+    label: SmolStr,
+    eff_prob_bits: u64,
+    change_24h_bits: Option<u64>,
+    volume_bits: Option<u64>,
+    spread_bits: Option<u64>,
+    apy_bits: Option<u64>,
+    pinned: bool,
+    color_slot: Option<u8>,
+    status: PredictionMarketStatus,
+    oracle_status: PredictionOracleStatus,
+    odds_unit: OddsUnit,
+    locale: i18n::locale::Locale,
+}
+
 struct OutcomeSlot {
     bar_node: NodeId,
     row_node: NodeId,
@@ -107,6 +124,9 @@ struct OutcomeSlot {
     active: bool,
     last_y: f32,
     last_focused: Option<bool>,
+    last_dot_col: Option<Color>,
+    last_bar_col: Option<Color>,
+    cache: Option<OutcomeSlotCache>,
 }
 
 pub struct OutcomesView {
@@ -527,6 +547,9 @@ impl OutcomesView {
                 active: false,
                 last_y: f32::NAN,
                 last_focused: Some(false),
+                last_dot_col: None,
+                last_bar_col: None,
+                cache: None,
             });
         }
         self.pool.ensure_capacity(self.slots.len());
@@ -671,6 +694,9 @@ impl OutcomesView {
             slot.vol_text.invalidate_style();
             slot.spread_text.invalidate_style();
             slot.last_focused = None;
+            slot.last_dot_col = None;
+            slot.last_bar_col = None;
+            slot.cache = None;
         }
         if let Some(cur_ov) = self.rendered_overlay.take() {
             self.set_overlay_state(ui, lang, cur_ov);
@@ -739,9 +765,22 @@ impl OutcomesView {
     }
 
     pub fn suspend_loading(&mut self, window: &mut Window) {
-        if self.rendered_overlay.take().is_some() {
+        if matches!(self.rendered_overlay, Some(OutcomesOverlayState::Loading)) {
+            self.rendered_overlay = None;
             window.clear_children(self.empty_slot);
             let _ = window.set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+        }
+    }
+
+    pub fn sync_columns_for_width(&mut self, window: &mut Window, width_px: f32) {
+        let cols = OutcomeColumns::from_width(if width_px.is_finite() && width_px > 1.0 {
+            width_px
+        } else {
+            480.0
+        });
+        if cols != self.last_cols {
+            self.last_cols = cols;
+            self.apply_column_visibility(window, cols);
         }
     }
 
@@ -758,15 +797,7 @@ impl OutcomesView {
     ) {
         let slot_rect = ui.window.node_screen_rect(self.list_slot);
         self.last_rect = slot_rect;
-        let cols = OutcomeColumns::from_width(if slot_rect.size.width.0 > 1.0 {
-            slot_rect.size.width.0
-        } else {
-            480.0
-        });
-        if cols != self.last_cols {
-            self.last_cols = cols;
-            self.apply_column_visibility(ui.window, cols);
-        }
+        self.sync_columns_for_width(ui.window, slot_rect.size.width.0);
 
         let Some(detail) = detail else {
             self.clear_row_slots(ui.window);
@@ -973,91 +1004,115 @@ impl OutcomesView {
                 apply_outcome_row_style(window, slot.row_node, &theme, row.focused);
             }
 
-            {
-                let mut bm = slot.bound_market_id.borrow_mut();
-                if *bm != row.market_id {
-                    *bm = row.market_id.clone();
+            let next_cache = OutcomeSlotCache {
+                market_id: row.market_id.clone(),
+                label: row.label.clone(),
+                eff_prob_bits: row.eff_prob.to_bits(),
+                change_24h_bits: row.change_24h.map(f64::to_bits),
+                volume_bits: row.volume.map(f64::to_bits),
+                spread_bits: row.spread.map(f64::to_bits),
+                apy_bits: row.apy.map(f64::to_bits),
+                pinned: row.pinned,
+                color_slot: row.color_slot,
+                status: row.status,
+                oracle_status: row.oracle_status,
+                odds_unit: config.odds_unit,
+                locale,
+            };
+            if slot.cache.as_ref() != Some(&next_cache) {
+                slot.cache = Some(next_cache);
+                {
+                    let mut bm = slot.bound_market_id.borrow_mut();
+                    if *bm != row.market_id {
+                        *bm = row.market_id.clone();
+                    }
                 }
-            }
 
-            slot.checkbox.set_state(
-                window,
-                if row.pinned {
-                    CheckState::Checked
+                slot.checkbox.set_state(
+                    window,
+                    if row.pinned {
+                        CheckState::Checked
+                    } else {
+                        CheckState::Unchecked
+                    },
+                    &theme,
+                );
+
+                let dot_col = match row.color_slot {
+                    Some(cs) => theme.series_color(usize::from(cs)),
+                    None => p.text_dim.with_opacity(0.35),
+                };
+                if slot.last_dot_col != Some(dot_col) {
+                    slot.last_dot_col = Some(dot_col);
+                    let _ = window.set_visual_style(
+                        slot.dot_node,
+                        VisualStyle::default()
+                            .with_background(dot_col)
+                            .with_radius(theme.radius.pill),
+                    );
+                }
+
+                slot.name_text
+                    .sync_styled(window, row.label.clone(), name_ts.clone());
+
+                let status_info = outcome_status_badge(row.status, row.oracle_status, lang);
+                match status_info {
+                    Some((txt, tone)) => {
+                        slot.status_badge.set_content(window, txt, tone, &theme);
+                        if !slot.status_shown {
+                            slot.status_shown = true;
+                            let _ = window.set_layout_style(
+                                slot.status_badge.root(),
+                                LayoutStyle::default()
+                                    .row()
+                                    .align_center()
+                                    .height(px(18.0))
+                                    .padding(LogicalEdges::xy(px(5.0), px(0.0)))
+                                    .flex_shrink(0.0),
+                            );
+                        }
+                    }
+                    None => {
+                        if slot.status_shown {
+                            slot.status_shown = false;
+                            let _ = window.set_layout_style(
+                                slot.status_badge.root(),
+                                LayoutStyle::default().display_none(),
+                            );
+                        }
+                    }
+                }
+
+                slot.prob_text.sync_styled(
+                    window,
+                    format_odds(row.eff_prob, config.odds_unit),
+                    prob_ts.clone(),
+                );
+                let (chg_txt, chg_col) = match row.change_24h {
+                    Some(d) => (format_delta_pp(d), theme.market_color(d >= 0.0)),
+                    None => (SmolStr::new_static("--"), p.text_dim),
+                };
+                slot.change_text.sync_styled(
+                    window,
+                    chg_txt,
+                    outcome_num_ts(&theme, chg_col, false),
+                );
+                slot.vol_text.sync_styled(
+                    window,
+                    row.volume
+                        .map_or_else(|| SmolStr::new_static("--"), format_compact_usd),
+                    vol_ts.clone(),
+                );
+                let spr_or_apy = if let Some(sp) = row.spread {
+                    format_odds(sp, OddsUnit::Percent)
+                } else if let Some(a) = row.apy {
+                    format_apy(a)
                 } else {
-                    CheckState::Unchecked
-                },
-                &theme,
-            );
-
-            let dot_col = match row.color_slot {
-                Some(cs) => theme.series_color(usize::from(cs)),
-                None => p.text_dim.with_opacity(0.35),
-            };
-            let _ = window.set_visual_style(
-                slot.dot_node,
-                VisualStyle::default()
-                    .with_background(dot_col)
-                    .with_radius(theme.radius.pill),
-            );
-
-            slot.name_text
-                .sync_styled(window, row.label.clone(), name_ts.clone());
-
-            let status_info = outcome_status_badge(row.status, row.oracle_status, lang);
-            match status_info {
-                Some((txt, tone)) => {
-                    slot.status_badge.set_content(window, txt, tone, &theme);
-                    if !slot.status_shown {
-                        slot.status_shown = true;
-                        let _ = window.set_layout_style(
-                            slot.status_badge.root(),
-                            LayoutStyle::default()
-                                .row()
-                                .align_center()
-                                .height(px(18.0))
-                                .padding(LogicalEdges::xy(px(5.0), px(0.0)))
-                                .flex_shrink(0.0),
-                        );
-                    }
-                }
-                None => {
-                    if slot.status_shown {
-                        slot.status_shown = false;
-                        let _ = window.set_layout_style(
-                            slot.status_badge.root(),
-                            LayoutStyle::default().display_none(),
-                        );
-                    }
-                }
+                    SmolStr::new_static("--")
+                };
+                slot.spread_text
+                    .sync_styled(window, spr_or_apy, spr_ts.clone());
             }
-
-            slot.prob_text.sync_styled(
-                window,
-                format_odds(row.eff_prob, config.odds_unit),
-                prob_ts.clone(),
-            );
-            let (chg_txt, chg_col) = match row.change_24h {
-                Some(d) => (format_delta_pp(d), theme.market_color(d >= 0.0)),
-                None => (SmolStr::new_static("--"), p.text_dim),
-            };
-            slot.change_text
-                .sync_styled(window, chg_txt, outcome_num_ts(&theme, chg_col, false));
-            slot.vol_text.sync_styled(
-                window,
-                row.volume
-                    .map_or_else(|| SmolStr::new_static("--"), format_compact_usd),
-                vol_ts.clone(),
-            );
-            let spr_or_apy = if let Some(sp) = row.spread {
-                format_odds(sp, OddsUnit::Percent)
-            } else if let Some(a) = row.apy {
-                format_apy(a)
-            } else {
-                SmolStr::new_static("--")
-            };
-            slot.spread_text
-                .sync_styled(window, spr_or_apy, spr_ts.clone());
 
             if has_rect && row.raw_prob.is_finite() && row.raw_prob > 0.002 {
                 let bar_w = clamp_f32(
@@ -1071,10 +1126,14 @@ impl OutcomesView {
                     Some(cs) => theme.series_color(usize::from(cs)),
                     None => p.accent,
                 };
-                let _ = window.set_visual_style(
-                    slot.bar_node,
-                    VisualStyle::default().with_background(bar_col.with_opacity(PROB_BAR_OPACITY)),
-                );
+                if slot.last_bar_col != Some(bar_col) {
+                    slot.last_bar_col = Some(bar_col);
+                    let _ = window.set_visual_style(
+                        slot.bar_node,
+                        VisualStyle::default()
+                            .with_background(bar_col.with_opacity(PROB_BAR_OPACITY)),
+                    );
+                }
                 window.set_motion_rect(slot.bar_node, [slot_rect.origin.x.0, bar_y, bar_w, bar_h]);
                 window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 1.0);
             } else {

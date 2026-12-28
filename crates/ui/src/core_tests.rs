@@ -4555,11 +4555,15 @@ fn tooltip_when_truncated_lifecycle_and_debug() {
         text_node: long_lbl,
         content: TooltipContent::plain("Full"),
         truncated: false,
+        last_checked_w: f32::NAN,
+        dirty: true,
     }));
     let src_true = TooltipSource::WhenTruncated(Box::new(TruncateTooltip {
         text_node: long_lbl,
         content: TooltipContent::plain("Full"),
         truncated: true,
+        last_checked_w: f32::NAN,
+        dirty: true,
     }));
     assert!(format!("{src_false:?}").contains("WhenTruncated"));
     assert!(!src_false.has_potential_content());

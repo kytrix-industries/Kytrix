@@ -705,7 +705,8 @@ impl TradesView {
     pub fn suspend_loading(&mut self, window: &mut Window) {
         let _ = self.min_notional_select.close(window);
         let _ = self.whale_select.close(window);
-        if self.rendered_overlay.take().is_some() {
+        if matches!(self.rendered_overlay, Some(TradesOverlayState::Loading)) {
+            self.rendered_overlay = None;
             window.clear_children(self.empty_slot);
             let _ = window.set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
         }

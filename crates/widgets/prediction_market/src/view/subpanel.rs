@@ -882,17 +882,19 @@ impl SubPanelContainer {
                         is_row,
                         SPLITTER_HIT_PX,
                     );
-                    let _ = window.merge_inherited_patch(
-                        self.splitter,
-                        ui::style::InheritedPatch {
-                            cursor: ui::style::InheritValue::Value(if is_row {
-                                Cursor::ResizeEw
-                            } else {
-                                Cursor::ResizeNs
-                            }),
-                            ..Default::default()
-                        },
-                    );
+                    if prev_row != is_row {
+                        let _ = window.merge_inherited_patch(
+                            self.splitter,
+                            ui::style::InheritedPatch {
+                                cursor: ui::style::InheritValue::Value(if is_row {
+                                    Cursor::ResizeEw
+                                } else {
+                                    Cursor::ResizeNs
+                                }),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     let _ = window.set_layout_style(self.inspector_slot, insp_lay);
                     if let Some(det_sig) = self.last_outcomes_detail_sig
                         && det_sig.outcomes_active
@@ -1202,21 +1204,15 @@ impl SubPanelContainer {
                 let _ = window
                     .set_layout_style(self.detail_divider_hairline, hairline_layout(true, true));
                 let _ = window.set_layout_style(self.detail_divider, overlay_hit_layout(true));
-                sync_splitter_hit_rect(
-                    window,
-                    self.detail_divider_hairline,
-                    self.outcomes_body_slot,
-                    self.detail_divider,
-                    true,
-                    DETAIL_SPLITTER_HIT_PX,
-                );
-                let _ = window.merge_inherited_patch(
-                    self.detail_divider,
-                    ui::style::InheritedPatch {
-                        cursor: ui::style::InheritValue::Value(Cursor::ResizeEw),
-                        ..Default::default()
-                    },
-                );
+                if !prev_row {
+                    let _ = window.merge_inherited_patch(
+                        self.detail_divider,
+                        ui::style::InheritedPatch {
+                            cursor: ui::style::InheritValue::Value(Cursor::ResizeEw),
+                            ..Default::default()
+                        },
+                    );
+                }
                 let _ = window.set_layout_style(
                     self.detail_inline_slot,
                     LayoutStyle::default()
@@ -1236,21 +1232,15 @@ impl SubPanelContainer {
                 let _ = window
                     .set_layout_style(self.detail_divider_hairline, hairline_layout(true, false));
                 let _ = window.set_layout_style(self.detail_divider, overlay_hit_layout(true));
-                sync_splitter_hit_rect(
-                    window,
-                    self.detail_divider_hairline,
-                    self.outcomes_body_slot,
-                    self.detail_divider,
-                    false,
-                    DETAIL_SPLITTER_HIT_PX,
-                );
-                let _ = window.merge_inherited_patch(
-                    self.detail_divider,
-                    ui::style::InheritedPatch {
-                        cursor: ui::style::InheritValue::Value(Cursor::ResizeNs),
-                        ..Default::default()
-                    },
-                );
+                if prev_row {
+                    let _ = window.merge_inherited_patch(
+                        self.detail_divider,
+                        ui::style::InheritedPatch {
+                            cursor: ui::style::InheritValue::Value(Cursor::ResizeNs),
+                            ..Default::default()
+                        },
+                    );
+                }
                 let _ = window.set_layout_style(
                     self.detail_inline_slot,
                     LayoutStyle::default()

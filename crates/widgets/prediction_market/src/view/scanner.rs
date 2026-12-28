@@ -728,7 +728,8 @@ impl ScannerView {
     }
 
     pub fn suspend_loading(&mut self, window: &mut Window) {
-        if self.last_empty.take().is_some() {
+        if matches!(self.last_empty, Some(ScannerEmptyKind::Loading)) {
+            self.last_empty = None;
             window.clear_children(self.empty_slot);
             let _ = window.set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
         }
@@ -738,7 +739,12 @@ impl ScannerView {
         let theme = ui.theme.clone();
         self.scrollbar.sync_theme(ui.window, &theme);
         self.last_banner_sig = None;
-        self.suspend_loading(ui.window);
+        if self.last_empty.take().is_some() {
+            ui.window.clear_children(self.empty_slot);
+            let _ = ui
+                .window
+                .set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+        }
         let h_start = header_ts(&theme, TextAlign::Start);
         let h_end = header_ts(&theme, TextAlign::End);
         self.hdr_event.invalidate_style();

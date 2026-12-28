@@ -3449,7 +3449,7 @@ impl PredictionMarketBody {
             BreakpointTier::Narrow => self.narrow_tab != NarrowTab::Trend,
             BreakpointTier::Medium | BreakpointTier::Wide => tab.config.subpanel_open,
         };
-        let mut layout_changed = prev_mode != next_detail_layout.mode;
+        let mut layout_changed = false;
         if let Some(sub) = &mut self.subpanel {
             layout_changed |= sub.sync_layout(
                 ctx.ui.window,
@@ -3471,6 +3471,22 @@ impl PredictionMarketBody {
                 detail_mkt.as_ref(),
                 translated_mkt.as_deref(),
             );
+            if outcomes_visible
+                && self.subpanel_body_w.is_finite()
+                && self.subpanel_body_w > 1.0
+                && let Some(ov) = sub.outcomes_mut()
+            {
+                let predicted_w = match next_detail_layout.mode {
+                    DetailHostMode::DockRight => (self.subpanel_body_w
+                        - next_detail_layout.inline_extent_px.round()
+                        - crate::viewport::DETAIL_SPLITTER_FLOW_PX)
+                        .max(0.0),
+                    DetailHostMode::DockBottom | DetailHostMode::Hidden | DetailHostMode::Modal => {
+                        self.subpanel_body_w
+                    }
+                };
+                ov.sync_columns_for_width(ctx.ui.window, predicted_w);
+            }
         }
         layout_changed && ctx.ui.window.is_layout_dirty()
     }

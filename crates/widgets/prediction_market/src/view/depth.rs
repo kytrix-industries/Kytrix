@@ -515,7 +515,8 @@ impl DepthView {
 
     pub fn suspend_loading(&mut self, window: &mut Window) {
         self.clear_hover(window);
-        if self.rendered_overlay.take().is_some() {
+        if matches!(self.rendered_overlay, Some(BookOverlayState::Loading)) {
+            self.rendered_overlay = None;
             window.clear_children(self.empty_slot);
             let _ = window.set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
         }

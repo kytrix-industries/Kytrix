@@ -486,6 +486,11 @@ impl ScrollStore {
     pub fn is_empty(&self) -> bool {
         self.containers.is_empty()
     }
+    pub fn has_nonzero_offset(&self) -> bool {
+        self.containers
+            .values()
+            .any(|s| s.offset.x.0 != 0.0 || s.offset.y.0 != 0.0)
+    }
     pub fn set_scroll(&mut self, node: NodeId, axes: ScrollAxes) {
         self.containers
             .entry(node)
