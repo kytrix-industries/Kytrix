@@ -5,10 +5,10 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     animation::PropertyKind,
-    app::Window,
+    app::{LocalLayer, Window},
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
-        feedback::{RatioBar, RatioBarHandle},
+        feedback::{BrandLoader, RatioBar, RatioBarHandle},
         pane::PaneToolbar,
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Select, SelectHandle, SelectOption},
@@ -45,11 +45,13 @@ const TRADES_ROW_H_PX: f32 = 24.0;
 const TRADES_HEADER_H_PX: f32 = 24.0;
 const WHALE_BAR_OPACITY: f32 = 0.22;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TradesEmptyMode {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TradesOverlayState {
+    Loading,
     HasRows,
     FilteredEmpty,
     RawEmpty,
+    Error(SmolStr),
 }
 
 const MIN_NOTIONAL_PRESETS: [f64; 6] = [0.0, 100.0, 500.0, 1_000.0, 5_000.0, 10_000.0];
@@ -99,7 +101,9 @@ pub struct TradesView {
     bars_layer: NodeId,
     rows_layer: NodeId,
     empty_slot: NodeId,
-    empty_mode: TradesEmptyMode,
+    rendered_overlay: Option<TradesOverlayState>,
+    ctrl_shown: bool,
+    flow_hdr_shown: bool,
     slots: Vec<TradeRowSlot>,
     active_count: usize,
     scrollbar: OverlayScrollbarHandle,
@@ -116,6 +120,8 @@ pub struct TradesView {
     last_min_sel: usize,
     last_whale_sel: usize,
     last_sound_enabled: Option<bool>,
+    actions: ActionSink,
+    dispatcher: Dispatcher,
 }
 
 impl TradesView {
@@ -218,7 +224,7 @@ impl TradesView {
                 .width_percent(1.0)
                 .height(px(TRADES_FLOW_H_PX))
                 .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .overflow_hidden(),
@@ -288,16 +294,29 @@ impl TradesView {
             VisualStyle::default(),
         );
 
-        let prev_size = Rc::new(Cell::new((0.0f32, 0.0f32)));
+        let prev_rect = Rc::new(Cell::new([f32::NAN; 4]));
         let a_lay = Rc::clone(&actions);
         let d_lay = dispatcher.clone();
         ui.window.on_layout_change(list_slot, move |geom, _| {
+            let x = geom.world_rect.origin.x.0;
+            let y = geom.world_rect.origin.y.0;
             let w = geom.world_rect.size.width.0;
             let h = geom.world_rect.size.height.0;
-            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
-                let (pw, ph) = prev_size.get();
-                if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
-                    prev_size.set((w, h));
+            if x.is_finite()
+                && y.is_finite()
+                && w.is_finite()
+                && h.is_finite()
+                && w > 1.0
+                && h > 1.0
+            {
+                let [px0, py0, pw, ph] = prev_rect.get();
+                if !pw.is_finite()
+                    || (x - px0).abs() > 0.25
+                    || (y - py0).abs() > 0.25
+                    || (w - pw).abs() > 0.25
+                    || (h - ph).abs() > 0.25
+                {
+                    prev_rect.set([x, y, w, h]);
                     push_action(&a_lay, &d_lay, ViewAction::TradesListResized);
                 }
             }
@@ -355,22 +374,15 @@ impl TradesView {
 
         let empty_slot = ui.mount_box(
             list_slot,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .column()
-                .align_center()
-                .justify_center(),
+            LayoutStyle::default().display_none(),
             VisualStyle::default(),
         );
-        EmptyState::new(lang.text("widget.prediction_market.trades_empty"))
-            .icon(Some(IconName::Empty))
-            .mount(ui, empty_slot);
+        ui.set_local_layer(empty_slot, LocalLayer::Hud);
 
         let eff_h = effective_row_height(TRADES_ROW_H_PX, ui.window.scale().value());
         let row_h_cell = Rc::new(Cell::new(eff_h));
-        let a_sb = actions;
-        let d_sb = dispatcher;
+        let a_sb = Rc::clone(&actions);
+        let d_sb = dispatcher.clone();
         let scrollbar = OverlayScrollbar::vertical().mount(ui, list_slot, move |next_off| {
             push_action(&a_sb, &d_sb, ViewAction::TradesSetScroll(next_off));
         });
@@ -394,7 +406,9 @@ impl TradesView {
             bars_layer,
             rows_layer,
             empty_slot,
-            empty_mode: TradesEmptyMode::RawEmpty,
+            rendered_overlay: None,
+            ctrl_shown: false,
+            flow_hdr_shown: false,
             slots: Vec::new(),
             active_count: 0,
             scrollbar,
@@ -411,6 +425,8 @@ impl TradesView {
             last_min_sel: usize::MAX,
             last_whale_sel: usize::MAX,
             last_sound_enabled: None,
+            actions,
+            dispatcher,
         }
     }
 
@@ -642,10 +658,9 @@ impl TradesView {
             slot.notional_text.invalidate_style();
             slot.cache = None;
         }
-        ui.clear_children(self.empty_slot);
-        EmptyState::new(lang.text("widget.prediction_market.trades_empty"))
-            .icon(Some(IconName::Empty))
-            .mount(ui, self.empty_slot);
+        if let Some(cur_ov) = self.rendered_overlay.take() {
+            self.apply_overlay(ui, lang, cur_ov);
+        }
         self.last_version = u64::MAX;
         self.last_buy_pct = None;
         self.last_min_sel = usize::MAX;
@@ -687,6 +702,15 @@ impl TradesView {
         }
     }
 
+    pub fn suspend_loading(&mut self, window: &mut Window) {
+        let _ = self.min_notional_select.close(window);
+        let _ = self.whale_select.close(window);
+        if self.rendered_overlay.take().is_some() {
+            window.clear_children(self.empty_slot);
+            let _ = window.set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+        }
+    }
+
     pub fn sync(
         &mut self,
         ui: &mut UiContext<'_>,
@@ -694,14 +718,31 @@ impl TradesView {
         trades: &TradeTapeRing,
         config: &PredictionMarketTabConfig,
         utc_offset: UtcOffset,
+        loading: bool,
+        error: Option<&str>,
     ) {
+        let total_rows = trades.filtered_indices().len();
+        let target_overlay = if total_rows > 0 {
+            TradesOverlayState::HasRows
+        } else if !trades.is_empty() {
+            TradesOverlayState::FilteredEmpty
+        } else if loading {
+            TradesOverlayState::Loading
+        } else if let Some(err) = error {
+            TradesOverlayState::Error(SmolStr::new(err))
+        } else {
+            TradesOverlayState::RawEmpty
+        };
+
         let slot_rect = ui.window.node_screen_rect(self.list_slot);
         let rect_changed = (slot_rect.origin.x.0 - self.last_rect.origin.x.0).abs() > 0.25
             || (slot_rect.origin.y.0 - self.last_rect.origin.y.0).abs() > 0.25
             || (slot_rect.size.width.0 - self.last_rect.size.width.0).abs() > 0.25
             || (slot_rect.size.height.0 - self.last_rect.size.height.0).abs() > 0.25;
         let tz_secs = utc_offset.whole_seconds();
-        if !rect_changed
+        let overlay_changed = self.rendered_overlay.as_ref() != Some(&target_overlay);
+        if !overlay_changed
+            && !rect_changed
             && self.last_version == trades.version()
             && self.last_unit == config.odds_unit
             && (self.last_whale_threshold - config.whale_threshold).abs() <= 1e-6
@@ -714,6 +755,17 @@ impl TradesView {
         self.last_unit = config.odds_unit;
         self.last_whale_threshold = config.whale_threshold;
         self.last_tz_secs = tz_secs;
+
+        if target_overlay != TradesOverlayState::HasRows {
+            self.apply_overlay(ui, lang, target_overlay);
+            for slot in &mut self.slots[..self.active_count] {
+                deactivate_trade_slot(ui.window, slot);
+            }
+            self.active_count = 0;
+            self.sync_scrollbar_cached(ui.window, 0.0, 0.0, 0.0);
+            return;
+        }
+        self.apply_overlay(ui, lang, TradesOverlayState::HasRows);
 
         let theme = ui.theme.clone();
         let buy_ratio = trades.buy_flow_ratio();
@@ -753,23 +805,6 @@ impl TradesView {
             self.last_ratio_bits = ratio_bits;
             self.ratio_bar.set_ratio(ui.window, buy_ratio);
         }
-
-        let total_rows = trades.filtered_indices().len();
-        if total_rows == 0 {
-            let next_mode = if trades.is_empty() {
-                TradesEmptyMode::RawEmpty
-            } else {
-                TradesEmptyMode::FilteredEmpty
-            };
-            self.set_empty_mode(ui.window, &theme, next_mode);
-            for slot in &mut self.slots[..self.active_count] {
-                deactivate_trade_slot(ui.window, slot);
-            }
-            self.active_count = 0;
-            self.sync_scrollbar_cached(ui.window, 0.0, 0.0, 0.0);
-            return;
-        }
-        self.set_empty_mode(ui.window, &theme, TradesEmptyMode::HasRows);
 
         let eff_h = effective_row_height(TRADES_ROW_H_PX, ui.window.scale().value());
         self.row_h_cell.set(eff_h);
@@ -940,41 +975,106 @@ impl TradesView {
         self.scrollbar.sync(window, vp, content, offset);
     }
 
-    fn set_empty_mode(&mut self, window: &mut Window, theme: &Theme, mode: TradesEmptyMode) {
-        if self.empty_mode == mode {
+    fn apply_overlay(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        state: TradesOverlayState,
+    ) {
+        if self.rendered_overlay.as_ref() == Some(&state) {
             return;
         }
-        self.empty_mode = mode;
-        let show_ctrl = mode != TradesEmptyMode::RawEmpty;
-        let show_flow_hdr = mode == TradesEmptyMode::HasRows;
-        let show_empty = mode != TradesEmptyMode::HasRows;
-        if !show_ctrl {
-            let _ = self.min_notional_select.close(window);
-            let _ = self.whale_select.close(window);
-        }
-        let _ = window.set_layout_style(
-            self.ctrl_bar_root,
-            trades_ctrl_bar_layout(show_ctrl, theme.chrome.pane_toolbar.0),
+        let theme = ui.theme.clone();
+        self.rendered_overlay = Some(state.clone());
+        let show_ctrl = matches!(
+            state,
+            TradesOverlayState::HasRows | TradesOverlayState::FilteredEmpty
         );
-        let _ = window.set_layout_style(self.flow_bar_root, trades_flow_bar_layout(show_flow_hdr));
-        let _ = window.set_layout_style(self.hdr_bar_root, trades_header_bar_layout(show_flow_hdr));
-        let lay = if show_empty {
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .column()
-                .align_center()
-                .justify_center()
-        } else {
-            LayoutStyle::default().display_none()
-        };
-        let _ = window.set_layout_style(self.empty_slot, lay);
+        let show_flow_hdr = matches!(state, TradesOverlayState::HasRows);
+        if self.ctrl_shown != show_ctrl {
+            self.ctrl_shown = show_ctrl;
+            if !show_ctrl {
+                let _ = self.min_notional_select.close(ui.window);
+                let _ = self.whale_select.close(ui.window);
+            }
+            let _ = ui.window.set_layout_style(
+                self.ctrl_bar_root,
+                trades_ctrl_bar_layout(show_ctrl, theme.chrome.pane_toolbar.0),
+            );
+        }
+        if self.flow_hdr_shown != show_flow_hdr {
+            self.flow_hdr_shown = show_flow_hdr;
+            let _ = ui
+                .window
+                .set_layout_style(self.flow_bar_root, trades_flow_bar_layout(show_flow_hdr));
+            let _ = ui
+                .window
+                .set_layout_style(self.hdr_bar_root, trades_header_bar_layout(show_flow_hdr));
+        }
+        ui.clear_children(self.empty_slot);
+        match state {
+            TradesOverlayState::HasRows => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+            }
+            TradesOverlayState::Loading => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, trades_overlay_slot_layout());
+                BrandLoader::new(px(24.0)).mount(ui, self.empty_slot);
+            }
+            TradesOverlayState::FilteredEmpty => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, trades_overlay_slot_layout());
+                EmptyState::new(lang.text("widget.prediction_market.trades_filtered_empty"))
+                    .icon(Some(IconName::ListDashes))
+                    .mount(ui, self.empty_slot);
+            }
+            TradesOverlayState::RawEmpty => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, trades_overlay_slot_layout());
+                EmptyState::new(lang.text("widget.prediction_market.trades_empty"))
+                    .icon(Some(IconName::ListDashes))
+                    .mount(ui, self.empty_slot);
+            }
+            TradesOverlayState::Error(err) => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, trades_overlay_slot_layout());
+                let mut empty =
+                    EmptyState::new(lang.text("widget.prediction_market.trades_load_failed"))
+                        .icon(Some(IconName::AlertTriangle));
+                if !err.is_empty() {
+                    empty = empty.description(err);
+                }
+                let box_n = empty.mount(ui, self.empty_slot);
+                let a = Rc::clone(&self.actions);
+                let d = self.dispatcher.clone();
+                Button::new(lang.text("common.retry"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Xs)
+                    .mount_with(ui, box_n, move || {
+                        push_action(&a, &d, ViewAction::TradesRetry);
+                    });
+            }
+        }
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
-        let _ = self.min_notional_select.close(window);
-        let _ = self.whale_select.close(window);
+        self.suspend_loading(window);
     }
+}
+
+fn trades_overlay_slot_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .absolute()
+        .inset_all(px(0.0))
+        .column()
+        .align_center()
+        .justify_center()
 }
 
 fn deactivate_trade_slot(window: &mut Window, slot: &mut TradeRowSlot) {

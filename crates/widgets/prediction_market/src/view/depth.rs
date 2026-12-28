@@ -5,18 +5,26 @@ use ui::{
     animation::PropertyKind,
     app::{LocalLayer, Window},
     chart::ChartContent,
-    controls::pane::PaneToolbar,
+    controls::{
+        button::{Button, ButtonTone},
+        feedback::BrandLoader,
+    },
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        surface::{EmptyState, Separator},
+    },
     math::{LogicalEdges, clamp_f32, clamp_f64, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{TextRole, Theme, blend_over},
+    theme::{ControlSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
 
+use super::book::BookOverlayState;
 use crate::{
     config::OddsUnit,
     math::{format_compact_usd, format_odds},
@@ -50,7 +58,8 @@ pub struct DepthView {
     plot_host: NodeId,
     chart_node: NodeId,
     empty_slot: NodeId,
-    empty_visible: bool,
+    rendered_overlay: Option<BookOverlayState>,
+    chrome_shown: bool,
     y_tick_slots: [FixedBoxText; MAX_DEPTH_Y_TICKS],
     y_tick_shown: [bool; MAX_DEPTH_Y_TICKS],
     x_tick_slots: [FixedBoxText; MAX_DEPTH_X_TICKS],
@@ -59,6 +68,8 @@ pub struct DepthView {
     hover_pill: NodeId,
     hover_pill_text: FixedBoxText,
     hover_shown: bool,
+    actions: ActionSink,
+    dispatcher: Dispatcher,
     last_book_version: u64,
     last_plot_w: f32,
     last_plot_h: f32,
@@ -89,10 +100,27 @@ impl DepthView {
             VisualStyle::default(),
         );
 
-        let (kpi_bar_root, kpi_row) = PaneToolbar::new().justify_between(true).mount(ui, root);
-        let _ = ui
-            .window
-            .set_layout_style(kpi_bar_root, LayoutStyle::default().display_none());
+        let ch = theme.chrome;
+        let kpi_bar_root = ui.mount_box(
+            root,
+            depth_kpi_bar_layout(false, ch.pane_toolbar.0),
+            VisualStyle::default(),
+        );
+        let kpi_row = ui.mount_box(
+            kpi_bar_root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(ch.pane_toolbar)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(sp.xs, px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        Separator::horizontal().mount(ui, kpi_bar_root);
 
         let left_chip = ui.mount_box(
             kpi_row,
@@ -222,19 +250,11 @@ impl DepthView {
 
         let empty_slot = ui.mount_box(
             plot_host,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .column()
-                .align_center()
-                .justify_center(),
+            LayoutStyle::default().display_none(),
             VisualStyle::default(),
         );
         ui.set_cursor(empty_slot, Cursor::Default);
         ui.set_local_layer(empty_slot, LocalLayer::Hud);
-        EmptyState::new(lang.text("widget.prediction_market.depth.empty"))
-            .icon(Some(IconName::Empty))
-            .mount(ui, empty_slot);
 
         let y_axis_col = ui.mount_box(body_row, depth_y_axis_layout(false), VisualStyle::default());
         let y_tick_ts = depth_value_style(&theme, p.text_muted, TextAlign::Start);
@@ -287,8 +307,8 @@ impl DepthView {
             }
         });
 
-        let a_ev = actions;
-        let d_ev = dispatcher;
+        let a_ev = Rc::clone(&actions);
+        let d_ev = dispatcher.clone();
         ui.window
             .on_event(plot_host, EventPhase::Target, move |ev, win| {
                 match ev.event {
@@ -328,7 +348,8 @@ impl DepthView {
             plot_host,
             chart_node,
             empty_slot,
-            empty_visible: true,
+            rendered_overlay: None,
+            chrome_shown: false,
             y_tick_slots,
             y_tick_shown: [false; MAX_DEPTH_Y_TICKS],
             x_tick_slots,
@@ -341,6 +362,8 @@ impl DepthView {
                 &pill_ts,
             ),
             hover_shown: false,
+            actions,
+            dispatcher,
             last_book_version: u64::MAX,
             last_plot_w: 0.0,
             last_plot_h: 0.0,
@@ -414,11 +437,88 @@ impl DepthView {
                 .with_background(blend_over(p.glass_floating, p.canvas))
                 .with_radius(theme.radius.base),
         );
-        ui.clear_children(self.empty_slot);
-        EmptyState::new(lang.text("widget.prediction_market.depth.empty"))
-            .icon(Some(IconName::Empty))
-            .mount(ui, self.empty_slot);
+        if let Some(cur_ov) = self.rendered_overlay.take() {
+            self.set_overlay_state(ui, lang, cur_ov);
+        }
         self.last_book_version = u64::MAX;
+    }
+
+    pub fn set_overlay_state(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        state: BookOverlayState,
+    ) {
+        if self.rendered_overlay.as_ref() == Some(&state) {
+            return;
+        }
+        let theme = ui.theme.clone();
+        self.rendered_overlay = Some(state.clone());
+        let is_ready = matches!(state, BookOverlayState::Ready);
+        self.set_chrome_visible(ui.window, &theme, is_ready);
+        ui.clear_children(self.empty_slot);
+        match state {
+            BookOverlayState::Ready => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+                self.last_book_version = u64::MAX;
+            }
+            BookOverlayState::Loading => {
+                self.clear_plot_for_overlay(ui.window);
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, depth_overlay_slot_layout());
+                BrandLoader::new(px(24.0)).mount(ui, self.empty_slot);
+            }
+            BookOverlayState::Empty => {
+                self.clear_plot_for_overlay(ui.window);
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, depth_overlay_slot_layout());
+                EmptyState::new(lang.text("widget.prediction_market.depth.empty_levels"))
+                    .icon(Some(IconName::ChartLine))
+                    .mount(ui, self.empty_slot);
+            }
+            BookOverlayState::NoOrderBook => {
+                self.clear_plot_for_overlay(ui.window);
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, depth_overlay_slot_layout());
+                EmptyState::new(lang.text("widget.prediction_market.depth.empty"))
+                    .icon(Some(IconName::ChartLine))
+                    .mount(ui, self.empty_slot);
+            }
+            BookOverlayState::Error(err) => {
+                self.clear_plot_for_overlay(ui.window);
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, depth_overlay_slot_layout());
+                let mut empty =
+                    EmptyState::new(lang.text("widget.prediction_market.depth.load_failed"))
+                        .icon(Some(IconName::AlertTriangle));
+                if !err.is_empty() {
+                    empty = empty.description(err);
+                }
+                let box_n = empty.mount(ui, self.empty_slot);
+                let a = Rc::clone(&self.actions);
+                let d = self.dispatcher.clone();
+                Button::new(lang.text("common.retry"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Xs)
+                    .mount_with(ui, box_n, move || {
+                        push_action(&a, &d, ViewAction::BookRetry);
+                    });
+            }
+        }
+    }
+
+    pub fn suspend_loading(&mut self, window: &mut Window) {
+        self.clear_hover(window);
+        if self.rendered_overlay.take().is_some() {
+            window.clear_children(self.empty_slot);
+            let _ = window.set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+        }
     }
 
     pub fn sync(
@@ -429,6 +529,9 @@ impl DepthView {
         unit: OddsUnit,
         scratch: &mut PredictionSceneScratch,
     ) {
+        if self.rendered_overlay != Some(BookOverlayState::Ready) {
+            return;
+        }
         let (pw, ph) = window
             .node_geometry(self.plot_host)
             .map_or((0.0, 0.0), |g| {
@@ -459,6 +562,10 @@ impl DepthView {
             depth_value_style(theme, theme.palette.market_down, TextAlign::End),
         );
 
+        if !(pw.is_finite() && pw > 4.0 && ph.is_finite() && ph > 4.0) {
+            return;
+        }
+
         let dims_changed =
             (pw - self.last_plot_w).abs() > 0.5 || (ph - self.last_plot_h).abs() > 0.5;
         if !dims_changed && self.last_book_version == book.version && self.last_unit == unit {
@@ -469,25 +576,18 @@ impl DepthView {
         self.last_plot_h = ph;
         self.last_unit = unit;
 
-        if book.is_empty || !(pw.is_finite() && pw > 4.0 && ph.is_finite() && ph > 4.0) {
-            window.set_chart(self.chart_node, ChartContent::default());
-            self.set_empty_visible(window, theme, true);
-            self.hide_ticks(window);
-            self.clear_hover(window);
+        if book.is_empty {
+            self.clear_plot_for_overlay(window);
             return;
         }
 
         let plot = compute_safe_plot_rect(pw, ph, 6.0, 6.0, 6.0, 4.0);
         let scene: DepthScene = build_depth_scene(book, plot, unit, theme, scratch);
         if scene.is_empty {
-            window.set_chart(self.chart_node, ChartContent::default());
-            self.set_empty_visible(window, theme, true);
-            self.hide_ticks(window);
-            self.clear_hover(window);
+            self.clear_plot_for_overlay(window);
             return;
         }
 
-        self.set_empty_visible(window, theme, false);
         window.set_chart(self.chart_node, scene.content);
 
         let mut min_px = f64::INFINITY;
@@ -573,7 +673,7 @@ impl DepthView {
         cursor_x: f32,
         cursor_y: f32,
     ) {
-        if self.empty_visible
+        if self.rendered_overlay != Some(BookOverlayState::Ready)
             || book.is_empty
             || !(self.last_plot_w.is_finite()
                 && self.last_plot_w > 4.0
@@ -626,39 +726,34 @@ impl DepthView {
         }
     }
 
-    fn set_empty_visible(&mut self, window: &mut Window, theme: &Theme, visible: bool) {
-        if self.empty_visible == visible {
+    fn clear_plot_for_overlay(&mut self, window: &mut Window) {
+        window.set_chart(self.chart_node, ChartContent::default());
+        self.hide_ticks(window);
+        self.clear_hover(window);
+    }
+
+    fn set_chrome_visible(&mut self, window: &mut Window, theme: &Theme, visible: bool) {
+        if self.chrome_shown == visible {
             return;
         }
-        self.empty_visible = visible;
+        self.chrome_shown = visible;
         let _ = window.set_layout_style(
             self.kpi_bar_root,
-            depth_kpi_bar_layout(!visible, theme.chrome.pane_toolbar.0),
+            depth_kpi_bar_layout(visible, theme.chrome.pane_toolbar.0),
         );
-        let _ = window.set_layout_style(self.y_axis_col, depth_y_axis_layout(!visible));
-        let _ = window.set_layout_style(self.x_axis_row, depth_x_axis_layout(!visible));
+        let _ = window.set_layout_style(self.y_axis_col, depth_y_axis_layout(visible));
+        let _ = window.set_layout_style(self.x_axis_row, depth_x_axis_layout(visible));
         let _ = window.merge_inherited_patch(
             self.plot_host,
             ui::style::InheritedPatch {
                 cursor: ui::style::InheritValue::Value(if visible {
-                    Cursor::Default
-                } else {
                     Cursor::Crosshair
+                } else {
+                    Cursor::Default
                 }),
                 ..Default::default()
             },
         );
-        let lay = if visible {
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .column()
-                .align_center()
-                .justify_center()
-        } else {
-            LayoutStyle::default().display_none()
-        };
-        let _ = window.set_layout_style(self.empty_slot, lay);
     }
 
     fn hide_ticks(&mut self, window: &mut Window) {
@@ -694,6 +789,15 @@ fn lookup_cumulative_depth(book: &GroupedBookSnapshot, price: f64) -> f64 {
         }
         book.ask_cum_notional.last().copied().unwrap_or(0.0)
     }
+}
+
+fn depth_overlay_slot_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .absolute()
+        .inset_all(px(0.0))
+        .column()
+        .align_center()
+        .justify_center()
 }
 
 fn depth_kpi_bar_layout(shown: bool, bar_h: f32) -> LayoutStyle {

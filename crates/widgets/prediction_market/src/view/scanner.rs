@@ -13,7 +13,7 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
-    app::Window,
+    app::{LocalLayer, Window},
     color::Color,
     controls::{
         button::{Button, ButtonTone},
@@ -92,6 +92,7 @@ enum ScannerEmptyKind {
     None,
     Loading,
     AllDisconnected,
+    AllFailed(SmolStr),
     NoMatches,
 }
 
@@ -130,7 +131,7 @@ pub struct ScannerView {
     list_slot: NodeId,
     rows_layer: NodeId,
     empty_slot: NodeId,
-    last_empty: ScannerEmptyKind,
+    last_empty: Option<ScannerEmptyKind>,
     slots: Vec<ScannerRowSlot>,
     pool: KeyedSlotPool<u64>,
     scrollbar: OverlayScrollbarHandle,
@@ -328,6 +329,7 @@ impl ScannerView {
             LayoutStyle::default().display_none(),
             VisualStyle::default(),
         );
+        ui.set_local_layer(empty_slot, LocalLayer::Hud);
 
         let eff_h = effective_row_height(SCANNER_ROW_H_PX, ui.window.scale().value());
         let row_h_cell = Rc::new(Cell::new(eff_h));
@@ -354,7 +356,7 @@ impl ScannerView {
             list_slot,
             rows_layer,
             empty_slot,
-            last_empty: ScannerEmptyKind::None,
+            last_empty: None,
             slots: Vec::new(),
             pool: KeyedSlotPool::with_capacity(0),
             scrollbar,
@@ -705,11 +707,38 @@ impl ScannerView {
         self.scroll_y = clamp_f32(offset, 0.0, max_y);
     }
 
+    pub fn visible_row_range(&self, window: &Window, total_rows: usize) -> std::ops::Range<usize> {
+        if total_rows == 0 {
+            return 0..0;
+        }
+        let eff_h = effective_row_height(SCANNER_ROW_H_PX, window.scale().value()).max(1.0);
+        let vp_h = window
+            .node_screen_rect(self.list_slot)
+            .size
+            .height
+            .0
+            .max(0.0);
+        let total_h = total_rows as f32 * eff_h;
+        let max_scroll = (total_h - vp_h).max(0.0);
+        let clamped_scroll = clamp_f32(self.scroll_y, 0.0, max_scroll);
+        let first_idx = ((clamped_scroll / eff_h).floor().max(0.0) as usize).min(total_rows);
+        let vis_count = compute_visible_pool_count(vp_h, eff_h, 2, 16);
+        let end_idx = (first_idx + vis_count).min(total_rows);
+        first_idx..end_idx
+    }
+
+    pub fn suspend_loading(&mut self, window: &mut Window) {
+        if self.last_empty.take().is_some() {
+            window.clear_children(self.empty_slot);
+            let _ = window.set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+        }
+    }
+
     pub fn apply_theme_or_locale(&mut self, ui: &mut UiContext<'_>, lang: &LanguageState) {
         let theme = ui.theme.clone();
         self.scrollbar.sync_theme(ui.window, &theme);
         self.last_banner_sig = None;
-        self.last_empty = ScannerEmptyKind::None;
+        self.suspend_loading(ui.window);
         let h_start = header_ts(&theme, TextAlign::Start);
         let h_end = header_ts(&theme, TextAlign::End);
         self.hdr_event.invalidate_style();
@@ -812,10 +841,37 @@ impl ScannerView {
                 .iter()
                 .filter(|&&v| filter.matches_venue(v))
                 .all(|&v| !venue_states.is_loaded(v));
+            let mut loaded_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut first_err: Option<SmolStr> = None;
+            for &v in &PREDICTION_VENUES {
+                if !filter.matches_venue(v) || !venue_states.is_loaded(v) {
+                    continue;
+                }
+                loaded_count += 1;
+                if let VenueScannerStatus::Error(err) = scanner.venue_status(v) {
+                    failed_count += 1;
+                    if first_err.is_none() {
+                        first_err = Some(err.clone());
+                    }
+                }
+            }
+            let has_in_scope_entries = scanner
+                .entries()
+                .iter()
+                .any(|e| filter.matches_venue(e.card.event.route.venue));
+            let all_failed_err =
+                if loaded_count > 0 && failed_count == loaded_count && !has_in_scope_entries {
+                    first_err
+                } else {
+                    None
+                };
             let kind = if any_loading {
                 ScannerEmptyKind::Loading
             } else if all_disc {
                 ScannerEmptyKind::AllDisconnected
+            } else if let Some(err) = all_failed_err {
+                ScannerEmptyKind::AllFailed(err)
             } else {
                 ScannerEmptyKind::NoMatches
             };
@@ -1130,10 +1186,10 @@ impl ScannerView {
         kind: ScannerEmptyKind,
         venue_states: &VenueStateTracker,
     ) {
-        if self.last_empty == kind {
+        if self.last_empty.as_ref() == Some(&kind) {
             return;
         }
-        self.last_empty = kind.clone();
+        self.last_empty = Some(kind.clone());
         ui.clear_children(self.empty_slot);
         match kind {
             ScannerEmptyKind::None => {
@@ -1149,17 +1205,35 @@ impl ScannerView {
                         .inset_all(px(0.0))
                         .column()
                         .align_center()
-                        .justify_center()
-                        .gap(px(0.0), ui.theme.spacing.sm),
+                        .justify_center(),
                 );
                 BrandLoader::new(px(32.0)).mount(ui, self.empty_slot);
-                ui.mount_text(
+            }
+            ScannerEmptyKind::AllFailed(err) => {
+                let _ = ui.window.set_layout_style(
                     self.empty_slot,
-                    lang.text("widget.prediction_market.scanner.loading"),
-                    TextRole::Meta,
-                    ui.theme.palette.text_muted,
-                    LayoutStyle::default(),
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_all(px(0.0))
+                        .column()
+                        .align_center()
+                        .justify_center(),
                 );
+                let mut empty =
+                    EmptyState::new(lang.text("widget.prediction_market.scanner.error"))
+                        .icon(Some(IconName::AlertTriangle));
+                if !err.is_empty() {
+                    empty = empty.description(err);
+                }
+                let box_n = empty.mount(ui, self.empty_slot);
+                let a = Rc::clone(&self.actions);
+                let d = self.dispatcher.clone();
+                Button::new(lang.text("common.retry"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Xs)
+                    .mount_with(ui, box_n, move || {
+                        push_action(&a, &d, ViewAction::ScannerRefresh);
+                    });
             }
             ScannerEmptyKind::AllDisconnected => {
                 let _ = ui.window.set_layout_style(

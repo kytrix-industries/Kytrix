@@ -4,15 +4,15 @@ use market_model::prediction::{PredictionEventDetail, PredictionMarket};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    app::Window,
+    app::{LocalLayer, Window},
     controls::{
         button::{Button, ButtonTone},
-        feedback::{Badge, BadgeTone},
+        feedback::{Badge, BadgeTone, BrandLoader},
         forms::SectionCard,
         markdown::MarkdownView,
         navigation::{ScrollArea, ScrollAreaHandle},
     },
-    kit::{context::UiContext, icon::IconName},
+    kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -25,8 +25,16 @@ use widget::services::LanguageState;
 use crate::{
     math::format_local_date_full,
     store::TranslationCache,
-    view::actions::{ActionSink, ViewAction, push_action},
+    view::actions::{ActionSink, ChartSurfaceId, ViewAction, push_action},
 };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RulesOverlayState {
+    Content,
+    Loading,
+    Empty,
+    Error(SmolStr),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RulesSignature {
@@ -41,8 +49,12 @@ struct RulesSignature {
 
 pub struct RulesView {
     root: NodeId,
+    content_host: NodeId,
     scroll: ScrollAreaHandle,
     content_col: NodeId,
+    overlay_slot: NodeId,
+    rendered_overlay: Option<RulesOverlayState>,
+    content_shown: bool,
     actions: ActionSink,
     dispatcher: Dispatcher,
     last_sig: Option<RulesSignature>,
@@ -61,7 +73,13 @@ impl RulesView {
                 .column()
                 .fill()
                 .min_size(px(0.0), px(0.0))
+                .relative()
                 .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        let content_host = ui.mount_box(
+            root,
+            rules_content_host_layout(true),
             VisualStyle::default(),
         );
         let scroll = ScrollArea::new()
@@ -71,7 +89,7 @@ impl RulesView {
                     .fill()
                     .min_size(px(0.0), px(0.0)),
             )
-            .mount(ui, root);
+            .mount(ui, content_host);
         let sp = ui.theme.spacing;
         let content_col = ui.mount_box(
             scroll.viewport(),
@@ -82,10 +100,20 @@ impl RulesView {
                 .gap(px(0.0), sp.sm),
             VisualStyle::default(),
         );
+        let overlay_slot = ui.mount_box(
+            root,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
+        ui.set_local_layer(overlay_slot, LocalLayer::Hud);
         Self {
             root,
+            content_host,
             scroll,
             content_col,
+            overlay_slot,
+            rendered_overlay: None,
+            content_shown: true,
             actions,
             dispatcher,
             last_sig: None,
@@ -103,6 +131,76 @@ impl RulesView {
     pub fn apply_theme(&mut self, window: &mut Window, theme: &Theme) {
         self.scroll.sync_theme(window, theme);
         self.last_sig = None;
+        self.suspend_loading(window);
+    }
+
+    pub fn set_overlay_state(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        state: RulesOverlayState,
+    ) {
+        if self.rendered_overlay.as_ref() == Some(&state) {
+            return;
+        }
+        self.rendered_overlay = Some(state.clone());
+        let show_content = matches!(state, RulesOverlayState::Content);
+        if self.content_shown != show_content {
+            self.content_shown = show_content;
+            let _ = ui
+                .window
+                .set_layout_style(self.content_host, rules_content_host_layout(show_content));
+        }
+        ui.clear_children(self.overlay_slot);
+        match state {
+            RulesOverlayState::Content => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.overlay_slot, LayoutStyle::default().display_none());
+            }
+            RulesOverlayState::Loading => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.overlay_slot, rules_overlay_slot_layout());
+                BrandLoader::new(px(24.0)).mount(ui, self.overlay_slot);
+            }
+            RulesOverlayState::Empty => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.overlay_slot, rules_overlay_slot_layout());
+                EmptyState::new(lang.text("widget.prediction_market.no_rules"))
+                    .icon(Some(IconName::Empty))
+                    .mount(ui, self.overlay_slot);
+            }
+            RulesOverlayState::Error(err) => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.overlay_slot, rules_overlay_slot_layout());
+                let mut empty =
+                    EmptyState::new(lang.text("widget.prediction_market.event_load_failed"))
+                        .icon(Some(IconName::AlertTriangle));
+                if !err.is_empty() {
+                    empty = empty.description(err);
+                }
+                let box_n = empty.mount(ui, self.overlay_slot);
+                let a = Rc::clone(&self.actions);
+                let d = self.dispatcher.clone();
+                Button::new(lang.text("common.retry"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Xs)
+                    .mount_with(ui, box_n, move || {
+                        push_action(&a, &d, ViewAction::ChartRetry(ChartSurfaceId::Main));
+                    });
+            }
+        }
+    }
+
+    pub fn suspend_loading(&mut self, window: &mut Window) {
+        if self.rendered_overlay.take().is_some() {
+            window.clear_children(self.overlay_slot);
+            let _ =
+                window.set_layout_style(self.overlay_slot, LayoutStyle::default().display_none());
+        }
     }
 
     pub fn sync(
@@ -120,8 +218,21 @@ impl RulesView {
                 self.last_sig = None;
                 ui.clear_children(self.content_col);
             }
+            if !matches!(
+                self.rendered_overlay,
+                Some(RulesOverlayState::Loading | RulesOverlayState::Error(_))
+            ) {
+                self.set_overlay_state(ui, lang, RulesOverlayState::Empty);
+            }
             return;
         };
+        if matches!(
+            self.rendered_overlay,
+            Some(RulesOverlayState::Loading | RulesOverlayState::Error(_))
+        ) {
+            return;
+        }
+        self.set_overlay_state(ui, lang, RulesOverlayState::Content);
 
         let locale = lang.current();
         let sig = RulesSignature {
@@ -361,6 +472,24 @@ impl RulesView {
                 push_action(&actions_sink, &disp, ViewAction::OpenExternalUrl);
             });
     }
+}
+
+fn rules_content_host_layout(shown: bool) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .column()
+        .fill()
+        .min_size(px(0.0), px(0.0))
+        .overflow_hidden();
+    if shown { base } else { base.display_none() }
+}
+
+fn rules_overlay_slot_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .absolute()
+        .inset_all(px(0.0))
+        .column()
+        .align_center()
+        .justify_center()
 }
 
 fn mount_meta_row(

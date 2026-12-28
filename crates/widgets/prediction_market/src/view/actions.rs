@@ -326,5 +326,6 @@ pub(crate) enum ViewAction {
     ToggleWhaleSound,
     TradesScrollBy(f32),
     TradesSetScroll(f32),
+    TradesRetry,
     CopyText(SmolStr),
 }

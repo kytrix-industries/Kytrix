@@ -10,10 +10,11 @@ use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
-    app::Window,
+    app::{LocalLayer, Window},
     color::Color,
     controls::{
-        feedback::{Badge, BadgeHandle, BadgeTone},
+        button::{Button, ButtonTone},
+        feedback::{Badge, BadgeHandle, BadgeTone, BrandLoader},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         toggle::{CheckState, Checkbox, CheckboxHandle},
         virtual_list::KeyedSlotPool,
@@ -36,7 +37,7 @@ use crate::{
     quant::{compute_implied_apy, compute_overround, format_apy},
     store::{SeriesStore, TranslationCache, primary_leg_of_market},
     view::{
-        actions::{ActionSink, ViewAction, push_action},
+        actions::{ActionSink, ChartSurfaceId, ViewAction, push_action},
         text_sync::{
             FixedBoxText, MAX_VIRTUAL_POOL_SLOTS, compute_visible_pool_count, effective_row_height,
         },
@@ -46,6 +47,14 @@ use crate::{
 const OUTCOMES_ROW_H_PX: f32 = 30.0;
 const OUTCOMES_HEADER_H_PX: f32 = 24.0;
 const PROB_BAR_OPACITY: f32 = 0.16;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OutcomesOverlayState {
+    None,
+    Loading,
+    Empty,
+    Error(SmolStr),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OutcomeColumns {
@@ -111,7 +120,7 @@ pub struct OutcomesView {
     bars_layer: NodeId,
     rows_layer: NodeId,
     empty_slot: NodeId,
-    empty_visible: bool,
+    rendered_overlay: Option<OutcomesOverlayState>,
     slots: Vec<OutcomeSlot>,
     pool: KeyedSlotPool<u32>,
     scrollbar: OverlayScrollbarHandle,
@@ -229,16 +238,29 @@ impl OutcomesView {
             VisualStyle::default(),
         );
 
-        let prev_size = Rc::new(Cell::new((0.0f32, 0.0f32)));
+        let prev_rect = Rc::new(Cell::new([f32::NAN; 4]));
         let a_lay = Rc::clone(&actions);
         let d_lay = dispatcher.clone();
         ui.window.on_layout_change(list_slot, move |geom, _| {
+            let x = geom.world_rect.origin.x.0;
+            let y = geom.world_rect.origin.y.0;
             let w = geom.world_rect.size.width.0;
             let h = geom.world_rect.size.height.0;
-            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
-                let (pw, ph) = prev_size.get();
-                if (w - pw).abs() > 0.5 || (h - ph).abs() > 0.5 {
-                    prev_size.set((w, h));
+            if x.is_finite()
+                && y.is_finite()
+                && w.is_finite()
+                && h.is_finite()
+                && w > 1.0
+                && h > 1.0
+            {
+                let [px0, py0, pw, ph] = prev_rect.get();
+                if !pw.is_finite()
+                    || (x - px0).abs() > 0.25
+                    || (y - py0).abs() > 0.25
+                    || (w - pw).abs() > 0.25
+                    || (h - ph).abs() > 0.25
+                {
+                    prev_rect.set([x, y, w, h]);
                     push_action(&a_lay, &d_lay, ViewAction::OutcomesListResized);
                 }
             }
@@ -296,17 +318,10 @@ impl OutcomesView {
 
         let empty_slot = ui.mount_box(
             list_slot,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .column()
-                .align_center()
-                .justify_center(),
+            LayoutStyle::default().display_none(),
             VisualStyle::default(),
         );
-        EmptyState::new(lang.text("widget.prediction_market.no_outcomes"))
-            .icon(Some(IconName::Empty))
-            .mount(ui, empty_slot);
+        ui.set_local_layer(empty_slot, LocalLayer::Hud);
 
         let eff_h = effective_row_height(OUTCOMES_ROW_H_PX, ui.window.scale().value());
         let row_h_cell = Rc::new(Cell::new(eff_h));
@@ -327,7 +342,7 @@ impl OutcomesView {
             bars_layer,
             rows_layer,
             empty_slot,
-            empty_visible: true,
+            rendered_overlay: None,
             slots: Vec::new(),
             pool: KeyedSlotPool::with_capacity(0),
             scrollbar,
@@ -657,10 +672,73 @@ impl OutcomesView {
             slot.spread_text.invalidate_style();
             slot.last_focused = None;
         }
+        if let Some(cur_ov) = self.rendered_overlay.take() {
+            self.set_overlay_state(ui, lang, cur_ov);
+        }
+    }
+
+    pub fn set_overlay_state(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        state: OutcomesOverlayState,
+    ) {
+        if self.rendered_overlay.as_ref() == Some(&state) {
+            return;
+        }
+        self.rendered_overlay = Some(state.clone());
         ui.clear_children(self.empty_slot);
-        EmptyState::new(lang.text("widget.prediction_market.no_outcomes"))
-            .icon(Some(IconName::Empty))
-            .mount(ui, self.empty_slot);
+        match state {
+            OutcomesOverlayState::None => {
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+            }
+            OutcomesOverlayState::Loading => {
+                self.clear_row_slots(ui.window);
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, outcomes_overlay_slot_layout());
+                BrandLoader::new(px(24.0)).mount(ui, self.empty_slot);
+            }
+            OutcomesOverlayState::Empty => {
+                self.clear_row_slots(ui.window);
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, outcomes_overlay_slot_layout());
+                EmptyState::new(lang.text("widget.prediction_market.no_outcomes"))
+                    .icon(Some(IconName::Empty))
+                    .mount(ui, self.empty_slot);
+            }
+            OutcomesOverlayState::Error(err) => {
+                self.clear_row_slots(ui.window);
+                let _ = ui
+                    .window
+                    .set_layout_style(self.empty_slot, outcomes_overlay_slot_layout());
+                let mut empty =
+                    EmptyState::new(lang.text("widget.prediction_market.event_load_failed"))
+                        .icon(Some(IconName::AlertTriangle));
+                if !err.is_empty() {
+                    empty = empty.description(err);
+                }
+                let box_n = empty.mount(ui, self.empty_slot);
+                let a = Rc::clone(&self.actions);
+                let d = self.dispatcher.clone();
+                Button::new(lang.text("common.retry"))
+                    .tone(ButtonTone::Default)
+                    .size(ControlSize::Xs)
+                    .mount_with(ui, box_n, move || {
+                        push_action(&a, &d, ViewAction::ChartRetry(ChartSurfaceId::Main));
+                    });
+            }
+        }
+    }
+
+    pub fn suspend_loading(&mut self, window: &mut Window) {
+        if self.rendered_overlay.take().is_some() {
+            window.clear_children(self.empty_slot);
+            let _ = window.set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
+        }
     }
 
     pub fn sync(
@@ -687,9 +765,21 @@ impl OutcomesView {
         }
 
         let Some(detail) = detail else {
-            self.clear_rows(ui.window);
+            self.clear_row_slots(ui.window);
+            if !matches!(
+                self.rendered_overlay,
+                Some(OutcomesOverlayState::Loading | OutcomesOverlayState::Error(_))
+            ) {
+                self.set_overlay_state(ui, lang, OutcomesOverlayState::Empty);
+            }
             return;
         };
+        if matches!(
+            self.rendered_overlay,
+            Some(OutcomesOverlayState::Loading | OutcomesOverlayState::Error(_))
+        ) {
+            return;
+        }
 
         self.rows_scratch.clear();
         let active_group = config.active_group.as_deref();
@@ -813,10 +903,11 @@ impl OutcomesView {
 
         let total_rows = self.rows_scratch.len();
         if total_rows == 0 {
-            self.clear_rows(ui.window);
+            self.set_overlay_state(ui, lang, OutcomesOverlayState::Empty);
+            self.clear_row_slots(ui.window);
             return;
         }
-        self.set_empty_visible(ui.window, false);
+        self.set_overlay_state(ui, lang, OutcomesOverlayState::None);
 
         let eff_h = effective_row_height(OUTCOMES_ROW_H_PX, ui.window.scale().value());
         self.row_h_cell.set(eff_h);
@@ -1021,32 +1112,22 @@ impl OutcomesView {
         }
     }
 
-    fn clear_rows(&mut self, window: &mut Window) {
-        self.set_empty_visible(window, true);
+    fn clear_row_slots(&mut self, window: &mut Window) {
         self.pool.clear();
         for slot in &mut self.slots {
             deactivate_outcome_slot(window, slot);
         }
         self.sync_scrollbar_cached(window, 0.0, 0.0, 0.0);
     }
+}
 
-    fn set_empty_visible(&mut self, window: &mut Window, visible: bool) {
-        if self.empty_visible == visible {
-            return;
-        }
-        self.empty_visible = visible;
-        let lay = if visible {
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .column()
-                .align_center()
-                .justify_center()
-        } else {
-            LayoutStyle::default().display_none()
-        };
-        let _ = window.set_layout_style(self.empty_slot, lay);
-    }
+fn outcomes_overlay_slot_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .absolute()
+        .inset_all(px(0.0))
+        .column()
+        .align_center()
+        .justify_center()
 }
 
 fn deactivate_outcome_slot(window: &mut Window, slot: &mut OutcomeSlot) {
