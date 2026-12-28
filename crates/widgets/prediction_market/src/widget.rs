@@ -51,8 +51,9 @@ use crate::{
     math::format_odds,
     quant::{compute_headline_price, compute_implied_apy, compute_overround},
     scene::{
-        BaseScene, BaseSceneOptions, PredictionSceneScratch, RangeRulerAnchor, RangeRulerEval,
-        SeriesSceneInput, build_base_scene, build_distribution_scene, evaluate_hover,
+        BaseScene, BaseSceneOptions, CurveSampleCtx, PredictionSceneScratch, RangeRulerAnchor,
+        RangeRulerEval, SeriesSceneInput, build_base_scene, build_distribution_scene,
+        evaluate_hover, sample_series_at_ts, snap_hover_timestamp,
     },
     service::{
         PredictionMarketService, PredictionServiceEvent, SeriesSlotKind, TranslationFailureKind,
@@ -970,6 +971,8 @@ impl PredictionMarketBody {
             self.main_chart.series_loading = false;
             if let Some((lo, hi)) = self.series.visible_time_bounds(config.range) {
                 self.main_chart.viewport.set_data_bounds(lo, hi);
+            } else {
+                self.main_chart.viewport.clear();
             }
             return;
         }
@@ -1000,6 +1003,8 @@ impl PredictionMarketBody {
             self.detail_chart.series_loading = false;
             if let Some((lo, hi)) = self.series.detail_time_bounds(config.range) {
                 self.detail_chart.viewport.set_data_bounds(lo, hi);
+            } else {
+                self.detail_chart.viewport.clear();
             }
             return;
         }
@@ -1296,21 +1301,28 @@ impl PredictionMarketBody {
                     slot,
                     event,
                     range,
+                    requested_legs,
                     series,
                 } => {
                     if active_event.as_ref() != Some(&event) {
                         continue;
                     }
                     let touches_main = slot == SeriesSlotKind::Main
+                        || requested_legs
+                            .iter()
+                            .any(|l| self.series.visible_legs().contains(l))
                         || series
                             .iter()
                             .any(|s| self.series.visible_legs().contains(&s.leg));
                     let touches_detail = slot == SeriesSlotKind::Detail
+                        || requested_legs
+                            .iter()
+                            .any(|l| self.series.detail_visible_legs().contains(l))
                         || series
                             .iter()
                             .any(|s| self.series.detail_visible_legs().contains(&s.leg));
 
-                    self.series.ingest_snapshot(range, &series);
+                    self.series.ingest_snapshot(range, &requested_legs, &series);
 
                     if slot == SeriesSlotKind::Main
                         || self
@@ -1339,6 +1351,8 @@ impl PredictionMarketBody {
                         if touches_main {
                             if let Some((lo, hi)) = self.series.visible_time_bounds(range) {
                                 self.main_chart.viewport.set_data_bounds(lo, hi);
+                            } else {
+                                self.main_chart.viewport.clear();
                             }
                             self.dirty.insert(
                                 DirtyFlags::MAIN_BASE_CHART
@@ -1349,6 +1363,8 @@ impl PredictionMarketBody {
                         if touches_detail {
                             if let Some((lo, hi)) = self.series.detail_time_bounds(range) {
                                 self.detail_chart.viewport.set_data_bounds(lo, hi);
+                            } else {
+                                self.detail_chart.viewport.clear();
                             }
                             self.dirty
                                 .insert(DirtyFlags::DETAIL_BASE_CHART | DirtyFlags::DETAIL_LEGEND);
@@ -1910,7 +1926,9 @@ impl PredictionMarketBody {
                     tab.config.curve_style = style;
                     self.dirty.insert(
                         DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::MAIN_HOVER_CHART
                             | DirtyFlags::DETAIL_BASE_CHART
+                            | DirtyFlags::DETAIL_HOVER_CHART
                             | DirtyFlags::POPOVER_SYNC,
                     );
                     ctx.mark_config_dirty();
@@ -1978,6 +1996,7 @@ impl PredictionMarketBody {
                     }
                     self.dirty.insert(
                         DirtyFlags::MAIN_BASE_CHART
+                            | DirtyFlags::MAIN_HOVER_CHART
                             | DirtyFlags::MAIN_LEGEND
                             | DirtyFlags::OUTCOMES
                             | DirtyFlags::SUMMARY
@@ -2141,9 +2160,21 @@ impl PredictionMarketBody {
                     self.chart_state_mut(surface).xaxis_stretch_bounds = None;
                 }
                 ViewAction::ChartRulerStart { surface, x, y } => {
-                    if let Some(anchor) = self.compute_ruler_anchor(surface, x, y, tab.config.range)
+                    let prob_scale = match surface {
+                        ChartSurfaceId::Main => self.vig_scale_factor(&tab.config),
+                        ChartSurfaceId::Detail => 1.0,
+                    };
+                    if let Some(anchor) =
+                        self.compute_ruler_anchor(surface, x, y, tab.config.range, prob_scale)
                     {
-                        let eval = self.compute_ruler_eval(surface, anchor, x, y, tab.config.range);
+                        let eval = self.compute_ruler_eval(
+                            surface,
+                            anchor,
+                            x,
+                            y,
+                            tab.config.range,
+                            prob_scale,
+                        );
                         let st = self.chart_state_mut(surface);
                         st.ruler_anchor = Some(anchor);
                         st.ruler_eval = eval;
@@ -2152,7 +2183,18 @@ impl PredictionMarketBody {
                 }
                 ViewAction::ChartRulerUpdate { surface, x, y } => {
                     if let Some(anchor) = self.chart_state(surface).ruler_anchor {
-                        let eval = self.compute_ruler_eval(surface, anchor, x, y, tab.config.range);
+                        let prob_scale = match surface {
+                            ChartSurfaceId::Main => self.vig_scale_factor(&tab.config),
+                            ChartSurfaceId::Detail => 1.0,
+                        };
+                        let eval = self.compute_ruler_eval(
+                            surface,
+                            anchor,
+                            x,
+                            y,
+                            tab.config.range,
+                            prob_scale,
+                        );
                         self.chart_state_mut(surface).ruler_eval = eval;
                         self.dirty.insert(DirtyFlags::ruler_only(surface));
                     }
@@ -3078,7 +3120,6 @@ impl PredictionMarketBody {
             ChartSurfaceId::Detail => record_detail_base_chart_build(),
         }
 
-        let plot = compute_safe_plot_rect(pw, ph, 6.0, 4.0, 6.0, 4.0);
         let prob_scale = match surface {
             ChartSurfaceId::Main => self.vig_scale_factor(config),
             ChartSurfaceId::Detail => 1.0,
@@ -3089,6 +3130,16 @@ impl PredictionMarketBody {
         }
 
         if surface == ChartSurfaceId::Main && config.chart_mode == ChartMode::Distribution {
+            let (ready_w, ready_h) = self.chart.as_ref().map_or((pw, ph), |c| {
+                c.effective_ready_plot_size(ctx.ui.window, &ctx.ui.theme, true)
+            });
+            let (build_w, build_h) =
+                if ready_w.is_finite() && ready_w > 1.0 && ready_h.is_finite() && ready_h > 1.0 {
+                    (ready_w, ready_h)
+                } else {
+                    (pw, ph)
+                };
+            let plot = compute_safe_plot_rect(build_w, build_h, 6.0, 4.0, 6.0, 4.0);
             let mut dist_scene = build_distribution_scene(
                 self.cached_dist.as_ref(),
                 plot,
@@ -3100,6 +3151,11 @@ impl PredictionMarketBody {
             } else {
                 ChartOverlayState::None
             };
+            let (sync_w, sync_h) = if dist_scene.is_empty {
+                (pw, ph)
+            } else {
+                (build_w, build_h)
+            };
             if let Some(chart) = &mut self.chart {
                 chart.set_overlay_state(&mut ctx.ui, &ctx.host.language, ov);
                 chart.sync_distribution_base(
@@ -3108,13 +3164,24 @@ impl PredictionMarketBody {
                     &ctx.host.language,
                     &mut dist_scene,
                     self.cached_dist.as_ref(),
-                    pw,
-                    ph,
+                    sync_w,
+                    sync_h,
                 );
             }
             self.main_chart.cached_base_scene = None;
             return;
         }
+
+        let (ready_w, ready_h) = self.chart_surface_mut(surface).map_or((pw, ph), |c| {
+            c.effective_ready_plot_size(ctx.ui.window, &ctx.ui.theme, false)
+        });
+        let (build_w, build_h) =
+            if ready_w.is_finite() && ready_w > 1.0 && ready_h.is_finite() && ready_h > 1.0 {
+                (ready_w, ready_h)
+            } else {
+                (pw, ph)
+            };
+        let plot = compute_safe_plot_rect(build_w, build_h, 6.0, 4.0, 6.0, 4.0);
 
         let show_candles = config.show_candles && self.surface_has_candles(surface, config);
         let legs: Vec<PredictionLegRef> = self.legs_for_surface(surface).to_vec();
@@ -3187,14 +3254,19 @@ impl PredictionMarketBody {
             ChartOverlayState::Empty(ctx.text("widget.prediction_market.no_series_data"))
         };
         let show_back_latest = !scene.is_empty && !viewport.is_following_latest;
+        let (sync_w, sync_h) = if scene.is_empty {
+            (pw, ph)
+        } else {
+            (build_w, build_h)
+        };
         if let Some(chart) = self.chart_surface_mut(surface) {
             chart.set_overlay_state(&mut ctx.ui, &ctx.host.language, ov);
             chart.sync_trend_base(
                 ctx.ui.window,
                 &ctx.ui.theme,
                 &mut scene,
-                pw,
-                ph,
+                sync_w,
+                sync_h,
                 show_back_latest,
             );
         }
@@ -3308,41 +3380,22 @@ impl PredictionMarketBody {
     ) -> Option<i64> {
         let st = self.chart_state(surface);
         let base = st.cached_base_scene.as_ref()?;
-        if base.is_empty || !(base.plot.width.is_finite() && base.plot.width > 0.0) {
+        if base.is_empty {
             return None;
         }
-        let cx = clamp_f32(cursor_x, base.plot.x, base.plot.x + base.plot.width);
-        let target_ts = base.viewport.x_to_ts(cx, base.plot)?.round() as i64;
-        let mut best_ts = target_ts;
-        let mut best_dist = i64::MAX;
-        for leg in self.legs_for_surface(surface) {
-            if st.hidden_legs.contains(leg) {
-                continue;
-            }
-            if let Some(buf) = self.series.get(leg, range)
-                && !buf.timestamps_ms.is_empty()
-            {
-                let ts_slice = &buf.timestamps_ms;
-                let pos = ts_slice.partition_point(|&t| t < target_ts);
-                let idx = if pos == 0 {
-                    0
-                } else if pos >= ts_slice.len() {
-                    ts_slice.len() - 1
-                } else if target_ts.abs_diff(ts_slice[pos - 1]) <= ts_slice[pos].abs_diff(target_ts)
-                {
-                    pos - 1
-                } else {
-                    pos
-                };
-                let cand = ts_slice[idx];
-                let d = cand.abs_diff(target_ts) as i64;
-                if d < best_dist {
-                    best_dist = d;
-                    best_ts = cand;
-                }
-            }
-        }
-        Some(best_ts)
+        snap_hover_timestamp(
+            self.legs_for_surface(surface)
+                .iter()
+                .filter(|leg| !st.hidden_legs.contains(*leg))
+                .filter_map(|leg| self.series.get(leg, range))
+                .map(|buf| {
+                    let n = buf.timestamps_ms.len().min(buf.probs.len());
+                    &buf.timestamps_ms[..n]
+                }),
+            &base.viewport,
+            base.plot,
+            cursor_x,
+        )
     }
 
     fn compute_ruler_anchor(
@@ -3351,6 +3404,7 @@ impl PredictionMarketBody {
         x: f32,
         y: f32,
         range: PredictionRange,
+        prob_scale: f64,
     ) -> Option<RangeRulerAnchor> {
         let base = self.chart_state(surface).cached_base_scene.as_ref()?;
         if base.is_empty {
@@ -3362,7 +3416,7 @@ impl PredictionMarketBody {
             base.plot.x,
             base.plot.x + base.plot.width,
         );
-        let (prob, sy) = self.primary_prob_at_ts(surface, ts_ms, range, y, base);
+        let (prob, sy) = self.primary_prob_at_ts(surface, ts_ms, range, prob_scale, y, base);
         Some(RangeRulerAnchor {
             ts_ms,
             prob,
@@ -3378,6 +3432,7 @@ impl PredictionMarketBody {
         x: f32,
         y: f32,
         range: PredictionRange,
+        prob_scale: f64,
     ) -> Option<RangeRulerEval> {
         let base = self.chart_state(surface).cached_base_scene.as_ref()?;
         if base.is_empty {
@@ -3389,7 +3444,8 @@ impl PredictionMarketBody {
             base.plot.x,
             base.plot.x + base.plot.width,
         );
-        let (end_prob, end_y) = self.primary_prob_at_ts(surface, end_ts, range, y, base);
+        let (end_prob, end_y) =
+            self.primary_prob_at_ts(surface, end_ts, range, prob_scale, y, base);
         let delta_pp = (end_prob - anchor.prob) * 100.0;
         let duration_ms = end_ts.saturating_sub(anchor.ts_ms);
         let days = (duration_ms.abs() as f64) / 86_400_000.0;
@@ -3419,22 +3475,31 @@ impl PredictionMarketBody {
         surface: ChartSurfaceId,
         ts_ms: i64,
         range: PredictionRange,
+        prob_scale: f64,
         fallback_y: f32,
         base: &BaseScene,
     ) -> (f64, f32) {
         let hidden = &self.chart_state(surface).hidden_legs;
+        let sample_ctx = CurveSampleCtx {
+            viewport: &base.viewport,
+            plot: base.plot,
+            y_transform: &base.y_transform,
+            curve_style: base.curve_style,
+        };
         for leg in self.legs_for_surface(surface) {
             if hidden.contains(leg) {
                 continue;
             }
             if let Some(buf) = self.series.get(leg, range)
-                && !buf.timestamps_ms.is_empty()
+                && let Some(sample) = sample_series_at_ts(
+                    &buf.timestamps_ms,
+                    &buf.probs,
+                    prob_scale,
+                    ts_ms,
+                    sample_ctx,
+                )
             {
-                let pos = buf.timestamps_ms.partition_point(|&t| t < ts_ms);
-                let idx = pos.min(buf.probs.len().saturating_sub(1));
-                let p = clamp_f64(f64::from(buf.probs[idx]), 0.0, 1.0);
-                let py = base.y_transform.prob_to_y(p, base.plot);
-                return (p, py);
+                return (sample.prob, sample.point_y);
             }
         }
         let cy = clamp_f32(fallback_y, base.plot.y, base.plot.y + base.plot.height);

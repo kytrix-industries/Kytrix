@@ -490,6 +490,17 @@ impl SeriesBuffer {
         Some((lo, hi))
     }
 
+    pub fn clear(&mut self) {
+        self.timestamps_ms.clear();
+        self.probs.clear();
+        self.candles.clear();
+        self.candles_f32.clear();
+        self.min_prob = f32::INFINITY;
+        self.max_prob = f32::NEG_INFINITY;
+        self.has_prob_bounds = false;
+        self.version = self.version.wrapping_add(1);
+    }
+
     pub fn replace_from_series(&mut self, series: &PredictionSeries) {
         self.timestamps_ms.clear();
         self.probs.clear();
@@ -925,12 +936,21 @@ impl SeriesStore {
     pub fn ingest_snapshot(
         &mut self,
         range: PredictionRange,
+        requested_legs: &[PredictionLegRef],
         series_list: &[PredictionSeries],
     ) -> bool {
         let mut changed = false;
         for series in series_list {
             let buf = self.buffers.entry((series.leg.clone(), range)).or_default();
             buf.replace_from_series(series);
+            changed = true;
+        }
+        for leg in requested_legs {
+            if series_list.iter().any(|s| &s.leg == leg) {
+                continue;
+            }
+            let buf = self.buffers.entry((leg.clone(), range)).or_default();
+            buf.clear();
             changed = true;
         }
         if changed {

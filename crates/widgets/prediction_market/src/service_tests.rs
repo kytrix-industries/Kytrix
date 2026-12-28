@@ -445,11 +445,14 @@ fn series_and_trades_streams_resync_on_gap_and_support_collapsed_keep_alive() {
             .iter()
             .any(|e| matches!(e, PredictionServiceEvent::SeriesGapDetected { .. }))
     );
-    assert!(
-        resynced
-            .iter()
-            .any(|e| matches!(e, PredictionServiceEvent::SeriesLoaded { .. }))
-    );
+    assert!(resynced.iter().any(|e| matches!(
+        e,
+        PredictionServiceEvent::SeriesLoaded {
+            slot: SeriesSlotKind::Main,
+            requested_legs,
+            ..
+        } if requested_legs == std::slice::from_ref(&leg)
+    )));
     assert!(
         resynced
             .iter()
@@ -486,8 +489,9 @@ fn series_and_trades_streams_resync_on_gap_and_support_collapsed_keep_alive() {
         e,
         PredictionServiceEvent::SeriesLoaded {
             slot: SeriesSlotKind::Main,
+            requested_legs,
             ..
-        }
+        } if requested_legs == std::slice::from_ref(&leg)
     )));
     assert!(!rpc_events.iter().any(|e| matches!(
         e,
@@ -500,7 +504,7 @@ fn series_and_trades_streams_resync_on_gap_and_support_collapsed_keep_alive() {
     svc.fetch_detail_series(
         Arc::clone(&source),
         ev.clone(),
-        vec![leg_no],
+        vec![leg_no.clone()],
         PredictionRange::Day1,
     );
     let detail_events = drain_wait(&rt, &mut svc, 1);
@@ -508,8 +512,9 @@ fn series_and_trades_streams_resync_on_gap_and_support_collapsed_keep_alive() {
         e,
         PredictionServiceEvent::SeriesLoaded {
             slot: SeriesSlotKind::Detail,
+            requested_legs,
             ..
-        }
+        } if requested_legs == std::slice::from_ref(&leg_no)
     )));
 
     svc.sync_trades_subscription(source, ev, vec![leg.clone()], leg, false);

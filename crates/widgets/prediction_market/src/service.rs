@@ -89,6 +89,7 @@ pub enum PredictionServiceEvent {
         slot: SeriesSlotKind,
         event: PredictionEventRef,
         range: PredictionRange,
+        requested_legs: Vec<PredictionLegRef>,
         series: Vec<PredictionSeries>,
     },
     SeriesFailed {
@@ -310,11 +311,13 @@ impl PredictionMarketService {
     ) {
         self.rpcs
             .call(RpcSlot::Series(range), move |_cancel| async move {
+                let requested_legs = legs.clone();
                 match source.prediction_series(event.clone(), legs, range).await {
                     Ok(series) => PredictionServiceEvent::SeriesLoaded {
                         slot: SeriesSlotKind::Main,
                         event,
                         range,
+                        requested_legs,
                         series,
                     },
                     Err(error) => PredictionServiceEvent::SeriesFailed {
@@ -339,11 +342,13 @@ impl PredictionMarketService {
         }
         self.rpcs
             .call(RpcSlot::DetailSeries(range), move |_cancel| async move {
+                let requested_legs = legs.clone();
                 match source.prediction_series(event.clone(), legs, range).await {
                     Ok(series) => PredictionServiceEvent::SeriesLoaded {
                         slot: SeriesSlotKind::Detail,
                         event,
                         range,
+                        requested_legs,
                         series,
                     },
                     Err(error) => PredictionServiceEvent::SeriesFailed {
@@ -437,6 +442,7 @@ impl PredictionMarketService {
                                                     slot: SeriesSlotKind::Main,
                                                     event: event.clone(),
                                                     range: active_range,
+                                                    requested_legs: legs.clone(),
                                                     series,
                                                 })
                                                 .await;

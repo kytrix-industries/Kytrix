@@ -17,10 +17,14 @@ use ui::{
     },
     event::{KeyCode, Modifiers, PointerButton},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        surface::{EmptyState, Separator},
+    },
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId, ScrollAxes},
@@ -38,7 +42,6 @@ use crate::{
     },
 };
 
-const LEGEND_BAR_H_PX: f32 = 24.0;
 const RIGHT_AXIS_W_PX: f32 = 54.0;
 const LEFT_AXIS_W_PX: f32 = 46.0;
 const X_AXIS_H_PX: f32 = 22.0;
@@ -115,7 +118,9 @@ struct ChartHoverCardState {
 pub struct ChartSurface {
     surface_id: ChartSurfaceId,
     root: NodeId,
+    legend_bar: NodeId,
     legend_scroll: NodeId,
+    legend_divider: Option<NodeId>,
     legend_chips: Vec<LegendChipSlot>,
     left_axis_col: NodeId,
     left_axis_visible: bool,
@@ -149,6 +154,12 @@ pub struct ChartSurface {
     dist_kpi_visible: bool,
     overlay_slot: NodeId,
     overlay_state: ChartOverlayState,
+    chrome_hidden_for_overlay: bool,
+    overlay_active_flag: Rc<Cell<bool>>,
+    plot_drag_mode: Rc<Cell<u8>>,
+    xaxis_dragging: Rc<Cell<bool>>,
+    right_axis_divider: NodeId,
+    right_axis_col: NodeId,
     right_y_ticks: [FixedBoxText; MAX_Y_TICKS],
     right_y_shown: [bool; MAX_Y_TICKS],
     right_y_last_y: [f32; MAX_Y_TICKS],
@@ -156,6 +167,8 @@ pub struct ChartSurface {
     hover_y_pill: NodeId,
     hover_y_text: FixedBoxText,
     hover_y_shown: bool,
+    x_axis_divider: NodeId,
+    x_bar: NodeId,
     x_axis_row: NodeId,
     x_ticks: [FixedBoxText; MAX_X_TICKS],
     x_tick_shown: [bool; MAX_X_TICKS],
@@ -183,7 +196,6 @@ impl ChartSurface {
     ) -> Self {
         let theme = ui.theme.clone();
         let p = theme.palette;
-        let sp = theme.spacing;
 
         let root = ui.mount_box(
             parent,
@@ -195,20 +207,21 @@ impl ChartSurface {
             VisualStyle::default(),
         );
 
-        let legend_scroll = ui.mount_box(
+        let legend_bar = ui.mount_box(
             root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(LEGEND_BAR_H_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                .align_center()
-                .gap(sp.xs, px(0.0))
-                .overflow_scroll(),
+            legend_bar_layout(surface_id, &theme),
+            VisualStyle::default(),
+        );
+        let legend_scroll = ui.mount_box(
+            legend_bar,
+            legend_scroll_layout(surface_id, &theme),
             VisualStyle::default(),
         );
         ui.enable_scroll(legend_scroll, ScrollAxes::Horizontal);
+        let legend_divider = match surface_id {
+            ChartSurfaceId::Detail => Some(Separator::horizontal().mount(ui, legend_bar)),
+            ChartSurfaceId::Main => None,
+        };
 
         let mut legend_chips = Vec::with_capacity(MAX_VISIBLE_SERIES);
         let chip_lbl_ts = legend_label_ts(&theme, p.text_secondary);
@@ -564,27 +577,16 @@ impl ChartSurface {
             VisualStyle::default(),
         );
         ui.set_local_layer(overlay_slot, LocalLayer::Hud);
+        ui.set_cursor(overlay_slot, Cursor::Default);
 
-        ui.mount_box(
+        let right_axis_divider = ui.mount_box(
             plot_row,
-            LayoutStyle::default()
-                .width(px(1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
+            right_axis_divider_layout(),
             VisualStyle::default().with_background(p.divider),
         );
 
-        let right_axis_col = ui.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .column()
-                .width(px(RIGHT_AXIS_W_PX))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let right_axis_col =
+            ui.mount_box(plot_row, right_axis_col_layout(), VisualStyle::default());
         let right_y_ts = axis_tick_ts(&theme, p.text_secondary, TextAlign::Start);
         let right_y_ticks = std::array::from_fn(|_| {
             let n = ui.mount_text_styled(
@@ -666,25 +668,13 @@ impl ChartSurface {
         );
         ui.window.set_pointer_transparent(hy_txt_n, true);
 
-        ui.mount_box(
+        let x_axis_divider = ui.mount_box(
             root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
+            x_axis_divider_layout(),
             VisualStyle::default().with_background(p.divider),
         );
 
-        let x_bar = ui.mount_box(
-            root,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(X_AXIS_H_PX))
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let x_bar = ui.mount_box(root, x_bar_layout(), VisualStyle::default());
         let x_axis_row = ui.mount_box(
             x_bar,
             LayoutStyle::default()
@@ -753,20 +743,35 @@ impl ChartSurface {
 
         let hover_card = mount_chart_hover_card(ui);
         let ruler_mode_flag = Rc::new(Cell::new(false));
+        let overlay_active_flag = Rc::new(Cell::new(false));
+        let plot_drag_mode = Rc::new(Cell::new(0u8));
+        let xaxis_dragging = Rc::new(Cell::new(false));
         wire_plot_events(
             ui,
             plot_host,
             surface_id,
             Rc::clone(&ruler_mode_flag),
+            Rc::clone(&overlay_active_flag),
+            Rc::clone(&plot_drag_mode),
             &actions,
             &dispatcher,
         );
-        wire_xaxis_events(ui, x_axis_row, surface_id, &actions, &dispatcher);
+        wire_xaxis_events(
+            ui,
+            x_axis_row,
+            surface_id,
+            Rc::clone(&overlay_active_flag),
+            Rc::clone(&xaxis_dragging),
+            &actions,
+            &dispatcher,
+        );
 
         Self {
             surface_id,
             root,
+            legend_bar,
             legend_scroll,
+            legend_divider,
             legend_chips,
             left_axis_col,
             left_axis_visible: false,
@@ -800,6 +805,12 @@ impl ChartSurface {
             dist_kpi_visible: false,
             overlay_slot,
             overlay_state: ChartOverlayState::None,
+            chrome_hidden_for_overlay: false,
+            overlay_active_flag,
+            plot_drag_mode,
+            xaxis_dragging,
+            right_axis_divider,
+            right_axis_col,
             right_y_ticks,
             right_y_shown: [false; MAX_Y_TICKS],
             right_y_last_y: [f32::NAN; MAX_Y_TICKS],
@@ -807,6 +818,8 @@ impl ChartSurface {
             hover_y_pill,
             hover_y_text: FixedBoxText::new(hy_txt_n, SmolStr::new_static(""), &hy_ts),
             hover_y_shown: false,
+            x_axis_divider,
+            x_bar,
             x_axis_row,
             x_ticks,
             x_tick_shown: [false; MAX_X_TICKS],
@@ -868,6 +881,22 @@ impl ChartSurface {
         self.legend_scroll
     }
 
+    pub const fn legend_bar_node(&self) -> NodeId {
+        self.legend_bar
+    }
+
+    pub const fn right_axis_col(&self) -> NodeId {
+        self.right_axis_col
+    }
+
+    pub const fn x_bar_node(&self) -> NodeId {
+        self.x_bar
+    }
+
+    pub const fn hover_y_pill(&self) -> NodeId {
+        self.hover_y_pill
+    }
+
     pub fn legend_chip_nodes(&self) -> Vec<NodeId> {
         self.legend_chips
             .iter()
@@ -899,6 +928,22 @@ impl ChartSurface {
             })
     }
 
+    pub fn effective_ready_plot_size(
+        &self,
+        window: &Window,
+        theme: &Theme,
+        has_left_axis: bool,
+    ) -> (f32, f32) {
+        let (pw, ph) = self.plot_size(window);
+        if !self.chrome_hidden_for_overlay {
+            return (pw, ph);
+        }
+        let left_w = if has_left_axis { LEFT_AXIS_W_PX } else { 0.0 };
+        let sub_w = RIGHT_AXIS_W_PX + 1.0 + left_w;
+        let sub_h = legend_bar_total_h(self.surface_id, theme) + 1.0 + X_AXIS_H_PX;
+        ((pw - sub_w).max(0.0), (ph - sub_h).max(0.0))
+    }
+
     pub fn rect_changed(&self, window: &Window) -> bool {
         let (pw, ph) = self.plot_size(window);
         (pw - self.last_plot_w).abs() > 0.5 || (ph - self.last_plot_h).abs() > 0.5
@@ -914,6 +959,65 @@ impl ChartSurface {
             return;
         }
         self.overlay_state = state.clone();
+        let overlay_active = !matches!(state, ChartOverlayState::None);
+        if self.chrome_hidden_for_overlay != overlay_active {
+            self.chrome_hidden_for_overlay = overlay_active;
+            self.overlay_active_flag.set(overlay_active);
+            if overlay_active {
+                let none = LayoutStyle::default().display_none();
+                let _ = ui.window.set_layout_style(self.legend_bar, none.clone());
+                let _ = ui
+                    .window
+                    .set_layout_style(self.right_axis_divider, none.clone());
+                let _ = ui
+                    .window
+                    .set_layout_style(self.right_axis_col, none.clone());
+                let _ = ui
+                    .window
+                    .set_layout_style(self.x_axis_divider, none.clone());
+                let _ = ui.window.set_layout_style(self.x_bar, none);
+                self.set_left_axis_visible(ui.window, false);
+                let theme = ui.theme.clone();
+                self.clear_hover(ui.window, &theme);
+                self.clear_ruler(ui.window);
+                self.sync_book_projection_line(ui.window, None);
+                self.set_back_latest_visible(ui.window, false);
+                self.set_dist_kpi_visible(ui.window, false);
+                self.plot_drag_mode.set(0);
+                self.xaxis_dragging.set(false);
+                ui.window.release_pointer(self.plot_host);
+                ui.window.release_pointer(self.x_axis_row);
+                let _ = ui.window.merge_inherited_patch(
+                    self.plot_host,
+                    InheritedPatch {
+                        cursor: InheritValue::Value(Cursor::Default),
+                        ..Default::default()
+                    },
+                );
+            } else {
+                let theme = ui.theme.clone();
+                let _ = ui
+                    .window
+                    .set_layout_style(self.legend_bar, legend_bar_layout(self.surface_id, &theme));
+                let _ = ui
+                    .window
+                    .set_layout_style(self.right_axis_divider, right_axis_divider_layout());
+                let _ = ui
+                    .window
+                    .set_layout_style(self.right_axis_col, right_axis_col_layout());
+                let _ = ui
+                    .window
+                    .set_layout_style(self.x_axis_divider, x_axis_divider_layout());
+                let _ = ui.window.set_layout_style(self.x_bar, x_bar_layout());
+                let _ = ui.window.merge_inherited_patch(
+                    self.plot_host,
+                    InheritedPatch {
+                        cursor: InheritValue::Value(Cursor::Crosshair),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
         ui.clear_children(self.overlay_slot);
         match state {
             ChartOverlayState::None => {
@@ -983,6 +1087,10 @@ impl ChartSurface {
 
     pub fn sync_legend(&mut self, window: &mut Window, theme: &Theme, chips: &[LegendChipInfo]) {
         let p = theme.palette;
+        let chip_h = match self.surface_id {
+            ChartSurfaceId::Detail => ControlSize::Xs.height(),
+            ChartSurfaceId::Main => px(20.0),
+        };
         let used = chips.len().min(self.legend_chips.len());
         for i in 0..used {
             let info = &chips[i];
@@ -993,7 +1101,7 @@ impl ChartSurface {
                     slot.root,
                     LayoutStyle::default()
                         .row()
-                        .height(px(20.0))
+                        .height(chip_h)
                         .padding(LogicalEdges::xy(px(6.0), px(0.0)))
                         .align_center()
                         .gap(px(4.0), px(0.0))
@@ -1299,8 +1407,13 @@ impl ChartSurface {
         canvas_w: f32,
         canvas_h: f32,
     ) {
-        let mut hover_discs = ChartContent::new();
-        if !eval.series_values.is_empty() {
+        if eval.series_values.is_empty() {
+            if self.hover_chart_non_empty {
+                self.hover_chart_non_empty = false;
+                window.set_chart(self.hover_chart_node, ChartContent::default());
+            }
+        } else {
+            let mut hover_discs = ChartContent::new();
             let discs: Vec<DiscInstance> = eval
                 .series_values
                 .iter()
@@ -1313,9 +1426,9 @@ impl ChartSurface {
                 })
                 .collect();
             hover_discs.push_discs(discs);
+            self.hover_chart_non_empty = true;
+            window.set_chart(self.hover_chart_node, hover_discs);
         }
-        self.hover_chart_non_empty = !eval.series_values.is_empty();
-        window.set_chart(self.hover_chart_node, hover_discs);
 
         let dpr = window.scale().value().max(1.0);
         let vx = snap_px(eval.snapped_x, dpr);
@@ -1354,24 +1467,25 @@ impl ChartSurface {
             window.set_motion_scalar(self.future_dim_mask, PropertyKind::Opacity, 0.0);
         }
 
-        let (pill_y_pos, pill_y_lbl) = match eval.series_values.first() {
-            Some(s) => (s.point_y, s.formatted_value.clone()),
-            None => (eval.cursor_y, eval.y_pill_label.clone()),
-        };
-        let hy = snap_clamped(
-            pill_y_pos - PILL_H_PX * 0.5,
-            (canvas_h - PILL_H_PX).max(0.0),
-            dpr,
-        );
-        self.hover_y_text.sync_styled(
-            window,
-            pill_y_lbl,
-            axis_tick_ts(theme, theme.palette.text_primary, TextAlign::Start),
-        );
-        window.set_motion_scalar(self.hover_y_pill, PropertyKind::TranslateY, hy);
-        if !self.hover_y_shown {
-            self.hover_y_shown = true;
-            window.set_motion_scalar(self.hover_y_pill, PropertyKind::Opacity, 1.0);
+        if let Some(first) = eval.series_values.first() {
+            let hy = snap_clamped(
+                first.point_y - PILL_H_PX * 0.5,
+                (canvas_h - PILL_H_PX).max(0.0),
+                dpr,
+            );
+            self.hover_y_text.sync_styled(
+                window,
+                first.formatted_value.clone(),
+                axis_tick_ts(theme, theme.palette.text_primary, TextAlign::Start),
+            );
+            window.set_motion_scalar(self.hover_y_pill, PropertyKind::TranslateY, hy);
+            if !self.hover_y_shown {
+                self.hover_y_shown = true;
+                window.set_motion_scalar(self.hover_y_pill, PropertyKind::Opacity, 1.0);
+            }
+        } else if self.hover_y_shown {
+            self.hover_y_shown = false;
+            window.set_motion_scalar(self.hover_y_pill, PropertyKind::Opacity, 0.0);
         }
 
         let hx = snap_clamped(
@@ -1416,14 +1530,16 @@ impl ChartSurface {
         self.last_hover_cursor_px = Some((cx, cy));
         window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
 
-        let plot_screen = window.node_screen_rect(self.plot_host);
-        let target_pt = LogicalPoint::new(
-            px(plot_screen.origin.x.0 + cx),
-            px(plot_screen.origin.y.0 + cy),
-        );
-        self.hover_card
-            .handle
-            .show_at_point(window, target_pt, None, theme);
+        if self.hover_card.handle.is_visible() {
+            let plot_screen = window.node_screen_rect(self.plot_host);
+            let target_pt = LogicalPoint::new(
+                px(plot_screen.origin.x.0 + cx),
+                px(plot_screen.origin.y.0 + cy),
+            );
+            self.hover_card
+                .handle
+                .show_at_point(window, target_pt, None, theme);
+        }
     }
 
     pub fn sync_ruler_overlay(
@@ -1647,6 +1763,16 @@ impl ChartSurface {
             self.book_proj_line,
             VisualStyle::default().with_background(p.accent.with_opacity(0.75)),
         );
+        let div_vis = VisualStyle::default().with_background(p.divider);
+        let _ = ui
+            .window
+            .set_visual_style(self.right_axis_divider, div_vis.clone());
+        let _ = ui
+            .window
+            .set_visual_style(self.x_axis_divider, div_vis.clone());
+        if let Some(sep) = self.legend_divider {
+            let _ = ui.window.set_visual_style(sep, div_vis);
+        }
         self.last_ruler_up = None;
         self.hover_y_text.invalidate_style();
         self.hover_x_text.invalidate_style();
@@ -1673,6 +1799,10 @@ impl ChartSurface {
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
+        self.plot_drag_mode.set(0);
+        self.xaxis_dragging.set(false);
+        window.release_pointer(self.plot_host);
+        window.release_pointer(self.x_axis_row);
         self.hover_card.handle.unmount(window);
     }
 
@@ -1686,6 +1816,10 @@ impl ChartSurface {
         cursor_x: f32,
         cursor_y: f32,
     ) {
+        if eval.series_values.is_empty() {
+            self.hover_card.handle.hide(window, theme);
+            return;
+        }
         self.hover_card.time_text.sync_styled(
             window,
             eval.x_pill_label.clone(),
@@ -1877,11 +2011,79 @@ impl ChartSurface {
     }
 }
 
+fn legend_bar_total_h(surface_id: ChartSurfaceId, theme: &Theme) -> f32 {
+    match surface_id {
+        ChartSurfaceId::Detail => theme.chrome.pane_toolbar.0 + 1.0,
+        ChartSurfaceId::Main => theme.chrome.compact_row_height.0,
+    }
+}
+
+fn legend_bar_layout(surface_id: ChartSurfaceId, theme: &Theme) -> LayoutStyle {
+    LayoutStyle::default()
+        .column()
+        .width_percent(1.0)
+        .height(px(legend_bar_total_h(surface_id, theme)))
+        .flex_shrink(0.0)
+        .overflow_hidden()
+}
+
+fn legend_scroll_layout(surface_id: ChartSurfaceId, theme: &Theme) -> LayoutStyle {
+    let h = match surface_id {
+        ChartSurfaceId::Detail => theme.chrome.pane_toolbar,
+        ChartSurfaceId::Main => theme.chrome.compact_row_height,
+    };
+    let sp = theme.spacing;
+    LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(h)
+        .flex_shrink(0.0)
+        .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+        .align_center()
+        .gap(sp.xs, px(0.0))
+        .overflow_scroll()
+}
+
+fn right_axis_divider_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .width(px(1.0))
+        .height_percent(1.0)
+        .flex_shrink(0.0)
+}
+
+fn right_axis_col_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .column()
+        .width(px(RIGHT_AXIS_W_PX))
+        .height_percent(1.0)
+        .flex_shrink(0.0)
+        .relative()
+        .overflow_hidden()
+}
+
+fn x_axis_divider_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .width_percent(1.0)
+        .height(px(1.0))
+        .flex_shrink(0.0)
+}
+
+fn x_bar_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .width_percent(1.0)
+        .height(px(X_AXIS_H_PX))
+        .flex_shrink(0.0)
+        .overflow_hidden()
+}
+
 fn wire_plot_events(
     ui: &mut UiContext<'_>,
     plot_host: NodeId,
     surface_id: ChartSurfaceId,
     ruler_mode: Rc<Cell<bool>>,
+    overlay_active: Rc<Cell<bool>>,
+    drag_mode: Rc<Cell<u8>>,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) {
@@ -1891,7 +2093,6 @@ fn wire_plot_events(
         push_action(&a_lay, &d_lay, ViewAction::PlotResized(surface_id));
     });
 
-    let drag_mode: Rc<Cell<u8>> = Rc::new(Cell::new(0));
     let last_x = Rc::new(Cell::new(0.0f32));
     let last_down_s = Rc::new(Cell::new(-10.0f64));
     let last_down_pos = Rc::new(Cell::new((0.0f32, 0.0f32)));
@@ -1900,6 +2101,10 @@ fn wire_plot_events(
     let d = dispatcher.clone();
     ui.window
         .on_event(plot_host, EventPhase::Target, move |ev, win| {
+            if overlay_active.get() {
+                drag_mode.set(0);
+                return Propagation::Continue;
+            }
             let rect = win.node_screen_rect(plot_host);
             match ev.event {
                 RoutedEvent::Scroll {
@@ -2066,10 +2271,11 @@ fn wire_xaxis_events(
     ui: &mut UiContext<'_>,
     x_axis_row: NodeId,
     surface_id: ChartSurfaceId,
+    overlay_active: Rc<Cell<bool>>,
+    dragging: Rc<Cell<bool>>,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) {
-    let dragging = Rc::new(Cell::new(false));
     let start_x = Rc::new(Cell::new(0.0f32));
     let anchor_norm = Rc::new(Cell::new(0.5f64));
     let last_down_s = Rc::new(Cell::new(-10.0f64));
@@ -2078,6 +2284,10 @@ fn wire_xaxis_events(
 
     ui.window
         .on_event(x_axis_row, EventPhase::Target, move |ev, win| {
+            if overlay_active.get() {
+                dragging.set(false);
+                return Propagation::Continue;
+            }
             let rect = win.node_screen_rect(x_axis_row);
             match ev.event {
                 RoutedEvent::PointerDown {

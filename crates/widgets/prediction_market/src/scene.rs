@@ -30,6 +30,223 @@ pub const END_PILL_MIN_GAP_PX: f32 = 2.0;
 pub const MIDLINE_PROB: f64 = 0.5;
 pub const VOLUME_BAND_HEIGHT_FRAC: f32 = 0.18;
 pub const MIN_X_TICK_SPACING_PX: f32 = 96.0;
+pub const RIGHT_EDGE_SAMPLE_TOL_PX: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurveSample {
+    pub prob: f64,
+    pub point_y: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CurveSampleCtx<'a> {
+    pub viewport: &'a ChartViewport,
+    pub plot: PlotRect,
+    pub y_transform: &'a YScaleTransform,
+    pub curve_style: CurveStyle,
+}
+
+#[inline(always)]
+fn sanitize_prob_scale(prob_scale: f64) -> f64 {
+    if prob_scale.is_finite() && prob_scale > 0.0 {
+        prob_scale
+    } else {
+        1.0
+    }
+}
+
+#[inline(always)]
+fn sanitize_scaled_prob(raw_p: f32, prob_scale: f64) -> Option<f64> {
+    let p = f64::from(raw_p);
+    p.is_finite()
+        .then(|| clamp_f64(p * sanitize_prob_scale(prob_scale), 0.0, 1.0))
+}
+
+#[inline]
+fn visible_index_range(
+    timestamps_ms: &[i64],
+    len: usize,
+    x_min_i: i64,
+    x_max_i: i64,
+) -> Option<(usize, usize)> {
+    if len == 0 || x_min_i > x_max_i {
+        return None;
+    }
+    let slice = &timestamps_ms[..len];
+    let first_ge = slice.partition_point(|&ts| ts < x_min_i);
+    if first_ge == len {
+        return None;
+    }
+    let last_le = slice.partition_point(|&ts| ts <= x_max_i);
+    if last_le == 0 {
+        return None;
+    }
+    let start = first_ge.saturating_sub(1);
+    let end = (last_le + 1).min(len);
+    (start < end).then_some((start, end))
+}
+
+pub fn snap_hover_timestamp<'a, I>(
+    series_timestamps: I,
+    viewport: &ChartViewport,
+    plot: PlotRect,
+    cursor_x: f32,
+) -> Option<i64>
+where
+    I: IntoIterator<Item = &'a [i64]>,
+{
+    if !viewport.has_data
+        || !(plot.x.is_finite()
+            && plot.width.is_finite()
+            && plot.width > 0.0
+            && cursor_x.is_finite())
+        || !(viewport.x_min_ms.is_finite() && viewport.x_max_ms.is_finite())
+    {
+        return None;
+    }
+    let clamped_x = clamp_f32(cursor_x, plot.x, plot.x + plot.width);
+    let target_f = viewport.x_to_ts(clamped_x, plot)?;
+    if !target_f.is_finite() {
+        return None;
+    }
+    let target_ts = target_f.round() as i64;
+    let vis_lo = viewport.x_min_ms - 1.0;
+    let vis_hi = viewport.x_max_ms + 1.0;
+    let mut best_dist = u64::MAX;
+    let mut best_ts: Option<i64> = None;
+
+    for ts_slice in series_timestamps {
+        if ts_slice.is_empty() {
+            continue;
+        }
+        let first_ts = ts_slice[0];
+        let last_ts = ts_slice[ts_slice.len() - 1];
+        if target_ts < first_ts {
+            continue;
+        }
+        let cand = if target_ts > last_ts {
+            let dx = (clamped_x - viewport.ts_to_x(last_ts, plot)).abs();
+            if !(dx.is_finite() && dx <= RIGHT_EDGE_SAMPLE_TOL_PX) {
+                continue;
+            }
+            last_ts
+        } else {
+            let pos = ts_slice.partition_point(|&t| t < target_ts);
+            if pos == 0 {
+                first_ts
+            } else if pos >= ts_slice.len() {
+                last_ts
+            } else {
+                let left = ts_slice[pos - 1];
+                let right = ts_slice[pos];
+                if target_ts.abs_diff(left) <= right.abs_diff(target_ts) {
+                    left
+                } else {
+                    right
+                }
+            }
+        };
+        let cf = cand as f64;
+        if cf < vis_lo || cf > vis_hi {
+            continue;
+        }
+        let dist = cand.abs_diff(target_ts);
+        if dist < best_dist {
+            best_dist = dist;
+            best_ts = Some(cand);
+        }
+    }
+
+    Some(best_ts.unwrap_or(target_ts))
+}
+
+pub fn sample_series_at_ts(
+    timestamps_ms: &[i64],
+    probs: &[f32],
+    prob_scale: f64,
+    snapped_ts_ms: i64,
+    ctx: CurveSampleCtx<'_>,
+) -> Option<CurveSample> {
+    let len = timestamps_ms.len().min(probs.len());
+    if len == 0 {
+        return None;
+    }
+    let first_ts = timestamps_ms[0];
+    let last_ts = timestamps_ms[len - 1];
+    if snapped_ts_ms < first_ts {
+        return None;
+    }
+    if snapped_ts_ms > last_ts {
+        if !(ctx.plot.width.is_finite() && ctx.plot.width > 0.0) {
+            return None;
+        }
+        let dx = (ctx.viewport.ts_to_x(snapped_ts_ms, ctx.plot)
+            - ctx.viewport.ts_to_x(last_ts, ctx.plot))
+        .abs();
+        if !(dx.is_finite() && dx <= RIGHT_EDGE_SAMPLE_TOL_PX) {
+            return None;
+        }
+        let prob = sanitize_scaled_prob(probs[len - 1], prob_scale)?;
+        return Some(CurveSample {
+            prob,
+            point_y: ctx.y_transform.prob_to_y(prob, ctx.plot),
+        });
+    }
+
+    let pos = timestamps_ms[..len].partition_point(|&t| t < snapped_ts_ms);
+    if pos < len && timestamps_ms[pos] == snapped_ts_ms {
+        let prob = sanitize_scaled_prob(probs[pos], prob_scale)?;
+        return Some(CurveSample {
+            prob,
+            point_y: ctx.y_transform.prob_to_y(prob, ctx.plot),
+        });
+    }
+    if pos == 0 || pos >= len {
+        return None;
+    }
+
+    let i0 = pos - 1;
+    let i1 = pos;
+    let p0 = sanitize_scaled_prob(probs[i0], prob_scale)?;
+    match ctx.curve_style {
+        CurveStyle::Step => Some(CurveSample {
+            prob: p0,
+            point_y: ctx.y_transform.prob_to_y(p0, ctx.plot),
+        }),
+        CurveStyle::Linear => {
+            let p1 = sanitize_scaled_prob(probs[i1], prob_scale)?;
+            let dt = (i128::from(timestamps_ms[i1]) - i128::from(timestamps_ms[i0])) as f64;
+            let alpha = if dt.is_finite() && dt > 0.0 {
+                let num = (i128::from(snapped_ts_ms) - i128::from(timestamps_ms[i0])) as f64;
+                clamp_f64(num / dt, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            match ctx.y_transform.scale {
+                ChartScale::Logit => {
+                    let l0 = prob_to_logit(p0);
+                    let l1 = prob_to_logit(p1);
+                    let l = l0 + alpha * (l1 - l0);
+                    let prob = logit_to_prob(l);
+                    let point_y = if ctx.plot.height.is_finite() && ctx.plot.height > 0.0 {
+                        ctx.plot
+                            .value_to_y(l, ctx.y_transform.lo, ctx.y_transform.hi)
+                    } else {
+                        ctx.plot.y + ctx.plot.height
+                    };
+                    Some(CurveSample { prob, point_y })
+                }
+                ChartScale::Auto | ChartScale::ZeroToHundred => {
+                    let prob = clamp_f64(p0 + alpha * (p1 - p0), 0.0, 1.0);
+                    Some(CurveSample {
+                        prob,
+                        point_y: ctx.y_transform.prob_to_y(prob, ctx.plot),
+                    })
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct PredictionSceneScratch {
@@ -292,6 +509,7 @@ pub struct BaseScene {
     pub plot: PlotRect,
     pub viewport: ChartViewport,
     pub y_transform: YScaleTransform,
+    pub curve_style: CurveStyle,
     pub y_ticks: Vec<AxisTick>,
     pub x_ticks: Vec<XTick>,
     pub end_pills: Vec<EndPillGeometry>,
@@ -328,6 +546,33 @@ pub fn decimate_series_4pt_into(
     );
 }
 
+#[cold]
+#[inline(never)]
+fn decimate_degenerate_x_cold(
+    probs: &[f32],
+    prob_scale: f64,
+    start: usize,
+    end: usize,
+    plot: PlotRect,
+    y_transform: &YScaleTransform,
+    out: &mut Vec<LogicalPoint>,
+) {
+    let scale = sanitize_prob_scale(prob_scale);
+    let cx = plot.x + plot.width * 0.5;
+    let vis_len = end.saturating_sub(start);
+    if out.capacity() < vis_len {
+        out.reserve(vis_len - out.capacity());
+    }
+    for &raw_p in &probs[start..end] {
+        if let Some(p) = sanitize_scaled_prob(raw_p, scale) {
+            out.push(LogicalPoint::new(
+                px(cx),
+                px(y_transform.prob_to_y(p, plot)),
+            ));
+        }
+    }
+}
+
 fn decimate_series_with_step_into(
     timestamps_ms: &[i64],
     probs: &[f32],
@@ -341,30 +586,32 @@ fn decimate_series_with_step_into(
     let bucket_px = target.bucket_px;
     out.clear();
     let len = timestamps_ms.len().min(probs.len());
-    if len == 0 || !(plot.width.is_finite() && plot.width > 0.0) {
+    if len == 0
+        || !(plot.width.is_finite()
+            && plot.width > 0.0
+            && viewport.x_min_ms.is_finite()
+            && viewport.x_max_ms.is_finite())
+    {
         return;
     }
 
     let x_min_i = viewport.x_min_ms.floor() as i64;
-    let x_max_i = viewport.x_max_ms.ceil() as i64;
-    let first_ge = timestamps_ms[..len].partition_point(|&ts| ts < x_min_i);
-    let start = first_ge.saturating_sub(1);
-    let last_le = timestamps_ms[..len].partition_point(|&ts| ts <= x_max_i);
-    let end = (last_le + 1).min(len);
-    if start >= end {
+    let x_max_i = (viewport.x_max_ms.ceil() as i64).max(x_min_i);
+    let Some((start, end)) = visible_index_range(timestamps_ms, len, x_min_i, x_max_i) else {
+        return;
+    };
+
+    let raw_x_span = viewport.x_max_ms - viewport.x_min_ms;
+    if !(raw_x_span.is_finite() && raw_x_span > 1e-6) {
+        decimate_degenerate_x_cold(probs, prob_scale, start, end, plot, y_transform, out);
         return;
     }
 
     let vis_len = end - start;
     let buckets = ((plot.width / bucket_px.max(1.0)).ceil() as usize).max(1);
     let max_points = buckets.saturating_mul(2);
-    let scale = if prob_scale.is_finite() && prob_scale > 0.0 {
-        prob_scale
-    } else {
-        1.0
-    };
-    let x_span = (viewport.x_max_ms - viewport.x_min_ms).max(1.0);
-    let x_inv_span = f64::from(plot.width) / x_span;
+    let scale = sanitize_prob_scale(prob_scale);
+    let x_inv_span = f64::from(plot.width) / raw_x_span;
     let x_min_f = viewport.x_min_ms;
     let plot_x = plot.x;
     let plot_y = plot.y;
@@ -583,6 +830,7 @@ pub fn build_base_scene(
 
     if series_inputs.is_empty()
         || !viewport.has_data
+        || !(viewport.x_min_ms.is_finite() && viewport.x_max_ms.is_finite())
         || !(plot.width.is_finite()
             && plot.width > 1.0
             && plot.height.is_finite()
@@ -593,6 +841,7 @@ pub fn build_base_scene(
             plot,
             viewport: *viewport,
             y_transform: YScaleTransform::from_data(opts.scale, 0.0, 1.0),
+            curve_style: opts.curve_style,
             y_ticks: Vec::new(),
             x_ticks: Vec::new(),
             end_pills: Vec::new(),
@@ -602,41 +851,35 @@ pub fn build_base_scene(
 
     let (mut min_p, mut max_p) = (f64::INFINITY, f64::NEG_INFINITY);
     let x_min_i = viewport.x_min_ms.floor() as i64;
-    let x_max_i = viewport.x_max_ms.ceil() as i64;
+    let x_max_i = (viewport.x_max_ms.ceil() as i64).max(x_min_i);
+    let mut any_buffer_has_data = false;
 
     for input in series_inputs {
-        let scale = if input.prob_scale.is_finite() && input.prob_scale > 0.0 {
-            input.prob_scale
-        } else {
-            1.0
-        };
+        let scale = sanitize_prob_scale(input.prob_scale);
         let ts = &input.buffer.timestamps_ms;
         let len = ts.len().min(input.buffer.probs.len());
         if len > 0 {
-            let s = ts[..len]
-                .partition_point(|&t| t < x_min_i)
-                .saturating_sub(1);
-            let e = (ts[..len].partition_point(|&t| t <= x_max_i) + 1).min(len);
-            if s == 0 && e == len && input.buffer.has_prob_bounds {
-                min_p = min_p.min(clamp_f64(
-                    f64::from(input.buffer.min_prob) * scale,
-                    0.0,
-                    1.0,
-                ));
-                max_p = max_p.max(clamp_f64(
-                    f64::from(input.buffer.max_prob) * scale,
-                    0.0,
-                    1.0,
-                ));
-            } else {
-                for &raw_p in &input.buffer.probs[s..e] {
-                    let p = clamp_f64(f64::from(raw_p) * scale, 0.0, 1.0);
-                    min_p = min_p.min(p);
-                    max_p = max_p.max(p);
+            any_buffer_has_data = true;
+            if let Some((s, e)) = visible_index_range(ts, len, x_min_i, x_max_i) {
+                if s == 0 && e == len && input.buffer.has_prob_bounds {
+                    let lo_p = f64::from(input.buffer.min_prob);
+                    let hi_p = f64::from(input.buffer.max_prob);
+                    if lo_p.is_finite() && hi_p.is_finite() {
+                        min_p = min_p.min(clamp_f64(lo_p * scale, 0.0, 1.0));
+                        max_p = max_p.max(clamp_f64(hi_p * scale, 0.0, 1.0));
+                    }
+                } else {
+                    for &raw_p in &input.buffer.probs[s..e] {
+                        if let Some(p) = sanitize_scaled_prob(raw_p, scale) {
+                            min_p = min_p.min(p);
+                            max_p = max_p.max(p);
+                        }
+                    }
                 }
             }
         }
         if opts.show_candles && !input.buffer.candles_f32.is_empty() {
+            any_buffer_has_data = true;
             let cf = &input.buffer.candles_f32;
             let cs = cf.partition_point(|c| c.ts_ms < x_min_i);
             let ce = cf.partition_point(|c| c.ts_ms <= x_max_i);
@@ -653,12 +896,13 @@ pub fn build_base_scene(
         }
     }
 
-    if !min_p.is_finite() || !max_p.is_finite() {
+    if !any_buffer_has_data {
         return BaseScene {
             content,
             plot,
             viewport: *viewport,
             y_transform: YScaleTransform::from_data(opts.scale, 0.0, 1.0),
+            curve_style: opts.curve_style,
             y_ticks: Vec::new(),
             x_ticks: Vec::new(),
             end_pills: Vec::new(),
@@ -666,7 +910,11 @@ pub fn build_base_scene(
         };
     }
 
-    let y_transform = YScaleTransform::from_data(opts.scale, min_p, max_p);
+    let y_transform = if min_p.is_finite() && max_p.is_finite() {
+        YScaleTransform::from_data(opts.scale, min_p, max_p)
+    } else {
+        YScaleTransform::from_data(opts.scale, 0.0, 1.0)
+    };
     let y_ticks = y_transform.generate_ticks(plot, opts.unit);
 
     scratch.grid_ys.clear();
@@ -870,26 +1118,59 @@ pub fn build_base_scene(
             content.push_polyline(line);
         }
 
-        if let Some(last_pt) = scratch.decimated_pts.last().copied() {
-            scratch
-                .discs
-                .push(DiscInstance::new(last_pt, 3.0, color).with_glow(
-                    theme.palette.glow.beacon_width,
-                    theme.palette.glow.beacon_alpha,
-                ));
-            let latest_p = input
-                .buffer
-                .latest_prob()
-                .map(|p| clamp_f64(f64::from(p) * input.prob_scale, 0.0, 1.0))
-                .unwrap_or(0.0);
-            end_pills.push(EndPillGeometry {
-                leg: input.leg.clone(),
-                label: input.label.clone(),
-                value_label: format_odds(latest_p, opts.unit),
-                color,
-                raw_y: last_pt.y.0,
-                resolved_y: last_pt.y.0,
-            });
+        let len = input
+            .buffer
+            .timestamps_ms
+            .len()
+            .min(input.buffer.probs.len());
+        if len > 0 {
+            let last_ts = input.buffer.timestamps_ms[len - 1];
+            if (last_ts as f64) <= viewport.x_max_ms + 1.0 {
+                if let Some(last_pt) = scratch.decimated_pts.last().copied() {
+                    scratch
+                        .discs
+                        .push(DiscInstance::new(last_pt, 3.0, color).with_glow(
+                            theme.palette.glow.beacon_width,
+                            theme.palette.glow.beacon_alpha,
+                        ));
+                    if let Some(latest_p) =
+                        sanitize_scaled_prob(input.buffer.probs[len - 1], input.prob_scale)
+                    {
+                        end_pills.push(EndPillGeometry {
+                            leg: input.leg.clone(),
+                            label: input.label.clone(),
+                            value_label: format_odds(latest_p, opts.unit),
+                            color,
+                            raw_y: last_pt.y.0,
+                            resolved_y: last_pt.y.0,
+                        });
+                    }
+                }
+            } else {
+                let edge_ts = viewport.x_max_ms.round() as i64;
+                let sample_ctx = CurveSampleCtx {
+                    viewport,
+                    plot,
+                    y_transform: &y_transform,
+                    curve_style: opts.curve_style,
+                };
+                if let Some(edge) = sample_series_at_ts(
+                    &input.buffer.timestamps_ms[..len],
+                    &input.buffer.probs[..len],
+                    input.prob_scale,
+                    edge_ts,
+                    sample_ctx,
+                ) {
+                    end_pills.push(EndPillGeometry {
+                        leg: input.leg.clone(),
+                        label: input.label.clone(),
+                        value_label: format_odds(edge.prob, opts.unit),
+                        color,
+                        raw_y: edge.point_y,
+                        resolved_y: edge.point_y,
+                    });
+                }
+            }
         }
     }
 
@@ -929,6 +1210,7 @@ pub fn build_base_scene(
         plot,
         viewport: *viewport,
         y_transform,
+        curve_style: opts.curve_style,
         y_ticks,
         x_ticks,
         end_pills,
@@ -1109,25 +1391,25 @@ pub fn evaluate_hover(
         return None;
     }
     let plot = base.plot;
-    if !(plot.width > 0.0 && plot.height > 0.0) {
+    if !(plot.x.is_finite()
+        && plot.y.is_finite()
+        && plot.width.is_finite()
+        && plot.width > 0.0
+        && plot.height.is_finite()
+        && plot.height > 0.0)
+    {
         return None;
     }
-    let clamped_x = clamp_f32(cursor_x, plot.x, plot.x + plot.width);
     let clamped_y = clamp_f32(cursor_y, plot.y, plot.y + plot.height);
-    let target_ts = base.viewport.x_to_ts(clamped_x, plot)?.round() as i64;
-
-    let mut snapped_ts_ms = target_ts;
-    let mut best_dist = i64::MAX;
-    for input in series_inputs {
-        if let Some(idx) = nearest_timestamp_index(&input.buffer.timestamps_ms, target_ts) {
-            let ts = input.buffer.timestamps_ms[idx];
-            let dist = ts.abs_diff(target_ts) as i64;
-            if dist < best_dist {
-                best_dist = dist;
-                snapped_ts_ms = ts;
-            }
-        }
-    }
+    let snapped_ts_ms = snap_hover_timestamp(
+        series_inputs.iter().map(|i| {
+            let n = i.buffer.timestamps_ms.len().min(i.buffer.probs.len());
+            &i.buffer.timestamps_ms[..n]
+        }),
+        &base.viewport,
+        plot,
+        cursor_x,
+    )?;
 
     let snapped_x = clamp_f32(
         base.viewport.ts_to_x(snapped_ts_ms, plot),
@@ -1154,23 +1436,27 @@ pub fn evaluate_hover(
         None
     };
 
+    let sample_ctx = CurveSampleCtx {
+        viewport: &base.viewport,
+        plot,
+        y_transform: &base.y_transform,
+        curve_style: base.curve_style,
+    };
     let mut series_values = Vec::with_capacity(series_inputs.len());
     let mut discs = Vec::with_capacity(series_inputs.len());
     for input in series_inputs {
-        let Some(idx) = nearest_timestamp_index(&input.buffer.timestamps_ms, snapped_ts_ms) else {
+        let Some(sample) = sample_series_at_ts(
+            &input.buffer.timestamps_ms,
+            &input.buffer.probs,
+            input.prob_scale,
+            snapped_ts_ms,
+            sample_ctx,
+        ) else {
             continue;
         };
-        let raw_p = input.buffer.probs[idx];
-        let scale = if input.prob_scale.is_finite() && input.prob_scale > 0.0 {
-            input.prob_scale
-        } else {
-            1.0
-        };
-        let prob = clamp_f64(f64::from(raw_p) * scale, 0.0, 1.0);
-        let py = base.y_transform.prob_to_y(prob, plot);
         let color = theme.series_color(usize::from(input.color_slot));
         discs.push(DiscInstance::new(
-            LogicalPoint::new(px(snapped_x), px(py)),
+            LogicalPoint::new(px(snapped_x), px(sample.point_y)),
             4.0,
             color,
         ));
@@ -1178,9 +1464,9 @@ pub fn evaluate_hover(
             leg: input.leg.clone(),
             label: input.label.clone(),
             color,
-            prob,
-            formatted_value: format_odds(prob, unit),
-            point_y: py,
+            prob: sample.prob,
+            formatted_value: format_odds(sample.prob, unit),
+            point_y: sample.point_y,
         });
     }
 
@@ -1267,26 +1553,6 @@ pub fn evaluate_hover(
         x_pill_label,
         y_pill_label,
     })
-}
-
-fn nearest_timestamp_index(timestamps: &[i64], target_ts: i64) -> Option<usize> {
-    if timestamps.is_empty() {
-        return None;
-    }
-    let pos = timestamps.partition_point(|&ts| ts < target_ts);
-    if pos == 0 {
-        Some(0)
-    } else if pos >= timestamps.len() {
-        Some(timestamps.len() - 1)
-    } else {
-        let d_left = target_ts.abs_diff(timestamps[pos - 1]);
-        let d_right = timestamps[pos].abs_diff(target_ts);
-        if d_left <= d_right {
-            Some(pos - 1)
-        } else {
-            Some(pos)
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

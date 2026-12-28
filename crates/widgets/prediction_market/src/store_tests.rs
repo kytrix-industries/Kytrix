@@ -161,6 +161,7 @@ fn series_store_color_slots_are_deterministic_and_support_3plus_legs() {
     let leg1_no = leg_ref("m1", "no");
     store.ingest_snapshot(
         PredictionRange::Day1,
+        std::slice::from_ref(&leg1),
         &[PredictionSeries {
             leg: leg1.clone(),
             points: vec![PredictionPricePoint {
@@ -389,6 +390,56 @@ fn trade_tape_ring_bounds_at_500_dedups_tracks_o1_sums_and_filters() {
     ring.set_min_notional(1_000.0);
     assert_eq!(ring.filtered_indices().len(), 1);
     assert_eq!(ring.filtered_row(0).unwrap().notional, 15_000.0);
+}
+
+#[test]
+fn series_store_empty_snapshot_marks_fetched_no_refetch_loop() {
+    let mut store = SeriesStore::new();
+    let leg_a = leg_ref("m-empty", "yes");
+    let leg_b = leg_ref("m-empty", "no");
+    let req = [leg_a.clone(), leg_b.clone()];
+
+    assert_eq!(store.missing_legs(&req, PredictionRange::Day1), req);
+    assert!(store.ingest_snapshot(PredictionRange::Day1, &req, &[]));
+    assert!(store.missing_legs(&req, PredictionRange::Day1).is_empty());
+    assert!(
+        store
+            .get(&leg_a, PredictionRange::Day1)
+            .expect("empty buffer a")
+            .is_empty()
+    );
+    assert!(
+        store
+            .get(&leg_b, PredictionRange::Day1)
+            .expect("empty buffer b")
+            .is_empty()
+    );
+    assert_eq!(store.visible_time_bounds(PredictionRange::Day1), None);
+    assert_eq!(store.missing_legs(&req, PredictionRange::Week1), req);
+
+    assert!(store.ingest_live(
+        PredictionRange::Day1,
+        &[PredictionSeries {
+            leg: leg_a.clone(),
+            points: vec![PredictionPricePoint {
+                timestamp: UnixMillis::new(50_000).expect("ts"),
+                probability: Decimal::new(61, 2),
+            }],
+            candles: Vec::new(),
+        }],
+    ));
+    assert_eq!(store.get(&leg_a, PredictionRange::Day1).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .get(&leg_a, PredictionRange::Day1)
+            .unwrap()
+            .bounds_ms(),
+        Some((50_000, 50_000))
+    );
+
+    assert!(store.ingest_snapshot(PredictionRange::Day1, &req, &[]));
+    assert!(store.get(&leg_a, PredictionRange::Day1).unwrap().is_empty());
+    assert!(store.missing_legs(&req, PredictionRange::Day1).is_empty());
 }
 
 #[test]

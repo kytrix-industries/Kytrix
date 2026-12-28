@@ -20,10 +20,11 @@ use crate::{
     config::{ChartScale, CurveStyle, OddsUnit},
     distribution::detect_implied_distribution,
     scene::{
-        BaseSceneOptions, END_PILL_HEIGHT_PX, END_PILL_MIN_GAP_PX, EndPillGeometry,
-        PredictionSceneScratch, RangeRulerAnchor, SeriesSceneInput, YScaleTransform,
-        build_base_scene, build_depth_scene, build_distribution_scene, decimate_series_4pt_into,
-        evaluate_hover, resolve_end_pill_positions,
+        BaseSceneOptions, CurveSampleCtx, END_PILL_HEIGHT_PX, END_PILL_MIN_GAP_PX, EndPillGeometry,
+        PredictionSceneScratch, RIGHT_EDGE_SAMPLE_TOL_PX, RangeRulerAnchor, SeriesSceneInput,
+        YScaleTransform, build_base_scene, build_depth_scene, build_distribution_scene,
+        decimate_series_4pt_into, evaluate_hover, resolve_end_pill_positions, sample_series_at_ts,
+        snap_hover_timestamp,
     },
     store::{GroupedBookSnapshot, PredictionBookEngine, SeriesBuffer},
     viewport::ChartViewport,
@@ -294,4 +295,757 @@ fn distribution_and_depth_scenes_handle_populated_and_empty_states() {
     assert!(dist_scene.has_24h_comparison);
     assert!(dist_scene.ev_marker.is_some());
     assert!(dist_scene.quantile_markers.iter().all(Option::is_some));
+}
+
+fn make_buffer(leg: &PredictionLegRef, pairs: &[(i64, i64)]) -> SeriesBuffer {
+    let mut buf = SeriesBuffer::default();
+    let points = pairs
+        .iter()
+        .map(|&(ts, bps)| PredictionPricePoint {
+            timestamp: UnixMillis::new(ts).expect("ts"),
+            probability: Decimal::new(bps, 4),
+        })
+        .collect();
+    buf.replace_from_series(&PredictionSeries {
+        leg: leg.clone(),
+        points,
+        candles: Vec::new(),
+    });
+    buf
+}
+
+fn hover_disc_count(content: &ui::chart::ChartContent) -> usize {
+    content
+        .layers
+        .iter()
+        .map(|layer| match layer {
+            ChartLayer::Discs(discs) => discs.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn hover_staggered_start_thunder_vs_rockets_omits_not_yet_started_series() {
+    let day_ms: i64 = 86_400_000;
+    let dec13: i64 = 1_765_584_000_000;
+    let dec22 = dec13 + 9 * day_ms;
+    let dec26 = dec13 + 13 * day_ms;
+    let dec28 = dec13 + 15 * day_ms;
+    let dec30 = dec13 + 17 * day_ms;
+
+    let thunder_leg = test_leg("thunder");
+    let rockets_leg = test_leg("rockets");
+    let thunder_buf = make_buffer(
+        &thunder_leg,
+        &[
+            (dec13, 3200),
+            (dec22, 4100),
+            (dec26, 4400),
+            (dec28, 4600),
+            (dec30, 4800),
+        ],
+    );
+    let rockets_buf = make_buffer(&rockets_leg, &[(dec26, 5500), (dec28, 5200), (dec30, 5000)]);
+
+    let mut vp = ChartViewport::default();
+    vp.set_data_bounds(dec13, dec30);
+    let plot = PlotRect::new(0.0, 0.0, 680.0, 300.0);
+    let theme = Theme::dark();
+    let lang = test_lang();
+    let mut scratch = PredictionSceneScratch::default();
+    let inputs = [
+        SeriesSceneInput {
+            leg: &thunder_leg,
+            label: SmolStr::new_static("Thunder"),
+            color_slot: 0,
+            buffer: &thunder_buf,
+            prob_scale: 1.0,
+        },
+        SeriesSceneInput {
+            leg: &rockets_leg,
+            label: SmolStr::new_static("Rockets"),
+            color_slot: 1,
+            buffer: &rockets_buf,
+            prob_scale: 1.0,
+        },
+    ];
+    let opts = BaseSceneOptions {
+        scale: ChartScale::Auto,
+        curve_style: CurveStyle::Linear,
+        ..BaseSceneOptions::default()
+    };
+    let base = build_base_scene(&inputs, &vp, plot, &opts, &theme, &lang, &mut scratch);
+
+    let hover_dec22 = evaluate_hover(
+        &inputs,
+        &base,
+        vp.ts_to_x(dec22, plot),
+        120.0,
+        false,
+        None,
+        OddsUnit::Percent,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+    )
+    .expect("hover dec22");
+    assert_eq!(hover_dec22.snapped_ts_ms, dec22);
+    assert_eq!(hover_dec22.series_values.len(), 1);
+    assert_eq!(hover_dec22.series_values[0].leg, thunder_leg);
+    assert!((hover_dec22.series_values[0].prob - 0.41).abs() < 1e-6);
+    assert_eq!(hover_disc_count(&hover_dec22.hover_content), 1);
+
+    let hover_dec26 = evaluate_hover(
+        &inputs,
+        &base,
+        vp.ts_to_x(dec26, plot),
+        120.0,
+        false,
+        None,
+        OddsUnit::Percent,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+    )
+    .expect("hover dec26");
+    assert_eq!(hover_dec26.snapped_ts_ms, dec26);
+    assert_eq!(hover_dec26.series_values.len(), 2);
+    assert_eq!(hover_dec26.series_values[1].leg, rockets_leg);
+    assert!((hover_dec26.series_values[1].prob - 0.55).abs() < 1e-6);
+    assert_eq!(hover_disc_count(&hover_dec26.hover_content), 2);
+}
+
+#[test]
+fn hover_staggered_early_end_and_right_edge_2px_tolerance() {
+    let leg_full = test_leg("full");
+    let leg_early = test_leg("early");
+    let full_buf = make_buffer(
+        &leg_full,
+        &[
+            (0, 4000),
+            (500_000, 4500),
+            (501_500, 4600),
+            (503_500, 4700),
+            (800_000, 5000),
+            (1_000_000, 5200),
+        ],
+    );
+    let early_buf = make_buffer(&leg_early, &[(0, 3000), (500_000, 6200)]);
+
+    let mut vp = ChartViewport::default();
+    vp.set_data_bounds(0, 1_000_000);
+    let plot = PlotRect::new(0.0, 0.0, 1000.0, 300.0);
+    let theme = Theme::dark();
+    let lang = test_lang();
+    let mut scratch = PredictionSceneScratch::default();
+    let inputs = [
+        SeriesSceneInput {
+            leg: &leg_full,
+            label: SmolStr::new_static("Full"),
+            color_slot: 0,
+            buffer: &full_buf,
+            prob_scale: 1.0,
+        },
+        SeriesSceneInput {
+            leg: &leg_early,
+            label: SmolStr::new_static("Early"),
+            color_slot: 1,
+            buffer: &early_buf,
+            prob_scale: 1.0,
+        },
+    ];
+    let opts = BaseSceneOptions::default();
+    let base = build_base_scene(&inputs, &vp, plot, &opts, &theme, &lang, &mut scratch);
+
+    let hover_within_tol = evaluate_hover(
+        &inputs,
+        &base,
+        vp.ts_to_x(501_500, plot),
+        120.0,
+        false,
+        None,
+        OddsUnit::Percent,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+    )
+    .expect("within tol");
+    assert_eq!(hover_within_tol.snapped_ts_ms, 501_500);
+    assert_eq!(hover_within_tol.series_values.len(), 2);
+    assert!((hover_within_tol.series_values[1].prob - 0.62).abs() < 1e-6);
+
+    let hover_past_tol = evaluate_hover(
+        &inputs,
+        &base,
+        vp.ts_to_x(503_500, plot),
+        120.0,
+        false,
+        None,
+        OddsUnit::Percent,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+    )
+    .expect("past tol");
+    assert_eq!(hover_past_tol.snapped_ts_ms, 503_500);
+    assert_eq!(hover_past_tol.series_values.len(), 1);
+    assert_eq!(hover_past_tol.series_values[0].leg, leg_full);
+
+    let hover_far = evaluate_hover(
+        &inputs,
+        &base,
+        vp.ts_to_x(800_000, plot),
+        120.0,
+        false,
+        None,
+        OddsUnit::Percent,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+    )
+    .expect("far right");
+    assert_eq!(hover_far.series_values.len(), 1);
+    assert_eq!(hover_far.series_values[0].leg, leg_full);
+
+    let ctx = CurveSampleCtx {
+        viewport: &vp,
+        plot,
+        y_transform: &base.y_transform,
+        curve_style: CurveStyle::Linear,
+    };
+    assert!(
+        sample_series_at_ts(
+            &early_buf.timestamps_ms,
+            &early_buf.probs,
+            1.0,
+            500_000 + (RIGHT_EDGE_SAMPLE_TOL_PX as i64) * 1_000,
+            ctx,
+        )
+        .is_some()
+    );
+    assert!(
+        sample_series_at_ts(
+            &early_buf.timestamps_ms,
+            &early_buf.probs,
+            1.0,
+            503_500,
+            ctx
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn hover_on_curve_linear_interp_and_step_hold_linear_and_logit() {
+    let leg_dense = test_leg("dense");
+    let leg_sparse = test_leg("sparse");
+    let t0 = 1_000_000i64;
+    let t_mid = 1_300_000i64;
+    let t1 = 2_000_000i64;
+    let dense_buf = make_buffer(&leg_dense, &[(t0, 5000), (t_mid, 5100), (t1, 5200)]);
+    let sparse_buf = make_buffer(&leg_sparse, &[(t0, 2000), (t1, 8000)]);
+
+    let mut vp = ChartViewport::default();
+    vp.set_data_bounds(t0, t1);
+    let plot = PlotRect::new(10.0, 20.0, 500.0, 300.0);
+    let theme = Theme::dark();
+    let lang = test_lang();
+    let mut scratch = PredictionSceneScratch::default();
+    let inputs = [
+        SeriesSceneInput {
+            leg: &leg_dense,
+            label: SmolStr::new_static("Dense"),
+            color_slot: 0,
+            buffer: &dense_buf,
+            prob_scale: 1.0,
+        },
+        SeriesSceneInput {
+            leg: &leg_sparse,
+            label: SmolStr::new_static("Sparse"),
+            color_slot: 1,
+            buffer: &sparse_buf,
+            prob_scale: 1.0,
+        },
+    ];
+
+    let linear_opts = BaseSceneOptions {
+        scale: ChartScale::ZeroToHundred,
+        curve_style: CurveStyle::Linear,
+        ..BaseSceneOptions::default()
+    };
+    let linear_base = build_base_scene(
+        &inputs,
+        &vp,
+        plot,
+        &linear_opts,
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    let linear_hover = evaluate_hover(
+        &inputs,
+        &linear_base,
+        vp.ts_to_x(t_mid, plot),
+        100.0,
+        false,
+        None,
+        OddsUnit::Percent,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+    )
+    .expect("linear hover");
+    let expected_linear_p = 0.20 + 0.30 * (0.80 - 0.20);
+    let expected_linear_y = linear_base.y_transform.prob_to_y(expected_linear_p, plot);
+    let s_lin = &linear_hover.series_values[1];
+    assert!((s_lin.prob - expected_linear_p).abs() < 1e-6);
+    assert!((s_lin.point_y - expected_linear_y).abs() < 0.05);
+
+    let logit_opts = BaseSceneOptions {
+        scale: ChartScale::Logit,
+        curve_style: CurveStyle::Linear,
+        ..BaseSceneOptions::default()
+    };
+    let logit_base = build_base_scene(&inputs, &vp, plot, &logit_opts, &theme, &lang, &mut scratch);
+    let logit_hover = evaluate_hover(
+        &inputs,
+        &logit_base,
+        vp.ts_to_x(t_mid, plot),
+        100.0,
+        false,
+        None,
+        OddsUnit::Percent,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+    )
+    .expect("logit hover");
+    let y0_logit = logit_base.y_transform.prob_to_y(0.20, plot);
+    let y1_logit = logit_base.y_transform.prob_to_y(0.80, plot);
+    let expected_screen_y = y0_logit + 0.30 * (y1_logit - y0_logit);
+    let s_log = &logit_hover.series_values[1];
+    assert!((s_log.point_y - expected_screen_y).abs() < 0.05);
+    assert!((logit_base.y_transform.prob_to_y(s_log.prob, plot) - s_log.point_y).abs() < 0.05);
+
+    for scale in [ChartScale::ZeroToHundred, ChartScale::Logit] {
+        let step_opts = BaseSceneOptions {
+            scale,
+            curve_style: CurveStyle::Step,
+            ..BaseSceneOptions::default()
+        };
+        let step_base =
+            build_base_scene(&inputs, &vp, plot, &step_opts, &theme, &lang, &mut scratch);
+        let step_hover = evaluate_hover(
+            &inputs,
+            &step_base,
+            vp.ts_to_x(t_mid, plot),
+            100.0,
+            false,
+            None,
+            OddsUnit::Percent,
+            UtcOffset::UTC,
+            &theme,
+            &lang,
+        )
+        .expect("step hover");
+        let s_step = &step_hover.series_values[1];
+        assert!((s_step.prob - 0.20).abs() < 1e-6);
+        assert!((s_step.point_y - step_base.y_transform.prob_to_y(0.20, plot)).abs() < 0.05);
+    }
+}
+
+#[test]
+fn hover_all_series_out_of_range_returns_none() {
+    let leg = test_leg("late");
+    let buf = make_buffer(&leg, &[(400_000, 4500), (600_000, 5500)]);
+
+    let mut vp = ChartViewport::default();
+    vp.set_data_bounds(0, 1_000_000);
+    let plot = PlotRect::new(0.0, 0.0, 1000.0, 300.0);
+    let theme = Theme::dark();
+    let lang = test_lang();
+    let mut scratch = PredictionSceneScratch::default();
+    let inputs = [SeriesSceneInput {
+        leg: &leg,
+        label: SmolStr::new_static("Late"),
+        color_slot: 0,
+        buffer: &buf,
+        prob_scale: 1.0,
+    }];
+    let base = build_base_scene(
+        &inputs,
+        &vp,
+        plot,
+        &BaseSceneOptions::default(),
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+
+    let ctx = CurveSampleCtx {
+        viewport: &vp,
+        plot,
+        y_transform: &base.y_transform,
+        curve_style: base.curve_style,
+    };
+    assert!(sample_series_at_ts(&buf.timestamps_ms, &buf.probs, 1.0, 100_000, ctx).is_none());
+    assert!(sample_series_at_ts(&buf.timestamps_ms, &buf.probs, 1.0, 900_000, ctx).is_none());
+
+    for ts in [100_000i64, 900_000i64] {
+        let hover = evaluate_hover(
+            &inputs,
+            &base,
+            vp.ts_to_x(ts, plot),
+            140.0,
+            false,
+            None,
+            OddsUnit::Percent,
+            UtcOffset::UTC,
+            &theme,
+            &lang,
+        )
+        .expect("hover in uncovered gap");
+        assert!(hover.series_values.is_empty());
+        assert_eq!(hover_disc_count(&hover.hover_content), 0);
+        assert!((hover.snapped_x - vp.ts_to_x(ts, plot)).abs() < 0.5);
+    }
+
+    assert!(
+        evaluate_hover(
+            &inputs,
+            &base,
+            f32::NAN,
+            140.0,
+            false,
+            None,
+            OddsUnit::Percent,
+            UtcOffset::UTC,
+            &theme,
+            &lang,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn bounded_snap_helper_parity_with_evaluate_hover() {
+    let leg_a = test_leg("a");
+    let leg_b = test_leg("b");
+    let buf_a = make_buffer(&leg_a, &[(100_000, 3000), (900_000, 7000)]);
+    let buf_b = make_buffer(&leg_b, &[(300_000, 4000), (500_000, 5000), (700_000, 6000)]);
+
+    let mut vp = ChartViewport::default();
+    vp.set_data_bounds(0, 1_000_000);
+    let plot = PlotRect::new(20.0, 10.0, 800.0, 260.0);
+    let theme = Theme::dark();
+    let lang = test_lang();
+    let mut scratch = PredictionSceneScratch::default();
+    let inputs = [
+        SeriesSceneInput {
+            leg: &leg_a,
+            label: SmolStr::new_static("A"),
+            color_slot: 0,
+            buffer: &buf_a,
+            prob_scale: 1.0,
+        },
+        SeriesSceneInput {
+            leg: &leg_b,
+            label: SmolStr::new_static("B"),
+            color_slot: 1,
+            buffer: &buf_b,
+            prob_scale: 1.0,
+        },
+    ];
+    let base = build_base_scene(
+        &inputs,
+        &vp,
+        plot,
+        &BaseSceneOptions::default(),
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+
+    for step in 0..=24 {
+        let cx = plot.x + plot.width * (step as f32 / 24.0);
+        let snapped_helper = snap_hover_timestamp(
+            inputs.iter().map(|i| i.buffer.timestamps_ms.as_slice()),
+            &base.viewport,
+            base.plot,
+            cx,
+        );
+        let snapped_eval = evaluate_hover(
+            &inputs,
+            &base,
+            cx,
+            100.0,
+            false,
+            None,
+            OddsUnit::Percent,
+            UtcOffset::UTC,
+            &theme,
+            &lang,
+        )
+        .map(|h| h.snapped_ts_ms);
+        assert_eq!(snapped_helper, snapped_eval);
+    }
+
+    let mut zoomed_vp = vp;
+    zoomed_vp.x_min_ms = 350_000.0;
+    zoomed_vp.x_max_ms = 450_000.0;
+    zoomed_vp.is_following_latest = false;
+    let zoomed_base = build_base_scene(
+        &inputs,
+        &zoomed_vp,
+        plot,
+        &BaseSceneOptions::default(),
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    let mid_x = plot.x + plot.width * 0.5;
+    let snapped_gap = snap_hover_timestamp(
+        inputs.iter().map(|i| i.buffer.timestamps_ms.as_slice()),
+        &zoomed_base.viewport,
+        zoomed_base.plot,
+        mid_x,
+    )
+    .expect("snapped in zoomed gap");
+    assert!((350_000..=450_000).contains(&snapped_gap));
+    assert_eq!(
+        Some(snapped_gap),
+        evaluate_hover(
+            &inputs,
+            &zoomed_base,
+            mid_x,
+            100.0,
+            false,
+            None,
+            OddsUnit::Percent,
+            UtcOffset::UTC,
+            &theme,
+            &lang,
+        )
+        .map(|h| h.snapped_ts_ms)
+    );
+}
+
+#[test]
+fn zoom_viewport_clipping_eliminates_offscreen_one_point_leak_and_keeps_spanner() {
+    let leg_left = test_leg("left");
+    let leg_right = test_leg("right");
+    let leg_span = test_leg("span");
+    let buf_left = make_buffer(&leg_left, &[(1_000, 200), (2_000, 200)]);
+    let buf_right = make_buffer(&leg_right, &[(8_000, 9800), (9_000, 9800)]);
+    let buf_span = make_buffer(&leg_span, &[(1_000, 4000), (9_000, 6000)]);
+
+    let mut vp = ChartViewport::default();
+    vp.set_data_bounds(1_000, 9_000);
+    vp.x_min_ms = 4_000.0;
+    vp.x_max_ms = 6_000.0;
+    vp.is_following_latest = false;
+
+    let plot = PlotRect::new(0.0, 0.0, 400.0, 200.0);
+    let y_tr = YScaleTransform::from_data(ChartScale::ZeroToHundred, 0.0, 1.0);
+    let mut pts = Vec::new();
+
+    decimate_series_4pt_into(
+        &buf_left.timestamps_ms,
+        &buf_left.probs,
+        1.0,
+        &vp,
+        plot,
+        &y_tr,
+        &mut pts,
+    );
+    assert!(pts.is_empty());
+
+    decimate_series_4pt_into(
+        &buf_right.timestamps_ms,
+        &buf_right.probs,
+        1.0,
+        &vp,
+        plot,
+        &y_tr,
+        &mut pts,
+    );
+    assert!(pts.is_empty());
+
+    decimate_series_4pt_into(
+        &buf_span.timestamps_ms,
+        &buf_span.probs,
+        1.0,
+        &vp,
+        plot,
+        &y_tr,
+        &mut pts,
+    );
+    assert_eq!(pts.len(), 2);
+
+    let theme = Theme::dark();
+    let lang = test_lang();
+    let mut scratch = PredictionSceneScratch::default();
+    let inputs = [
+        SeriesSceneInput {
+            leg: &leg_left,
+            label: SmolStr::new_static("Left"),
+            color_slot: 0,
+            buffer: &buf_left,
+            prob_scale: 1.0,
+        },
+        SeriesSceneInput {
+            leg: &leg_right,
+            label: SmolStr::new_static("Right"),
+            color_slot: 1,
+            buffer: &buf_right,
+            prob_scale: 1.0,
+        },
+        SeriesSceneInput {
+            leg: &leg_span,
+            label: SmolStr::new_static("Span"),
+            color_slot: 2,
+            buffer: &buf_span,
+            prob_scale: 1.0,
+        },
+    ];
+
+    let base_auto = build_base_scene(
+        &inputs,
+        &vp,
+        plot,
+        &BaseSceneOptions {
+            scale: ChartScale::Auto,
+            curve_style: CurveStyle::Linear,
+            ..BaseSceneOptions::default()
+        },
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    assert!(!base_auto.is_empty);
+    assert!(base_auto.y_transform.lo > 0.25);
+    assert!(base_auto.y_transform.hi < 0.75);
+    assert_eq!(base_auto.end_pills.len(), 1);
+    assert_eq!(base_auto.end_pills[0].leg, leg_span);
+    assert_eq!(base_auto.end_pills[0].value_label, "52.5%");
+    assert_eq!(hover_disc_count(&base_auto.content), 0);
+
+    let base_logit = build_base_scene(
+        &inputs,
+        &vp,
+        plot,
+        &BaseSceneOptions {
+            scale: ChartScale::Logit,
+            curve_style: CurveStyle::Linear,
+            ..BaseSceneOptions::default()
+        },
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    assert!(!base_logit.is_empty);
+    assert_eq!(base_logit.end_pills.len(), 1);
+    assert_eq!(base_logit.end_pills[0].leg, leg_span);
+    let expected_edge = sample_series_at_ts(
+        &buf_span.timestamps_ms,
+        &buf_span.probs,
+        1.0,
+        6_000,
+        CurveSampleCtx {
+            viewport: &vp,
+            plot,
+            y_transform: &base_logit.y_transform,
+            curve_style: CurveStyle::Linear,
+        },
+    )
+    .expect("logit edge sample");
+    assert!((base_logit.end_pills[0].raw_y - expected_edge.point_y).abs() < 0.05);
+
+    let only_offscreen = [SeriesSceneInput {
+        leg: &leg_left,
+        label: SmolStr::new_static("Left"),
+        color_slot: 0,
+        buffer: &buf_left,
+        prob_scale: 1.0,
+    }];
+    let zoomed_empty_window = build_base_scene(
+        &only_offscreen,
+        &vp,
+        plot,
+        &BaseSceneOptions::default(),
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    assert!(!zoomed_empty_window.is_empty);
+    assert!(zoomed_empty_window.end_pills.is_empty());
+}
+
+#[test]
+fn single_point_series_decimation_matches_ts_to_x_center() {
+    let leg = test_leg("single");
+    let ts = 1_700_000_000_000i64;
+    let buf = make_buffer(&leg, &[(ts, 6300)]);
+    let mut vp = ChartViewport::default();
+    vp.set_data_bounds(ts, ts);
+    let plot = PlotRect::new(12.0, 20.0, 400.0, 200.0);
+    let y_tr = YScaleTransform::from_data(ChartScale::ZeroToHundred, 0.0, 1.0);
+    let mut out = Vec::new();
+
+    decimate_series_4pt_into(
+        &buf.timestamps_ms,
+        &buf.probs,
+        1.0,
+        &vp,
+        plot,
+        &y_tr,
+        &mut out,
+    );
+    assert_eq!(out.len(), 1);
+    let expected_x = plot.x + plot.width * 0.5;
+    assert!((out[0].x.0 - expected_x).abs() < 1e-4);
+    assert!((vp.ts_to_x(ts, plot) - expected_x).abs() < 1e-4);
+
+    let theme = Theme::dark();
+    let lang = test_lang();
+    let mut scratch = PredictionSceneScratch::default();
+    let inputs = [SeriesSceneInput {
+        leg: &leg,
+        label: SmolStr::new_static("Single"),
+        color_slot: 0,
+        buffer: &buf,
+        prob_scale: 1.0,
+    }];
+    let base = build_base_scene(
+        &inputs,
+        &vp,
+        plot,
+        &BaseSceneOptions::default(),
+        &theme,
+        &lang,
+        &mut scratch,
+    );
+    assert!(!base.is_empty);
+    assert_eq!(base.end_pills.len(), 1);
+    assert_eq!(base.end_pills[0].value_label, "63.0%");
+    assert_eq!(hover_disc_count(&base.content), 1);
+
+    let hover = evaluate_hover(
+        &inputs,
+        &base,
+        expected_x,
+        100.0,
+        false,
+        None,
+        OddsUnit::Percent,
+        UtcOffset::UTC,
+        &theme,
+        &lang,
+    )
+    .expect("single point hover");
+    assert_eq!(hover.snapped_ts_ms, ts);
+    assert!((hover.snapped_x - expected_x).abs() < 1e-4);
+    assert_eq!(hover.series_values.len(), 1);
+    assert!((hover.series_values[0].prob - 0.63).abs() < 1e-6);
 }
