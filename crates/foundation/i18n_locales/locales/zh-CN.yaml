@@ -1041,345 +1041,442 @@ widget:
     window_all: 全部
     window_label: 统计时间窗
   hyperliquid_wallet:
-    add: 添加监控地址
-    add_wallet: 添加钱包
-    adl: ADL 自动减仓
-    age_days: '%{value} 天前'
-    age_hours: '%{value} 小时前'
-    age_minutes: '%{value} 分钟前'
-    age_seconds: '%{value} 秒前'
-    alerts_button: 告警
-    alerts_enabled: 开启全局告警
-    alerts_enabled_hint: 对实时触发的大额或风险事件弹出通知并播放提示音（默认关闭）
-    alerts_event_large_fill: 大额开平仓
-    alerts_event_large_transfer: 大额充提与资金划转
-    alerts_event_liquidation: 强平 / ADL 事件
-    alerts_event_position_flip: 反手操作
-    alerts_events_heading: 触发事件类型
-    alerts_min_notional: 最小触发金额 (USD)
-    alerts_title: 实时告警设置
-    alerts_wallet_toggle: 启用该钱包告警
-    alpha_avg_loss: 平均亏损
-    alpha_avg_win: 平均盈利
-    alpha_fees: 手续费
-    alpha_funding_pnl: 资金费收益
-    alpha_long_pnl: 多头盈亏
-    alpha_net_pnl: 净盈亏
-    alpha_profile: 交易员 Alpha 画像
-    alpha_profit_factor: 盈亏比
-    alpha_realized_pnl: 已实现盈亏
-    alpha_short_pnl: 空头盈亏
-    alpha_win_rate: 胜率
-    alpha_wins_losses: '%{wins}胜 / %{losses}负'
-    already_monitored: 地址已在监控列表中
-    asset: 资产
-    asset_share: 资产份额
-    auto_deleveraged: 自动减仓
-    available: 可用
-    avg_entry: 成本均价
-    back: 返回总览
-    buy: 买入
-    cancel_edit: 取消
-    chart_click_filter_fills: 点击柱子筛选对应成交
-    chart_coin_pnl: 分币种盈亏归因
-    chart_daily_pnl: 日度已实现盈亏
-    chart_drawdown: 水下回撤曲线
-    chart_equity_pnl: 净值与累计盈亏
-    chart_execution_timeline: 操作时间轴
-    chart_exposure_allocation: 仓位敞口与资产分布
-    chart_hover_date: 日期
-    chart_hover_drawdown: 回撤
-    chart_hover_equity: 净值
-    chart_hover_fills: 成交笔数
-    chart_hover_pnl: 累计盈亏
-    chart_mode_equity: 净值曲线
-    chart_mode_pnl: 累计盈亏
-    chart_mode_timeline: 操作时间轴
-    chart_no_data: 该时间窗内暂无图表数据
-    clear_filters: 清除筛选
-    clear_time_filter: 清除时段筛选
-    close_long: 平多
-    close_short: 平空
-    closed_pnl: 平仓盈亏
-    coin: 币种
-    collateral: 抵押品
-    copied_address: 已复制地址
-    copy_address: 复制地址
-    copy_coin: 复制币种
-    copy_tx_hash: 复制交易哈希
-    ctx_clear_coin_filter: 清除币种筛选
-    ctx_copy_address: 复制钱包地址
-    ctx_copy_coin: 复制 %{coin}
-    ctx_copy_tx: 复制交易哈希
-    ctx_filter_coin: 仅看 %{coin}
-    ctx_open_address: 在 %{explorer} 打开钱包
-    ctx_open_tx: 在 %{explorer} 打开交易
-    ctx_view_wallet: 查看钱包详情
-    description: 监控 Hyperliquid 钱包持仓、绩效分析与实时异动
-    detail_tabs: 钱包详情
-    dex: DEX
-    dex_core: Core
-    direction: 方向
-    edit_wallet: 编辑钱包
-    effective_leverage: 有效杠杆
-    empty_addresses: <p align="center">暂无监控钱包，请在部件工具栏中添加监控地址。</p>
-    empty_fills: 该时间窗内暂无成交记录
-    empty_filtered_wallets: 当前分组标签下暂无匹配钱包
-    empty_funding: 该时间窗内暂无资金费流水
-    empty_historical_orders: 该时间窗内暂无历史委托
-    empty_monitored: 还没有监控钱包
-    empty_open_orders: 暂无当前挂单
-    empty_perps: 暂无永续合约持仓
-    empty_spot: 暂无现货持仓
-    empty_transfers: 该时间窗内暂无存取款或划转记录
-    empty_twap: 暂无 TWAP 拆单成交
-    empty_vaults: 暂无金库权益
-    entry: 入场均价
-    equity_share: 净值占比
-    error_codec: 处理 %{market} 钱包数据失败（%{operation}）
-    error_dex_read: 读取 %{dex} 的 %{market} 钱包数据失败：%{cause}
-    error_fetch_failed: '同步失败：%{cause}'
-    error_listing_missing: 本次读取涉及的某条挂牌不在 %{route} 的 %{market} 钱包行情目录中
-    error_rate_limited: 触发 Hyperliquid 请求限流，正在重试...
-    error_route_mismatch: '%{route} 的 %{market} 钱包行情目录与本次抓取的市场不一致'
-    error_stream_closed: '%{market} 钱包事件流已关闭'
-    error_subscription_buffer_full: '%{operation} 的 %{market} 钱包订阅缓冲区已达到 %{capacity} 条上限'
-    error_subscription_closed: '%{market} 钱包订阅已关闭'
-    explorer: 区块浏览器
-    explorer_hyperliquid: Hyperliquid 浏览器
-    explorer_hypurrscan: HypurrScan
-    fee: 费用
-    fee_token: 手续费币种
-    feed_cat_all: 全部事件
-    feed_cat_fills: 成交与仓位
-    feed_cat_liq_flips: 强平与反手
-    feed_cat_transfers: 资金划转
-    feed_count: '%{count} 条异动'
-    feed_empty: 暂无符合筛选条件的实时异动
-    feed_filter_all_wallets: 全部钱包
-    feed_filter_category: 事件类型
-    feed_filter_wallet: 钱包
-    feed_min_notional: 最小金额
-    feed_title: 跨钱包实时异动流
-    feed_waiting: 等待实时成交与资金变动...
-    filter_all_dexes: 全部 DEX
-    filter_all_tags: 全部标签
-    filter_dex: DEX
-    filter_tag: 分组标签
-    funding: 资金费用
-    funding_rate: 费率
-    funding_since_open: 累计资金费
-    gross_notional: 总敞口
-    hash: 交易哈希
-    hide_dust: 隐藏尘埃 (<$1)
-    history_24h: 24H
-    history_30d: 30D
-    history_7d: 7D
-    history_90d: 90D
-    history_window: 历史范围
-    hold: 冻结
-    increase_long: 加仓多
-    increase_short: 加仓空
-    invalid_address: 地址无效
-    kind: 类型
-    ledger_account_transfer: 永续 ↔ 现货划转
-    ledger_deposit: 充值
-    ledger_liquidation: 强平
-    ledger_spot_transfer: 现货划转
-    ledger_subaccount_transfer: 子账户划转
-    ledger_transfer: 内部划转
-    ledger_vault_deposit: 金库存入
-    ledger_vault_withdraw: 金库取出
-    ledger_withdraw: 提现
-    leverage: 杠杆
-    leverage_fmt: '%{value}x'
-    limit_banner: 已达到 %{limit} 个监控钱包上限
-    limit_reached: 已达到监控上限
-    liq_distance: 距强平
-    liquidated: 已强平
-    liquidation: 强平价
-    loading_history: 正在加载历史数据...
-    loading_wallet: 正在同步钱包状态...
-    locked_until: 解锁倒计时
-    long: 多
-    long_notional: 多头
-    long_short_ratio: 多空敞口
-    long_to_short: 多转空
-    maint_margin: 维持保证金
-    maint_risk: 保证金风险
-    manage_addresses: 管理监控地址
-    manage_wallets: 管理钱包
-    margin: 保证金
-    margin_health: 保证金健康度
-    margin_mode_cross: 全仓
-    margin_mode_isolated: 逐仓
-    margin_risk_high: 高危
-    margin_risk_low: 安全
-    margin_risk_medium: 偏高
-    margin_risk_score: 风险评分
-    margin_usage: 保证金使用率
-    mark: 标记价格
-    max_drawdown: 最大回撤
-    monitored_count: '已监控/监控上限 %{current}/%{limit}'
-    move_down: 下移
-    move_up: 上移
-    nav_live_feed: 实时异动流
-    nav_overview: 全部总览
-    nav_wallet_detail: 钱包详情
-    net_exposure: 净敞口
-    open_address_explorer: 在 %{explorer} 中查看地址
-    open_in_explorer: 在 %{explorer} 中打开
-    open_long: 开多
-    open_short: 开空
-    open_tx_explorer: 在 %{explorer} 中查看交易
-    order_id: 委托 ID
-    order_type: 订单类型
-    order_type_limit: 限价
-    order_type_market: 市价
-    order_type_stop: 止损
-    order_type_tp: 止盈
-    orig_quantity: 原始数量
-    period_pnl: 周期盈亏
-    period_roi: 收益率
-    period_volume: 周期成交量
-    perp_equity: 永续净值
-    perpetual_value: 永续合约持仓价值
-    placeholder: 钱包地址
-    position: 仓位
-    position_value: 持仓价值
-    price: 价格
-    privacy_hide: 隐藏资产金额（隐私模式）
-    privacy_masked: '••••'
-    privacy_show: 显示资产金额
-    quantity: 数量
-    range_24h: 24H
-    range_30d: 30D
-    range_7d: 7D
-    range_all: 全部
-    range_label: 时间窗
-    realized_pnl: 已实现盈亏
-    reduce_long: 减仓多
-    reduce_only: 仅减仓
-    reduce_short: 减仓空
-    refresh: 刷新当前页
-    refresh_all: 刷新全部
-    remove_address: 删除监控地址 %{address}
-    retry_failed: 重试 %{value} 个失败钱包
-    retry_failed_one: 重试 %{value} 个失败钱包
-    roe: ROE%
-    save_wallet: 保存
-    scope_perp: 仅永续
-    scope_total: 全账户
-    scroll_addresses: 滚动监控地址
-    scroll_rows: 滚动钱包数据行
-    search_coin: 搜索币种...
-    sell: 卖出
-    share: 占比%
-    short: 空
-    short_notional: 空头
-    short_to_long: 空转多
-    side: 方向
-    sidebar_toggle: 切换侧边栏
-    sidebar_wallets: 监控钱包
-    size: 数量
-    sort_asc: 升序
-    sort_by: 排序
-    sort_desc: 降序
-    sort_equity: 总净值
-    sort_manual: 手动顺序
-    sort_period_pnl: 周期盈亏
-    sort_upnl: 未实现盈亏
-    spot: 现货
-    spot_buy: 现货买入
-    spot_equity: 现货价值
-    spot_sell: 现货卖出
-    spot_upnl: 现货未实现盈亏
-    spot_value: 现货持仓价值
-    start_position: 成交前仓位
-    status: 状态
-    status_canceled: 已撤单
-    status_degraded: 同步异常
-    status_filled: 已成交
-    status_live: 实时同步
-    status_margin_canceled: 保证金不足撤单
-    status_open: 挂单中
-    status_reconnecting: 正在重连...
-    status_rejected: 已拒绝
-    status_triggered: 已触发
-    subtab_funding: 资金费用
-    subtab_historical_orders: 历史委托
-    subtab_open_orders: 当前挂单
-    subtab_perps: 永续持仓
-    subtab_spot: 现货持仓
-    subtab_transfers: 存取款与转账
-    subtab_twap: TWAP
-    subtab_vaults: 金库权益
-    switch_wallet: 切换钱包
-    tab_analytics: 概览分析
-    tab_fills: 成交
-    tab_historical_orders: 历史委托
-    tab_ledger: 资金
-    tab_open_orders: 挂单
-    tab_orders: 委托
-    tab_perpetual: 永续合约持仓
-    tab_positions: 持仓
-    tab_spot: 现货持仓
-    tab_trades: 最近成交
-    time: 时间
-    timeline_24h: 24H
-    timeline_6h: 6H
-    timeline_7d: 7D
-    timeline_bucket_filtered: '筛选时段: %{range}'
-    timeline_end: 现在
-    timeline_loading: 正在加载近期成交
-    timeline_marker: '%{side}标记，%{value} 笔成交'
-    timeline_marker_one: '%{side}标记，%{value} 笔成交'
-    timeline_metric: 指标
-    timeline_metric_count: 成交笔数
-    timeline_metric_notional: 名义成交额
-    timeline_metric_realized_pnl: 已实现盈亏
-    timeline_start: 6小时前
-    timeline_title: '操作时间轴：'
-    title: Hyperliquid 钱包
-    toast_large_fill_body: 名义金额 %{notional} · 成交价 %{price}
-    toast_large_fill_title: '%{wallet}：%{direction} %{coin}'
-    toast_large_transfer_body: '%{amount} %{asset} (%{notional})'
-    toast_large_transfer_title: '%{wallet}：%{kind}'
-    toast_liquidation_body: 名义金额 %{notional} · 价格 %{price}
-    toast_liquidation_title: '%{wallet}：%{direction} %{coin}'
-    toast_position_flip_body: '%{direction} · 名义金额 %{notional}'
-    toast_position_flip_title: '%{wallet}：反手 %{coin}'
-    total: 总数量
-    total_equity: 总净值
-    trigger_price: 触发价格
-    twap_id: TWAP ID
-    unknown: 未知
-    unrealized_pnl: 未实现盈亏
-    update_wallet: 更新钱包
-    usd_value: USD 价值
-    value: 价值
-    vault: 金库
-    vault_equity: 金库权益
-    vault_lock_days: '%{days}天 %{hours}小时'
-    vault_lock_hours: '%{hours}小时 %{minutes}分'
-    vault_lock_minutes: '%{minutes}分'
-    vault_unlocked: 已解锁
-    view_details: 查看详情
-    waiting_venue_desc: 请先连接 Hyperliquid 市场数据源，以监控钱包持仓与实时异动。
-    waiting_venue_title: Hyperliquid 未连接
-    wallet: 钱包
-    wallet_address_label: EVM 地址
-    wallet_alerts_label: 开启告警
-    wallet_alias_label: 别名
-    wallet_alias_placeholder: 可选别名（最多 24 字符）
-    wallet_color_label: 颜色标记
-    wallet_count: '%{count} 个钱包'
-    wallet_count_one: '%{count} 个钱包'
-    wallet_note_label: 备注
-    wallet_note_placeholder: 可选备注或策略说明
-    wallet_tags_label: 分组标签
-    wallet_tags_placeholder: 逗号分隔标签（如 whale, fund）
-    withdrawable: 可提余额
+    activity:
+      amount: 金额
+      asset: 资产
+      builder_fee: 渠道费
+      cat_all: 全部事件
+      cat_fills: 成交与仓位
+      cat_liq_flips: 强平与反手
+      cat_transfers: 充提与划转
+      cat_twap: TWAP
+      closed_pnl: 平仓盈亏
+      coin: 币种
+      count: '%{count} 条动态'
+      dir_adl: ADL 自动减仓
+      dir_close_long: 平多
+      dir_close_short: 平空
+      dir_incoming: 转入
+      dir_increase_long: 加仓多
+      dir_increase_short: 加仓空
+      dir_liquidated: 强平
+      dir_long_to_short: 多转空
+      dir_open_long: 开多
+      dir_open_short: 开空
+      dir_outgoing: 转出
+      dir_reduce_long: 减仓多
+      dir_reduce_short: 减仓空
+      dir_short_to_long: 空转多
+      dir_spot_buy: 现货买入
+      dir_spot_sell: 现货卖出
+      direction: 方向
+      fee: 手续费
+      fills_truncated_10k: 历史成交触及 10k 上限
+      filter_category: 事件类型
+      filter_min_notional: 最小金额
+      filter_wallet: 钱包
+      funding_payment: 资金费
+      funding_rate: 费率
+      hash: 交易哈希
+      kind: 类型
+      ledger_account_transfer: 永续与现货互转
+      ledger_borrow_lend: 借贷变动
+      ledger_deposit: 充值
+      ledger_liquidation: 强平清算
+      ledger_spot_transfer: 现货划转
+      ledger_staking_transfer: 质押划转
+      ledger_subaccount_transfer: 子账户划转
+      ledger_transfer: 内部划转
+      ledger_vault_deposit: 金库存入
+      ledger_vault_withdraw: 金库取出
+      ledger_withdraw: 提现
+      notional: 名义额
+      orders_truncated_2k: 历史委托触及 2k 上限
+      price: 价格
+      roi_cashflow_notice: 收益率已受统计周期内充提划转影响
+      size: 数量
+      subtab_fills: 成交明细
+      subtab_funding: 资金费
+      subtab_ledger: 出入金与划转
+      subtab_live_feed: 实时动态流
+      time: 时间
+      wallet: 钱包
+    alerts:
+      liq_distance_pct_label: 强平距离预警阈值 (%)
+      master_enable: 开启全局告警
+      master_hint: 按需开启监控钱包实时弹窗与声音告警（默认关闭）
+      min_notional_label: 最小触发金额 (USD)
+      rule_large_fill: 大额成交（开仓 / 平仓）
+      rule_large_transfer: 大额充提与划转
+      rule_liq_distance: 强平距离过近预警
+      rule_liquidation: 强平与 ADL 事件
+      rule_position_flip: 仓位反手（多空互转）
+      rule_twap: 活跃 TWAP 启动与结束
+      rules_heading: 触发规则
+      sound_toggle: 声音提示
+      title: 实时告警设置
+      toast_fill_body: '名义金额 %{notional} · 价格 %{price}'
+      toast_fill_title: '%{wallet}：%{direction} %{coin}'
+      toast_flip_body: '%{direction} · 名义金额 %{notional}'
+      toast_flip_title: '%{wallet}：反手 %{coin}'
+      toast_liq_body: '名义金额 %{notional} · 价格 %{price}'
+      toast_liq_dist_body: '%{coin} 距强平仅 %{distance}（标记价 %{price}）'
+      toast_liq_dist_title: '%{wallet}：强平距离预警'
+      toast_liq_title: '%{wallet}：%{direction} %{coin}'
+      toast_toggle: 弹窗通知
+      toast_transfer_body: '%{amount} %{asset} (%{notional})'
+      toast_transfer_title: '%{wallet}：%{kind}'
+      toast_twap_body: '%{side} %{size} %{coin} · %{status}'
+      toast_twap_title: '%{wallet}：TWAP %{coin}'
+    analytics:
+      avg_loss: 平均亏损
+      avg_win: 平均盈利
+      bundle_comparison_title: 多钱包 / 组合收益对比
+      chart_coin_net_pnl: 分币种净盈亏
+      chart_drawdown_label: 水下回撤
+      chart_drawdown_toggle: 回撤副图
+      chart_equity_pnl: 净值与累计盈亏
+      chart_exposure_risk: 敞口与风控仪表
+      chart_net_pnl_daily: 净盈亏归因与每日盈亏
+      click_bar_filter: 点击柱状条筛选对应币种成交
+      fees: 手续费
+      funding_pnl: 资金费盈亏
+      hover_date: 日期
+      hover_drawdown: 回撤
+      hover_equity: 净值
+      hover_fills: 成交数
+      hover_net_pnl: 净盈亏
+      hover_pnl: 累计盈亏
+      long_exposure: 多头敞口
+      long_pnl: 多头盈亏
+      max_drawdown: 最大回撤
+      mode_cum_pnl: 累计盈亏
+      mode_equity: 净值
+      net_exposure: 净敞口
+      net_pnl: 净盈亏
+      no_data: 当前时间窗暂无图表数据
+      profit_factor: 盈亏比
+      realized_trading_pnl: 已实现交易盈亏
+      scope_perp: 仅永续
+      scope_total: 全账户
+      short_exposure: 空头敞口
+      short_pnl: 空头盈亏
+      win_rate: 胜率
+      wins_losses: '%{wins}胜 / %{losses}负'
+    context:
+      clear_coin_filter: 清除币种筛选
+      copied_address: 已复制钱包地址
+      copied_coin: '已复制 %{coin}'
+      copied_tx: 已复制交易哈希
+      copy_address: 复制钱包地址
+      copy_coin: '复制 %{coin}'
+      copy_tx: 复制交易哈希
+      delete_wallet: 删除钱包
+      downgrade_rest: 降级为 REST 轮询
+      edit_wallet: 编辑钱包
+      filter_coin: '仅看 %{coin}'
+      merge_subaccounts: 合并主账户与子账户
+      open_explorer: '在 %{explorer} 打开钱包'
+      open_tx_explorer: '在 %{explorer} 打开交易'
+      pin_wallet: 置顶
+      publish_instrument: '联动 %{coin} 至同组窗格'
+      retry_wallet: 重试同步
+      unpin_wallet: 取消置顶
+      upgrade_ws: 升级为实时 WS
+    empty:
+      add_wallet_cta: 添加 / 批量导入钱包
+      loading_history: 正在加载历史数据...
+      loading_wallet: 正在同步钱包状态...
+      no_activity: 暂无符合筛选条件的实时动态
+      no_borrow_lend: 暂无借贷仓位
+      no_bundles: 暂无自定义组合
+      no_fills: 该时间窗内暂无成交记录
+      no_funding: 该时间窗内暂无资金费记录
+      no_historical_orders: 该时间窗内暂无历史委托
+      no_ledger: 该时间窗内暂无充提或划转记录
+      no_orders: 暂无活跃挂单
+      no_positions: 暂无永续持仓
+      no_spot: 暂无现货资产
+      no_twap: 暂无活跃或历史 TWAP 委托
+      no_vaults_staking: 暂无金库仓位或 HYPE 质押
+      no_wallets_desc: 添加最多 50 个 Hyperliquid 钱包地址或创建自定义组合，实时监控仓位风控、资金费与鲸鱼异动。
+      no_wallets_title: 尚未添加监控钱包
+      waiting_feed: 等待实时成交与账本动态...
+    error:
+      address_book_recovered: '检测到损坏的 Hyperliquid 地址薄并已重置恢复（备份：%{path}）'
+      address_book_save_failed: '保存 Hyperliquid 地址薄失败：%{cause}'
+      bundle_limit_reached: '已达到 %{limit} 个自定义组合上限'
+      bundle_name_required: 请输入组合名称
+      connect_hyperliquid: 连接 Hyperliquid
+      disconnected_desc: 请连接 Hyperliquid 市场数据源以获取实时持仓与动态；断连期间仍可管理全局钱包薄。
+      disconnected_title: Hyperliquid 未连接
+      duplicate_address: 该地址已在地址薄中
+      endpoint_failed: '%{endpoint} 同步失败：%{cause}'
+      invalid_address: 无效的 EVM 钱包地址
+      open_connections: 打开连接中心
+      rate_limited: 触发 Hyperliquid 请求限流，正在退避重试...
+      retry_failed_count: '重试 %{count} 个失败钱包'
+      retry_failed_count_one: '重试 %{count} 个失败钱包'
+      retry_wallet: 重试
+      wallet_limit_reached: '已达到 %{limit} 个监控钱包上限'
+    kpi:
+      eff_leverage: 有效杠杆
+      fee_tier: 费率等级
+      funding_carry_24h: 预计 24h 资金费
+      funding_carry_hourly: 预计 1h 资金费
+      leverage_fmt: '%{value}x'
+      long_short_bias: 多空偏向
+      ltv: 借贷率 LTV
+      margin_usage: 保证金率
+      mode_portfolio_margin: 组合保证金
+      mode_standard: 标准账户
+      mode_unified: 统一账户
+      perp_equity: 永续净值
+      perp_upnl: 永续浮盈
+      role_agent: 代理地址
+      role_missing: 未激活地址
+      role_subaccount: 子账户
+      role_user: 主账户
+      role_vault: 金库账户
+      spot_equity: 现货净值
+      spot_upnl: 现货浮盈
+      staked_equity: 质押净值
+      total_equity: 总净值
+      total_upnl: 总未实现盈亏
+      vault_equity: 金库净值
+      withdrawable: 可提余额
+    manage:
+      address_label: EVM 地址
+      address_placeholder: 0x... 钱包地址
+      alerts_wallet_toggle: 启用该钱包告警
+      alias_label: 别名
+      alias_placeholder: 可选别名（最多 24 字符）
+      batch_import_action: 批量导入
+      batch_import_label: 添加或批量导入（每行一个地址，支持 地址,别名）
+      batch_import_placeholder: 输入 0x... 或 0x..., 鲸鱼 A
+      batch_import_result: '已导入 %{added} 个钱包（跳过 %{skipped} 条）'
+      bundle_edit: 编辑组合
+      bundle_include_subs: 自动包含子账户
+      bundle_members_label: 成员钱包
+      bundle_name_label: 组合名称
+      bundle_name_placeholder: 例如：核心鲸鱼（最多 32 字符）
+      bundle_new: 新建组合
+      cancel: 取消
+      color_label: 颜色标记
+      confirm_delete_bundle_body: '确认删除自定义组合“%{name}”？成员钱包仍将保留在地址薄中。'
+      confirm_delete_bundle_title: 删除组合
+      confirm_delete_wallet_body: '确认从全局共享地址薄中移除“%{wallet}”？所有 Hyperliquid 钱包窗格将同步更新。'
+      confirm_delete_wallet_title: 删除钱包
+      delete: 删除
+      edit_wallet: 编辑钱包
+      explorer_hyperliquid: Hyperliquid 浏览器
+      explorer_hypurrscan: HypurrScan
+      explorer_label: 区块浏览器
+      note_label: 备注
+      note_placeholder: 可选策略或交易员备注
+      role_check_agent_warning: 该地址为 API Agent 代理地址（代主账户签名），自身通常无持仓或余额。
+      role_check_missing_warning: 该地址在 Hyperliquid 上暂无激活记录。
+      role_check_warning: '检测到账户角色：%{role}'
+      save: 保存
+      stream_mode_label: 实时 WS
+      tab_bundles: 自定义组合
+      tab_wallets: 监控钱包
+      tags_label: 标签
+      tags_placeholder: 逗号分隔标签（如 whale, fund）
+      title: 管理钱包与组合
+    orders:
+      buy: 买
+      coin: 币种
+      dist_mark: 距标记价
+      filled_progress: 成交进度
+      order_id: 委托 ID
+      price: 价格
+      reduce_only: 仅减仓
+      sell: 卖
+      side: 方向
+      size: 数量
+      status: 状态
+      status_canceled: 已撤单
+      status_completed: 已完成
+      status_filled: 已成交
+      status_margin_canceled: 保证金不足撤单
+      status_open: 挂单中
+      status_rejected: 已拒绝
+      status_running: 执行中
+      status_terminated: 已终止
+      status_triggered: 已触发
+      subtab_historical: 历史委托
+      subtab_open: 活跃挂单
+      subtab_twap: TWAP 监控
+      tif: 有效类型
+      time: 时间
+      tpsl: 止盈止损
+      trigger: 触发价
+      twap_active_section: 活跃 TWAP
+      twap_eta: 剩余时间
+      twap_history_section: TWAP 历史记录
+      twap_id: TWAP ID
+      twap_remaining: 剩余名义额
+      twap_slices: 切片数
+      type: 类型
+      type_limit: 限价
+      type_market: 市价
+      type_stop: 止损
+      type_tp: 止盈
+      wallet: 钱包
+    overview:
+      col_equity: 总净值
+      col_margin_risk: 保证金风险
+      col_period_pnl: 周期盈亏
+      col_positions: 持仓数
+      col_roi: 收益率
+      col_stream: 同步方式
+      col_upnl: 未实现盈亏
+      col_volume: 成交量
+      col_wallet: 钱包
+      compact_equity_curve: 净值曲线
+      open_detail: 查看详情
+      risk_critical: 高危
+      risk_elevated: 偏高
+      risk_healthy: 健康
+      sort_equity: 总净值
+      sort_manual: 置顶 / 手动
+      sort_period_pnl: 周期盈亏
+      sort_upnl: 未实现盈亏
+      top_positions: 重点持仓
+    positions:
+      asset: 资产
+      available: 可用
+      avg_cost: 成本均价
+      borrow_apy: 借款 APY
+      borrowed: 已借出
+      coin: 币种
+      collateral: 抵押品
+      delegation_rewards: 质押收益
+      dex: DEX
+      dex_core: 主网 Core
+      entry: 开仓均价
+      funding_carry: 24h 资金费
+      funding_cum: 累计资金费
+      health: 健康度
+      hold: 冻结
+      leader: 管理人
+      leverage: 杠杆
+      liq_dist: 距强平
+      liq_price: 强平价
+      lock_days: '%{days}天 %{hours}小时'
+      lock_hours: '%{hours}小时 %{minutes}分'
+      lock_minutes: '%{minutes}分'
+      long: 多
+      margin: 保证金
+      margin_cross: 全仓
+      margin_isolated: 逐仓
+      mark: 标记价
+      notional: 名义价值
+      pending_unstake: 赎回中
+      roe: ROE%
+      short: 空
+      side: 方向
+      size: 数量
+      staked_hype: 质押 HYPE
+      staking_section: HYPE 原生质押
+      subtab_borrow_lend: 借贷
+      subtab_perps: 永续持仓
+      subtab_spot: 现货
+      subtab_vaults_staking: 金库与质押
+      supply_apy: 存款 APY
+      total: 总数量
+      unlock: 解锁倒计时
+      unlocked: 已解锁
+      upnl: 未实现盈亏
+      usd_value: USD 价值
+      validator: 验证节点
+      vault_apr: 年化 APR
+      vault_name: 金库
+      vaults_section: 金库仓位
+      wallet: 钱包
+    sidebar:
+      add_manage: 添加 / 管理
+      all_wallets_placeholder: 全部钱包
+      click_again_all_hint: 再次点击返回全部钱包
+      collapse: 收起侧栏
+      empty_search: 无匹配的组合或钱包
+      expand: 展开侧栏
+      merge_subaccounts: 合并子账户
+      pin: 置顶
+      search_placeholder: 搜索组合或钱包...
+      section_bundles: 自定义组合
+      section_wallets: '监控钱包 (%{count}/%{limit})'
+      subaccounts_count: '%{count} 个子账户'
+      subaccounts_count_one: '%{count} 个子账户'
+      unpin: 取消置顶
+      wallets_count: '%{count} 个钱包'
+      wallets_count_one: '%{count} 个钱包'
+    stream:
+      age_days: '%{value} 天前'
+      age_hours: '%{value} 小时前'
+      age_just_now: 刚刚
+      age_minutes: '%{value} 分钟前'
+      age_seconds: '%{value} 秒前'
+      badge_degraded: 降级
+      badge_failed: 错误
+      badge_reconnecting: 重连
+      badge_rest: REST
+      badge_ws: WS
+      downgrade_rest: 降级为 REST 轮询
+      mode_rest: REST 轮询
+      mode_ws: 实时 WS
+      quota_label: 'WS %{used}/%{max}'
+      swap_confirm: 确认替换 WS 席位
+      swap_description: '全部 %{max} 个实时 WS 席位已满。请选择一个现有常驻 WS 钱包降级为 REST 轮询，以换位升级 %{wallet}：'
+      swap_slot_full_hint: 'WS 席位已满 (%{used}/%{max}) — 点击换位升级'
+      swap_title: 替换实时 WS 席位
+      tooltip_degraded: '部分端点同步降级 · 更新于 %{age}'
+      tooltip_failed: '同步失败 · %{cause}'
+      tooltip_reconnecting: '正在重连实时 WS 流（席位 %{used}/%{max}）'
+      tooltip_rest_background: '后台 REST 轮询 · 更新于 %{age}'
+      tooltip_rest_focused: '焦点快速 REST 轮询（WS 席位 %{used}/%{max} 已满）· 更新于 %{age}'
+      tooltip_ws_permanent: '常驻实时 WS 流（席位 %{used}/%{max}）· 更新于 %{age}'
+      tooltip_ws_temp_focus: '焦点临时借位 WS 流（席位 %{used}/%{max}）· 更新于 %{age}'
+      upgrade_ws: 升级为实时 WS
+    tabs:
+      activity: 动态与流水
+      analytics: 绩效分析
+      orders: 挂单与 TWAP
+      overview: 总览
+      positions: 持仓与资产
+    toolbar:
+      alerts: 告警
+      clear_filters: 清除筛选
+      csv_copied: 已复制 CSV 到剪贴板
+      dust_1: 隐藏 $1 以下
+      dust_10: 隐藏 $10 以下
+      dust_100: 隐藏 $100 以下
+      dust_label: 粉尘过滤
+      dust_off: 全部显示
+      export_csv: 复制 CSV
+      filter_all: 全部
+      filter_all_dexes: 全部 DEX
+      filter_all_tags: 全部标签
+      filter_dex: DEX
+      filter_tag: 标签
+      more_actions: 更多选项
+      privacy_hide: 隐藏金额（隐私模式）
+      privacy_masked: '••••'
+      privacy_show: 显示金额
+      refresh: 刷新
+      search_coin: 筛选币种...
+      sort_asc: 升序
+      sort_by: 排序
+      sort_desc: 降序
+      view_cards: 卡片网格
+      view_table: 对比表
+      window_24h: 24H
+      window_30d: 30D
+      window_7d: 7D
+      window_90d: 90D
+      window_all: 全部
+      window_label: 时间窗
   market_indices:
     add_featured_cta: 一键添加核心宏观指数
     asset_classes:

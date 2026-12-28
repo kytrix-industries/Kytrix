@@ -2,7 +2,7 @@ use std::{borrow::Cow, fmt, io::Read};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use data_core::{
-    address::EvmTxHash,
+    address::{EvmAddress, EvmTxHash},
     decimal::{Decimal, parse_decimal},
     time::UnixMillis,
 };
@@ -14,7 +14,7 @@ use market_model::{
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+    de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
 use smol_str::{SmolStr, format_smolstr};
@@ -43,6 +43,48 @@ impl Visitor<'_> for WireDecimalVisitor {
 impl<'de> Deserialize<'de> for WireDecimal {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_str(WireDecimalVisitor)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WireNumDecimal(pub Decimal);
+
+struct WireNumDecimalVisitor;
+
+impl Visitor<'_> for WireNumDecimalVisitor {
+    type Value = WireNumDecimal;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a hyperliquid decimal string or finite number")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        parse_decimal(value)
+            .map(WireNumDecimal)
+            .ok_or_else(|| E::custom("invalid hyperliquid decimal"))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(WireNumDecimal(Decimal::from(value)))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(WireNumDecimal(Decimal::from(value)))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        if !value.is_finite() {
+            return Err(E::custom("non-finite hyperliquid number"));
+        }
+        Decimal::try_from(value)
+            .map(WireNumDecimal)
+            .map_err(|_| E::custom("hyperliquid number out of decimal range"))
+    }
+}
+
+impl<'de> Deserialize<'de> for WireNumDecimal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WireNumDecimalVisitor)
     }
 }
 
@@ -212,9 +254,25 @@ pub(crate) struct InfoUserLedgerReq<'a> {
     pub user: &'a str,
     #[serde(rename = "startTime")]
     pub start_time: i64,
+    #[serde(rename = "endTime", skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<i64>,
 }
 
 impl HyperliquidInfoReq for InfoUserLedgerReq<'_> {
+    fn info_kind(&self) -> &'static str {
+        self.kind
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct InfoVaultDetailsReq<'a> {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    #[serde(rename = "vaultAddress")]
+    pub vault_address: &'a str,
+}
+
+impl HyperliquidInfoReq for InfoVaultDetailsReq<'_> {
     fn info_kind(&self) -> &'static str {
         self.kind
     }
@@ -242,6 +300,8 @@ impl HyperliquidInfoReq for InfoUserFundingReq<'_> {
 pub(crate) struct WirePerpMeta {
     #[serde(rename = "universe")]
     pub universe: Vec<WirePerpAsset>,
+    #[serde(default, rename = "collateralToken")]
+    pub collateral_token: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -258,6 +318,8 @@ pub(crate) struct WirePerpAsset {
 pub(crate) struct WirePerpDex {
     #[serde(rename = "name")]
     pub name: SmolStr,
+    #[serde(default, rename = "collateralToken")]
+    pub collateral_token: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -428,12 +490,20 @@ pub(crate) struct WireTrade {
 pub(crate) struct WireSpotClearinghouseState {
     #[serde(default, rename = "balances")]
     pub balances: Vec<WireSpotBalance>,
+    #[serde(default, rename = "portfolioMarginEnabled")]
+    pub portfolio_margin_enabled: bool,
+    #[serde(default, rename = "portfolioMarginRatio")]
+    pub portfolio_margin_ratio: Option<WireDecimal>,
+    #[serde(default, rename = "tokenToAvailableAfterMaintenance")]
+    pub token_to_available_after_maintenance: Vec<(u32, WireDecimal)>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct WireSpotBalance {
     #[serde(rename = "coin")]
     pub coin: SmolStr,
+    #[serde(default, rename = "token")]
+    pub token: Option<u32>,
     #[serde(rename = "total")]
     pub total: WireDecimal,
     #[serde(rename = "hold")]
@@ -480,6 +550,8 @@ pub(crate) struct WireLeverage {
     pub kind: SmolStr,
     #[serde(rename = "value")]
     pub value: u32,
+    #[serde(default, rename = "rawUsd")]
+    pub raw_usd: Option<WireDecimal>,
 }
 
 #[derive(Deserialize)]
@@ -510,8 +582,12 @@ pub(crate) struct WirePerpPosition {
 
 #[derive(Deserialize)]
 pub(crate) struct WireCumFunding {
+    #[serde(default, rename = "allTime")]
+    pub all_time: Option<WireDecimal>,
     #[serde(rename = "sinceOpen")]
     pub since_open: WireDecimal,
+    #[serde(default, rename = "sinceChange")]
+    pub since_change: Option<WireDecimal>,
 }
 
 #[derive(Deserialize)]
@@ -536,10 +612,18 @@ pub(crate) struct WireOpenOrder {
     pub reduce_only: bool,
     #[serde(default, rename = "triggerPx")]
     pub trigger_px: Option<WireDecimal>,
+    #[serde(default, rename = "triggerCondition")]
+    pub trigger_condition: Option<SmolStr>,
+    #[serde(default, rename = "tif")]
+    pub tif: Option<SmolStr>,
+    #[serde(default, rename = "cloid")]
+    pub cloid: Option<SmolStr>,
     #[serde(default, rename = "isTrigger")]
     pub is_trigger: bool,
     #[serde(default, rename = "isPositionTpsl")]
     pub is_position_tpsl: bool,
+    #[serde(default, rename = "children")]
+    pub children: Vec<WireOpenOrder>,
 }
 
 #[derive(Deserialize)]
@@ -550,6 +634,16 @@ pub(crate) struct WireHistoricalOrder {
     pub status: SmolStr,
     #[serde(rename = "statusTimestamp")]
     pub status_timestamp: UnixMillis,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireFillLiquidation {
+    #[serde(default, rename = "liquidatedUser")]
+    pub liquidated_user: Option<SmolStr>,
+    #[serde(default, rename = "markPx")]
+    pub mark_px: Option<WireDecimal>,
+    #[serde(default, rename = "method")]
+    pub method: Option<SmolStr>,
 }
 
 #[derive(Deserialize)]
@@ -580,10 +674,14 @@ pub(crate) struct WireUserFill {
     pub fee: WireDecimal,
     #[serde(default, rename = "feeToken")]
     pub fee_token: SmolStr,
+    #[serde(default, rename = "builderFee")]
+    pub builder_fee: Option<WireDecimal>,
+    #[serde(default, rename = "twapId")]
+    pub twap_id: Option<u64>,
     #[serde(rename = "tid")]
     pub tid: u64,
     #[serde(default, rename = "liquidation")]
-    pub liquidation: Option<IgnoredAny>,
+    pub liquidation: Option<WireFillLiquidation>,
 }
 
 #[derive(Deserialize)]
@@ -594,6 +692,14 @@ pub(crate) struct WireLedgerUpdate {
     pub hash: Option<SmolStr>,
     #[serde(rename = "delta")]
     pub delta: WireLedgerDelta,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireLiquidatedPosition {
+    #[serde(rename = "coin")]
+    pub coin: SmolStr,
+    #[serde(rename = "szi")]
+    pub szi: WireDecimal,
 }
 
 #[derive(Deserialize)]
@@ -620,6 +726,26 @@ pub(crate) struct WireLedgerDelta {
     pub destination: Option<SmolStr>,
     #[serde(default, rename = "toPerp")]
     pub to_perp: Option<bool>,
+    #[serde(default, rename = "fee")]
+    pub fee: Option<WireDecimal>,
+    #[serde(default, rename = "commission")]
+    pub commission: Option<WireDecimal>,
+    #[serde(default, rename = "vault")]
+    pub vault: Option<SmolStr>,
+    #[serde(default, rename = "leverageType")]
+    pub leverage_type: Option<SmolStr>,
+    #[serde(default, rename = "liquidatedNtlPos")]
+    pub liquidated_ntl_pos: Option<WireDecimal>,
+    #[serde(default, rename = "accountValue")]
+    pub account_value: Option<WireDecimal>,
+    #[serde(default, rename = "liquidatedPositions")]
+    pub liquidated_positions: Vec<WireLiquidatedPosition>,
+    #[serde(default, rename = "operation")]
+    pub operation: Option<SmolStr>,
+    #[serde(default, rename = "interestAmount")]
+    pub interest_amount: Option<WireDecimal>,
+    #[serde(default, rename = "isDeposit")]
+    pub is_deposit: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -673,6 +799,410 @@ pub(crate) struct WireTwapSliceFill {
     pub fill: WireUserFill,
     #[serde(rename = "twapId")]
     pub twap_id: u64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireBorrowLendAmount {
+    #[serde(rename = "basis")]
+    pub basis: WireDecimal,
+    #[serde(rename = "value")]
+    pub value: WireDecimal,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireBorrowLendTokenEntry {
+    #[serde(rename = "borrow")]
+    pub borrow: WireBorrowLendAmount,
+    #[serde(rename = "supply")]
+    pub supply: WireBorrowLendAmount,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireBorrowLendUserState {
+    #[serde(default, rename = "tokenToState")]
+    pub token_to_state: Vec<(u32, WireBorrowLendTokenEntry)>,
+    #[serde(default, rename = "health")]
+    pub health: SmolStr,
+    #[serde(default, rename = "healthFactor")]
+    pub health_factor: Option<WireNumDecimal>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireDelegatorSummary {
+    #[serde(rename = "delegated")]
+    pub delegated: WireDecimal,
+    #[serde(rename = "undelegated")]
+    pub undelegated: WireDecimal,
+    #[serde(rename = "totalPendingWithdrawal")]
+    pub total_pending_withdrawal: WireDecimal,
+    #[serde(rename = "nPendingWithdrawals")]
+    pub n_pending_withdrawals: u32,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireDelegation {
+    #[serde(rename = "validator")]
+    pub validator: SmolStr,
+    #[serde(rename = "amount")]
+    pub amount: WireDecimal,
+    #[serde(rename = "lockedUntilTimestamp")]
+    pub locked_until_timestamp: UnixMillis,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireDelegatorReward {
+    #[serde(rename = "time")]
+    pub time: UnixMillis,
+    #[serde(rename = "source")]
+    pub source: SmolStr,
+    #[serde(rename = "totalAmount")]
+    pub total_amount: WireDecimal,
+}
+
+struct SeqCountVisitor;
+
+impl<'de> Visitor<'de> for SeqCountVisitor {
+    type Value = u32;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut count = 0u32;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
+}
+
+fn deserialize_seq_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    deserializer.deserialize_seq(SeqCountVisitor)
+}
+
+struct LatestAccountValueSeqVisitor;
+
+impl<'de> Visitor<'de> for LatestAccountValueSeqVisitor {
+    type Value = Option<Decimal>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an accountValueHistory sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut latest = None;
+        while let Some((_ts, value)) = seq.next_element::<(IgnoredAny, WireNumDecimal)>()? {
+            latest = Some(value.0);
+        }
+        Ok(latest)
+    }
+}
+
+struct LatestAccountValueSeqSeed;
+
+impl<'de> DeserializeSeed<'de> for LatestAccountValueSeqSeed {
+    type Value = Option<Decimal>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(LatestAccountValueSeqVisitor)
+    }
+}
+
+struct PortfolioPeriodObjVisitor;
+
+impl<'de> Visitor<'de> for PortfolioPeriodObjVisitor {
+    type Value = Option<Decimal>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a vault portfolio period object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut latest = None;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key == "accountValueHistory" {
+                latest = map.next_value_seed(LatestAccountValueSeqSeed)?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(latest)
+    }
+}
+
+struct PortfolioPeriodObjSeed;
+
+impl<'de> DeserializeSeed<'de> for PortfolioPeriodObjSeed {
+    type Value = Option<Decimal>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(PortfolioPeriodObjVisitor)
+    }
+}
+
+struct PortfolioTupleVisitor;
+
+impl<'de> Visitor<'de> for PortfolioTupleVisitor {
+    type Value = (SmolStr, Option<Decimal>);
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a [period, data] portfolio entry")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let period: SmolStr = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let tvl = seq
+            .next_element_seed(PortfolioPeriodObjSeed)?
+            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok((period, tvl))
+    }
+}
+
+struct PortfolioTupleSeed;
+
+impl<'de> DeserializeSeed<'de> for PortfolioTupleSeed {
+    type Value = (SmolStr, Option<Decimal>);
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(PortfolioTupleVisitor)
+    }
+}
+
+struct LatestTvlPortfolioVisitor;
+
+impl<'de> Visitor<'de> for LatestTvlPortfolioVisitor {
+    type Value = Option<Decimal>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a vault portfolio array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut day_tvl = None;
+        let mut fallback_tvl = None;
+        while let Some((period, tvl)) = seq.next_element_seed(PortfolioTupleSeed)? {
+            if let Some(val) = tvl {
+                if period.as_str() == "day" {
+                    day_tvl = Some(val);
+                } else if fallback_tvl.is_none() {
+                    fallback_tvl = Some(val);
+                }
+            }
+        }
+        Ok(day_tvl.or(fallback_tvl))
+    }
+}
+
+fn deserialize_latest_tvl_portfolio<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Decimal>, D::Error> {
+    deserializer.deserialize_seq(LatestTvlPortfolioVisitor)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireVaultRelationshipData {
+    #[serde(default, rename = "childAddresses")]
+    pub child_addresses: Vec<SmolStr>,
+    #[serde(default, rename = "parent")]
+    pub parent: Option<SmolStr>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireVaultRelationship {
+    #[serde(rename = "type")]
+    pub kind: SmolStr,
+    #[serde(default, rename = "data")]
+    pub data: Option<WireVaultRelationshipData>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireVaultDetails {
+    #[serde(rename = "vaultAddress")]
+    pub vault_address: SmolStr,
+    #[serde(rename = "name")]
+    pub name: SmolStr,
+    #[serde(rename = "leader")]
+    pub leader: SmolStr,
+    #[serde(default, rename = "description")]
+    pub description: SmolStr,
+    #[serde(default, rename = "apr")]
+    pub apr: WireNumDecimal,
+    #[serde(default, rename = "leaderFraction")]
+    pub leader_fraction: WireNumDecimal,
+    #[serde(default, rename = "leaderCommission")]
+    pub leader_commission: WireNumDecimal,
+    #[serde(default, rename = "maxDistributable")]
+    pub max_distributable: WireNumDecimal,
+    #[serde(default, rename = "maxWithdrawable")]
+    pub max_withdrawable: WireNumDecimal,
+    #[serde(
+        default,
+        rename = "portfolio",
+        deserialize_with = "deserialize_latest_tvl_portfolio"
+    )]
+    pub tvl: Option<Decimal>,
+    #[serde(
+        default,
+        rename = "followers",
+        deserialize_with = "deserialize_seq_count"
+    )]
+    pub follower_count: u32,
+    #[serde(default, rename = "isClosed")]
+    pub is_closed: bool,
+    #[serde(default, rename = "allowDeposits")]
+    pub allow_deposits: bool,
+    #[serde(default, rename = "alwaysCloseOnWithdraw")]
+    pub always_close_on_withdraw: bool,
+    #[serde(default, rename = "relationship")]
+    pub relationship: Option<WireVaultRelationship>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireSubAccount {
+    #[serde(default, rename = "name")]
+    pub name: SmolStr,
+    #[serde(rename = "subAccountUser")]
+    pub sub_account_user: SmolStr,
+    #[serde(rename = "master")]
+    pub master: SmolStr,
+    #[serde(rename = "clearinghouseState")]
+    pub clearinghouse_state: WireClearinghouseState,
+    #[serde(rename = "spotState")]
+    pub spot_state: WireSpotClearinghouseState,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireUserRoleData {
+    #[serde(default, rename = "master")]
+    pub master: Option<SmolStr>,
+    #[serde(default, rename = "user")]
+    pub user: Option<SmolStr>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireUserRole {
+    #[serde(rename = "role")]
+    pub role: SmolStr,
+    #[serde(default, rename = "data")]
+    pub data: Option<WireUserRoleData>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireDailyUserVlm {
+    #[serde(rename = "date")]
+    pub date: SmolStr,
+    #[serde(rename = "userCross")]
+    pub user_cross: WireDecimal,
+    #[serde(rename = "userAdd")]
+    pub user_add: WireDecimal,
+    #[serde(rename = "exchange")]
+    pub exchange: WireDecimal,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireVipTier {
+    #[serde(rename = "ntlCutoff")]
+    pub ntl_cutoff: WireDecimal,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct WireFeeTiers {
+    #[serde(default, rename = "vip")]
+    pub vip: Vec<WireVipTier>,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct WireFeeSchedule {
+    #[serde(default, rename = "tiers")]
+    pub tiers: WireFeeTiers,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireStakingDiscount {
+    #[serde(rename = "bpsOfMaxSupply")]
+    pub bps_of_max_supply: WireDecimal,
+    #[serde(rename = "discount")]
+    pub discount: WireDecimal,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireStakingLink {
+    #[serde(rename = "type")]
+    pub kind: SmolStr,
+    #[serde(default, rename = "stakingUser")]
+    pub staking_user: Option<SmolStr>,
+    #[serde(default, rename = "tradingUser")]
+    pub trading_user: Option<SmolStr>,
+    #[serde(default, rename = "peer")]
+    pub peer: Option<SmolStr>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireUserFees {
+    #[serde(default, rename = "dailyUserVlm")]
+    pub daily_user_vlm: Vec<WireDailyUserVlm>,
+    #[serde(default, rename = "feeSchedule")]
+    pub fee_schedule: Option<WireFeeSchedule>,
+    #[serde(default, rename = "userCrossRate")]
+    pub user_cross_rate: Option<WireDecimal>,
+    #[serde(default, rename = "userAddRate")]
+    pub user_add_rate: Option<WireDecimal>,
+    #[serde(default, rename = "userSpotCrossRate")]
+    pub user_spot_cross_rate: Option<WireDecimal>,
+    #[serde(default, rename = "userSpotAddRate")]
+    pub user_spot_add_rate: Option<WireDecimal>,
+    #[serde(default, rename = "activeReferralDiscount")]
+    pub active_referral_discount: Option<WireDecimal>,
+    #[serde(default, rename = "activeStakingDiscount")]
+    pub active_staking_discount: Option<WireStakingDiscount>,
+    #[serde(default, rename = "stakingLink")]
+    pub staking_link: Option<WireStakingLink>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireTwapState {
+    #[serde(rename = "coin")]
+    pub coin: SmolStr,
+    #[serde(rename = "user")]
+    pub user: SmolStr,
+    #[serde(rename = "side")]
+    pub side: WireTradeSide,
+    #[serde(rename = "sz")]
+    pub sz: WireDecimal,
+    #[serde(rename = "executedSz")]
+    pub executed_sz: WireDecimal,
+    #[serde(rename = "executedNtl")]
+    pub executed_ntl: WireDecimal,
+    #[serde(rename = "minutes")]
+    pub minutes: u32,
+    #[serde(default, rename = "reduceOnly")]
+    pub reduce_only: bool,
+    #[serde(default, rename = "randomize")]
+    pub randomize: bool,
+    #[serde(rename = "timestamp")]
+    pub timestamp: UnixMillis,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireTwapStatus {
+    #[serde(rename = "status")]
+    pub status: SmolStr,
+    #[serde(default, rename = "description")]
+    pub description: Option<SmolStr>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireTwapHistoryEntry {
+    #[serde(rename = "state")]
+    pub state: WireTwapState,
+    #[serde(rename = "status")]
+    pub status: WireTwapStatus,
+    #[serde(rename = "time")]
+    pub time: i64,
 }
 
 #[derive(Serialize)]
@@ -943,16 +1473,22 @@ pub(crate) fn ws_filter_channel_and_user(
     contains_ascii_icase(text.as_bytes(), expected_user_hex.as_bytes())
 }
 
-pub(crate) fn ws_filter_open_orders(
+fn ws_filter_channel_user_dex(
     text: &str,
+    channel: &str,
     expected_user_hex: &str,
     expected_dex: Option<&str>,
 ) -> bool {
-    if !matches_ws_channel(text, &["openOrders"]) {
+    if !matches_ws_channel(text, &[channel]) {
         return false;
     }
-    if let Some(val) = extract_ws_data_str_field(text, "user")
-        && !val.eq_ignore_ascii_case(expected_user_hex)
+    if let Some(val) = extract_ws_data_str_field(text, "user") {
+        if !val.eq_ignore_ascii_case(expected_user_hex) {
+            return false;
+        }
+    } else if !text.contains("\\u")
+        && text.contains(r#""user""#)
+        && !contains_ascii_icase(text.as_bytes(), expected_user_hex.as_bytes())
     {
         return false;
     }
@@ -969,41 +1505,143 @@ pub(crate) fn ws_filter_open_orders(
     true
 }
 
-pub(crate) fn decode_ws_channel<T: DeserializeOwned>(text: &str, expected: &[&str]) -> Option<T> {
+pub(crate) fn ws_filter_open_orders(
+    text: &str,
+    expected_user_hex: &str,
+    expected_dex: Option<&str>,
+) -> bool {
+    ws_filter_channel_user_dex(text, "openOrders", expected_user_hex, expected_dex)
+}
+
+pub(crate) fn ws_filter_twap_states(
+    text: &str,
+    expected_user_hex: &str,
+    expected_dex: Option<&str>,
+) -> bool {
+    ws_filter_channel_user_dex(text, "twapStates", expected_user_hex, expected_dex)
+}
+
+pub(crate) enum WsDecodeResult<T> {
+    WrongChannel,
+    Decoded(T),
+    Malformed,
+}
+
+pub(crate) fn decode_ws_channel_checked<T: DeserializeOwned>(
+    text: &str,
+    expected: &[&str],
+) -> WsDecodeResult<T> {
     if let Some(channel) = extract_ws_channel(text) {
         if !expected.contains(&channel) {
-            return None;
+            return WsDecodeResult::WrongChannel;
         }
-        return serde_json::from_str::<WsEnvelope<T>>(text)
-            .ok()
-            .map(|env| env.data);
+        return match serde_json::from_str::<WsEnvelope<T>>(text) {
+            Ok(env) => WsDecodeResult::Decoded(env.data),
+            Err(_) => WsDecodeResult::Malformed,
+        };
     }
-    let raw = serde_json::from_str::<WsEnvelopeRaw<'_>>(text).ok()?;
+    let Ok(raw) = serde_json::from_str::<WsEnvelopeRaw<'_>>(text) else {
+        return WsDecodeResult::Malformed;
+    };
     if !expected.contains(&raw.channel.as_ref()) {
-        return None;
+        return WsDecodeResult::WrongChannel;
     }
-    let data = raw.data?;
-    serde_json::from_str::<T>(data.get()).ok()
+    let Some(data) = raw.data else {
+        return WsDecodeResult::Malformed;
+    };
+    match serde_json::from_str::<T>(data.get()) {
+        Ok(decoded) => WsDecodeResult::Decoded(decoded),
+        Err(_) => WsDecodeResult::Malformed,
+    }
+}
+
+pub(crate) fn decode_ws_channel_borrowed_str_checked<'a>(
+    text: &'a str,
+    expected: &[&str],
+) -> WsDecodeResult<Cow<'a, str>> {
+    if let Some(channel) = extract_ws_channel(text) {
+        if !expected.contains(&channel) {
+            return WsDecodeResult::WrongChannel;
+        }
+        return match serde_json::from_str::<WsEnvelopeBorrowedStr<'a>>(text) {
+            Ok(env) => WsDecodeResult::Decoded(env.data),
+            Err(_) => WsDecodeResult::Malformed,
+        };
+    }
+    let Ok(raw) = serde_json::from_str::<WsEnvelopeRaw<'a>>(text) else {
+        return WsDecodeResult::Malformed;
+    };
+    if !expected.contains(&raw.channel.as_ref()) {
+        return WsDecodeResult::WrongChannel;
+    }
+    let Some(data) = raw.data else {
+        return WsDecodeResult::Malformed;
+    };
+    match serde_json::from_str::<Cow<'a, str>>(data.get()) {
+        Ok(decoded) => WsDecodeResult::Decoded(decoded),
+        Err(_) => WsDecodeResult::Malformed,
+    }
+}
+
+#[derive(Deserialize)]
+struct WsUserDexPeek {
+    #[serde(default, rename = "data")]
+    data: Option<WsUserDexDataPeek>,
+}
+
+#[derive(Deserialize)]
+struct WsUserDexDataPeek {
+    #[serde(default, rename = "user")]
+    user: Option<SmolStr>,
+    #[serde(default, rename = "dex")]
+    dex: Option<SmolStr>,
+}
+
+pub(crate) fn ws_frame_targets_other_user(text: &str, expected_user: EvmAddress) -> bool {
+    if let Some(raw_user) = extract_ws_data_str_field(text, "user") {
+        return EvmAddress::parse_case_insensitive(raw_user)
+            .is_ok_and(|addr| addr != expected_user);
+    }
+    if let Ok(peek) = serde_json::from_str::<WsUserDexPeek>(text)
+        && let Some(data) = peek.data
+        && let Some(raw_user) = data.user.as_deref()
+    {
+        return EvmAddress::parse_case_insensitive(raw_user)
+            .is_ok_and(|addr| addr != expected_user);
+    }
+    false
+}
+
+pub(crate) fn ws_frame_targets_other_dex(text: &str, expected_dex: Option<&str>) -> bool {
+    if let Some(raw_dex) = extract_ws_data_str_field(text, "dex") {
+        let frame_dex = (!raw_dex.is_empty()).then_some(raw_dex);
+        return frame_dex != expected_dex;
+    }
+    if let Ok(peek) = serde_json::from_str::<WsUserDexPeek>(text)
+        && let Some(data) = peek.data
+        && let Some(raw_dex) = data.dex.as_deref()
+    {
+        let frame_dex = (!raw_dex.is_empty()).then_some(raw_dex);
+        return frame_dex != expected_dex;
+    }
+    false
+}
+
+pub(crate) fn decode_ws_channel<T: DeserializeOwned>(text: &str, expected: &[&str]) -> Option<T> {
+    match decode_ws_channel_checked(text, expected) {
+        WsDecodeResult::Decoded(val) => Some(val),
+        WsDecodeResult::WrongChannel | WsDecodeResult::Malformed => None,
+    }
 }
 
 pub(crate) fn decode_ws_channel_borrowed_str<'a>(
     text: &'a str,
     expected: &[&str],
 ) -> Option<Cow<'a, str>> {
-    if let Some(channel) = extract_ws_channel(text) {
-        if !expected.contains(&channel) {
-            return None;
-        }
-        return serde_json::from_str::<WsEnvelopeBorrowedStr<'a>>(text)
-            .ok()
-            .map(|env| env.data);
+    match decode_ws_channel_borrowed_str_checked(text, expected) {
+        WsDecodeResult::Decoded(val) => Some(val),
+        WsDecodeResult::WrongChannel | WsDecodeResult::Malformed => None,
     }
-    let raw = serde_json::from_str::<WsEnvelopeRaw<'a>>(text).ok()?;
-    if !expected.contains(&raw.channel.as_ref()) {
-        return None;
-    }
-    let data = raw.data?;
-    serde_json::from_str::<Cow<'a, str>>(data.get()).ok()
 }
 
 #[derive(Deserialize)]
@@ -1197,6 +1835,12 @@ pub(crate) struct WsSpotStateData {
     pub spot_state: Option<WireSpotClearinghouseState>,
     #[serde(default, rename = "balances")]
     pub balances: Option<Vec<WireSpotBalance>>,
+    #[serde(default, rename = "portfolioMarginEnabled")]
+    pub portfolio_margin_enabled: bool,
+    #[serde(default, rename = "portfolioMarginRatio")]
+    pub portfolio_margin_ratio: Option<WireDecimal>,
+    #[serde(default, rename = "tokenToAvailableAfterMaintenance")]
+    pub token_to_available_after_maintenance: Vec<(u32, WireDecimal)>,
 }
 
 #[derive(Deserialize)]
@@ -1207,6 +1851,26 @@ pub(crate) struct WsOpenOrdersData {
     pub dex: Option<SmolStr>,
     #[serde(default, rename = "orders")]
     pub orders: Vec<WireOpenOrder>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WsTwapStatesData {
+    #[serde(default, rename = "dex")]
+    pub dex: Option<SmolStr>,
+    #[serde(default, rename = "user")]
+    pub user: Option<SmolStr>,
+    #[serde(default, rename = "states")]
+    pub states: Vec<(u64, WireTwapState)>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WsUserTwapHistoryData {
+    #[serde(default, rename = "isSnapshot")]
+    pub is_snapshot: bool,
+    #[serde(rename = "user")]
+    pub user: SmolStr,
+    #[serde(default, rename = "history")]
+    pub history: Vec<WireTwapHistoryEntry>,
 }
 
 pub(crate) enum WireWsFundingItem {

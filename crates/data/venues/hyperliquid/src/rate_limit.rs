@@ -11,6 +11,8 @@ use crate::config::RateLimitConfig;
 
 pub(crate) const WEIGHT_LIGHT: u32 = 2;
 pub(crate) const WEIGHT_HEAVY: u32 = 20;
+pub(crate) const WEIGHT_USER_ROLE: u32 = 60;
+pub(crate) const ITEMS_PER_EXTRA_WEIGHT: usize = 20;
 
 const MIN_INTERVAL_NS: u128 = 1_000_000;
 const NANOS_PER_SEC: u128 = 1_000_000_000;
@@ -91,6 +93,26 @@ impl RateLimiter {
         let mut guard = self.state.lock();
         guard.penalty_until_ns = guard.penalty_until_ns.max(until_ns);
         guard.tat_ns = guard.tat_ns.max(until_ns);
+    }
+
+    pub(crate) fn debit_post_response(&self, extra_weight: u32) {
+        if extra_weight == 0 {
+            return;
+        }
+        let capped = extra_weight.min(self.capacity.saturating_mul(2));
+        let extra_cost = u128::from(capped)
+            .saturating_mul(self.interval_ns)
+            .div_ceil(u128::from(self.capacity));
+        let now_ns = Instant::now()
+            .saturating_duration_since(self.origin)
+            .as_nanos();
+        let mut guard = self.state.lock();
+        guard.tat_ns = guard.tat_ns.max(now_ns).saturating_add(extra_cost);
+    }
+
+    pub(crate) fn debit_returned_items(&self, item_count: usize) {
+        let extra = u32::try_from(item_count / ITEMS_PER_EXTRA_WEIGHT).unwrap_or(u32::MAX);
+        self.debit_post_response(extra);
     }
 
     fn cost_ns(&self, weight: u32) -> u128 {

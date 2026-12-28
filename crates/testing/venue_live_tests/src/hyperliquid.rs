@@ -1,6 +1,6 @@
 use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
 use market_model::{
-    hyperliquid::HyperliquidWalletUpdate,
+    hyperliquid::{HyperliquidUserRole, HyperliquidVaultRelationship, HyperliquidWalletUpdate},
     instrument::ListingKey,
     market::{Adjustment, CandleQuery, TimeFrame},
     prediction::{
@@ -51,6 +51,7 @@ pub async fn run(harness: &LiveHarness) -> VenueReport {
                 let spot_count = check_catalog_scope(loaded, &core_spot_route)?;
                 let mut perp_dex_scopes = 0usize;
                 let mut outcome_scopes = 0usize;
+                let mut non_usdc_dex_listings = 0usize;
                 for scope in &loaded.scopes {
                     let s = scope.route.scope.as_str();
                     if s.starts_with(HYPERLIQUID_PERP_DEX_PREFIX) {
@@ -61,8 +62,25 @@ pub async fn run(harness: &LiveHarness) -> VenueReport {
                         outcome_scopes += 1;
                     }
                 }
+                for item in &loaded.listings {
+                    if item
+                        .key
+                        .route
+                        .scope
+                        .as_str()
+                        .starts_with(HYPERLIQUID_PERP_DEX_PREFIX)
+                        && item.settle().is_some_and(|settle| settle != "USDC")
+                    {
+                        non_usdc_dex_listings += 1;
+                    }
+                }
+                if perp_dex_scopes > 0 && non_usdc_dex_listings == 0 {
+                    return Err(ProbeFailure::assertion(
+                        "expected at least one HIP-3 perp-dex listing with non-USDC settle token",
+                    ));
+                }
                 Ok(format!(
-                    "scopes={} core_perp={perp_count} core_spot={spot_count} perp_dex_scopes={perp_dex_scopes} outcome_scopes={outcome_scopes}",
+                    "scopes={} core_perp={perp_count} core_spot={spot_count} perp_dex_scopes={perp_dex_scopes} non_usdc_dex_listings={non_usdc_dex_listings} outcome_scopes={outcome_scopes}",
                     loaded.scopes.len()
                 ))
             },
@@ -405,7 +423,8 @@ async fn probe_perp_dex(
 ) {
     let ctx = &harness.ctx;
     let label = route.scope.as_str();
-    let fallback_listing = pick_preferred_listing(catalog, route, &[], &["USDC", "USDH"]);
+    let fallback_listing =
+        pick_preferred_listing(catalog, route, &[], &["USDC", "USDH", "USDE", "USDT0"]);
 
     let all_tickers = harness
         .run_step(
@@ -674,13 +693,214 @@ async fn probe_wallet_rest(
 ) {
     let ctx = &harness.ctx;
     let now = UnixMillis::now();
+    let half_day_ago = now
+        .checked_sub_ms(MS_PER_DAY / 2)
+        .unwrap_or(UnixMillis::ZERO);
     let day_ago = now.checked_sub_ms(MS_PER_DAY).unwrap_or(UnixMillis::ZERO);
     let week_ago = now
         .checked_sub_ms(7 * MS_PER_DAY)
         .unwrap_or(UnixMillis::ZERO);
-    let month_ago = now
-        .checked_sub_ms(30 * MS_PER_DAY)
-        .unwrap_or(UnixMillis::ZERO);
+
+    let vault_details = harness
+        .run_step(
+            report,
+            "wallet.rest.vault_details(hlp)",
+            REST_TIMEOUT,
+            || wallet.vault_details(ctx, core_perp_route.clone(), addr),
+            |details| {
+                let Some(vd) = details.as_ref() else {
+                    return Err(ProbeFailure::assertion("vault_details(HLP) returned None"));
+                };
+                if vd.name.is_empty() {
+                    return Err(ProbeFailure::assertion(
+                        "vault_details(HLP) returned empty name",
+                    ));
+                }
+                let child_count = match &vd.relationship {
+                    HyperliquidVaultRelationship::Parent { child_addresses }
+                        if !child_addresses.is_empty() =>
+                    {
+                        child_addresses.len()
+                    }
+                    other => {
+                        return Err(ProbeFailure::assertion(format!(
+                            "expected HLP vault Parent relationship with children, got {other:?}"
+                        )));
+                    }
+                };
+                Ok(format!(
+                    "name=\"{}\" apr={} followers={} children={} tvl={:?}",
+                    vd.name, vd.apr, vd.follower_count, child_count, vd.tvl
+                ))
+            },
+        )
+        .await
+        .flatten();
+
+    let hlp_child = vault_details
+        .as_ref()
+        .and_then(|vd| match &vd.relationship {
+            HyperliquidVaultRelationship::Parent { child_addresses } => {
+                child_addresses.first().copied()
+            }
+            _ => None,
+        });
+
+    if let Some(first_vd) = vault_details.as_ref() {
+        let first_ptr = std::sync::Arc::as_ptr(first_vd) as usize;
+        let _ = harness
+            .run_step(
+                report,
+                "wallet.rest.vault_details(hlp_cached)",
+                REST_TIMEOUT,
+                || wallet.vault_details(ctx, core_perp_route.clone(), addr),
+                |details| {
+                    let Some(vd) = details.as_ref() else {
+                        return Err(ProbeFailure::assertion(
+                            "cached vault_details(HLP) returned None",
+                        ));
+                    };
+                    if (std::sync::Arc::as_ptr(vd) as usize) != first_ptr {
+                        return Err(ProbeFailure::assertion(
+                            "second vault_details(HLP) call missed in-memory cache",
+                        ));
+                    }
+                    Ok(String::from("cache_hit=true"))
+                },
+            )
+            .await;
+    }
+
+    let active_addr = hlp_child.unwrap_or(addr);
+
+    let _ = harness
+        .run_step(
+            report,
+            "wallet.rest.user_role(hlp)",
+            REST_TIMEOUT,
+            || wallet.user_role(ctx, core_perp_route.clone(), addr),
+            |role| {
+                if *role != HyperliquidUserRole::Vault {
+                    return Err(ProbeFailure::assertion(format!(
+                        "expected HLP user_role Vault, got {role:?}"
+                    )));
+                }
+                Ok(String::from("role=Vault"))
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_step(
+            report,
+            "wallet.rest.user_abstraction(hlp)",
+            REST_TIMEOUT,
+            || wallet.user_abstraction(ctx, core_perp_route.clone(), addr),
+            |mode| Ok(format!("mode={mode:?}")),
+        )
+        .await;
+
+    if let Some(child_addr) = hlp_child {
+        let _ = harness
+            .run_step(
+                report,
+                "wallet.rest.user_abstraction(hlp_child)",
+                REST_TIMEOUT,
+                || wallet.user_abstraction(ctx, core_perp_route.clone(), child_addr),
+                |mode| Ok(format!("mode={mode:?}")),
+            )
+            .await;
+    }
+
+    let _ = harness
+        .run_step(
+            report,
+            "wallet.rest.borrow_lend_user_state",
+            REST_TIMEOUT,
+            || wallet.borrow_lend_user_state(ctx, core_perp_route.clone(), addr),
+            |state| {
+                Ok(format!(
+                    "health={:?} tokens={} hf={:?}",
+                    state.health,
+                    state.tokens.len(),
+                    state.health_factor
+                ))
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_step(
+            report,
+            "wallet.rest.delegator_summary",
+            REST_TIMEOUT,
+            || wallet.delegator_summary(ctx, core_perp_route.clone(), addr),
+            |summary| {
+                if summary.delegated.is_sign_negative() || summary.undelegated.is_sign_negative() {
+                    return Err(ProbeFailure::assertion(
+                        "delegator_summary returned negative balance",
+                    ));
+                }
+                Ok(format!(
+                    "delegated={} undelegated={} pending={}",
+                    summary.delegated, summary.undelegated, summary.pending_withdrawals_count
+                ))
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_step(
+            report,
+            "wallet.rest.delegations",
+            REST_TIMEOUT,
+            || wallet.delegations(ctx, core_perp_route.clone(), addr),
+            |items| Ok(format!("delegations={}", items.len())),
+        )
+        .await;
+
+    let _ = harness
+        .run_step(
+            report,
+            "wallet.rest.delegator_rewards",
+            REST_TIMEOUT,
+            || wallet.delegator_rewards(ctx, core_perp_route.clone(), addr),
+            |items| Ok(format!("rewards={}", items.len())),
+        )
+        .await;
+
+    let _ = harness
+        .run_step(
+            report,
+            "wallet.rest.sub_accounts",
+            REST_TIMEOUT,
+            || wallet.sub_accounts(ctx, wallet_routes.to_vec(), addr),
+            |subs| Ok(format!("sub_accounts={}", subs.len())),
+        )
+        .await;
+
+    let _ = harness
+        .run_step(
+            report,
+            "wallet.rest.user_fees(hlp)",
+            REST_TIMEOUT,
+            || wallet.user_fees(ctx, core_perp_route.clone(), addr),
+            |fees| {
+                if fees.daily_user_volume.is_empty() {
+                    return Err(ProbeFailure::assertion(
+                        "user_fees(HLP) returned empty daily_user_volume",
+                    ));
+                }
+                Ok(format!(
+                    "days={} cross_rate={} add_rate={} vip={}",
+                    fees.daily_user_volume.len(),
+                    fees.user_cross_rate,
+                    fees.user_add_rate,
+                    fees.vip_tier
+                ))
+            },
+        )
+        .await;
 
     let _ = harness
         .run_step(
@@ -688,7 +908,13 @@ async fn probe_wallet_rest(
             "wallet.rest.spot_state",
             REST_TIMEOUT,
             || wallet.spot_state(ctx, core_spot_route.clone(), addr),
-            |state| Ok(format!("balances={}", state.balances.len())),
+            |state| {
+                Ok(format!(
+                    "balances={} pm={}",
+                    state.balances.len(),
+                    state.portfolio_margin_enabled
+                ))
+            },
         )
         .await;
 
@@ -704,10 +930,16 @@ async fn probe_wallet_rest(
                         "perpetual_state account_value is negative",
                     ));
                 }
+                if state.collateral_token.is_empty() {
+                    return Err(ProbeFailure::assertion(
+                        "perpetual_state collateral_token is empty",
+                    ));
+                }
                 Ok(format!(
-                    "account_value={} positions={}",
+                    "account_value={} positions={} collateral={}",
                     state.margin_summary.account_value,
-                    state.positions.len()
+                    state.positions.len(),
+                    state.collateral_token
                 ))
             },
         )
@@ -733,7 +965,7 @@ async fn probe_wallet_rest(
             report,
             "wallet.rest.open_orders",
             REST_TIMEOUT,
-            || wallet.open_orders(ctx, wallet_routes.to_vec(), addr),
+            || wallet.open_orders(ctx, wallet_routes.to_vec(), active_addr),
             |orders| Ok(format!("orders={}", orders.len())),
         )
         .await;
@@ -743,8 +975,14 @@ async fn probe_wallet_rest(
             report,
             "wallet.rest.historical_orders",
             REST_TIMEOUT,
-            || wallet.historical_orders(ctx, wallet_routes.to_vec(), addr),
-            |orders| Ok(format!("orders={}", orders.len())),
+            || wallet.historical_orders(ctx, wallet_routes.to_vec(), active_addr),
+            |page| {
+                Ok(format!(
+                    "orders={} truncated={}",
+                    page.items.len(),
+                    page.truncated
+                ))
+            },
         )
         .await;
 
@@ -753,8 +991,14 @@ async fn probe_wallet_rest(
             report,
             "wallet.rest.user_fills",
             REST_TIMEOUT,
-            || wallet.user_fills(ctx, wallet_routes.to_vec(), addr, false),
-            |fills| Ok(format!("fills={}", fills.len())),
+            || wallet.user_fills(ctx, wallet_routes.to_vec(), active_addr, false),
+            |page| {
+                Ok(format!(
+                    "fills={} truncated={}",
+                    page.items.len(),
+                    page.truncated
+                ))
+            },
         )
         .await;
 
@@ -764,7 +1008,13 @@ async fn probe_wallet_rest(
             "wallet.rest.user_fills_by_time",
             HEAVY_REST_TIMEOUT,
             || wallet.user_fills_by_time(ctx, wallet_routes.to_vec(), addr, day_ago, now),
-            |fills| Ok(format!("fills_24h={}", fills.len())),
+            |page| {
+                Ok(format!(
+                    "fills_24h={} truncated={}",
+                    page.items.len(),
+                    page.truncated
+                ))
+            },
         )
         .await;
 
@@ -773,8 +1023,14 @@ async fn probe_wallet_rest(
             report,
             "wallet.rest.user_ledger",
             HEAVY_REST_TIMEOUT,
-            || wallet.user_ledger(ctx, wallet_routes.to_vec(), addr, month_ago),
-            |events| Ok(format!("events_30d={}", events.len())),
+            || wallet.user_ledger(ctx, wallet_routes.to_vec(), addr, week_ago, Some(now)),
+            |page| {
+                Ok(format!(
+                    "events_7d={} truncated={}",
+                    page.items.len(),
+                    page.truncated
+                ))
+            },
         )
         .await;
 
@@ -800,8 +1056,14 @@ async fn probe_wallet_rest(
             report,
             "wallet.rest.user_funding",
             HEAVY_REST_TIMEOUT,
-            || wallet.user_funding(ctx, wallet_routes.to_vec(), addr, week_ago, now),
-            |events| Ok(format!("funding_7d={}", events.len())),
+            || wallet.user_funding(ctx, wallet_routes.to_vec(), active_addr, half_day_ago, now),
+            |page| {
+                Ok(format!(
+                    "funding_12h={} truncated={}",
+                    page.items.len(),
+                    page.truncated
+                ))
+            },
         )
         .await;
 
@@ -934,6 +1196,111 @@ async fn probe_wallet_ws(
                 } => Ok(format!("snapshot={is_snapshot} orders={}", orders.len())),
                 other => Err(ProbeFailure::assertion(format!(
                     "unexpected open_orders update variant: {other:?}"
+                ))),
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_ws_sporadic(
+            report,
+            "wallet.ws.user_fills",
+            WS_SPORADIC_CONNECT_TIMEOUT,
+            || wallet.subscribe_user_fills(ctx, wallet_routes.to_vec(), addr),
+            |update| match update {
+                HyperliquidWalletUpdate::UserFills {
+                    is_snapshot, fills, ..
+                } => Ok(format!("snapshot={is_snapshot} fills={}", fills.len())),
+                other => Err(ProbeFailure::assertion(format!(
+                    "unexpected user_fills update variant: {other:?}"
+                ))),
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_ws_sporadic(
+            report,
+            "wallet.ws.user_ledger",
+            WS_SPORADIC_CONNECT_TIMEOUT,
+            || wallet.subscribe_user_ledger(ctx, wallet_routes.to_vec(), addr),
+            |update| match update {
+                HyperliquidWalletUpdate::UserLedger {
+                    is_snapshot,
+                    events,
+                } => Ok(format!("snapshot={is_snapshot} events={}", events.len())),
+                other => Err(ProbeFailure::assertion(format!(
+                    "unexpected user_ledger update variant: {other:?}"
+                ))),
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_ws_sporadic(
+            report,
+            "wallet.ws.user_fundings",
+            WS_SPORADIC_CONNECT_TIMEOUT,
+            || wallet.subscribe_user_fundings(ctx, wallet_routes.to_vec(), addr),
+            |update| match update {
+                HyperliquidWalletUpdate::UserFundings {
+                    is_snapshot,
+                    events,
+                } => Ok(format!("snapshot={is_snapshot} events={}", events.len())),
+                other => Err(ProbeFailure::assertion(format!(
+                    "unexpected user_fundings update variant: {other:?}"
+                ))),
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_ws_sporadic(
+            report,
+            "wallet.ws.user_twap_slice_fills",
+            WS_SPORADIC_CONNECT_TIMEOUT,
+            || wallet.subscribe_user_twap_slice_fills(ctx, wallet_routes.to_vec(), addr),
+            |update| match update {
+                HyperliquidWalletUpdate::UserTwapSliceFills { is_snapshot, fills } => {
+                    Ok(format!("snapshot={is_snapshot} fills={}", fills.len()))
+                }
+                other => Err(ProbeFailure::assertion(format!(
+                    "unexpected user_twap_slice_fills update variant: {other:?}"
+                ))),
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_ws_active(
+            report,
+            "wallet.ws.twap_states",
+            WS_ACTIVE_TIMEOUT,
+            || wallet.subscribe_twap_states(ctx, wallet_routes.to_vec(), addr),
+            |update| match update {
+                HyperliquidWalletUpdate::TwapStates { states, .. } => {
+                    Ok(format!("states={}", states.len()))
+                }
+                other => Err(ProbeFailure::assertion(format!(
+                    "unexpected twap_states update variant: {other:?}"
+                ))),
+            },
+        )
+        .await;
+
+    let _ = harness
+        .run_ws_active(
+            report,
+            "wallet.ws.user_twap_history",
+            WS_ACTIVE_TIMEOUT,
+            || wallet.subscribe_user_twap_history(ctx, wallet_routes.to_vec(), addr),
+            |update| match update {
+                HyperliquidWalletUpdate::UserTwapHistory {
+                    is_snapshot,
+                    history,
+                } => Ok(format!("snapshot={is_snapshot} history={}", history.len())),
+                other => Err(ProbeFailure::assertion(format!(
+                    "unexpected user_twap_history update variant: {other:?}"
                 ))),
             },
         )

@@ -22,7 +22,12 @@ pub const HYPERLIQUID_MAX_FAST_CTX_BYTES: usize = 16 * 1024 * 1024;
 pub const HYPERLIQUID_MAX_FAST_CTX_COINS: usize = 16_384;
 pub const HYPERLIQUID_MAX_FILLS_WINDOW_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 pub const HYPERLIQUID_MAX_PAGINATED_BATCH: usize = 2_000;
+pub const HYPERLIQUID_MAX_LEDGER_PAGE_BATCH: usize = 500;
+pub const HYPERLIQUID_MAX_FILLS_RETENTION: usize = 10_000;
+pub const HYPERLIQUID_MAX_HISTORICAL_ORDERS: usize = 2_000;
+pub const HYPERLIQUID_MAX_ORDER_CHILDREN_DEPTH: usize = 4;
 pub const HYPERLIQUID_MAX_PAGINATION_PAGES: usize = 64;
+pub const MAX_INFLIGHT_INFO_REQUESTS: usize = 8;
 
 pub const HL_BASE_CAPS: CapabilitySet = CapabilitySet::EMPTY
     .with(CapabilityId::Candlesticks)

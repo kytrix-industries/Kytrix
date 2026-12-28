@@ -18,3 +18,5 @@ pub mod warm_cache;
 mod instrument_tabs_tests;
 #[cfg(test)]
 mod persistence_tests;
+#[cfg(test)]
+mod services_tests;

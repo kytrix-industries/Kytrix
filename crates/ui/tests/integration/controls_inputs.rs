@@ -2690,3 +2690,150 @@ fn switch_re_enable_and_setting_row_disabled_tooltip() {
         assert!(!sw.set_disabled(w, true, &theme));
     }
 }
+
+#[test]
+fn badge_set_live_dot_zero_churn_and_set_content_fast_paths() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "badge-live-dot",
+            LogicalSize::new(px(400.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let asia_theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::Asia,
+        reduce_motion: true,
+    });
+    let (mut stream_badge, mut lazy_badge, mut market_badge) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
+        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
+        let stream_badge = Badge::new("WS")
+            .tone(BadgeTone::Success)
+            .live_dot(true)
+            .mount(&mut ctx, root);
+        let lazy_badge = Badge::new("REST")
+            .tone(BadgeTone::Info)
+            .live_dot(false)
+            .mount(&mut ctx, root);
+        let market_badge = Badge::new("+4.2%")
+            .tone(BadgeTone::Up)
+            .truncate(true)
+            .mount(&mut ctx, root);
+        (stream_badge, lazy_badge, market_badge)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let base_live = app.window(wid).expect("w").live_node_count();
+    assert!(stream_badge.live_dot());
+    assert!(!lazy_badge.live_dot());
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(!stream_badge.set_live_dot(w, true));
+        assert!(!lazy_badge.set_live_dot(w, false));
+        stream_badge.set_content(w, "WS", BadgeTone::Success, &theme);
+        market_badge.set_content(w, "+4.2%", BadgeTone::Up, &theme);
+    }
+    let noop = app.step_window(wid, 16.0).expect("noop");
+    assert!(!noop.did_layout);
+    assert!(!noop.did_paint);
+    assert_eq!(app.window(wid).expect("w").live_node_count(), base_live);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(stream_badge.set_live_dot(w, false));
+        assert!(!stream_badge.live_dot());
+        stream_badge.set_content(w, "REST", BadgeTone::Info, &theme);
+    }
+    let _ = app.step_window(wid, 16.0).expect("ws to rest");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.live_node_count(), base_live);
+        let dot = w.children(stream_badge.root())[0];
+        assert!(w.node_rect(dot).expect("hidden dot").size.width.0 <= 0.5);
+        assert_eq!(
+            w.visual_style(dot).expect("dot vis").background,
+            theme.palette.info
+        );
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        stream_badge.set_content(w, "WS", BadgeTone::Success, &theme);
+        assert!(stream_badge.set_live_dot(w, true));
+        assert!(stream_badge.live_dot());
+    }
+    let _ = app.step_window(wid, 16.0).expect("rest to ws");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.live_node_count(), base_live);
+        let dot = w.children(stream_badge.root())[0];
+        let dr = w.node_rect(dot).expect("shown dot");
+        assert!((dr.size.width.0 - 6.0).abs() < 0.5);
+        assert!((dr.size.height.0 - 6.0).abs() < 0.5);
+        assert_eq!(
+            w.visual_style(dot).expect("dot vis").background,
+            theme.palette.success
+        );
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(lazy_badge.set_live_dot(w, true));
+        assert!(lazy_badge.live_dot());
+    }
+    let _ = app.step_window(wid, 16.0).expect("lazy mount dot");
+    let after_lazy_live = app.window(wid).expect("w").live_node_count();
+    assert_eq!(after_lazy_live, base_live + 1);
+    {
+        let w = app.window(wid).expect("w");
+        let children = w.children(lazy_badge.root());
+        assert_eq!(children.len(), 2);
+        let dot = children[0];
+        assert!(w.is_pointer_transparent(dot));
+        assert_eq!(
+            w.visual_style(dot).expect("lazy dot vis").background,
+            theme.palette.info
+        );
+        assert!((w.node_rect(dot).expect("lazy dot rect").size.width.0 - 6.0).abs() < 0.5);
+    }
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(lazy_badge.set_live_dot(w, false));
+        assert!(lazy_badge.set_live_dot(w, true));
+    }
+    let _ = app.step_window(wid, 16.0).expect("lazy repeat toggle");
+    assert_eq!(
+        app.window(wid).expect("w").live_node_count(),
+        after_lazy_live
+    );
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        market_badge.set_content(w, "+4.2%", BadgeTone::Up, &asia_theme);
+    }
+    let scheme_out = app.step_window(wid, 16.0).expect("asia scheme repaint");
+    assert!(!scheme_out.did_layout);
+    assert!(scheme_out.did_paint);
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(
+            w.visual_style(market_badge.root())
+                .expect("asia bg")
+                .background,
+            asia_theme.palette.market_up_soft
+        );
+    }
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        w.remove_node(stream_badge.root());
+        assert!(!stream_badge.set_live_dot(w, false));
+    }
+}

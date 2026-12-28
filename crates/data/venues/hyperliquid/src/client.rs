@@ -18,6 +18,7 @@ use market_runtime::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use smol_str::{SmolStr, format_smolstr};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use transport::{
     error::TransportError,
@@ -28,7 +29,7 @@ use transport::{
 use url::Url;
 
 use crate::{
-    config::{HyperliquidEndpoints, RateLimitConfig},
+    config::{HyperliquidEndpoints, MAX_INFLIGHT_INFO_REQUESTS, RateLimitConfig},
     rate_limit::RateLimiter,
     wire::{HyperliquidInfoReq, WsSubMessage},
 };
@@ -42,6 +43,7 @@ pub(crate) struct HyperliquidClient {
     info_url: Option<Url>,
     json_headers: HeaderMap,
     limiter: RateLimiter,
+    info_semaphore: Arc<Semaphore>,
 }
 
 impl HyperliquidClient {
@@ -54,11 +56,16 @@ impl HyperliquidClient {
             info_url,
             json_headers,
             limiter: RateLimiter::new(rate_limit),
+            info_semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_INFO_REQUESTS)),
         }
     }
 
     pub(crate) fn endpoints(&self) -> &HyperliquidEndpoints {
         &self.endpoints
+    }
+
+    pub(crate) fn debit_returned_items(&self, item_count: usize) {
+        self.limiter.debit_returned_items(item_count);
     }
 
     pub(crate) async fn post_info<Req: HyperliquidInfoReq, Resp: DeserializeOwned>(
@@ -92,6 +99,20 @@ impl HyperliquidClient {
             return Err(MarketError::InvalidRequest {
                 reason: SmolStr::new_static("invalid hyperliquid info url"),
             });
+        };
+
+        if cancel.is_cancelled() {
+            return Err(MarketError::Cancelled);
+        }
+        let _permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(MarketError::Cancelled),
+            permit = self.info_semaphore.acquire() => {
+                match permit {
+                    Ok(guard) => guard,
+                    Err(_) => return Err(MarketError::ServiceClosed),
+                }
+            }
         };
 
         let mut attempt = 0u32;
@@ -253,6 +274,7 @@ impl HyperliquidClient {
         &self,
         ctx: &VenueContext,
         entries: Vec<(Sub, WsMessageFilter, State)>,
+        on_gap: fn(&mut State),
         mut on_text: OnText,
     ) -> Result<DataStream<Out>, MarketError>
     where
@@ -306,6 +328,7 @@ impl HyperliquidClient {
                         pending.push(recv_child(idx, stream));
                     }
                     Some(StreamEvent::GapDetected) => {
+                        on_gap(&mut states[idx]);
                         producer.mark_gap();
                         pending.push(recv_child(idx, stream));
                     }
@@ -314,6 +337,7 @@ impl HyperliquidClient {
                             producer.close(reason);
                             return;
                         }
+                        on_gap(&mut states[idx]);
                         producer.mark_gap();
                     }
                     Some(StreamEvent::Status(status)) => {
@@ -325,6 +349,7 @@ impl HyperliquidClient {
                             producer.close(StreamCloseReason::Disconnected);
                             return;
                         }
+                        on_gap(&mut states[idx]);
                         producer.mark_gap();
                     }
                 }

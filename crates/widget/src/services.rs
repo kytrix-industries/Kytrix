@@ -145,6 +145,20 @@ impl ServiceMap {
         entry.downcast_ref::<Arc<T>>().map(Arc::clone)
     }
 
+    pub fn get_or_insert_with<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T> {
+        if let Some(existing) = self.get::<T>() {
+            return existing;
+        }
+        let mut guard = self.entries.write();
+        let entry = guard
+            .entry(TypeId::of::<Arc<T>>())
+            .or_insert_with(|| Arc::new(init()));
+        Arc::clone(entry.downcast_ref::<Arc<T>>().expect("service type match"))
+    }
+
     pub fn contains<T: ?Sized + Send + Sync + 'static>(&self) -> bool {
         self.entries.read().contains_key(&TypeId::of::<Arc<T>>())
     }

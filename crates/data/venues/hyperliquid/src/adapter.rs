@@ -33,6 +33,7 @@ use crate::{
     market_feed::build_spot_coin_symbols,
     prediction::OutcomeSnapshotCache,
     wallet::convert_user_fill,
+    wallet_cache::{FastCtxHub, UserRoleCache, VaultDetailsCache},
     wire::{WireAssetCtx, WireSpotMeta, WireUserFill},
 };
 
@@ -40,6 +41,9 @@ pub struct HyperliquidAdapter {
     client: Arc<HyperliquidClient>,
     catalog: Arc<ArcSwap<CatalogIndex>>,
     outcome_cache: Arc<OutcomeSnapshotCache>,
+    vault_details_cache: Arc<VaultDetailsCache>,
+    user_role_cache: Arc<UserRoleCache>,
+    fast_ctx_hub: Arc<FastCtxHub>,
     epoch: AtomicU64,
 }
 
@@ -59,8 +63,37 @@ impl HyperliquidAdapter {
             client: Arc::new(HyperliquidClient::new(endpoints, rate_limit)),
             catalog: Arc::new(ArcSwap::from_pointee(CatalogIndex::default())),
             outcome_cache: Arc::new(OutcomeSnapshotCache::new(1)),
+            vault_details_cache: Arc::new(VaultDetailsCache::new(1)),
+            user_role_cache: Arc::new(UserRoleCache::new(1)),
+            fast_ctx_hub: Arc::new(FastCtxHub::new(1)),
             epoch: AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_wallet_cache_configs(
+        mut self,
+        vault_ttl: Duration,
+        vault_neg_ttl: Duration,
+        vault_max: usize,
+        role_ttl: Duration,
+        role_missing_ttl: Duration,
+        role_max: usize,
+    ) -> Self {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        self.vault_details_cache = Arc::new(VaultDetailsCache::with_config(
+            epoch,
+            vault_ttl,
+            vault_neg_ttl,
+            vault_max,
+        ));
+        self.user_role_cache = Arc::new(UserRoleCache::with_config(
+            epoch,
+            role_ttl,
+            role_missing_ttl,
+            role_max,
+        ));
+        self
     }
 
     #[cfg(test)]
@@ -90,6 +123,18 @@ impl HyperliquidAdapter {
 
     pub(crate) fn outcome_cache(&self) -> &Arc<OutcomeSnapshotCache> {
         &self.outcome_cache
+    }
+
+    pub(crate) fn vault_details_cache(&self) -> &Arc<VaultDetailsCache> {
+        &self.vault_details_cache
+    }
+
+    pub(crate) fn user_role_cache(&self) -> &Arc<UserRoleCache> {
+        &self.user_role_cache
+    }
+
+    pub(crate) fn fast_ctx_hub(&self) -> &Arc<FastCtxHub> {
+        &self.fast_ctx_hub
     }
 
     pub(crate) fn catalog(&self) -> &Arc<ArcSwap<CatalogIndex>> {
@@ -205,6 +250,9 @@ impl VenueAdapter for HyperliquidAdapter {
         let next_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.catalog.store(Arc::new(CatalogIndex::default()));
         self.outcome_cache.clear(next_epoch);
+        self.vault_details_cache.clear(next_epoch);
+        self.user_role_cache.clear(next_epoch);
+        self.fast_ctx_hub.clear(next_epoch);
     }
 
     fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {

@@ -41,10 +41,13 @@ use hyper_util::rt::TokioIo;
 use market_model::{
     error::{MarketError, VenueLoadState},
     hyperliquid::{
-        HyperliquidFundingEvent, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
-        HyperliquidOpenOrder, HyperliquidPerpetualState, HyperliquidPortfolio, HyperliquidSpotPair,
-        HyperliquidSpotState, HyperliquidTwapSliceFill, HyperliquidUserFill,
-        HyperliquidVaultEquity, HyperliquidWalletUpdate,
+        HyperliquidBorrowLendUserState, HyperliquidDelegation, HyperliquidDelegatorReward,
+        HyperliquidDelegatorSummary, HyperliquidFundingEvent, HyperliquidHistoricalOrder,
+        HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidPage, HyperliquidPerpetualState,
+        HyperliquidPortfolio, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidSubAccount,
+        HyperliquidTwapSliceFill, HyperliquidUserAbstraction, HyperliquidUserFees,
+        HyperliquidUserFill, HyperliquidUserRole, HyperliquidVaultDetails, HyperliquidVaultEquity,
+        HyperliquidWalletUpdate,
     },
     instrument::{Instrument, ListingInfo, ListingKey, QuantityKind},
     market::{
@@ -720,9 +723,9 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _ctx: &'a VenueContext,
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidHistoricalOrder>, MarketError>> {
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidHistoricalOrder>, MarketError>> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { Ok(HyperliquidPage::default()) })
     }
 
     fn user_fills<'a>(
@@ -731,9 +734,9 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
         _aggregate_by_time: bool,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidUserFill>, MarketError>> {
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { Ok(HyperliquidPage::default()) })
     }
 
     fn user_fills_by_time<'a>(
@@ -743,9 +746,9 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _address: EvmAddress,
         _start: UnixMillis,
         _end: UnixMillis,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidUserFill>, MarketError>> {
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { Ok(HyperliquidPage::default()) })
     }
 
     fn user_ledger<'a>(
@@ -754,9 +757,10 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _routes: Vec<VenueRoute>,
         _address: EvmAddress,
         _start: UnixMillis,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidLedgerEvent>, MarketError>> {
+        _end: Option<UnixMillis>,
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidLedgerEvent>, MarketError>> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { Ok(HyperliquidPage::default()) })
     }
 
     fn user_portfolio<'a>(
@@ -776,9 +780,9 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
         _address: EvmAddress,
         _start: UnixMillis,
         _end: UnixMillis,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidFundingEvent>, MarketError>> {
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidFundingEvent>, MarketError>> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async { Ok(Vec::new()) })
+        Box::pin(async { Ok(HyperliquidPage::default()) })
     }
 
     fn user_vault_equities<'a>(
@@ -799,6 +803,96 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
     ) -> BoxFuture<'a, Result<Vec<HyperliquidTwapSliceFill>, MarketError>> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn user_abstraction<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _route: VenueRoute,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidUserAbstraction, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(HyperliquidUserAbstraction::Default) })
+    }
+
+    fn borrow_lend_user_state<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _route: VenueRoute,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidBorrowLendUserState, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(HyperliquidBorrowLendUserState::default()) })
+    }
+
+    fn delegator_summary<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _route: VenueRoute,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidDelegatorSummary, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(HyperliquidDelegatorSummary::default()) })
+    }
+
+    fn delegations<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _route: VenueRoute,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<Vec<HyperliquidDelegation>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn delegator_rewards<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _route: VenueRoute,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<Vec<HyperliquidDelegatorReward>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn vault_details<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _route: VenueRoute,
+        _vault_address: EvmAddress,
+    ) -> BoxFuture<'a, Result<Option<Arc<HyperliquidVaultDetails>>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(None) })
+    }
+
+    fn sub_accounts<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _routes: Vec<VenueRoute>,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<Vec<HyperliquidSubAccount>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn user_role<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _route: VenueRoute,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidUserRole, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(HyperliquidUserRole::User) })
+    }
+
+    fn user_fees<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _route: VenueRoute,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidUserFees, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(HyperliquidUserFees::default()) })
     }
 
     fn subscribe_clearinghouse_state<'a>(
@@ -862,6 +956,26 @@ impl HyperliquidWalletAdapter for FullStubAdapter {
     }
 
     fn subscribe_user_twap_slice_fills<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _routes: Vec<VenueRoute>,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(data_stream_channel(4).1) })
+    }
+
+    fn subscribe_twap_states<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        _routes: Vec<VenueRoute>,
+        _address: EvmAddress,
+    ) -> BoxFuture<'a, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        self.call_count.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(data_stream_channel(4).1) })
+    }
+
+    fn subscribe_user_twap_history<'a>(
         &'a self,
         _ctx: &'a VenueContext,
         _routes: Vec<VenueRoute>,
@@ -2190,7 +2304,7 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
     )
     .await
     .unwrap();
-    hub.user_ledger(vec![b_route.clone()], addr, UnixMillis::ZERO)
+    hub.user_ledger(vec![b_route.clone()], addr, UnixMillis::ZERO, None)
         .await
         .unwrap();
     hub.user_portfolio(vec![b_route.clone()], addr)
@@ -2210,6 +2324,17 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
     hub.user_twap_slice_fills(vec![b_route.clone()], addr)
         .await
         .unwrap();
+    hub.user_abstraction(b_route.clone(), addr).await.unwrap();
+    hub.borrow_lend_user_state(b_route.clone(), addr)
+        .await
+        .unwrap();
+    hub.delegator_summary(b_route.clone(), addr).await.unwrap();
+    hub.delegations(b_route.clone(), addr).await.unwrap();
+    hub.delegator_rewards(b_route.clone(), addr).await.unwrap();
+    hub.vault_details(b_route.clone(), addr).await.unwrap();
+    hub.sub_accounts(vec![b_route.clone()], addr).await.unwrap();
+    hub.user_role(b_route.clone(), addr).await.unwrap();
+    hub.user_fees(b_route.clone(), addr).await.unwrap();
     hub.subscribe_clearinghouse_state(vec![b_route.clone()], addr)
         .await
         .unwrap();
@@ -2231,7 +2356,34 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
     hub.subscribe_user_twap_slice_fills(vec![b_route.clone()], addr)
         .await
         .unwrap();
-    hub.subscribe_fast_contexts(vec![b_route]).await.unwrap();
+    hub.subscribe_twap_states(vec![b_route.clone()], addr)
+        .await
+        .unwrap();
+    hub.subscribe_user_twap_history(vec![b_route.clone()], addr)
+        .await
+        .unwrap();
+    hub.subscribe_fast_contexts(vec![b_route.clone()])
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        hub.sub_accounts(vec![b_route.clone(), lb_route.clone()], addr)
+            .await
+            .err(),
+        Some(MarketError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        hub.subscribe_twap_states(vec![b_route.clone(), lb_route.clone()], addr)
+            .await
+            .err(),
+        Some(MarketError::InvalidRequest { .. })
+    ));
+    assert!(matches!(
+        hub.subscribe_user_twap_history(vec![b_route, lb_route.clone()], addr)
+            .await
+            .err(),
+        Some(MarketError::InvalidRequest { .. })
+    ));
 
     assert!(
         hub.candles(CandleQuery {
@@ -2352,7 +2504,7 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
         .is_err()
     );
     assert!(
-        hub.user_ledger(vec![lb_route.clone()], addr, UnixMillis::ZERO)
+        hub.user_ledger(vec![lb_route.clone()], addr, UnixMillis::ZERO, None)
             .await
             .is_err()
     );
@@ -2381,6 +2533,23 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
             .await
             .is_err()
     );
+    assert!(hub.user_abstraction(lb_route.clone(), addr).await.is_err());
+    assert!(
+        hub.borrow_lend_user_state(lb_route.clone(), addr)
+            .await
+            .is_err()
+    );
+    assert!(hub.delegator_summary(lb_route.clone(), addr).await.is_err());
+    assert!(hub.delegations(lb_route.clone(), addr).await.is_err());
+    assert!(hub.delegator_rewards(lb_route.clone(), addr).await.is_err());
+    assert!(hub.vault_details(lb_route.clone(), addr).await.is_err());
+    assert!(
+        hub.sub_accounts(vec![lb_route.clone()], addr)
+            .await
+            .is_err()
+    );
+    assert!(hub.user_role(lb_route.clone(), addr).await.is_err());
+    assert!(hub.user_fees(lb_route.clone(), addr).await.is_err());
     assert!(
         hub.subscribe_clearinghouse_state(vec![lb_route.clone()], addr)
             .await
@@ -2413,6 +2582,16 @@ async fn market_hub_dispatch_all_ports_and_error_paths() {
     );
     assert!(
         hub.subscribe_user_twap_slice_fills(vec![lb_route.clone()], addr)
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.subscribe_twap_states(vec![lb_route.clone()], addr)
+            .await
+            .is_err()
+    );
+    assert!(
+        hub.subscribe_user_twap_history(vec![lb_route.clone()], addr)
             .await
             .is_err()
     );
@@ -3216,7 +3395,7 @@ async fn assert_all_data_endpoints_gated(
         Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
     );
     assert_eq!(
-        hub.user_ledger(vec![hl_route.clone()], addr, UnixMillis::ZERO)
+        hub.user_ledger(vec![hl_route.clone()], addr, UnixMillis::ZERO, None)
             .await
             .err(),
         Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
@@ -3246,6 +3425,44 @@ async fn assert_all_data_endpoints_gated(
         hub.user_twap_slice_fills(vec![hl_route.clone()], addr)
             .await
             .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.user_abstraction(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.borrow_lend_user_state(hl_route.clone(), addr)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.delegator_summary(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.delegations(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.delegator_rewards(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.vault_details(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.sub_accounts(vec![hl_route.clone()], addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.user_role(hl_route.clone(), addr).await.err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.user_fees(hl_route.clone(), addr).await.err(),
         Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
     );
     assert_eq!(
@@ -3286,6 +3503,18 @@ async fn assert_all_data_endpoints_gated(
     );
     assert_eq!(
         hub.subscribe_user_twap_slice_fills(vec![hl_route.clone()], addr)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.subscribe_twap_states(vec![hl_route.clone()], addr)
+            .await
+            .err(),
+        Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))
+    );
+    assert_eq!(
+        hub.subscribe_user_twap_history(vec![hl_route.clone()], addr)
             .await
             .err(),
         Some(MarketError::VenueNotLoaded(VenueId::Hyperliquid))

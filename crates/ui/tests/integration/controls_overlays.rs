@@ -1,4 +1,8 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use ui::{
     controls::{
@@ -17,6 +21,7 @@ use ui::{
     style::LayoutStyle,
     theme::{ControlSize, MarketColorScheme, Theme, ThemeConfig},
     tooltip::{TooltipContent, TooltipSource, TooltipStyle},
+    tree::FocusPolicy,
 };
 
 #[test]
@@ -1112,5 +1117,153 @@ fn modal_shell_flush_body_removes_body_padding() {
         assert!((child_r.origin.x.0 - body_r.origin.x.0).abs() < 0.5);
         assert!((child_r.origin.y.0 - body_r.origin.y.0).abs() < 0.5);
         assert!((child_r.size.width.0 - body_r.size.width.0).abs() < 0.5);
+    }
+}
+
+#[test]
+fn combobox_clearable_placeholder_sync_theme_and_zero_churn() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "combobox-clearable",
+            LogicalSize::new(px(640.0), px(480.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let asia_theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::Asia,
+        reduce_motion: true,
+    });
+    let opts = vec![
+        SelectOption::new("w0", "Alpha Whale"),
+        SelectOption::new("w1", "Beta Fund"),
+        SelectOption::new("w2", "Gamma Vault"),
+    ];
+    let changes: Rc<RefCell<Vec<Option<usize>>>> = Rc::new(RefCell::new(Vec::new()));
+    let legacy_picks: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let (mut cb, cb_legacy) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default().row().gap(px(12.0), px(0.0)),
+        );
+        let ch = Rc::clone(&changes);
+        let cb = Combobox::new(opts.clone(), Some(0))
+            .placeholder("All wallets")
+            .leading_icon(IconName::Wallet)
+            .clearable(true)
+            .size(ControlSize::Xs)
+            .width(px(180.0))
+            .animate_enter(false)
+            .mount_clearable_with(&mut ctx, root, move |sel| {
+                ch.borrow_mut().push(sel);
+            });
+        let lp = Rc::clone(&legacy_picks);
+        let cb_legacy = Combobox::new(opts.clone(), Some(1))
+            .placeholder("Legacy")
+            .clearable(true)
+            .size(ControlSize::Xs)
+            .width(px(160.0))
+            .animate_enter(false)
+            .mount_with(&mut ctx, root, move |idx| {
+                lp.borrow_mut().push(idx);
+            });
+        (cb, cb_legacy)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let (clear_btn, clear_center, legacy_clear_center) = {
+        let w = app.window(wid).expect("w");
+        let find_clear = |root| {
+            w.children(root)
+                .into_iter()
+                .find(|&c| w.a11y_role(c) == Some(accesskit::Role::Button))
+                .expect("clear button")
+        };
+        let cbtn = find_clear(cb.root());
+        assert_eq!(w.focus_policy(cbtn), FocusPolicy::None);
+        let r = w.node_rect(cbtn).expect("clear rect");
+        assert!((r.size.width.0 - 16.0).abs() < 0.5);
+        assert!((r.size.height.0 - 16.0).abs() < 0.5);
+        let lbtn = find_clear(cb_legacy.root());
+        let lr = w.node_rect(lbtn).expect("legacy clear rect");
+        (cbtn, r.center(), lr.center())
+    };
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(cb.set_selected(w, Some(1), &theme));
+        assert_eq!(cb.selected(), Some(1));
+    }
+    let switch_out = app.step_window(wid, 16.0).expect("switch selected");
+    assert!(!switch_out.did_layout);
+    assert!(switch_out.did_paint);
+
+    app.click(wid, clear_center.x.0, clear_center.y.0);
+    let _ = app.step_window(wid, 16.0).expect("click clear");
+    assert_eq!(cb.selected(), None);
+    assert!(!cb.is_open());
+    assert_eq!(*changes.borrow(), vec![None]);
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.a11y_label(cb.root()), Some("All wallets"));
+        assert_eq!(w.a11y_value(cb.root()), None);
+        let r = w.node_rect(clear_btn).expect("hidden clear rect");
+        assert!(r.size.width.0 <= 0.5);
+    }
+
+    app.click(wid, legacy_clear_center.x.0, legacy_clear_center.y.0);
+    let _ = app.step_window(wid, 16.0).expect("click legacy clear");
+    assert_eq!(cb_legacy.selected(), None);
+    assert!(legacy_picks.borrow().is_empty());
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(!cb.clear(w));
+        assert!(cb.set_placeholder(w, "全部钱包"));
+        assert!(!cb.set_placeholder(w, "全部钱包"));
+        assert_eq!(w.a11y_label(cb.root()), Some("全部钱包"));
+        assert!(cb.open(w, false));
+        assert!(cb.is_open());
+        cb.sync_theme(w, &asia_theme);
+    }
+    let _ = app.step_window(wid, 16.0).expect("open + sync_theme");
+    app.key_tap(wid, KeyCode::ArrowDown, Modifiers::empty());
+    app.key_tap(wid, KeyCode::Enter, Modifiers::empty());
+    let _ = app.step_window(wid, 16.0).expect("pick option");
+    assert_eq!(cb.selected(), Some(1));
+    assert!(!cb.is_open());
+    assert_eq!(*changes.borrow(), vec![None, Some(1)]);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(cb.set_placeholder(w, "All wallets v2"));
+        assert_eq!(w.a11y_label(cb.root()), Some("Beta Fund"));
+        assert!(cb.set_disabled(w, true, &asia_theme));
+    }
+    let _ = app.step_window(wid, 16.0).expect("disabled hides clear");
+    {
+        let w = app.window(wid).expect("w");
+        assert!(w.node_rect(clear_btn).expect("disabled clear").size.width.0 <= 0.5);
+    }
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(cb.set_disabled(w, false, &asia_theme));
+        assert!(cb.clear(w));
+        assert_eq!(cb.selected(), None);
+        assert_eq!(w.a11y_label(cb.root()), Some("All wallets v2"));
+        cb.set_options(w, opts, Some(2), &asia_theme);
+        assert_eq!(cb.selected(), Some(2));
+        cb.sync_theme(w, &theme);
+        w.remove_node(cb.root());
+        assert!(!cb.clear(w));
+        assert!(!cb.set_placeholder(w, "dead"));
+        cb.sync_theme(w, &asia_theme);
     }
 }

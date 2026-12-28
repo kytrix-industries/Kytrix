@@ -10,10 +10,13 @@ use data_core::{
 use market_model::{
     error::MarketError,
     hyperliquid::{
-        HyperliquidFundingEvent, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
-        HyperliquidOpenOrder, HyperliquidPerpetualState, HyperliquidPortfolio, HyperliquidSpotPair,
-        HyperliquidSpotState, HyperliquidTwapSliceFill, HyperliquidUserFill,
-        HyperliquidVaultEquity, HyperliquidWalletUpdate,
+        HyperliquidBorrowLendUserState, HyperliquidDelegation, HyperliquidDelegatorReward,
+        HyperliquidDelegatorSummary, HyperliquidFundingEvent, HyperliquidHistoricalOrder,
+        HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidPage, HyperliquidPerpetualState,
+        HyperliquidPortfolio, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidSubAccount,
+        HyperliquidTwapSliceFill, HyperliquidUserAbstraction, HyperliquidUserFees,
+        HyperliquidUserFill, HyperliquidUserRole, HyperliquidVaultDetails, HyperliquidVaultEquity,
+        HyperliquidWalletUpdate,
     },
     instrument::{ListingInfo, ListingKey},
     market::{
@@ -314,7 +317,7 @@ pub trait HyperliquidWalletAdapter: Send + Sync {
         ctx: &'a VenueContext,
         routes: Vec<VenueRoute>,
         address: EvmAddress,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidHistoricalOrder>, MarketError>>;
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidHistoricalOrder>, MarketError>>;
 
     fn user_fills<'a>(
         &'a self,
@@ -322,7 +325,7 @@ pub trait HyperliquidWalletAdapter: Send + Sync {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
         aggregate_by_time: bool,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidUserFill>, MarketError>>;
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>>;
 
     fn user_fills_by_time<'a>(
         &'a self,
@@ -331,7 +334,7 @@ pub trait HyperliquidWalletAdapter: Send + Sync {
         address: EvmAddress,
         start: UnixMillis,
         end: UnixMillis,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidUserFill>, MarketError>>;
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>>;
 
     fn user_ledger<'a>(
         &'a self,
@@ -339,7 +342,8 @@ pub trait HyperliquidWalletAdapter: Send + Sync {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
         start: UnixMillis,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidLedgerEvent>, MarketError>>;
+        end: Option<UnixMillis>,
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidLedgerEvent>, MarketError>>;
 
     fn user_portfolio<'a>(
         &'a self,
@@ -355,7 +359,7 @@ pub trait HyperliquidWalletAdapter: Send + Sync {
         address: EvmAddress,
         start: UnixMillis,
         end: UnixMillis,
-    ) -> BoxFuture<'a, Result<Vec<HyperliquidFundingEvent>, MarketError>>;
+    ) -> BoxFuture<'a, Result<HyperliquidPage<HyperliquidFundingEvent>, MarketError>>;
 
     fn user_vault_equities<'a>(
         &'a self,
@@ -370,6 +374,69 @@ pub trait HyperliquidWalletAdapter: Send + Sync {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
     ) -> BoxFuture<'a, Result<Vec<HyperliquidTwapSliceFill>, MarketError>>;
+
+    fn user_abstraction<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidUserAbstraction, MarketError>>;
+
+    fn borrow_lend_user_state<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidBorrowLendUserState, MarketError>>;
+
+    fn delegator_summary<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidDelegatorSummary, MarketError>>;
+
+    fn delegations<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<Vec<HyperliquidDelegation>, MarketError>>;
+
+    fn delegator_rewards<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<Vec<HyperliquidDelegatorReward>, MarketError>>;
+
+    fn vault_details<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+        vault_address: EvmAddress,
+    ) -> BoxFuture<'a, Result<Option<Arc<HyperliquidVaultDetails>>, MarketError>>;
+
+    fn sub_accounts<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<Vec<HyperliquidSubAccount>, MarketError>>;
+
+    fn user_role<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidUserRole, MarketError>>;
+
+    fn user_fees<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<HyperliquidUserFees, MarketError>>;
 
     fn subscribe_clearinghouse_state<'a>(
         &'a self,
@@ -414,6 +481,20 @@ pub trait HyperliquidWalletAdapter: Send + Sync {
     ) -> BoxFuture<'a, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
 
     fn subscribe_user_twap_slice_fills<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
+
+    fn subscribe_twap_states<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'a, Result<DataStream<HyperliquidWalletUpdate>, MarketError>>;
+
+    fn subscribe_user_twap_history<'a>(
         &'a self,
         ctx: &'a VenueContext,
         routes: Vec<VenueRoute>,

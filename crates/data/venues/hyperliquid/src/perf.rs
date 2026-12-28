@@ -1,7 +1,12 @@
+use std::sync::Arc;
+
 use ahash::AHashMap;
 use data_core::{address::EvmAddress, decimal::Decimal};
 use market_model::{
-    hyperliquid::{HyperliquidPerpetualState, HyperliquidUserFill},
+    hyperliquid::{
+        HyperliquidAssetContext, HyperliquidPerpetualState, HyperliquidTwapState,
+        HyperliquidUserFill,
+    },
     market::{MarketTrade, OrderBookLevel},
     venue::VenueRoute,
 };
@@ -10,21 +15,27 @@ use smol_str::SmolStr;
 use crate::{
     catalog::{CatalogIndex, build_catalog_from_wire, convert_book_parts, convert_trade},
     config::HYPERLIQUID_MAX_FAST_CTX_BYTES,
-    wallet::{convert_all_dexs_clearinghouse_state, convert_user_fill},
+    wallet::{
+        apply_patch_field, convert_all_dexs_clearinghouse_state, convert_twap_states,
+        convert_user_fill,
+    },
+    wallet_cache::CachedFastEntry,
     wire::{
         FastAssetCtxDecoder, PatchField, WireL2Book, WireOutcomeMeta, WireOutcomeTemplates,
         WirePerpMeta, WireSpotMeta, WireTrade, WireUserFill, WsAllDexsClearinghouseStateData,
-        decode_ws_channel, decode_ws_channel_borrowed_str, ws_filter_channel_and_coin,
+        WsTwapStatesData, decode_ws_channel, decode_ws_channel_borrowed_str,
+        ws_filter_channel_and_coin,
     },
 };
 
 pub struct BenchCatalog {
-    index: CatalogIndex,
+    index: Arc<CatalogIndex>,
 }
 
 pub struct BenchFastCtxRunner {
     decoder: FastAssetCtxDecoder,
     cache: AHashMap<SmolStr, (Option<Decimal>, Option<Decimal>)>,
+    gated_cache: AHashMap<SmolStr, CachedFastEntry>,
 }
 
 impl Default for BenchFastCtxRunner {
@@ -38,6 +49,7 @@ impl BenchFastCtxRunner {
         Self {
             decoder: FastAssetCtxDecoder::default(),
             cache: AHashMap::with_capacity(512),
+            gated_cache: AHashMap::with_capacity(512),
         }
     }
 
@@ -70,6 +82,50 @@ impl BenchFastCtxRunner {
             },
         );
         applied
+    }
+
+    pub fn apply_ws_frame_gated(&mut self, catalog: &BenchCatalog, frame: &str) -> usize {
+        let Some(encoded) = decode_ws_channel_borrowed_str(frame, &["fastAssetCtxs"]) else {
+            return 0;
+        };
+        let catalog_ptr = Arc::as_ptr(&catalog.index) as usize;
+        let mut emitted: Vec<HyperliquidAssetContext> = Vec::new();
+        let cache = &mut self.gated_cache;
+        let _ = self.decoder.decode_each(
+            encoded.as_ref(),
+            HYPERLIQUID_MAX_FAST_CTX_BYTES,
+            |coin, patch| {
+                let entry = if let Some(slot) = cache.get_mut(coin) {
+                    if slot.catalog_ptr != catalog_ptr {
+                        slot.listing = catalog.index.resolve_any_listing_for_coin(coin);
+                        slot.catalog_ptr = catalog_ptr;
+                    }
+                    slot
+                } else {
+                    let listing = catalog.index.resolve_any_listing_for_coin(coin);
+                    cache.entry(SmolStr::new(coin)).or_insert(CachedFastEntry {
+                        listing,
+                        catalog_ptr,
+                        mark_price: None,
+                        mid_price: None,
+                    })
+                };
+                let prev_mark = entry.mark_price;
+                let prev_mid = entry.mid_price;
+                apply_patch_field(&mut entry.mark_price, patch.mark_px);
+                apply_patch_field(&mut entry.mid_price, patch.mid_px);
+                if (entry.mark_price != prev_mark || entry.mid_price != prev_mid)
+                    && let Some(listing) = entry.listing.as_ref()
+                {
+                    emitted.push(HyperliquidAssetContext {
+                        listing: listing.clone(),
+                        mark_price: entry.mark_price,
+                        mid_price: entry.mid_price,
+                    });
+                }
+            },
+        );
+        emitted.len()
     }
 }
 
@@ -132,7 +188,12 @@ pub fn bench_build_catalog(
         &outcome_meta,
         &outcome_templates,
     );
-    Some((loaded.listings.len(), BenchCatalog { index }))
+    Some((
+        loaded.listings.len(),
+        BenchCatalog {
+            index: Arc::new(index),
+        },
+    ))
 }
 
 pub fn bench_map_user_fills(
@@ -167,5 +228,22 @@ pub fn bench_decode_all_dexs_clearinghouse(
         &catalog.index,
         routes,
         &data.clearinghouse_states,
+    ))
+}
+
+pub fn bench_decode_twap_states(
+    catalog: &BenchCatalog,
+    routes: &[VenueRoute],
+    address: EvmAddress,
+    frame: &str,
+) -> Option<Vec<HyperliquidTwapState>> {
+    let data = decode_ws_channel::<WsTwapStatesData>(frame, &["twapStates"])?;
+    let dex = data.dex.filter(|d| !d.is_empty());
+    Some(convert_twap_states(
+        &catalog.index,
+        routes,
+        address,
+        dex.as_ref(),
+        &data.states,
     ))
 }

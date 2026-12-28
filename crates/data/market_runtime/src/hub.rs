@@ -18,10 +18,13 @@ use data_core::{
 use market_model::{
     error::{MarketError, VenueLoadState},
     hyperliquid::{
-        HyperliquidFundingEvent, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
-        HyperliquidOpenOrder, HyperliquidPerpetualState, HyperliquidPortfolio, HyperliquidSpotPair,
-        HyperliquidSpotState, HyperliquidTwapSliceFill, HyperliquidUserFill,
-        HyperliquidVaultEquity, HyperliquidWalletUpdate,
+        HyperliquidBorrowLendUserState, HyperliquidDelegation, HyperliquidDelegatorReward,
+        HyperliquidDelegatorSummary, HyperliquidFundingEvent, HyperliquidHistoricalOrder,
+        HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidPage, HyperliquidPerpetualState,
+        HyperliquidPortfolio, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidSubAccount,
+        HyperliquidTwapSliceFill, HyperliquidUserAbstraction, HyperliquidUserFees,
+        HyperliquidUserFill, HyperliquidUserRole, HyperliquidVaultDetails, HyperliquidVaultEquity,
+        HyperliquidWalletUpdate,
     },
     instrument::{CatalogSnapshot, ListingKey},
     market::{
@@ -1146,7 +1149,7 @@ impl HyperliquidWalletSource for MarketHub {
         &self,
         routes: Vec<VenueRoute>,
         address: EvmAddress,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidHistoricalOrder>, MarketError>> {
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidHistoricalOrder>, MarketError>> {
         match self.hl_wallet_for_routes(&routes) {
             Ok(hl) => hl.historical_orders(&self.shared.ctx, routes, address),
             Err(err) => Box::pin(ready(Err(err))),
@@ -1158,7 +1161,7 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
         aggregate_by_time: bool,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidUserFill>, MarketError>> {
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>> {
         match self.hl_wallet_for_routes(&routes) {
             Ok(hl) => hl.user_fills(&self.shared.ctx, routes, address, aggregate_by_time),
             Err(err) => Box::pin(ready(Err(err))),
@@ -1171,7 +1174,7 @@ impl HyperliquidWalletSource for MarketHub {
         address: EvmAddress,
         start: UnixMillis,
         end: UnixMillis,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidUserFill>, MarketError>> {
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>> {
         match self.hl_wallet_for_routes(&routes) {
             Ok(hl) => hl.user_fills_by_time(&self.shared.ctx, routes, address, start, end),
             Err(err) => Box::pin(ready(Err(err))),
@@ -1183,9 +1186,10 @@ impl HyperliquidWalletSource for MarketHub {
         routes: Vec<VenueRoute>,
         address: EvmAddress,
         start: UnixMillis,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidLedgerEvent>, MarketError>> {
+        end: Option<UnixMillis>,
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidLedgerEvent>, MarketError>> {
         match self.hl_wallet_for_routes(&routes) {
-            Ok(hl) => hl.user_ledger(&self.shared.ctx, routes, address, start),
+            Ok(hl) => hl.user_ledger(&self.shared.ctx, routes, address, start, end),
             Err(err) => Box::pin(ready(Err(err))),
         }
     }
@@ -1207,7 +1211,7 @@ impl HyperliquidWalletSource for MarketHub {
         address: EvmAddress,
         start: UnixMillis,
         end: UnixMillis,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidFundingEvent>, MarketError>> {
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidFundingEvent>, MarketError>> {
         match self.hl_wallet_for_routes(&routes) {
             Ok(hl) => hl.user_funding(&self.shared.ctx, routes, address, start, end),
             Err(err) => Box::pin(ready(Err(err))),
@@ -1232,6 +1236,105 @@ impl HyperliquidWalletSource for MarketHub {
     ) -> BoxFuture<'_, Result<Vec<HyperliquidTwapSliceFill>, MarketError>> {
         match self.hl_wallet_for_routes(&routes) {
             Ok(hl) => hl.user_twap_slice_fills(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn user_abstraction(
+        &self,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidUserAbstraction, MarketError>> {
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.user_abstraction(&self.shared.ctx, route, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn borrow_lend_user_state(
+        &self,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidBorrowLendUserState, MarketError>> {
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.borrow_lend_user_state(&self.shared.ctx, route, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn delegator_summary(
+        &self,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidDelegatorSummary, MarketError>> {
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.delegator_summary(&self.shared.ctx, route, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn delegations(
+        &self,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidDelegation>, MarketError>> {
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.delegations(&self.shared.ctx, route, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn delegator_rewards(
+        &self,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidDelegatorReward>, MarketError>> {
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.delegator_rewards(&self.shared.ctx, route, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn vault_details(
+        &self,
+        route: VenueRoute,
+        vault_address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Option<Arc<HyperliquidVaultDetails>>, MarketError>> {
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.vault_details(&self.shared.ctx, route, vault_address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn sub_accounts(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidSubAccount>, MarketError>> {
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.sub_accounts(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn user_role(
+        &self,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidUserRole, MarketError>> {
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.user_role(&self.shared.ctx, route, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn user_fees(
+        &self,
+        route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidUserFees, MarketError>> {
+        match self.hl_wallet_for(&route) {
+            Ok(hl) => hl.user_fees(&self.shared.ctx, route, address),
             Err(err) => Box::pin(ready(Err(err))),
         }
     }
@@ -1309,6 +1412,28 @@ impl HyperliquidWalletSource for MarketHub {
     ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
         match self.hl_wallet_for_routes(&routes) {
             Ok(hl) => hl.subscribe_user_twap_slice_fills(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn subscribe_twap_states(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_twap_states(&self.shared.ctx, routes, address),
+            Err(err) => Box::pin(ready(Err(err))),
+        }
+    }
+
+    fn subscribe_user_twap_history(
+        &self,
+        routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        match self.hl_wallet_for_routes(&routes) {
+            Ok(hl) => hl.subscribe_user_twap_history(&self.shared.ctx, routes, address),
             Err(err) => Box::pin(ready(Err(err))),
         }
     }

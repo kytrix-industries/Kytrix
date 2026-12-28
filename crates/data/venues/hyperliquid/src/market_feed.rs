@@ -22,8 +22,8 @@ use transport::ws::WsMessage;
 use crate::{
     adapter::HyperliquidAdapter,
     catalog::{
-        convert_book_parts, convert_candle, convert_perp_snapshot, convert_ticker, convert_trade,
-        next_utc_hour_boundary, normalize_perp_coin, now_millis, perp_listing_key,
+        CatalogIndex, convert_book_parts, convert_candle, convert_perp_snapshot, convert_ticker,
+        convert_trade, next_utc_hour_boundary, normalize_perp_coin, now_millis, perp_listing_key,
         spot_pair_instrument,
     },
     client::noop_gap,
@@ -262,6 +262,7 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                     &cancel,
                 )
                 .await?;
+            self.client().debit_returned_items(raw.len());
             Ok(raw.iter().take(limit).map(convert_trade).collect())
         })
     }
@@ -341,9 +342,11 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                             &cancel,
                         )
                         .await?;
+                    let catalog = self.catalog().load();
+                    let collateral = resolve_perp_collateral(&catalog, dex, &meta);
                     for (asset, ctx_item) in meta.universe.iter().zip(ctxs.iter()) {
                         let (base, _) = normalize_perp_coin(asset.name.as_str(), dex);
-                        if perp_listing_key(&listing.route, base) == listing {
+                        if perp_listing_key(&listing.route, base, collateral.clone()) == listing {
                             return Ok(convert_ticker(listing, ctx_item, ts));
                         }
                     }
@@ -430,7 +433,16 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                             &cancel,
                         )
                         .await?;
-                    Ok(build_perp_tickers(&route, None, &meta, &ctxs, ts))
+                    let catalog = self.catalog().load();
+                    let collateral = resolve_perp_collateral(&catalog, None, &meta);
+                    Ok(build_perp_tickers(
+                        &route,
+                        None,
+                        &collateral,
+                        &meta,
+                        &ctxs,
+                        ts,
+                    ))
                 }
                 ScopeKind::PerpDex(dex) => {
                     let (meta, ctxs): (WirePerpMeta, Vec<WireAssetCtx>) = self
@@ -445,7 +457,16 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                             &cancel,
                         )
                         .await?;
-                    Ok(build_perp_tickers(&route, Some(dex), &meta, &ctxs, ts))
+                    let catalog = self.catalog().load();
+                    let collateral = resolve_perp_collateral(&catalog, Some(dex), &meta);
+                    Ok(build_perp_tickers(
+                        &route,
+                        Some(dex),
+                        &collateral,
+                        &meta,
+                        &ctxs,
+                        ts,
+                    ))
                 }
                 ScopeKind::CoreSpot => {
                     let (spot_meta, ctxs): (WireSpotMeta, Vec<WireAssetCtx>) = self
@@ -509,7 +530,16 @@ impl MarketFeedAdapter for HyperliquidAdapter {
                 )
                 .await?;
             let ts = now_millis();
-            Ok(build_perp_snapshots(&route, dex, &meta, &ctxs, ts))
+            let catalog = self.catalog().load();
+            let collateral = resolve_perp_collateral(&catalog, dex, &meta);
+            Ok(build_perp_snapshots(
+                &route,
+                dex,
+                &collateral,
+                &meta,
+                &ctxs,
+                ts,
+            ))
         })
     }
 
@@ -557,9 +587,23 @@ impl MarketFeedAdapter for HyperliquidAdapter {
     }
 }
 
+fn resolve_perp_collateral(
+    catalog: &CatalogIndex,
+    dex: Option<&str>,
+    meta: &WirePerpMeta,
+) -> SmolStr {
+    if let Some(idx) = meta.collateral_token
+        && let Some(name) = catalog.token_name(idx)
+    {
+        return name;
+    }
+    catalog.dex_collateral(dex).1
+}
+
 fn build_perp_tickers(
     route: &VenueRoute,
     dex: Option<&str>,
+    collateral: &SmolStr,
     meta: &WirePerpMeta,
     ctxs: &[WireAssetCtx],
     ts: UnixMillis,
@@ -568,7 +612,7 @@ fn build_perp_tickers(
     let mut out = Vec::with_capacity(count);
     for (asset, ctx_item) in meta.universe.iter().zip(ctxs.iter()) {
         let (base, _) = normalize_perp_coin(asset.name.as_str(), dex);
-        let listing = perp_listing_key(route, base);
+        let listing = perp_listing_key(route, base, collateral.clone());
         out.push(convert_ticker(listing, ctx_item, ts));
     }
     out
@@ -577,6 +621,7 @@ fn build_perp_tickers(
 fn build_perp_snapshots(
     route: &VenueRoute,
     dex: Option<&str>,
+    collateral: &SmolStr,
     meta: &WirePerpMeta,
     ctxs: &[WireAssetCtx],
     ts: UnixMillis,
@@ -589,7 +634,7 @@ fn build_perp_snapshots(
             continue;
         }
         let (base, _) = normalize_perp_coin(asset.name.as_str(), dex);
-        let listing = perp_listing_key(route, base);
+        let listing = perp_listing_key(route, base, collateral.clone());
         out.push(convert_perp_snapshot(
             listing,
             ctx_item,

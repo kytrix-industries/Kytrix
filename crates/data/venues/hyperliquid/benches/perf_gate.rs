@@ -13,7 +13,8 @@ use venue_hyperliquid::{
     config::HYPERLIQUID_OUTCOME_CORE,
     perf::{
         BenchFastCtxRunner, bench_build_catalog, bench_decode_all_dexs_clearinghouse,
-        bench_decode_l2_book, bench_decode_trades, bench_map_user_fills, bench_ws_demux_filter,
+        bench_decode_l2_book, bench_decode_trades, bench_decode_twap_states, bench_map_user_fills,
+        bench_ws_demux_filter,
     },
 };
 
@@ -501,6 +502,30 @@ fn make_all_dexs_clearinghouse_50_frame() -> String {
     out
 }
 
+fn make_twap_states_50_frame() -> String {
+    let mut out = String::with_capacity(16_384);
+    out.push_str(
+        r#"{"channel":"twapStates","data":{"dex":"","user":"0x1111111111111111111111111111111111111111","states":["#,
+    );
+    for i in 0..50usize {
+        if i > 0 {
+            out.push(',');
+        }
+        let side = if i % 2 == 0 { "B" } else { "A" };
+        let reduce_only = if i % 3 == 0 { "true" } else { "false" };
+        let randomize = if i % 2 == 0 { "true" } else { "false" };
+        let _ = write!(
+            out,
+            r#"[{},{{"coin":"PERP{:03}","user":"0x1111111111111111111111111111111111111111","side":"{side}","sz":"10.0","executedSz":"2.5","executedNtl":"2500.5","minutes":60,"reduceOnly":{reduce_only},"randomize":{randomize},"timestamp":{}}}]"#,
+            90_000 + i as u64,
+            i % 200,
+            1_700_000_000_000i64 + (i as i64) * 1_000
+        );
+    }
+    out.push_str("]}}");
+    out
+}
+
 fn main() {
     PerfSuite::spin_warmup_cpu();
     let mut suite = PerfSuite::new();
@@ -597,6 +622,33 @@ fn main() {
         )
         .unwrap();
         black_box(built.0);
+    });
+
+    let _ = fast_runner.apply_ws_frame_gated(&catalog, fast_ctx_frame.as_str());
+    suite.measure_batched_us(
+        "hl_wire_decode_fast_asset_ctxs_500_noop_us",
+        32,
+        64,
+        750.0,
+        || {
+            let emitted = fast_runner
+                .apply_ws_frame_gated(black_box(&catalog), black_box(fast_ctx_frame.as_str()));
+            assert_eq!(emitted, 0);
+            black_box(emitted);
+        },
+    );
+
+    let twap_states_frame = make_twap_states_50_frame();
+    suite.measure_batched_us("hl_wire_decode_twap_states_50_us", 64, 64, 150.0, || {
+        let states = bench_decode_twap_states(
+            black_box(&catalog),
+            black_box(&routes),
+            address,
+            black_box(twap_states_frame.as_str()),
+        )
+        .unwrap();
+        assert_eq!(states.len(), 50);
+        black_box(states);
     });
 
     suite.finish();

@@ -1676,24 +1676,43 @@ struct ComboboxState {
     options: Arc<[SelectOption]>,
     selected: Option<usize>,
     disabled: bool,
+    placeholder: SmolStr,
+    theme: Arc<Theme>,
+    clear_visible: bool,
     open: Option<ComboboxOpenState>,
 }
 
 struct ComboboxRt {
-    placeholder: SmolStr,
     search_placeholder: SmolStr,
     empty_label: SmolStr,
+    leading_icon: Option<(NodeId, IconName)>,
+    clear_btn: Option<(NodeId, NodeId)>,
+    size: ControlSize,
     min_w: f32,
     max_h: f32,
     popup_side: PopupSide,
     popup_align: PopupAlign,
     anim: bool,
-    theme: Arc<Theme>,
     trigger: NodeId,
     label_node: Option<NodeId>,
     chevron_node: NodeId,
-    on_select: Option<Rc<RefCell<dyn FnMut(usize)>>>,
+    on_change: Option<Rc<RefCell<dyn FnMut(Option<usize>)>>>,
     state: RefCell<ComboboxState>,
+}
+
+fn sync_combobox_clear_btn(window: &mut Window, rt: &ComboboxRt, st: &mut ComboboxState) {
+    let clear_visible = rt.clear_btn.is_some() && !st.disabled && st.selected.is_some();
+    if st.clear_visible != clear_visible {
+        st.clear_visible = clear_visible;
+        if let Some((btn, _)) = rt.clear_btn {
+            let lay = if clear_visible {
+                clear_btn_layout()
+            } else {
+                ls().display_none()
+            };
+            let _ = window.set_layout_style(btn, lay);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1730,13 +1749,14 @@ impl ComboboxHandle {
                 return false;
             }
             st.selected = clamped;
+            sync_combobox_clear_btn(window, &self.rt, &mut st);
             sync_trigger_label_and_a11y(
                 window,
                 self.rt.trigger,
                 self.rt.label_node,
                 &st.options,
                 clamped,
-                &self.rt.placeholder,
+                &st.placeholder,
                 st.open.is_some(),
                 false,
                 false,
@@ -1768,6 +1788,122 @@ impl ComboboxHandle {
         true
     }
 
+    pub fn clear(&mut self, window: &mut Window) -> bool {
+        let theme = Arc::clone(&self.rt.state.borrow().theme);
+        self.set_selected(window, None, &theme)
+    }
+
+    pub fn set_placeholder(
+        &mut self,
+        window: &mut Window,
+        placeholder: impl Into<SmolStr>,
+    ) -> bool {
+        if !window.is_alive(self.rt.trigger) {
+            return false;
+        }
+        let next = placeholder.into();
+        let mut st = self.rt.state.borrow_mut();
+        if st.placeholder == next {
+            return false;
+        }
+        st.placeholder = next;
+        if st.selected.is_none() {
+            let theme = Arc::clone(&st.theme);
+            sync_trigger_label_and_a11y(
+                window,
+                self.rt.trigger,
+                self.rt.label_node,
+                &st.options,
+                None,
+                &st.placeholder,
+                st.open.is_some(),
+                false,
+                false,
+                &theme,
+            );
+        }
+        true
+    }
+
+    pub fn sync_theme(&self, window: &mut Window, theme: &Theme) {
+        if !window.is_alive(self.rt.trigger) {
+            return;
+        }
+        let open_panel = {
+            let mut st = self.rt.state.borrow_mut();
+            st.theme = Arc::new(theme.clone());
+            let open = st.open.is_some();
+            apply_trigger_style(window, self.rt.trigger, theme, open, st.disabled, false);
+            sync_trigger_label_and_a11y(
+                window,
+                self.rt.trigger,
+                self.rt.label_node,
+                &st.options,
+                st.selected,
+                &st.placeholder,
+                open,
+                false,
+                false,
+                theme,
+            );
+            sync_trigger_chevron(
+                window,
+                self.rt.chevron_node,
+                self.rt.popup_side,
+                open,
+                theme,
+            );
+            if let Some((lead, ic)) = self.rt.leading_icon {
+                Icon::new(ic)
+                    .icon_size(self.rt.size.icon_size())
+                    .color(theme.palette.text_muted)
+                    .update_node(window, lead, theme.palette.text_muted);
+            }
+            if let Some((btn, ic)) = self.rt.clear_btn {
+                let p = theme.palette;
+                let _ = window
+                    .set_visual_style(btn, VisualStyle::default().with_radius(theme.radius.base));
+                window.set_state_style(
+                    btn,
+                    NodeStateStyle::default()
+                        .with_rest(st_bg(Color::TRANSPARENT))
+                        .with_hover(st_bg(p.hover_veil))
+                        .with_pressed(st_bg(p.active_veil)),
+                );
+                Icon::new(IconName::Close)
+                    .icon_size(IconSize::Xs)
+                    .color(p.text_muted)
+                    .update_node(window, ic, p.text_muted);
+            }
+            st.open.as_ref().map(|o| (o.panel, o.vp))
+        };
+        if let Some((panel, vp)) = open_panel {
+            let _ = window.set_visual_style(
+                panel,
+                theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating),
+            );
+            let (sy, vp_h) = (
+                window.scroll_offset(vp).y.0,
+                window.scroll_viewport(vp).height.0,
+            );
+            let mut st = self.rt.state.borrow_mut();
+            let options = Arc::clone(&st.options);
+            let sel = st.selected;
+            let open = st.open.as_mut().expect("open combobox");
+            open.pool.sync(
+                window,
+                theme,
+                &options,
+                Some(&open.filtered_indices),
+                SelectionRef::Single(sel),
+                open.highlighted,
+                sy,
+                vp_h,
+                None,
+            );
+        }
+    }
+
     pub fn set_options(
         &mut self,
         window: &mut Window,
@@ -1784,13 +1920,14 @@ impl ComboboxHandle {
         let mut st = self.rt.state.borrow_mut();
         st.options = Arc::from(options);
         st.selected = selected.filter(|&i| i < st.options.len());
+        sync_combobox_clear_btn(window, &self.rt, &mut st);
         sync_trigger_label_and_a11y(
             window,
             self.rt.trigger,
             self.rt.label_node,
             &st.options,
             st.selected,
-            &self.rt.placeholder,
+            &st.placeholder,
             false,
             false,
             false,
@@ -1808,6 +1945,7 @@ impl ComboboxHandle {
                 return false;
             }
             st.disabled = disabled;
+            sync_combobox_clear_btn(window, &self.rt, &mut st);
             st.open.as_ref().map(|o| o.pid)
         };
         if disabled && let Some(id) = pid {
@@ -1843,6 +1981,7 @@ widget_struct! {
         popup_side: PopupSide = PopupSide::Bottom,
         popup_align: PopupAlign = PopupAlign::Start,
         leading_icon: Option<IconName> = None,
+        clearable: bool = false,
         tooltip: Option<SmolStr> = None,
         disabled: bool = false,
         animate_enter: bool = true,
@@ -1860,24 +1999,54 @@ widget_struct! {
         const popup_side: PopupSide;
         const popup_align: PopupAlign;
         const_some leading_icon: IconName;
+        const clearable: bool;
         into_some tooltip: SmolStr;
         const animate_enter: bool;
     }
 }
 
 impl Combobox {
-    mount_opt!(rc ComboboxHandle, FnMut(usize));
+    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> ComboboxHandle {
+        self.mount_inner(ctx, parent, None)
+    }
 
-    fn mount_boxed(
+    pub fn mount_with(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        on_select: Option<Rc<RefCell<dyn FnMut(usize)>>>,
+        mut on_select: impl FnMut(usize) + 'static,
+    ) -> ComboboxHandle {
+        self.mount_inner(
+            ctx,
+            parent,
+            Some(Rc::new(RefCell::new(move |opt: Option<usize>| {
+                if let Some(idx) = opt {
+                    on_select(idx);
+                }
+            }))),
+        )
+    }
+
+    pub fn mount_clearable_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_change: impl FnMut(Option<usize>) + 'static,
+    ) -> ComboboxHandle {
+        self.mount_inner(ctx, parent, Some(Rc::new(RefCell::new(on_change))))
+    }
+
+    fn mount_inner(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_change: Option<Rc<RefCell<dyn FnMut(Option<usize>)>>>,
     ) -> ComboboxHandle {
         let p = ctx.theme.palette;
+        let gap = if self.clearable { 4.0 } else { 6.0 };
         let trigger = ctx.mount_box(
             parent,
-            row_bar(self.size.height(), px(8.0), 6.0)
+            row_bar(self.size.height(), px(8.0), gap)
                 .width(self.width)
                 .justify_between()
                 .overflow_hidden(),
@@ -1886,7 +2055,9 @@ impl Combobox {
         if let Some(tip) = &self.tooltip {
             ctx.window.set_tooltip(trigger, Some(tip.clone()));
         }
-        let sel_opt = self.selected.and_then(|i| self.options.get(i));
+        let options: Arc<[SelectOption]> = Arc::from(self.options.clone());
+        let selected = self.selected.filter(|&i| i < options.len());
+        let sel_opt = selected.and_then(|i| options.get(i));
         let sel = sel_opt.map(SelectOption::trigger_text);
         let cur = sel.clone().unwrap_or_else(|| self.placeholder.clone());
         let fg = if sel.is_some() {
@@ -1904,10 +2075,11 @@ impl Combobox {
         );
         ctx.set_a11y_expanded(trigger, Some(false));
         apply_trigger_style(ctx.window, trigger, &ctx.theme, false, self.disabled, false);
-        if let Some(icon) = self.leading_icon {
+        let leading_icon = self.leading_icon.map(|icon| {
             let lead = ctx.icon(trigger, icon, self.size.icon_size().px().0, p.text_muted);
             ctx.set_pointer_transparent(lead);
-        }
+            (lead, icon)
+        });
         let mut label_ts = ctx.theme.text_style(self.size.text_role(), fg);
         label_ts.wrap = TextWrap::NoWrap;
         label_ts.overflow = TextOverflow::Ellipsis;
@@ -1919,32 +2091,76 @@ impl Combobox {
             ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0)),
         );
         ctx.set_pointer_transparent(label_node);
+        let clear_visible = self.clearable && !self.disabled && selected.is_some();
+        let clear_btn = self.clearable.then(|| {
+            let btn = ctx.mount_box(
+                trigger,
+                if clear_visible {
+                    clear_btn_layout()
+                } else {
+                    ls().display_none()
+                },
+                VisualStyle::default().with_radius(ctx.theme.radius.base),
+            );
+            ctx.configure_interactive(
+                btn,
+                accesskit::Role::Button,
+                SmolStr::new_static("Clear selection"),
+                None,
+                false,
+                Cursor::Pointer,
+            );
+            ctx.set_focusable(btn, FocusPolicy::None);
+            ctx.set_state(
+                btn,
+                NodeStateStyle::default()
+                    .with_rest(st_bg(Color::TRANSPARENT))
+                    .with_hover(st_bg(p.hover_veil))
+                    .with_pressed(st_bg(p.active_veil)),
+            );
+            let ic = ctx.icon(btn, IconName::Close, IconSize::Xs.px().0, p.text_muted);
+            ctx.set_pointer_transparent(ic);
+            (btn, ic)
+        });
         let chevron_icon = chevron_for(self.popup_side, false);
         let chevron_node = ctx.icon(trigger, chevron_icon, IconSize::Xs.px().0, p.text_muted);
         ctx.set_pointer_transparent(chevron_node);
-        let options: Arc<[SelectOption]> = Arc::from(self.options.clone());
-        let selected = self.selected.filter(|&i| i < options.len());
         let rt = Rc::new(ComboboxRt {
-            placeholder: self.placeholder.clone(),
             search_placeholder: self.search_placeholder.clone(),
             empty_label: self.empty_label.clone(),
+            leading_icon,
+            clear_btn,
+            size: self.size,
             min_w: self.width.0.max(self.popup_min_width.0),
             max_h: self.max_popup_height.0,
             popup_side: self.popup_side,
             popup_align: self.popup_align,
             anim: self.animate_enter,
-            theme: Arc::clone(&ctx.theme),
             trigger,
             label_node: Some(label_node),
             chevron_node,
-            on_select,
+            on_change,
             state: RefCell::new(ComboboxState {
                 options,
                 selected,
                 disabled: self.disabled,
+                placeholder: self.placeholder.clone(),
+                theme: Arc::clone(&ctx.theme),
+                clear_visible,
                 open: None,
             }),
         });
+        if let Some((cbtn, _)) = clear_btn {
+            let rt_clr = Rc::clone(&rt);
+            ctx.window
+                .on_event(cbtn, EventPhase::Target, move |ev, win| {
+                    if !is_activate(&ev.event) {
+                        return Propagation::Continue;
+                    }
+                    clear_combobox_from_ui(&rt_clr, win);
+                    Propagation::Stop
+                });
+        }
         let rt_click = Rc::clone(&rt);
         ctx.window
             .on_event(trigger, EventPhase::Target, move |ev, win| {
@@ -1960,13 +2176,13 @@ impl Combobox {
 
 fn sync_combo_open(win: &mut Window, rt: &ComboboxRt, open: bool) {
     win.set_a11y_expanded(rt.trigger, Some(open));
-    let (disabled, has_sel) = {
+    let (disabled, has_sel, theme) = {
         let st = rt.state.borrow();
-        (st.disabled, st.selected.is_some())
+        (st.disabled, st.selected.is_some(), Arc::clone(&st.theme))
     };
-    apply_trigger_style(win, rt.trigger, &rt.theme, open, disabled, false);
-    sync_trigger_label_tint(win, rt.label_node, has_sel, open, false, &rt.theme);
-    sync_trigger_chevron(win, rt.chevron_node, rt.popup_side, open, &rt.theme);
+    apply_trigger_style(win, rt.trigger, &theme, open, disabled, false);
+    sync_trigger_label_tint(win, rt.label_node, has_sel, open, false, &theme);
+    sync_trigger_chevron(win, rt.chevron_node, rt.popup_side, open, &theme);
     win.mark_scene_dirty();
 }
 
@@ -1988,10 +2204,11 @@ fn set_combobox_highlight(rt: &Rc<ComboboxRt>, win: &mut Window, next: usize) {
     let mut st = rt.state.borrow_mut();
     let options = Arc::clone(&st.options);
     let sel = st.selected;
+    let theme = Arc::clone(&st.theme);
     let open = st.open.as_mut().expect("open combobox");
     open.pool.sync(
         win,
-        &rt.theme,
+        &theme,
         &options,
         Some(&open.filtered_indices),
         SelectionRef::Single(sel),
@@ -2006,23 +2223,33 @@ fn commit_combobox_option(rt: &Rc<ComboboxRt>, window: &mut Window, idx: usize) 
     let pid = {
         let mut st = rt.state.borrow_mut();
         st.selected = Some(idx);
+        sync_combobox_clear_btn(window, rt, &mut st);
+        let theme = Arc::clone(&st.theme);
         sync_trigger_label_and_a11y(
             window,
             rt.trigger,
             rt.label_node,
             &st.options,
             Some(idx),
-            &rt.placeholder,
+            &st.placeholder,
             false,
             false,
             false,
-            &rt.theme,
+            &theme,
         );
         st.open.as_ref().expect("open combobox").pid
     };
     window.dismiss_overlay(pid);
-    if let Some(cb) = &rt.on_select {
-        (cb.borrow_mut())(idx);
+    if let Some(cb) = &rt.on_change {
+        (cb.borrow_mut())(Some(idx));
+    }
+}
+
+fn clear_combobox_from_ui(rt: &Rc<ComboboxRt>, window: &mut Window) {
+    let mut handle = ComboboxHandle { rt: Rc::clone(rt) };
+    let _ = handle.clear(window);
+    if let Some(cb) = &rt.on_change {
+        (cb.borrow_mut())(None);
     }
 }
 
@@ -2076,10 +2303,11 @@ fn sync_combobox_query(rt: &Rc<ComboboxRt>, win: &mut Window) {
     let mut st = rt.state.borrow_mut();
     let options = Arc::clone(&st.options);
     let sel = st.selected;
+    let theme = Arc::clone(&st.theme);
     let open = st.open.as_mut().expect("open combobox");
     open.pool.sync(
         win,
-        &rt.theme,
+        &theme,
         &options,
         Some(&open.filtered_indices),
         SelectionRef::Single(sel),
@@ -2091,26 +2319,24 @@ fn sync_combobox_query(rt: &Rc<ComboboxRt>, win: &mut Window) {
 }
 
 fn try_open_combobox_popup(rt: &Rc<ComboboxRt>, window: &mut Window) -> bool {
-    let (options, selected) = {
+    let (options, selected, theme) = {
         let st = rt.state.borrow();
         if !window.is_alive(rt.trigger) || st.disabled || st.open.is_some() || st.options.is_empty()
         {
             return false;
         }
-        (Arc::clone(&st.options), st.selected)
+        (Arc::clone(&st.options), st.selected, Arc::clone(&st.theme))
     };
     let anchor = window.node_screen_rect(rt.trigger);
     let popup_w = rt.min_w.max(anchor.size.width.0);
     let vp_max_h = (window.viewport().height.0 - 16.0).max(120.0);
     let max_h = rt.max_h.min(vp_max_h).max(120.0);
     let list_max_h = (max_h - 44.0).max(60.0);
-    let row_h = rt.theme.chrome.row_height.0;
+    let row_h = theme.chrome.row_height.0;
     let filtered_indices: Vec<usize> = (0..options.len()).collect();
     let init_hi = selected.unwrap_or(0);
     let init_scroll_y = initial_scroll_y(filtered_indices.len(), init_hi, row_h, list_max_h);
-    let vis = rt
-        .theme
-        .overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
+    let vis = theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
     let lay = ls()
         .column()
         .absolute()
@@ -2120,12 +2346,12 @@ fn try_open_combobox_popup(rt: &Rc<ComboboxRt>, window: &mut Window) -> bool {
         )
         .width(px(popup_w))
         .max_size(px(popup_w), px(max_h))
-        .padding(LogicalEdges::all(rt.theme.spacing.xs))
-        .gap(px(0.0), rt.theme.spacing.xs)
+        .padding(LogicalEdges::all(theme.spacing.xs))
+        .gap(px(0.0), theme.spacing.xs)
         .overflow_hidden();
     let rt_dis = Rc::clone(rt);
     let (pid, panel, vp, st_node, pool) = {
-        let mut ctx = UiContext::new(window, Arc::clone(&rt.theme));
+        let mut ctx = UiContext::new(window, Arc::clone(&theme));
         let (pid, panel) = ctx.open_floating_overlay(
             Some(rt.trigger),
             Some(rt.trigger),
@@ -2141,16 +2367,17 @@ fn try_open_combobox_popup(rt: &Rc<ComboboxRt>, window: &mut Window) -> bool {
             lay,
             vis,
             Some(Box::new(move |_, win| {
-                let open = rt_dis
-                    .state
-                    .borrow_mut()
-                    .open
-                    .take()
-                    .expect("open combobox");
+                let (open, dis_theme) = {
+                    let mut st = rt_dis.state.borrow_mut();
+                    (
+                        st.open.take().expect("open combobox"),
+                        Arc::clone(&st.theme),
+                    )
+                };
                 OverlayTransition::animate_exit_and_remove(
                     win,
                     open.panel,
-                    &rt_dis.theme,
+                    &dis_theme,
                     overlay_dir(rt_dis.popup_side),
                 );
                 sync_combo_open(win, &rt_dis, false);
@@ -2191,10 +2418,11 @@ fn try_open_combobox_popup(rt: &Rc<ComboboxRt>, window: &mut Window) -> bool {
             let mut st = rt_scroll.state.borrow_mut();
             let opts = Arc::clone(&st.options);
             let sel = st.selected;
+            let scroll_theme = Arc::clone(&st.theme);
             let open = st.open.as_mut().expect("open combobox");
             open.pool.sync(
                 win,
-                &rt_scroll.theme,
+                &scroll_theme,
                 &opts,
                 Some(&open.filtered_indices),
                 SelectionRef::Single(sel),

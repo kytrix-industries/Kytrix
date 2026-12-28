@@ -34,6 +34,8 @@ use crate::{
 pub(crate) struct CatalogIndex {
     listing_to_coin: AHashMap<ListingKey, SmolStr>,
     coin_to_listing: AHashMap<SmolStr, ListingKey>,
+    token_index_to_name: AHashMap<u32, SmolStr>,
+    dex_collateral: AHashMap<SmolStr, (u32, SmolStr)>,
 }
 
 impl CatalogIndex {
@@ -41,11 +43,30 @@ impl CatalogIndex {
         self.coin_to_listing.is_empty()
     }
 
+    pub(crate) fn token_name(&self, idx: u32) -> Option<SmolStr> {
+        self.token_index_to_name.get(&idx).cloned()
+    }
+
+    pub(crate) fn dex_collateral(&self, dex: Option<&str>) -> (u32, SmolStr) {
+        let key = dex.unwrap_or("");
+        self.dex_collateral
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| (0, SmolStr::new_static("USDC")))
+    }
+
     pub(crate) fn resolve_wire_coin(&self, listing: &ListingKey) -> Result<SmolStr, MarketError> {
         if let Some(coin) = self.listing_to_coin.get(listing) {
             return Ok(coin.clone());
         }
         fallback_wire_coin(listing).ok_or_else(|| MarketError::listing_not_found(listing.clone()))
+    }
+
+    pub(crate) fn resolve_any_listing_for_coin(&self, coin: &str) -> Option<ListingKey> {
+        if let Some(key) = self.coin_to_listing.get(coin) {
+            return Some(key.clone());
+        }
+        self.infer_any_listing_from_coin(coin)
     }
 
     pub(crate) fn resolve_listing_for_coin(
@@ -56,7 +77,34 @@ impl CatalogIndex {
         if let Some(key) = self.coin_to_listing.get(coin) {
             return allowed_routes.contains(&key.route).then(|| key.clone());
         }
-        infer_listing_from_coin(coin, allowed_routes)
+        let inferred = self.infer_any_listing_from_coin(coin)?;
+        allowed_routes.contains(&inferred.route).then_some(inferred)
+    }
+
+    fn infer_any_listing_from_coin(&self, coin: &str) -> Option<ListingKey> {
+        if coin.starts_with('#') || coin.starts_with('@') {
+            return None;
+        }
+        if let Some((dex, sym)) = coin.split_once(':') {
+            let scope = format_smolstr!("{HYPERLIQUID_PERP_DEX_PREFIX}{dex}");
+            let route = VenueRoute::new(VenueId::Hyperliquid, scope);
+            let (_, collateral) = self.dex_collateral(Some(dex));
+            return Some(perp_listing_key(&route, SmolStr::new(sym), collateral));
+        }
+        if let Some((base, quote)) = coin.split_once('/') {
+            let route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
+            return Some(
+                Instrument::Spot {
+                    base: SmolStr::new(base),
+                    quote: SmolStr::new(quote),
+                    disambiguator: None,
+                }
+                .listing_key(route),
+            );
+        }
+        let route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
+        let (_, collateral) = self.dex_collateral(None);
+        Some(perp_listing_key(&route, SmolStr::new(coin), collateral))
     }
 }
 
@@ -64,18 +112,25 @@ fn fallback_wire_coin(listing: &ListingKey) -> Option<SmolStr> {
     let scope = parse_route(&listing.route).ok()?;
     let symbol = listing.symbol.as_str();
     match scope {
-        ScopeKind::CorePerp => parse_perp_base(symbol).map(SmolStr::new),
+        ScopeKind::CorePerp => parse_perp_base(symbol, true).map(SmolStr::new),
         ScopeKind::PerpDex(dex) => {
-            parse_perp_base(symbol).map(|base| format_smolstr!("{dex}:{base}"))
+            parse_perp_base(symbol, false).map(|base| format_smolstr!("{dex}:{base}"))
         }
         ScopeKind::CoreSpot => parse_spot_coin(symbol),
         ScopeKind::OutcomeCore | ScopeKind::OutcomeVenue => None,
     }
 }
 
-fn parse_perp_base(symbol: &str) -> Option<&str> {
-    let base = symbol.strip_suffix("/USDC:USDC")?;
-    is_valid_segment(base).then_some(base)
+fn parse_perp_base(symbol: &str, require_usdc: bool) -> Option<&str> {
+    let (base, rest) = symbol.split_once('/')?;
+    let (quote, settle) = rest.split_once(':')?;
+    if !is_valid_segment(base) || !is_valid_segment(quote) || quote != settle {
+        return None;
+    }
+    if require_usdc && quote != "USDC" {
+        return None;
+    }
+    Some(base)
 }
 
 fn parse_spot_coin(symbol: &str) -> Option<SmolStr> {
@@ -91,34 +146,6 @@ fn is_valid_segment(seg: &str) -> bool {
                 b'/' | b':' | b'#' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0C'
             )
         })
-}
-
-fn infer_listing_from_coin(coin: &str, allowed_routes: &[VenueRoute]) -> Option<ListingKey> {
-    if coin.starts_with('#') || coin.starts_with('@') {
-        return None;
-    }
-    if let Some((dex, sym)) = coin.split_once(':') {
-        let scope = format_smolstr!("{HYPERLIQUID_PERP_DEX_PREFIX}{dex}");
-        let route = VenueRoute::new(VenueId::Hyperliquid, scope);
-        return allowed_routes
-            .contains(&route)
-            .then(|| perp_listing_key(&route, SmolStr::new(sym)));
-    }
-    if let Some((base, quote)) = coin.split_once('/') {
-        let route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
-        return allowed_routes.contains(&route).then(|| {
-            Instrument::Spot {
-                base: SmolStr::new(base),
-                quote: SmolStr::new(quote),
-                disambiguator: None,
-            }
-            .listing_key(route)
-        });
-    }
-    let route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
-    allowed_routes
-        .contains(&route)
-        .then(|| perp_listing_key(&route, SmolStr::new(coin)))
 }
 
 pub(crate) async fn fetch_full_catalog(
@@ -162,31 +189,37 @@ pub(crate) async fn fetch_full_catalog(
         ),
     )?;
 
-    let mut dex_names: Vec<SmolStr> = Vec::with_capacity(HYPERLIQUID_MAX_PERP_DEXS);
+    let mut dex_entries: Vec<(SmolStr, Option<u32>)> =
+        Vec::with_capacity(HYPERLIQUID_MAX_PERP_DEXS);
     let mut seen_dexes: AHashSet<SmolStr> = AHashSet::with_capacity(HYPERLIQUID_MAX_PERP_DEXS);
     for entry in perp_dexs.into_iter().flatten() {
         if is_valid_perp_dex_name(entry.name.as_str())
             && seen_dexes.insert(entry.name.clone())
-            && dex_names.len() < HYPERLIQUID_MAX_PERP_DEXS
+            && dex_entries.len() < HYPERLIQUID_MAX_PERP_DEXS
         {
-            dex_names.push(entry.name);
+            dex_entries.push((entry.name, entry.collateral_token));
         }
     }
 
-    let dex_futs = dex_names.into_iter().map(|dex| async move {
-        let meta: WirePerpMeta = client
-            .post_info(
-                ctx,
-                &InfoDexReq {
-                    kind: "meta",
-                    dex: Some(dex.as_str()),
-                },
-                WEIGHT_HEAVY,
-                cancel,
-            )
-            .await?;
-        Ok::<_, MarketError>((dex, meta))
-    });
+    let dex_futs = dex_entries
+        .into_iter()
+        .map(|(dex, fallback_collateral)| async move {
+            let mut meta: WirePerpMeta = client
+                .post_info(
+                    ctx,
+                    &InfoDexReq {
+                        kind: "meta",
+                        dex: Some(dex.as_str()),
+                    },
+                    WEIGHT_HEAVY,
+                    cancel,
+                )
+                .await?;
+            if meta.collateral_token.is_none() {
+                meta.collateral_token = fallback_collateral;
+            }
+            Ok::<_, MarketError>((dex, meta))
+        });
     let dex_metas = try_join_all(dex_futs).await?;
 
     let (loaded, index) = build_catalog_from_wire(
@@ -218,6 +251,8 @@ pub(crate) fn build_catalog_from_wire(
     let mut index = CatalogIndex {
         listing_to_coin: AHashMap::with_capacity(est_listings),
         coin_to_listing: AHashMap::with_capacity(est_listings.saturating_mul(2)),
+        token_index_to_name: AHashMap::with_capacity(spot_meta.tokens.len()),
+        dex_collateral: AHashMap::with_capacity(1 + dex_metas.len()),
     };
 
     let spot_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT);
@@ -227,6 +262,15 @@ pub(crate) fn build_catalog_from_wire(
         has_catalog: true,
     });
     populate_spot_catalog(&spot_meta, &spot_route, &mut listings, &mut index);
+
+    let core_col_idx = core_perp_meta.collateral_token.unwrap_or(0);
+    let core_collateral = index
+        .token_name(core_col_idx)
+        .unwrap_or_else(|| SmolStr::new_static("USDC"));
+    index.dex_collateral.insert(
+        SmolStr::new_static(""),
+        (core_col_idx, core_collateral.clone()),
+    );
 
     let perp_route = VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP);
     scopes.push(ScopeDescriptor {
@@ -238,6 +282,7 @@ pub(crate) fn build_catalog_from_wire(
         &core_perp_meta,
         &perp_route,
         None,
+        &core_collateral,
         HL_PERP_CAPS,
         &mut listings,
         &mut index,
@@ -251,10 +296,18 @@ pub(crate) fn build_catalog_from_wire(
             capabilities: HL_PERP_DEX_CAPS,
             has_catalog: true,
         });
+        let col_idx = meta.collateral_token.unwrap_or(0);
+        let col_name = index
+            .token_name(col_idx)
+            .unwrap_or_else(|| SmolStr::new_static("USDC"));
+        index
+            .dex_collateral
+            .insert(dex.clone(), (col_idx, col_name.clone()));
         populate_perp_catalog(
             &meta,
             &dex_route,
             Some(dex.as_str()),
+            &col_name,
             HL_PERP_DEX_CAPS,
             &mut listings,
             &mut index,
@@ -303,15 +356,19 @@ pub(crate) fn spot_pair_instrument(
     }
 }
 
-pub(crate) fn perp_listing_key(route: &VenueRoute, base: SmolStr) -> ListingKey {
-    perp_instrument(base).listing_key(route.clone())
+pub(crate) fn perp_listing_key(
+    route: &VenueRoute,
+    base: SmolStr,
+    collateral: SmolStr,
+) -> ListingKey {
+    perp_instrument(base, collateral).listing_key(route.clone())
 }
 
-fn perp_instrument(base: SmolStr) -> Instrument {
+fn perp_instrument(base: SmolStr, collateral: SmolStr) -> Instrument {
     Instrument::Perpetual {
         base,
-        quote: SmolStr::new_static("USDC"),
-        settle: SmolStr::new_static("USDC"),
+        quote: collateral.clone(),
+        settle: collateral,
     }
 }
 
@@ -324,6 +381,9 @@ fn populate_spot_catalog(
     let mut tokens = AHashMap::with_capacity(spot_meta.tokens.len());
     for token in &spot_meta.tokens {
         tokens.insert(token.index, token);
+        index
+            .token_index_to_name
+            .insert(token.index, token.name.clone());
     }
     let mut used_symbols: AHashSet<SmolStr> = AHashSet::with_capacity(spot_meta.universe.len());
     for pair in &spot_meta.universe {
@@ -361,13 +421,14 @@ fn populate_perp_catalog(
     meta: &WirePerpMeta,
     route: &VenueRoute,
     dex: Option<&str>,
+    collateral: &SmolStr,
     capabilities: market_model::venue::CapabilitySet,
     listings: &mut Vec<ListingInfo>,
     index: &mut CatalogIndex,
 ) {
     for asset in &meta.universe {
         let (base_coin, wire_coin) = normalize_perp_coin(asset.name.as_str(), dex);
-        let instrument = perp_instrument(base_coin);
+        let instrument = perp_instrument(base_coin, collateral.clone());
         let key = instrument.listing_key(route.clone());
         index.listing_to_coin.insert(key.clone(), wire_coin.clone());
         index.coin_to_listing.insert(wire_coin.clone(), key.clone());

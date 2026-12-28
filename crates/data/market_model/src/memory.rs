@@ -18,10 +18,13 @@ use tokio::sync::watch;
 use crate::{
     error::{MarketError, VenueLoadState},
     hyperliquid::{
-        HyperliquidFundingEvent, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
-        HyperliquidOpenOrder, HyperliquidPerpetualState, HyperliquidPortfolio, HyperliquidSpotPair,
-        HyperliquidSpotState, HyperliquidTwapSliceFill, HyperliquidUserFill,
-        HyperliquidVaultEquity, HyperliquidWalletUpdate,
+        HyperliquidBorrowLendUserState, HyperliquidDelegation, HyperliquidDelegatorReward,
+        HyperliquidDelegatorSummary, HyperliquidFundingEvent, HyperliquidHistoricalOrder,
+        HyperliquidLedgerEvent, HyperliquidOpenOrder, HyperliquidPage, HyperliquidPerpetualState,
+        HyperliquidPortfolio, HyperliquidSpotPair, HyperliquidSpotState, HyperliquidSubAccount,
+        HyperliquidTwapSliceFill, HyperliquidUserAbstraction, HyperliquidUserFees,
+        HyperliquidUserFill, HyperliquidUserRole, HyperliquidVaultDetails, HyperliquidVaultEquity,
+        HyperliquidWalletUpdate,
     },
     instrument::{CatalogSnapshot, ListingInfo, ListingKey},
     market::{
@@ -54,6 +57,8 @@ pub struct HyperliquidSubCounts {
     pub user_ledger: HyperliquidChannelCount,
     pub user_fundings: HyperliquidChannelCount,
     pub user_twap_slice_fills: HyperliquidChannelCount,
+    pub twap_states: HyperliquidChannelCount,
+    pub user_twap_history: HyperliquidChannelCount,
 }
 
 fn push_live_producer<T>(list: &mut Vec<StreamProducer<T>>, prod: StreamProducer<T>) {
@@ -119,13 +124,29 @@ pub struct InMemoryMarketState {
     pub hl_spot_pairs: Vec<HyperliquidSpotPair>,
     pub hl_open_orders: AHashMap<EvmAddress, Result<Vec<HyperliquidOpenOrder>, MarketError>>,
     pub hl_historical_orders:
-        AHashMap<EvmAddress, Result<Vec<HyperliquidHistoricalOrder>, MarketError>>,
-    pub hl_user_fills: AHashMap<EvmAddress, Result<Vec<HyperliquidUserFill>, MarketError>>,
-    pub hl_user_ledger: AHashMap<EvmAddress, Result<Vec<HyperliquidLedgerEvent>, MarketError>>,
+        AHashMap<EvmAddress, Result<HyperliquidPage<HyperliquidHistoricalOrder>, MarketError>>,
+    pub hl_user_fills:
+        AHashMap<EvmAddress, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>>,
+    pub hl_user_ledger:
+        AHashMap<EvmAddress, Result<HyperliquidPage<HyperliquidLedgerEvent>, MarketError>>,
     pub hl_portfolios: AHashMap<EvmAddress, Result<HyperliquidPortfolio, MarketError>>,
-    pub hl_fundings: AHashMap<EvmAddress, Result<Vec<HyperliquidFundingEvent>, MarketError>>,
+    pub hl_fundings:
+        AHashMap<EvmAddress, Result<HyperliquidPage<HyperliquidFundingEvent>, MarketError>>,
     pub hl_vault_equities: AHashMap<EvmAddress, Result<Vec<HyperliquidVaultEquity>, MarketError>>,
     pub hl_twap_fills: AHashMap<EvmAddress, Result<Vec<HyperliquidTwapSliceFill>, MarketError>>,
+    pub hl_user_abstractions: AHashMap<EvmAddress, Result<HyperliquidUserAbstraction, MarketError>>,
+    pub hl_borrow_lend_states:
+        AHashMap<EvmAddress, Result<HyperliquidBorrowLendUserState, MarketError>>,
+    pub hl_delegator_summaries:
+        AHashMap<EvmAddress, Result<HyperliquidDelegatorSummary, MarketError>>,
+    pub hl_delegations: AHashMap<EvmAddress, Result<Vec<HyperliquidDelegation>, MarketError>>,
+    pub hl_delegator_rewards:
+        AHashMap<EvmAddress, Result<Vec<HyperliquidDelegatorReward>, MarketError>>,
+    pub hl_vault_details:
+        AHashMap<EvmAddress, Result<Option<Arc<HyperliquidVaultDetails>>, MarketError>>,
+    pub hl_sub_accounts: AHashMap<EvmAddress, Result<Vec<HyperliquidSubAccount>, MarketError>>,
+    pub hl_user_roles: AHashMap<EvmAddress, Result<HyperliquidUserRole, MarketError>>,
+    pub hl_user_fees: AHashMap<EvmAddress, Result<HyperliquidUserFees, MarketError>>,
     pub candle_producers: Vec<StreamProducer<Candle>>,
     pub book_producers: Vec<StreamProducer<OrderBookUpdate>>,
     pub trade_producers: Vec<StreamProducer<MarketTrade>>,
@@ -142,6 +163,8 @@ pub struct InMemoryMarketState {
     pub hl_user_ledger_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
     pub hl_user_fundings_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
     pub hl_user_twap_slice_fills_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
+    pub hl_twap_states_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
+    pub hl_user_twap_history_producers: Vec<StreamProducer<HyperliquidWalletUpdate>>,
     hl_fast_ctx_created: usize,
     hl_clearinghouse_created: usize,
     hl_spot_created: usize,
@@ -150,6 +173,8 @@ pub struct InMemoryMarketState {
     hl_user_ledger_created: usize,
     hl_user_fundings_created: usize,
     hl_user_twap_slice_fills_created: usize,
+    hl_twap_states_created: usize,
+    hl_user_twap_history_created: usize,
 }
 
 impl InMemoryMarketState {
@@ -177,6 +202,14 @@ impl InMemoryMarketState {
             user_twap_slice_fills: count_producers(
                 &self.hl_user_twap_slice_fills_producers,
                 self.hl_user_twap_slice_fills_created,
+            ),
+            twap_states: count_producers(
+                &self.hl_twap_states_producers,
+                self.hl_twap_states_created,
+            ),
+            user_twap_history: count_producers(
+                &self.hl_user_twap_history_producers,
+                self.hl_user_twap_history_created,
             ),
         }
     }
@@ -224,6 +257,15 @@ impl Default for InMemoryMarketState {
             hl_fundings: AHashMap::new(),
             hl_vault_equities: AHashMap::new(),
             hl_twap_fills: AHashMap::new(),
+            hl_user_abstractions: AHashMap::new(),
+            hl_borrow_lend_states: AHashMap::new(),
+            hl_delegator_summaries: AHashMap::new(),
+            hl_delegations: AHashMap::new(),
+            hl_delegator_rewards: AHashMap::new(),
+            hl_vault_details: AHashMap::new(),
+            hl_sub_accounts: AHashMap::new(),
+            hl_user_roles: AHashMap::new(),
+            hl_user_fees: AHashMap::new(),
             candle_producers: Vec::new(),
             book_producers: Vec::new(),
             trade_producers: Vec::new(),
@@ -240,6 +282,8 @@ impl Default for InMemoryMarketState {
             hl_user_ledger_producers: Vec::new(),
             hl_user_fundings_producers: Vec::new(),
             hl_user_twap_slice_fills_producers: Vec::new(),
+            hl_twap_states_producers: Vec::new(),
+            hl_user_twap_history_producers: Vec::new(),
             hl_fast_ctx_created: 0,
             hl_clearinghouse_created: 0,
             hl_spot_created: 0,
@@ -248,6 +292,8 @@ impl Default for InMemoryMarketState {
             hl_user_ledger_created: 0,
             hl_user_fundings_created: 0,
             hl_user_twap_slice_fills_created: 0,
+            hl_twap_states_created: 0,
+            hl_user_twap_history_created: 0,
         }
     }
 }
@@ -1067,14 +1113,14 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         &self,
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidHistoricalOrder>, MarketError>> {
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidHistoricalOrder>, MarketError>> {
         Box::pin(async move {
             self.state
                 .read()
                 .hl_historical_orders
                 .get(&address)
                 .cloned()
-                .unwrap_or_else(|| Ok(Vec::new()))
+                .unwrap_or_else(|| Ok(HyperliquidPage::default()))
         })
     }
 
@@ -1083,14 +1129,14 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
         _aggregate_by_time: bool,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidUserFill>, MarketError>> {
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>> {
         Box::pin(async move {
             self.state
                 .read()
                 .hl_user_fills
                 .get(&address)
                 .cloned()
-                .unwrap_or_else(|| Ok(Vec::new()))
+                .unwrap_or_else(|| Ok(HyperliquidPage::default()))
         })
     }
 
@@ -1100,7 +1146,7 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         address: EvmAddress,
         start: UnixMillis,
         end: UnixMillis,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidUserFill>, MarketError>> {
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidUserFill>, MarketError>> {
         Box::pin(async move {
             let res = self
                 .state
@@ -1108,10 +1154,11 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
                 .hl_user_fills
                 .get(&address)
                 .cloned()
-                .unwrap_or_else(|| Ok(Vec::new()));
-            res.map(|mut items| {
-                items.retain(|f| f.timestamp >= start && f.timestamp <= end);
-                items
+                .unwrap_or_else(|| Ok(HyperliquidPage::default()));
+            res.map(|mut page| {
+                page.items
+                    .retain(|f| f.timestamp >= start && f.timestamp <= end);
+                page
             })
         })
     }
@@ -1121,7 +1168,8 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         _routes: Vec<VenueRoute>,
         address: EvmAddress,
         start: UnixMillis,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidLedgerEvent>, MarketError>> {
+        end: Option<UnixMillis>,
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidLedgerEvent>, MarketError>> {
         Box::pin(async move {
             let res = self
                 .state
@@ -1129,10 +1177,11 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
                 .hl_user_ledger
                 .get(&address)
                 .cloned()
-                .unwrap_or_else(|| Ok(Vec::new()));
-            res.map(|mut items| {
-                items.retain(|e| e.timestamp >= start);
-                items
+                .unwrap_or_else(|| Ok(HyperliquidPage::default()));
+            res.map(|mut page| {
+                page.items
+                    .retain(|e| e.timestamp >= start && end.is_none_or(|hi| e.timestamp <= hi));
+                page
             })
         })
     }
@@ -1158,7 +1207,7 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
         address: EvmAddress,
         start: UnixMillis,
         end: UnixMillis,
-    ) -> BoxFuture<'_, Result<Vec<HyperliquidFundingEvent>, MarketError>> {
+    ) -> BoxFuture<'_, Result<HyperliquidPage<HyperliquidFundingEvent>, MarketError>> {
         Box::pin(async move {
             let res = self
                 .state
@@ -1166,10 +1215,11 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
                 .hl_fundings
                 .get(&address)
                 .cloned()
-                .unwrap_or_else(|| Ok(Vec::new()));
-            res.map(|mut items| {
-                items.retain(|e| e.timestamp >= start && e.timestamp <= end);
-                items
+                .unwrap_or_else(|| Ok(HyperliquidPage::default()));
+            res.map(|mut page| {
+                page.items
+                    .retain(|e| e.timestamp >= start && e.timestamp <= end);
+                page
             })
         })
     }
@@ -1201,6 +1251,141 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
                 .get(&address)
                 .cloned()
                 .unwrap_or_else(|| Ok(Vec::new()))
+        })
+    }
+
+    fn user_abstraction(
+        &self,
+        _route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidUserAbstraction, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_user_abstractions
+                .get(&address)
+                .cloned()
+                .unwrap_or(Ok(HyperliquidUserAbstraction::Default))
+        })
+    }
+
+    fn borrow_lend_user_state(
+        &self,
+        _route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidBorrowLendUserState, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_borrow_lend_states
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(HyperliquidBorrowLendUserState::default()))
+        })
+    }
+
+    fn delegator_summary(
+        &self,
+        _route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidDelegatorSummary, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_delegator_summaries
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(HyperliquidDelegatorSummary::default()))
+        })
+    }
+
+    fn delegations(
+        &self,
+        _route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidDelegation>, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_delegations
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
+    }
+
+    fn delegator_rewards(
+        &self,
+        _route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidDelegatorReward>, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_delegator_rewards
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
+    }
+
+    fn vault_details(
+        &self,
+        _route: VenueRoute,
+        vault_address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Option<Arc<HyperliquidVaultDetails>>, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_vault_details
+                .get(&vault_address)
+                .cloned()
+                .unwrap_or(Ok(None))
+        })
+    }
+
+    fn sub_accounts(
+        &self,
+        _routes: Vec<VenueRoute>,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<Vec<HyperliquidSubAccount>, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_sub_accounts
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
+    }
+
+    fn user_role(
+        &self,
+        _route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidUserRole, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_user_roles
+                .get(&address)
+                .cloned()
+                .unwrap_or(Ok(HyperliquidUserRole::User))
+        })
+    }
+
+    fn user_fees(
+        &self,
+        _route: VenueRoute,
+        address: EvmAddress,
+    ) -> BoxFuture<'_, Result<HyperliquidUserFees, MarketError>> {
+        Box::pin(async move {
+            self.state
+                .read()
+                .hl_user_fees
+                .get(&address)
+                .cloned()
+                .unwrap_or_else(|| Ok(HyperliquidUserFees::default()))
         })
     }
 
@@ -1328,6 +1513,46 @@ impl HyperliquidWalletSource for InMemoryMarketHub {
             push_hl_producer(
                 hl_user_twap_slice_fills_producers,
                 hl_user_twap_slice_fills_created,
+                prod,
+            );
+            Ok(stream)
+        })
+    }
+
+    fn subscribe_twap_states(
+        &self,
+        _routes: Vec<VenueRoute>,
+        _address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_twap_states_producers,
+                hl_twap_states_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(hl_twap_states_producers, hl_twap_states_created, prod);
+            Ok(stream)
+        })
+    }
+
+    fn subscribe_user_twap_history(
+        &self,
+        _routes: Vec<VenueRoute>,
+        _address: EvmAddress,
+    ) -> BoxFuture<'_, Result<DataStream<HyperliquidWalletUpdate>, MarketError>> {
+        Box::pin(async move {
+            let (prod, stream) = data_stream_channel(64);
+            let mut st = self.state.write();
+            let InMemoryMarketState {
+                hl_user_twap_history_producers,
+                hl_user_twap_history_created,
+                ..
+            } = &mut *st;
+            push_hl_producer(
+                hl_user_twap_history_producers,
+                hl_user_twap_history_created,
                 prod,
             );
             Ok(stream)

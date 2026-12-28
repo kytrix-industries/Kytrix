@@ -7,6 +7,7 @@ pub mod perf;
 mod prediction;
 mod rate_limit;
 mod wallet;
+mod wallet_cache;
 mod wire;
 
 #[cfg(test)]
