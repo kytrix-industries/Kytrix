@@ -83,9 +83,11 @@ impl DisplayList {
         });
         self.clip_stack.push(0);
     }
+    #[inline(always)]
     pub fn current_clip(&self) -> u32 {
         self.clip_stack.last().copied().unwrap_or(0)
     }
+    #[inline]
     pub fn push_clip(&mut self, r: [f32; 4], radii: [f32; 4], motion_id: u32) -> u32 {
         let id = self.clips.len() as u32;
         self.clips.push(GpuClipEntry {
@@ -103,11 +105,13 @@ impl DisplayList {
         self.clip_stack.push(id);
         id
     }
+    #[inline]
     pub fn pop_clip(&mut self) {
         if self.clip_stack.len() > 1 {
             self.clip_stack.pop();
         }
     }
+    #[inline]
     pub fn emit_quad(&mut self, mut q: EffectQuad) {
         q.meta[1] = self.current_clip();
         let idx = self.quads.len() as u32;
@@ -123,6 +127,7 @@ impl DisplayList {
             });
         }
     }
+    #[inline]
     pub fn emit_tex_quad(&mut self, mut q: TexQuad, source: TexSource) {
         q.meta[0] = self.current_clip();
         let idx = self.tex_quads.len() as u32;
@@ -144,6 +149,7 @@ impl DisplayList {
             });
         }
     }
+    #[inline(always)]
     pub(crate) fn push_tex_quad_batch(&mut self, start_idx: u32, cnt: u32, source: TexSource) {
         if cnt == 0 {
             return;
@@ -633,7 +639,11 @@ impl Painter<'_> {
             }
         };
         match kind {
-            NodeKind::Text(_) if on_screen || self.w.text_to_editor().contains_key(&node) => {
+            NodeKind::Text(_)
+                if on_screen
+                    || (!self.w.text_to_editor().is_empty()
+                        && self.w.text_to_editor().contains_key(&node)) =>
+            {
                 let row_center_y = (self.parent_row_cy.is_finite()
                     && align_self.map_or(self.parent_row_center, |a| {
                         a == taffy::style::AlignItems::CENTER
@@ -692,7 +702,12 @@ impl Painter<'_> {
             _ => {}
         }
         if child_cnt > 0 {
-            let (child_scroll, row_cy) = match self.w.scroll().get(node) {
+            let scroll_opt = if self.w.scroll().has_nonzero_offset() {
+                self.w.scroll().get(node)
+            } else {
+                None
+            };
+            let (child_scroll, row_cy) = match scroll_opt {
                 Some(s) => {
                     let cs = Vec2::new(w.scroll.x + s.offset.x.0, w.scroll.y + s.offset.y.0);
                     let cy = if is_flex_row {
@@ -946,7 +961,11 @@ impl Painter<'_> {
             dr,
             row_center_y,
         } = geom;
-        let ed_opt = self.w.text_to_editor().get(&node).copied();
+        let ed_opt = if self.w.text_to_editor().is_empty() {
+            None
+        } else {
+            self.w.text_to_editor().get(&node).copied()
+        };
         let c_opt = self.w.texts().get(node);
         let text_len = c_opt.map_or(0, |c| c.text.len());
         if text_len == 0 && ed_opt.is_none() {
@@ -1252,7 +1271,7 @@ fn emit_glyphs_cjk_centered_into(
     }
 }
 
-#[inline]
+#[inline(never)]
 fn emit_glyphs_into(
     w: &mut Window,
     atlas: &mut GlyphAtlas,

@@ -372,16 +372,22 @@ impl NodeMotionSnapshot {
         custom_scalar: None,
     };
 
+    #[inline(always)]
     pub fn rect_override(self) -> Option<[f32; 4]> {
         match (self.rect_x, self.rect_y, self.rect_w, self.rect_h) {
-            (Some(x), Some(y), Some(w), Some(h)) => Some([
-                fin_f32(x, 0.0),
-                fin_f32(y, 0.0),
-                fin_f32(w, 0.0).max(0.0),
-                fin_f32(h, 0.0).max(0.0),
-            ]),
+            (Some(x), Some(y), Some(w), Some(h)) => Some(Self::sanitize_rect_override(x, y, w, h)),
             _ => None,
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn sanitize_rect_override(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+        [
+            fin_f32(x, 0.0),
+            fin_f32(y, 0.0),
+            fin_f32(w, 0.0).max(0.0),
+            fin_f32(h, 0.0).max(0.0),
+        ]
     }
 
     pub fn is_effective_identity(self) -> bool {
@@ -478,9 +484,11 @@ impl AnimationTimeline {
         }
         self.dirty_log.push((self.revision, node));
     }
+    #[inline(always)]
     pub(crate) fn has_bindings(&self) -> bool {
         !self.node_bindings.is_empty()
     }
+    #[inline(always)]
     pub(crate) const fn has_affine_bindings(&self) -> bool {
         self.affine_binding_count > 0
     }
@@ -1081,11 +1089,16 @@ impl AnimationTimeline {
         updated
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn node_paint_motion(&self, node: NodeId) -> (NodeMotionSnapshot, bool, bool, bool) {
         if self.node_bindings.is_empty() {
             return (NodeMotionSnapshot::IDENTITY, false, false, false);
         }
+        self.node_paint_motion_lookup(node)
+    }
+
+    #[inline(never)]
+    fn node_paint_motion_lookup(&self, node: NodeId) -> (NodeMotionSnapshot, bool, bool, bool) {
         let Some(list) = self.node_bindings.get(&node) else {
             return (NodeMotionSnapshot::IDENTITY, false, false, false);
         };
@@ -1701,20 +1714,25 @@ impl MotionTable {
         (o, i, 0)
     }
 
+    #[inline(always)]
     pub fn has_slot(&self, n: NodeId) -> bool {
         self.node_slots.contains_key(&n)
     }
+    #[inline(always)]
     pub(crate) fn has_slots(&self) -> bool {
         self.slots.len() > 1
     }
+    #[inline(always)]
     pub fn is_layer_slot(&self, n: NodeId) -> bool {
         self.node_slots.get(&n).is_some_and(|&(_, _, l)| l != 0)
     }
+    #[inline(always)]
     pub fn slot_of(&self, n: NodeId) -> u32 {
         self.node_slots
             .get(&n)
             .map_or(0, |&(o, _, l)| if l != 0 { l } else { o })
     }
+    #[inline(always)]
     pub(crate) fn own_slot_of(&self, n: NodeId) -> u32 {
         self.node_slots
             .get(&n)
@@ -1736,15 +1754,18 @@ impl MotionTable {
             [2.0; 4],
         ))
     }
+    #[inline(always)]
     pub fn inherit_slot_of(&self, n: NodeId) -> u32 {
         self.node_slots.get(&n).map_or(0, |&(_, i, _)| i)
     }
+    #[inline(always)]
     pub fn is_affine_animated(&self, slot: u32) -> bool {
         self.meta
             .get(slot as usize)
             .is_some_and(|m| m.affine_animated)
     }
 
+    #[inline(always)]
     pub fn logical_affine(&self, id: u32, dpr: f32) -> Affine2D {
         let mut a = slot_affine(self.get(id));
         let s = sanitize_dpr(dpr);

@@ -217,11 +217,9 @@ pub struct Window {
     node_scopes: AHashMap<NodeId, ScopeId>,
     pending_disposed_scopes: Vec<ScopeId>,
     culled_clip_roots: AHashSet<NodeId>,
-    truncate_tooltip_anchors: AHashMap<NodeId, NodeId>,
-    truncate_tooltip_by_text: AHashMap<NodeId, SmallVec<[NodeId; 1]>>,
-    truncate_tooltips_dirty: bool,
-    damage_aff_cache: AHashMap<NodeId, Affine2D>,
-    damage_scroll_cache: AHashMap<NodeId, (f32, f32)>,
+    truncate_tooltips: Option<Box<TruncateTooltipIndex>>,
+    truncate_text_mask: u64,
+    damage_caches: Option<Box<DamageWalkCaches>>,
     pending_popup_damage: Option<[f32; 4]>,
     synced_atlas_seq: u64,
     caret_reset_s: f64,
@@ -233,6 +231,19 @@ pub struct Window {
     reconcile_dirty: bool,
     post_layout_sync_requested: bool,
     locale: Option<SmolStr>,
+}
+
+#[derive(Default)]
+struct TruncateTooltipIndex {
+    anchors: AHashMap<NodeId, NodeId>,
+    by_text: AHashMap<NodeId, SmallVec<[NodeId; 1]>>,
+    dirty: bool,
+}
+
+#[derive(Default)]
+struct DamageWalkCaches {
+    aff: AHashMap<NodeId, Affine2D>,
+    scroll: AHashMap<NodeId, (f32, f32)>,
 }
 
 pub(crate) struct PreparedFirstFrame {
@@ -310,11 +321,9 @@ impl Window {
             node_scopes: AHashMap::new(),
             pending_disposed_scopes: Vec::new(),
             culled_clip_roots: AHashSet::new(),
-            truncate_tooltip_anchors: AHashMap::new(),
-            truncate_tooltip_by_text: AHashMap::new(),
-            truncate_tooltips_dirty: false,
-            damage_aff_cache: AHashMap::new(),
-            damage_scroll_cache: AHashMap::new(),
+            truncate_tooltips: None,
+            truncate_text_mask: 0,
+            damage_caches: None,
             pending_popup_damage: None,
             synced_atlas_seq: 0,
             caret_reset_s: 0.0,
@@ -356,7 +365,9 @@ impl Window {
             return false;
         }
         self.locale = next;
-        self.mark_all_truncate_tooltips_dirty();
+        if self.truncate_tooltips.is_some() {
+            self.mark_all_truncate_tooltips_dirty();
+        }
         let root = self.tree.root();
         self.tree
             .mark_dirty(root, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
@@ -365,9 +376,11 @@ impl Window {
         self.mark_scene_dirty();
         true
     }
+    #[inline(always)]
     pub const fn viewport(&self) -> LogicalSize {
         self.viewport
     }
+    #[inline(always)]
     pub const fn scale(&self) -> ScaleFactor {
         self.scale
     }
@@ -782,7 +795,7 @@ impl Window {
     }
     pub fn set_tooltip_content(&mut self, node: NodeId, content: Option<TooltipContent>) {
         let normalized = content.filter(|c| !c.is_empty());
-        if let Ok(r) = self.tree.rare_mut(node) {
+        let was_truncated = if let Ok(r) = self.tree.rare_mut(node) {
             let unchanged = match (&r.tooltip, &normalized) {
                 (None, None) => true,
                 (Some(TooltipSource::Static(prev)), Some(next)) => prev == next,
@@ -791,11 +804,15 @@ impl Window {
             if unchanged {
                 return;
             }
+            let prev_trunc = matches!(r.tooltip, Some(TooltipSource::WhenTruncated(_)));
             r.tooltip = normalized.map(TooltipSource::Static);
+            prev_trunc
         } else {
             return;
+        };
+        if was_truncated {
+            self.unregister_truncate_anchor(node);
         }
-        self.unregister_truncate_anchor(node);
         sync_tooltip_source_change(self, node);
     }
     pub fn set_tooltip_when_truncated(
@@ -805,7 +822,7 @@ impl Window {
         text: Option<SmolStr>,
     ) {
         let normalized = text.filter(|t| !t.is_empty()).map(TooltipContent::plain);
-        if let Ok(r) = self.tree.rare_mut(node) {
+        let was_truncated = if let Ok(r) = self.tree.rare_mut(node) {
             let unchanged = match (&r.tooltip, &normalized) {
                 (None, None) => true,
                 (Some(TooltipSource::WhenTruncated(prev)), Some(next_content)) => {
@@ -816,6 +833,7 @@ impl Window {
             if unchanged {
                 return;
             }
+            let prev_trunc = matches!(r.tooltip, Some(TooltipSource::WhenTruncated(_)));
             r.tooltip = normalized.map(|content| {
                 TooltipSource::WhenTruncated(Box::new(TruncateTooltip {
                     text_node,
@@ -825,9 +843,10 @@ impl Window {
                     dirty: true,
                 }))
             });
+            prev_trunc
         } else {
             return;
-        }
+        };
         if self
             .tree
             .rare(node)
@@ -835,7 +854,7 @@ impl Window {
             .is_some()
         {
             self.register_truncate_anchor(node, text_node);
-        } else {
+        } else if was_truncated {
             self.unregister_truncate_anchor(node);
         }
         sync_tooltip_source_change(self, node);
@@ -848,48 +867,135 @@ impl Window {
         self.set_dynamic_tooltip_rc(node, Rc::new(builder));
     }
     fn set_dynamic_tooltip_rc(&mut self, node: NodeId, builder: crate::tooltip::TooltipBuilder) {
-        if let Ok(r) = self.tree.rare_mut(node) {
+        let was_truncated = if let Ok(r) = self.tree.rare_mut(node) {
+            let prev_trunc = matches!(r.tooltip, Some(TooltipSource::WhenTruncated(_)));
             r.tooltip = Some(TooltipSource::Dynamic(builder));
+            prev_trunc
         } else {
             return;
+        };
+        if was_truncated {
+            self.unregister_truncate_anchor(node);
         }
-        self.unregister_truncate_anchor(node);
         sync_tooltip_source_change(self, node);
     }
     pub fn clear_tooltip(&mut self, node: NodeId) {
-        if let Ok(r) = self.tree.rare_mut(node) {
+        let was_truncated = if let Ok(r) = self.tree.rare_mut(node) {
             if r.tooltip.is_none() {
                 return;
             }
+            let prev_trunc = matches!(r.tooltip, Some(TooltipSource::WhenTruncated(_)));
             r.tooltip = None;
+            prev_trunc
         } else {
             return;
+        };
+        if was_truncated {
+            self.unregister_truncate_anchor(node);
         }
-        self.unregister_truncate_anchor(node);
         sync_tooltip_source_change(self, node);
     }
+    #[cold]
+    #[inline(never)]
+    fn recompute_truncate_text_mask(&mut self) {
+        let mut mask = 0u64;
+        if let Some(idx) = self.truncate_tooltips.as_ref() {
+            for &text_node in idx.by_text.keys() {
+                mask |= 1u64 << (text_node.index() & 63);
+            }
+        }
+        self.truncate_text_mask = mask;
+    }
+    #[cold]
+    #[inline(never)]
     fn register_truncate_anchor(&mut self, anchor: NodeId, text_node: NodeId) {
-        self.unregister_truncate_anchor(anchor);
-        self.truncate_tooltip_anchors.insert(anchor, text_node);
-        let list = self.truncate_tooltip_by_text.entry(text_node).or_default();
+        let mut removed_prev = false;
+        let idx = self.truncate_tooltips.get_or_insert_default();
+        if let Some(prev_text) = idx.anchors.insert(anchor, text_node) {
+            if prev_text == text_node {
+                idx.dirty = true;
+                return;
+            }
+            if let Some(list) = idx.by_text.get_mut(&prev_text) {
+                list.retain(|a| *a != anchor);
+                if list.is_empty() {
+                    idx.by_text.remove(&prev_text);
+                    removed_prev = true;
+                }
+            }
+        }
+        let list = idx.by_text.entry(text_node).or_default();
         if !list.contains(&anchor) {
             list.push(anchor);
         }
-        self.truncate_tooltips_dirty = true;
+        idx.dirty = true;
+        if removed_prev {
+            self.recompute_truncate_text_mask();
+        } else {
+            self.truncate_text_mask |= 1u64 << (text_node.index() & 63);
+        }
     }
+    #[cold]
+    #[inline(never)]
     fn unregister_truncate_anchor(&mut self, anchor: NodeId) {
-        let Some(prev_text) = self.truncate_tooltip_anchors.remove(&anchor) else {
+        let mut removed_key = false;
+        let Some(idx) = self.truncate_tooltips.as_mut() else {
             return;
         };
-        if let Some(list) = self.truncate_tooltip_by_text.get_mut(&prev_text) {
+        let Some(prev_text) = idx.anchors.remove(&anchor) else {
+            return;
+        };
+        if let Some(list) = idx.by_text.get_mut(&prev_text) {
             list.retain(|a| *a != anchor);
             if list.is_empty() {
-                self.truncate_tooltip_by_text.remove(&prev_text);
+                idx.by_text.remove(&prev_text);
+                removed_key = true;
+            }
+        }
+        if idx.anchors.is_empty() {
+            self.truncate_tooltips = None;
+            self.truncate_text_mask = 0;
+        } else if removed_key {
+            self.recompute_truncate_text_mask();
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn cleanup_removed_truncate_tooltip(&mut self, n: NodeId) {
+        self.unregister_truncate_anchor(n);
+        let removed_anchors = self
+            .truncate_tooltips
+            .as_mut()
+            .and_then(|idx| idx.by_text.remove(&n));
+        if let Some(anchors) = removed_anchors {
+            self.recompute_truncate_text_mask();
+            for anchor in anchors {
+                if let Ok(r) = self.tree.rare_mut(anchor)
+                    && let Some(TooltipSource::WhenTruncated(spec)) = r.tooltip.as_mut()
+                {
+                    spec.dirty = true;
+                    if let Some(idx) = self.truncate_tooltips.as_mut() {
+                        idx.dirty = true;
+                    }
+                }
             }
         }
     }
+    #[inline(always)]
+    fn maybe_mark_truncate_tooltips_dirty_for_text(&mut self, text_node: NodeId) {
+        if (self.truncate_text_mask & (1u64 << (text_node.index() & 63))) != 0 {
+            self.mark_truncate_tooltips_dirty_for_text(text_node);
+        }
+    }
+    #[cold]
+    #[inline(never)]
     fn mark_truncate_tooltips_dirty_for_text(&mut self, text_node: NodeId) {
-        let Some(anchors) = self.truncate_tooltip_by_text.get(&text_node).cloned() else {
+        let Some(anchors) = self
+            .truncate_tooltips
+            .as_ref()
+            .and_then(|idx| idx.by_text.get(&text_node))
+            .cloned()
+        else {
             return;
         };
         for anchor in anchors {
@@ -897,16 +1003,20 @@ impl Window {
                 && let Some(TooltipSource::WhenTruncated(spec)) = r.tooltip.as_mut()
             {
                 spec.dirty = true;
-                self.truncate_tooltips_dirty = true;
+                if let Some(idx) = self.truncate_tooltips.as_mut() {
+                    idx.dirty = true;
+                }
             }
         }
     }
+    #[cold]
+    #[inline(never)]
     fn mark_all_truncate_tooltips_dirty(&mut self) {
-        if self.truncate_tooltip_anchors.is_empty() {
+        let Some(idx) = self.truncate_tooltips.as_mut() else {
             return;
-        }
-        let anchors: SmallVec<[NodeId; 16]> =
-            self.truncate_tooltip_anchors.keys().copied().collect();
+        };
+        let anchors: SmallVec<[NodeId; 16]> = idx.anchors.keys().copied().collect();
+        idx.dirty = true;
         for anchor in anchors {
             if let Ok(r) = self.tree.rare_mut(anchor)
                 && let Some(TooltipSource::WhenTruncated(spec)) = r.tooltip.as_mut()
@@ -914,14 +1024,15 @@ impl Window {
                 spec.dirty = true;
             }
         }
-        self.truncate_tooltips_dirty = true;
     }
+    #[cold]
+    #[inline(never)]
     fn mark_inherited_truncate_tooltips_dirty(&mut self) {
-        if self.truncate_tooltip_anchors.is_empty() {
+        let Some(idx) = self.truncate_tooltips.as_ref() else {
             return;
-        }
+        };
         let mut anchors: SmallVec<[NodeId; 8]> = SmallVec::new();
-        for (&anchor, &text_node) in &self.truncate_tooltip_anchors {
+        for (&anchor, &text_node) in &idx.anchors {
             if self
                 .texts
                 .get(text_node)
@@ -935,7 +1046,9 @@ impl Window {
                 && let Some(TooltipSource::WhenTruncated(spec)) = r.tooltip.as_mut()
             {
                 spec.dirty = true;
-                self.truncate_tooltips_dirty = true;
+                if let Some(idx) = self.truncate_tooltips.as_mut() {
+                    idx.dirty = true;
+                }
             }
         }
     }
@@ -1008,9 +1121,7 @@ impl Window {
     pub fn set_text(&mut self, node: NodeId, text: impl Into<SmolStr>) -> bool {
         let changed = self.texts.set_plain(node, text);
         if changed {
-            if !self.truncate_tooltip_by_text.is_empty() {
-                self.mark_truncate_tooltips_dirty_for_text(node);
-            }
+            self.maybe_mark_truncate_tooltips_dirty_for_text(node);
             self.tree.mark_dirty(
                 node,
                 DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
@@ -1021,9 +1132,7 @@ impl Window {
     }
     pub fn set_text_content(&mut self, node: NodeId, content: TextContent) {
         self.texts.set(node, content);
-        if !self.truncate_tooltip_by_text.is_empty() {
-            self.mark_truncate_tooltips_dirty_for_text(node);
-        }
+        self.maybe_mark_truncate_tooltips_dirty_for_text(node);
         self.tree.mark_dirty(
             node,
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
@@ -1036,9 +1145,7 @@ impl Window {
     fn set_text_paint_only_inner(&mut self, node: NodeId, text: SmolStr) -> bool {
         let changed = self.texts.set_plain(node, text);
         if changed {
-            if !self.truncate_tooltip_by_text.is_empty() {
-                self.mark_truncate_tooltips_dirty_for_text(node);
-            }
+            self.maybe_mark_truncate_tooltips_dirty_for_text(node);
             self.tree
                 .mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
             self.pacer.request_redraw();
@@ -1058,9 +1165,7 @@ impl Window {
             content.version = 1;
         }
         self.texts.set(node, content);
-        if !self.truncate_tooltip_by_text.is_empty() {
-            self.mark_truncate_tooltips_dirty_for_text(node);
-        }
+        self.maybe_mark_truncate_tooltips_dirty_for_text(node);
         self.tree
             .mark_dirty(node, DirtyFlags::PAINT | DirtyFlags::A11Y);
         self.pacer.request_redraw();
@@ -1073,9 +1178,7 @@ impl Window {
             }
             content.spans = spans;
             content.version = content.version.wrapping_add(1);
-            if !self.truncate_tooltip_by_text.is_empty() {
-                self.mark_truncate_tooltips_dirty_for_text(node);
-            }
+            self.maybe_mark_truncate_tooltips_dirty_for_text(node);
             self.tree.mark_dirty(node, DirtyFlags::PAINT);
             self.pacer.request_redraw();
         }
@@ -1670,6 +1773,7 @@ impl Window {
     pub fn gpu_inherit_motion_slot(&self, node: NodeId) -> GpuMotionSlot {
         self.motion.get(self.motion.inherit_slot_of(node))
     }
+    #[inline(always)]
     pub(crate) fn tree(&self) -> &DomTree {
         &self.tree
     }
@@ -1683,39 +1787,50 @@ impl Window {
         self.mark_scene_dirty();
         self.tree.create_node(parent, kind, layout, visual)
     }
+    #[inline(always)]
     pub(crate) fn scroll(&self) -> &ScrollStore {
         &self.scroll
     }
+    #[inline(always)]
     pub(crate) fn texts(&self) -> &TextStore {
         &self.texts
     }
+    #[inline(always)]
     pub(crate) fn charts_mut(&mut self) -> &mut ChartStore {
         &mut self.charts
     }
+    #[inline(always)]
     pub(crate) fn images_mut(&mut self) -> &mut AHashMap<NodeId, ImageContent> {
         &mut self.images
     }
+    #[inline(always)]
     pub(crate) fn editors(&self) -> &AHashMap<NodeId, TextEditor> {
         &self.editors
     }
+    #[inline(always)]
     pub(crate) fn editors_mut(&mut self) -> &mut AHashMap<NodeId, TextEditor> {
         &mut self.editors
     }
+    #[inline(always)]
     pub(crate) fn state_styles(&self) -> &AHashMap<NodeId, NodeStateStyle> {
         &self.state_styles
     }
+    #[inline(always)]
     pub(crate) fn timeline(&self) -> &AnimationTimeline {
         &self.timeline
     }
+    #[inline(always)]
     pub(crate) fn motion(&self) -> &MotionTable {
         &self.motion
     }
+    #[inline(always)]
     pub(crate) fn motion_mut(&mut self) -> &mut MotionTable {
         &mut self.motion
     }
     pub(crate) fn clear_culled_clip_roots(&mut self) {
         self.culled_clip_roots.clear();
     }
+    #[inline(always)]
     pub(crate) fn record_culled_clip_root(&mut self, node: NodeId) {
         self.culled_clip_roots.insert(node);
     }
@@ -1740,21 +1855,27 @@ impl Window {
     pub(crate) fn is_node_paintable(&self, node: NodeId) -> bool {
         self.is_paintable(node)
     }
+    #[inline(always)]
     pub(crate) fn display_list(&self) -> &DisplayList {
         &self.display_list
     }
+    #[inline(always)]
     pub(crate) fn display_list_mut(&mut self) -> &mut DisplayList {
         &mut self.display_list
     }
+    #[inline(always)]
     pub(crate) fn hitboxes(&self) -> &HitboxList {
         &self.hitboxes
     }
+    #[inline(always)]
     pub(crate) fn hitboxes_mut(&mut self) -> &mut HitboxList {
         &mut self.hitboxes
     }
+    #[inline(always)]
     pub(crate) fn editor_layouts_mut(&mut self) -> &mut AHashMap<NodeId, Arc<ShapedParagraph>> {
         &mut self.editor_layouts
     }
+    #[inline(always)]
     pub(crate) fn text_to_editor(&self) -> &AHashMap<NodeId, NodeId> {
         &self.text_to_editor
     }
@@ -1975,6 +2096,7 @@ impl Window {
             self.pacer.request_redraw();
         }
     }
+    #[inline(always)]
     pub(crate) fn text_style_for(
         tree: &DomTree,
         ov: Option<&TextStyle>,
@@ -2092,6 +2214,7 @@ impl Window {
     pub fn state_style(&self, node: NodeId) -> Option<&NodeStateStyle> {
         self.state_styles.get(&node)
     }
+    #[inline(always)]
     pub(crate) fn resolved_state_shadow(&self, node: NodeId) -> Option<ShadowStyle> {
         let style = self.state_styles.get(&node)?;
         let key = self.applied_states.get(&node).copied().unwrap_or(0);
@@ -2353,9 +2476,7 @@ impl Window {
         let mut c = self.texts.get(target).cloned().unwrap_or_default();
         (c.text, c.spans, c.version) = (display.into(), spans, c.version.wrapping_add(1));
         self.texts.set(target, c);
-        if !self.truncate_tooltip_by_text.is_empty() {
-            self.mark_truncate_tooltips_dirty_for_text(target);
-        }
+        self.maybe_mark_truncate_tooltips_dirty_for_text(target);
         self.tree.mark_dirty(
             target,
             DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
@@ -2423,7 +2544,7 @@ impl Window {
         if self.viewport != viewport || self.scale != scale {
             let scale_changed = self.scale != scale;
             (self.viewport, self.scale) = (viewport, scale);
-            if scale_changed {
+            if scale_changed && self.truncate_tooltips.is_some() {
                 self.mark_all_truncate_tooltips_dirty();
             }
             let root = self.tree.root();
@@ -2438,7 +2559,7 @@ impl Window {
         shaper.set_locale(self.locale.as_deref());
         if !self.tree.dirty.style_cascade.is_empty() {
             let cascade_rep = resolve_dirty_subtrees(&mut self.tree);
-            if cascade_rep.text_dirtied > 0 {
+            if cascade_rep.text_dirtied > 0 && self.truncate_tooltips.is_some() {
                 self.mark_inherited_truncate_tooltips_dirty();
             }
             self.reconcile_dirty = true;
@@ -2447,7 +2568,7 @@ impl Window {
             self.reconcile_interactive_states();
         }
         if !self.tree.dirty.layout_dirty && self.has_ever_painted {
-            if !self.truncate_tooltip_anchors.is_empty() && self.truncate_tooltips_dirty {
+            if self.truncate_tooltips.as_ref().is_some_and(|idx| idx.dirty) {
                 self.sync_truncate_tooltips(shaper);
             }
             return false;
@@ -2477,7 +2598,7 @@ impl Window {
             );
         }
         self.apply_popups();
-        if !self.truncate_tooltip_anchors.is_empty() {
+        if self.truncate_tooltips.is_some() {
             self.sync_truncate_tooltips(shaper);
         }
         self.position_tooltip();
@@ -2502,7 +2623,7 @@ impl Window {
             !self.scroll_observers.is_empty() || !self.scroll_observer_owners.is_empty();
         let has_lay_obs = !self.layout_observers.is_empty();
         let has_culled = !self.culled_clip_roots.is_empty();
-        let has_trunc_tips = !self.truncate_tooltip_anchors.is_empty();
+        let has_trunc_tips = self.truncate_tooltips.is_some();
         let (stale_tip, owned) = if nodes.len() <= 16 {
             let owned = if self.interaction.popups.is_empty() {
                 Vec::new()
@@ -2545,18 +2666,8 @@ impl Window {
             if has_culled {
                 self.culled_clip_roots.remove(&n);
             }
-            if has_trunc_tips {
-                self.unregister_truncate_anchor(n);
-                if let Some(anchors) = self.truncate_tooltip_by_text.remove(&n) {
-                    for anchor in anchors {
-                        if let Ok(r) = self.tree.rare_mut(anchor)
-                            && let Some(TooltipSource::WhenTruncated(spec)) = r.tooltip.as_mut()
-                        {
-                            spec.dirty = true;
-                            self.truncate_tooltips_dirty = true;
-                        }
-                    }
-                }
+            if has_trunc_tips && self.truncate_tooltips.is_some() {
+                self.cleanup_removed_truncate_tooltip(n);
             }
             if has_sc_obs {
                 if let Some(removed_entries) = self.scroll_observers.remove(&n) {
@@ -2785,6 +2896,10 @@ impl Window {
         if !self.scroll.has_nonzero_offset() {
             return (0.0, 0.0);
         }
+        self.ancestor_scroll_walk(node)
+    }
+
+    fn ancestor_scroll_walk(&self, node: NodeId) -> (f32, f32) {
         std::iter::successors(self.tree.parent(node), |&n| self.tree.parent(n))
             .take(4096)
             .filter_map(|anc| self.scroll.get(anc))
@@ -2793,6 +2908,7 @@ impl Window {
             })
     }
 
+    #[inline(always)]
     fn ancestor_scroll_cached(
         &self,
         node: NodeId,
@@ -2802,9 +2918,18 @@ impl Window {
         if !has_scroll {
             return (0.0, 0.0);
         }
-        let Some(cache) = scroll_cache else {
-            return self.ancestor_scroll(node);
-        };
+        match scroll_cache {
+            Some(cache) => self.ancestor_scroll_with_cache(node, cache),
+            None => self.ancestor_scroll_walk(node),
+        }
+    }
+
+    #[inline(never)]
+    fn ancestor_scroll_with_cache(
+        &self,
+        node: NodeId,
+        cache: &mut AHashMap<NodeId, (f32, f32)>,
+    ) -> (f32, f32) {
         let Some(parent) = self.tree.parent(node) else {
             return (0.0, 0.0);
         };
@@ -3381,34 +3506,55 @@ impl Window {
         }
     }
 
+    #[inline(always)]
     fn ancestor_phys_affine_cached(
         &self,
         node: NodeId,
         dpr: f32,
         has_scroll: bool,
         aff_cache: Option<&mut AHashMap<NodeId, Affine2D>>,
-        mut scroll_cache: Option<&mut AHashMap<NodeId, (f32, f32)>>,
+        scroll_cache: Option<&mut AHashMap<NodeId, (f32, f32)>>,
     ) -> Affine2D {
         let Some(parent) = self.tree.parent(node) else {
             return Affine2D::IDENTITY;
         };
-        let Some(cache) = aff_cache else {
-            let mut eff = Affine2D::IDENTITY;
-            let mut cur = Some(parent);
-            while let Some(anc) = cur {
-                let step = self.node_ancestor_step_affine(
-                    anc,
-                    dpr,
-                    has_scroll,
-                    scroll_cache.as_deref_mut(),
-                );
-                if !step.is_identity() {
-                    eff = eff.then(step);
-                }
-                cur = self.tree.parent(anc);
+        match aff_cache {
+            Some(cache) => {
+                self.ancestor_phys_affine_with_cache(parent, dpr, has_scroll, cache, scroll_cache)
             }
-            return eff;
-        };
+            None => self.ancestor_phys_affine_walk(parent, dpr, has_scroll, scroll_cache),
+        }
+    }
+
+    fn ancestor_phys_affine_walk(
+        &self,
+        parent: NodeId,
+        dpr: f32,
+        has_scroll: bool,
+        mut scroll_cache: Option<&mut AHashMap<NodeId, (f32, f32)>>,
+    ) -> Affine2D {
+        let mut eff = Affine2D::IDENTITY;
+        let mut cur = Some(parent);
+        while let Some(anc) = cur {
+            let step =
+                self.node_ancestor_step_affine(anc, dpr, has_scroll, scroll_cache.as_deref_mut());
+            if !step.is_identity() {
+                eff = eff.then(step);
+            }
+            cur = self.tree.parent(anc);
+        }
+        eff
+    }
+
+    #[inline(never)]
+    fn ancestor_phys_affine_with_cache(
+        &self,
+        parent: NodeId,
+        dpr: f32,
+        has_scroll: bool,
+        cache: &mut AHashMap<NodeId, Affine2D>,
+        mut scroll_cache: Option<&mut AHashMap<NodeId, (f32, f32)>>,
+    ) -> Affine2D {
         if let Some(&cached) = cache.get(&parent) {
             return cached;
         }
@@ -3441,7 +3587,7 @@ impl Window {
         self.node_screen_phys_rect_cached(node, dpr, has_scroll, has_anc_tf, None, None)
     }
 
-    #[inline]
+    #[inline(always)]
     fn node_screen_phys_rect_cached(
         &self,
         node: NodeId,
@@ -3478,6 +3624,7 @@ impl Window {
         )
     }
 
+    #[cold]
     #[inline(never)]
     fn node_screen_phys_rect_motion(
         &self,
@@ -3691,83 +3838,127 @@ impl Window {
         self.frame_index += 1;
         atlas.begin_frame(self.frame_index, renderer.completed_fence());
         if !structural {
-            self.post_layout_sync_requested = false;
-            let retry_motion = self.motion_present_pending;
-            let mut refresh = if motion_pending {
-                self.motion.refresh_from_timeline_damage(&self.timeline)
-            } else {
-                MotionRefresh::default()
-            };
-            if caret_toggled {
-                let cref = self.motion.refresh_caret(caret_vis);
-                refresh.changed |= cref.changed;
-                refresh.affine_changed |= cref.affine_changed;
-                refresh.hitbox_changed |= cref.hitbox_changed;
-                if let Some(cd) = cref.damage {
-                    refresh.damage = union_phys_rect(refresh.damage, cd);
-                }
+            return self.step_motion_only_frame(
+                now_s,
+                vp,
+                motion_pending,
+                caret_toggled.then_some(caret_vis),
+                atlas,
+                renderer,
+            );
+        }
+        self.step_structural_frame(
+            StructuralFrameInput {
+                now_s,
+                vp,
+                motion_pending,
+                caret_vis,
+                caret_toggled,
+            },
+            shaper,
+            atlas,
+            renderer,
+            post_layout,
+        )
+    }
+
+    #[inline(never)]
+    fn step_motion_only_frame(
+        &mut self,
+        now_s: f64,
+        vp: [u32; 2],
+        motion_pending: bool,
+        caret_refresh: Option<bool>,
+        atlas: &mut GlyphAtlas,
+        renderer: &mut dyn RendererBackend,
+    ) -> Result<FrameOutcome, RenderError> {
+        self.post_layout_sync_requested = false;
+        let retry_motion = self.motion_present_pending;
+        let mut refresh = if motion_pending {
+            self.motion.refresh_from_timeline_damage(&self.timeline)
+        } else {
+            MotionRefresh::default()
+        };
+        if let Some(caret_vis) = caret_refresh {
+            let cref = self.motion.refresh_caret(caret_vis);
+            refresh.changed |= cref.changed;
+            refresh.affine_changed |= cref.affine_changed;
+            refresh.hitbox_changed |= cref.hitbox_changed;
+            if let Some(cd) = cref.damage {
+                refresh.damage = union_phys_rect(refresh.damage, cd);
             }
-            self.timeline.compact_dirty_log(self.motion.synced_rev());
-            self.motion_dirty = false;
-            self.motion_present_pending = false;
-            if !refresh.changed && !retry_motion {
-                self.pacer.redraw_requested = false;
-                return Ok(FrameOutcome {
-                    frame_index: self.frame_index,
-                    idle: true,
-                    ..Default::default()
-                });
-            }
-            let dpr = self.scale.value().max(1.0);
-            if refresh.affine_changed || refresh.hitbox_changed {
-                self.hitboxes.sync_motion(&self.motion, dpr);
-            }
-            let damage_state = if retry_motion {
-                DamageState::Full
-            } else {
-                clamp_damage(refresh.damage, vp)
-            };
-            let damage_rect = damage_rect_for(damage_state, vp);
-            let render_dmg = if retry_motion {
-                RenderDamage::Full
-            } else {
-                quantize_damage_px(damage_state, vp)
-            };
-            renderer.set_frame_damage(render_dmg);
-            let stats = renderer.render_motion_only(&self.display_list, &self.motion, atlas);
-            renderer.set_frame_damage(RenderDamage::Full);
-            let stats = stats?;
-            if !matches!(render_dmg, RenderDamage::Empty) {
-                self.last_render_stats = stats;
-            }
-            if stats.skipped {
-                self.motion_present_pending = refresh.changed || retry_motion;
-                self.tree.dirty.full_paint = true;
-                self.pacer.request_redraw();
-                return Ok(FrameOutcome {
-                    frame_index: self.frame_index,
-                    render_stats: stats,
-                    ..Default::default()
-                });
-            }
-            self.tree.dirty.full_paint = false;
-            self.pacer
-                .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
-            if (refresh.affine_changed || refresh.hitbox_changed) && sync_hover_from_hitboxes(self)
-            {
-                self.reconcile_interactive_states();
-                sync_tooltip_after_hover(self);
-                self.pacer.request_redraw();
-            }
+        }
+        self.timeline.compact_dirty_log(self.motion.synced_rev());
+        self.motion_dirty = false;
+        self.motion_present_pending = false;
+        if !refresh.changed && !retry_motion {
+            self.pacer.redraw_requested = false;
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
-                did_render: true,
-                motion_only_update: true,
-                damage_rect,
+                idle: true,
+                ..Default::default()
+            });
+        }
+        let dpr = self.scale.value().max(1.0);
+        if refresh.affine_changed || refresh.hitbox_changed {
+            self.hitboxes.sync_motion(&self.motion, dpr);
+        }
+        let damage_state = if retry_motion {
+            DamageState::Full
+        } else {
+            clamp_damage(refresh.damage, vp)
+        };
+        let damage_rect = damage_rect_for(damage_state, vp);
+        let render_dmg = if retry_motion {
+            RenderDamage::Full
+        } else {
+            quantize_damage_px(damage_state, vp)
+        };
+        renderer.set_frame_damage(render_dmg);
+        let stats = renderer.render_motion_only(&self.display_list, &self.motion, atlas);
+        renderer.set_frame_damage(RenderDamage::Full);
+        let stats = stats?;
+        if !matches!(render_dmg, RenderDamage::Empty) {
+            self.last_render_stats = stats;
+        }
+        if stats.skipped {
+            self.motion_present_pending = refresh.changed || retry_motion;
+            self.tree.dirty.full_paint = true;
+            self.pacer.request_redraw();
+            return Ok(FrameOutcome {
+                frame_index: self.frame_index,
                 render_stats: stats,
                 ..Default::default()
             });
         }
+        self.tree.dirty.full_paint = false;
+        self.pacer
+            .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
+        if (refresh.affine_changed || refresh.hitbox_changed) && sync_hover_from_hitboxes(self) {
+            self.reconcile_interactive_states();
+            sync_tooltip_after_hover(self);
+            self.pacer.request_redraw();
+        }
+        Ok(FrameOutcome {
+            frame_index: self.frame_index,
+            did_render: true,
+            motion_only_update: true,
+            damage_rect,
+            render_stats: stats,
+            ..Default::default()
+        })
+    }
+
+    #[inline(never)]
+    fn step_structural_frame(
+        &mut self,
+        input: StructuralFrameInput,
+        shaper: &mut TextShaper,
+        atlas: &mut GlyphAtlas,
+        renderer: &mut dyn RendererBackend,
+        post_layout: Option<&mut dyn FnMut(&mut Window)>,
+    ) -> Result<FrameOutcome, RenderError> {
+        let vp = input.vp;
         let dpr = self.scale.value().max(1.0);
         let full_damage = !self.has_ever_painted
             || self.tree.dirty.full_paint
@@ -3781,8 +3972,6 @@ impl Window {
         let mut damage: Option<[f32; 4]> = None;
         let pre_paint_len = self.tree.dirty.paint_nodes.len();
         let (vp_w, vp_h) = (vp[0] as f32, vp[1] as f32);
-        let mut aff_cache = std::mem::take(&mut self.damage_aff_cache);
-        let mut scroll_cache = std::mem::take(&mut self.damage_scroll_cache);
         if !full_damage {
             if let Some(pr) = self.pending_popup_damage.take() {
                 damage = union_phys_rect(damage, pr);
@@ -3792,37 +3981,17 @@ impl Window {
             }
             tracked_dirty.extend_from_slice(&self.tree.dirty.paint_nodes);
             tracked_dirty.extend_from_slice(&self.tree.dirty.layout_roots);
-            if !damage_covers_vp(damage, vp_w, vp_h) {
-                let has_scroll = self.scroll.has_nonzero_offset();
-                let has_anc_tf =
-                    self.timeline.has_affine_bindings() || self.tree.has_static_transforms();
-                aff_cache.clear();
-                scroll_cache.clear();
-                for &n in &tracked_dirty {
-                    if damage_covers_vp(damage, vp_w, vp_h) {
-                        break;
-                    }
-                    damage = union_phys_rect(
-                        damage,
-                        self.node_screen_phys_rect_cached(
-                            n,
-                            dpr,
-                            has_scroll,
-                            has_anc_tf,
-                            Some(&mut aff_cache),
-                            Some(&mut scroll_cache),
-                        ),
-                    );
-                }
+            if !tracked_dirty.is_empty() && !damage_covers_vp(damage, vp_w, vp_h) {
+                damage = self.accumulate_nodes_damage(&tracked_dirty, dpr, vp_w, vp_h, damage);
             }
-            if motion_pending && !damage_covers_vp(damage, vp_w, vp_h) {
+            if input.motion_pending && !damage_covers_vp(damage, vp_w, vp_h) {
                 let mref = self.motion.refresh_from_timeline_damage(&self.timeline);
                 if let Some(md) = mref.damage {
                     damage = union_phys_rect(damage, md);
                 }
             }
-            if caret_toggled && !damage_covers_vp(damage, vp_w, vp_h) {
-                let cref = self.motion.refresh_caret(caret_vis);
+            if input.caret_toggled && !damage_covers_vp(damage, vp_w, vp_h) {
+                let cref = self.motion.refresh_caret(input.caret_vis);
                 if let Some(cd) = cref.damage {
                     damage = union_phys_rect(damage, cd);
                 }
@@ -3831,31 +4000,23 @@ impl Window {
             self.pending_popup_damage = None;
         }
         let pre_layout_motion_flushed =
-            !full_damage && motion_pending && !damage_covers_vp(damage, vp_w, vp_h);
+            !full_damage && input.motion_pending && !damage_covers_vp(damage, vp_w, vp_h);
         let pre_layout_tl_rev = self.timeline.revision();
         let (mut did_cascade, mut visual_cascade, did_layout, mut layout_report) =
             self.run_layout_phase(shaper);
-        const MAX_POST_LAYOUT_PASSES: usize = 2;
-        if let Some(post_layout) = post_layout {
-            let mut pass = 0usize;
-            while did_layout
-                && pass < MAX_POST_LAYOUT_PASSES
-                && self.take_post_layout_sync_requested()
-            {
-                post_layout(self);
-                pass += 1;
-                if self.tree.dirty.layout_dirty || !self.tree.dirty.style_cascade.is_empty() {
-                    let (extra_cascade, extra_visual, _, extra_rep) = self.run_layout_phase(shaper);
-                    did_cascade |= extra_cascade;
-                    visual_cascade |= extra_visual;
-                    layout_report.roots_computed += extra_rep.roots_computed;
-                    layout_report.nodes_snapped += extra_rep.nodes_snapped;
-                    layout_report.cache_hits += extra_rep.cache_hits;
-                    layout_report.cache_misses += extra_rep.cache_misses;
-                }
+        if self.post_layout_sync_requested {
+            if did_layout && let Some(post_layout) = post_layout {
+                self.run_post_layout_passes(
+                    shaper,
+                    post_layout,
+                    &mut did_cascade,
+                    &mut visual_cascade,
+                    &mut layout_report,
+                );
+            } else {
+                self.post_layout_sync_requested = false;
             }
         }
-        self.post_layout_sync_requested = false;
         let has_changed_layout = !self.layout.changed_nodes().is_empty();
         let post_paint_added = self.tree.dirty.paint_nodes.len() > pre_paint_len;
         let post_motion_needed = self.motion_dirty
@@ -3873,136 +4034,28 @@ impl Window {
                 let has_scroll = self.scroll.has_nonzero_offset();
                 let has_anc_tf =
                     self.timeline.has_affine_bindings() || self.tree.has_static_transforms();
-                aff_cache.clear();
-                scroll_cache.clear();
-                if has_changed_layout {
-                    for &(n, prev_phys, new_phys) in self.layout.changed_nodes() {
-                        if damage_covers_vp(damage, vp_w, vp_h) {
-                            break;
-                        }
-                        let pad = self.node_visual_pad(n, dpr);
-                        let (snap, has_binding, _, _) = if has_anc_tf {
-                            self.timeline.node_paint_motion(n)
-                        } else {
-                            (NodeMotionSnapshot::IDENTITY, false, false, false)
-                        };
-                        let anc_aff = if has_anc_tf {
-                            self.ancestor_phys_affine_cached(
-                                n,
-                                dpr,
-                                has_scroll,
-                                Some(&mut aff_cache),
-                                Some(&mut scroll_cache),
-                            )
-                        } else {
-                            Affine2D::IDENTITY
-                        };
-                        let transform_changed = |r: [f32; 4]| {
-                            let eff_aff = if has_anc_tf {
-                                self.local_phys_affine(n, r, snap, has_binding, dpr)
-                                    .then(anc_aff)
-                            } else {
-                                Affine2D::IDENTITY
-                            };
-                            if eff_aff.is_identity() {
-                                [r[0] - pad, r[1] - pad, r[2] + pad * 2.0, r[3] + pad * 2.0]
-                            } else if eff_aff.m00 != 1.0
-                                || eff_aff.m01 != 0.0
-                                || eff_aff.m10 != 0.0
-                                || eff_aff.m11 != 1.0
-                            {
-                                outset_rect_raw(
-                                    transform_phys_rect(outset_rect_raw(r, [pad; 4]), eff_aff),
-                                    [2.0; 4],
-                                )
-                            } else {
-                                outset_rect_raw(transform_phys_rect(r, eff_aff), [pad; 4])
-                            }
-                        };
-                        if prev_phys[2] > 0.0 && prev_phys[3] > 0.0 {
-                            damage = union_phys_rect(damage, transform_changed(prev_phys));
-                        }
-                        if new_phys[2] > 0.0 && new_phys[3] > 0.0 {
-                            damage = union_phys_rect(damage, transform_changed(new_phys));
-                        }
-                    }
-                }
-                if (did_layout || has_changed_layout) && !damage_covers_vp(damage, vp_w, vp_h) {
-                    for &n in &tracked_dirty {
-                        if damage_covers_vp(damage, vp_w, vp_h) {
-                            break;
-                        }
-                        if self.tree.is_alive(n) {
-                            damage = union_phys_rect(
-                                damage,
-                                self.node_screen_phys_rect_cached(
-                                    n,
-                                    dpr,
-                                    has_scroll,
-                                    has_anc_tf,
-                                    Some(&mut aff_cache),
-                                    Some(&mut scroll_cache),
-                                ),
-                            );
-                        }
-                    }
-                }
-                if post_paint_added && !damage_covers_vp(damage, vp_w, vp_h) {
-                    for &n in &self.tree.dirty.paint_nodes[pre_paint_len..] {
-                        if damage_covers_vp(damage, vp_w, vp_h) {
-                            break;
-                        }
-                        if self.tree.is_alive(n) {
-                            damage = union_phys_rect(
-                                damage,
-                                self.node_screen_phys_rect_cached(
-                                    n,
-                                    dpr,
-                                    has_scroll,
-                                    has_anc_tf,
-                                    Some(&mut aff_cache),
-                                    Some(&mut scroll_cache),
-                                ),
-                            );
-                        }
-                    }
-                }
-                if post_motion_needed && !damage_covers_vp(damage, vp_w, vp_h) {
-                    let mut unslotted: SmallVec<[NodeId; 16]> = SmallVec::new();
-                    self.timeline.collect_dirty_or_active_nodes(
-                        self.motion.synced_rev(),
-                        &mut unslotted,
-                        |n| !self.motion.has_slot(n) && self.is_anim_paintable(n),
-                    );
-                    for n in unslotted {
-                        if damage_covers_vp(damage, vp_w, vp_h) {
-                            break;
-                        }
-                        damage = union_phys_rect(
-                            damage,
-                            self.node_screen_phys_rect_cached(
-                                n,
-                                dpr,
-                                has_scroll,
-                                has_anc_tf,
-                                Some(&mut aff_cache),
-                                Some(&mut scroll_cache),
-                            ),
-                        );
-                    }
-                    if !damage_covers_vp(damage, vp_w, vp_h) {
-                        let mref = self.motion.refresh_from_timeline_damage(&self.timeline);
-                        if let Some(md) = mref.damage {
-                            damage = union_phys_rect(damage, md);
-                        }
-                    }
-                }
+                damage = self.collect_post_layout_damage(
+                    PostLayoutDamageSpec {
+                        ctx: DamageFrameCtx {
+                            dpr,
+                            vp_w,
+                            vp_h,
+                            has_scroll,
+                            has_anc_tf,
+                        },
+                        did_layout,
+                        has_changed_layout,
+                        post_paint_added,
+                        post_motion_needed,
+                        pre_paint_len,
+                        tracked_dirty: &tracked_dirty,
+                    },
+                    damage,
+                );
             }
         } else {
             self.pending_popup_damage = None;
         }
-        self.damage_aff_cache = aff_cache;
-        self.damage_scroll_cache = scroll_cache;
         self.layout.clear_changed_nodes();
         let frame_damage_state = if full_damage || visual_cascade {
             DamageState::Full
@@ -4010,7 +4063,7 @@ impl Window {
             clamp_damage(damage, vp)
         };
         let frame_damage = damage_rect_for(frame_damage_state, vp);
-        self.run_paint_phase(shaper, atlas, caret_vis, renderer.completed_fence());
+        self.run_paint_phase(shaper, atlas, input.caret_vis, renderer.completed_fence());
         let render_dmg = if full_damage || visual_cascade {
             RenderDamage::Full
         } else {
@@ -4031,13 +4084,301 @@ impl Window {
             }
         }
         Ok(self.finish_structural_render(
-            now_s,
+            input.now_s,
             did_cascade,
             did_layout,
             layout_report,
             frame_damage,
             stats,
         ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_post_layout_passes(
+        &mut self,
+        shaper: &mut TextShaper,
+        post_layout: &mut dyn FnMut(&mut Window),
+        did_cascade: &mut bool,
+        visual_cascade: &mut bool,
+        layout_report: &mut LayoutReport,
+    ) {
+        const MAX_POST_LAYOUT_PASSES: usize = 2;
+        let mut pass = 0usize;
+        while pass < MAX_POST_LAYOUT_PASSES && self.take_post_layout_sync_requested() {
+            post_layout(self);
+            pass += 1;
+            if self.tree.dirty.layout_dirty || !self.tree.dirty.style_cascade.is_empty() {
+                let (extra_cascade, extra_visual, _, extra_rep) = self.run_layout_phase(shaper);
+                *did_cascade |= extra_cascade;
+                *visual_cascade |= extra_visual;
+                layout_report.roots_computed += extra_rep.roots_computed;
+                layout_report.nodes_snapped += extra_rep.nodes_snapped;
+                layout_report.cache_hits += extra_rep.cache_hits;
+                layout_report.cache_misses += extra_rep.cache_misses;
+            }
+        }
+        self.post_layout_sync_requested = false;
+    }
+
+    fn accumulate_nodes_damage(
+        &mut self,
+        nodes: &[NodeId],
+        dpr: f32,
+        vp_w: f32,
+        vp_h: f32,
+        mut damage: Option<[f32; 4]>,
+    ) -> Option<[f32; 4]> {
+        let has_scroll = self.scroll.has_nonzero_offset();
+        let has_anc_tf = self.timeline.has_affine_bindings() || self.tree.has_static_transforms();
+        if (has_scroll || has_anc_tf) && nodes.len() > DAMAGE_CACHE_THRESHOLD {
+            return self.accumulate_nodes_damage_cached(
+                nodes,
+                DamageFrameCtx {
+                    dpr,
+                    vp_w,
+                    vp_h,
+                    has_scroll,
+                    has_anc_tf,
+                },
+                damage,
+            );
+        }
+        for &n in nodes {
+            if damage_covers_vp(damage, vp_w, vp_h) {
+                break;
+            }
+            damage = union_phys_rect(
+                damage,
+                self.node_screen_phys_rect_cached(n, dpr, has_scroll, has_anc_tf, None, None),
+            );
+        }
+        damage
+    }
+
+    #[inline(never)]
+    fn accumulate_nodes_damage_cached(
+        &mut self,
+        nodes: &[NodeId],
+        ctx: DamageFrameCtx,
+        mut damage: Option<[f32; 4]>,
+    ) -> Option<[f32; 4]> {
+        let mut caches = self.damage_caches.take().unwrap_or_default();
+        if ctx.has_anc_tf {
+            caches.aff.clear();
+        }
+        if ctx.has_scroll {
+            caches.scroll.clear();
+        }
+        let aff_opt = ctx.has_anc_tf.then_some(&mut caches.aff);
+        let scroll_opt = ctx.has_scroll.then_some(&mut caches.scroll);
+        let mut aff_cache = aff_opt;
+        let mut scroll_cache = scroll_opt;
+        for &n in nodes {
+            if damage_covers_vp(damage, ctx.vp_w, ctx.vp_h) {
+                break;
+            }
+            damage = union_phys_rect(
+                damage,
+                self.node_screen_phys_rect_cached(
+                    n,
+                    ctx.dpr,
+                    ctx.has_scroll,
+                    ctx.has_anc_tf,
+                    aff_cache.as_deref_mut(),
+                    scroll_cache.as_deref_mut(),
+                ),
+            );
+        }
+        self.damage_caches = Some(caches);
+        damage
+    }
+
+    fn collect_post_layout_damage(
+        &mut self,
+        spec: PostLayoutDamageSpec<'_>,
+        damage: Option<[f32; 4]>,
+    ) -> Option<[f32; 4]> {
+        let est_nodes = self.layout.changed_nodes().len()
+            + if spec.did_layout || spec.has_changed_layout {
+                spec.tracked_dirty.len()
+            } else {
+                0
+            }
+            + self
+                .tree
+                .dirty
+                .paint_nodes
+                .len()
+                .saturating_sub(spec.pre_paint_len);
+        if (spec.ctx.has_scroll || spec.ctx.has_anc_tf) && est_nodes > DAMAGE_CACHE_THRESHOLD {
+            return self.collect_post_layout_damage_cached(spec, damage);
+        }
+        self.collect_post_layout_damage_inner(spec, None, None, damage)
+    }
+
+    #[inline(never)]
+    fn collect_post_layout_damage_cached(
+        &mut self,
+        spec: PostLayoutDamageSpec<'_>,
+        damage: Option<[f32; 4]>,
+    ) -> Option<[f32; 4]> {
+        let mut caches = self.damage_caches.take().unwrap_or_default();
+        let has_anc_tf = spec.ctx.has_anc_tf;
+        let has_scroll = spec.ctx.has_scroll;
+        if has_anc_tf {
+            caches.aff.clear();
+        }
+        if has_scroll {
+            caches.scroll.clear();
+        }
+        let out = self.collect_post_layout_damage_inner(
+            spec,
+            has_anc_tf.then_some(&mut caches.aff),
+            has_scroll.then_some(&mut caches.scroll),
+            damage,
+        );
+        self.damage_caches = Some(caches);
+        out
+    }
+
+    fn collect_post_layout_damage_inner(
+        &mut self,
+        spec: PostLayoutDamageSpec<'_>,
+        mut aff_cache: Option<&mut AHashMap<NodeId, Affine2D>>,
+        mut scroll_cache: Option<&mut AHashMap<NodeId, (f32, f32)>>,
+        mut damage: Option<[f32; 4]>,
+    ) -> Option<[f32; 4]> {
+        let DamageFrameCtx {
+            dpr,
+            vp_w,
+            vp_h,
+            has_scroll,
+            has_anc_tf,
+        } = spec.ctx;
+        if spec.has_changed_layout {
+            for &(n, prev_phys, new_phys) in self.layout.changed_nodes() {
+                if damage_covers_vp(damage, vp_w, vp_h) {
+                    break;
+                }
+                let pad = self.node_visual_pad(n, dpr);
+                let (snap, has_binding, _, _) = if has_anc_tf {
+                    self.timeline.node_paint_motion(n)
+                } else {
+                    (NodeMotionSnapshot::IDENTITY, false, false, false)
+                };
+                let anc_aff = if has_anc_tf {
+                    self.ancestor_phys_affine_cached(
+                        n,
+                        dpr,
+                        has_scroll,
+                        aff_cache.as_deref_mut(),
+                        scroll_cache.as_deref_mut(),
+                    )
+                } else {
+                    Affine2D::IDENTITY
+                };
+                let transform_changed = |r: [f32; 4]| {
+                    let eff_aff = if has_anc_tf {
+                        self.local_phys_affine(n, r, snap, has_binding, dpr)
+                            .then(anc_aff)
+                    } else {
+                        Affine2D::IDENTITY
+                    };
+                    if eff_aff.is_identity() {
+                        [r[0] - pad, r[1] - pad, r[2] + pad * 2.0, r[3] + pad * 2.0]
+                    } else if eff_aff.m00 != 1.0
+                        || eff_aff.m01 != 0.0
+                        || eff_aff.m10 != 0.0
+                        || eff_aff.m11 != 1.0
+                    {
+                        outset_rect_raw(
+                            transform_phys_rect(outset_rect_raw(r, [pad; 4]), eff_aff),
+                            [2.0; 4],
+                        )
+                    } else {
+                        outset_rect_raw(transform_phys_rect(r, eff_aff), [pad; 4])
+                    }
+                };
+                if prev_phys[2] > 0.0 && prev_phys[3] > 0.0 {
+                    damage = union_phys_rect(damage, transform_changed(prev_phys));
+                }
+                if new_phys[2] > 0.0 && new_phys[3] > 0.0 {
+                    damage = union_phys_rect(damage, transform_changed(new_phys));
+                }
+            }
+        }
+        if (spec.did_layout || spec.has_changed_layout) && !damage_covers_vp(damage, vp_w, vp_h) {
+            for &n in spec.tracked_dirty {
+                if damage_covers_vp(damage, vp_w, vp_h) {
+                    break;
+                }
+                if self.tree.is_alive(n) {
+                    damage = union_phys_rect(
+                        damage,
+                        self.node_screen_phys_rect_cached(
+                            n,
+                            dpr,
+                            has_scroll,
+                            has_anc_tf,
+                            aff_cache.as_deref_mut(),
+                            scroll_cache.as_deref_mut(),
+                        ),
+                    );
+                }
+            }
+        }
+        if spec.post_paint_added && !damage_covers_vp(damage, vp_w, vp_h) {
+            for &n in &self.tree.dirty.paint_nodes[spec.pre_paint_len..] {
+                if damage_covers_vp(damage, vp_w, vp_h) {
+                    break;
+                }
+                if self.tree.is_alive(n) {
+                    damage = union_phys_rect(
+                        damage,
+                        self.node_screen_phys_rect_cached(
+                            n,
+                            dpr,
+                            has_scroll,
+                            has_anc_tf,
+                            aff_cache.as_deref_mut(),
+                            scroll_cache.as_deref_mut(),
+                        ),
+                    );
+                }
+            }
+        }
+        if spec.post_motion_needed && !damage_covers_vp(damage, vp_w, vp_h) {
+            let mut unslotted: SmallVec<[NodeId; 16]> = SmallVec::new();
+            self.timeline.collect_dirty_or_active_nodes(
+                self.motion.synced_rev(),
+                &mut unslotted,
+                |n| !self.motion.has_slot(n) && self.is_anim_paintable(n),
+            );
+            for n in unslotted {
+                if damage_covers_vp(damage, vp_w, vp_h) {
+                    break;
+                }
+                damage = union_phys_rect(
+                    damage,
+                    self.node_screen_phys_rect_cached(
+                        n,
+                        dpr,
+                        has_scroll,
+                        has_anc_tf,
+                        aff_cache.as_deref_mut(),
+                        scroll_cache.as_deref_mut(),
+                    ),
+                );
+            }
+            if !damage_covers_vp(damage, vp_w, vp_h) {
+                let mref = self.motion.refresh_from_timeline_damage(&self.timeline);
+                if let Some(md) = mref.damage {
+                    damage = union_phys_rect(damage, md);
+                }
+            }
+        }
+        damage
     }
 
     fn run_layout_phase(&mut self, shaper: &mut TextShaper) -> (bool, bool, bool, LayoutReport) {
@@ -4047,7 +4388,7 @@ impl Window {
         if did_cascade {
             let cascade_rep = resolve_dirty_subtrees(&mut self.tree);
             visual_cascade = cascade_rep.visual_changed;
-            if cascade_rep.text_dirtied > 0 {
+            if cascade_rep.text_dirtied > 0 && self.truncate_tooltips.is_some() {
                 self.mark_inherited_truncate_tooltips_dirty();
             }
             if visual_cascade {
@@ -4093,8 +4434,8 @@ impl Window {
             layout_report.cache_misses += extra.cache_misses;
         }
         self.apply_popups();
-        if !self.truncate_tooltip_anchors.is_empty()
-            && (did_layout || extra_layout || self.truncate_tooltips_dirty)
+        if let Some(idx) = self.truncate_tooltips.as_ref()
+            && (did_layout || extra_layout || idx.dirty)
         {
             self.sync_truncate_tooltips(shaper);
         }
@@ -4105,37 +4446,43 @@ impl Window {
     #[cold]
     #[inline(never)]
     fn sync_truncate_tooltips(&mut self, shaper: &mut TextShaper) {
-        self.truncate_tooltips_dirty = false;
+        if let Some(idx) = self.truncate_tooltips.as_mut() {
+            idx.dirty = false;
+        } else {
+            return;
+        }
         let mut changed: SmallVec<[NodeId; 4]> = SmallVec::new();
         let mut updates: SmallVec<[(NodeId, f32, bool, bool); 8]> = SmallVec::new();
-        for (&anchor, &text_node) in &self.truncate_tooltip_anchors {
-            let Some(TooltipSource::WhenTruncated(spec)) =
-                self.tree.rare(anchor).and_then(|r| r.tooltip.as_ref())
-            else {
-                continue;
-            };
-            let lw = self
-                .tree
-                .is_alive(text_node)
-                .then(|| self.tree.geometry(text_node))
-                .flatten()
-                .map_or(0.0, |g| {
-                    let w = g.local_rect.size.width.0;
-                    if w.is_finite() && w > 0.0 { w } else { 0.0 }
-                });
-            if !spec.dirty
-                && spec.last_checked_w.is_finite()
-                && (lw - spec.last_checked_w).abs() <= 0.01
-            {
-                continue;
+        if let Some(idx) = self.truncate_tooltips.as_ref() {
+            for (&anchor, &text_node) in &idx.anchors {
+                let Some(TooltipSource::WhenTruncated(spec)) =
+                    self.tree.rare(anchor).and_then(|r| r.tooltip.as_ref())
+                else {
+                    continue;
+                };
+                let lw = self
+                    .tree
+                    .is_alive(text_node)
+                    .then(|| self.tree.geometry(text_node))
+                    .flatten()
+                    .map_or(0.0, |g| {
+                        let w = g.local_rect.size.width.0;
+                        if w.is_finite() && w > 0.0 { w } else { 0.0 }
+                    });
+                if !spec.dirty
+                    && spec.last_checked_w.is_finite()
+                    && (lw - spec.last_checked_w).abs() <= 0.01
+                {
+                    continue;
+                }
+                let prev = spec.truncated;
+                let next = if lw > 0.0 {
+                    self.is_text_node_truncated(shaper, text_node, lw)
+                } else {
+                    false
+                };
+                updates.push((anchor, lw, next, next != prev));
             }
-            let prev = spec.truncated;
-            let next = if lw > 0.0 {
-                self.is_text_node_truncated(shaper, text_node, lw)
-            } else {
-                false
-            };
-            updates.push((anchor, lw, next, next != prev));
         }
         for (anchor, lw, next, trunc_changed) in updates {
             if let Ok(r) = self.tree.rare_mut(anchor)
@@ -4347,6 +4694,36 @@ impl Window {
     }
 }
 
+const DAMAGE_CACHE_THRESHOLD: usize = 8;
+
+#[derive(Clone, Copy)]
+struct StructuralFrameInput {
+    now_s: f64,
+    vp: [u32; 2],
+    motion_pending: bool,
+    caret_vis: bool,
+    caret_toggled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DamageFrameCtx {
+    dpr: f32,
+    vp_w: f32,
+    vp_h: f32,
+    has_scroll: bool,
+    has_anc_tf: bool,
+}
+
+struct PostLayoutDamageSpec<'a> {
+    ctx: DamageFrameCtx,
+    did_layout: bool,
+    has_changed_layout: bool,
+    post_paint_added: bool,
+    post_motion_needed: bool,
+    pre_paint_len: usize,
+    tracked_dirty: &'a [NodeId],
+}
+
 fn definite_lp(v: taffy::LengthPercentage) -> f32 {
     match v.expand() {
         taffy::ExpandedLengthPercentage::Length(x) if x.is_finite() && x > 0.0 => x,
@@ -4376,6 +4753,53 @@ fn resolve_leaf_max_extent(
     Some((outer - inset_sum).max(0.0))
 }
 
+#[cold]
+#[inline(never)]
+fn measure_text_leaf_bounded(
+    c: &TextContent,
+    st: &TextStyle,
+    ls: &LayoutStyle,
+    shaper: &mut TextShaper,
+    known: taffy::Size<Option<f32>>,
+    mw: Option<f32>,
+) -> LogicalSize {
+    let pad = &ls.taffy.padding;
+    let brd = &ls.taffy.border;
+    let horiz_inset = definite_lp(pad.left)
+        + definite_lp(pad.right)
+        + definite_lp(brd.left)
+        + definite_lp(brd.right);
+    let vert_inset = definite_lp(pad.top)
+        + definite_lp(pad.bottom)
+        + definite_lp(brd.top)
+        + definite_lp(brd.bottom);
+    let max_w = resolve_leaf_max_extent(
+        ls.taffy.max_size.width,
+        ls.taffy.min_size.width,
+        horiz_inset,
+    );
+    let max_h = resolve_leaf_max_extent(
+        ls.taffy.max_size.height,
+        ls.taffy.min_size.height,
+        vert_inset,
+    );
+    let shape_mw = match (mw, max_w) {
+        (Some(w), Some(cap)) => Some(w.min(cap)),
+        (Some(w), None) => Some(w),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    };
+    let sh = shaper.shape(&c.text, &c.spans, st, shape_mw);
+    LogicalSize::new(
+        px(known
+            .width
+            .unwrap_or_else(|| max_w.map_or(sh.width, |cap| sh.width.min(cap)))),
+        px(known
+            .height
+            .unwrap_or_else(|| max_h.map_or(sh.height, |cap| sh.height.min(cap)))),
+    )
+}
+
 pub(crate) fn measure_leaf(
     tree: &DomTree,
     texts: &TextStore,
@@ -4397,49 +4821,15 @@ pub(crate) fn measure_leaf(
                 AvailableSpace::MinContent => Some(0.0),
                 AvailableSpace::MaxContent => None,
             });
-            let (max_w, max_h) = tree
-                .layout_style(node)
-                .filter(|ls| {
-                    !ls.taffy.max_size.width.is_auto() || !ls.taffy.max_size.height.is_auto()
-                })
-                .map_or((None, None), |ls| {
-                    let pad = &ls.taffy.padding;
-                    let brd = &ls.taffy.border;
-                    let horiz_inset = definite_lp(pad.left)
-                        + definite_lp(pad.right)
-                        + definite_lp(brd.left)
-                        + definite_lp(brd.right);
-                    let vert_inset = definite_lp(pad.top)
-                        + definite_lp(pad.bottom)
-                        + definite_lp(brd.top)
-                        + definite_lp(brd.bottom);
-                    (
-                        resolve_leaf_max_extent(
-                            ls.taffy.max_size.width,
-                            ls.taffy.min_size.width,
-                            horiz_inset,
-                        ),
-                        resolve_leaf_max_extent(
-                            ls.taffy.max_size.height,
-                            ls.taffy.min_size.height,
-                            vert_inset,
-                        ),
-                    )
-                });
-            let shape_mw = match (mw, max_w) {
-                (Some(w), Some(c)) => Some(w.min(c)),
-                (Some(w), None) => Some(w),
-                (None, Some(c)) => Some(c),
-                (None, None) => None,
-            };
-            let sh = shaper.shape(&c.text, &c.spans, &st, shape_mw);
+            if let Some(ls) = tree.layout_style(node)
+                && (!ls.taffy.max_size.width.is_auto() || !ls.taffy.max_size.height.is_auto())
+            {
+                return measure_text_leaf_bounded(c, &st, ls, shaper, known, mw);
+            }
+            let sh = shaper.shape(&c.text, &c.spans, &st, mw);
             LogicalSize::new(
-                px(known
-                    .width
-                    .unwrap_or_else(|| max_w.map_or(sh.width, |c| sh.width.min(c)))),
-                px(known
-                    .height
-                    .unwrap_or_else(|| max_h.map_or(sh.height, |c| sh.height.min(c)))),
+                px(known.width.unwrap_or(sh.width)),
+                px(known.height.unwrap_or(sh.height)),
             )
         }
         NodeKind::Image(_) => {

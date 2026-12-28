@@ -170,13 +170,21 @@ impl Default for TransformStyle {
 }
 
 impl TransformStyle {
+    #[inline(always)]
     pub fn is_identity(self) -> bool {
         self.translate == LogicalPoint::ZERO && self.scale == Vec2::ONE && self.rotate_rad == 0.0
     }
+    #[inline(always)]
     pub fn to_affine(self, rect: LogicalRect) -> Affine2D {
         if self.is_identity() {
-            return Affine2D::IDENTITY;
+            Affine2D::IDENTITY
+        } else {
+            self.to_affine_non_identity(rect)
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn to_affine_non_identity(self, rect: LogicalRect) -> Affine2D {
         use crate::math::fin_f32;
         let (x, y) = (
             fin_f32(rect.origin.x.0, 0.0)

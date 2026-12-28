@@ -185,10 +185,12 @@ impl TextStore {
         }
     }
 
+    #[inline(always)]
     pub fn get(&self, node: NodeId) -> Option<&TextContent> {
         self.entries.get(&node)
     }
 
+    #[inline(always)]
     pub fn get_mut(&mut self, node: NodeId) -> Option<&mut TextContent> {
         self.entries.get_mut(&node)
     }
@@ -1880,6 +1882,25 @@ fn font_families(primary: &str, role: FontFamilyRole) -> Cow<'static, [FontFamil
     Cow::Owned(out)
 }
 
+#[cold]
+#[inline(never)]
+fn hash_text_spans(spans: &[TextSpan]) -> u64 {
+    let mut h = AHasher::default();
+    for sp in spans {
+        (
+            sp.start,
+            sp.end,
+            sp.font_weight,
+            sp.font_slant,
+            sp.underline,
+            sp.color.map(Color::to_srgb_u8),
+        )
+            .hash(&mut h);
+    }
+    h.finish()
+}
+
+#[inline(always)]
 fn build_fields(
     spans: &[TextSpan],
     s: &TextStyle,
@@ -1890,19 +1911,7 @@ fn build_fields(
     let span_hash = if spans.is_empty() {
         0
     } else {
-        let mut h = AHasher::default();
-        for sp in spans {
-            (
-                sp.start,
-                sp.end,
-                sp.font_weight,
-                sp.font_slant,
-                sp.underline,
-                sp.color.map(Color::to_srgb_u8),
-            )
-                .hash(&mut h);
-        }
-        h.finish()
+        hash_text_spans(spans)
     };
     let flags = u64::from(s.font_slant as u8)
         | (u64::from(s.align as u8) << 1)

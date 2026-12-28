@@ -1,4 +1,4 @@
-use std::{ops::Range, rc::Rc, sync::Arc};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
 use bitflags::bitflags;
@@ -202,6 +202,7 @@ impl HitboxList {
         self.affine_hitbox_indices.clear();
         self.affine_clip_indices.clear();
     }
+    #[inline(always)]
     pub(crate) fn push_clip_with_motion(
         &mut self,
         parent: u32,
@@ -229,6 +230,7 @@ impl HitboxList {
         let affine_motion = hb.motion_id != 0 || hb.has_rect_override;
         self.push_with_motion(hb, affine_motion);
     }
+    #[inline(always)]
     pub(crate) fn push_with_motion(&mut self, hb: Hitbox, affine_motion: bool) {
         let idx = self.boxes.len() as u32;
         if hb.has_rect_override {
@@ -477,6 +479,8 @@ pub struct ScrollStore {
     containers: AHashMap<NodeId, ScrollState>,
     mutated: Vec<NodeId>,
     offset_mutated: SmallVec<[NodeId; 4]>,
+    nonzero_dirty: Cell<bool>,
+    has_nonzero_cached: Cell<bool>,
 }
 
 impl ScrollStore {
@@ -486,10 +490,27 @@ impl ScrollStore {
     pub fn is_empty(&self) -> bool {
         self.containers.is_empty()
     }
+    #[inline(always)]
     pub fn has_nonzero_offset(&self) -> bool {
-        self.containers
+        if self.containers.is_empty() {
+            return false;
+        }
+        if self.nonzero_dirty.get() {
+            self.recompute_has_nonzero_offset()
+        } else {
+            self.has_nonzero_cached.get()
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn recompute_has_nonzero_offset(&self) -> bool {
+        let any = self
+            .containers
             .values()
-            .any(|s| s.offset.x.0 != 0.0 || s.offset.y.0 != 0.0)
+            .any(|s| s.offset.x.0 != 0.0 || s.offset.y.0 != 0.0);
+        self.has_nonzero_cached.set(any);
+        self.nonzero_dirty.set(false);
+        any
     }
     pub fn set_scroll(&mut self, node: NodeId, axes: ScrollAxes) {
         self.containers
@@ -498,15 +519,22 @@ impl ScrollStore {
             .or_insert_with(|| ScrollState::new(axes));
     }
     pub fn remove_node(&mut self, node: NodeId) {
-        self.containers.remove(&node);
+        if let Some(prev) = self.containers.remove(&node)
+            && (prev.offset.x.0 != 0.0 || prev.offset.y.0 != 0.0)
+        {
+            self.nonzero_dirty.set(true);
+        }
         self.mutated.retain(|&n| n != node);
         self.offset_mutated.retain(|n| *n != node);
     }
+    #[inline(always)]
     pub fn get(&self, node: NodeId) -> Option<&ScrollState> {
         self.containers.get(&node)
     }
     pub fn get_mut(&mut self, node: NodeId) -> Option<&mut ScrollState> {
-        self.containers.get_mut(&node)
+        let st = self.containers.get_mut(&node)?;
+        self.nonzero_dirty.set(true);
+        Some(st)
     }
     pub fn offset(&self, node: NodeId) -> LogicalPoint {
         self.containers
@@ -588,7 +616,7 @@ pub(crate) struct NodeCore {
 
 macro_rules! slot_getters {
     ($($vis:vis fn $name:ident(&self, id: NodeId) -> $ret:ty { |$c:ident| $body:expr })*) => {
-        $($vis fn $name(&self, id: NodeId) -> $ret { let $c = self.slot(id); $body })*
+        $(#[inline(always)] $vis fn $name(&self, id: NodeId) -> $ret { let $c = self.slot(id); $body })*
     };
 }
 
@@ -645,12 +673,14 @@ impl DomTree {
     pub const fn live_count(&self) -> usize {
         self.live_count
     }
+    #[inline(always)]
     pub(crate) const fn has_static_transforms(&self) -> bool {
         self.static_transform_nodes > 0
     }
     pub fn slots_len(&self) -> usize {
         self.nodes.len()
     }
+    #[inline(always)]
     pub fn is_alive(&self, id: NodeId) -> bool {
         id.window_tag == self.window_tag && self.nodes.alive(id.index, id.generation)
     }
@@ -663,11 +693,13 @@ impl DomTree {
             Err(NodeError::StaleNode)
         }
     }
+    #[inline(always)]
     pub(crate) fn slot(&self, id: NodeId) -> Option<&NodeCore> {
         (id.window_tag == self.window_tag)
             .then(|| self.nodes.get(id.index, id.generation))
             .flatten()
     }
+    #[inline(always)]
     pub(crate) fn slot_mut(&mut self, id: NodeId) -> Option<&mut NodeCore> {
         (id.window_tag == self.window_tag)
             .then(|| self.nodes.get_mut(id.index, id.generation))

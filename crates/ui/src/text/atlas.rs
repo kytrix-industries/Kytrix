@@ -55,7 +55,7 @@ pub struct GlyphKey {
 }
 
 impl Hash for GlyphKey {
-    #[inline]
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         let packed0 = (self.font_key.1 as u64)
             | ((self.glyph_id as u64) << 32)
@@ -76,7 +76,7 @@ impl GlyphKey {
     pub const FLAG_EMBOLDEN: u8 = 1 << 0;
     pub const FLAG_HINT_GRID: u8 = 1 << 1;
 
-    #[inline]
+    #[inline(always)]
     pub fn new(
         font_key: FontKey,
         glyph_id: u16,
@@ -646,7 +646,7 @@ impl GlyphAtlas {
         (i32::from(e.ink_top_rel), i32::from(e.ink_bot_rel))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn latin_cap_mid_px(
         &mut self,
         font: &FontData,
@@ -677,7 +677,13 @@ impl GlyphAtlas {
         if self.last_cap.0 == ck {
             return self.last_cap.1.is_finite().then_some(self.last_cap.1);
         }
-        self.lookup_or_compute_latin_cap_mid_px(
+        for &(k, v) in &self.cap_mid_cache {
+            if k == ck {
+                self.last_cap = (ck, v);
+                return v.is_finite().then_some(v);
+            }
+        }
+        self.miss_latin_cap_mid_px(
             font,
             font_key,
             size_q,
@@ -690,8 +696,9 @@ impl GlyphAtlas {
         )
     }
 
+    #[cold]
     #[inline(never)]
-    fn lookup_or_compute_latin_cap_mid_px(
+    fn miss_latin_cap_mid_px(
         &mut self,
         font: &FontData,
         font_key: FontKey,
@@ -703,12 +710,6 @@ impl GlyphAtlas {
         normalized_coords: &[i16],
         gpu_fence: u64,
     ) -> Option<f32> {
-        for &(k, v) in &self.cap_mid_cache {
-            if k == ck {
-                self.last_cap = (ck, v);
-                return v.is_finite().then_some(v);
-            }
-        }
         let mut probe = GlyphKey {
             font_key,
             glyph_id: 0,
@@ -781,7 +782,7 @@ impl GlyphAtlas {
         mid.is_finite().then_some(mid)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get_or_rasterize(
         &mut self,
         font_data: &FontData,

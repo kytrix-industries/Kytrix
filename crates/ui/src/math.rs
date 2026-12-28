@@ -385,6 +385,7 @@ impl Affine2D {
             ty: n.m01 * self.tx + n.m11 * self.ty + n.ty,
         }
     }
+    #[inline(always)]
     pub fn is_identity(self) -> bool {
         self == Self::IDENTITY
     }

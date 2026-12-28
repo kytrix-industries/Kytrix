@@ -84,18 +84,29 @@ impl<T> GenSlab<T> {
     pub(crate) fn insert(&mut self, val: T) -> (u32, u32) {
         self.insert_with(|_, _| val)
     }
+    #[inline(always)]
     pub(crate) fn alive(&self, i: u32, g: u32) -> bool {
-        self.slots.get(i as usize).is_some_and(Option::is_some) && self.gens[i as usize] == g
+        let idx = i as usize;
+        self.gens.get(idx).is_some_and(|&cur| cur == g)
+            && self.slots.get(idx).is_some_and(Option::is_some)
     }
+    #[inline(always)]
     pub(crate) fn get(&self, i: u32, g: u32) -> Option<&T> {
-        self.alive(i, g)
-            .then(|| self.slots[i as usize].as_ref())
-            .flatten()
+        let idx = i as usize;
+        if *self.gens.get(idx)? == g {
+            self.slots.get(idx)?.as_ref()
+        } else {
+            None
+        }
     }
+    #[inline(always)]
     pub(crate) fn get_mut(&mut self, i: u32, g: u32) -> Option<&mut T> {
-        self.alive(i, g)
-            .then(|| self.slots[i as usize].as_mut())
-            .flatten()
+        let idx = i as usize;
+        if *self.gens.get(idx)? == g {
+            self.slots.get_mut(idx)?.as_mut()
+        } else {
+            None
+        }
     }
     pub(crate) fn get_by_index(&self, i: u32) -> Option<(u32, &T)> {
         let val = self.slots.get(i as usize)?.as_ref()?;
