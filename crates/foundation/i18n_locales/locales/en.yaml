@@ -1666,8 +1666,8 @@ widget:
     depth_shares: Shares
     depth_usdc: USDC
     detail_close: Close detail panel
-    dock_bottom: Top-bottom split
-    dock_right: Side-by-side split
+    dock_bottom: Switch to top-bottom split
+    dock_right: Switch to side-by-side split
     event_id: Event ID
     event_load_failed: Failed to load prediction event
     liquidity: Liq
@@ -1762,8 +1762,9 @@ widget:
       all_venues: All Venues
       auto_refresh_countdown: 'Auto-refresh in %{seconds}s'
       back_to_event: Back to Event
-      back_to_scanner: Scanner
+      back_to_scanner: Markets
       change_24h: 24h
+      col_market: Market
       configure_credentials: Configure Credentials
       connect_venue: 'Connect %{venue}'
       connecting_venue: 'Connecting %{venue}…'
@@ -1791,7 +1792,7 @@ widget:
       sort_spread: Spread
       sort_volume_24h: 24h Volume
       spread: Spread
-      title: Prediction Markets
+      title: Market Overview
       updated_just_now: Updated just now
     select_event: Select prediction event
     select_event_prompt: Select a prediction event
@@ -1818,7 +1819,7 @@ widget:
     tab_outcomes: Outcomes
     tab_rules: Rules
     tab_trades: Trades
-    tab_yes_no_chart: Yes/No Chart
+    tab_yes_no_chart: Binary
     timeframe: Prediction market timeframe
     trades:
       all: All

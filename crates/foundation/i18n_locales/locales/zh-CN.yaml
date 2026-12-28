@@ -1666,8 +1666,8 @@ widget:
     depth_shares: 份额
     depth_usdc: USDC
     detail_close: 关闭详情面板
-    dock_bottom: 上下分栏
-    dock_right: 左右分栏
+    dock_bottom: 切换为上下分栏
+    dock_right: 切换为左右分栏
     event_id: 事件 ID
     event_load_failed: 加载预测事件失败
     liquidity: 流动性
@@ -1754,7 +1754,7 @@ widget:
     scale_auto: 自动
     scale_full: 0–100%
     scale_label: 纵轴刻度
-    scale_logit: Logit
+    scale_logit: 对数
     scanner:
       all_categories: 全部分类
       all_disconnected_hint: 连接 Polymarket、Kalshi 或 Hyperliquid 以浏览实时预测事件。
@@ -1762,8 +1762,9 @@ widget:
       all_venues: 全部平台
       auto_refresh_countdown: '%{seconds} 秒后自动刷新'
       back_to_event: 返回事件
-      back_to_scanner: 市场扫描
+      back_to_scanner: 市场总览
       change_24h: 24h
+      col_market: 市场
       configure_credentials: 配置凭据
       connect_venue: '连接 %{venue}'
       connecting_venue: '正在连接 %{venue}…'
@@ -1791,7 +1792,7 @@ widget:
       sort_spread: 点差
       sort_volume_24h: 24h 成交量
       spread: 点差
-      title: 预测市场扫描
+      title: 市场总览
       updated_just_now: 刚刚更新
     select_event: 选择预测事件
     select_event_prompt: 请选择一个预测事件
@@ -1818,7 +1819,7 @@ widget:
     tab_outcomes: 全部结果
     tab_rules: 规则
     tab_trades: 成交
-    tab_yes_no_chart: Yes/No 图表
+    tab_yes_no_chart: 二元概率
     timeframe: 预测市场时间范围
     trades:
       all: 全部

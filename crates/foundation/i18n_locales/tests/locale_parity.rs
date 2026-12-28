@@ -633,6 +633,7 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.prediction_market.scanner.back_to_event",
         "widget.prediction_market.scanner.back_to_scanner",
         "widget.prediction_market.scanner.change_24h",
+        "widget.prediction_market.scanner.col_market",
         "widget.prediction_market.scanner.configure_credentials",
         "widget.prediction_market.scanner.empty",
         "widget.prediction_market.scanner.error",
@@ -1210,28 +1211,44 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         ("widget.news.auto_translate", "AI translation", "AI 翻译"),
         (
             "widget.prediction_market.dock_bottom",
-            "Top-bottom split",
-            "上下分栏",
+            "Switch to top-bottom split",
+            "切换为上下分栏",
         ),
         (
             "widget.prediction_market.dock_right",
-            "Side-by-side split",
-            "左右分栏",
+            "Switch to side-by-side split",
+            "切换为左右分栏",
         ),
         (
             "widget.prediction_market.detail_close",
             "Close detail panel",
             "关闭详情面板",
         ),
+        ("widget.prediction_market.scale_logit", "Logit", "对数"),
         (
             "widget.prediction_market.tab_yes_no_chart",
-            "Yes/No Chart",
-            "Yes/No 图表",
+            "Binary",
+            "二元概率",
         ),
         (
             "widget.prediction_market.scanner.back_to_event",
             "Back to Event",
             "返回事件",
+        ),
+        (
+            "widget.prediction_market.scanner.back_to_scanner",
+            "Markets",
+            "市场总览",
+        ),
+        (
+            "widget.prediction_market.scanner.col_market",
+            "Market",
+            "市场",
+        ),
+        (
+            "widget.prediction_market.scanner.title",
+            "Market Overview",
+            "市场总览",
         ),
         (
             "widget.prediction_market.summary.change_24h",
