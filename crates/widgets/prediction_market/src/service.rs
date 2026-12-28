@@ -33,6 +33,7 @@ pub const STREAM_BACKOFF_INITIAL_MS: u64 = 400;
 pub const STREAM_BACKOFF_MAX_MS: u64 = 12_000;
 pub const STREAM_MAX_CONSECUTIVE_FAILURES: u32 = 8;
 pub const TRANSLATION_CHUNK_SIZE: usize = 8;
+pub const TRANSLATION_BATCH_TIMEOUT: Duration = Duration::from_secs(20);
 pub const SCANNER_PAGE_SIZE: usize = 60;
 pub const TRADES_SNAPSHOT_LIMIT: usize = 128;
 
@@ -58,13 +59,23 @@ pub enum StreamKey {
     Series,
     Book,
     Trades,
+    TranslationStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranslationFailureKind {
     Unavailable,
     ModelUnset,
+    ModelFileMissing,
     Failed(SmolStr),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranslationRequestOutcome {
+    NoOp,
+    LoadingModel,
+    Started(u64),
+    Failure(TranslationFailureKind),
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +171,7 @@ pub enum PredictionServiceEvent {
         generation: u64,
         failure: TranslationFailureKind,
     },
+    TranslationRuntimeStatus(LocalTranslationStatus),
 }
 
 pub struct PredictionMarketService {
@@ -223,6 +235,56 @@ impl PredictionMarketService {
 
     pub fn is_series_stream_running(&mut self) -> bool {
         self.streams.is_active(&StreamKey::Series)
+    }
+
+    pub fn is_translation_status_running(&mut self) -> bool {
+        self.streams.is_active(&StreamKey::TranslationStatus)
+    }
+
+    pub fn start_translation_status(&mut self, service: Arc<dyn LocalTranslationService>) {
+        let sender = self.channel.sender();
+        self.streams.start_or_replace(
+            StreamKey::TranslationStatus,
+            move |_epoch, cancel| async move {
+                let mut rx = service.subscribe_status();
+                let initial = *rx.borrow_and_update();
+                if sender
+                    .send_event(PredictionServiceEvent::TranslationRuntimeStatus(initial))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let next = *rx.borrow_and_update();
+                            if sender
+                                .send_event(PredictionServiceEvent::TranslationRuntimeStatus(next))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    pub fn stop_translation_status(&mut self) {
+        self.streams.stop(&StreamKey::TranslationStatus);
+    }
+
+    pub fn cancel_translation(&mut self) {
+        self.translation_gen = self.translation_gen.wrapping_add(1).max(1);
+        self.rpcs.cancel_slot(&RpcSlot::Translation);
     }
 
     pub fn drain_into(&mut self, out: &mut Vec<PredictionServiceEvent>) {
@@ -361,10 +423,24 @@ impl PredictionMarketService {
             });
     }
 
-    pub fn cancel_detail_series(&mut self) {
+    pub fn cancel_main_series_except(&mut self, keep: Option<PredictionRange>) {
         for range in PredictionRange::ALL {
-            self.rpcs.cancel_slot(&RpcSlot::DetailSeries(range));
+            if keep != Some(range) {
+                self.rpcs.cancel_slot(&RpcSlot::Series(range));
+            }
         }
+    }
+
+    pub fn cancel_detail_series_except(&mut self, keep: Option<PredictionRange>) {
+        for range in PredictionRange::ALL {
+            if keep != Some(range) {
+                self.rpcs.cancel_slot(&RpcSlot::DetailSeries(range));
+            }
+        }
+    }
+
+    pub fn cancel_detail_series(&mut self) {
+        self.cancel_detail_series_except(None);
     }
 
     pub fn sync_series_stream(
@@ -661,15 +737,15 @@ impl PredictionMarketService {
         all_legs: Vec<PredictionLegRef>,
         leg: PredictionLegRef,
         should_be_active: bool,
-    ) {
+    ) -> bool {
         if !should_be_active {
             self.stop_trades_subscription();
-            return;
+            return false;
         }
         if self.active_trades_leg.as_ref() == Some(&leg)
             && self.streams.is_active(&StreamKey::Trades)
         {
-            return;
+            return false;
         }
         self.active_trades_leg = Some(leg.clone());
 
@@ -808,6 +884,7 @@ impl PredictionMarketService {
                     }
                 }
             });
+        true
     }
 
     pub fn request_translation(
@@ -815,25 +892,68 @@ impl PredictionMarketService {
         translator: Option<Arc<dyn LocalTranslationService>>,
         locale: Locale,
         items: Vec<(SmolStr, String)>,
-    ) -> Option<TranslationFailureKind> {
-        if locale == Locale::En || items.is_empty() {
-            self.rpcs.cancel_slot(&RpcSlot::Translation);
-            return None;
+        user_initiated: bool,
+    ) -> TranslationRequestOutcome {
+        if locale == Locale::En {
+            self.cancel_translation();
+            return TranslationRequestOutcome::NoOp;
         }
         let Some(service) = translator else {
-            return Some(TranslationFailureKind::Unavailable);
+            self.cancel_translation();
+            return TranslationRequestOutcome::Failure(TranslationFailureKind::Unavailable);
         };
         if !service.is_build_supported() {
-            return Some(TranslationFailureKind::Unavailable);
+            self.cancel_translation();
+            return TranslationRequestOutcome::Failure(TranslationFailureKind::Unavailable);
         }
-        match service.status() {
+
+        let resolved_status = match service.status() {
+            LocalTranslationStatus::Standby => service.ensure_model_loaded(),
+            LocalTranslationStatus::Failed | LocalTranslationStatus::ModelFileMissing
+                if user_initiated =>
+            {
+                service.ensure_model_loaded()
+            }
+            other => other,
+        };
+
+        match resolved_status {
             LocalTranslationStatus::Unavailable => {
-                return Some(TranslationFailureKind::Unavailable);
+                self.cancel_translation();
+                return TranslationRequestOutcome::Failure(TranslationFailureKind::Unavailable);
             }
-            LocalTranslationStatus::ModelNotLoaded => {
-                return Some(TranslationFailureKind::ModelUnset);
+            LocalTranslationStatus::ModelUnset => {
+                self.cancel_translation();
+                return TranslationRequestOutcome::Failure(TranslationFailureKind::ModelUnset);
             }
-            LocalTranslationStatus::Loading | LocalTranslationStatus::Ready => {}
+            LocalTranslationStatus::ModelFileMissing => {
+                self.cancel_translation();
+                return TranslationRequestOutcome::Failure(
+                    TranslationFailureKind::ModelFileMissing,
+                );
+            }
+            LocalTranslationStatus::Failed => {
+                self.cancel_translation();
+                return TranslationRequestOutcome::Failure(TranslationFailureKind::Failed(
+                    SmolStr::new_static("model load failed"),
+                ));
+            }
+            LocalTranslationStatus::Standby => {
+                self.cancel_translation();
+                return TranslationRequestOutcome::Failure(TranslationFailureKind::Failed(
+                    SmolStr::new_static("model not ready"),
+                ));
+            }
+            LocalTranslationStatus::Loading => {
+                self.cancel_translation();
+                return TranslationRequestOutcome::LoadingModel;
+            }
+            LocalTranslationStatus::Ready => {}
+        }
+
+        if items.is_empty() {
+            self.cancel_translation();
+            return TranslationRequestOutcome::NoOp;
         }
 
         self.translation_gen = self.translation_gen.wrapping_add(1).max(1);
@@ -860,8 +980,20 @@ impl PredictionMarketService {
                                 generation,
                             };
                         }
-                        res = service.translate_batch(target_lang, batch) => res,
+                        timed = tokio::time::timeout(
+                            TRANSLATION_BATCH_TIMEOUT,
+                            service.translate_batch(target_lang, batch),
+                        ) => {
+                            match timed {
+                                Ok(res) => res,
+                                Err(_) => Err(SmolStr::new_static("translation timed out")),
+                            }
+                        }
                     };
+
+                    if cancel.is_cancelled() {
+                        return PredictionServiceEvent::TranslationCompleted { locale, generation };
+                    }
 
                     match translated {
                         Ok(pairs) => {
@@ -869,13 +1001,20 @@ impl PredictionMarketService {
                                 .into_iter()
                                 .map(|(k, v)| (k, SmolStr::new(v)))
                                 .collect();
-                            let _ = sender
+                            if sender
                                 .send_event(PredictionServiceEvent::TranslationChunk {
                                     locale,
                                     generation,
                                     items: converted,
                                 })
-                                .await;
+                                .await
+                                .is_err()
+                            {
+                                return PredictionServiceEvent::TranslationCompleted {
+                                    locale,
+                                    generation,
+                                };
+                            }
                         }
                         Err(err) => {
                             return PredictionServiceEvent::TranslationStatus {
@@ -887,7 +1026,7 @@ impl PredictionMarketService {
                 }
                 PredictionServiceEvent::TranslationCompleted { locale, generation }
             });
-        None
+        TranslationRequestOutcome::Started(generation)
     }
 
     pub fn stop_monitor_streams(&mut self) {

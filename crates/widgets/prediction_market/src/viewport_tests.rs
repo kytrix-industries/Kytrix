@@ -5,10 +5,11 @@ use crate::{
         DETAIL_BOTTOM_DRAG_MAX_H_PX, DETAIL_BOTTOM_MAX_H_PX, DETAIL_BOTTOM_MIN_H_PX,
         DETAIL_BOTTOM_OUTCOMES_MIN_H_PX, DETAIL_DOCK_BOTTOM_MIN_H_PX, DETAIL_DOCK_RIGHT_MIN_W_PX,
         DETAIL_RIGHT_DRAG_MAX_W_PX, DETAIL_RIGHT_MAX_W_PX, DETAIL_RIGHT_MIN_W_PX,
-        DETAIL_RIGHT_OUTCOMES_MIN_W_PX, DETAIL_SPLITTER_HIT_PX, DetailHostLayout, DetailHostMode,
-        DetailInlineDock, DetailInlinePrefs, can_toggle_detail_inline_dock,
-        clamp_detail_bottom_height, clamp_detail_right_width, compute_safe_plot_rect,
-        effective_subpanel_dock, resolve_detail_host_mode, resolve_detail_inline_tier,
+        DETAIL_RIGHT_OUTCOMES_MIN_W_PX, DETAIL_SPLITTER_FLOW_PX, DETAIL_SPLITTER_HIT_PX,
+        DetailHostLayout, DetailHostMode, DetailInlineDock, DetailInlinePrefs,
+        can_toggle_detail_inline_dock, clamp_detail_bottom_height, clamp_detail_right_width,
+        compute_safe_plot_rect, effective_subpanel_dock, resolve_detail_host_mode,
+        resolve_detail_inline_tier,
     },
 };
 
@@ -230,13 +231,15 @@ fn detail_host_mode_runtime_pref_fallback_auto_restore_and_can_toggle() {
         resolve_detail_inline_tier(700.0, 600.0, pref_right),
         DetailHostLayout {
             mode: DetailHostMode::DockRight,
-            inline_extent_px: 700.0 - DETAIL_SPLITTER_HIT_PX - DETAIL_RIGHT_OUTCOMES_MIN_W_PX,
+            inline_extent_px: 700.0 - DETAIL_SPLITTER_FLOW_PX - DETAIL_RIGHT_OUTCOMES_MIN_W_PX,
         }
     );
 }
 
 #[test]
 fn detail_splitter_extent_clamping_dual_axis_and_narrow_nan_safety() {
+    assert_eq!(DETAIL_SPLITTER_FLOW_PX, 1.0);
+    assert_eq!(DETAIL_SPLITTER_HIT_PX, 6.0);
     assert_eq!(
         clamp_detail_right_width(100.0, 1200.0),
         DETAIL_RIGHT_MIN_W_PX
@@ -247,13 +250,14 @@ fn detail_splitter_extent_clamping_dual_axis_and_narrow_nan_safety() {
     );
     assert_eq!(
         clamp_detail_right_width(900.0, 800.0),
-        800.0 - DETAIL_SPLITTER_HIT_PX - DETAIL_RIGHT_OUTCOMES_MIN_W_PX
+        800.0 - DETAIL_SPLITTER_FLOW_PX - DETAIL_RIGHT_OUTCOMES_MIN_W_PX
     );
     assert_eq!(
         clamp_detail_right_width(400.0, 500.0),
         DETAIL_RIGHT_MIN_W_PX
     );
-    assert_eq!(clamp_detail_right_width(400.0, 200.0), 194.0);
+    assert_eq!(clamp_detail_right_width(400.0, 200.0), 199.0);
+    assert_eq!(clamp_detail_right_width(300.0, 0.5), 0.0);
     assert_eq!(
         clamp_detail_right_width(f32::NAN, 1000.0),
         DETAIL_RIGHT_MIN_W_PX
@@ -279,13 +283,14 @@ fn detail_splitter_extent_clamping_dual_axis_and_narrow_nan_safety() {
     );
     assert_eq!(
         clamp_detail_bottom_height(800.0, 500.0),
-        500.0 - DETAIL_SPLITTER_HIT_PX - DETAIL_BOTTOM_OUTCOMES_MIN_H_PX
+        500.0 - DETAIL_SPLITTER_FLOW_PX - DETAIL_BOTTOM_OUTCOMES_MIN_H_PX
     );
     assert_eq!(
         clamp_detail_bottom_height(300.0, 300.0),
         DETAIL_BOTTOM_MIN_H_PX
     );
-    assert_eq!(clamp_detail_bottom_height(300.0, 120.0), 114.0);
+    assert_eq!(clamp_detail_bottom_height(300.0, 120.0), 119.0);
+    assert_eq!(clamp_detail_bottom_height(250.0, 0.5), 0.0);
     assert_eq!(
         clamp_detail_bottom_height(f32::NAN, 700.0),
         DETAIL_BOTTOM_MIN_H_PX

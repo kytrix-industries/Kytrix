@@ -966,6 +966,13 @@ impl SeriesStore {
     ) -> bool {
         let mut changed = false;
         for series in series_list {
+            let has_finite_point = series
+                .points
+                .iter()
+                .any(|pt| pt.probability.to_f64().is_some_and(f64::is_finite));
+            if !has_finite_point && series.candles.is_empty() {
+                continue;
+            }
             let buf = self
                 .buffers
                 .entry((series.leg.clone(), active_range))
@@ -1184,9 +1191,11 @@ pub struct PredictionBookEngine {
     bids: BTreeMap<Decimal, (Decimal, f64, f64)>,
     tick_size: Decimal,
     tick_size_f64: Option<f64>,
+    has_tick_size: bool,
     last_trade_price: Option<Decimal>,
     last_trade_f64: Option<f64>,
     last_timestamp_ms: Option<i64>,
+    last_levels_timestamp_ms: Option<i64>,
     version: u64,
     asks_pq: Vec<BookPriceQty>,
     bids_pq: Vec<BookPriceQty>,
@@ -1205,9 +1214,11 @@ impl PredictionBookEngine {
             bids: BTreeMap::new(),
             tick_size: Decimal::new(1, 2),
             tick_size_f64: Some(0.01),
+            has_tick_size: false,
             last_trade_price: None,
             last_trade_f64: None,
             last_timestamp_ms: None,
+            last_levels_timestamp_ms: None,
             version: 0,
             asks_pq: Vec::new(),
             bids_pq: Vec::new(),
@@ -1219,9 +1230,11 @@ impl PredictionBookEngine {
         self.bids.clear();
         self.tick_size = Decimal::new(1, 2);
         self.tick_size_f64 = Some(0.01);
+        self.has_tick_size = false;
         self.last_trade_price = None;
         self.last_trade_f64 = None;
         self.last_timestamp_ms = None;
+        self.last_levels_timestamp_ms = None;
         self.version = self.version.wrapping_add(1);
     }
 
@@ -1235,6 +1248,10 @@ impl PredictionBookEngine {
 
     pub const fn last_timestamp_ms(&self) -> Option<i64> {
         self.last_timestamp_ms
+    }
+
+    pub const fn last_levels_timestamp_ms(&self) -> Option<i64> {
+        self.last_levels_timestamp_ms
     }
 
     pub const fn last_trade_price(&self) -> Option<Decimal> {
@@ -1265,38 +1282,48 @@ impl PredictionBookEngine {
 
     pub fn apply_snapshot(&mut self, snapshot: &PredictionOrderBook) -> bool {
         let ts = snapshot.timestamp.as_i64();
-        if let Some(prev) = self.last_timestamp_ms
+        if let Some(prev) = self.last_levels_timestamp_ms
             && ts < prev
         {
             return false;
         }
+        let preserve_newer_meta = self.last_timestamp_ms.is_some_and(|prev| prev > ts);
         self.asks.clear();
         self.bids.clear();
         apply_levels(&mut self.asks, &snapshot.asks);
         apply_levels(&mut self.bids, &snapshot.bids);
         trim_asks(&mut self.asks);
         trim_bids(&mut self.bids);
-        if snapshot.tick_size > Decimal::ZERO {
+        if (!preserve_newer_meta || !self.has_tick_size) && snapshot.tick_size > Decimal::ZERO {
             self.tick_size = snapshot.tick_size.normalize();
             self.tick_size_f64 = self.tick_size.to_f64();
+            self.has_tick_size = true;
         }
-        if snapshot.last_trade_price.is_some() {
+        if (!preserve_newer_meta || self.last_trade_price.is_none())
+            && snapshot.last_trade_price.is_some()
+        {
             self.last_trade_price = snapshot.last_trade_price;
             self.last_trade_f64 = snapshot.last_trade_price.and_then(|d| d.to_f64());
         }
-        self.last_timestamp_ms = Some(ts);
+        self.last_levels_timestamp_ms = Some(ts);
+        self.last_timestamp_ms = Some(self.last_timestamp_ms.map_or(ts, |prev| prev.max(ts)));
         self.version = self.version.wrapping_add(1);
         true
     }
 
     pub fn apply_update(&mut self, update: &PredictionOrderBookUpdate) -> bool {
-        let ts = match update {
+        let (ts, is_levels) = match update {
             PredictionOrderBookUpdate::Replace { timestamp, .. }
-            | PredictionOrderBookUpdate::Levels { timestamp, .. }
-            | PredictionOrderBookUpdate::TickSize { timestamp, .. }
-            | PredictionOrderBookUpdate::LastTrade { timestamp, .. } => timestamp.as_i64(),
+            | PredictionOrderBookUpdate::Levels { timestamp, .. } => (timestamp.as_i64(), true),
+            PredictionOrderBookUpdate::TickSize { timestamp, .. }
+            | PredictionOrderBookUpdate::LastTrade { timestamp, .. } => (timestamp.as_i64(), false),
         };
-        if let Some(prev) = self.last_timestamp_ms
+        let guard_ts = if is_levels {
+            self.last_levels_timestamp_ms
+        } else {
+            self.last_timestamp_ms
+        };
+        if let Some(prev) = guard_ts
             && ts < prev
         {
             return false;
@@ -1320,6 +1347,7 @@ impl PredictionBookEngine {
                 if *tick_size > Decimal::ZERO {
                     self.tick_size = tick_size.normalize();
                     self.tick_size_f64 = self.tick_size.to_f64();
+                    self.has_tick_size = true;
                 }
             }
             PredictionOrderBookUpdate::LastTrade { price, .. } => {
@@ -1327,7 +1355,10 @@ impl PredictionBookEngine {
                 self.last_trade_f64 = price.to_f64();
             }
         }
-        self.last_timestamp_ms = Some(ts);
+        if is_levels {
+            self.last_levels_timestamp_ms = Some(ts);
+        }
+        self.last_timestamp_ms = Some(self.last_timestamp_ms.map_or(ts, |prev| prev.max(ts)));
         self.version = self.version.wrapping_add(1);
         true
     }

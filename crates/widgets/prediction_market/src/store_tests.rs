@@ -454,3 +454,197 @@ fn translation_cache_isolates_by_locale() {
     cache.clear();
     assert!(cache.is_empty());
 }
+
+#[test]
+fn book_ws_metadata_while_empty_does_not_drop_initial_rest_snapshot() {
+    let mut engine = PredictionBookEngine::new();
+    let leg = leg_ref("m-meta", "yes");
+
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::TickSize {
+        tick_size: Decimal::new(1, 3),
+        timestamp: UnixMillis::new(1_050).expect("ts"),
+    }));
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::LastTrade {
+        price: Decimal::new(55, 2),
+        timestamp: UnixMillis::new(1_060).expect("ts"),
+    }));
+    assert!(engine.is_empty());
+    assert_eq!(engine.last_timestamp_ms(), Some(1_060));
+    assert_eq!(engine.last_levels_timestamp_ms(), None);
+
+    assert!(engine.apply_snapshot(&PredictionOrderBook {
+        leg: leg.clone(),
+        tick_size: Decimal::new(1, 2),
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(49, 2),
+            quantity: Decimal::new(400, 0),
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(51, 2),
+            quantity: Decimal::new(500, 0),
+        }],
+        last_trade_price: Some(Decimal::new(50, 2)),
+        timestamp: UnixMillis::new(1_000).expect("ts"),
+    }));
+    assert!(!engine.is_empty());
+    assert_eq!(engine.best_bid(), Some(Decimal::new(49, 2)));
+    assert_eq!(engine.best_ask(), Some(Decimal::new(51, 2)));
+    assert_eq!(engine.tick_size(), Decimal::new(1, 3));
+    assert_eq!(engine.last_trade_price(), Some(Decimal::new(55, 2)));
+    assert_eq!(engine.last_levels_timestamp_ms(), Some(1_000));
+    assert_eq!(engine.last_timestamp_ms(), Some(1_060));
+
+    assert!(!engine.apply_update(&PredictionOrderBookUpdate::LastTrade {
+        price: Decimal::new(40, 2),
+        timestamp: UnixMillis::new(1_040).expect("stale meta ts"),
+    }));
+    assert_eq!(engine.last_trade_price(), Some(Decimal::new(55, 2)));
+
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::Levels {
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(50, 2),
+            quantity: Decimal::new(600, 0),
+        }],
+        asks: Vec::new(),
+        timestamp: UnixMillis::new(1_020).expect("levels ts"),
+    }));
+    assert_eq!(engine.best_bid(), Some(Decimal::new(50, 2)));
+    assert_eq!(engine.last_levels_timestamp_ms(), Some(1_020));
+    assert_eq!(engine.last_timestamp_ms(), Some(1_060));
+
+    assert!(!engine.apply_snapshot(&PredictionOrderBook {
+        leg: leg.clone(),
+        tick_size: Decimal::new(1, 2),
+        bids: Vec::new(),
+        asks: Vec::new(),
+        last_trade_price: None,
+        timestamp: UnixMillis::new(1_010).expect("stale snap ts"),
+    }));
+    assert_eq!(engine.best_bid(), Some(Decimal::new(50, 2)));
+
+    engine.clear();
+    assert_eq!(engine.last_timestamp_ms(), None);
+    assert_eq!(engine.last_levels_timestamp_ms(), None);
+
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::Replace {
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(58, 2),
+            quantity: Decimal::new(5_000, 0),
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(60, 2),
+            quantity: Decimal::new(5_000, 0),
+        }],
+        timestamp: UnixMillis::new(5_000).expect("ws replace ts"),
+    }));
+    assert_eq!(engine.last_levels_timestamp_ms(), Some(5_000));
+    assert!(!engine.apply_snapshot(&PredictionOrderBook {
+        leg: leg.clone(),
+        tick_size: Decimal::new(1, 2),
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(30, 2),
+            quantity: Decimal::new(100, 0),
+        }],
+        asks: vec![OrderBookLevel {
+            price: Decimal::new(70, 2),
+            quantity: Decimal::new(100, 0),
+        }],
+        last_trade_price: Some(Decimal::new(50, 2)),
+        timestamp: UnixMillis::new(2_000).expect("stale rest ts"),
+    }));
+    assert_eq!(engine.best_bid(), Some(Decimal::new(58, 2)));
+
+    engine.clear();
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::LastTrade {
+        price: Decimal::new(62, 2),
+        timestamp: UnixMillis::new(1_050).expect("ts"),
+    }));
+    assert!(engine.apply_snapshot(&PredictionOrderBook {
+        leg: leg.clone(),
+        tick_size: Decimal::new(1, 3),
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(60, 2),
+            quantity: Decimal::new(100, 0),
+        }],
+        asks: Vec::new(),
+        last_trade_price: Some(Decimal::new(59, 2)),
+        timestamp: UnixMillis::new(1_000).expect("ts"),
+    }));
+    assert_eq!(engine.tick_size(), Decimal::new(1, 3));
+    assert_eq!(engine.last_trade_price(), Some(Decimal::new(62, 2)));
+
+    engine.clear();
+    assert!(engine.apply_update(&PredictionOrderBookUpdate::TickSize {
+        tick_size: Decimal::new(1, 3),
+        timestamp: UnixMillis::new(1_050).expect("ts"),
+    }));
+    assert!(engine.apply_snapshot(&PredictionOrderBook {
+        leg,
+        tick_size: Decimal::new(1, 2),
+        bids: vec![OrderBookLevel {
+            price: Decimal::new(60, 2),
+            quantity: Decimal::new(100, 0),
+        }],
+        asks: Vec::new(),
+        last_trade_price: Some(Decimal::new(61, 2)),
+        timestamp: UnixMillis::new(1_000).expect("ts"),
+    }));
+    assert_eq!(engine.tick_size(), Decimal::new(1, 3));
+    assert_eq!(engine.last_trade_price(), Some(Decimal::new(61, 2)));
+}
+
+#[test]
+fn series_live_zero_point_does_not_poison_missing_legs() {
+    let mut store = SeriesStore::new();
+    let leg_a = leg_ref("m-live", "yes");
+    let leg_b = leg_ref("m-live", "no");
+    let req = [leg_a.clone(), leg_b.clone()];
+    let initial_version = store.version();
+
+    assert!(!store.ingest_live(
+        PredictionRange::Day1,
+        &[PredictionSeries {
+            leg: leg_a.clone(),
+            points: Vec::new(),
+            candles: Vec::new(),
+        }],
+    ));
+    assert_eq!(store.version(), initial_version);
+    assert!(store.get(&leg_a, PredictionRange::Day1).is_none());
+    assert_eq!(store.missing_legs(&req, PredictionRange::Day1), req);
+
+    assert!(store.ingest_live(
+        PredictionRange::Day1,
+        &[PredictionSeries {
+            leg: leg_a.clone(),
+            points: Vec::new(),
+            candles: vec![PredictionCandle {
+                timestamp: UnixMillis::new(10_000).expect("ts"),
+                open: Decimal::new(40, 2),
+                high: Decimal::new(45, 2),
+                low: Decimal::new(38, 2),
+                close: Decimal::new(44, 2),
+                volume: Decimal::new(250, 0),
+                open_interest: None,
+            }],
+        }],
+    ));
+    assert!(store.get(&leg_a, PredictionRange::Day1).is_some());
+    assert_eq!(
+        store.missing_legs(&req, PredictionRange::Day1),
+        vec![leg_b.clone()]
+    );
+
+    assert!(store.ingest_live(
+        PredictionRange::Day1,
+        &[PredictionSeries {
+            leg: leg_b,
+            points: vec![PredictionPricePoint {
+                timestamp: UnixMillis::new(20_000).expect("ts"),
+                probability: Decimal::new(56, 2),
+            }],
+            candles: Vec::new(),
+        }],
+    ));
+    assert!(store.missing_legs(&req, PredictionRange::Day1).is_empty());
+}

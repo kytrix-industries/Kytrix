@@ -9,6 +9,7 @@ pub const BREAKPOINT_NARROW_MAX: f32 = 520.0;
 pub const BREAKPOINT_MEDIUM_MAX: f32 = 840.0;
 pub const DETAIL_DOCK_RIGHT_MIN_W_PX: f32 = 620.0;
 pub const DETAIL_DOCK_BOTTOM_MIN_H_PX: f32 = 380.0;
+pub const DETAIL_SPLITTER_FLOW_PX: f32 = 1.0;
 pub const DETAIL_SPLITTER_HIT_PX: f32 = 6.0;
 pub const DETAIL_RIGHT_RATIO: f32 = 0.45;
 pub const DETAIL_RIGHT_MIN_W_PX: f32 = 280.0;
@@ -86,7 +87,7 @@ pub fn can_toggle_detail_inline_dock(sub_w: f32, sub_h: f32) -> bool {
 
 pub fn clamp_detail_right_width(desired_px: f32, sub_w: f32) -> f32 {
     let w = finite_pos(sub_w);
-    let avail = (w - DETAIL_SPLITTER_HIT_PX).max(0.0);
+    let avail = (w - DETAIL_SPLITTER_FLOW_PX).max(0.0);
     let lo = DETAIL_RIGHT_MIN_W_PX.min(avail);
     let hi = DETAIL_RIGHT_DRAG_MAX_W_PX
         .min((avail - DETAIL_RIGHT_OUTCOMES_MIN_W_PX).max(0.0))
@@ -103,7 +104,7 @@ pub fn clamp_detail_right_width(desired_px: f32, sub_w: f32) -> f32 {
 
 pub fn clamp_detail_bottom_height(desired_px: f32, sub_h: f32) -> f32 {
     let h = finite_pos(sub_h);
-    let avail = (h - DETAIL_SPLITTER_HIT_PX).max(0.0);
+    let avail = (h - DETAIL_SPLITTER_FLOW_PX).max(0.0);
     let lo = DETAIL_BOTTOM_MIN_H_PX.min(avail);
     let hi = DETAIL_BOTTOM_DRAG_MAX_H_PX
         .min((avail - DETAIL_BOTTOM_OUTCOMES_MIN_H_PX).max(0.0))

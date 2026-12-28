@@ -9,7 +9,7 @@ use market_model::{
 use smol_str::SmolStr;
 
 use crate::{
-    config::ScannerFilterConfig,
+    config::{PREDICTION_VENUES, ScannerFilterConfig},
     store::{ScannerStore, VenueScannerStatus},
 };
 
@@ -241,4 +241,97 @@ fn scanner_store_sorts_all_7_modes_with_none_last_and_filters_cleanly() {
         store.visible_entry(0).unwrap().card.event.event_id,
         "e-high-vol"
     );
+}
+
+#[test]
+fn scanner_venue_loading_and_all_failed_transitions() {
+    let now_ms = 1_700_000_000_000i64;
+    let mut store = ScannerStore::new();
+    let filter = ScannerFilterConfig::default();
+
+    for venue in PREDICTION_VENUES {
+        assert_eq!(store.venue_status(venue), &VenueScannerStatus::Idle);
+    }
+    assert!(!store.has_any_loaded_venue());
+    assert!(!store.all_prediction_venues_disconnected());
+
+    let v0 = store.version();
+    for venue in PREDICTION_VENUES {
+        store.set_venue_status(venue, VenueScannerStatus::Loading);
+    }
+    let v_loading = store.version();
+    assert!(v_loading > v0);
+    store.set_venue_status(VenueId::Polymarket, VenueScannerStatus::Loading);
+    assert_eq!(store.version(), v_loading);
+    assert!(!store.has_any_loaded_venue());
+
+    for venue in PREDICTION_VENUES {
+        store.set_venue_status(
+            venue,
+            VenueScannerStatus::Error(SmolStr::new_static("upstream timeout")),
+        );
+    }
+    assert!(!store.has_any_loaded_venue());
+    assert!(!store.all_prediction_venues_disconnected());
+    assert_eq!(store.visible_len(), 0);
+    assert_eq!(
+        store.venue_status(VenueId::Polymarket),
+        &VenueScannerStatus::Error(SmolStr::new_static("upstream timeout"))
+    );
+
+    store.set_venue_status(VenueId::Polymarket, VenueScannerStatus::Loading);
+    store.replace_venue_page(
+        VenueId::Polymarket,
+        PredictionEventsPage {
+            events: vec![make_card(
+                VenueId::Polymarket,
+                POLYMARKET_PREDICT,
+                "e-recovered",
+                "Recovered Market",
+                "macro",
+                Some(6200),
+                Some(2_000_000),
+                Some(150),
+                Some(300_000),
+                Some(100),
+                Some(500_000),
+                Some(now_ms + 10 * 86_400_000),
+            )],
+            categories: Vec::new(),
+            next_cursor: None,
+        },
+        now_ms,
+    );
+    store.apply_filter_and_sort(&filter, now_ms);
+    assert!(store.has_any_loaded_venue());
+    assert_eq!(
+        store.venue_status(VenueId::Polymarket),
+        &VenueScannerStatus::Loaded {
+            count: 1,
+            updated_at_ms: now_ms,
+        }
+    );
+    assert_eq!(store.visible_len(), 1);
+
+    store.set_venue_status(VenueId::Polymarket, VenueScannerStatus::Loading);
+    assert_eq!(store.visible_len(), 1);
+    assert_eq!(
+        store.visible_entry(0).unwrap().card.event.event_id,
+        "e-recovered"
+    );
+
+    store.clear_venue(VenueId::Polymarket);
+    store.apply_filter_and_sort(&filter, now_ms);
+    assert_eq!(store.visible_len(), 0);
+
+    for venue in PREDICTION_VENUES {
+        store.set_venue_status(
+            venue,
+            VenueScannerStatus::Disconnected {
+                needs_credentials: false,
+            },
+        );
+    }
+    assert!(store.all_prediction_venues_disconnected());
+    assert!(!store.has_any_loaded_venue());
 }
