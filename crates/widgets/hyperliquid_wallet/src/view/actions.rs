@@ -1,0 +1,268 @@
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use data_core::address::{EvmAddress, EvmTxHash};
+use market_model::instrument::ListingKey;
+use smol_str::SmolStr;
+use ui::{math::LogicalPoint, runtime::types::Dispatcher};
+
+use crate::{
+    address_book::BundleId,
+    config::{
+        ActivitySubTab, AnalyticsRange, AnalyticsScopeMode, AnalyticsSeriesMode, DomainTab,
+        DustFilter, ExplorerProvider, HistoryWindow, OrdersSubTab, OverviewViewMode,
+        PositionsSubTab,
+    },
+    model::RowKey,
+    view::modals::PendingDeleteTarget,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WalletRenderCounters {
+    pub header_rebuilds: u64,
+    pub sidebar_rebuilds: u64,
+    pub toolbar_rebuilds: u64,
+    pub kpi_rebuilds: u64,
+    pub overview_table_rebuilds: u64,
+    pub overview_card_rebuilds: u64,
+    pub table_rebuilds: u64,
+    pub analytics_rebuilds: u64,
+    pub chart_base_rebuilds: u64,
+    pub hover_card_rebuilds: u64,
+    pub modal_rebuilds: u64,
+    pub full_projections: u64,
+    pub incremental_coin_revals: u64,
+    pub sort_recomputes: u64,
+}
+
+impl WalletRenderCounters {
+    pub const fn zero() -> Self {
+        Self {
+            header_rebuilds: 0,
+            sidebar_rebuilds: 0,
+            toolbar_rebuilds: 0,
+            kpi_rebuilds: 0,
+            overview_table_rebuilds: 0,
+            overview_card_rebuilds: 0,
+            table_rebuilds: 0,
+            analytics_rebuilds: 0,
+            chart_base_rebuilds: 0,
+            hover_card_rebuilds: 0,
+            modal_rebuilds: 0,
+            full_projections: 0,
+            incremental_coin_revals: 0,
+            sort_recomputes: 0,
+        }
+    }
+}
+
+thread_local! {
+    static TELEMETRY_COUNTERS: Cell<WalletRenderCounters> =
+        const { Cell::new(WalletRenderCounters::zero()) };
+}
+
+pub fn telemetry_counters() -> WalletRenderCounters {
+    TELEMETRY_COUNTERS.with(Cell::get)
+}
+
+pub fn reset_telemetry_counters() {
+    TELEMETRY_COUNTERS.with(|c| c.set(WalletRenderCounters::zero()));
+}
+
+pub(crate) fn bump_counter(update: impl FnOnce(&mut WalletRenderCounters)) {
+    TELEMETRY_COUNTERS.with(|c| {
+        let mut val = c.get();
+        update(&mut val);
+        c.set(val);
+    });
+}
+
+pub type ActionSink = Rc<RefCell<Vec<ViewAction>>>;
+
+pub fn push_action(actions: &ActionSink, dispatcher: &Dispatcher, action: ViewAction) {
+    actions.borrow_mut().push(action);
+    dispatcher.wake();
+}
+
+#[derive(Clone, Debug)]
+pub enum ViewAction {
+    SelectDomainTab(DomainTab),
+    BodyResized {
+        width: f32,
+        height: f32,
+    },
+    ToggleSidebarCollapsed,
+    SidebarSearchChanged(SmolStr),
+    SelectScopeCombobox(Option<usize>),
+    ClickSidebarBundle(BundleId),
+    ClickSidebarWallet(EvmAddress),
+    ClickSidebarSubAccount {
+        master: EvmAddress,
+        sub: EvmAddress,
+    },
+    ToggleSubAccountsExpand(EvmAddress),
+    ToggleMergeSubAccounts(EvmAddress),
+    OpenSidebarWalletMenu {
+        address: EvmAddress,
+        pos: LogicalPoint,
+    },
+    OpenSidebarBundleMenu {
+        bundle_id: BundleId,
+        pos: LogicalPoint,
+    },
+    SidebarScrollDelta(f32),
+    SidebarScrollTo(f32),
+    SidebarViewportResized {
+        height: f32,
+    },
+    SetOverviewViewMode(OverviewViewMode),
+    SetTagFilter(Option<SmolStr>),
+    SetOverviewSort(u8),
+    SetPositionsSubTab(PositionsSubTab),
+    SetDexFilter(Option<SmolStr>),
+    SetDustFilter(DustFilter),
+    SetCoinSearch(SmolStr),
+    SetOrdersSubTab(OrdersSubTab),
+    SetActivitySubTab(ActivitySubTab),
+    SetHistoryWindow(HistoryWindow),
+    SetFeedCategory(u8),
+    SetAnalyticsRange(AnalyticsRange),
+    SetAnalyticsSeries(AnalyticsSeriesMode),
+    SetAnalyticsScope(AnalyticsScopeMode),
+    ToggleAnalyticsDrawdown,
+    ExportCsv,
+    ToggleOverflowPopover,
+    OverflowPopoverDismissed,
+    ToggleAlertsPopover,
+    AlertsPopoverDismissed,
+    TogglePrivacy,
+    ConnectHyperliquid,
+    OpenConnections,
+    RetryWallet(EvmAddress),
+    RetryAllFailed,
+    InspectWallet(EvmAddress),
+    OverviewScrollDelta(f32),
+    OverviewScrollTo(f32),
+    OverviewViewportResized {
+        width: f32,
+        height: f32,
+    },
+    OverviewCurveHover {
+        local_x: f32,
+        local_y: f32,
+        screen_pos: LogicalPoint,
+    },
+    OverviewCurveLeave,
+    OverviewTopPosClick(ListingKey),
+    TableSortColumn(u8),
+    TableScrollDelta {
+        delta_x: f32,
+        delta_y: f32,
+        shift: bool,
+    },
+    TableScrollYTo(f32),
+    TableScrollXTo(f32),
+    TableViewportResized {
+        width: f32,
+        height: f32,
+    },
+    TableHoverState {
+        key: Option<RowKey>,
+        point: Option<LogicalPoint>,
+        inside_table: bool,
+    },
+    TableRowClick(RowKey),
+    TableRowContextMenu {
+        key: RowKey,
+        pos: LogicalPoint,
+    },
+    ContextPublishInstrument(ListingKey),
+    ContextFilterCoin(SmolStr),
+    ContextClearCoinFilter,
+    ContextCopyAddress(EvmAddress),
+    ContextCopyCoin(SmolStr),
+    ContextCopyTx(EvmTxHash),
+    ContextOpenAddressExplorer(EvmAddress),
+    ContextOpenTxExplorer(EvmTxHash),
+    AnalyticsViewportResized {
+        width: f32,
+        height: f32,
+    },
+    AnalyticsChartHostResized,
+    EquityChartHover {
+        local_x: f32,
+        local_y: f32,
+        screen_pos: LogicalPoint,
+    },
+    EquityChartLeave,
+    DrawdownChartHover {
+        local_x: f32,
+        local_y: f32,
+        screen_pos: LogicalPoint,
+    },
+    DrawdownChartLeave,
+    DailyPnlChartHover {
+        local_x: f32,
+        local_y: f32,
+        screen_pos: LogicalPoint,
+    },
+    DailyPnlChartLeave,
+    CoinPnlChartHover {
+        local_x: f32,
+        local_y: f32,
+        screen_pos: LogicalPoint,
+    },
+    CoinPnlChartLeave,
+    CoinPnlBarClick(f32),
+    TreemapTileHover(Option<usize>),
+    TreemapTileClick(usize),
+    OpenManageModal,
+    OpenManageModalEditWallet(EvmAddress),
+    OpenManageModalEditBundle(BundleId),
+    CloseManageModal,
+    ManageModalTab(usize),
+    ManageBatchDraftChanged(SmolStr),
+    ManageBatchImportSubmit,
+    ManageEditDraftAlias(SmolStr),
+    ManageEditDraftTags(SmolStr),
+    ManageEditDraftNote(SmolStr),
+    ManageEditDraftColor(u8),
+    ManageEditDraftAlerts(bool),
+    ManageEditSave,
+    ManageEditCancel,
+    ManageExplorerChanged(ExplorerProvider),
+    ManageListScrollDelta(f32),
+    ManageListScrollTo(f32),
+    BundleDraftStartNew,
+    BundleDraftName(SmolStr),
+    BundleDraftIncludeSubs(bool),
+    BundleDraftToggleMember(EvmAddress),
+    BundleDraftSave,
+    BundleDraftCancel,
+    TogglePinWallet(EvmAddress),
+    TogglePinBundle(BundleId),
+    RequestUpgradeWs(EvmAddress),
+    RequestDowngradeRest(EvmAddress),
+    ConfirmSwapWsSlot {
+        upgrade: EvmAddress,
+        downgrade: EvmAddress,
+    },
+    CloseSwapModal,
+    RequestDeleteWallet(EvmAddress),
+    RequestDeleteBundle(BundleId),
+    ConfirmDelete(PendingDeleteTarget),
+    CancelDelete,
+    AlertToggleMaster,
+    AlertToggleToast,
+    AlertToggleSound,
+    AlertToggleLargeFill,
+    AlertTogglePositionFlip,
+    AlertToggleLiquidation,
+    AlertToggleLiqDistance,
+    AlertToggleTwap,
+    AlertToggleLargeTransfer,
+    AlertSetMinNotional(u64),
+    AlertSetLiqDistancePct(u8),
+}

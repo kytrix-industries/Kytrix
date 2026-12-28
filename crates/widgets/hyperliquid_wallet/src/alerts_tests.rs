@@ -1,269 +1,230 @@
-use data_core::{
-    address::{EvmAddress, EvmTxHash},
-    decimal::Decimal,
-    time::UnixMillis,
-};
+use data_core::{address::EvmAddress, time::UnixMillis};
 use i18n::{locale::Locale, translate::Translate};
-use i18n_locales::catalog::embedded;
 use market_model::{
-    hyperliquid::{
-        HyperliquidFillDirection, HyperliquidLedgerEvent, HyperliquidTransferDirection,
-        HyperliquidUserFill,
-    },
-    instrument::ListingKey,
+    hyperliquid::{HyperliquidFillDirection, HyperliquidTwapStatusKind},
     market::TradeSide,
-    venue::{HYPERLIQUID_CORE_PERP, VenueId, VenueRoute},
 };
 use smol_str::SmolStr;
 use ui::controls::feedback::ToastTone;
 
-use super::{
-    alerts::{AlertBatchInput, WalletAlertEvaluator, WalletAlertEventKind},
-    config::{HyperliquidWalletConfig, WalletEntry},
-    format::{DisplayPrecision, PRIVACY_MASK},
-    sound::WalletTone,
+use crate::{
+    alerts::{AlertRuleKind, WalletAlertEngine},
+    config::AlertConfig,
+    format::PRIVACY_MASK,
+    model::{ActivityCategory, ActivityEvent, RowKey},
+    sound::WalletSoundKind,
 };
 
-fn en_translate() -> Translate {
-    Translate::new(embedded(), Locale::En)
+fn addr(n: u8) -> EvmAddress {
+    let mut b = [0u8; 20];
+    b[19] = n;
+    EvmAddress::from_bytes(b)
 }
 
-fn sample_entry() -> WalletEntry {
-    let mut e = WalletEntry::new(EvmAddress::from_bytes([0xaa; 20]));
-    e.alias = SmolStr::new_static("WhaleOne");
-    e
+fn translator() -> Translate {
+    Translate::new(i18n_locales::catalog::embedded(), Locale::En)
 }
 
-fn sample_fill(notional_qty: i64, dir: HyperliquidFillDirection, liq: bool) -> HyperliquidUserFill {
-    HyperliquidUserFill {
-        address: EvmAddress::from_bytes([0xaa; 20]),
-        listing: ListingKey::new(
-            VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
-            "BTC/USDC:USDC",
-        ),
-        tid: 1,
-        oid: 1,
-        hash: Some(EvmTxHash::from_bytes([1; 32])),
-        timestamp: UnixMillis::new(1_750_000_000_000).expect("ts"),
-        side: TradeSide::Buy,
-        quantity: Decimal::from(notional_qty),
-        price: Decimal::from(50_000),
-        start_position: Decimal::ZERO,
-        closed_pnl: Decimal::ZERO,
-        fee: Decimal::from(10),
-        fee_token: SmolStr::new_static("USDC"),
-        crossed: true,
-        liquidation: liq,
-        direction: Some(dir),
+fn sample_event(seq: u64, cat: ActivityCategory, notional: f64) -> ActivityEvent {
+    ActivityEvent {
+        seq,
+        key: RowKey::activity(seq),
+        wallet: addr(1),
+        timestamp: UnixMillis::new(1_700_000_000_000).unwrap(),
+        category: cat,
+        coin: Some(SmolStr::new("BTC")),
+        listing: None,
+        direction: Some(HyperliquidFillDirection::OpenLong),
+        transfer_direction: None,
+        kind_label: SmolStr::new("Deposit"),
+        side: Some(TradeSide::Buy),
+        price: Some(95_000.0),
+        size: Some(1.5),
+        notional_usd: notional,
+        closed_pnl: None,
+        fee_usd: None,
+        hash: None,
+        twap_id: Some(7),
+        twap_status: Some(HyperliquidTwapStatusKind::Activated),
+        is_liquidation: false,
     }
 }
 
 #[test]
-fn suppresses_snapshots_backfills_warm_and_disabled_flags() {
-    let tr = en_translate();
-    let precision = DisplayPrecision::money_only();
-    let entry = sample_entry();
-    let fill = sample_fill(5, HyperliquidFillDirection::OpenLong, false);
-    let mut eval = WalletAlertEvaluator::new();
+fn opt_in_default_and_snapshot_suppression_and_privacy_masking() {
+    let tr = translator();
+    let mut engine = WalletAlertEngine::new();
+    let mut cfg = AlertConfig::default();
+    assert!(!cfg.enabled);
 
-    let cfg_default = HyperliquidWalletConfig::default();
-    let out = eval.evaluate_batch(AlertBatchInput {
-        entry: &entry,
-        config: &cfg_default,
-        is_snapshot: false,
-        suppress_alerts: false,
-        new_fills: &[&fill],
-        new_ledger: &[],
-        precision: &precision,
-        now_ms: 10_000,
-        translate: &tr,
-    });
-    assert!(out.toast.is_none());
-    assert!(out.tone.is_none());
+    let ev_default = sample_event(1, ActivityCategory::Fill, 100_000.0);
+    assert!(
+        engine
+            .evaluate_activity(&ev_default, "Whale", true, &cfg, false, false, &tr)
+            .is_none()
+    );
 
-    let mut cfg = HyperliquidWalletConfig::default();
-    cfg.alerts.enabled = true;
-    cfg.alerts.min_notional_usd = 100_000;
+    cfg.enabled = true;
+    let ev_snap = sample_event(2, ActivityCategory::Fill, 100_000.0);
+    assert!(
+        engine
+            .evaluate_activity(&ev_snap, "Whale", true, &cfg, false, true, &tr)
+            .is_none()
+    );
+    assert!(
+        engine
+            .evaluate_activity(&ev_snap, "Whale", true, &cfg, false, false, &tr)
+            .is_none()
+    );
 
-    let snap_out = eval.evaluate_batch(AlertBatchInput {
-        entry: &entry,
-        config: &cfg,
-        is_snapshot: true,
-        suppress_alerts: false,
-        new_fills: &[&fill],
-        new_ledger: &[],
-        precision: &precision,
-        now_ms: 10_000,
-        translate: &tr,
-    });
-    assert!(snap_out.toast.is_none());
-
-    let warm_out = eval.evaluate_batch(AlertBatchInput {
-        entry: &entry,
-        config: &cfg,
-        is_snapshot: false,
-        suppress_alerts: true,
-        new_fills: &[&fill],
-        new_ledger: &[],
-        precision: &precision,
-        now_ms: 10_000,
-        translate: &tr,
-    });
-    assert!(warm_out.toast.is_none());
-
-    let mut muted_entry = entry.clone();
-    muted_entry.alerts_enabled = false;
-    let muted_out = eval.evaluate_batch(AlertBatchInput {
-        entry: &muted_entry,
-        config: &cfg,
-        is_snapshot: false,
-        suppress_alerts: false,
-        new_fills: &[&fill],
-        new_ledger: &[],
-        precision: &precision,
-        now_ms: 10_000,
-        translate: &tr,
-    });
-    assert!(muted_out.toast.is_none());
-
-    let below_threshold = sample_fill(1, HyperliquidFillDirection::OpenLong, false);
-    let small_out = eval.evaluate_batch(AlertBatchInput {
-        entry: &entry,
-        config: &cfg,
-        is_snapshot: false,
-        suppress_alerts: false,
-        new_fills: &[&below_threshold],
-        new_ledger: &[],
-        precision: &precision,
-        now_ms: 10_000,
-        translate: &tr,
-    });
-    assert!(small_out.toast.is_none());
+    let ev_live = sample_event(3, ActivityCategory::Fill, 100_000.0);
+    let emitted = engine
+        .evaluate_activity(&ev_live, "Whale", true, &cfg, true, false, &tr)
+        .expect("large fill alert");
+    assert_eq!(emitted.rule, AlertRuleKind::LargeFill);
+    assert_eq!(emitted.sound, WalletSoundKind::LargeFill);
+    assert!(
+        emitted
+            .toast
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains(PRIVACY_MASK)
+    );
 }
 
 #[test]
-fn prioritizes_liquidation_throttles_sound_and_applies_privacy_mask() {
-    let tr = en_translate();
-    let precision = DisplayPrecision::money_only();
-    let entry = WalletEntry::new(EvmAddress::from_bytes([0xbb; 20]));
-    let mut cfg = HyperliquidWalletConfig::default();
-    cfg.alerts.enabled = true;
-    cfg.alerts.min_notional_usd = 50_000;
-    cfg.privacy_mode = true;
-
-    let fill = sample_fill(4, HyperliquidFillDirection::OpenLong, false);
-    let liq = sample_fill(2, HyperliquidFillDirection::LiquidatedCrossLong, true);
-    let mut eval = WalletAlertEvaluator::new();
-
-    let out1 = eval.evaluate_batch(AlertBatchInput {
-        entry: &entry,
-        config: &cfg,
-        is_snapshot: false,
-        suppress_alerts: false,
-        new_fills: &[&fill, &liq],
-        new_ledger: &[],
-        precision: &precision,
-        now_ms: 10_000,
-        translate: &tr,
-    });
-    assert_eq!(out1.event_kind, Some(WalletAlertEventKind::Liquidation));
-    assert_eq!(out1.tone, Some(WalletTone::Liquidation));
-    assert_eq!(out1.triggered_count, 2);
-    let toast = out1.toast.expect("toast");
-    assert_eq!(toast.tone, ToastTone::Danger);
-    assert!(toast.title.contains(PRIVACY_MASK));
-    assert!(!toast.title.contains("0xbb"));
-    let detail = toast.detail.expect("detail");
-    assert!(detail.contains(PRIVACY_MASK));
-    assert!(!detail.contains("100"));
-    assert!(!detail.contains("50000"));
-
-    let out2 = eval.evaluate_batch(AlertBatchInput {
-        entry: &entry,
-        config: &cfg,
-        is_snapshot: false,
-        suppress_alerts: false,
-        new_fills: &[&fill],
-        new_ledger: &[],
-        precision: &precision,
-        now_ms: 10_500,
-        translate: &tr,
-    });
-    assert!(out2.toast.is_some());
-    assert!(out2.tone.is_none());
-
-    let transfer = HyperliquidLedgerEvent {
-        address: entry.address,
-        hash: Some(EvmTxHash::from_bytes([0xab; 32])),
-        kind: SmolStr::new_static("deposit"),
-        asset: Some(SmolStr::new_static("USDC")),
-        amount: Some(Decimal::from(250_000)),
-        value: Some(Decimal::from(250_000)),
-        transfer_direction: Some(HyperliquidTransferDirection::Incoming),
-        timestamp: UnixMillis::new(1_750_000_010_000).expect("ts"),
-    };
-    let out3 = eval.evaluate_batch(AlertBatchInput {
-        entry: &entry,
-        config: &cfg,
-        is_snapshot: false,
-        suppress_alerts: false,
-        new_fills: &[],
-        new_ledger: &[&transfer],
-        precision: &precision,
-        now_ms: 10_900,
-        translate: &tr,
-    });
-    assert_eq!(out3.event_kind, Some(WalletAlertEventKind::LargeTransfer));
-    assert_eq!(out3.tone, Some(WalletTone::LargeTransfer));
-    let t_detail = out3.toast.expect("toast").detail.expect("detail");
-    assert!(t_detail.contains(PRIVACY_MASK));
-}
-
-#[test]
-fn ledger_liquidation_alerts_even_when_large_transfer_disabled() {
-    let tr = en_translate();
-    let precision = DisplayPrecision::money_only();
-    let entry = sample_entry();
-    let mut cfg = HyperliquidWalletConfig::default();
-    cfg.alerts.enabled = true;
-    cfg.alerts.min_notional_usd = 50_000;
-    cfg.alerts.large_transfer = false;
-    cfg.alerts.liquidation = true;
-
-    let liq_ledger = HyperliquidLedgerEvent {
-        address: entry.address,
-        hash: Some(EvmTxHash::from_bytes([0x11; 32])),
-        kind: SmolStr::new_static("liquidation"),
-        asset: Some(SmolStr::new_static("USDC")),
-        amount: Some(Decimal::from(120_000)),
-        value: Some(Decimal::from(120_000)),
-        transfer_direction: Some(HyperliquidTransferDirection::Outgoing),
-        timestamp: UnixMillis::new(1_750_000_020_000).expect("ts"),
-    };
-    let transfer_ledger = HyperliquidLedgerEvent {
-        address: entry.address,
-        hash: Some(EvmTxHash::from_bytes([0x22; 32])),
-        kind: SmolStr::new_static("deposit"),
-        asset: Some(SmolStr::new_static("USDC")),
-        amount: Some(Decimal::from(200_000)),
-        value: Some(Decimal::from(200_000)),
-        transfer_direction: Some(HyperliquidTransferDirection::Incoming),
-        timestamp: UnixMillis::new(1_750_000_021_000).expect("ts"),
+fn all_five_alert_rules_and_liq_distance_hysteresis() {
+    let tr = translator();
+    let mut engine = WalletAlertEngine::new();
+    let cfg = AlertConfig {
+        enabled: true,
+        min_notional_usd: 25_000,
+        liq_distance_threshold_pct: 10,
+        ..AlertConfig::default()
     };
 
-    let mut eval = WalletAlertEvaluator::new();
-    let out = eval.evaluate_batch(AlertBatchInput {
-        entry: &entry,
-        config: &cfg,
-        is_snapshot: false,
-        suppress_alerts: false,
-        new_fills: &[],
-        new_ledger: &[&transfer_ledger, &liq_ledger],
-        precision: &precision,
-        now_ms: 20_000,
-        translate: &tr,
-    });
-    assert_eq!(out.event_kind, Some(WalletAlertEventKind::Liquidation));
-    assert_eq!(out.tone, Some(WalletTone::Liquidation));
-    assert_eq!(out.triggered_count, 1);
+    let mut flip = sample_event(10, ActivityCategory::LiquidationOrFlip, 60_000.0);
+    flip.direction = Some(HyperliquidFillDirection::LongToShort);
+    let em_flip = engine
+        .evaluate_activity(&flip, "Whale", true, &cfg, false, false, &tr)
+        .expect("flip");
+    assert_eq!(em_flip.rule, AlertRuleKind::PositionFlip);
+    assert_eq!(em_flip.sound, WalletSoundKind::LargeFill);
+
+    let mut liq = sample_event(11, ActivityCategory::LiquidationOrFlip, 5_000.0);
+    liq.is_liquidation = true;
+    liq.direction = Some(HyperliquidFillDirection::LiquidatedCrossLong);
+    let em_liq = engine
+        .evaluate_activity(&liq, "Whale", true, &cfg, false, false, &tr)
+        .expect("liq");
+    assert_eq!(em_liq.rule, AlertRuleKind::Liquidation);
+    assert_eq!(em_liq.toast.tone, ToastTone::Danger);
+    assert_eq!(em_liq.sound, WalletSoundKind::Liquidation);
+
+    let twap = sample_event(12, ActivityCategory::Twap, 1_000.0);
+    let em_twap = engine
+        .evaluate_activity(&twap, "Whale", true, &cfg, false, false, &tr)
+        .expect("twap");
+    assert_eq!(em_twap.rule, AlertRuleKind::TwapLifecycle);
+
+    let xfer = sample_event(13, ActivityCategory::Transfer, 50_000.0);
+    let em_xfer = engine
+        .evaluate_activity(&xfer, "Whale", true, &cfg, false, false, &tr)
+        .expect("transfer");
+    assert_eq!(em_xfer.rule, AlertRuleKind::LargeTransfer);
+    assert_eq!(em_xfer.sound, WalletSoundKind::LargeTransfer);
+
+    let em_d1 = engine
+        .evaluate_liq_distance(
+            addr(1),
+            "Whale",
+            "BTC",
+            Some(8.5),
+            90_000.0,
+            true,
+            &cfg,
+            false,
+            &tr,
+        )
+        .expect("liq distance warning");
+    assert_eq!(em_d1.rule, AlertRuleKind::LiquidationDistance);
+    assert_eq!(em_d1.toast.tone, ToastTone::Warning);
+    assert!(em_d1.toast.detail.as_deref().unwrap().contains("8.50%"));
+
+    assert!(
+        engine
+            .evaluate_liq_distance(
+                addr(1),
+                "Whale",
+                "BTC",
+                Some(7.0),
+                89_000.0,
+                true,
+                &cfg,
+                false,
+                &tr
+            )
+            .is_none()
+    );
+    assert!(
+        engine
+            .evaluate_liq_distance(
+                addr(1),
+                "Whale",
+                "BTC",
+                Some(11.0),
+                91_000.0,
+                true,
+                &cfg,
+                false,
+                &tr
+            )
+            .is_none()
+    );
+    assert!(
+        engine
+            .evaluate_liq_distance(
+                addr(1),
+                "Whale",
+                "BTC",
+                Some(9.0),
+                90_000.0,
+                true,
+                &cfg,
+                false,
+                &tr
+            )
+            .is_none()
+    );
+
+    assert!(
+        engine
+            .evaluate_liq_distance(
+                addr(1),
+                "Whale",
+                "BTC",
+                Some(13.0),
+                93_000.0,
+                true,
+                &cfg,
+                false,
+                &tr
+            )
+            .is_none()
+    );
+    let em_d2 = engine
+        .evaluate_liq_distance(
+            addr(1),
+            "Whale",
+            "BTC",
+            Some(4.0),
+            85_000.0,
+            true,
+            &cfg,
+            false,
+            &tr,
+        )
+        .expect("re-armed after hysteresis reset");
+    assert_eq!(em_d2.toast.tone, ToastTone::Danger);
 }

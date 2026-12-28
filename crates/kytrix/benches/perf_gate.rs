@@ -859,6 +859,7 @@ impl BenchShell {
             config,
             config_recovery,
             workspaces_path: ws_path,
+            hyperliquid_wallets_path: tmp.path().join("hyperliquid_wallets.json"),
             secrets,
             transport: None,
             venue_directory: Arc::clone(&market) as Arc<dyn VenueDirectory>,

@@ -1,66 +1,131 @@
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use audio::{catalog::preset_index, types::AudioPriority};
+use audio::{
+    catalog::preset_index,
+    hub::AudioHub,
+    types::{AudioPolicyConfig, AudioPriority, CueRoute},
+};
+use platform_audio::api::NullAudioBackend;
 
-use super::sound::{
+use crate::sound::{
     CUE_WALLET_LARGE_FILL, CUE_WALLET_LARGE_TRANSFER, CUE_WALLET_LIQUIDATION,
     HYPERLIQUID_WALLET_SOUND_CUES, PRESET_CLEARING_GONG, PRESET_CRITICAL_GUARD, PRESET_FILL_STAMP,
-    WalletSoundThrottle, WalletTone,
+    WALLET_SOUND_COOLDOWN_MS, WalletSoundKind, WalletSoundThrottle, play_wallet_sound,
 };
 
 #[test]
-fn wallet_tones_map_to_expected_cues_and_priorities() {
-    assert_eq!(WalletTone::LargeFill.cue_id(), CUE_WALLET_LARGE_FILL);
-    assert_eq!(WalletTone::Liquidation.cue_id(), CUE_WALLET_LIQUIDATION);
+fn cue_descriptors_match_registry_contract() {
+    assert_eq!(HYPERLIQUID_WALLET_SOUND_CUES.len(), 3);
     assert_eq!(
-        WalletTone::LargeTransfer.cue_id(),
+        HYPERLIQUID_WALLET_SOUND_CUES[0].cue_id,
+        CUE_WALLET_LARGE_FILL
+    );
+    assert_eq!(
+        HYPERLIQUID_WALLET_SOUND_CUES[0].default_preset,
+        PRESET_FILL_STAMP
+    );
+    assert_eq!(
+        HYPERLIQUID_WALLET_SOUND_CUES[0].priority,
+        AudioPriority::High
+    );
+
+    assert_eq!(
+        HYPERLIQUID_WALLET_SOUND_CUES[1].cue_id,
+        CUE_WALLET_LIQUIDATION
+    );
+    assert_eq!(
+        HYPERLIQUID_WALLET_SOUND_CUES[1].default_preset,
+        PRESET_CRITICAL_GUARD
+    );
+    assert_eq!(
+        HYPERLIQUID_WALLET_SOUND_CUES[1].priority,
+        AudioPriority::Critical
+    );
+
+    assert_eq!(
+        HYPERLIQUID_WALLET_SOUND_CUES[2].cue_id,
         CUE_WALLET_LARGE_TRANSFER
     );
-
-    assert_eq!(WalletTone::LargeFill.priority(), AudioPriority::High);
-    assert_eq!(WalletTone::Liquidation.priority(), AudioPriority::Critical);
-    assert_eq!(WalletTone::LargeTransfer.priority(), AudioPriority::Normal);
-}
-
-#[test]
-fn sound_cues_descriptor_table_matches_contract() {
-    assert_eq!(HYPERLIQUID_WALLET_SOUND_CUES.len(), 3);
-
-    let fill = HYPERLIQUID_WALLET_SOUND_CUES[0];
-    assert_eq!(fill.cue_id, CUE_WALLET_LARGE_FILL);
-    assert_eq!(fill.label_key, "audio.cue.hyperliquid_wallet_large_fill");
-    assert_eq!(fill.default_preset, PRESET_FILL_STAMP);
-    assert!(preset_index(fill.default_preset).is_some());
-    assert_eq!(fill.priority, AudioPriority::High);
-
-    let liq = HYPERLIQUID_WALLET_SOUND_CUES[1];
-    assert_eq!(liq.cue_id, CUE_WALLET_LIQUIDATION);
-    assert_eq!(liq.label_key, "audio.cue.hyperliquid_wallet_liquidation");
-    assert_eq!(liq.default_preset, PRESET_CRITICAL_GUARD);
-    assert!(preset_index(liq.default_preset).is_some());
-    assert_eq!(liq.priority, AudioPriority::Critical);
-
-    let transfer = HYPERLIQUID_WALLET_SOUND_CUES[2];
-    assert_eq!(transfer.cue_id, CUE_WALLET_LARGE_TRANSFER);
     assert_eq!(
-        transfer.label_key,
-        "audio.cue.hyperliquid_wallet_large_transfer"
+        HYPERLIQUID_WALLET_SOUND_CUES[2].default_preset,
+        PRESET_CLEARING_GONG
     );
-    assert_eq!(transfer.default_preset, PRESET_CLEARING_GONG);
-    assert!(preset_index(transfer.default_preset).is_some());
-    assert_eq!(transfer.priority, AudioPriority::Normal);
+    assert_eq!(
+        HYPERLIQUID_WALLET_SOUND_CUES[2].priority,
+        AudioPriority::Normal
+    );
 }
 
 #[test]
-fn throttle_enforces_800ms_cooldown() {
+fn throttle_enforces_800ms_and_critical_preemption() {
     let mut throttle = WalletSoundThrottle::new();
-    let t0 = Instant::now();
-    assert!(throttle.allows(t0));
-    assert!(!throttle.allows(t0 + Duration::from_millis(799)));
-    assert!(throttle.allows(t0 + Duration::from_millis(800)));
-
+    assert!(throttle.allows(1_000, WalletSoundKind::LargeFill));
+    assert!(!throttle.allows(1_500, WalletSoundKind::LargeFill));
+    assert!(!throttle.allows(1_799, WalletSoundKind::LargeTransfer));
+    assert!(throttle.allows(1_799, WalletSoundKind::Liquidation));
+    assert!(!throttle.allows(2_000, WalletSoundKind::Liquidation));
+    assert!(throttle.allows(
+        1_799 + WALLET_SOUND_COOLDOWN_MS,
+        WalletSoundKind::LargeTransfer
+    ));
     throttle.reset();
-    assert!(throttle.allows_ms(10_000));
-    assert!(!throttle.allows_ms(10_799));
-    assert!(throttle.allows_ms(10_800));
+    assert!(throttle.allows(0, WalletSoundKind::LargeFill));
+}
+
+#[test]
+fn play_wallet_sound_dispatches_to_audio_hub_when_enabled() {
+    let routes: Vec<_> = HYPERLIQUID_WALLET_SOUND_CUES
+        .iter()
+        .map(|d| {
+            (
+                d.cue_id,
+                CueRoute {
+                    preset_idx: preset_index(d.default_preset).expect("valid preset"),
+                    priority: d.priority,
+                },
+            )
+        })
+        .collect();
+    let hub = AudioHub::new(
+        Arc::new(NullAudioBackend),
+        routes,
+        AudioPolicyConfig::default(),
+    )
+    .expect("audio hub")
+    .with_cue_recording();
+
+    let mut throttle = WalletSoundThrottle::new();
+    assert!(!play_wallet_sound(
+        Some(&hub),
+        &mut throttle,
+        1_000,
+        WalletSoundKind::LargeFill,
+        false
+    ));
+    assert_eq!(hub.recorded_cues().len(), 0);
+
+    assert!(play_wallet_sound(
+        Some(&hub),
+        &mut throttle,
+        1_000,
+        WalletSoundKind::LargeFill,
+        true
+    ));
+    assert_eq!(hub.count_cue(CUE_WALLET_LARGE_FILL.as_str()), 1);
+
+    assert!(!play_wallet_sound(
+        Some(&hub),
+        &mut throttle,
+        1_200,
+        WalletSoundKind::LargeTransfer,
+        true
+    ));
+    assert!(play_wallet_sound(
+        Some(&hub),
+        &mut throttle,
+        1_200,
+        WalletSoundKind::Liquidation,
+        true
+    ));
+    assert_eq!(hub.count_cue(CUE_WALLET_LIQUIDATION.as_str()), 1);
 }

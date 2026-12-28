@@ -1882,3 +1882,25 @@ fn titlebar_command_input_survives_background_ws_updater_and_avatar_events() {
 
     srv_cancel.cancel();
 }
+
+#[test]
+fn corrupt_hyperliquid_address_book_shows_non_blocking_warning_toast() {
+    let ts: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build_with_corrupt_hyperliquid_wallets(ts);
+    h.step_ms(16.0);
+
+    assert!(!h.shell.has_recovery_alert());
+    assert!(!h.shell.has_blocking_overlay());
+
+    let root = h.headless.window(h.win_id).expect("win").root();
+    let texts = h.collect_subtree_texts(root);
+    assert!(
+        texts.iter().any(|(_, text)| {
+            text.contains("Recovered corrupt Hyperliquid address book")
+                && text.contains(".corrupt-1.bak")
+        }),
+        "expected non-blocking warning toast for corrupt hyperliquid address book, got texts: {texts:?}"
+    );
+
+    h.shell.shutdown();
+}

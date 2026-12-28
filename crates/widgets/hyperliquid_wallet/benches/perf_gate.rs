@@ -4,11 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use audio::{
-    catalog::preset_index,
-    hub::AudioHub,
-    types::{AudioPolicyConfig, CueRoute},
-};
 use data_core::{
     address::{EvmAddress, EvmTxHash},
     decimal::{Decimal, parse_decimal},
@@ -18,89 +13,88 @@ use i18n::{locale::Locale, translate::Translate};
 use market_model::{
     error::VenueLoadState,
     hyperliquid::{
-        HyperliquidAssetContext, HyperliquidDexClearinghouseState, HyperliquidFillDirection,
-        HyperliquidFundingEvent, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
-        HyperliquidLeverage, HyperliquidMarginMode, HyperliquidMarginSummary, HyperliquidOpenOrder,
-        HyperliquidOrderKind, HyperliquidPerpetualPosition, HyperliquidPerpetualState,
-        HyperliquidPortfolio, HyperliquidPortfolioPeriod, HyperliquidPortfolioPoint,
-        HyperliquidPortfolioSeries, HyperliquidSpotBalance, HyperliquidSpotPair,
-        HyperliquidSpotState, HyperliquidTransferDirection, HyperliquidTwapSliceFill,
-        HyperliquidUserFill, HyperliquidVaultEquity, HyperliquidWalletUpdate,
+        HyperliquidAssetContext, HyperliquidBorrowLendAmount, HyperliquidBorrowLendHealth,
+        HyperliquidBorrowLendTokenState, HyperliquidBorrowLendUserState, HyperliquidFillDirection,
+        HyperliquidFundingEvent, HyperliquidLedgerEvent, HyperliquidLeverage,
+        HyperliquidMarginMode, HyperliquidMarginSummary, HyperliquidPage,
+        HyperliquidPerpetualPosition, HyperliquidPerpetualState, HyperliquidPortfolio,
+        HyperliquidPortfolioPeriod, HyperliquidPortfolioPoint, HyperliquidPortfolioSeries,
+        HyperliquidSpotBalance, HyperliquidSpotState, HyperliquidTransferDirection,
+        HyperliquidUserAbstraction, HyperliquidUserFill, HyperliquidUserRole,
+        HyperliquidVaultEquity, HyperliquidWalletUpdate,
     },
-    instrument::{CatalogSnapshot, Instrument, ListingInfo, ListingKey, QuantityKind},
-    market::{PositionSide, TradeSide},
+    instrument::ListingKey,
+    market::{PerpMarketSnapshot, PositionSide, TradeSide},
     memory::InMemoryMarketHub,
-    ports::{CatalogReader, HyperliquidWalletSource},
+    ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
     venue::{
-        CapabilityId, CapabilitySet, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, ScopeDescriptor,
-        VenueId, VenueRoute,
+        CapabilitySet, HYPERLIQUID_CORE_PERP, HYPERLIQUID_CORE_SPOT, ScopeDescriptor, VenueId,
+        VenueRoute,
     },
 };
-use platform_audio::api::NullAudioBackend;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     event::{InputKind, Modifiers, ScrollDelta, ScrollPhase},
-    headless::{DomDumpNode, HeadlessBackend},
+    headless::{HeadlessBackend, dump_dom_nodes, node_effective_screen_rect},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
-    reactive::ReactiveRuntime,
     theme::Theme,
-    tree::NodeId,
 };
 use widget::{
-    contract::Widget,
-    headless::{assertions::find_node_by_a11y, harness::WidgetHarness},
+    headless::harness::WidgetHarness,
     persistence::{
         PaneContentSpec, PaneId, PaneSpec, VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION,
         WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
     },
     registry::WidgetRegistry,
-    services::LanguageState,
 };
 use widget_hyperliquid_wallet::{
-    analytics::{
-        build_execution_timeline, compute_coin_pnl_attribution, compute_exposure_breakdown,
-        compute_portfolio_analytics, compute_trader_alpha,
-    },
-    charts::{
-        EquityChartMode, SceneScratch, build_coin_pnl_base, build_daily_pnl_base,
-        build_drawdown_base, build_equity_pnl_base, build_exposure_treemap_items,
-        build_timeline_base,
-    },
+    address_book::{BundleDraft, HyperliquidAddressBookStore, WalletDraft, WalletStreamMode},
+    analytics::{compute_exposure_risk, compute_portfolio_analytics},
     clock::{ManualWalletClock, WalletClock},
     config::{
-        AlertConfig, HyperliquidWalletConfig, PortfolioRange, PortfolioScope, SortDirection,
-        TimelineMetric, TimelineWindow, WalletEntry,
+        ActiveScope, ActivitySubTab, AnalyticsRange, AnalyticsScopeMode, DomainTab,
+        HyperliquidWalletConfig, SortDirection,
     },
-    engine::{
-        TableKind, TableQuery, TableSortColumn, TableViewProjection, WalletAccountState,
-        WalletEngine,
+    coordinator::{CoordinatorConfig, CoordinatorSources, HyperliquidWalletCoordinator},
+    engine::{ProjectionScratch, SortKey, WalletEngine, ascii_contains_ignore_case},
+    format::export_csv,
+    model::WalletAccountState,
+    scene::{
+        SceneScratch, build_coin_net_pnl_chart, build_daily_net_pnl_chart, build_drawdown_chart,
+        build_equity_pnl_chart, build_exposure_chart_data,
     },
-    format::DisplayPrecision,
-    sound::HYPERLIQUID_WALLET_SOUND_CUES,
-    view::types::{PrimaryDetailTab, WorkspaceStage},
-    widget::HyperliquidWalletWidget,
+    widget::{HyperliquidWalletWidget, WIDGET_ID},
 };
 
-const NOW_MS: i64 = 1_750_000_000_000;
-
-fn addr(seed: u8) -> EvmAddress {
-    EvmAddress::from_bytes([seed; 20])
-}
-
-fn tx_hash(id: u64) -> EvmTxHash {
-    let mut bytes = [0u8; 32];
-    bytes[24..].copy_from_slice(&id.to_be_bytes());
-    EvmTxHash::from_bytes(bytes)
-}
-
-fn ts(ms: i64) -> UnixMillis {
-    UnixMillis::new(ms.max(0)).expect("ts")
-}
+const BASE_NOW_MS: i64 = 1_750_000_000_000;
+const COINS_20: [&str; 20] = [
+    "BTC", "ETH", "SOL", "HYPE", "ARB", "DOGE", "AVAX", "SUI", "LINK", "OP", "AAVE", "TIA", "WIF",
+    "PEPE", "NEAR", "APT", "INJ", "SEI", "PENDLE", "ENA",
+];
 
 fn dec(v: f64) -> Decimal {
     parse_decimal(&format!("{v:.4}")).expect("decimal")
+}
+
+fn ts(ms: i64) -> UnixMillis {
+    UnixMillis::new(ms.max(0)).expect("unix millis")
+}
+
+fn addr(n: u8) -> EvmAddress {
+    let mut b = [0u8; 20];
+    b[0] = 0xa1;
+    b[18] = n.wrapping_mul(11);
+    b[19] = n;
+    EvmAddress::from_bytes(b)
+}
+
+fn tx_hash(n: u64) -> EvmTxHash {
+    let mut b = [0u8; 32];
+    b[0] = 0xbe;
+    b[24..32].copy_from_slice(&n.to_be_bytes());
+    EvmTxHash::from_bytes(b)
 }
 
 fn core_perp_route() -> VenueRoute {
@@ -111,359 +105,467 @@ fn core_spot_route() -> VenueRoute {
     VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_SPOT)
 }
 
-fn btc_perp() -> ListingKey {
-    ListingKey::new(core_perp_route(), "BTC/USDC:USDC")
+fn perp_listing(coin: &str) -> ListingKey {
+    ListingKey::new(core_perp_route(), format_smolstr!("{coin}/USDC:USDC"))
 }
 
-fn eth_perp() -> ListingKey {
-    ListingKey::new(core_perp_route(), "ETH/USDC:USDC")
+fn spot_listing(asset: &str) -> ListingKey {
+    ListingKey::new(core_spot_route(), format_smolstr!("{asset}/USDC"))
 }
 
-fn hype_spot() -> ListingKey {
-    ListingKey::new(core_spot_route(), "HYPE/USDC")
-}
-
-fn build_20_perp_20_spot_catalog() -> (
-    Vec<ScopeDescriptor>,
-    Vec<ListingInfo>,
-    Vec<ListingKey>,
-    Vec<ListingKey>,
-) {
-    let caps = CapabilitySet::EMPTY.with(CapabilityId::Wallet);
-    let scopes = vec![
-        ScopeDescriptor {
-            route: core_spot_route(),
-            capabilities: caps,
-            has_catalog: true,
-        },
-        ScopeDescriptor {
-            route: core_perp_route(),
-            capabilities: caps,
-            has_catalog: true,
-        },
-    ];
-    let mut listings = Vec::with_capacity(42);
-    let mut perp_keys = Vec::with_capacity(20);
-    let mut spot_keys = Vec::with_capacity(20);
-
-    for i in 0..20usize {
-        let sym = match i {
-            0 => SmolStr::new_static("BTC"),
-            1 => SmolStr::new_static("ETH"),
-            _ => format_smolstr!("ASSET{i:02}"),
-        };
-        let p_key = ListingKey::new(core_perp_route(), format_smolstr!("{sym}/USDC:USDC"));
-        perp_keys.push(p_key.clone());
-        listings.push(ListingInfo::new(
-            p_key,
-            Instrument::Perpetual {
-                base: sym.clone(),
-                quote: SmolStr::new_static("USDC"),
-                settle: SmolStr::new_static("USDC"),
-            },
-            sym,
-            Decimal::new(1, 2),
-            Decimal::new(1, 3),
-            QuantityKind::BaseUnits,
-            caps,
-        ));
-
-        let spot_sym = if i == 0 {
-            SmolStr::new_static("HYPE")
-        } else {
-            format_smolstr!("SPOT{i:02}")
-        };
-        let s_key = ListingKey::new(core_spot_route(), format_smolstr!("{spot_sym}/USDC"));
-        spot_keys.push(s_key.clone());
-        listings.push(ListingInfo::new(
-            s_key,
-            Instrument::Spot {
-                base: spot_sym,
-                quote: SmolStr::new_static("USDC"),
-                disambiguator: None,
-            },
-            format_smolstr!("@{}", 100 + i),
-            Decimal::new(1, 2),
-            Decimal::new(1, 2),
-            QuantityKind::BaseUnits,
-            caps,
-        ));
-    }
-
-    (scopes, listings, perp_keys, spot_keys)
-}
-
-fn make_portfolio(base_eq: f64, points: usize) -> HyperliquidPortfolio {
-    let make_series = |period: HyperliquidPortfolioPeriod| {
-        let mut eq_hist = Vec::with_capacity(points);
-        let mut pnl_hist = Vec::with_capacity(points);
-        let start_ms = NOW_MS - (points as i64) * 3_600_000;
-        for i in 0..points {
-            let t = ts(start_ms + (i as i64) * 3_600_000);
-            let wave = ((i as f64) * 0.15).sin() * 6_500.0 + (i as f64) * 45.0;
-            eq_hist.push(HyperliquidPortfolioPoint {
-                timestamp: t,
-                value: dec((base_eq + wave).max(5_000.0)),
-            });
-            pnl_hist.push(HyperliquidPortfolioPoint {
-                timestamp: t,
-                value: dec(wave),
-            });
-        }
-        HyperliquidPortfolioSeries {
-            period,
-            account_value_history: eq_hist,
-            pnl_history: pnl_hist,
-            volume: dec(base_eq * 3.2),
-        }
+fn sample_probe_median<S>(
+    warmup: usize,
+    iters: usize,
+    state: &mut S,
+    mut setup: impl FnMut(&mut S),
+    mut timed: impl FnMut(&mut S),
+) -> f64 {
+    let (w, n) = if cfg!(debug_assertions) {
+        (warmup.min(1), 3)
+    } else {
+        (warmup, iters.max(1))
     };
+    for _ in 0..w {
+        setup(state);
+        timed(state);
+    }
+    let mut samples = Vec::with_capacity(n);
+    for _ in 0..n {
+        setup(state);
+        let t0 = Instant::now();
+        timed(state);
+        samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+fn build_50_wallet_book() -> Arc<HyperliquidAddressBookStore> {
+    let store = Arc::new(HyperliquidAddressBookStore::in_memory_empty());
+    for i in 1..=50u8 {
+        let mut d = WalletDraft::new(addr(i));
+        d.alias = format_smolstr!("Desk {i:02}");
+        d.tags = vec![SmolStr::new_static(if i % 2 == 0 {
+            "whale"
+        } else {
+            "fund"
+        })];
+        d.pinned = i <= 2 || i == 9;
+        d.stream_mode = Some(if i <= 8 {
+            WalletStreamMode::RealtimeWs
+        } else {
+            WalletStreamMode::RestPoll
+        });
+        d.color_slot = Some(i % 9);
+        d.created_at_ms = BASE_NOW_MS - (i as i64) * 60_000;
+        store.add_wallet(d).expect("seed 50-wallet book");
+    }
+    for b in 0..5u8 {
+        let start = b * 10 + 1;
+        let members: Vec<EvmAddress> = (start..(start + 10)).map(addr).collect();
+        store
+            .upsert_bundle(BundleDraft {
+                id: None,
+                name: format_smolstr!("Bundle {b}"),
+                color_slot: b,
+                pinned: b == 0,
+                members,
+                include_sub_accounts: true,
+            })
+            .expect("seed bundle");
+    }
+    store
+}
+
+fn make_portfolio_500(base_eq: f64) -> HyperliquidPortfolio {
+    let n = 500usize;
+    let span = 30 * 86_400_000i64;
+    let step = span / (n as i64);
+    let mut av = Vec::with_capacity(n);
+    let mut pnl = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = ts(BASE_NOW_MS - ((n - 1 - i) as i64) * step);
+        let frac = i as f64 / (n - 1) as f64;
+        let wave = (frac * std::f64::consts::TAU * 3.0).sin() * base_eq * 0.06;
+        let dip = if i > 160 && i < 300 {
+            -base_eq * 0.09
+        } else {
+            0.0
+        };
+        let eq = (base_eq * (1.0 + frac * 0.12) + wave + dip).max(5_000.0);
+        av.push(HyperliquidPortfolioPoint {
+            timestamp: t,
+            value: dec(eq),
+        });
+        pnl.push(HyperliquidPortfolioPoint {
+            timestamp: t,
+            value: dec(eq - base_eq),
+        });
+    }
     HyperliquidPortfolio {
         periods: vec![
-            make_series(HyperliquidPortfolioPeriod::Day),
-            make_series(HyperliquidPortfolioPeriod::Week),
-            make_series(HyperliquidPortfolioPeriod::Month),
-            make_series(HyperliquidPortfolioPeriod::AllTime),
-            make_series(HyperliquidPortfolioPeriod::PerpDay),
-            make_series(HyperliquidPortfolioPeriod::PerpWeek),
-            make_series(HyperliquidPortfolioPeriod::PerpMonth),
-            make_series(HyperliquidPortfolioPeriod::PerpAllTime),
+            HyperliquidPortfolioSeries {
+                period: HyperliquidPortfolioPeriod::Month,
+                account_value_history: av.clone(),
+                pnl_history: pnl.clone(),
+                volume: dec(base_eq * 6.0),
+            },
+            HyperliquidPortfolioSeries {
+                period: HyperliquidPortfolioPeriod::PerpMonth,
+                account_value_history: av,
+                pnl_history: pnl,
+                volume: dec(base_eq * 5.0),
+            },
         ],
     }
 }
 
-fn make_fills(address: EvmAddress, count: usize, tid_base: u64) -> Vec<HyperliquidUserFill> {
-    let coins = [
-        btc_perp(),
-        eth_perp(),
-        ListingKey::new(core_perp_route(), "ASSET02/USDC:USDC"),
-        ListingKey::new(core_perp_route(), "ASSET03/USDC:USDC"),
-        hype_spot(),
-    ];
-    (0..count)
-        .map(|i| {
-            let rev = count - 1 - i;
-            let t = ts(NOW_MS - (rev as i64) * 180_000 - 30_000);
-            let listing = coins[i % coins.len()].clone();
-            let side = if i % 2 == 0 {
-                TradeSide::Buy
-            } else {
+fn make_2k_fills(address: EvmAddress) -> Vec<HyperliquidUserFill> {
+    let mut fills = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let coin = COINS_20[i % COINS_20.len()];
+        let px_val = match coin {
+            "BTC" => 95_000.0,
+            "ETH" => 3_200.0,
+            "SOL" => 185.0,
+            "HYPE" => 24.5,
+            _ => 15.0 + (i % 10) as f64,
+        };
+        let day = (i % 30) as i64;
+        let closed = if i % 3 == 0 {
+            -180.0 - (i % 9) as f64 * 25.0
+        } else {
+            420.0 + (i % 11) as f64 * 35.0
+        };
+        fills.push(HyperliquidUserFill {
+            address,
+            listing: perp_listing(coin),
+            tid: 100_000 + i as u64,
+            oid: 200_000 + i as u64,
+            hash: Some(tx_hash(100_000 + i as u64)),
+            timestamp: ts(BASE_NOW_MS - day * 86_400_000 - ((i % 24) as i64) * 600_000),
+            side: if i % 2 == 0 {
                 TradeSide::Sell
-            };
-            let closed_pnl = match i % 4 {
-                0 => 0.0,
-                1 => 420.0 + (i % 15) as f64 * 18.0,
-                2 => -210.0 - (i % 9) as f64 * 12.0,
-                _ => 180.0,
-            };
-            HyperliquidUserFill {
-                address,
-                listing,
-                tid: tid_base + i as u64 + 1,
-                oid: tid_base + i as u64 + 10,
-                hash: Some(tx_hash(tid_base + i as u64 + 1)),
-                timestamp: t,
-                side,
-                quantity: dec(1.0 + (i % 5) as f64 * 0.25),
-                price: dec(1_000.0 + (i % 40) as f64 * 25.0),
-                start_position: dec(if i % 7 == 0 { -1.0 } else { 1.0 }),
-                closed_pnl: dec(closed_pnl),
-                fee: dec(2.2),
-                fee_token: SmolStr::new_static("USDC"),
-                crossed: i % 2 == 0,
-                liquidation: i % 47 == 0,
-                direction: Some(if i % 2 == 0 {
-                    HyperliquidFillDirection::OpenLong
-                } else {
-                    HyperliquidFillDirection::CloseLong
-                }),
-            }
-        })
-        .collect()
+            } else {
+                TradeSide::Buy
+            },
+            quantity: dec(0.4 + (i % 5) as f64 * 0.2),
+            price: dec(px_val),
+            start_position: dec(if i % 2 == 0 { 1.5 } else { -1.5 }),
+            closed_pnl: dec(closed),
+            fee: dec(4.5),
+            fee_token: SmolStr::new_static("USDC"),
+            builder_fee: None,
+            twap_id: None,
+            crossed: true,
+            liquidation: None,
+            direction: Some(if i % 2 == 0 {
+                HyperliquidFillDirection::CloseLong
+            } else {
+                HyperliquidFillDirection::CloseShort
+            }),
+        });
+    }
+    fills
 }
 
-fn make_fundings(address: EvmAddress, count: usize) -> Vec<HyperliquidFundingEvent> {
-    (0..count)
+fn make_funding_events(address: EvmAddress) -> Vec<HyperliquidFundingEvent> {
+    (0..120usize)
         .map(|i| HyperliquidFundingEvent {
             address,
-            listing: if i % 2 == 0 { btc_perp() } else { eth_perp() },
-            timestamp: ts(NOW_MS - (i as i64) * 3_600_000),
-            hash: Some(tx_hash(800_000 + i as u64)),
-            usdc: dec(if i % 3 == 0 { -15.0 } else { 28.5 }),
-            position_size: dec(1.5),
+            listing: perp_listing(COINS_20[i % 10]),
+            timestamp: ts(BASE_NOW_MS - (i as i64) * 3_600_000),
+            hash: Some(tx_hash(300_000 + i as u64)),
+            usdc: dec(if i % 2 == 0 { -22.5 } else { 18.0 }),
+            position_size: dec(1.2),
             funding_rate: dec(0.0001),
         })
         .collect()
 }
 
-fn setup_perf_hub(
-    perp_keys: &[ListingKey],
-    spot_keys: &[ListingKey],
-) -> (Arc<InMemoryMarketHub>, Vec<WalletEntry>) {
-    let hub = Arc::new(InMemoryMarketHub::new());
-    let (scopes, listings, _, _) = build_20_perp_20_spot_catalog();
-    hub.set_catalog(scopes, listings);
-    hub.set_venue_state(VenueId::Hyperliquid, VenueLoadState::Loaded);
+fn make_ledger_events(address: EvmAddress) -> Vec<HyperliquidLedgerEvent> {
+    vec![
+        HyperliquidLedgerEvent {
+            address,
+            hash: Some(tx_hash(400_001)),
+            kind: SmolStr::new_static("deposit"),
+            asset: Some(SmolStr::new_static("USDC")),
+            amount: Some(dec(100_000.0)),
+            value: Some(dec(100_000.0)),
+            transfer_direction: Some(HyperliquidTransferDirection::Incoming),
+            timestamp: ts(BASE_NOW_MS - 12 * 86_400_000),
+            detail: None,
+        },
+        HyperliquidLedgerEvent {
+            address,
+            hash: Some(tx_hash(400_002)),
+            kind: SmolStr::new_static("withdraw"),
+            asset: Some(SmolStr::new_static("USDC")),
+            amount: Some(dec(25_000.0)),
+            value: Some(dec(25_000.0)),
+            transfer_direction: Some(HyperliquidTransferDirection::Outgoing),
+            timestamp: ts(BASE_NOW_MS - 4 * 86_400_000),
+            detail: None,
+        },
+    ]
+}
 
-    let spot_pairs: Vec<HyperliquidSpotPair> = spot_keys
+fn build_50_wallet_hub() -> Arc<InMemoryMarketHub> {
+    let hub = Arc::new(InMemoryMarketHub::new());
+    hub.set_venue_state(VenueId::Hyperliquid, VenueLoadState::Loaded);
+    hub.set_catalog(
+        vec![
+            ScopeDescriptor {
+                route: core_perp_route(),
+                capabilities: CapabilitySet::ALL,
+                has_catalog: true,
+            },
+            ScopeDescriptor {
+                route: core_spot_route(),
+                capabilities: CapabilitySet::ALL,
+                has_catalog: true,
+            },
+        ],
+        Vec::new(),
+    );
+
+    let mut st = hub.state.write();
+    let snaps: Vec<PerpMarketSnapshot> = COINS_20
         .iter()
         .enumerate()
-        .map(|(i, _)| HyperliquidSpotPair {
-            base: if i == 0 {
-                SmolStr::new_static("HYPE")
-            } else {
-                format_smolstr!("SPOT{i:02}")
-            },
-            quote: SmolStr::new_static("USDC"),
+        .map(|(ci, &coin)| {
+            let px_val = match ci {
+                0 => 95_000.0,
+                1 => 3_200.0,
+                2 => 185.0,
+                3 => 24.5,
+                _ => 12.0 + (ci as f64) * 3.0,
+            };
+            PerpMarketSnapshot {
+                listing: perp_listing(coin),
+                timestamp: ts(BASE_NOW_MS),
+                open: dec(px_val),
+                high: Some(dec(px_val * 1.02)),
+                low: Some(dec(px_val * 0.98)),
+                last: dec(px_val),
+                volume: dec(10_000_000.0),
+                quote_volume: Some(dec(10_000_000.0 * px_val)),
+                mark_price: Some(dec(px_val)),
+                index_price: Some(dec(px_val)),
+                funding_rate: Some(dec(0.0001)),
+                funding_interval_hours: Some(1),
+                next_funding_time: Some(ts(BASE_NOW_MS + 1_800_000)),
+                open_interest: Some(dec(50_000.0)),
+                open_interest_notional: Some(dec(50_000.0 * px_val)),
+            }
         })
         .collect();
-    hub.state.write().hl_spot_pairs = spot_pairs;
+    st.all_perp_snapshots.insert(core_perp_route(), Ok(snaps));
 
-    let mut entries = Vec::with_capacity(10);
-    for w_idx in 0..10usize {
-        let a = addr((w_idx + 1) as u8);
-        let fill_count = if w_idx == 0 { 2_000 } else { 24 };
-        let fills = make_fills(a, fill_count, (w_idx as u64 + 1) * 100_000);
-        let fundings = make_fundings(a, if w_idx == 0 { 200 } else { 12 });
-
-        let positions: Vec<HyperliquidPerpetualPosition> = perp_keys
-            .iter()
-            .enumerate()
-            .map(|(p_idx, key)| HyperliquidPerpetualPosition {
-                listing: key.clone(),
+    for i in 1..=50u8 {
+        let a = addr(i);
+        let eq = 50_000.0 + (i as f64) * 4_200.0;
+        let perp_count = if i == 1 { 20 } else { 4 };
+        let mut positions = Vec::with_capacity(perp_count);
+        for p_i in 0..perp_count {
+            let coin = COINS_20[(i as usize + p_i) % COINS_20.len()];
+            let px_val = match coin {
+                "BTC" => 95_000.0,
+                "ETH" => 3_200.0,
+                "SOL" => 185.0,
+                "HYPE" => 24.5,
+                _ => 12.0 + ((i as usize + p_i) % 20) as f64 * 3.0,
+            };
+            let side = if (i as usize + p_i) % 2 == 0 {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            };
+            let size = (eq * 0.15 / px_val).max(0.05);
+            let entry = px_val * 0.98;
+            let upnl = match side {
+                PositionSide::Long => size * (px_val - entry),
+                PositionSide::Short => -size * (px_val - entry),
+            };
+            positions.push(HyperliquidPerpetualPosition {
+                listing: perp_listing(coin),
                 dex: None,
-                size: dec(1.0 + p_idx as f64 * 0.2),
-                side: if p_idx % 2 == 0 {
-                    PositionSide::Long
+                size: dec(size),
+                side,
+                entry_price: Some(dec(entry)),
+                mark_price: Some(dec(px_val)),
+                liquidation_price: Some(dec(if side == PositionSide::Long {
+                    px_val * 0.72
                 } else {
-                    PositionSide::Short
-                },
-                entry_price: Some(dec(1_000.0 + p_idx as f64 * 50.0)),
-                mark_price: Some(dec(1_020.0 + p_idx as f64 * 50.0)),
-                liquidation_price: Some(dec(700.0 + p_idx as f64 * 40.0)),
-                position_value: Some(dec(5_000.0 + p_idx as f64 * 300.0)),
-                unrealized_pnl: dec(120.0 * if p_idx % 3 == 0 { -1.0 } else { 1.0 }),
-                margin: Some(dec(1_000.0)),
-                funding_since_open: dec(12.0),
+                    px_val * 1.28
+                })),
+                position_value: Some(dec(size * px_val)),
+                unrealized_pnl: dec(upnl),
+                margin: Some(dec(size * px_val * 0.1)),
+                funding_all_time: Some(dec(15.0)),
+                funding_since_open: dec(-5.0),
+                funding_since_change: None,
                 leverage: Some(HyperliquidLeverage {
                     mode: HyperliquidMarginMode::Cross,
                     value: 10,
+                    raw_usd: None,
                 }),
                 return_on_equity: Some(dec(0.12)),
                 max_leverage: Some(50),
-            })
-            .collect();
-
-        let balances: Vec<HyperliquidSpotBalance> = spot_keys
-            .iter()
-            .enumerate()
-            .map(|(s_idx, _)| HyperliquidSpotBalance {
-                asset: if s_idx == 0 {
-                    SmolStr::new_static("HYPE")
-                } else {
-                    format_smolstr!("SPOT{s_idx:02}")
+            });
+        }
+        st.hl_perp_states.insert(
+            a,
+            Ok(HyperliquidPerpetualState {
+                collateral_token: SmolStr::new_static("USDC"),
+                margin_summary: HyperliquidMarginSummary {
+                    account_value: dec(eq),
+                    total_ntl_pos: dec(eq * 1.5),
+                    total_raw_usd: dec(eq),
+                    total_margin_used: dec(eq * 0.25),
                 },
-                total: dec(100.0 + s_idx as f64 * 10.0),
-                hold: dec(5.0),
-                entry_ntl: Some(dec(2_000.0 + s_idx as f64 * 50.0)),
-            })
-            .collect();
-
-        let perp_state = HyperliquidPerpetualState {
-            margin_summary: HyperliquidMarginSummary {
-                account_value: dec(150_000.0 + w_idx as f64 * 15_000.0),
-                total_ntl_pos: dec(110_000.0),
-                total_raw_usd: dec(140_000.0),
-                total_margin_used: dec(20_000.0),
-            },
-            cross_margin_summary: HyperliquidMarginSummary::default(),
-            cross_maintenance_margin_used: dec(6_000.0),
-            withdrawable: dec(95_000.0),
-            positions,
-            dex_states: vec![HyperliquidDexClearinghouseState::default()],
-        };
-
-        let mut st = hub.state.write();
-        st.hl_perp_states.insert(a, Ok(perp_state));
-        st.hl_spot_states
-            .insert(a, Ok(HyperliquidSpotState { balances }));
+                withdrawable: dec(eq * 0.75),
+                positions,
+                ..HyperliquidPerpetualState::default()
+            }),
+        );
+        let mut spots = Vec::with_capacity(if i == 1 { 20 } else { 3 });
+        spots.push(HyperliquidSpotBalance {
+            asset: SmolStr::new_static("USDC"),
+            token_index: Some(0),
+            total: dec(15_000.0 + (i as f64) * 200.0),
+            hold: Decimal::ZERO,
+            entry_ntl: None,
+        });
+        let spot_n = if i == 1 { 19 } else { 2 };
+        for s_i in 0..spot_n {
+            let sym = COINS_20[(s_i + 1) % COINS_20.len()];
+            spots.push(HyperliquidSpotBalance {
+                asset: SmolStr::new_static(sym),
+                token_index: Some((s_i + 10) as u32),
+                total: dec(12.0 + s_i as f64),
+                hold: Decimal::ZERO,
+                entry_ntl: Some(dec(100.0 + s_i as f64 * 25.0)),
+            });
+        }
+        st.hl_spot_states.insert(
+            a,
+            Ok(HyperliquidSpotState {
+                balances: spots,
+                portfolio_margin_enabled: i == 2,
+                portfolio_margin_ratio: if i == 2 { Some(dec(0.30)) } else { None },
+                available_after_maintenance: Vec::new(),
+            }),
+        );
+        st.hl_user_abstractions.insert(
+            a,
+            Ok(if i == 2 {
+                HyperliquidUserAbstraction::UnifiedAccount
+            } else {
+                HyperliquidUserAbstraction::Default
+            }),
+        );
+        if i == 2 {
+            st.hl_borrow_lend_states.insert(
+                a,
+                Ok(HyperliquidBorrowLendUserState {
+                    tokens: vec![HyperliquidBorrowLendTokenState {
+                        token_index: 0,
+                        asset: SmolStr::new_static("USDC"),
+                        supply: HyperliquidBorrowLendAmount {
+                            basis: dec(50_000.0),
+                            value: dec(50_000.0),
+                        },
+                        borrow: HyperliquidBorrowLendAmount {
+                            basis: dec(10_000.0),
+                            value: dec(10_000.0),
+                        },
+                    }],
+                    health: HyperliquidBorrowLendHealth::Healthy,
+                    health_factor: Some(dec(3.0)),
+                }),
+            );
+        }
         st.hl_vault_equities.insert(
             a,
             Ok(vec![HyperliquidVaultEquity {
                 vault_address: addr(99),
-                equity: dec(25_000.0),
+                equity: dec(8_000.0),
                 locked_until: None,
             }]),
         );
-        st.hl_portfolios.insert(
-            a,
-            Ok(make_portfolio(180_000.0 + w_idx as f64 * 10_000.0, 500)),
-        );
-        st.hl_user_fills.insert(a, Ok(fills));
-        st.hl_user_ledger.insert(
-            a,
-            Ok(vec![HyperliquidLedgerEvent {
-                address: a,
-                hash: Some(tx_hash(900_000 + w_idx as u64)),
-                kind: SmolStr::new_static("deposit"),
-                asset: Some(SmolStr::new_static("USDC")),
-                amount: Some(dec(50_000.0)),
-                value: Some(dec(50_000.0)),
-                transfer_direction: Some(HyperliquidTransferDirection::Incoming),
-                timestamp: ts(NOW_MS - 7_200_000),
-            }]),
-        );
-        st.hl_open_orders.insert(
-            a,
-            Ok(vec![HyperliquidOpenOrder {
-                listing: btc_perp(),
-                dex: None,
-                order_id: 1001,
-                side: TradeSide::Buy,
-                quantity: dec(0.5),
-                orig_quantity: Some(dec(0.5)),
-                price: dec(61_000.0),
-                kind: HyperliquidOrderKind::Limit,
-                reduce_only: false,
-                is_trigger: false,
-                is_position_tpsl: false,
-                timestamp: ts(NOW_MS - 60_000),
-            }]),
-        );
-        st.hl_historical_orders
-            .insert(a, Ok(Vec::<HyperliquidHistoricalOrder>::new()));
-        st.hl_fundings.insert(a, Ok(fundings));
-        st.hl_twap_fills
-            .insert(a, Ok(Vec::<HyperliquidTwapSliceFill>::new()));
-
-        entries.push(WalletEntry {
-            address: a,
-            alias: format_smolstr!("Whale {}", w_idx + 1),
-            note: SmolStr::new_static(""),
-            tags: vec![SmolStr::new_static("whale")],
-            color_index: (w_idx % 9) as u8,
-            alerts_enabled: true,
-        });
+        st.hl_user_roles.insert(a, Ok(HyperliquidUserRole::User));
+        if i == 1 {
+            st.hl_portfolios.insert(a, Ok(make_portfolio_500(eq)));
+            st.hl_user_fills.insert(
+                a,
+                Ok(HyperliquidPage {
+                    items: make_2k_fills(a),
+                    truncated: false,
+                }),
+            );
+            st.hl_fundings.insert(
+                a,
+                Ok(HyperliquidPage {
+                    items: make_funding_events(a),
+                    truncated: false,
+                }),
+            );
+            st.hl_user_ledger.insert(
+                a,
+                Ok(HyperliquidPage {
+                    items: make_ledger_events(a),
+                    truncated: false,
+                }),
+            );
+        }
     }
-
-    (hub, entries)
+    drop(st);
+    hub
 }
 
-fn make_perf_harness(
-    hub: Arc<InMemoryMarketHub>,
-    clock: Arc<ManualWalletClock>,
+fn fast_tick_batch(step: u64) -> Arc<[HyperliquidAssetContext]> {
+    let delta = if step.is_multiple_of(2) { 1.005 } else { 0.995 };
+    Arc::from([
+        HyperliquidAssetContext {
+            listing: perp_listing("BTC"),
+            mark_price: Some(dec(95_000.0 * delta)),
+            mid_price: Some(dec(95_000.0 * delta)),
+        },
+        HyperliquidAssetContext {
+            listing: perp_listing("ETH"),
+            mark_price: Some(dec(3_200.0 * delta)),
+            mid_price: Some(dec(3_200.0 * delta)),
+        },
+        HyperliquidAssetContext {
+            listing: spot_listing("HYPE"),
+            mark_price: Some(dec(24.5 * delta)),
+            mid_price: Some(dec(24.5 * delta)),
+        },
+    ])
+}
+
+fn hl_widget<'a>(h: &'a WidgetHarness, pane: &PaneId) -> &'a HyperliquidWalletWidget {
+    h.manager
+        .stage()
+        .pane_widget_ref::<HyperliquidWalletWidget>(pane)
+        .expect("HyperliquidWalletWidget")
+}
+
+fn mount_bench_harness(
     config: HyperliquidWalletConfig,
-    size: (f32, f32),
-) -> WidgetHarness {
+    book: Arc<HyperliquidAddressBookStore>,
+    hub: Arc<InMemoryMarketHub>,
+) -> (WidgetHarness, Arc<HyperliquidWalletCoordinator>) {
     let mut registry = WidgetRegistry::new();
     registry
         .register_widget::<HyperliquidWalletWidget>()
-        .expect("register hyperliquid_wallet");
-    let pane_id = PaneId::generate();
+        .expect("register widget");
     let pane = PaneSpec {
-        id: pane_id,
+        id: PaneId::generate(),
         content: PaneContentSpec::Widget {
-            widget_id: SmolStr::new(HyperliquidWalletWidget::DESCRIPTOR.id.as_str()),
-            config: Some(VersionedWidgetConfig::encode(&config).expect("encode")),
+            widget_id: SmolStr::new(WIDGET_ID.as_str()),
+            config: Some(VersionedWidgetConfig::encode(&config).expect("encode cfg")),
         },
         follow_group: None,
     };
@@ -473,584 +575,753 @@ fn make_perf_harness(
         active: Some(ws_id.clone()),
         entries: vec![WorkspaceEntry {
             id: ws_id,
-            name: SmolStr::new_static("PerfHyperliquidWallet"),
+            name: SmolStr::new_static("Bench"),
             layout: WorkspaceLayout::Pane { pane },
         }],
         widget_defaults: Default::default(),
     };
-    let initial_cues = HYPERLIQUID_WALLET_SOUND_CUES
-        .iter()
-        .map(|desc| {
-            (
-                desc.cue_id,
-                CueRoute {
-                    preset_idx: preset_index(desc.default_preset).expect("valid audio preset"),
-                    priority: desc.priority,
-                },
-            )
-        })
-        .collect();
-    let audio = Arc::new(
-        AudioHub::new(
-            Arc::new(NullAudioBackend),
-            initial_cues,
-            AudioPolicyConfig::default(),
-        )
-        .expect("audio hub"),
-    );
+    let coord_cell: Arc<parking_lot::Mutex<Option<Arc<HyperliquidWalletCoordinator>>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let coord_cb = Arc::clone(&coord_cell);
+    let hub_cb = Arc::clone(&hub);
+    let book_cb = Arc::clone(&book);
 
-    let hub_clone = Arc::clone(&hub);
-    WidgetHarness::for_workspace(
+    let mut h = WidgetHarness::for_workspace(
         i18n_locales::catalog::embedded(),
         registry,
         doc,
-        LogicalSize::new(px(size.0), px(size.1)),
+        LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::Auto,
-        move |_, services, host| {
-            host.venue_states.sync_from_directory(hub_clone.as_ref());
-            host.catalog.bump();
-            services.insert::<dyn CatalogReader>(Arc::clone(&hub_clone) as Arc<dyn CatalogReader>);
+        move |rt, services, host| {
+            host.venue_states.sync_from_directory(hub_cb.as_ref());
+            let sources = CoordinatorSources {
+                wallet_source: Some(Arc::clone(&hub_cb) as Arc<dyn HyperliquidWalletSource>),
+                market_source: Some(Arc::clone(&hub_cb) as Arc<dyn MarketDataSource>),
+                catalog: Some(Arc::clone(&hub_cb) as Arc<dyn CatalogReader>),
+                venue_directory: Some(Arc::clone(&hub_cb) as Arc<dyn VenueDirectory>),
+            };
             services.insert::<dyn HyperliquidWalletSource>(
-                Arc::clone(&hub_clone) as Arc<dyn HyperliquidWalletSource>
+                Arc::clone(&hub_cb) as Arc<dyn HyperliquidWalletSource>
             );
-            services.insert::<dyn WalletClock>(Arc::clone(&clock) as Arc<dyn WalletClock>);
-            services.insert(audio);
+            services
+                .insert::<dyn MarketDataSource>(Arc::clone(&hub_cb) as Arc<dyn MarketDataSource>);
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub_cb) as Arc<dyn CatalogReader>);
+            services.insert::<dyn VenueDirectory>(Arc::clone(&hub_cb) as Arc<dyn VenueDirectory>);
+            services.insert::<HyperliquidAddressBookStore>(Arc::clone(&book_cb));
+            let clock: Arc<dyn WalletClock> = Arc::new(ManualWalletClock::new(BASE_NOW_MS));
+            services.insert::<dyn WalletClock>(Arc::clone(&clock));
+            let coord = HyperliquidWalletCoordinator::new(
+                CoordinatorConfig::deterministic_test(),
+                rt.clone(),
+                book_cb,
+                sources,
+                Some(clock),
+            );
+            *coord_cb.lock() = Some(Arc::clone(&coord));
+            services.insert::<HyperliquidWalletCoordinator>(coord);
         },
-    )
-}
+    );
+    let coord = coord_cell.lock().clone().expect("coordinator");
 
-fn widget_ref(h: &WidgetHarness) -> &HyperliquidWalletWidget {
-    h.manager
-        .stage()
-        .pane_widget_ref::<HyperliquidWalletWidget>(&h.primary_pane)
-        .expect("hyperliquid_wallet")
-}
-
-fn is_descendant(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
-    loop {
-        if node == ancestor {
-            return true;
-        }
-        let Some(p) = window.parent(node) else {
-            return false;
-        };
-        node = p;
-    }
-}
-
-fn find_chart_box_by_title(h: &WidgetHarness, title_needle: &str) -> NodeId {
-    let nodes: Vec<DomDumpNode> = h.dom_nodes();
-    let title = nodes
+    let addrs: Vec<EvmAddress> = book
+        .snapshot()
+        .document
+        .wallets
         .iter()
-        .find(|n| n.visible && n.text.as_deref().is_some_and(|t| t.contains(title_needle)))
-        .expect("title");
-    let mut cur = title.id;
-    for _ in 0..4 {
-        if let Some(p) = h.window().parent(cur) {
-            if let Some(chart_node) = nodes
-                .iter()
-                .find(|n| n.visible && n.kind == "Chart" && is_descendant(h.window(), n.id, p))
-            {
-                return h.window().parent(chart_node.id).expect("chart box");
-            }
-            cur = p;
+        .map(|w| w.address)
+        .collect();
+    let coord_init = Arc::clone(&coord);
+    h.runtime.block_on(async move {
+        coord_init.fetch_perp_snapshots_once().await;
+        for &a in &addrs {
+            coord_init.fetch_wallet_tier1(a).await;
         }
-    }
-    panic!("chart box for {title_needle}");
+        coord_init.fetch_wallet_tier2(addr(1)).await;
+        coord_init
+            .ensure_history_window(
+                addr(1),
+                widget_hyperliquid_wallet::config::HistoryWindow::D30,
+            )
+            .await;
+    });
+    coord.inject_fast_contexts(fast_tick_batch(0));
+    h.pump_frames(6, 16.6);
+    h.pump_until_idle(60);
+    (h, coord)
 }
 
-fn main() {
+fn run_suite() {
     PerfSuite::spin_warmup_cpu();
 
-    let (scopes, listings, perp_keys, spot_keys) = build_20_perp_20_spot_catalog();
-    let (hub, entries) = setup_perf_hub(&perp_keys, &spot_keys);
-    let clock = Arc::new(ManualWalletClock::new(NOW_MS));
-    let config = HyperliquidWalletConfig {
-        wallets: entries.clone(),
-        alerts: AlertConfig {
-            enabled: true,
-            min_notional_usd: 1_000,
-            ..AlertConfig::default()
-        },
-        ..HyperliquidWalletConfig::default()
-    };
+    let book = build_50_wallet_book();
+    let hub = build_50_wallet_hub();
+    let doc = book.snapshot().document.clone();
+    let theme = Theme::dark();
 
-    let mut harness = make_perf_harness(
+    let mut engine = WalletEngine::new();
+    engine.sync_address_book(&doc);
+    let hub_st = hub.state.read();
+    if let Some(Ok(snaps)) = hub_st.all_perp_snapshots.get(&core_perp_route()) {
+        engine.set_funding_snapshots(snaps);
+    }
+    for w in &doc.wallets {
+        let mut ws = WalletAccountState::new(w.address);
+        if let Some(Ok(p)) = hub_st.hl_perp_states.get(&w.address) {
+            ws.perp_state = Some(p.clone());
+        }
+        if let Some(Ok(s)) = hub_st.hl_spot_states.get(&w.address) {
+            ws.spot_state = Some(s.clone());
+        }
+        if let Some(Ok(v)) = hub_st.hl_vault_equities.get(&w.address) {
+            ws.vault_equities = v.clone();
+        }
+        if let Some(Ok(ab)) = hub_st.hl_user_abstractions.get(&w.address) {
+            ws.abstraction = *ab;
+        }
+        if let Some(Ok(bl)) = hub_st.hl_borrow_lend_states.get(&w.address) {
+            ws.borrow_lend = Some(bl.clone());
+        }
+        if let Some(Ok(port)) = hub_st.hl_portfolios.get(&w.address) {
+            ws.portfolio = Some(port.clone());
+        }
+        if let Some(Ok(f)) = hub_st.hl_user_fills.get(&w.address) {
+            ws.fills = f.items.clone();
+        }
+        if let Some(Ok(fu)) = hub_st.hl_fundings.get(&w.address) {
+            ws.funding = fu.items.clone();
+        }
+        if let Some(Ok(le)) = hub_st.hl_user_ledger.get(&w.address) {
+            ws.ledger = le.items.clone();
+        }
+        engine.upsert_wallet_state(ws);
+    }
+    drop(hub_st);
+
+    let (mut ov_h, ov_coord) = mount_bench_harness(
+        HyperliquidWalletConfig::default(),
+        Arc::clone(&book),
         Arc::clone(&hub),
-        Arc::clone(&clock),
-        config.clone(),
-        (1280.0, 800.0),
     );
-    let target_addrs: Vec<_> = entries.iter().map(|e| e.address).collect();
-    harness.pump_until(Duration::from_secs(4), |h| {
-        let w = widget_ref(h);
-        target_addrs.iter().all(|a| {
-            w.engine()
-                .wallets
-                .get(a)
-                .is_some_and(|st| st.initial_loaded)
-        })
-    });
-    harness.pump_until_idle(60);
-
-    let backend_name = harness.window().last_render_stats().backend_name;
+    let _ = ov_h.readback();
+    let _ = ov_h.pump_frame(16.6);
+    let backend_name = ov_h.window().last_render_stats().backend_name;
     let mut suite = PerfSuite::new(backend_name);
 
-    {
-        let snap = CatalogSnapshot::new(1, scopes, listings);
-        let precision =
-            DisplayPrecision::from_snapshot(&snap, &[core_spot_route(), core_perp_route()])
-                .expect("precision");
-        let spot_pairs = hub.state.read().hl_spot_pairs.clone();
-
-        let mut engine = WalletEngine::new();
-        engine.set_precision(precision);
-        engine.apply_spot_pairs(&spot_pairs);
-        engine.sync_config(&config);
-        {
-            let st = hub.state.read();
-            for entry in &entries {
-                let ws = engine.wallets.get_mut(&entry.address).expect("wallet");
-                ws.set_clearinghouse(st.hl_perp_states[&entry.address].as_ref().unwrap().clone());
-                ws.set_spot(st.hl_spot_states[&entry.address].as_ref().unwrap().clone());
-                ws.set_vaults(
-                    st.hl_vault_equities[&entry.address]
-                        .as_ref()
-                        .unwrap()
-                        .clone(),
-                );
-                ws.set_portfolio(st.hl_portfolios[&entry.address].as_ref().unwrap().clone());
-            }
-        }
-
-        let make_ctx_batch = |offset: f64| -> Arc<[HyperliquidAssetContext]> {
-            let mut list = Vec::with_capacity(40);
-            for (i, k) in perp_keys.iter().enumerate() {
-                list.push(HyperliquidAssetContext {
-                    listing: k.clone(),
-                    mark_price: Some(dec(1_025.0 + i as f64 * 50.0 + offset)),
-                    mid_price: None,
-                });
-            }
-            for (i, k) in spot_keys.iter().enumerate() {
-                list.push(HyperliquidAssetContext {
-                    listing: k.clone(),
-                    mark_price: Some(dec(24.0 + i as f64 * 2.0 + offset * 0.1)),
-                    mid_price: None,
-                });
-            }
-            Arc::from(list)
-        };
-        let ctx_a = make_ctx_batch(1.0);
-        let ctx_b = make_ctx_batch(2.5);
-        let mut tick_flip = false;
-        suite.measure_batched_us(
-            "hl_fast_price_tick_10_wallets_engine_us",
-            3,
-            21,
-            150.0,
-            || {
-                tick_flip = !tick_flip;
-                let src = if tick_flip { &ctx_a } else { &ctx_b };
-                let _ = engine.apply_fast_contexts(black_box(src));
-                let sum = engine.aggregate_summary(&config);
-                black_box(sum.total_equity);
-            },
-        );
-
-        let port_500 = make_portfolio(180_000.0, 500);
-        let fills_2k = make_fills(entries[0].address, 2_000, 50_000);
-        let fundings_200 = make_fundings(entries[0].address, 200);
-        suite.measure_batched_us("hl_portfolio_analytics_2k_fills_us", 3, 15, 450.0, || {
-            let pa = compute_portfolio_analytics(
-                black_box(&port_500),
-                PortfolioRange::Week,
-                PortfolioScope::Total,
-            );
-            let alpha =
-                compute_trader_alpha(black_box(&fills_2k), black_box(&fundings_200), None, None);
-            let coins = compute_coin_pnl_attribution(
-                black_box(&fills_2k),
-                black_box(&fundings_200),
-                None,
-                None,
-            );
-            let tl =
-                build_execution_timeline(black_box(&fills_2k), TimelineWindow::H24, NOW_MS, 24);
-            black_box((pa.period_pnl, alpha.net_pnl, coins.len(), tl.buckets.len()));
-        });
-
-        let pa =
-            compute_portfolio_analytics(&port_500, PortfolioRange::Week, PortfolioScope::Total);
-        let alpha = compute_trader_alpha(&fills_2k, &fundings_200, None, None);
-        let coins = compute_coin_pnl_attribution(&fills_2k, &fundings_200, None, None);
-        let tl = build_execution_timeline(&fills_2k, TimelineWindow::H24, NOW_MS, 24);
-        let w0 = engine.wallets.get(&entries[0].address).expect("w0");
-        let exp = compute_exposure_breakdown(&w0.perp, &w0.spot, &w0.vaults, &engine.price_book);
-
-        let theme = Theme::dark();
-        let mut reactive = ReactiveRuntime::new();
-        let lang = LanguageState::new(
-            &mut reactive,
-            Translate::new(i18n_locales::catalog::embedded(), Locale::En),
-        );
-        let mut scratch = SceneScratch::default();
-
-        suite.measure_batched_us("hl_analytics_6_charts_build_us", 3, 15, 500.0, || {
-            let s1 = build_equity_pnl_base(
-                black_box(&pa),
-                EquityChartMode::Equity,
-                840.0,
-                160.0,
-                UtcOffset::UTC,
-                false,
-                &theme,
-                &lang,
-                &mut scratch,
-            );
-            let s2 = build_drawdown_base(
-                black_box(&pa),
-                840.0,
-                90.0,
-                UtcOffset::UTC,
-                &theme,
-                &lang,
-                &mut scratch,
-            );
-            let tm = build_exposure_treemap_items(
-                black_box(&w0.perp),
-                black_box(&w0.spot),
-                black_box(&exp),
-                false,
-            );
-            let s4 = build_daily_pnl_base(
-                black_box(&alpha.daily_bars),
-                400.0,
-                120.0,
-                UtcOffset::UTC,
-                false,
-                &theme,
-                &lang,
-                &mut scratch,
-            );
-            let s5 = build_coin_pnl_base(black_box(&coins), 400.0, 140.0, &theme, &mut scratch);
-            let s6 = build_timeline_base(
-                black_box(&tl),
-                TimelineMetric::Notional,
-                420.0,
-                140.0,
-                UtcOffset::UTC,
-                false,
-                &theme,
-                &mut scratch,
-            );
-            black_box((
-                s1.point_count,
-                s2.point_count,
-                tm.len(),
-                s4.point_count,
-                s5.slots.len(),
-                s6.buckets.len(),
-            ));
-        });
-
-        let mut proj_wallet = WalletAccountState::new(entries[0].address);
-        proj_wallet.ingest_fills(fills_2k);
-        let mut projection = TableViewProjection::default();
-        let q_a = TableQuery {
-            kind: TableKind::Fills,
-            sort_col: TableSortColumn::Value,
-            sort_dir: SortDirection::Desc,
-            search_coin: SmolStr::new_static(""),
-            dex_filter: None,
-            hide_spot_dust: false,
-            time_bucket_filter: None,
-        };
-        let q_b = TableQuery {
-            kind: TableKind::Fills,
-            sort_col: TableSortColumn::Pnl,
-            sort_dir: SortDirection::Asc,
-            search_coin: SmolStr::new_static("BTC"),
-            dex_filter: None,
-            hide_spot_dust: false,
-            time_bucket_filter: None,
-        };
-        let mut q_flip = false;
-        suite.measure_batched_us("hl_table_2k_sort_filter_us", 3, 21, 250.0, || {
-            q_flip = !q_flip;
-            let q = if q_flip { &q_a } else { &q_b };
-            let rows =
-                projection.project_wallet(&mut proj_wallet, &engine.price_book, black_box(q));
-            black_box(rows.len());
-        });
-    }
-
-    let ctx_fast_a: Arc<[HyperliquidAssetContext]> = Arc::from(
-        perp_keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| HyperliquidAssetContext {
-                listing: k.clone(),
-                mark_price: Some(dec(1_030.0 + i as f64 * 50.0)),
-                mid_price: None,
-            })
-            .collect::<Vec<_>>(),
-    );
-    let ctx_fast_b: Arc<[HyperliquidAssetContext]> = Arc::from(
-        perp_keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| HyperliquidAssetContext {
-                listing: k.clone(),
-                mark_price: Some(dec(1_045.0 + i as f64 * 50.0)),
-                mid_price: None,
-            })
-            .collect::<Vec<_>>(),
-    );
-    let mut fast_flip = false;
-    suite.measure_probe_us("hl_fast_price_tick_10_wallets_frame_us", 650.0, || {
-        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
-        let mut samples = Vec::with_capacity(iters);
-        for round in 0..(2 + iters) {
-            fast_flip = !fast_flip;
-            let payload = HyperliquidWalletUpdate::FastAssetContexts {
-                contexts: if fast_flip {
-                    Arc::clone(&ctx_fast_a)
-                } else {
-                    Arc::clone(&ctx_fast_b)
-                },
+    let ctx_a = fast_tick_batch(1);
+    let ctx_b = fast_tick_batch(2);
+    let mut tick_idx = 0u64;
+    suite.measure_batched_us(
+        "hl_fast_price_tick_50_wallets_engine_us",
+        20,
+        25,
+        150.0,
+        || {
+            tick_idx += 1;
+            let batch = if tick_idx.is_multiple_of(2) {
+                &ctx_a
+            } else {
+                &ctx_b
             };
-            {
-                let st = hub.state.read();
-                for prod in &st.hl_fast_ctx_producers {
-                    let _ = prod.try_push(payload.clone());
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-            let t0 = Instant::now();
-            let out = harness.pump_frame(16.6);
-            let elapsed = t0.elapsed();
-            black_box(out.did_paint);
-            if round >= 2 {
-                samples.push(elapsed.as_secs_f64() * 1_000_000.0);
-            }
-            harness.pump_until_idle(120);
-        }
-        samples.sort_by(f64::total_cmp);
-        samples[samples.len() / 2]
-    });
-    harness.pump_until_idle(120);
+            let delta = engine.on_fast_asset_ctxs(batch, tick_idx as f64 * 0.016, true);
+            let agg = engine.all_wallets_aggregate();
+            black_box((delta.changed_coins, agg.total_equity));
+        },
+    );
 
-    let priv_btn = find_node_by_a11y(
-        harness.window(),
-        accesskit::Role::Button,
-        "Hide balances (Privacy mode)",
-    )
-    .expect("privacy button");
-    let priv_x = priv_btn.x + priv_btn.width * 0.5;
-    let priv_y = priv_btn.y + priv_btn.height * 0.5;
-    suite.measure_us("hl_privacy_toggle_frame_us", 2, 13, 450.0, || {
-        harness.headless.click(harness.win, priv_x, priv_y);
-        let out = harness.pump_frame(16.6);
-        black_box(out.did_paint);
+    let w1_state = engine.state(addr(1)).expect("w1 state").clone();
+    let price_fn = |k: &str| engine.mark_price(k);
+    suite.measure_batched_us("hl_portfolio_analytics_2k_fills_us", 10, 21, 450.0, || {
+        let pa = compute_portfolio_analytics(
+            &w1_state.fills,
+            &w1_state.funding,
+            &w1_state.ledger,
+            w1_state.portfolio.as_ref(),
+            AnalyticsRange::Month,
+            AnalyticsScopeMode::TotalAccount,
+            BASE_NOW_MS,
+            &price_fn,
+            false,
+            false,
+        );
+        let carry = w1_state.metrics.carry_24h_usd;
+        black_box((
+            pa.scorecard.net_pnl,
+            pa.coin_attribution.len(),
+            pa.daily_pnl.len(),
+            carry,
+        ));
     });
-    if widget_ref(&harness).config_ref().privacy_mode {
-        harness.click(priv_x, priv_y);
-        harness.pump_until_idle(20);
+
+    let pa_fixture = compute_portfolio_analytics(
+        &w1_state.fills,
+        &w1_state.funding,
+        &w1_state.ledger,
+        w1_state.portfolio.as_ref(),
+        AnalyticsRange::Month,
+        AnalyticsScopeMode::TotalAccount,
+        BASE_NOW_MS,
+        &price_fn,
+        false,
+        false,
+    );
+    let exp_fixture = compute_exposure_risk([&w1_state], &price_fn);
+    let mut scene_scratch = SceneScratch::default();
+    suite.measure_batched_us("hl_analytics_4_charts_build_us", 10, 21, 400.0, || {
+        let c1 = build_equity_pnl_chart(
+            &pa_fixture.equity_series,
+            480.0,
+            176.0,
+            &theme.palette,
+            false,
+            false,
+            UtcOffset::UTC,
+            &mut scene_scratch,
+        );
+        let c1_dd = build_drawdown_chart(
+            &pa_fixture.underwater_series,
+            480.0,
+            84.0,
+            &theme.palette,
+            UtcOffset::UTC,
+            &mut scene_scratch,
+        );
+        let c2 = build_exposure_chart_data(&exp_fixture, false);
+        let c3 = build_daily_net_pnl_chart(
+            &pa_fixture.daily_pnl,
+            480.0,
+            164.0,
+            &theme.palette,
+            false,
+            UtcOffset::UTC,
+            &mut scene_scratch,
+        );
+        let (c4, boxes) = build_coin_net_pnl_chart(
+            &pa_fixture.coin_attribution,
+            12,
+            480.0,
+            164.0,
+            &theme.palette,
+            false,
+            &mut scene_scratch,
+        );
+        black_box((
+            c1.axes.y_ticks.len(),
+            c1_dd.axes.y_ticks.len(),
+            c2.treemap_items.len(),
+            c3.axes.y_ticks.len(),
+            c4.axes.y_ticks.len(),
+            boxes.len(),
+        ));
+    });
+
+    let fill_rows = engine.collect_fill_rows(
+        &ActiveScope::Wallet {
+            address: addr(1),
+            sub_account: None,
+            merge_sub_accounts: false,
+        },
+        &doc,
+    );
+    assert_eq!(fill_rows.len(), 2_000);
+    let mut proj_scratch = ProjectionScratch::new();
+    suite.measure_batched_us("hl_table_2k_sort_filter_us", 10, 21, 250.0, || {
+        let needle = proj_scratch.prepare_needle("bt").to_vec();
+        let projected = proj_scratch.project_indices(
+            &fill_rows,
+            |r| ascii_contains_ignore_case(r.coin.as_str(), &needle),
+            |r| r.key,
+            |r| SortKey::F64(r.notional_usd),
+            SortDirection::Desc,
+        );
+        black_box(projected.len());
+    });
+
+    let b0_id = doc.bundles[0].id.clone();
+    let b0_scope = ActiveScope::Bundle { bundle_id: b0_id };
+    suite.measure_batched_us("hl_bundle_rollup_50_wallets_us", 20, 25, 120.0, || {
+        let bundle_summary = engine.compute_scope_aggregate(&b0_scope, &doc);
+        let all_summary = engine.compute_scope_aggregate(&ActiveScope::AllWallets, &doc);
+        black_box((bundle_summary.total_equity, all_summary.total_equity));
+    });
+
+    let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+    let csv_headers = [
+        tr.text("widget.hyperliquid_wallet.activity.time"),
+        tr.text("widget.hyperliquid_wallet.activity.coin"),
+        tr.text("widget.hyperliquid_wallet.activity.price"),
+        tr.text("widget.hyperliquid_wallet.activity.size"),
+        tr.text("widget.hyperliquid_wallet.activity.notional"),
+        tr.text("widget.hyperliquid_wallet.activity.closed_pnl"),
+    ];
+    let hdr_refs: Vec<&str> = csv_headers.iter().map(SmolStr::as_str).collect();
+    let csv_rows: Vec<Vec<SmolStr>> = fill_rows
+        .iter()
+        .map(|r| {
+            vec![
+                format_smolstr!("{}", r.timestamp.as_i64()),
+                r.coin.clone(),
+                format_smolstr!("{:.2}", r.price),
+                format_smolstr!("{:.4}", r.size),
+                format_smolstr!("{:.2}", r.notional_usd),
+                format_smolstr!("{:.2}", r.closed_pnl_usd),
+            ]
+        })
+        .collect();
+    suite.measure_batched_us("hl_csv_export_2k_rows_us", 8, 17, 350.0, || {
+        let csv = export_csv(&hdr_refs, &csv_rows);
+        black_box(csv.len());
+    });
+
+    let mut f_tick = 10u64;
+    let ov_pane = ov_h.primary_pane.clone();
+    suite.measure_probe_us(
+        "hl_fast_price_tick_50_wallets_frame_us",
+        750.0,
+        || {
+            sample_probe_median(
+                4,
+                21,
+                &mut ov_h,
+                |h| {
+                    f_tick += 1;
+                    ov_coord.inject_fast_contexts(fast_tick_batch(f_tick));
+                    let _ = h.host.dispatcher.run_pending();
+                },
+                |h| {
+                    let out = h.pump_frame(16.6);
+                    assert!(
+                        out.did_paint && !out.did_layout,
+                        "hl_fast_price_tick_50_wallets_frame_us expected did_paint && !did_layout, got {out:?}"
+                    );
+                },
+            )
+        },
+    );
+    ov_h.pump_until_idle(30);
+
+    let mut dual_toggle = 0usize;
+    let cards_pt = {
+        let n = dump_dom_nodes(ov_h.window())
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::RadioButton)
+                    && n.a11y_label.as_deref() == Some("Card grid")
+            })
+            .expect("Card grid toggle");
+        (n.x + n.width * 0.5, n.y + n.height * 0.5)
+    };
+    let table_pt = {
+        let n = dump_dom_nodes(ov_h.window())
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::RadioButton)
+                    && n.a11y_label.as_deref() == Some("Comparison table")
+            })
+            .expect("Comparison table toggle");
+        (n.x + n.width * 0.5, n.y + n.height * 0.5)
+    };
+    suite.measure_us(
+        "hl_overview_50_wallets_dual_view_switch_frame_us",
+        4,
+        21,
+        1_800.0,
+        || {
+            dual_toggle += 1;
+            let (x, y) = if dual_toggle.is_multiple_of(2) {
+                table_pt
+            } else {
+                cards_pt
+            };
+            ov_h.headless.click(ov_h.win, x, y);
+            let out = ov_h.pump_frame(16.6);
+            assert!(
+                out.did_paint,
+                "hl_overview_50_wallets_dual_view_switch_frame_us expected did_paint, got {out:?}"
+            );
+        },
+    );
+    ov_h.headless.click(ov_h.win, table_pt.0, table_pt.1);
+    ov_h.pump_until_idle(30);
+
+    let ov_rect = ov_h.rect_of(hl_widget(&ov_h, &ov_pane).shell().overview_host());
+    let ov_sx = ov_rect.origin.x.0 + ov_rect.size.width.0 * 0.5;
+    let ov_sy = ov_rect.origin.y.0 + ov_rect.size.height.0 * 0.5;
+    let mut ov_dir = 0usize;
+    suite.measure_us(
+        "hl_overview_50_wallets_scroll_frame_us",
+        4,
+        21,
+        500.0,
+        || {
+            ov_dir += 1;
+            let before = hl_widget(&ov_h, &ov_pane).overview().scroll_y();
+            let dy = if ov_dir.is_multiple_of(2) { -96.0 } else { 96.0 };
+            ov_h.headless.inject_input(
+                ov_h.win,
+                InputKind::Scroll {
+                    position: LogicalPoint::new(px(ov_sx), px(ov_sy)),
+                    delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
+                    phase: ScrollPhase::Update,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = ov_h.pump_frame(16.6);
+            let after = hl_widget(&ov_h, &ov_pane).overview().scroll_y();
+            assert!(
+                out.did_paint && !out.did_layout && (after - before).abs() > 1.0,
+                "hl_overview_50_wallets_scroll_frame_us expected paint without layout + scroll delta ({before} -> {after}), got {out:?}"
+            );
+        },
+    );
+    ov_h.pump_until_idle(70);
+
+    let collapse_pt = {
+        let n = dump_dom_nodes(ov_h.window())
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label.as_deref() == Some("Collapse sidebar")
+            })
+            .expect("Collapse sidebar btn");
+        (n.x + n.width * 0.5, n.y + n.height * 0.5)
+    };
+    ov_h.headless.click(ov_h.win, collapse_pt.0, collapse_pt.1);
+    ov_h.pump_until_idle(25);
+    let expand_pt = {
+        let n = dump_dom_nodes(ov_h.window())
+            .into_iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label.as_deref() == Some("Expand sidebar")
+            })
+            .expect("Expand sidebar btn");
+        (n.x + n.width * 0.5, n.y + n.height * 0.5)
+    };
+    ov_h.headless.click(ov_h.win, expand_pt.0, expand_pt.1);
+    ov_h.pump_until_idle(25);
+
+    let mut sb_step = 0usize;
+    suite.measure_us(
+        "hl_sidebar_collapse_expand_frame_us",
+        4,
+        21,
+        1_400.0,
+        || {
+            sb_step += 1;
+            let (x, y) = if sb_step.is_multiple_of(2) {
+                expand_pt
+            } else {
+                collapse_pt
+            };
+            ov_h.headless.click(ov_h.win, x, y);
+            let out = ov_h.pump_frame(16.6);
+            assert!(
+                out.did_layout && out.did_paint,
+                "hl_sidebar_collapse_expand_frame_us expected did_layout && did_paint, got {out:?}"
+            );
+        },
+    );
+    if !hl_widget(&ov_h, &ov_pane).viewport_layout().sidebar_visible {
+        ov_h.headless.click(ov_h.win, expand_pt.0, expand_pt.1);
+        ov_h.pump_until_idle(25);
     }
 
-    let mut resize_flip = false;
-    suite.measure_us("hl_width_tier_resize_frame_us", 2, 11, 2_200.0, || {
-        resize_flip = !resize_flip;
-        let w = if resize_flip { 420.0 } else { 1280.0 };
-        harness.headless.resize_window(
-            harness.win,
-            LogicalSize::new(px(w), px(720.0)),
-            ScaleFactor::ONE,
-        );
-        let out = harness.pump_frame(16.6);
-        black_box(out.did_layout);
-    });
-    harness.resize(1280.0, 800.0);
-    harness.pump_until_idle(120);
-
-    let whale1_node = ui::headless::dump_dom_nodes(harness.window())
-        .into_iter()
-        .find(|n| n.visible && n.text.as_deref() == Some("Whale 1"))
-        .expect("Whale 1");
-    let whale2_node = ui::headless::dump_dom_nodes(harness.window())
-        .into_iter()
-        .find(|n| n.visible && n.text.as_deref() == Some("Whale 2"))
-        .expect("Whale 2");
-    let mut switch_flip = false;
-    suite.measure_us("hl_wallet_switch_wide_frame_us", 2, 13, 1_200.0, || {
-        switch_flip = !switch_flip;
-        let target = if switch_flip {
-            &whale1_node
+    let w1_pt = {
+        let n = dump_dom_nodes(ov_h.window())
+            .into_iter()
+            .find(|n| n.visible && n.a11y_label.as_deref() == Some("Desk 01"))
+            .expect("Desk 01 sidebar row");
+        let r = node_effective_screen_rect(ov_h.window(), n.id).expect("Desk 01 effective rect");
+        (r.origin.x.0 + 28.0, r.origin.y.0 + r.size.height.0 * 0.5)
+    };
+    let w2_pt = {
+        let n = dump_dom_nodes(ov_h.window())
+            .into_iter()
+            .find(|n| n.visible && n.a11y_label.as_deref() == Some("Desk 02"))
+            .expect("Desk 02 sidebar row");
+        let r = node_effective_screen_rect(ov_h.window(), n.id).expect("Desk 02 effective rect");
+        (r.origin.x.0 + 28.0, r.origin.y.0 + r.size.height.0 * 0.5)
+    };
+    assert!((w1_pt.1 - w2_pt.1).abs() > 10.0);
+    let mut w_step = 0usize;
+    suite.measure_us("hl_wallet_switch_wide_frame_us", 4, 21, 1_200.0, || {
+        w_step += 1;
+        let (x, y) = if w_step.is_multiple_of(2) {
+            w2_pt
         } else {
-            &whale2_node
+            w1_pt
         };
-        harness.headless.click(
-            harness.win,
-            target.x + target.width * 0.5,
-            target.y + target.height * 0.5,
+        ov_h.headless.click(ov_h.win, x, y);
+        let out = ov_h.pump_frame(16.6);
+        assert!(
+            out.did_paint,
+            "hl_wallet_switch_wide_frame_us expected did_paint, got {out:?}"
         );
-        let out = harness.pump_frame(16.6);
-        black_box(out.did_paint);
     });
+    ov_h.pump_until_idle(25);
 
-    harness.click_text("Whale 1");
-    harness.pump_until(Duration::from_secs(3), |h| {
-        widget_ref(h).stage() == WorkspaceStage::Detail(entries[0].address)
-            && !widget_ref(h)
-                .engine()
-                .wallets
-                .get(&entries[0].address)
-                .expect("w1")
-                .fundings
-                .is_empty()
-    });
-    harness.pump_until_idle(120);
-
-    let eq_rect = harness.rect_of(find_chart_box_by_title(&harness, "Equity & cumulative PnL"));
-    harness.hover(
-        eq_rect.origin.x.value() + eq_rect.size.width.value() * 0.3,
-        eq_rect.origin.y.value() + eq_rect.size.height.value() * 0.5,
+    let priv_r = node_effective_screen_rect(
+        ov_h.window(),
+        hl_widget(&ov_h, &ov_pane).shell().privacy_btn().root(),
+    )
+    .expect("privacy btn rect");
+    let priv_pt = (
+        priv_r.origin.x.0 + priv_r.size.width.0 * 0.5,
+        priv_r.origin.y.0 + priv_r.size.height.0 * 0.5,
     );
-    harness.pump_until_idle(20);
-    let mut eq_step = 0usize;
-    suite.measure_us("hl_equity_crosshair_scrub_frame_us", 3, 21, 450.0, || {
-        eq_step += 1;
-        let frac = 0.1 + ((eq_step % 20) as f32 + 0.5) / 20.0 * 0.8;
-        harness.headless.inject_input(
-            harness.win,
+    suite.measure_us("hl_privacy_toggle_frame_us", 4, 21, 450.0, || {
+        ov_h.headless.click(ov_h.win, priv_pt.0, priv_pt.1);
+        let out = ov_h.pump_frame(16.6);
+        assert!(
+            out.did_paint && !out.did_layout,
+            "hl_privacy_toggle_frame_us expected did_paint && !did_layout, got {out:?}"
+        );
+    });
+    ov_h.pump_until_idle(25);
+
+    let mut rs_step = 0usize;
+    suite.measure_us("hl_width_tier_resize_frame_us", 4, 21, 2_200.0, || {
+        rs_step += 1;
+        let (w, h) = if rs_step.is_multiple_of(2) {
+            (1280.0, 800.0)
+        } else {
+            (420.0, 340.0)
+        };
+        ov_h.headless
+            .resize_window(ov_h.win, LogicalSize::new(px(w), px(h)), ScaleFactor::ONE);
+        let out = ov_h.pump_frame(16.6);
+        assert!(
+            out.did_layout && out.did_paint,
+            "hl_width_tier_resize_frame_us expected did_layout && did_paint, got {out:?}"
+        );
+    });
+    ov_coord.shutdown();
+    drop(ov_h);
+
+    let (mut an_h, an_coord) = mount_bench_harness(
+        HyperliquidWalletConfig {
+            scope: ActiveScope::Wallet {
+                address: addr(1),
+                sub_account: None,
+                merge_sub_accounts: false,
+            },
+            active_tab: DomainTab::Analytics,
+            analytics_show_drawdown: true,
+            ..HyperliquidWalletConfig::default()
+        },
+        Arc::clone(&book),
+        Arc::clone(&hub),
+    );
+    let an_pane = an_h.primary_pane.clone();
+    let eq_host = hl_widget(&an_h, &an_pane).analytics().eq_host();
+    let eq_r = node_effective_screen_rect(an_h.window(), eq_host).expect("eq_host rect");
+    let eq_y = eq_r.origin.y.0 + eq_r.size.height.0 * 0.5;
+    let eq_x0 = eq_r.origin.x.0 + 70.0;
+    let eq_span = (eq_r.size.width.0 - 90.0).max(40.0);
+    an_h.hover(eq_x0, eq_y);
+    an_h.pump_until_idle(20);
+
+    let mut scrub_i = 0usize;
+    suite.measure_us("hl_equity_crosshair_scrub_frame_us", 4, 21, 450.0, || {
+        scrub_i += 1;
+        let frac = ((scrub_i % 19) as f32 + 1.0) / 20.0;
+        let x = eq_x0 + eq_span * frac;
+        an_h.headless.inject_input(
+            an_h.win,
             InputKind::PointerMove {
-                position: LogicalPoint::new(
-                    px(eq_rect.origin.x.value() + eq_rect.size.width.value() * frac),
-                    px(eq_rect.origin.y.value() + eq_rect.size.height.value() * 0.5),
-                ),
+                position: LogicalPoint::new(px(x), px(eq_y)),
                 modifiers: Modifiers::empty(),
             },
         );
-        let out = harness.pump_frame(16.6);
-        black_box(out.did_paint);
-    });
-    harness.hover(4.0, 4.0);
-    harness.pump_until_idle(20);
-
-    harness.wheel_px(700.0, 400.0, 0.0, -500.0, Modifiers::empty());
-    harness.pump_until_idle(60);
-    let tl_rect = harness
-        .window()
-        .node_screen_rect(find_chart_box_by_title(&harness, "Execution timeline"));
-    let tl_y = tl_rect.origin.y.value() + tl_rect.size.height.value() * 0.5;
-    let bucket_x = (0..12)
-        .map(|s| tl_rect.origin.x.value() + tl_rect.size.width.value() * (0.95 - s as f32 * 0.06))
-        .find(|&px_x| {
-            widget_ref(&harness)
-                .detail()
-                .analytics()
-                .hit_test_timeline_bucket(harness.window(), LogicalPoint::new(px(px_x), px(tl_y)))
-                .is_some()
-        })
-        .expect("visible timeline bucket");
-    harness.hover(bucket_x, tl_y);
-    harness.pump_until_idle(20);
-    assert!(
-        harness
-            .visible_texts()
-            .iter()
-            .any(|t| t.contains("Notional")),
-        "timeline hover card should be open and populated on visible bucket"
-    );
-    let mut tl_step = 0usize;
-    suite.measure_us("hl_timeline_hover_sweep_frame_us", 3, 21, 450.0, || {
-        tl_step += 1;
-        let frac = 0.1 + ((tl_step % 20) as f32 + 0.5) / 20.0 * 0.8;
-        harness.headless.inject_input(
-            harness.win,
-            InputKind::PointerMove {
-                position: LogicalPoint::new(
-                    px(tl_rect.origin.x.value() + tl_rect.size.width.value() * frac),
-                    px(tl_rect.origin.y.value() + tl_rect.size.height.value() * 0.5),
-                ),
-                modifiers: Modifiers::empty(),
-            },
+        let out = an_h.pump_frame(16.6);
+        assert!(
+            out.did_paint && !out.did_layout,
+            "hl_equity_crosshair_scrub_frame_us expected did_paint && !did_layout, got {out:?}"
         );
-        let out = harness.pump_frame(16.6);
-        black_box(out.did_paint);
     });
-    harness.hover(4.0, 4.0);
-    harness.pump_until_idle(20);
+    an_h.pump_until_idle(20);
 
-    harness.click_a11y(accesskit::Role::Tab, "Fills");
-    harness.pump_until_idle(120);
-    assert_eq!(widget_ref(&harness).detail_tab(), PrimaryDetailTab::Fills);
-    let vp_rect = harness.rect_of(widget_ref(&harness).detail().table().viewport_node());
-    let sx = vp_rect.origin.x.value() + vp_rect.size.width.value() * 0.5;
-    let sy = vp_rect.origin.y.value() + vp_rect.size.height.value() * 0.5;
-    let mut scroll_down = true;
-    suite.measure_us("hl_table_2k_scroll_frame_us", 3, 21, 500.0, || {
-        let before_y = widget_ref(&harness).detail().table().scroll_y();
-        if before_y <= 320.0 {
-            scroll_down = true;
-        } else if before_y >= 2_800.0 {
-            scroll_down = false;
-        }
-        let dy = if scroll_down { -280.0 } else { 280.0 };
-        harness.headless.inject_input(
-            harness.win,
+    let same_x = eq_x0 + eq_span * 0.5;
+    an_h.hover(same_x, eq_r.origin.y.0 + 40.0);
+    an_h.pump_until_idle(20);
+    let mut y_step = 0usize;
+    suite.measure_us(
+        "hl_equity_hover_same_bucket_motion_only_us",
+        4,
+        21,
+        350.0,
+        || {
+            y_step += 1;
+            let y = eq_r.origin.y.0 + 36.0 + ((y_step % 12) as f32) * 8.0;
+            an_h.headless.inject_input(
+                an_h.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(same_x), px(y)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out = an_h.pump_frame(16.6);
+            assert!(
+                out.motion_only_update && !out.did_layout && !out.did_paint,
+                "hl_equity_hover_same_bucket_motion_only_us expected pure motion_only_update, got {out:?}"
+            );
+        },
+    );
+    an_coord.shutdown();
+    drop(an_h);
+
+    let (mut tbl_h, tbl_coord) = mount_bench_harness(
+        HyperliquidWalletConfig {
+            scope: ActiveScope::Wallet {
+                address: addr(1),
+                sub_account: None,
+                merge_sub_accounts: false,
+            },
+            active_tab: DomainTab::Activity,
+            activity_subtab: ActivitySubTab::Fills,
+            ..HyperliquidWalletConfig::default()
+        },
+        Arc::clone(&book),
+        Arc::clone(&hub),
+    );
+    let tbl_pane = tbl_h.primary_pane.clone();
+    assert_eq!(hl_widget(&tbl_h, &tbl_pane).table().projected_len(), 2_000);
+    let tbl_r = tbl_h.rect_of(hl_widget(&tbl_h, &tbl_pane).shell().table_host());
+    let tbl_sx = tbl_r.origin.x.0 + tbl_r.size.width.0 * 0.5;
+    let tbl_sy = tbl_r.origin.y.0 + tbl_r.size.height.0 * 0.5;
+    let mut tbl_dir = 0usize;
+    suite.measure_us("hl_table_2k_scroll_frame_us", 4, 21, 500.0, || {
+        tbl_dir += 1;
+        let before = hl_widget(&tbl_h, &tbl_pane).table().scroll_y();
+        let dy = if tbl_dir.is_multiple_of(2) {
+            -128.0
+        } else {
+            128.0
+        };
+        tbl_h.headless.inject_input(
+            tbl_h.win,
             InputKind::Scroll {
-                position: LogicalPoint::new(px(sx), px(sy)),
+                position: LogicalPoint::new(px(tbl_sx), px(tbl_sy)),
                 delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(dy))),
                 phase: ScrollPhase::Update,
                 modifiers: Modifiers::empty(),
             },
         );
-        let out = harness.pump_frame(16.6);
-        let after_y = widget_ref(&harness).detail().table().scroll_y();
-        assert!(out.did_paint, "hl_table_2k_scroll_frame_us did not paint");
+        let out = tbl_h.pump_frame(16.6);
+        let after = hl_widget(&tbl_h, &tbl_pane).table().scroll_y();
         assert!(
-            (after_y - before_y).abs() > 1.0,
-            "hl_table_2k_scroll_frame_us did not scroll: before={before_y} after={after_y} dy={dy}"
+            out.did_paint && !out.did_layout && (after - before).abs() > 1.0,
+            "hl_table_2k_scroll_frame_us expected paint without layout + scroll delta ({before} -> {after}), got {out:?}"
         );
-        black_box(out.did_layout);
     });
-    harness.pump_until_idle(120);
+    tbl_coord.shutdown();
+    drop(tbl_h);
 
-    harness.click_text("All wallets");
-    harness.pump_until_idle(30);
-    harness.click_text("Live activity");
-    harness.pump_until_idle(30);
-    let mut batch_seq = 0u64;
-    suite.measure_probe_us("hl_live_feed_ingest_50_fills_frame_us", 900.0, || {
-        let iters = if cfg!(debug_assertions) { 3 } else { 15 };
-        let mut samples = Vec::with_capacity(iters);
-        for round in 0..(2 + iters) {
-            batch_seq += 1;
-            let fills = make_fills(entries[0].address, 50, 900_000 + batch_seq * 100);
-            {
-                let st = hub.state.read();
-                if let Some(prod) = st.hl_user_fills_producers.first() {
-                    let _ = prod.try_push(HyperliquidWalletUpdate::UserFills {
-                        is_snapshot: false,
-                        fills,
-                    });
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-            let t0 = Instant::now();
-            let out = harness.pump_frame(16.6);
-            let elapsed = t0.elapsed();
-            black_box(out.did_paint);
-            if round >= 2 {
-                samples.push(elapsed.as_secs_f64() * 1_000_000.0);
-            }
-            harness.pump_until_idle(20);
+    let (mut feed_h, feed_coord) = mount_bench_harness(
+        HyperliquidWalletConfig {
+            active_tab: DomainTab::Activity,
+            activity_subtab: ActivitySubTab::LiveFeed,
+            ..HyperliquidWalletConfig::default()
+        },
+        Arc::clone(&book),
+        Arc::clone(&hub),
+    );
+    let mut feed_tid = 900_000u64;
+    let push_feed_batch = |hub_ref: &InMemoryMarketHub, count: usize, tid_ref: &mut u64| {
+        let mut batch = Vec::with_capacity(count);
+        for _ in 0..count {
+            *tid_ref += 1;
+            let tid = *tid_ref;
+            batch.push(HyperliquidUserFill {
+                address: addr(1),
+                listing: perp_listing(COINS_20[(tid as usize) % COINS_20.len()]),
+                tid,
+                oid: tid,
+                hash: Some(tx_hash(tid)),
+                timestamp: ts(BASE_NOW_MS + ((tid - 900_000) as i64) * 1_000),
+                side: if (tid as usize).is_multiple_of(2) {
+                    TradeSide::Buy
+                } else {
+                    TradeSide::Sell
+                },
+                quantity: dec(0.25 + ((tid % 17) as f64) * 0.05),
+                price: dec(95_000.0 + ((tid % 997) as f64)),
+                start_position: dec(1.0),
+                closed_pnl: dec(100.0 + ((tid % 43) as f64) * 5.0),
+                fee: dec(5.0),
+                fee_token: SmolStr::new_static("USDC"),
+                builder_fee: None,
+                twap_id: None,
+                crossed: true,
+                liquidation: None,
+                direction: Some(if (tid as usize).is_multiple_of(2) {
+                    HyperliquidFillDirection::OpenLong
+                } else {
+                    HyperliquidFillDirection::CloseShort
+                }),
+            });
         }
-        samples.sort_by(f64::total_cmp);
-        samples[samples.len() / 2]
+        let st = hub_ref.state.read();
+        for prod in &st.hl_user_fills_producers {
+            let _ = prod.try_push(HyperliquidWalletUpdate::UserFills {
+                is_snapshot: false,
+                fills: batch.clone(),
+            });
+        }
+    };
+    feed_h.pump_until(Duration::from_secs(2), |_| {
+        let prev = feed_coord.generations().feed_gen;
+        push_feed_batch(&hub, 1, &mut feed_tid);
+        std::thread::sleep(Duration::from_millis(2));
+        feed_coord.generations().feed_gen > prev
     });
+    feed_h.pump_frames(4, 16.6);
+    feed_h.pump_until_idle(60);
+
+    suite.measure_probe_us(
+        "hl_live_feed_ingest_50_fills_frame_us",
+        900.0,
+        || {
+            sample_probe_median(
+                2,
+                15,
+                &mut feed_h,
+                |_h| {
+                    let prev_gen = feed_coord.generations().feed_gen;
+                    push_feed_batch(&hub, 50, &mut feed_tid);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while feed_coord.generations().feed_gen == prev_gen
+                        && Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                },
+                |h| {
+                    let out = h.pump_frame(16.6);
+                    assert!(
+                        out.did_paint && !out.did_layout,
+                        "hl_live_feed_ingest_50_fills_frame_us expected did_paint && !did_layout, got {out:?}"
+                    );
+                },
+            )
+        },
+    );
+    feed_coord.shutdown();
+    drop(feed_h);
 
     suite.finish();
+}
+
+fn main() {
+    std::thread::Builder::new()
+        .name("hl-wallet-perf-gate".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_suite)
+        .expect("spawn perf-gate thread")
+        .join()
+        .expect("join perf-gate thread");
 }

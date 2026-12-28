@@ -1,43 +1,386 @@
-use data_core::decimal::Decimal;
-use i18n::{t, translate::Translate};
+use ahash::{AHashMap, AHashSet};
+use data_core::address::EvmAddress;
+use i18n::translate::Translate;
 use market_model::{
-    hyperliquid::{HyperliquidFillDirection, HyperliquidLedgerEvent, HyperliquidUserFill},
+    hyperliquid::{HyperliquidFillDirection, HyperliquidTwapStatusKind},
     market::TradeSide,
 };
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui::controls::feedback::{ToastItem, ToastTone};
 
 use crate::{
-    analytics::{fill_notional_usd, is_flip_fill, is_liquidation_fill},
-    config::{HyperliquidWalletConfig, WalletEntry},
-    format::{DisplayPrecision, PRIVACY_MASK, PrivacyMask, decimal_to_f64, format_compact_usd},
-    sound::{WalletSoundThrottle, WalletTone},
+    config::AlertConfig,
+    format::{format_compact_usd, format_pct, format_price_with_tick, format_qty_with_step},
+    model::{ActivityCategory, ActivityEvent, RowKey},
+    sound::WalletSoundKind,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum WalletAlertEventKind {
-    LargeTransfer = 0,
-    LargeFill = 1,
-    PositionFlip = 2,
-    Liquidation = 3,
+pub const LIQ_RISK_RESET_HYSTERESIS_PCT: f64 = 2.0;
+const MAX_SEEN_KEYS: usize = 2_048;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AlertWatermarkState {
+    pub seen_activity_keys: AHashSet<RowKey>,
+    pub liq_risk_armed: AHashMap<(EvmAddress, SmolStr), bool>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct WalletAlertOutput {
-    pub toast: Option<ToastItem>,
-    pub tone: Option<WalletTone>,
-    pub event_kind: Option<WalletAlertEventKind>,
-    pub triggered_count: usize,
+impl AlertWatermarkState {
+    fn record_key(&mut self, key: RowKey) -> bool {
+        if self.seen_activity_keys.len() >= MAX_SEEN_KEYS {
+            self.seen_activity_keys.clear();
+        }
+        self.seen_activity_keys.insert(key)
+    }
 }
 
-pub fn fill_direction_label_key(fill: &HyperliquidUserFill) -> &'static str {
-    match fill.direction {
-        Some(HyperliquidFillDirection::OpenLong) => "widget.hyperliquid_wallet.open_long",
-        Some(HyperliquidFillDirection::CloseLong) => "widget.hyperliquid_wallet.close_long",
-        Some(HyperliquidFillDirection::OpenShort) => "widget.hyperliquid_wallet.open_short",
-        Some(HyperliquidFillDirection::CloseShort) => "widget.hyperliquid_wallet.close_short",
-        Some(HyperliquidFillDirection::LongToShort) => "widget.hyperliquid_wallet.long_to_short",
-        Some(HyperliquidFillDirection::ShortToLong) => "widget.hyperliquid_wallet.short_to_long",
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum AlertRuleKind {
+    LargeFill,
+    PositionFlip,
+    Liquidation,
+    LiquidationDistance,
+    TwapLifecycle,
+    LargeTransfer,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlertEmission {
+    pub rule: AlertRuleKind,
+    pub wallet: EvmAddress,
+    pub toast: ToastItem,
+    pub sound: WalletSoundKind,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WalletAlertEngine {
+    watermarks: AlertWatermarkState,
+}
+
+impl WalletAlertEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_watermarks(watermarks: AlertWatermarkState) -> Self {
+        Self { watermarks }
+    }
+
+    pub fn watermarks(&self) -> &AlertWatermarkState {
+        &self.watermarks
+    }
+
+    pub fn clone_watermarks(&self) -> AlertWatermarkState {
+        self.watermarks.clone()
+    }
+
+    pub fn clear_liq_position(&mut self, wallet: EvmAddress, coin: &str) {
+        self.watermarks
+            .liq_risk_armed
+            .remove(&(wallet, SmolStr::new(coin)));
+    }
+
+    pub fn evaluate_activity(
+        &mut self,
+        event: &ActivityEvent,
+        wallet_label: &str,
+        wallet_alerts_enabled: bool,
+        cfg: &AlertConfig,
+        privacy: bool,
+        is_snapshot_or_resync: bool,
+        translate: &Translate,
+    ) -> Option<AlertEmission> {
+        let is_new = self.watermarks.record_key(event.key);
+        if !is_new || is_snapshot_or_resync || !cfg.enabled || !wallet_alerts_enabled {
+            return None;
+        }
+
+        let min_notional = cfg.min_notional_usd as f64;
+
+        match event.category {
+            ActivityCategory::LiquidationOrFlip => {
+                if event.is_liquidation || is_liquidation_direction(event.direction) {
+                    if !cfg.liquidation {
+                        return None;
+                    }
+                    let coin = event.coin.as_deref().unwrap_or("—");
+                    let dir = direction_label(event.direction, translate);
+                    let notional = format_compact_usd(event.notional_usd, privacy);
+                    let price = event.price.map_or_else(
+                        || SmolStr::new_static("—"),
+                        |p| format_price_with_tick(p, None),
+                    );
+                    let title = translate.format(
+                        "widget.hyperliquid_wallet.alerts.toast_liq_title",
+                        &[
+                            ("wallet", &wallet_label),
+                            ("direction", &dir),
+                            ("coin", &coin),
+                        ],
+                    );
+                    let body = translate.format(
+                        "widget.hyperliquid_wallet.alerts.toast_liq_body",
+                        &[("notional", &notional), ("price", &price)],
+                    );
+                    return Some(AlertEmission {
+                        rule: AlertRuleKind::Liquidation,
+                        wallet: event.wallet,
+                        toast: ToastItem::new(ToastTone::Danger, title).detail(body),
+                        sound: WalletSoundKind::Liquidation,
+                    });
+                }
+
+                if cfg.position_flip && event.notional_usd >= min_notional {
+                    let coin = event.coin.as_deref().unwrap_or("—");
+                    let dir = direction_label(event.direction, translate);
+                    let notional = format_compact_usd(event.notional_usd, privacy);
+                    let title = translate.format(
+                        "widget.hyperliquid_wallet.alerts.toast_flip_title",
+                        &[("wallet", &wallet_label), ("coin", &coin)],
+                    );
+                    let body = translate.format(
+                        "widget.hyperliquid_wallet.alerts.toast_flip_body",
+                        &[("direction", &dir), ("notional", &notional)],
+                    );
+                    return Some(AlertEmission {
+                        rule: AlertRuleKind::PositionFlip,
+                        wallet: event.wallet,
+                        toast: ToastItem::new(ToastTone::Warning, title).detail(body),
+                        sound: WalletSoundKind::LargeFill,
+                    });
+                }
+                None
+            }
+            ActivityCategory::Fill => {
+                if !cfg.large_fill || event.notional_usd < min_notional {
+                    return None;
+                }
+                let coin = event.coin.as_deref().unwrap_or("—");
+                let dir = direction_label(event.direction, translate);
+                let notional = format_compact_usd(event.notional_usd, privacy);
+                let price = event.price.map_or_else(
+                    || SmolStr::new_static("—"),
+                    |p| format_price_with_tick(p, None),
+                );
+                let title = translate.format(
+                    "widget.hyperliquid_wallet.alerts.toast_fill_title",
+                    &[
+                        ("wallet", &wallet_label),
+                        ("direction", &dir),
+                        ("coin", &coin),
+                    ],
+                );
+                let body = translate.format(
+                    "widget.hyperliquid_wallet.alerts.toast_fill_body",
+                    &[("notional", &notional), ("price", &price)],
+                );
+                Some(AlertEmission {
+                    rule: AlertRuleKind::LargeFill,
+                    wallet: event.wallet,
+                    toast: ToastItem::new(ToastTone::Info, title).detail(body),
+                    sound: WalletSoundKind::LargeFill,
+                })
+            }
+            ActivityCategory::Twap => {
+                if !cfg.twap_lifecycle {
+                    return None;
+                }
+                let status_kind = event.twap_status?;
+                if !matches!(
+                    status_kind,
+                    HyperliquidTwapStatusKind::Activated
+                        | HyperliquidTwapStatusKind::Finished
+                        | HyperliquidTwapStatusKind::Terminated
+                ) {
+                    return None;
+                }
+                let coin = event.coin.as_deref().unwrap_or("—");
+                let side = match event.side {
+                    Some(TradeSide::Buy) => translate.text("widget.hyperliquid_wallet.orders.buy"),
+                    Some(TradeSide::Sell) => {
+                        translate.text("widget.hyperliquid_wallet.orders.sell")
+                    }
+                    None => SmolStr::new_static("—"),
+                };
+                let size = if privacy {
+                    SmolStr::new_static(crate::format::PRIVACY_MASK)
+                } else {
+                    event.size.map_or_else(
+                        || SmolStr::new_static("—"),
+                        |s| format_qty_with_step(s, None),
+                    )
+                };
+                let status = twap_status_label(status_kind, translate);
+                let title = translate.format(
+                    "widget.hyperliquid_wallet.alerts.toast_twap_title",
+                    &[("wallet", &wallet_label), ("coin", &coin)],
+                );
+                let body = translate.format(
+                    "widget.hyperliquid_wallet.alerts.toast_twap_body",
+                    &[
+                        ("side", &side),
+                        ("size", &size),
+                        ("coin", &coin),
+                        ("status", &status),
+                    ],
+                );
+                Some(AlertEmission {
+                    rule: AlertRuleKind::TwapLifecycle,
+                    wallet: event.wallet,
+                    toast: ToastItem::new(ToastTone::Info, title).detail(body),
+                    sound: WalletSoundKind::LargeFill,
+                })
+            }
+            ActivityCategory::Transfer => {
+                if !cfg.large_transfer || event.notional_usd < min_notional {
+                    return None;
+                }
+                let kind = event.kind_label.as_str();
+                let asset = event.coin.as_deref().unwrap_or("USDC");
+                let amount = if privacy {
+                    SmolStr::new_static(crate::format::PRIVACY_MASK)
+                } else {
+                    event.size.map_or_else(
+                        || SmolStr::new_static("—"),
+                        |s| format_qty_with_step(s, None),
+                    )
+                };
+                let notional = format_compact_usd(event.notional_usd, privacy);
+                let title = translate.format(
+                    "widget.hyperliquid_wallet.alerts.toast_transfer_title",
+                    &[("wallet", &wallet_label), ("kind", &kind)],
+                );
+                let body = translate.format(
+                    "widget.hyperliquid_wallet.alerts.toast_transfer_body",
+                    &[
+                        ("amount", &amount),
+                        ("asset", &asset),
+                        ("notional", &notional),
+                    ],
+                );
+                Some(AlertEmission {
+                    rule: AlertRuleKind::LargeTransfer,
+                    wallet: event.wallet,
+                    toast: ToastItem::new(ToastTone::Info, title).detail(body),
+                    sound: WalletSoundKind::LargeTransfer,
+                })
+            }
+        }
+    }
+
+    pub fn evaluate_liq_distance(
+        &mut self,
+        wallet: EvmAddress,
+        wallet_label: &str,
+        coin: &str,
+        distance_pct: Option<f64>,
+        mark_px: f64,
+        wallet_alerts_enabled: bool,
+        cfg: &AlertConfig,
+        is_snapshot_or_resync: bool,
+        translate: &Translate,
+    ) -> Option<AlertEmission> {
+        let key = (wallet, SmolStr::new(coin));
+        let Some(dist) = distance_pct.filter(|d| d.is_finite()) else {
+            self.watermarks.liq_risk_armed.remove(&key);
+            return None;
+        };
+
+        let threshold = f64::from(cfg.liq_distance_threshold_pct);
+        let reset_threshold = threshold + LIQ_RISK_RESET_HYSTERESIS_PCT;
+        let armed = self
+            .watermarks
+            .liq_risk_armed
+            .get(&key)
+            .copied()
+            .unwrap_or(false);
+
+        if dist >= reset_threshold {
+            self.watermarks.liq_risk_armed.insert(key, false);
+            return None;
+        }
+        if dist >= threshold {
+            return None;
+        }
+
+        if armed {
+            return None;
+        }
+        self.watermarks.liq_risk_armed.insert(key, true);
+
+        if is_snapshot_or_resync
+            || !cfg.enabled
+            || !cfg.liq_distance_warning
+            || !wallet_alerts_enabled
+        {
+            return None;
+        }
+
+        let distance_str = format_pct(dist);
+        let price_str = format_price_with_tick(mark_px, None);
+        let title = translate.format(
+            "widget.hyperliquid_wallet.alerts.toast_liq_dist_title",
+            &[("wallet", &wallet_label)],
+        );
+        let body = translate.format(
+            "widget.hyperliquid_wallet.alerts.toast_liq_dist_body",
+            &[
+                ("coin", &coin),
+                ("distance", &distance_str),
+                ("price", &price_str),
+            ],
+        );
+        let tone = if dist < 5.0 {
+            ToastTone::Danger
+        } else {
+            ToastTone::Warning
+        };
+        Some(AlertEmission {
+            rule: AlertRuleKind::LiquidationDistance,
+            wallet,
+            toast: ToastItem::new(tone, title).detail(body),
+            sound: WalletSoundKind::Liquidation,
+        })
+    }
+}
+
+fn is_liquidation_direction(dir: Option<HyperliquidFillDirection>) -> bool {
+    matches!(
+        dir,
+        Some(
+            HyperliquidFillDirection::LiquidatedCrossLong
+                | HyperliquidFillDirection::LiquidatedCrossShort
+                | HyperliquidFillDirection::LiquidatedIsolatedLong
+                | HyperliquidFillDirection::LiquidatedIsolatedShort
+                | HyperliquidFillDirection::PartialBorrowLiquidation
+                | HyperliquidFillDirection::BackstopBorrowLiquidation
+                | HyperliquidFillDirection::AutoDeleveraging
+        )
+    )
+}
+
+fn direction_label(dir: Option<HyperliquidFillDirection>, translate: &Translate) -> SmolStr {
+    let key = match dir {
+        Some(HyperliquidFillDirection::OpenLong) => {
+            "widget.hyperliquid_wallet.activity.dir_open_long"
+        }
+        Some(HyperliquidFillDirection::CloseLong) => {
+            "widget.hyperliquid_wallet.activity.dir_close_long"
+        }
+        Some(HyperliquidFillDirection::OpenShort) => {
+            "widget.hyperliquid_wallet.activity.dir_open_short"
+        }
+        Some(HyperliquidFillDirection::CloseShort) => {
+            "widget.hyperliquid_wallet.activity.dir_close_short"
+        }
+        Some(HyperliquidFillDirection::LongToShort) => {
+            "widget.hyperliquid_wallet.activity.dir_long_to_short"
+        }
+        Some(HyperliquidFillDirection::ShortToLong) => {
+            "widget.hyperliquid_wallet.activity.dir_short_to_long"
+        }
+        Some(HyperliquidFillDirection::AutoDeleveraging) => {
+            "widget.hyperliquid_wallet.activity.dir_adl"
+        }
         Some(
             HyperliquidFillDirection::LiquidatedCrossLong
             | HyperliquidFillDirection::LiquidatedCrossShort
@@ -45,329 +388,22 @@ pub fn fill_direction_label_key(fill: &HyperliquidUserFill) -> &'static str {
             | HyperliquidFillDirection::LiquidatedIsolatedShort
             | HyperliquidFillDirection::PartialBorrowLiquidation
             | HyperliquidFillDirection::BackstopBorrowLiquidation,
-        ) => "widget.hyperliquid_wallet.liquidated",
-        Some(HyperliquidFillDirection::AutoDeleveraging) => {
-            "widget.hyperliquid_wallet.auto_deleveraged"
-        }
-        Some(HyperliquidFillDirection::Buy) => "widget.hyperliquid_wallet.spot_buy",
-        Some(HyperliquidFillDirection::Sell) => "widget.hyperliquid_wallet.spot_sell",
-        Some(HyperliquidFillDirection::SpotDustConversion) => "widget.hyperliquid_wallet.spot",
-        Some(HyperliquidFillDirection::Settlement | HyperliquidFillDirection::NetChildVaults)
-        | None => match fill.side {
-            TradeSide::Buy => "widget.hyperliquid_wallet.buy",
-            TradeSide::Sell => "widget.hyperliquid_wallet.sell",
-        },
-    }
+        ) => "widget.hyperliquid_wallet.activity.dir_liquidated",
+        Some(HyperliquidFillDirection::Buy) => "widget.hyperliquid_wallet.activity.dir_spot_buy",
+        Some(HyperliquidFillDirection::Sell) => "widget.hyperliquid_wallet.activity.dir_spot_sell",
+        _ => return format_smolstr!("Fill"),
+    };
+    translate.text(key)
 }
 
-pub fn ledger_kind_label_key(kind: &str) -> &'static str {
-    match kind {
-        "deposit" => "widget.hyperliquid_wallet.ledger_deposit",
-        "withdraw" => "widget.hyperliquid_wallet.ledger_withdraw",
-        "accountClassTransfer" => "widget.hyperliquid_wallet.ledger_account_transfer",
-        "spotTransfer" => "widget.hyperliquid_wallet.ledger_spot_transfer",
-        "subAccountTransfer" => "widget.hyperliquid_wallet.ledger_subaccount_transfer",
-        "vaultDeposit" => "widget.hyperliquid_wallet.ledger_vault_deposit",
-        "vaultWithdraw" => "widget.hyperliquid_wallet.ledger_vault_withdraw",
-        "liquidation" => "widget.hyperliquid_wallet.ledger_liquidation",
-        _ => "widget.hyperliquid_wallet.ledger_transfer",
-    }
-}
-
-pub fn is_live_feed_ledger_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "deposit"
-            | "withdraw"
-            | "internalTransfer"
-            | "subAccountTransfer"
-            | "accountClassTransfer"
-            | "spotTransfer"
-            | "vaultDeposit"
-            | "vaultWithdraw"
-            | "send"
-            | "liquidation"
-    )
-}
-
-#[derive(Clone, Debug)]
-enum CandidatePayload<'a> {
-    Fill {
-        fill: &'a HyperliquidUserFill,
-        notional: Decimal,
-        kind: WalletAlertEventKind,
-    },
-    Ledger {
-        event: &'a HyperliquidLedgerEvent,
-        notional: Decimal,
-    },
-}
-
-pub struct AlertBatchInput<'a> {
-    pub entry: &'a WalletEntry,
-    pub config: &'a HyperliquidWalletConfig,
-    pub is_snapshot: bool,
-    pub suppress_alerts: bool,
-    pub new_fills: &'a [&'a HyperliquidUserFill],
-    pub new_ledger: &'a [&'a HyperliquidLedgerEvent],
-    pub precision: &'a DisplayPrecision,
-    pub now_ms: i64,
-    pub translate: &'a Translate,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct WalletAlertEvaluator {
-    sound_throttle: WalletSoundThrottle,
-}
-
-impl WalletAlertEvaluator {
-    pub const fn new() -> Self {
-        Self {
-            sound_throttle: WalletSoundThrottle::new(),
+fn twap_status_label(status: HyperliquidTwapStatusKind, translate: &Translate) -> SmolStr {
+    let key = match status {
+        HyperliquidTwapStatusKind::Activated => "widget.hyperliquid_wallet.orders.status_running",
+        HyperliquidTwapStatusKind::Finished => "widget.hyperliquid_wallet.orders.status_completed",
+        HyperliquidTwapStatusKind::Terminated | HyperliquidTwapStatusKind::Stopped => {
+            "widget.hyperliquid_wallet.orders.status_terminated"
         }
-    }
-
-    pub fn reset_throttle(&mut self) {
-        self.sound_throttle.reset();
-    }
-
-    pub fn evaluate_batch(&mut self, input: AlertBatchInput<'_>) -> WalletAlertOutput {
-        let AlertBatchInput {
-            entry,
-            config,
-            is_snapshot,
-            suppress_alerts,
-            new_fills,
-            new_ledger,
-            precision,
-            now_ms,
-            translate,
-        } = input;
-        if is_snapshot || suppress_alerts || !config.alerts.enabled || !entry.alerts_enabled {
-            return WalletAlertOutput::default();
-        }
-
-        let min_notional = Decimal::from(config.alerts.min_notional_usd);
-        let mut best: Option<(WalletAlertEventKind, Decimal, CandidatePayload<'_>)> = None;
-        let mut triggered_count = 0usize;
-
-        for &fill in new_fills {
-            let notional = fill_notional_usd(fill);
-            if notional < min_notional {
-                continue;
-            }
-            let kind = if is_liquidation_fill(fill) {
-                if !config.alerts.liquidation {
-                    continue;
-                }
-                WalletAlertEventKind::Liquidation
-            } else if is_flip_fill(fill) {
-                if !config.alerts.position_flip {
-                    continue;
-                }
-                WalletAlertEventKind::PositionFlip
-            } else {
-                if !config.alerts.large_fill {
-                    continue;
-                }
-                WalletAlertEventKind::LargeFill
-            };
-
-            triggered_count += 1;
-            let replace = match &best {
-                None => true,
-                Some((best_kind, best_notional, _)) => {
-                    kind > *best_kind || (kind == *best_kind && notional > *best_notional)
-                }
-            };
-            if replace {
-                best = Some((
-                    kind,
-                    notional,
-                    CandidatePayload::Fill {
-                        fill,
-                        notional,
-                        kind,
-                    },
-                ));
-            }
-        }
-
-        for &event in new_ledger {
-            if !is_live_feed_ledger_kind(event.kind.as_str()) {
-                continue;
-            }
-            let kind = if event.kind.as_str() == "liquidation" {
-                if !config.alerts.liquidation {
-                    continue;
-                }
-                WalletAlertEventKind::Liquidation
-            } else {
-                if !config.alerts.large_transfer {
-                    continue;
-                }
-                WalletAlertEventKind::LargeTransfer
-            };
-            let notional = event
-                .value
-                .or(event.amount)
-                .map(|d| d.abs())
-                .unwrap_or(Decimal::ZERO);
-            if notional < min_notional {
-                continue;
-            }
-            triggered_count += 1;
-            let replace = match &best {
-                None => true,
-                Some((best_kind, best_notional, _)) => {
-                    kind > *best_kind || (kind == *best_kind && notional > *best_notional)
-                }
-            };
-            if replace {
-                best = Some((kind, notional, CandidatePayload::Ledger { event, notional }));
-            }
-        }
-
-        let Some((best_kind, _, payload)) = best else {
-            return WalletAlertOutput::default();
-        };
-
-        let wallet_label =
-            PrivacyMask::wallet_label(entry.alias.as_str(), entry.address, config.privacy_mode);
-        let toast = build_toast(
-            &payload,
-            wallet_label.as_str(),
-            config.privacy_mode,
-            precision,
-            translate,
-        );
-        let candidate_tone = match best_kind {
-            WalletAlertEventKind::Liquidation => WalletTone::Liquidation,
-            WalletAlertEventKind::PositionFlip | WalletAlertEventKind::LargeFill => {
-                WalletTone::LargeFill
-            }
-            WalletAlertEventKind::LargeTransfer => WalletTone::LargeTransfer,
-        };
-        let tone = self
-            .sound_throttle
-            .allows_ms(now_ms)
-            .then_some(candidate_tone);
-
-        WalletAlertOutput {
-            toast: Some(toast),
-            tone,
-            event_kind: Some(best_kind),
-            triggered_count,
-        }
-    }
-}
-
-fn build_toast(
-    payload: &CandidatePayload<'_>,
-    wallet_label: &str,
-    privacy_mode: bool,
-    precision: &DisplayPrecision,
-    translate: &Translate,
-) -> ToastItem {
-    match payload {
-        CandidatePayload::Fill {
-            fill,
-            notional,
-            kind,
-        } => {
-            let coin = fill.listing.symbol.as_str();
-            let direction = translate.text(fill_direction_label_key(fill));
-            let notional_str = if privacy_mode {
-                SmolStr::new_static(PRIVACY_MASK)
-            } else {
-                format_compact_usd(decimal_to_f64(*notional))
-            };
-            let price_str = if privacy_mode {
-                SmolStr::new_static(PRIVACY_MASK)
-            } else {
-                precision.format_listing_price(&fill.listing, fill.price)
-            };
-
-            match kind {
-                WalletAlertEventKind::Liquidation => {
-                    let title = t!(
-                        translate,
-                        "widget.hyperliquid_wallet.toast_liquidation_title",
-                        wallet = wallet_label,
-                        direction = direction,
-                        coin = coin
-                    );
-                    let body = t!(
-                        translate,
-                        "widget.hyperliquid_wallet.toast_liquidation_body",
-                        notional = notional_str,
-                        price = price_str
-                    );
-                    ToastItem::new(ToastTone::Danger, title).detail(body)
-                }
-                WalletAlertEventKind::PositionFlip => {
-                    let title = t!(
-                        translate,
-                        "widget.hyperliquid_wallet.toast_position_flip_title",
-                        wallet = wallet_label,
-                        coin = coin
-                    );
-                    let body = t!(
-                        translate,
-                        "widget.hyperliquid_wallet.toast_position_flip_body",
-                        direction = direction,
-                        notional = notional_str
-                    );
-                    ToastItem::new(ToastTone::Warning, title).detail(body)
-                }
-                WalletAlertEventKind::LargeFill | WalletAlertEventKind::LargeTransfer => {
-                    let title = t!(
-                        translate,
-                        "widget.hyperliquid_wallet.toast_large_fill_title",
-                        wallet = wallet_label,
-                        direction = direction,
-                        coin = coin
-                    );
-                    let body = t!(
-                        translate,
-                        "widget.hyperliquid_wallet.toast_large_fill_body",
-                        notional = notional_str,
-                        price = price_str
-                    );
-                    ToastItem::new(ToastTone::Info, title).detail(body)
-                }
-            }
-        }
-        CandidatePayload::Ledger { event, notional } => {
-            let kind_label = translate.text(ledger_kind_label_key(event.kind.as_str()));
-            let asset = event.asset.as_deref().unwrap_or("USDC");
-            let amount_str = if privacy_mode {
-                SmolStr::new_static(PRIVACY_MASK)
-            } else {
-                event
-                    .amount
-                    .map(|amt| precision.format_asset_quantity(asset, amt.abs()))
-                    .unwrap_or_else(|| SmolStr::new_static("--"))
-            };
-            let notional_str = if privacy_mode {
-                SmolStr::new_static(PRIVACY_MASK)
-            } else {
-                format_compact_usd(decimal_to_f64(*notional))
-            };
-            let title = t!(
-                translate,
-                "widget.hyperliquid_wallet.toast_large_transfer_title",
-                wallet = wallet_label,
-                kind = kind_label
-            );
-            let body = t!(
-                translate,
-                "widget.hyperliquid_wallet.toast_large_transfer_body",
-                amount = amount_str,
-                asset = asset,
-                notional = notional_str
-            );
-            ToastItem::new(ToastTone::Info, title).detail(body)
-        }
-    }
+        _ => "widget.hyperliquid_wallet.orders.status_open",
+    };
+    translate.text(key)
 }

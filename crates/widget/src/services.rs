@@ -18,7 +18,7 @@ use market_model::{
     ports::VenueDirectory,
     venue::{VenueId, venue_requires_credentials},
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::runtime::Handle;
@@ -126,6 +126,7 @@ impl CatalogState {
 #[derive(Default)]
 pub struct ServiceMap {
     entries: RwLock<AHashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+    init_locks: Mutex<AHashMap<TypeId, Arc<Mutex<()>>>>,
 }
 
 impl ServiceMap {
@@ -152,10 +153,18 @@ impl ServiceMap {
         if let Some(existing) = self.get::<T>() {
             return existing;
         }
+        let key = TypeId::of::<Arc<T>>();
+        let type_lock = {
+            let mut locks = self.init_locks.lock();
+            Arc::clone(locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+        };
+        let _init_guard = type_lock.lock();
+        if let Some(existing) = self.get::<T>() {
+            return existing;
+        }
+        let boxed: Arc<dyn Any + Send + Sync> = Arc::new(init());
         let mut guard = self.entries.write();
-        let entry = guard
-            .entry(TypeId::of::<Arc<T>>())
-            .or_insert_with(|| Arc::new(init()));
+        let entry = guard.entry(key).or_insert(boxed);
         Arc::clone(entry.downcast_ref::<Arc<T>>().expect("service type match"))
     }
 

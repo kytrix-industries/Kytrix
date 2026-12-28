@@ -109,6 +109,7 @@ pub struct ShellApp {
     host: WidgetHost,
     workspace_store: Arc<WorkspaceStore>,
     manager: WorkspaceManager,
+    widget_runtime_handles: widget_registry::host_services::WidgetHostRuntimeHandles,
     titlebar: TitleBar,
     workspace_popover: WorkspacePopover,
     kytrix_popover: KytrixPopover,
@@ -286,6 +287,23 @@ impl ShellApp {
             .apply_policy(&audio_policy_from_settings(&initial_cfg.audio));
         host.services
             .insert::<audio::hub::AudioHub>(Arc::clone(&services.audio));
+        let (widget_runtime_handles, hl_recovery) =
+            widget_registry::host_services::WidgetHostRuntimeHandles::install(
+                &host,
+                services.hyperliquid_wallets_path.clone(),
+            );
+        if let Some(recovery) = hl_recovery {
+            let backup = recovery.backup_path.display().to_string();
+            let title = host.language.translate().format(
+                "widget.hyperliquid_wallet.error.address_book_recovered",
+                &[("path", &backup)],
+            );
+            let mut item = ToastItem::new(ToastTone::Warning, title);
+            if !recovery.reason.is_empty() {
+                item = item.detail(SmolStr::new(recovery.reason));
+            }
+            pending_widget_toasts.lock().push(item);
+        }
         let default_ws_name = match initial_cfg.locale {
             Locale::En => "Workspace 1",
             Locale::ZhCn => "工作区 1",
@@ -515,6 +533,7 @@ impl ShellApp {
             host,
             workspace_store,
             manager,
+            widget_runtime_handles,
             titlebar,
             workspace_popover,
             kytrix_popover,
@@ -1653,6 +1672,7 @@ impl ShellApp {
         let store = Arc::clone(&self.workspace_store);
         let _ = self.services.runtime.block_on(store.flush());
         let _ = self.services.config.flush();
+        self.widget_runtime_handles.shutdown();
         self.services.updater.shutdown();
         if let Some(transport) = &self.services.transport {
             let t = Arc::clone(transport);

@@ -3,8 +3,6 @@ use std::{
     rc::Rc,
 };
 
-use data_core::{address::EvmAddress, decimal::Decimal};
-use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
@@ -13,2296 +11,2536 @@ use ui::{
     chart::ChartContent,
     color::Color,
     controls::{
-        button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
-        feedback::{Badge, BadgeHandle, BadgeTone},
+        feedback::{
+            Badge, BadgeHandle, BadgeTone, ProgressBar, ProgressBarHandle, RatioBar, RatioBarHandle,
+        },
+        navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{HoverCard, PersistentHoverCardHandle},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
     },
     event::PointerButton,
     finance::{
         gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState},
-        plot_frame::PlotTooltipLine,
-        treemap::{TreemapCallbacks, TreemapItem, TreemapPool},
+        treemap::{TreemapCallbacks, TreemapPool},
     },
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     kit::context::UiContext,
     math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     runtime::types::Dispatcher,
-    style::{Cursor, VisualStyle},
+    style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextAlign,
-    theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    theme::{SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
 use widget::services::LanguageState;
 
 use crate::{
-    analytics::ExecutionTimelineModel,
-    charts::{
-        BuiltCoinBarScene, BuiltSeriesScene, BuiltTimelineScene, EquityChartMode, HudSnapshot,
-        SceneScratch, TimelineHoverParams, build_coin_pnl_base, build_coin_pnl_hover,
-        build_daily_pnl_base, build_daily_pnl_hover, build_drawdown_base, build_drawdown_hover,
-        build_drawdown_hover_at_index, build_equity_pnl_base, build_equity_pnl_hover,
-        build_exposure_treemap_items, build_timeline_base, build_timeline_hover, coin_hit_slot,
-        timeline_hit_bucket,
+    analytics::{ExposureRiskSummary, PortfolioAnalyticsOutput},
+    config::AnalyticsSeriesMode,
+    engine::OverviewWalletRow,
+    format::{
+        PrivacyMask, format_date_short, format_leverage, format_pct, format_profit_factor,
+        format_signed_pct,
     },
-    config::{
-        HistoryWindow, HyperliquidWalletConfig, PortfolioRange, PortfolioScope, TimelineMetric,
-        TimelineWindow,
+    scene::{
+        ChartBuildOutput, CoinBarHitBox, SceneScratch, build_coin_net_pnl_chart,
+        build_daily_net_pnl_chart, build_drawdown_chart, build_equity_pnl_chart,
+        build_exposure_chart_data, hit_test_bar_index, hit_test_coin_bar, snap_hover_timestamp,
     },
-    engine::{FastPriceBook, WalletAccountState},
-    format::{PrivacyMask, format_pct},
-    view::types::{
-        GpuRatioBar, LayoutMode, ViewAction, bump_analytics_rebuild, bump_chart_base_rebuild,
-        bump_hover_card_rebuild, bump_slot_update, col_g, col_w, ls, row_c, row_w, single_line_ts,
-        update_text_diff,
+    view::{
+        actions::{ActionSink, ViewAction, bump_counter, push_action},
+        overview::sync_axis_ticks,
+        shell::single_line_ts,
+        text_sync::{FixedBoxText, mount_box_plain, set_pointer_transparent},
     },
+    viewport::WidthTier,
 };
 
-const EQ_CARD_H_PX: f32 = 136.0;
-const DD_CARD_H_PX: f32 = 82.0;
-const MID_CARD_H_PX: f32 = 196.0;
-const BOT_CARD_H_PX: f32 = 156.0;
-const SECTION_GAP_PX: f32 = 6.0;
-const MAX_COIN_BAR_LABELS: usize = 12;
-const HOVER_CARD_WIDTH_PX: f32 = 244.0;
+const CHART_MAIN_H_PX: f32 = 176.0;
+const CHART_DD_H_PX: f32 = 84.0;
+const CHART_BAR_H_PX: f32 = 164.0;
+const TREEMAP_H_PX: f32 = 140.0;
+const MAX_Y_TICKS: usize = 6;
+const MAX_X_TICKS: usize = 6;
+const MAX_DD_Y_TICKS: usize = 4;
+const MAX_DD_X_TICKS: usize = 5;
+const MAX_COIN_BARS: usize = 12;
+const COMPARE_ROWS_CAP: usize = 8;
+const NARROW_EXP_ROWS_CAP: usize = 6;
 
-struct AnalyticsHoverCardDom {
-    handle: PersistentHoverCardHandle,
-    surface_painted: bool,
-    last_anchor: Option<NodeId>,
-    title: NodeId,
-    lines: [(NodeId, NodeId); 4],
-    last_title: SmolStr,
-    last_lines: [(SmolStr, SmolStr, Color); 4],
+pub struct AnalyticsSyncInput<'a> {
+    pub is_single_wallet: bool,
+    pub series_mode: AnalyticsSeriesMode,
+    pub show_drawdown: bool,
+    pub width_tier: WidthTier,
+    pub privacy: bool,
+    pub output: &'a PortfolioAnalyticsOutput,
+    pub exposure: &'a ExposureRiskSummary,
+    pub wallet_rows: &'a [OverviewWalletRow],
+    pub tz: UtcOffset,
+    pub lang: &'a LanguageState,
 }
 
-impl AnalyticsHoverCardDom {
-    fn mount(ctx: &mut UiContext<'_>) -> Self {
-        bump_hover_card_rebuild();
-        let theme = ctx.theme.clone();
-        let p = theme.palette;
-        let sp = theme.spacing;
-        let mut nodes_out: Option<(NodeId, [(NodeId, NodeId); 4])> = None;
+struct CompareRowSlot {
+    root: NodeId,
+    name: FixedBoxText,
+    equity: FixedBoxText,
+    upnl: FixedBoxText,
+    margin: FixedBoxText,
+    visible: bool,
+}
 
-        let handle = HoverCard::new()
-            .side(PopupSide::Top)
-            .align(PopupAlign::Center)
-            .offset(8.0)
-            .margin(8.0)
-            .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::all(sp.sm))
-            .animate_enter(false)
-            .mount_persistent(ctx, |c, root| {
-                let title = c.mount_text_styled(
-                    root,
-                    SmolStr::new_static(""),
-                    single_line_ts(
-                        &c.theme,
-                        TextRole::CompactLabel,
-                        p.text_primary,
-                        TextAlign::Start,
-                    ),
-                    ls().width_percent(1.0),
-                );
-                c.window.set_pointer_transparent(title, true);
+struct NarrowExposureRowSlot {
+    root: NodeId,
+    coin: FixedBoxText,
+    notional: FixedBoxText,
+    roe: FixedBoxText,
+    visible: bool,
+}
 
-                let mut mk_line = || -> (NodeId, NodeId) {
-                    let row = c.mount_box(
-                        root,
-                        row_w(sp.sm.0).justify_between(),
-                        VisualStyle::default(),
-                    );
-                    c.window.set_pointer_transparent(row, true);
-                    let l = c.mount_text_styled(
-                        row,
-                        SmolStr::new_static(""),
-                        single_line_ts(&c.theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-                        ls().flex_shrink(0.0),
-                    );
-                    c.window.set_pointer_transparent(l, true);
-                    let v = c.mount_text_styled(
-                        row,
-                        SmolStr::new_static(""),
-                        single_line_ts(
-                            &c.theme,
-                            TextRole::NumericCompact,
-                            p.text_primary,
-                            TextAlign::End,
-                        ),
-                        ls().flex_grow(1.0).min_width(px(0.0)),
-                    );
-                    c.window.set_pointer_transparent(v, true);
-                    (l, v)
-                };
+struct AnalyticsHoverRow {
+    row: NodeId,
+    label: FixedBoxText,
+    value: FixedBoxText,
+    visible: bool,
+}
 
-                let lines = [mk_line(), mk_line(), mk_line(), mk_line()];
-                nodes_out = Some((title, lines));
-            });
-
-        let (title, lines) = nodes_out.expect("analytics hover nodes");
-        Self {
-            handle,
-            surface_painted: false,
-            last_anchor: None,
-            title,
-            lines,
-            last_title: SmolStr::new_static(""),
-            last_lines: std::array::from_fn(|_| {
-                (
-                    SmolStr::new_static(""),
-                    SmolStr::new_static(""),
-                    p.text_primary,
-                )
-            }),
-        }
-    }
-
-    fn show(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        anchor: NodeId,
-        title: SmolStr,
-        lines: &[PlotTooltipLine],
-    ) {
-        let p = theme.palette;
-        if !self.surface_painted {
-            self.surface_painted = true;
-            self.handle.apply_theme(window, theme);
-        }
-        if self.last_title != title {
-            self.last_title = title.clone();
-            window.set_text_paint_only(self.title, title);
-        }
-        for (idx, &(ln, vn)) in self.lines.iter().enumerate() {
-            if let Some(line) = lines.get(idx) {
-                if self.last_lines[idx].0 != line.label {
-                    self.last_lines[idx].0 = line.label.clone();
-                    window.set_text_paint_only(ln, line.label.clone());
-                }
-                if self.last_lines[idx].1 != line.value {
-                    self.last_lines[idx].1 = line.value.clone();
-                    window.set_text_paint_only(vn, line.value.clone());
-                }
-                if self.last_lines[idx].2 != line.color {
-                    self.last_lines[idx].2 = line.color;
-                    window.set_text_color(vn, line.color);
-                }
-            } else {
-                if !self.last_lines[idx].0.is_empty() {
-                    self.last_lines[idx].0 = SmolStr::new_static("");
-                    window.set_text_paint_only(ln, SmolStr::new_static(""));
-                }
-                if !self.last_lines[idx].1.is_empty() {
-                    self.last_lines[idx].1 = SmolStr::new_static("");
-                    window.set_text_paint_only(vn, SmolStr::new_static(""));
-                }
-                if self.last_lines[idx].2 != p.text_primary {
-                    self.last_lines[idx].2 = p.text_primary;
-                    window.set_text_color(vn, p.text_primary);
-                }
-            }
-        }
-        if !self.handle.is_visible() || self.last_anchor != Some(anchor) {
-            self.last_anchor = Some(anchor);
-            self.handle.show_anchored(window, anchor, theme);
-        }
-    }
-
-    fn hide(&mut self, window: &mut Window, theme: &Theme) {
-        self.last_anchor = None;
-        self.handle.hide(window, theme);
-    }
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ActiveHoverChart {
+    None,
+    Equity,
+    Daily,
+    Coin,
 }
 
 pub struct AnalyticsView {
-    root: NodeId,
-    viewport: NodeId,
-    content_layer: NodeId,
-    scrollbar: OverlayScrollbarHandle,
-
-    eq_card: NodeId,
-    eq_title: NodeId,
-    eq_hud_val: NodeId,
-    eq_hud_sub: NodeId,
-    eq_mode_seg: SegmentedControlHandle,
-    eq_chart_box: NodeId,
-    eq_base_chart: NodeId,
-    eq_hover_chart: NodeId,
+    scroll: ScrollAreaHandle,
+    compare_card: NodeId,
+    compare_title: FixedBoxText,
+    compare_slots: Vec<CompareRowSlot>,
+    compare_visible: bool,
+    row_top: NodeId,
+    row_bottom: NodeId,
+    chart1_card: NodeId,
+    chart2_card: NodeId,
+    chart3_card: NodeId,
+    chart4_card: NodeId,
+    eq_title: FixedBoxText,
+    eq_notice_badge_wrap: NodeId,
+    eq_notice_badge: BadgeHandle,
+    eq_notice_visible: bool,
+    eq_host: NodeId,
+    eq_base: NodeId,
+    eq_crosshair_v: NodeId,
+    eq_hover_dot: NodeId,
     eq_empty: NodeId,
-    eq_scene: Option<BuiltSeriesScene>,
-    eq_base_sig: Option<(EvmAddress, u64, u8, u8, u8, i32, bool, u32, u32)>,
-    last_eq_hud_val: (SmolStr, Color),
-    last_eq_hud_sub: (SmolStr, Color),
-
-    dd_card: NodeId,
-    dd_title: NodeId,
-    dd_hud_val: NodeId,
-    dd_hud_sub: NodeId,
-    dd_chart_box: NodeId,
-    dd_base_chart: NodeId,
-    dd_hover_chart: NodeId,
-    dd_scene: Option<BuiltSeriesScene>,
-    dd_base_sig: Option<(EvmAddress, u64, u8, u8, i32, u32, u32)>,
-    last_dd_hud_val: (SmolStr, Color),
-    last_dd_hud_sub: (SmolStr, Color),
-
-    mid_row: NodeId,
-    exp_card: NodeId,
-    exp_title: NodeId,
-    risk_badge: BadgeHandle,
-    treemap_host: NodeId,
-    treemap: TreemapPool,
-    treemap_items: Vec<TreemapItem>,
-    treemap_sig: Option<(EvmAddress, u64, u64, bool, u32, u32)>,
-    treemap_struct_sig: Option<(EvmAddress, u64, bool, u32, u32)>,
-    exp_kpi_sig: Option<(EvmAddress, u64, u64, u64, bool, i18n::locale::Locale)>,
-    margin_gauge: ArcGaugeHandle,
-    last_gauge_sig: Option<(u8, u8)>,
-    ls_bar: GpuRatioBar,
-    ls_label: NodeId,
-    last_ls_text: (SmolStr, Color),
-
-    alpha_card: NodeId,
-    alpha_title: NodeId,
-    daily_hud_val: NodeId,
-    last_daily_hud_val: (SmolStr, Color),
-    alpha_cells: [NodeId; 10],
-    last_alpha_vals: [(SmolStr, Color); 10],
-    alpha_cells_sig: Option<(EvmAddress, u64, u64, u8, i64, bool, i18n::locale::Locale)>,
-    daily_chart_box: NodeId,
-    daily_base_chart: NodeId,
-    daily_hover_chart: NodeId,
-    daily_scene: Option<BuiltSeriesScene>,
-    daily_base_sig: Option<(EvmAddress, u64, u64, u8, i32, bool, u32, u32)>,
-
-    bot_row: NodeId,
-    coin_card: NodeId,
-    coin_title: NodeId,
-    coin_chart_box: NodeId,
-    coin_base_chart: NodeId,
-    coin_hover_chart: NodeId,
-    coin_labels: [NodeId; MAX_COIN_BAR_LABELS],
-    last_coin_labels: [(SmolStr, f32, bool); MAX_COIN_BAR_LABELS],
-    coin_scene: Option<BuiltCoinBarScene>,
-    coin_base_sig: Option<(EvmAddress, u64, u64, u8, bool, u32, u32)>,
-
-    tl_card: NodeId,
-    tl_title: NodeId,
-    tl_hint: NodeId,
-    tl_win_seg: SegmentedControlHandle,
-    tl_metric_seg: SegmentedControlHandle,
-    tl_chart_box: NodeId,
-    tl_base_chart: NodeId,
-    tl_hover_chart: NodeId,
-    tl_scene: Option<BuiltTimelineScene>,
-    tl_base_sig: Option<(EvmAddress, u64, u8, u8, bool, i32, u32, u32)>,
-    last_eq_hover_sig: Option<(usize, bool)>,
-    last_dd_hover_hud: Option<(usize, bool)>,
-    last_daily_hover_sig: Option<(usize, bool)>,
-    last_coin_hover_sig: Option<(usize, bool)>,
-    last_tl_hover_sig: Option<(usize, bool)>,
-
-    hover_card: AnalyticsHoverCardDom,
-    visible: bool,
-    scroll_y: f32,
-    scroll_y_ref: Rc<Cell<f32>>,
-    last_translate_y: f32,
-    last_vp_h: f32,
-    last_sb_state: (f32, f32, f32),
-    row_opacity: [bool; 4],
-    last_mode: Option<LayoutMode>,
-    last_locale: Option<i18n::locale::Locale>,
-    last_risk_sig: Option<u8>,
+    eq_y_ticks: [FixedBoxText; MAX_Y_TICKS],
+    eq_x_ticks: [FixedBoxText; MAX_X_TICKS],
+    eq_y_shown: [bool; MAX_Y_TICKS],
+    eq_x_shown: [bool; MAX_X_TICKS],
+    dd_wrap: NodeId,
+    dd_label: FixedBoxText,
+    dd_host: NodeId,
+    dd_base: NodeId,
+    dd_crosshair_v: NodeId,
+    dd_y_ticks: [FixedBoxText; MAX_DD_Y_TICKS],
+    dd_x_ticks: [FixedBoxText; MAX_DD_X_TICKS],
+    dd_y_shown: [bool; MAX_DD_Y_TICKS],
+    dd_x_shown: [bool; MAX_DD_X_TICKS],
+    dd_visible: bool,
+    exp_title: FixedBoxText,
+    exp_ratio_bar: RatioBarHandle,
+    exp_long_txt: FixedBoxText,
+    exp_short_txt: FixedBoxText,
+    exp_net_txt: FixedBoxText,
+    exp_gauge_wrap: NodeId,
+    exp_gauge: ArcGaugeHandle,
+    exp_bar_wrap: NodeId,
+    exp_bar: ProgressBarHandle,
+    exp_bar_val: FixedBoxText,
+    exp_treemap_wrap: NodeId,
+    exp_treemap: TreemapPool,
+    exp_treemap_empty: NodeId,
+    exp_narrow_list: NodeId,
+    exp_narrow_rows: Vec<NarrowExposureRowSlot>,
+    exp_narrow_mode: Option<bool>,
+    daily_title: FixedBoxText,
+    sc_net_val: FixedBoxText,
+    sc_trading_val: FixedBoxText,
+    sc_funding_val: FixedBoxText,
+    sc_fees_val: FixedBoxText,
+    sc_winrate_val: FixedBoxText,
+    sc_pf_val: FixedBoxText,
+    sc_dd_val: FixedBoxText,
+    sc_ls_val: FixedBoxText,
+    sc_labels: [FixedBoxText; 8],
+    daily_host: NodeId,
+    daily_base: NodeId,
+    daily_crosshair_v: NodeId,
+    daily_empty: NodeId,
+    daily_y_ticks: [FixedBoxText; MAX_Y_TICKS],
+    daily_x_ticks: [FixedBoxText; MAX_X_TICKS],
+    daily_y_shown: [bool; MAX_Y_TICKS],
+    daily_x_shown: [bool; MAX_X_TICKS],
+    coin_title: FixedBoxText,
+    coin_hint: FixedBoxText,
+    coin_host: NodeId,
+    coin_base: NodeId,
+    coin_crosshair_v: NodeId,
+    coin_empty: NodeId,
+    coin_y_ticks: [FixedBoxText; MAX_Y_TICKS],
+    coin_x_ticks: [FixedBoxText; MAX_X_TICKS],
+    coin_y_shown: [bool; MAX_Y_TICKS],
+    coin_x_shown: [bool; MAX_X_TICKS],
+    hover_card: PersistentHoverCardHandle,
+    hc_title: FixedBoxText,
+    hc_rows: [AnalyticsHoverRow; 5],
+    eq_build: ChartBuildOutput,
+    dd_build: ChartBuildOutput,
+    daily_build: ChartBuildOutput,
+    coin_build: ChartBuildOutput,
+    coin_hit_boxes: Vec<CoinBarHitBox>,
+    cached_eq_series: Vec<(i64, f64)>,
+    cached_dd_series: Vec<crate::analytics::DrawdownPoint>,
+    cached_daily: Vec<crate::analytics::DailyPnlBucket>,
+    cached_coins: Vec<crate::analytics::CoinPnlAttribution>,
+    cached_treemap_coins: Vec<SmolStr>,
+    active_hover: ActiveHoverChart,
+    last_hover_idx: Option<usize>,
+    last_hover_cursor: Option<(f32, f32)>,
+    hovered_treemap: Option<usize>,
+    viewport_w: f32,
+    last_wide: Option<bool>,
+    last_chart1_sig: u64,
+    last_chart1_privacy: Option<bool>,
+    last_chart1_cw: f32,
+    last_chart3_sig: u64,
+    last_chart3_privacy: Option<bool>,
+    last_chart3_cw: f32,
+    last_chart4_sig: u64,
+    last_chart4_privacy: Option<bool>,
+    last_chart4_cw: f32,
+    last_gauge_sig: u64,
+    last_treemap_struct_sig: u64,
+    last_treemap_privacy: Option<bool>,
+    eq_empty_shown: Option<bool>,
+    exp_treemap_empty_shown: Option<bool>,
+    daily_empty_shown: Option<bool>,
+    coin_empty_shown: Option<bool>,
     scratch: SceneScratch,
 }
 
 impl AnalyticsView {
     pub fn mount(
-        ctx: &mut UiContext<'_>,
         parent: NodeId,
-        config: &HyperliquidWalletConfig,
-        actions: Rc<RefCell<Vec<ViewAction>>>,
-        dispatcher: Dispatcher,
+        ctx: &mut UiContext<'_>,
         lang: &LanguageState,
+        actions: ActionSink,
+        dispatcher: Dispatcher,
     ) -> Self {
-        bump_analytics_rebuild();
         let theme = ctx.theme.clone();
-        let p = theme.palette;
-        let sp = theme.spacing;
+        let (p, sp) = (theme.palette, theme.spacing);
+        let tr = lang.translate();
 
-        let root = ctx.mount_box(
-            parent,
-            ls().column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let scroll = ScrollArea::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .padding(LogicalEdges::all(sp.sm)),
+            )
+            .mount(ctx, parent);
 
-        let viewport = ctx.mount_box(
-            root,
-            ls().column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let content_layer = ctx.mount_box(
-            viewport,
-            col_w(SECTION_GAP_PX)
-                .padding(LogicalEdges::all(sp.sm))
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        let eq_card = ctx.mount_surface(
-            content_layer,
-            SurfaceRole::SectionCard,
-            col_w(sp.xs.0)
-                .height(px(EQ_CARD_H_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::all(sp.sm))
-                .overflow_hidden(),
-        );
-        let eq_hdr = ctx.mount_box(
-            eq_card,
-            row_w(sp.xs.0).align_center().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let eq_title = ctx.mount_text_styled(
-            eq_hdr,
-            lang.text("widget.hyperliquid_wallet.chart_equity_pnl"),
-            single_line_ts(
-                &theme,
-                TextRole::PanelTitle,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().flex_shrink(0.0),
-        );
-        let eq_hud_val = ctx.mount_text_styled(
-            eq_hdr,
-            SmolStr::new_static("--"),
-            single_line_ts(
-                &theme,
-                TextRole::NumericCompact,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().flex_shrink(1.0).min_width(px(0.0)),
-        );
-        let eq_hud_sub = ctx.mount_text_styled(
-            eq_hdr,
-            SmolStr::new_static(""),
-            single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-            ls().flex_grow(1.0).min_width(px(0.0)),
-        );
-
-        let q = Rc::clone(&actions);
-        let d = dispatcher.clone();
-        let eq_mode_seg = SegmentedControl::new(
-            vec![
-                SegmentedOption::new(
-                    "equity",
-                    lang.text("widget.hyperliquid_wallet.chart_mode_equity"),
-                ),
-                SegmentedOption::new("pnl", lang.text("widget.hyperliquid_wallet.chart_mode_pnl")),
-            ],
-            0,
-        )
-        .size(ControlSize::Xs)
-        .mount_with(ctx, eq_hdr, move |idx| {
-            let mode = if idx == 1 {
-                EquityChartMode::CumulativePnl
-            } else {
-                EquityChartMode::Equity
-            };
-            q.borrow_mut().push(ViewAction::SetEquityChartMode(mode));
-            d.wake();
+        let a_vr = Rc::clone(&actions);
+        let d_vr = dispatcher.clone();
+        ctx.window.on_layout_change(scroll.outer(), move |geom, _| {
+            let w = geom.world_rect.size.width.0;
+            let h = geom.world_rect.size.height.0;
+            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                push_action(
+                    &a_vr,
+                    &d_vr,
+                    ViewAction::AnalyticsViewportResized {
+                        width: w,
+                        height: h,
+                    },
+                );
+            }
         });
 
-        let eq_chart_box = ctx.mount_box(
-            eq_card,
-            ls().width_percent(1.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(40.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
+        let root_col = mount_box_plain(
+            ctx,
+            scroll.viewport(),
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .gap(px(0.0), sp.sm),
         );
-        ctx.set_cursor(eq_chart_box, Cursor::Crosshair);
-        let eq_base_chart = ctx.mount_chart(eq_chart_box, ChartContent::default(), ls().fill());
-        ctx.set_local_layer(eq_base_chart, LocalLayer::Base);
-        ctx.window.set_pointer_transparent(eq_base_chart, true);
-        let eq_hover_chart = ctx.mount_chart(
-            eq_chart_box,
-            ChartContent::default(),
-            ls().absolute().inset_all(px(0.0)),
-        );
-        ctx.set_local_layer(eq_hover_chart, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(eq_hover_chart, true);
-        let eq_empty = ctx.mount_text_styled(
-            eq_chart_box,
-            lang.text("widget.hyperliquid_wallet.chart_no_data"),
-            single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Center),
-            ls().absolute().inset_xy(px(12.0), px(36.0)),
-        );
-        ctx.window.set_pointer_transparent(eq_empty, true);
-        ctx.window
-            .set_motion_scalar(eq_empty, PropertyKind::Opacity, 0.0);
 
-        let q = Rc::clone(&actions);
-        let d = dispatcher.clone();
-        ctx.window
-            .on_event(eq_chart_box, EventPhase::Target, move |ev, _| {
-                match ev.event {
-                    RoutedEvent::PointerMove { position, .. } => {
-                        q.borrow_mut().push(ViewAction::EquityChartHover(position));
-                        d.wake();
-                        Propagation::Continue
-                    }
-                    RoutedEvent::PointerLeave => {
-                        q.borrow_mut().push(ViewAction::EquityChartLeave);
-                        d.wake();
-                        Propagation::Continue
-                    }
-                    _ => Propagation::Continue,
-                }
-            });
+        let title_ts = single_line_ts(
+            &theme,
+            TextRole::SectionTitle,
+            p.text_primary,
+            TextAlign::Start,
+        );
+        let meta_ts = single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start);
+        let tick_y_ts =
+            single_line_ts(&theme, TextRole::NumericCompact, p.text_dim, TextAlign::End);
+        let tick_x_ts = single_line_ts(
+            &theme,
+            TextRole::NumericCompact,
+            p.text_dim,
+            TextAlign::Center,
+        );
 
-        let dd_card = ctx.mount_surface(
-            content_layer,
+        let compare_card = ctx.mount_surface(
+            root_col,
             SurfaceRole::SectionCard,
-            col_w(sp.xs.0)
-                .height(px(DD_CARD_H_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::all(sp.sm))
-                .overflow_hidden(),
+            LayoutStyle::default().display_none(),
         );
-        let dd_hdr = ctx.mount_box(
-            dd_card,
-            row_w(sp.xs.0).align_center().flex_shrink(0.0),
-            VisualStyle::default(),
+        let cmp_txt = tr.text("widget.hyperliquid_wallet.analytics.bundle_comparison_title");
+        let cmp_tn = ctx.mount_text_styled(
+            compare_card,
+            cmp_txt.clone(),
+            title_ts.clone(),
+            LayoutStyle::default().width_percent(1.0),
         );
-        let dd_title = ctx.mount_text_styled(
-            dd_hdr,
-            lang.text("widget.hyperliquid_wallet.chart_drawdown"),
-            single_line_ts(
-                &theme,
-                TextRole::PanelTitle,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().flex_shrink(0.0),
+        let compare_title = FixedBoxText::new(cmp_tn, cmp_txt, &title_ts);
+        let mut compare_slots = Vec::with_capacity(COMPARE_ROWS_CAP);
+        for _ in 0..COMPARE_ROWS_CAP {
+            compare_slots.push(mount_compare_row(ctx, compare_card));
+        }
+
+        let row_top = mount_box_plain(
+            ctx,
+            root_col,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .gap(sp.sm, sp.sm),
         );
-        let dd_hud_val = ctx.mount_text_styled(
-            dd_hdr,
-            SmolStr::new_static("--"),
-            single_line_ts(
-                &theme,
-                TextRole::NumericCompact,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().flex_shrink(1.0).min_width(px(0.0)),
-        );
-        let dd_hud_sub = ctx.mount_text_styled(
-            dd_hdr,
-            SmolStr::new_static(""),
-            single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-            ls().flex_grow(1.0).min_width(px(0.0)),
+        let row_bottom = mount_box_plain(
+            ctx,
+            root_col,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .gap(sp.sm, sp.sm),
         );
 
-        let dd_chart_box = ctx.mount_box(
-            dd_card,
-            ls().width_percent(1.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(32.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.set_cursor(dd_chart_box, Cursor::Crosshair);
-        let dd_base_chart = ctx.mount_chart(dd_chart_box, ChartContent::default(), ls().fill());
-        ctx.set_local_layer(dd_base_chart, LocalLayer::Base);
-        ctx.window.set_pointer_transparent(dd_base_chart, true);
-        let dd_hover_chart = ctx.mount_chart(
-            dd_chart_box,
-            ChartContent::default(),
-            ls().absolute().inset_all(px(0.0)),
-        );
-        ctx.set_local_layer(dd_hover_chart, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(dd_hover_chart, true);
-
-        let q = Rc::clone(&actions);
-        let d = dispatcher.clone();
-        ctx.window
-            .on_event(dd_chart_box, EventPhase::Target, move |ev, _| {
-                match ev.event {
-                    RoutedEvent::PointerMove { position, .. } => {
-                        q.borrow_mut()
-                            .push(ViewAction::DrawdownChartHover(position));
-                        d.wake();
-                        Propagation::Continue
-                    }
-                    RoutedEvent::PointerLeave => {
-                        q.borrow_mut().push(ViewAction::DrawdownChartLeave);
-                        d.wake();
-                        Propagation::Continue
-                    }
-                    _ => Propagation::Continue,
-                }
-            });
-
-        let mid_row = ctx.mount_box(
-            content_layer,
-            row_w(SECTION_GAP_PX).flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        let exp_card = ctx.mount_surface(
-            mid_row,
+        let chart1_card = ctx.mount_surface(
+            row_top,
             SurfaceRole::SectionCard,
-            col_w(sp.xs.0)
-                .flex_grow(1.1)
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
                 .flex_basis(px(0.0))
                 .min_width(px(0.0))
-                .height(px(MID_CARD_H_PX))
                 .padding(LogicalEdges::all(sp.sm))
-                .overflow_hidden(),
+                .gap(px(0.0), sp.xs),
         );
-        let exp_hdr = ctx.mount_box(
-            exp_card,
-            row_w(sp.xs.0)
+        let eq_hdr = mount_box_plain(
+            ctx,
+            chart1_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
                 .align_center()
                 .justify_between()
-                .flex_shrink(0.0),
-            VisualStyle::default(),
+                .gap(sp.xs, px(0.0)),
         );
-        let exp_title = ctx.mount_text_styled(
-            exp_hdr,
-            lang.text("widget.hyperliquid_wallet.chart_exposure_allocation"),
-            single_line_ts(
-                &theme,
-                TextRole::PanelTitle,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().flex_shrink(1.0).min_width(px(0.0)),
+        let eq_t_txt = tr.text("widget.hyperliquid_wallet.analytics.chart_equity_pnl");
+        let eq_tn = ctx.mount_text_styled(
+            eq_hdr,
+            eq_t_txt.clone(),
+            title_ts.clone(),
+            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
         );
-        let risk_badge = Badge::new(lang.text("widget.hyperliquid_wallet.margin_risk_low"))
-            .tone(BadgeTone::Success)
-            .mount(ctx, exp_hdr);
+        let eq_title = FixedBoxText::new(eq_tn, eq_t_txt, &title_ts);
+        let eq_notice_badge_wrap =
+            mount_box_plain(ctx, eq_hdr, LayoutStyle::default().display_none());
+        let eq_notice_badge = Badge::new("")
+            .tone(BadgeTone::Info)
+            .mount(ctx, eq_notice_badge_wrap);
 
-        let exp_body = ctx.mount_box(
-            exp_card,
-            row_w(sp.sm.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let treemap_host = ctx.mount_box(
-            exp_body,
-            ls().flex_grow(1.0)
-                .height_percent(1.0)
-                .min_size(px(80.0), px(80.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let q_tm = Rc::clone(&actions);
-        let d_tm = dispatcher.clone();
-        let treemap = TreemapPool::mount(
+        let eq_host = mount_box_plain(
             ctx,
-            treemap_host,
+            chart1_card,
+            LayoutStyle::default()
+                .relative()
+                .width_percent(1.0)
+                .height(px(CHART_MAIN_H_PX))
+                .overflow_hidden(),
+        );
+        wire_chart_host_resize(ctx, eq_host, &actions, &dispatcher);
+        let eq_base = ctx.mount_chart(
+            eq_host,
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
+        );
+        ctx.set_local_layer(eq_base, LocalLayer::Base);
+        set_pointer_transparent(ctx, eq_base);
+
+        let eq_crosshair_v = mount_gpu_crosshair(ctx, eq_host, CHART_MAIN_H_PX);
+        let eq_hover_dot = mount_gpu_hover_dot(ctx, eq_host);
+        let eq_y_ticks = mount_y_ticks(ctx, eq_host, &tick_y_ts);
+        let eq_x_ticks = mount_x_ticks(ctx, eq_host, &tick_x_ts);
+        let eq_empty = ctx.mount_text(
+            eq_host,
+            tr.text("widget.hyperliquid_wallet.analytics.no_data"),
+            TextRole::Meta,
+            p.text_muted,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(12.0), px(74.0)),
+        );
+        set_pointer_transparent(ctx, eq_empty);
+        wire_chart_hover(
+            ctx,
+            eq_host,
+            &actions,
+            &dispatcher,
+            |lx, ly, pos| ViewAction::EquityChartHover {
+                local_x: lx,
+                local_y: ly,
+                screen_pos: pos,
+            },
+            ViewAction::EquityChartLeave,
+        );
+
+        let dd_wrap = mount_box_plain(ctx, chart1_card, LayoutStyle::default().display_none());
+        let dd_t_txt = tr.text("widget.hyperliquid_wallet.analytics.chart_drawdown_label");
+        let dd_tn = ctx.mount_text_styled(
+            dd_wrap,
+            dd_t_txt.clone(),
+            meta_ts.clone(),
+            LayoutStyle::default().width_percent(1.0),
+        );
+        let dd_label = FixedBoxText::new(dd_tn, dd_t_txt, &meta_ts);
+        let dd_host = mount_box_plain(
+            ctx,
+            dd_wrap,
+            LayoutStyle::default()
+                .relative()
+                .width_percent(1.0)
+                .height(px(CHART_DD_H_PX))
+                .overflow_hidden(),
+        );
+        let dd_base = ctx.mount_chart(
+            dd_host,
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
+        );
+        ctx.set_local_layer(dd_base, LocalLayer::Base);
+        set_pointer_transparent(ctx, dd_base);
+        let dd_crosshair_v = mount_gpu_crosshair(ctx, dd_host, CHART_DD_H_PX);
+        let dd_y_ticks = mount_y_ticks(ctx, dd_host, &tick_y_ts);
+        let dd_x_ticks = mount_x_ticks(ctx, dd_host, &tick_x_ts);
+        wire_chart_hover(
+            ctx,
+            dd_host,
+            &actions,
+            &dispatcher,
+            |lx, ly, pos| ViewAction::DrawdownChartHover {
+                local_x: lx,
+                local_y: ly,
+                screen_pos: pos,
+            },
+            ViewAction::DrawdownChartLeave,
+        );
+
+        let chart2_card = ctx.mount_surface(
+            row_top,
+            SurfaceRole::SectionCard,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .flex_basis(px(0.0))
+                .min_width(px(0.0))
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.xs),
+        );
+        let exp_t_txt = tr.text("widget.hyperliquid_wallet.analytics.chart_exposure_risk");
+        let exp_tn = ctx.mount_text_styled(
+            chart2_card,
+            exp_t_txt.clone(),
+            title_ts.clone(),
+            LayoutStyle::default().width_percent(1.0),
+        );
+        let exp_title = FixedBoxText::new(exp_tn, exp_t_txt, &title_ts);
+
+        let exp_top_row = mount_box_plain(
+            ctx,
+            chart2_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .gap(sp.sm, px(0.0)),
+        );
+        let exp_bias_col = mount_box_plain(
+            ctx,
+            exp_top_row,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .gap(px(0.0), sp.xs),
+        );
+        let exp_ratio_bar = RatioBar::new(0.5).height(px(6.0)).mount(ctx, exp_bias_col);
+        let exp_nums_row = mount_box_plain(
+            ctx,
+            exp_bias_col,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .justify_between()
+                .gap(sp.xs, px(0.0)),
+        );
+        let num_l = single_line_ts(
+            &theme,
+            TextRole::NumericCompact,
+            p.market_up,
+            TextAlign::Start,
+        );
+        let num_c = single_line_ts(
+            &theme,
+            TextRole::NumericCompact,
+            p.text_secondary,
+            TextAlign::Center,
+        );
+        let num_r = single_line_ts(
+            &theme,
+            TextRole::NumericCompact,
+            p.market_down,
+            TextAlign::End,
+        );
+        let el_n = ctx.mount_text_styled(
+            exp_nums_row,
+            SmolStr::new_static(""),
+            num_l.clone(),
+            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+        );
+        let en_n = ctx.mount_text_styled(
+            exp_nums_row,
+            SmolStr::new_static(""),
+            num_c.clone(),
+            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+        );
+        let es_n = ctx.mount_text_styled(
+            exp_nums_row,
+            SmolStr::new_static(""),
+            num_r.clone(),
+            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+        );
+        let exp_long_txt = FixedBoxText::new(el_n, SmolStr::new_static(""), &num_l);
+        let exp_net_txt = FixedBoxText::new(en_n, SmolStr::new_static(""), &num_c);
+        let exp_short_txt = FixedBoxText::new(es_n, SmolStr::new_static(""), &num_r);
+
+        let exp_gauge_wrap = mount_box_plain(
+            ctx,
+            exp_top_row,
+            LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        );
+        let gauge_colors = [p.success, p.info, p.warning, p.warning, p.danger];
+        let exp_gauge = ArcGauge::new(
+            0.0,
+            tr.text("widget.hyperliquid_wallet.kpi.margin_usage"),
+            px(132.0),
+            px(84.0),
+        )
+        .band_thresholds([35, 60, 75, 90])
+        .band_colors(gauge_colors)
+        .mount(ctx, exp_gauge_wrap);
+
+        let exp_bar_wrap = mount_box_plain(ctx, chart2_card, LayoutStyle::default().display_none());
+        let exp_bar = ProgressBar::new(0.0)
+            .height(px(6.0))
+            .tone(BadgeTone::Accent)
+            .mount(ctx, exp_bar_wrap);
+        let exp_bv_n = ctx.mount_text_styled(
+            exp_bar_wrap,
+            SmolStr::new_static("0.00%"),
+            meta_ts.clone(),
+            LayoutStyle::default().width_percent(1.0),
+        );
+        let exp_bar_val = FixedBoxText::new(exp_bv_n, SmolStr::new_static("0.00%"), &meta_ts);
+
+        let exp_treemap_wrap = mount_box_plain(
+            ctx,
+            chart2_card,
+            LayoutStyle::default()
+                .relative()
+                .width_percent(1.0)
+                .height(px(TREEMAP_H_PX))
+                .overflow_hidden(),
+        );
+        wire_chart_host_resize(ctx, exp_treemap_wrap, &actions, &dispatcher);
+        let a_tmh = Rc::clone(&actions);
+        let d_tmh = dispatcher.clone();
+        let a_tmc = Rc::clone(&actions);
+        let d_tmc = dispatcher.clone();
+        let exp_treemap = TreemapPool::mount(
+            ctx,
+            exp_treemap_wrap,
             TreemapCallbacks {
-                on_hover: Some(Rc::new(RefCell::new(move |opt_idx| {
-                    q_tm.borrow_mut().push(ViewAction::TreemapHover(opt_idx));
-                    d_tm.wake();
+                on_hover: Some(Rc::new(RefCell::new(move |idx| {
+                    push_action(&a_tmh, &d_tmh, ViewAction::TreemapTileHover(idx));
                 }))),
-                ..Default::default()
+                on_click: Some(Rc::new(RefCell::new(move |idx| {
+                    push_action(&a_tmc, &d_tmc, ViewAction::TreemapTileClick(idx));
+                }))),
+                on_context_menu: None,
+                on_group_click: None,
             },
         );
+        let exp_treemap_empty = ctx.mount_text(
+            exp_treemap_wrap,
+            tr.text("widget.hyperliquid_wallet.empty.no_positions"),
+            TextRole::Meta,
+            p.text_muted,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(12.0), px(58.0)),
+        );
+        set_pointer_transparent(ctx, exp_treemap_empty);
 
-        let gauge_col = ctx.mount_box(
-            exp_body,
-            col_g(sp.xs.0)
-                .width(px(124.0))
-                .flex_shrink(0.0)
-                .align_center()
-                .justify_center(),
-            VisualStyle::default(),
-        );
-        let gauge_bands = [
-            p.success,
-            p.severity_scale[0],
-            p.severity_scale[1],
-            p.severity_scale[2],
-            p.severity_scale[3],
-        ];
-        let margin_gauge = ArcGauge::new(
-            0.0,
-            lang.text("widget.hyperliquid_wallet.margin_health"),
-            px(116.0),
-            px(76.0),
-        )
-        .band_colors(gauge_bands)
-        .mount(ctx, gauge_col);
-        let ls_bar = GpuRatioBar::mount(ctx, gauge_col, 4.0);
-        let ls_label = ctx.mount_text_styled(
-            gauge_col,
-            SmolStr::new_static("--"),
-            single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Center),
-            ls().width_percent(1.0),
-        );
-
-        let alpha_card = ctx.mount_surface(
-            mid_row,
-            SurfaceRole::SectionCard,
-            col_w(sp.xs.0)
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .height(px(MID_CARD_H_PX))
-                .padding(LogicalEdges::all(sp.sm))
-                .overflow_hidden(),
-        );
-        let alpha_hdr = ctx.mount_box(
-            alpha_card,
-            row_w(sp.xs.0)
-                .align_center()
-                .justify_between()
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let alpha_title = ctx.mount_text_styled(
-            alpha_hdr,
-            lang.text("widget.hyperliquid_wallet.alpha_profile"),
-            single_line_ts(
-                &theme,
-                TextRole::PanelTitle,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().flex_shrink(0.0),
-        );
-        let daily_hud_val = ctx.mount_text_styled(
-            alpha_hdr,
-            SmolStr::new_static("--"),
-            single_line_ts(
-                &theme,
-                TextRole::NumericCompact,
-                p.text_primary,
-                TextAlign::End,
-            ),
-            ls().flex_grow(1.0).min_width(px(0.0)),
-        );
-
-        let alpha_grid = ctx.mount_box(
-            alpha_card,
-            row_w(sp.xs.0).wrap().flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        let label_keys = [
-            "widget.hyperliquid_wallet.alpha_win_rate",
-            "widget.hyperliquid_wallet.alpha_profit_factor",
-            "widget.hyperliquid_wallet.alpha_avg_win",
-            "widget.hyperliquid_wallet.alpha_avg_loss",
-            "widget.hyperliquid_wallet.alpha_realized_pnl",
-            "widget.hyperliquid_wallet.alpha_funding_pnl",
-            "widget.hyperliquid_wallet.alpha_fees",
-            "widget.hyperliquid_wallet.alpha_net_pnl",
-            "widget.hyperliquid_wallet.alpha_long_pnl",
-            "widget.hyperliquid_wallet.alpha_short_pnl",
-        ];
-        let mut cell_nodes = Vec::with_capacity(10);
-        for key in label_keys {
-            cell_nodes.push(ctx.mount_text_styled(
-                alpha_grid,
-                lang.text(key),
-                single_line_ts(
-                    &theme,
-                    TextRole::CompactLabel,
-                    p.text_primary,
-                    TextAlign::Start,
-                ),
-                ls().width_percent(0.31).min_width(px(120.0)).flex_grow(1.0),
-            ));
+        let exp_narrow_list =
+            mount_box_plain(ctx, chart2_card, LayoutStyle::default().display_none());
+        let mut exp_narrow_rows = Vec::with_capacity(NARROW_EXP_ROWS_CAP);
+        for _ in 0..NARROW_EXP_ROWS_CAP {
+            exp_narrow_rows.push(mount_narrow_exp_row(ctx, exp_narrow_list));
         }
-        let alpha_cells: [NodeId; 10] = cell_nodes.try_into().expect("10 alpha cells");
 
-        let daily_chart_box = ctx.mount_box(
-            alpha_card,
-            ls().width_percent(1.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(40.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.set_cursor(daily_chart_box, Cursor::Crosshair);
-        let daily_base_chart =
-            ctx.mount_chart(daily_chart_box, ChartContent::default(), ls().fill());
-        ctx.set_local_layer(daily_base_chart, LocalLayer::Base);
-        ctx.window.set_pointer_transparent(daily_base_chart, true);
-        let daily_hover_chart = ctx.mount_chart(
-            daily_chart_box,
-            ChartContent::default(),
-            ls().absolute().inset_all(px(0.0)),
-        );
-        ctx.set_local_layer(daily_hover_chart, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(daily_hover_chart, true);
-
-        let q = Rc::clone(&actions);
-        let d = dispatcher.clone();
-        ctx.window
-            .on_event(daily_chart_box, EventPhase::Target, move |ev, _| {
-                match ev.event {
-                    RoutedEvent::PointerMove { position, .. } => {
-                        q.borrow_mut().push(ViewAction::DailyChartHover(position));
-                        d.wake();
-                        Propagation::Continue
-                    }
-                    RoutedEvent::PointerLeave => {
-                        q.borrow_mut().push(ViewAction::DailyChartLeave);
-                        d.wake();
-                        Propagation::Continue
-                    }
-                    _ => Propagation::Continue,
-                }
-            });
-
-        let bot_row = ctx.mount_box(
-            content_layer,
-            row_w(SECTION_GAP_PX).flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        let coin_card = ctx.mount_surface(
-            bot_row,
+        let chart3_card = ctx.mount_surface(
+            row_bottom,
             SurfaceRole::SectionCard,
-            col_w(sp.xs.0)
+            LayoutStyle::default()
+                .column()
                 .flex_grow(1.0)
+                .flex_shrink(1.0)
                 .flex_basis(px(0.0))
                 .min_width(px(0.0))
-                .height(px(BOT_CARD_H_PX))
                 .padding(LogicalEdges::all(sp.sm))
-                .overflow_hidden(),
+                .gap(px(0.0), sp.xs),
         );
-        let coin_title = ctx.mount_text_styled(
-            coin_card,
-            lang.text("widget.hyperliquid_wallet.chart_coin_pnl"),
-            single_line_ts(
-                &theme,
-                TextRole::PanelTitle,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().width_percent(1.0).flex_shrink(0.0),
+        let daily_t_txt = tr.text("widget.hyperliquid_wallet.analytics.chart_net_pnl_daily");
+        let daily_tn = ctx.mount_text_styled(
+            chart3_card,
+            daily_t_txt.clone(),
+            title_ts.clone(),
+            LayoutStyle::default().width_percent(1.0),
         );
-        let coin_chart_box = ctx.mount_box(
-            coin_card,
-            ls().width_percent(1.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(48.0))
+        let daily_title = FixedBoxText::new(daily_tn, daily_t_txt, &title_ts);
+
+        let sc_row1 = mount_box_plain(
+            ctx,
+            chart3_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .justify_between()
+                .gap(sp.xs, px(0.0)),
+        );
+        let sc_row2 = mount_box_plain(
+            ctx,
+            chart3_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .justify_between()
+                .gap(sp.xs, px(0.0)),
+        );
+        let (sc_l0, sc_net_val) = mount_scorecard_cell(
+            ctx,
+            sc_row1,
+            tr.text("widget.hyperliquid_wallet.analytics.net_pnl"),
+        );
+        let (sc_l1, sc_trading_val) = mount_scorecard_cell(
+            ctx,
+            sc_row1,
+            tr.text("widget.hyperliquid_wallet.analytics.realized_trading_pnl"),
+        );
+        let (sc_l2, sc_funding_val) = mount_scorecard_cell(
+            ctx,
+            sc_row1,
+            tr.text("widget.hyperliquid_wallet.analytics.funding_pnl"),
+        );
+        let (sc_l3, sc_fees_val) = mount_scorecard_cell(
+            ctx,
+            sc_row1,
+            tr.text("widget.hyperliquid_wallet.analytics.fees"),
+        );
+        let (sc_l4, sc_winrate_val) = mount_scorecard_cell(
+            ctx,
+            sc_row2,
+            tr.text("widget.hyperliquid_wallet.analytics.win_rate"),
+        );
+        let (sc_l5, sc_pf_val) = mount_scorecard_cell(
+            ctx,
+            sc_row2,
+            tr.text("widget.hyperliquid_wallet.analytics.profit_factor"),
+        );
+        let (sc_l6, sc_dd_val) = mount_scorecard_cell(
+            ctx,
+            sc_row2,
+            tr.text("widget.hyperliquid_wallet.analytics.max_drawdown"),
+        );
+        let (sc_l7, sc_ls_val) = mount_scorecard_cell(
+            ctx,
+            sc_row2,
+            tr.text("widget.hyperliquid_wallet.analytics.long_pnl"),
+        );
+        let sc_labels = [sc_l0, sc_l1, sc_l2, sc_l3, sc_l4, sc_l5, sc_l6, sc_l7];
+
+        let daily_host = mount_box_plain(
+            ctx,
+            chart3_card,
+            LayoutStyle::default()
                 .relative()
+                .width_percent(1.0)
+                .height(px(CHART_BAR_H_PX))
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
-        ctx.set_cursor(coin_chart_box, Cursor::Crosshair);
-        let coin_labels: [NodeId; MAX_COIN_BAR_LABELS] = std::array::from_fn(|_| {
-            let lbl = ctx.mount_text_styled(
-                coin_chart_box,
-                SmolStr::new_static(""),
-                single_line_ts(&theme, TextRole::Meta, p.text_secondary, TextAlign::Start),
-                ls().display_none(),
-            );
-            ctx.window.set_pointer_transparent(lbl, true);
-            lbl
-        });
-        let coin_base_chart = ctx.mount_chart(coin_chart_box, ChartContent::default(), ls().fill());
-        ctx.set_local_layer(coin_base_chart, LocalLayer::Base);
-        ctx.window.set_pointer_transparent(coin_base_chart, true);
-        let coin_hover_chart = ctx.mount_chart(
-            coin_chart_box,
-            ChartContent::default(),
-            ls().absolute().inset_all(px(0.0)),
+        wire_chart_host_resize(ctx, daily_host, &actions, &dispatcher);
+        let daily_base = ctx.mount_chart(
+            daily_host,
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
         );
-        ctx.set_local_layer(coin_hover_chart, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(coin_hover_chart, true);
+        ctx.set_local_layer(daily_base, LocalLayer::Base);
+        set_pointer_transparent(ctx, daily_base);
+        let daily_crosshair_v = mount_gpu_crosshair(ctx, daily_host, CHART_BAR_H_PX);
+        let daily_y_ticks = mount_y_ticks(ctx, daily_host, &tick_y_ts);
+        let daily_x_ticks = mount_x_ticks(ctx, daily_host, &tick_x_ts);
+        let daily_empty = ctx.mount_text(
+            daily_host,
+            tr.text("widget.hyperliquid_wallet.analytics.no_data"),
+            TextRole::Meta,
+            p.text_muted,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(12.0), px(70.0)),
+        );
+        set_pointer_transparent(ctx, daily_empty);
+        wire_chart_hover(
+            ctx,
+            daily_host,
+            &actions,
+            &dispatcher,
+            |lx, ly, pos| ViewAction::DailyPnlChartHover {
+                local_x: lx,
+                local_y: ly,
+                screen_pos: pos,
+            },
+            ViewAction::DailyPnlChartLeave,
+        );
 
-        let q = Rc::clone(&actions);
-        let d = dispatcher.clone();
-        ctx.window
-            .on_event(coin_chart_box, EventPhase::Target, move |ev, _| {
-                match ev.event {
-                    RoutedEvent::PointerMove { position, .. } => {
-                        q.borrow_mut().push(ViewAction::CoinChartHover(position));
-                        d.wake();
-                        Propagation::Continue
-                    }
-                    RoutedEvent::PointerLeave => {
-                        q.borrow_mut().push(ViewAction::CoinChartLeave);
-                        d.wake();
-                        Propagation::Continue
-                    }
-                    _ => Propagation::Continue,
-                }
-            });
-
-        let tl_card = ctx.mount_surface(
-            bot_row,
+        let chart4_card = ctx.mount_surface(
+            row_bottom,
             SurfaceRole::SectionCard,
-            col_w(sp.xs.0)
-                .flex_grow(1.15)
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
                 .flex_basis(px(0.0))
                 .min_width(px(0.0))
-                .height(px(BOT_CARD_H_PX))
                 .padding(LogicalEdges::all(sp.sm))
-                .overflow_hidden(),
+                .gap(px(0.0), sp.xs),
         );
-        let tl_hdr = ctx.mount_box(
-            tl_card,
-            row_w(sp.xs.0)
+        let coin_hdr = mount_box_plain(
+            ctx,
+            chart4_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
                 .align_center()
                 .justify_between()
-                .wrap()
-                .flex_shrink(0.0),
-            VisualStyle::default(),
+                .gap(sp.xs, px(0.0)),
         );
-        let tl_title = ctx.mount_text_styled(
-            tl_hdr,
-            lang.text("widget.hyperliquid_wallet.chart_execution_timeline"),
-            single_line_ts(
-                &theme,
-                TextRole::PanelTitle,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().flex_shrink(0.0),
+        let coin_t_txt = tr.text("widget.hyperliquid_wallet.analytics.chart_coin_net_pnl");
+        let coin_tn = ctx.mount_text_styled(
+            coin_hdr,
+            coin_t_txt.clone(),
+            title_ts.clone(),
+            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
         );
-        let tl_ctrls = ctx.mount_box(tl_hdr, row_c(sp.xs.0), VisualStyle::default());
-        let q = Rc::clone(&actions);
-        let d = dispatcher.clone();
-        let tl_win_idx = TimelineWindow::ALL
-            .iter()
-            .position(|&w| w == config.timeline_window)
-            .unwrap_or(1);
-        let tl_win_seg = SegmentedControl::new(
-            TimelineWindow::ALL
-                .iter()
-                .map(|w| {
-                    let lbl = lang.text(w.label_key());
-                    SegmentedOption::new(lbl.clone(), lbl)
-                })
-                .collect(),
-            tl_win_idx,
-        )
-        .size(ControlSize::Xs)
-        .mount_with(ctx, tl_ctrls, move |idx| {
-            if let Some(&w) = TimelineWindow::ALL.get(idx) {
-                q.borrow_mut().push(ViewAction::SetTimelineWindow(w));
-                d.wake();
-            }
-        });
-
-        let q = Rc::clone(&actions);
-        let d = dispatcher.clone();
-        let tl_metric_idx = TimelineMetric::ALL
-            .iter()
-            .position(|&m| m == config.timeline_metric)
-            .unwrap_or(0);
-        let tl_metric_seg = SegmentedControl::new(
-            TimelineMetric::ALL
-                .iter()
-                .map(|m| {
-                    let lbl = lang.text(m.label_key());
-                    SegmentedOption::new(lbl.clone(), lbl)
-                })
-                .collect(),
-            tl_metric_idx,
-        )
-        .size(ControlSize::Xs)
-        .mount_with(ctx, tl_ctrls, move |idx| {
-            if let Some(&m) = TimelineMetric::ALL.get(idx) {
-                q.borrow_mut().push(ViewAction::SetTimelineMetric(m));
-                d.wake();
-            }
-        });
-
-        let tl_hint = ctx.mount_text_styled(
-            tl_card,
-            lang.text("widget.hyperliquid_wallet.chart_click_filter_fills"),
-            single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-            ls().width_percent(1.0).flex_shrink(0.0),
+        let coin_title = FixedBoxText::new(coin_tn, coin_t_txt, &title_ts);
+        let coin_h_txt = tr.text("widget.hyperliquid_wallet.analytics.click_bar_filter");
+        let coin_hn = ctx.mount_text_styled(
+            coin_hdr,
+            coin_h_txt.clone(),
+            meta_ts.clone(),
+            LayoutStyle::default().flex_shrink(0.0),
         );
+        let coin_hint = FixedBoxText::new(coin_hn, coin_h_txt, &meta_ts);
 
-        let tl_chart_box = ctx.mount_box(
-            tl_card,
-            ls().width_percent(1.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(40.0))
+        let coin_host = mount_box_plain(
+            ctx,
+            chart4_card,
+            LayoutStyle::default()
                 .relative()
+                .width_percent(1.0)
+                .height(px(CHART_BAR_H_PX))
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
-        ctx.set_cursor(tl_chart_box, Cursor::Pointer);
-        let tl_base_chart = ctx.mount_chart(tl_chart_box, ChartContent::default(), ls().fill());
-        ctx.set_local_layer(tl_base_chart, LocalLayer::Base);
-        ctx.window.set_pointer_transparent(tl_base_chart, true);
-        let tl_hover_chart = ctx.mount_chart(
-            tl_chart_box,
-            ChartContent::default(),
-            ls().absolute().inset_all(px(0.0)),
+        wire_chart_host_resize(ctx, coin_host, &actions, &dispatcher);
+        ctx.set_cursor(coin_host, Cursor::Pointer);
+        let coin_base = ctx.mount_chart(
+            coin_host,
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
         );
-        ctx.set_local_layer(tl_hover_chart, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(tl_hover_chart, true);
-
-        let q = Rc::clone(&actions);
-        let d = dispatcher.clone();
+        ctx.set_local_layer(coin_base, LocalLayer::Base);
+        set_pointer_transparent(ctx, coin_base);
+        let coin_crosshair_v = mount_gpu_crosshair(ctx, coin_host, CHART_BAR_H_PX);
+        let coin_y_ticks = mount_y_ticks(ctx, coin_host, &tick_y_ts);
+        let coin_x_ticks = mount_x_ticks(ctx, coin_host, &tick_x_ts);
+        let coin_empty = ctx.mount_text(
+            coin_host,
+            tr.text("widget.hyperliquid_wallet.analytics.no_data"),
+            TextRole::Meta,
+            p.text_muted,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(12.0), px(70.0)),
+        );
+        set_pointer_transparent(ctx, coin_empty);
+        let a_ch = Rc::clone(&actions);
+        let d_ch = dispatcher.clone();
         ctx.window
-            .on_event(tl_chart_box, EventPhase::Target, move |ev, _| {
+            .on_event(coin_host, EventPhase::Target, move |ev, _| {
                 match ev.event {
                     RoutedEvent::PointerMove { position, .. } => {
-                        q.borrow_mut()
-                            .push(ViewAction::TimelineChartHover(position));
-                        d.wake();
-                        Propagation::Continue
+                        let lx = position.x.0 - ev.current_rect.origin.x.0;
+                        let ly = position.y.0 - ev.current_rect.origin.y.0;
+                        push_action(
+                            &a_ch,
+                            &d_ch,
+                            ViewAction::CoinPnlChartHover {
+                                local_x: lx,
+                                local_y: ly,
+                                screen_pos: position,
+                            },
+                        );
                     }
                     RoutedEvent::PointerLeave => {
-                        q.borrow_mut().push(ViewAction::TimelineChartLeave);
-                        d.wake();
-                        Propagation::Continue
+                        push_action(&a_ch, &d_ch, ViewAction::CoinPnlChartLeave);
                     }
                     RoutedEvent::PointerDown {
-                        position,
                         button: PointerButton::Primary,
+                        position,
                         ..
                     } => {
-                        q.borrow_mut()
-                            .push(ViewAction::TimelineChartClick(position));
-                        d.wake();
-                        Propagation::Stop
+                        let lx = position.x.0 - ev.current_rect.origin.x.0;
+                        push_action(&a_ch, &d_ch, ViewAction::CoinPnlBarClick(lx));
+                        return Propagation::Stop;
                     }
-                    _ => Propagation::Continue,
+                    _ => {}
                 }
+                Propagation::Continue
             });
 
-        for phase in [EventPhase::Target, EventPhase::Bubble] {
-            let q_wheel = Rc::clone(&actions);
-            let d_wheel = dispatcher.clone();
-            ctx.window.on_event(viewport, phase, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
-                    let dy = -delta_y;
-                    if dy.abs() > 0.1 {
-                        q_wheel.borrow_mut().push(ViewAction::ScrollAnalytics(dy));
-                        d_wheel.wake();
+        let hc_title_cell: Rc<RefCell<Option<FixedBoxText>>> = Rc::new(RefCell::new(None));
+        let hc_rows_cell: Rc<RefCell<Option<[AnalyticsHoverRow; 5]>>> = Rc::new(RefCell::new(None));
+        let ht_ref = Rc::clone(&hc_title_cell);
+        let hr_ref = Rc::clone(&hc_rows_cell);
+        let hover_card = HoverCard::new()
+            .side(PopupSide::Top)
+            .align(PopupAlign::Center)
+            .width(px(212.0))
+            .animate_enter(false)
+            .mount_persistent(ctx, move |c, root| {
+                let t_ts = single_line_ts(
+                    &c.theme,
+                    TextRole::ControlLabel,
+                    c.theme.palette.text_primary,
+                    TextAlign::Start,
+                );
+                let tn = c.mount_text_styled(
+                    root,
+                    SmolStr::new_static(" "),
+                    t_ts.clone(),
+                    LayoutStyle::default().width(px(204.0)).height(px(16.0)),
+                );
+                set_pointer_transparent(c, tn);
+                *ht_ref.borrow_mut() = Some(FixedBoxText::new(tn, SmolStr::new_static(" "), &t_ts));
+                let l_ts = single_line_ts(
+                    &c.theme,
+                    TextRole::Meta,
+                    c.theme.palette.text_muted,
+                    TextAlign::Start,
+                );
+                let v_ts = single_line_ts(
+                    &c.theme,
+                    TextRole::NumericCompact,
+                    c.theme.palette.text_primary,
+                    TextAlign::End,
+                );
+                let rows: [AnalyticsHoverRow; 5] = std::array::from_fn(|_| {
+                    let r = mount_box_plain(
+                        c,
+                        root,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .height(px(16.0))
+                            .align_center()
+                            .justify_between()
+                            .gap(c.theme.spacing.xs, px(0.0)),
+                    );
+                    set_pointer_transparent(c, r);
+                    let ln = c.mount_text_styled(
+                        r,
+                        SmolStr::new_static(" "),
+                        l_ts.clone(),
+                        LayoutStyle::default()
+                            .width(px(108.0))
+                            .height(px(15.0))
+                            .flex_shrink(0.0),
+                    );
+                    set_pointer_transparent(c, ln);
+                    let vn = c.mount_text_styled(
+                        r,
+                        SmolStr::new_static(" "),
+                        v_ts.clone(),
+                        LayoutStyle::default()
+                            .width(px(92.0))
+                            .height(px(15.0))
+                            .flex_shrink(0.0),
+                    );
+                    set_pointer_transparent(c, vn);
+                    AnalyticsHoverRow {
+                        row: r,
+                        label: FixedBoxText::new(ln, SmolStr::new_static(" "), &l_ts),
+                        value: FixedBoxText::new(vn, SmolStr::new_static(" "), &v_ts),
+                        visible: true,
                     }
-                    Propagation::Stop
-                } else {
-                    Propagation::Continue
-                }
+                });
+                *hr_ref.borrow_mut() = Some(rows);
             });
-        }
-
-        let scroll_y_ref = Rc::new(Cell::new(0.0f32));
-        let q_sb = actions;
-        let d_sb = dispatcher;
-        let scrollbar = OverlayScrollbar::vertical().mount(ctx, viewport, move |next_y| {
-            q_sb.borrow_mut()
-                .push(ViewAction::SetAnalyticsScroll(next_y));
-            d_sb.wake();
-        });
-
-        let hover_card = AnalyticsHoverCardDom::mount(ctx);
+        let hc_title = hc_title_cell
+            .borrow_mut()
+            .take()
+            .expect("analytics hover title");
+        let hc_rows = hc_rows_cell
+            .borrow_mut()
+            .take()
+            .expect("analytics hover rows");
 
         Self {
-            root,
-            viewport,
-            content_layer,
-            scrollbar,
-            eq_card,
+            scroll,
+            compare_card,
+            compare_title,
+            compare_slots,
+            compare_visible: false,
+            row_top,
+            row_bottom,
+            chart1_card,
+            chart2_card,
+            chart3_card,
+            chart4_card,
             eq_title,
-            eq_hud_val,
-            eq_hud_sub,
-            eq_mode_seg,
-            eq_chart_box,
-            eq_base_chart,
-            eq_hover_chart,
+            eq_notice_badge_wrap,
+            eq_notice_badge,
+            eq_notice_visible: false,
+            eq_host,
+            eq_base,
+            eq_crosshair_v,
+            eq_hover_dot,
             eq_empty,
-            eq_scene: None,
-            eq_base_sig: None,
-            last_eq_hud_val: (SmolStr::new_static(""), p.text_primary),
-            last_eq_hud_sub: (SmolStr::new_static(""), p.text_muted),
-            dd_card,
-            dd_title,
-            dd_hud_val,
-            dd_hud_sub,
-            dd_chart_box,
-            dd_base_chart,
-            dd_hover_chart,
-            dd_scene: None,
-            dd_base_sig: None,
-            last_dd_hud_val: (SmolStr::new_static(""), p.text_primary),
-            last_dd_hud_sub: (SmolStr::new_static(""), p.text_muted),
-            mid_row,
-            exp_card,
+            eq_y_ticks,
+            eq_x_ticks,
+            eq_y_shown: [false; MAX_Y_TICKS],
+            eq_x_shown: [false; MAX_X_TICKS],
+            dd_wrap,
+            dd_label,
+            dd_host,
+            dd_base,
+            dd_crosshair_v,
+            dd_y_ticks,
+            dd_x_ticks,
+            dd_y_shown: [false; MAX_DD_Y_TICKS],
+            dd_x_shown: [false; MAX_DD_X_TICKS],
+            dd_visible: false,
             exp_title,
-            risk_badge,
-            treemap_host,
-            treemap,
-            treemap_items: Vec::new(),
-            treemap_sig: None,
-            treemap_struct_sig: None,
-            exp_kpi_sig: None,
-            margin_gauge,
-            last_gauge_sig: None,
-            ls_bar,
-            ls_label,
-            last_ls_text: (SmolStr::new_static(""), p.text_muted),
-            alpha_card,
-            alpha_title,
-            daily_hud_val,
-            last_daily_hud_val: (SmolStr::new_static(""), p.text_primary),
-            alpha_cells,
-            last_alpha_vals: std::array::from_fn(|_| (SmolStr::new_static(""), p.text_primary)),
-            alpha_cells_sig: None,
-            daily_chart_box,
-            daily_base_chart,
-            daily_hover_chart,
-            daily_scene: None,
-            daily_base_sig: None,
-            bot_row,
-            coin_card,
+            exp_ratio_bar,
+            exp_long_txt,
+            exp_short_txt,
+            exp_net_txt,
+            exp_gauge_wrap,
+            exp_gauge,
+            exp_bar_wrap,
+            exp_bar,
+            exp_bar_val,
+            exp_treemap_wrap,
+            exp_treemap,
+            exp_treemap_empty,
+            exp_narrow_list,
+            exp_narrow_rows,
+            exp_narrow_mode: None,
+            daily_title,
+            sc_net_val,
+            sc_trading_val,
+            sc_funding_val,
+            sc_fees_val,
+            sc_winrate_val,
+            sc_pf_val,
+            sc_dd_val,
+            sc_ls_val,
+            sc_labels,
+            daily_host,
+            daily_base,
+            daily_crosshair_v,
+            daily_empty,
+            daily_y_ticks,
+            daily_x_ticks,
+            daily_y_shown: [false; MAX_Y_TICKS],
+            daily_x_shown: [false; MAX_X_TICKS],
             coin_title,
-            coin_chart_box,
-            coin_base_chart,
-            coin_hover_chart,
-            coin_labels,
-            last_coin_labels: std::array::from_fn(|_| (SmolStr::new_static(""), 0.0, false)),
-            coin_scene: None,
-            coin_base_sig: None,
-            tl_card,
-            tl_title,
-            tl_hint,
-            tl_win_seg,
-            tl_metric_seg,
-            tl_chart_box,
-            tl_base_chart,
-            tl_hover_chart,
-            tl_scene: None,
-            tl_base_sig: None,
-            last_eq_hover_sig: None,
-            last_dd_hover_hud: None,
-            last_daily_hover_sig: None,
-            last_coin_hover_sig: None,
-            last_tl_hover_sig: None,
+            coin_hint,
+            coin_host,
+            coin_base,
+            coin_crosshair_v,
+            coin_empty,
+            coin_y_ticks,
+            coin_x_ticks,
+            coin_y_shown: [false; MAX_Y_TICKS],
+            coin_x_shown: [false; MAX_X_TICKS],
             hover_card,
-            visible: true,
-            scroll_y: 0.0,
-            scroll_y_ref,
-            last_translate_y: 0.0,
-            last_vp_h: 560.0,
-            last_sb_state: (0.0, 0.0, 0.0),
-            row_opacity: [true; 4],
-            last_mode: None,
-            last_locale: None,
-            last_risk_sig: None,
+            hc_title,
+            hc_rows,
+            eq_build: ChartBuildOutput::default(),
+            dd_build: ChartBuildOutput::default(),
+            daily_build: ChartBuildOutput::default(),
+            coin_build: ChartBuildOutput::default(),
+            coin_hit_boxes: Vec::new(),
+            cached_eq_series: Vec::new(),
+            cached_dd_series: Vec::new(),
+            cached_daily: Vec::new(),
+            cached_coins: Vec::new(),
+            cached_treemap_coins: Vec::new(),
+            active_hover: ActiveHoverChart::None,
+            last_hover_idx: None,
+            last_hover_cursor: None,
+            hovered_treemap: None,
+            viewport_w: 880.0,
+            last_wide: None,
+            last_chart1_sig: 0,
+            last_chart1_privacy: None,
+            last_chart1_cw: 200.0,
+            last_chart3_sig: 0,
+            last_chart3_privacy: None,
+            last_chart3_cw: 200.0,
+            last_chart4_sig: 0,
+            last_chart4_privacy: None,
+            last_chart4_cw: 200.0,
+            last_gauge_sig: 0,
+            last_treemap_struct_sig: 0,
+            last_treemap_privacy: None,
+            eq_empty_shown: None,
+            exp_treemap_empty_shown: None,
+            daily_empty_shown: None,
+            coin_empty_shown: None,
             scratch: SceneScratch::default(),
         }
     }
 
-    pub const fn scroll_y(&self) -> f32 {
-        self.scroll_y
+    pub const fn eq_host(&self) -> NodeId {
+        self.eq_host
     }
 
-    pub fn set_visible(&mut self, window: &mut Window, theme: &Theme, visible: bool) {
-        if self.visible == visible {
+    pub const fn dd_host(&self) -> NodeId {
+        self.dd_host
+    }
+
+    pub const fn daily_host(&self) -> NodeId {
+        self.daily_host
+    }
+
+    pub const fn coin_host(&self) -> NodeId {
+        self.coin_host
+    }
+
+    pub fn set_viewport_w(&mut self, width: f32) {
+        if width.is_finite() && width > 1.0 {
+            self.viewport_w = width;
+        }
+    }
+
+    pub fn set_treemap_hover(&mut self, idx: Option<usize>) {
+        self.hovered_treemap = idx;
+    }
+
+    pub fn treemap_coin_at(&self, idx: usize) -> Option<SmolStr> {
+        self.cached_treemap_coins.get(idx).cloned()
+    }
+
+    pub fn coin_bar_at(&self, local_x: f32) -> Option<SmolStr> {
+        let idx = hit_test_coin_bar(&self.coin_hit_boxes, local_x)?;
+        self.coin_hit_boxes.get(idx).map(|b| b.coin.clone())
+    }
+
+    pub fn sync_all(&mut self, ctx: &mut UiContext<'_>, input: &AnalyticsSyncInput<'_>) {
+        let theme = ctx.theme.clone();
+        let (p, sp) = (theme.palette, theme.spacing);
+        let tr = input.lang.translate();
+        let mask = PrivacyMask::new(input.privacy);
+
+        let is_wide = input.width_tier == WidthTier::Wide;
+        if self.last_wide != Some(is_wide) {
+            self.last_wide = Some(is_wide);
+            let row_lay = if is_wide {
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .gap(sp.sm, sp.sm)
+            } else {
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .gap(sp.sm, sp.sm)
+            };
+            ctx.set_layout_style(self.row_top, row_lay.clone());
+            ctx.set_layout_style(self.row_bottom, row_lay);
+            let card_lay = if is_wide {
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .flex_shrink(1.0)
+                    .flex_basis(px(0.0))
+                    .min_width(px(0.0))
+                    .padding(LogicalEdges::all(sp.sm))
+                    .gap(px(0.0), sp.xs)
+            } else {
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .min_width(px(0.0))
+                    .padding(LogicalEdges::all(sp.sm))
+                    .gap(px(0.0), sp.xs)
+            };
+            ctx.set_layout_style(self.chart1_card, card_lay.clone());
+            ctx.set_layout_style(self.chart2_card, card_lay.clone());
+            ctx.set_layout_style(self.chart3_card, card_lay.clone());
+            ctx.set_layout_style(self.chart4_card, card_lay);
+        }
+
+        let show_compare = !input.is_single_wallet && input.wallet_rows.len() > 1;
+        if self.compare_visible != show_compare {
+            self.compare_visible = show_compare;
+            ctx.set_layout_style(
+                self.compare_card,
+                if show_compare {
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .padding(LogicalEdges::all(sp.sm))
+                        .gap(px(0.0), sp.xs)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+        if show_compare {
+            for (idx, slot) in self.compare_slots.iter_mut().enumerate() {
+                if let Some(row) = input.wallet_rows.get(idx) {
+                    if !slot.visible {
+                        slot.visible = true;
+                        ctx.set_layout_style(
+                            slot.root,
+                            LayoutStyle::default()
+                                .row()
+                                .width_percent(1.0)
+                                .height(px(24.0))
+                                .align_center()
+                                .gap(sp.sm, px(0.0)),
+                        );
+                    }
+                    slot.name.sync_styled(
+                        ctx.window,
+                        row.display_name.clone(),
+                        single_line_ts(
+                            &theme,
+                            TextRole::CompactLabel,
+                            p.text_primary,
+                            TextAlign::Start,
+                        ),
+                    );
+                    slot.equity.sync_styled(
+                        ctx.window,
+                        mask.compact_usd(row.metrics.total_equity),
+                        single_line_ts(
+                            &theme,
+                            TextRole::NumericCompact,
+                            p.text_primary,
+                            TextAlign::End,
+                        ),
+                    );
+                    let u_col = if row.metrics.total_upnl >= 0.0 {
+                        p.market_up
+                    } else {
+                        p.market_down
+                    };
+                    slot.upnl.sync_styled(
+                        ctx.window,
+                        mask.signed_compact_usd(row.metrics.total_upnl),
+                        single_line_ts(&theme, TextRole::NumericCompact, u_col, TextAlign::End),
+                    );
+                    slot.margin.sync_styled(
+                        ctx.window,
+                        format_pct(row.metrics.margin_usage_pct),
+                        single_line_ts(
+                            &theme,
+                            TextRole::NumericCompact,
+                            p.text_muted,
+                            TextAlign::End,
+                        ),
+                    );
+                } else if slot.visible {
+                    slot.visible = false;
+                    ctx.set_layout_style(slot.root, LayoutStyle::default().display_none());
+                }
+            }
+        }
+
+        self.sync_chart1_equity(ctx, input);
+        self.sync_chart2_exposure(ctx, input);
+        self.sync_chart3_daily(ctx, input);
+        self.sync_chart4_coins(ctx, input);
+        let _ = tr;
+    }
+
+    fn sync_chart1_equity(&mut self, ctx: &mut UiContext<'_>, input: &AnalyticsSyncInput<'_>) {
+        let theme_arc = std::sync::Arc::clone(&ctx.theme);
+        let theme: &Theme = &theme_arc;
+        let tr = input.lang.translate();
+
+        let show_notice = input.output.scorecard.has_cashflow_distortion
+            || input.output.scorecard.fills_truncated;
+        if self.eq_notice_visible != show_notice {
+            self.eq_notice_visible = show_notice;
+            let _ = ctx.window.set_layout_style(
+                self.eq_notice_badge_wrap,
+                if show_notice {
+                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+        if show_notice {
+            let (txt, tone) = if input.output.scorecard.fills_truncated {
+                (
+                    tr.text("widget.hyperliquid_wallet.activity.fills_truncated_10k"),
+                    BadgeTone::Warning,
+                )
+            } else {
+                (
+                    tr.text("widget.hyperliquid_wallet.analytics.scope_total"),
+                    BadgeTone::Info,
+                )
+            };
+            self.eq_notice_badge
+                .set_content(ctx.window, txt, tone, theme);
+            ctx.window.set_tooltip(
+                self.eq_notice_badge.root(),
+                Some(tr.text("widget.hyperliquid_wallet.activity.roi_cashflow_notice")),
+            );
+        }
+
+        if self.dd_visible != input.show_drawdown {
+            self.dd_visible = input.show_drawdown;
+            let _ = ctx.window.set_layout_style(
+                self.dd_wrap,
+                if input.show_drawdown {
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .gap(px(0.0), px(2.0))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+
+        let rect = ctx.window.node_screen_rect(self.eq_host);
+        let cw = if rect.size.width.0 > 1.0 {
+            rect.size.width.0
+        } else {
+            let fallback = if input.width_tier == WidthTier::Wide {
+                (self.viewport_w - 48.0) * 0.5
+            } else {
+                self.viewport_w - 36.0
+            };
+            fallback.max(200.0)
+        };
+        let is_pnl = input.series_mode == AnalyticsSeriesMode::CumulativePnl;
+        let pts = if is_pnl {
+            &input.output.cum_pnl_series
+        } else if !input.output.equity_series.is_empty() {
+            &input.output.equity_series
+        } else {
+            &input.output.cum_pnl_series
+        };
+        let mut sig = (cw.round() as u64)
+            ^ ((pts.len() as u64) << 16)
+            ^ (u64::from(is_pnl) << 33)
+            ^ (u64::from(input.show_drawdown) << 35)
+            ^ ((theme.config.market_scheme as u64) << 36);
+        if let Some(&(ts, v)) = pts.last() {
+            sig ^= (ts as u64).wrapping_mul(17) ^ v.to_bits();
+        }
+        if self.last_chart1_sig == sig {
+            if self.last_chart1_privacy != Some(input.privacy) {
+                self.last_chart1_privacy = Some(input.privacy);
+                sync_axis_ticks(
+                    ctx.window,
+                    &mut self.eq_y_ticks,
+                    &mut self.eq_y_shown,
+                    &self.eq_build.axes.y_ticks,
+                    true,
+                    input.privacy,
+                    self.eq_build.plot,
+                    self.last_chart1_cw,
+                    CHART_MAIN_H_PX,
+                );
+            }
             return;
         }
-        self.visible = visible;
-        let style = if visible {
-            ls().column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden()
+        self.last_chart1_sig = sig;
+        self.last_chart1_privacy = Some(input.privacy);
+        self.last_chart1_cw = cw;
+        bump_counter(|c| c.chart_base_rebuilds += 1);
+
+        self.cached_eq_series.clear();
+        self.cached_eq_series.extend_from_slice(pts);
+        self.cached_dd_series.clear();
+        self.cached_dd_series
+            .extend_from_slice(&input.output.underwater_series);
+
+        self.eq_build = build_equity_pnl_chart(
+            &self.cached_eq_series,
+            cw,
+            CHART_MAIN_H_PX,
+            &theme.palette,
+            is_pnl,
+            false,
+            input.tz,
+            &mut self.scratch,
+        );
+        ctx.window
+            .set_chart(self.eq_base, self.eq_build.content.clone());
+        let show_eq_empty = self.cached_eq_series.is_empty();
+        if self.eq_empty_shown != Some(show_eq_empty) {
+            self.eq_empty_shown = Some(show_eq_empty);
+            let _ = ctx.window.set_layout_style(
+                self.eq_empty,
+                if show_eq_empty {
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(12.0), px(74.0))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+        sync_axis_ticks(
+            ctx.window,
+            &mut self.eq_y_ticks,
+            &mut self.eq_y_shown,
+            &self.eq_build.axes.y_ticks,
+            true,
+            input.privacy,
+            self.eq_build.plot,
+            cw,
+            CHART_MAIN_H_PX,
+        );
+        sync_axis_ticks(
+            ctx.window,
+            &mut self.eq_x_ticks,
+            &mut self.eq_x_shown,
+            &self.eq_build.axes.x_ticks,
+            false,
+            false,
+            self.eq_build.plot,
+            cw,
+            CHART_MAIN_H_PX,
+        );
+
+        if input.show_drawdown {
+            self.dd_build = build_drawdown_chart(
+                &self.cached_dd_series,
+                cw,
+                CHART_DD_H_PX,
+                &theme.palette,
+                input.tz,
+                &mut self.scratch,
+            );
+            ctx.window
+                .set_chart(self.dd_base, self.dd_build.content.clone());
+            sync_axis_ticks(
+                ctx.window,
+                &mut self.dd_y_ticks,
+                &mut self.dd_y_shown,
+                &self.dd_build.axes.y_ticks,
+                true,
+                false,
+                self.dd_build.plot,
+                cw,
+                CHART_DD_H_PX,
+            );
+            sync_axis_ticks(
+                ctx.window,
+                &mut self.dd_x_ticks,
+                &mut self.dd_x_shown,
+                &self.dd_build.axes.x_ticks,
+                false,
+                false,
+                self.dd_build.plot,
+                cw,
+                CHART_DD_H_PX,
+            );
+        }
+    }
+
+    fn sync_chart2_exposure(&mut self, ctx: &mut UiContext<'_>, input: &AnalyticsSyncInput<'_>) {
+        let theme = ctx.theme.clone();
+        let p = theme.palette;
+        let tr = input.lang.translate();
+        let mask = PrivacyMask::new(input.privacy);
+        let exp = input.exposure;
+
+        let is_narrow = input.width_tier == WidthTier::Narrow;
+        if self.exp_narrow_mode != Some(is_narrow) {
+            self.exp_narrow_mode = Some(is_narrow);
+            ctx.set_layout_style(
+                self.exp_gauge_wrap,
+                if is_narrow {
+                    LayoutStyle::default().display_none()
+                } else {
+                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                },
+            );
+            ctx.set_layout_style(
+                self.exp_bar_wrap,
+                if is_narrow {
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .gap(px(0.0), px(2.0))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+            ctx.set_layout_style(
+                self.exp_treemap_wrap,
+                if is_narrow {
+                    LayoutStyle::default().display_none()
+                } else {
+                    LayoutStyle::default()
+                        .relative()
+                        .width_percent(1.0)
+                        .height(px(TREEMAP_H_PX))
+                        .overflow_hidden()
+                },
+            );
+            ctx.set_layout_style(
+                self.exp_narrow_list,
+                if is_narrow {
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .gap(px(0.0), px(2.0))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+
+        let chart_data = build_exposure_chart_data(exp, input.privacy);
+        self.exp_ratio_bar
+            .set_ratio(ctx.window, chart_data.long_ratio);
+        self.exp_long_txt.sync_styled(
+            ctx.window,
+            format_smolstr!(
+                "{}: {}",
+                tr.text("widget.hyperliquid_wallet.analytics.long_exposure"),
+                mask.compact_usd(exp.long_notional)
+            ),
+            single_line_ts(
+                &theme,
+                TextRole::NumericCompact,
+                p.market_up,
+                TextAlign::Start,
+            ),
+        );
+        self.exp_net_txt.sync_styled(
+            ctx.window,
+            format_smolstr!(
+                "{}: {}",
+                tr.text("widget.hyperliquid_wallet.analytics.net_exposure"),
+                mask.signed_compact_usd(exp.net_notional)
+            ),
+            single_line_ts(
+                &theme,
+                TextRole::NumericCompact,
+                p.text_secondary,
+                TextAlign::Center,
+            ),
+        );
+        self.exp_short_txt.sync_styled(
+            ctx.window,
+            format_smolstr!(
+                "{}: {}",
+                tr.text("widget.hyperliquid_wallet.analytics.short_exposure"),
+                mask.compact_usd(exp.short_notional)
+            ),
+            single_line_ts(
+                &theme,
+                TextRole::NumericCompact,
+                p.market_down,
+                TextAlign::End,
+            ),
+        );
+
+        let gauge_score = clamp_f32(
+            exp.ltv_pct.unwrap_or(exp.margin_usage_pct) as f32,
+            0.0,
+            100.0,
+        );
+        let gauge_lbl = if exp.ltv_pct.is_some() {
+            tr.text("widget.hyperliquid_wallet.kpi.ltv")
         } else {
-            ls().display_none()
+            tr.text("widget.hyperliquid_wallet.kpi.margin_usage")
         };
-        let _ = window.set_layout_style(self.root, style);
-        if !visible {
-            self.clear_all_hover(window, theme);
-        }
-    }
-
-    pub fn scroll_by(&mut self, window: &mut Window, delta_y: f32) {
-        let next = self.scroll_y + delta_y;
-        self.set_scroll(window, next);
-    }
-
-    pub fn set_scroll(&mut self, window: &mut Window, next_y: f32) {
-        let vp_h = self.measured_viewport_height(window);
-        let content_h = self.total_content_height();
-        let max_scroll = (content_h - vp_h).max(0.0);
-        let target = if next_y.is_finite() {
-            next_y
+        if !is_narrow {
+            let gauge_sig = (u64::from(gauge_score.to_bits()))
+                ^ (u64::from(exp.ltv_pct.is_some()) << 33)
+                ^ ((theme.config.market_scheme as u64) << 35)
+                ^ (u64::from(input.lang.current() as u8) << 40);
+            if self.last_gauge_sig != gauge_sig {
+                self.last_gauge_sig = gauge_sig;
+                self.exp_gauge.set_state(
+                    ctx.window,
+                    ArcGaugeState {
+                        score: gauge_score,
+                        label: gauge_lbl,
+                        yesterday_score: None,
+                        band_thresholds: [35, 60, 75, 90],
+                    },
+                    &theme,
+                );
+            }
         } else {
-            self.scroll_y
-        };
-        self.scroll_y = clamp_f32(target, 0.0, max_scroll);
-        self.scroll_y_ref.set(self.scroll_y);
-
-        let ty = -self.scroll_y;
-        if (self.last_translate_y - ty).abs() > 0.05 {
-            self.last_translate_y = ty;
-            window.set_motion_scalar(self.content_layer, PropertyKind::TranslateY, ty);
+            self.exp_bar.set_value(ctx.window, gauge_score / 100.0);
+            self.exp_bar_val.sync_text(
+                ctx.window,
+                format_smolstr!(
+                    "{}: {} · {}",
+                    gauge_lbl,
+                    format_pct(f64::from(gauge_score)),
+                    format_leverage(exp.eff_leverage)
+                ),
+            );
         }
-        self.sync_culling(window, vp_h);
-        self.sync_scrollbar(window, vp_h, content_h);
+
+        self.cached_treemap_coins.clear();
+        for tile in &exp.treemap_tiles {
+            self.cached_treemap_coins.push(tile.coin.clone());
+        }
+
+        if !is_narrow {
+            let tm_rect = ctx.window.node_screen_rect(self.exp_treemap_wrap);
+            let tm_w = if tm_rect.size.width.0 > 1.0 {
+                tm_rect.size.width.0
+            } else {
+                ((self.viewport_w - 48.0) * 0.5).max(180.0)
+            };
+            let show_tm_empty = chart_data.treemap_items.is_empty();
+            if self.exp_treemap_empty_shown != Some(show_tm_empty) {
+                self.exp_treemap_empty_shown = Some(show_tm_empty);
+                ctx.set_layout_style(
+                    self.exp_treemap_empty,
+                    if show_tm_empty {
+                        LayoutStyle::default()
+                            .absolute()
+                            .inset_xy(px(12.0), px(58.0))
+                    } else {
+                        LayoutStyle::default().display_none()
+                    },
+                );
+            }
+            let mut tm_sig = (tm_w.round() as u64)
+                ^ ((chart_data.treemap_items.len() as u64) << 16)
+                ^ (self
+                    .hovered_treemap
+                    .map_or(u64::MAX, |h| h as u64)
+                    .rotate_left(7))
+                ^ ((theme.config.market_scheme as u64) << 36)
+                ^ 0x9e37_79b9_7f4a_7c15;
+            for item in chart_data.treemap_items.iter().take(16) {
+                tm_sig = tm_sig.rotate_left(5) ^ item.weight.to_bits() ^ (item.title.len() as u64);
+                for b in item.title.bytes() {
+                    tm_sig = tm_sig.wrapping_mul(31).wrapping_add(u64::from(b));
+                }
+                for b in item.subtitle.bytes() {
+                    tm_sig = tm_sig.wrapping_mul(31).wrapping_add(u64::from(b));
+                }
+            }
+            if self.last_treemap_struct_sig == tm_sig {
+                if self.last_treemap_privacy != Some(input.privacy) {
+                    self.last_treemap_privacy = Some(input.privacy);
+                    let tile_nodes = ctx.window.children(self.exp_treemap.tiles_layer());
+                    for (slot_idx, ft) in self.exp_treemap.fitted().iter().enumerate() {
+                        if let (Some(&tile_node), Some(item)) = (
+                            tile_nodes.get(slot_idx),
+                            chart_data.treemap_items.get(ft.index),
+                        ) {
+                            let children = ctx.window.children(tile_node);
+                            if let Some(&detail_node) = children.get(2) {
+                                let _ = ctx
+                                    .window
+                                    .set_text_paint_only(detail_node, item.detail.clone());
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.last_treemap_struct_sig = tm_sig;
+                self.last_treemap_privacy = Some(input.privacy);
+                self.exp_treemap.sync(
+                    ctx,
+                    &chart_data.treemap_items,
+                    LogicalSize::new(px(tm_w), px(TREEMAP_H_PX)),
+                    16,
+                    self.hovered_treemap,
+                );
+            }
+        } else {
+            for (idx, slot) in self.exp_narrow_rows.iter_mut().enumerate() {
+                if let Some(tile) = exp.treemap_tiles.get(idx) {
+                    if !slot.visible {
+                        slot.visible = true;
+                        ctx.set_layout_style(
+                            slot.root,
+                            LayoutStyle::default()
+                                .row()
+                                .width_percent(1.0)
+                                .height(px(22.0))
+                                .align_center()
+                                .justify_between(),
+                        );
+                    }
+                    slot.coin.sync_styled(
+                        ctx.window,
+                        tile.coin.clone(),
+                        single_line_ts(
+                            &theme,
+                            TextRole::CompactLabel,
+                            p.text_primary,
+                            TextAlign::Start,
+                        ),
+                    );
+                    slot.notional.sync_styled(
+                        ctx.window,
+                        mask.compact_usd(tile.notional_usd),
+                        single_line_ts(
+                            &theme,
+                            TextRole::NumericCompact,
+                            p.text_secondary,
+                            TextAlign::End,
+                        ),
+                    );
+                    let r_col = if tile.roe_pct >= 0.0 {
+                        p.market_up
+                    } else {
+                        p.market_down
+                    };
+                    slot.roe.sync_styled(
+                        ctx.window,
+                        format_signed_pct(tile.roe_pct),
+                        single_line_ts(&theme, TextRole::NumericCompact, r_col, TextAlign::End),
+                    );
+                } else if slot.visible {
+                    slot.visible = false;
+                    ctx.set_layout_style(slot.root, LayoutStyle::default().display_none());
+                }
+            }
+        }
     }
 
-    pub fn clear_all_hover(&mut self, window: &mut Window, theme: &Theme) {
-        if self.last_eq_hover_sig.take().is_some() || self.last_dd_hover_hud.take().is_some() {
-            window.set_chart(self.eq_hover_chart, ChartContent::default());
-            window.set_chart(self.dd_hover_chart, ChartContent::default());
+    fn sync_chart3_daily(&mut self, ctx: &mut UiContext<'_>, input: &AnalyticsSyncInput<'_>) {
+        let theme_arc = std::sync::Arc::clone(&ctx.theme);
+        let theme: &Theme = &theme_arc;
+        let p = theme.palette;
+        let tr = input.lang.translate();
+        let mask = PrivacyMask::new(input.privacy);
+        let sc = &input.output.scorecard;
+
+        let num_ts =
+            |col: Color| single_line_ts(theme, TextRole::NumericCompact, col, TextAlign::Start);
+        let pnl_col = |v: f64| {
+            if v > 0.0 {
+                p.market_up
+            } else if v < 0.0 {
+                p.market_down
+            } else {
+                p.text_secondary
+            }
+        };
+        self.sc_net_val.sync_styled(
+            ctx.window,
+            mask.signed_compact_usd(sc.net_pnl),
+            num_ts(pnl_col(sc.net_pnl)),
+        );
+        self.sc_trading_val.sync_styled(
+            ctx.window,
+            mask.signed_compact_usd(sc.realized_trading_pnl),
+            num_ts(pnl_col(sc.realized_trading_pnl)),
+        );
+        self.sc_funding_val.sync_styled(
+            ctx.window,
+            mask.signed_compact_usd(sc.funding_pnl),
+            num_ts(pnl_col(sc.funding_pnl)),
+        );
+        self.sc_fees_val.sync_styled(
+            ctx.window,
+            mask.compact_usd(sc.fees),
+            num_ts(p.text_secondary),
+        );
+        let wl = tr.format(
+            "widget.hyperliquid_wallet.analytics.wins_losses",
+            &[("wins", &sc.win_count), ("losses", &sc.loss_count)],
+        );
+        self.sc_winrate_val.sync_styled(
+            ctx.window,
+            format_smolstr!("{} ({wl})", format_pct(sc.win_rate_pct)),
+            num_ts(p.text_primary),
+        );
+        self.sc_pf_val.sync_styled(
+            ctx.window,
+            format_profit_factor(sc.profit_factor, sc.win_count > 0),
+            num_ts(p.text_primary),
+        );
+        self.sc_dd_val.sync_styled(
+            ctx.window,
+            format_pct(-sc.max_drawdown_pct),
+            num_ts(p.market_down),
+        );
+        self.sc_ls_val.sync_styled(
+            ctx.window,
+            format_smolstr!(
+                "{} / {}",
+                mask.signed_compact_usd(sc.long_pnl),
+                mask.signed_compact_usd(sc.short_pnl)
+            ),
+            num_ts(p.text_secondary),
+        );
+
+        let rect = ctx.window.node_screen_rect(self.daily_host);
+        let cw = if rect.size.width.0 > 1.0 {
+            rect.size.width.0
+        } else {
+            let fallback = if input.width_tier == WidthTier::Wide {
+                (self.viewport_w - 48.0) * 0.5
+            } else {
+                self.viewport_w - 36.0
+            };
+            fallback.max(200.0)
+        };
+        let mut sig = (cw.round() as u64)
+            ^ ((input.output.daily_pnl.len() as u64) << 16)
+            ^ ((theme.config.market_scheme as u64) << 36);
+        if let Some(last) = input.output.daily_pnl.last() {
+            sig ^= (last.day_start_ms as u64) ^ last.net_pnl.to_bits();
         }
-        if self.last_daily_hover_sig.take().is_some() {
-            window.set_chart(self.daily_hover_chart, ChartContent::default());
+        if self.last_chart3_sig == sig {
+            if self.last_chart3_privacy != Some(input.privacy) {
+                self.last_chart3_privacy = Some(input.privacy);
+                sync_axis_ticks(
+                    ctx.window,
+                    &mut self.daily_y_ticks,
+                    &mut self.daily_y_shown,
+                    &self.daily_build.axes.y_ticks,
+                    true,
+                    input.privacy,
+                    self.daily_build.plot,
+                    self.last_chart3_cw,
+                    CHART_BAR_H_PX,
+                );
+            }
+            return;
         }
-        if self.last_coin_hover_sig.take().is_some() {
-            window.set_chart(self.coin_hover_chart, ChartContent::default());
+        self.last_chart3_sig = sig;
+        self.last_chart3_privacy = Some(input.privacy);
+        self.last_chart3_cw = cw;
+        bump_counter(|c| c.chart_base_rebuilds += 1);
+
+        self.cached_daily.clear();
+        self.cached_daily.extend_from_slice(&input.output.daily_pnl);
+        self.daily_build = build_daily_net_pnl_chart(
+            &self.cached_daily,
+            cw,
+            CHART_BAR_H_PX,
+            &theme.palette,
+            false,
+            input.tz,
+            &mut self.scratch,
+        );
+        ctx.window
+            .set_chart(self.daily_base, self.daily_build.content.clone());
+        let show_daily_empty = self.cached_daily.is_empty();
+        if self.daily_empty_shown != Some(show_daily_empty) {
+            self.daily_empty_shown = Some(show_daily_empty);
+            let _ = ctx.window.set_layout_style(
+                self.daily_empty,
+                if show_daily_empty {
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(12.0), px(70.0))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
         }
-        if self.last_tl_hover_sig.take().is_some() {
-            window.set_chart(self.tl_hover_chart, ChartContent::default());
+        sync_axis_ticks(
+            ctx.window,
+            &mut self.daily_y_ticks,
+            &mut self.daily_y_shown,
+            &self.daily_build.axes.y_ticks,
+            true,
+            input.privacy,
+            self.daily_build.plot,
+            cw,
+            CHART_BAR_H_PX,
+        );
+        sync_axis_ticks(
+            ctx.window,
+            &mut self.daily_x_ticks,
+            &mut self.daily_x_shown,
+            &self.daily_build.axes.x_ticks,
+            false,
+            false,
+            self.daily_build.plot,
+            cw,
+            CHART_BAR_H_PX,
+        );
+    }
+
+    fn sync_chart4_coins(&mut self, ctx: &mut UiContext<'_>, input: &AnalyticsSyncInput<'_>) {
+        let theme_arc = std::sync::Arc::clone(&ctx.theme);
+        let theme: &Theme = &theme_arc;
+        let rect = ctx.window.node_screen_rect(self.coin_host);
+        let cw = if rect.size.width.0 > 1.0 {
+            rect.size.width.0
+        } else {
+            let fallback = if input.width_tier == WidthTier::Wide {
+                (self.viewport_w - 48.0) * 0.5
+            } else {
+                self.viewport_w - 36.0
+            };
+            fallback.max(200.0)
+        };
+        let mut sig = (cw.round() as u64)
+            ^ ((input.output.coin_attribution.len() as u64) << 16)
+            ^ ((theme.config.market_scheme as u64) << 36);
+        if let Some(first) = input.output.coin_attribution.first() {
+            sig ^= first.net_pnl.to_bits();
         }
-        self.hover_card.hide(window, theme);
+        if self.last_chart4_sig == sig {
+            if self.last_chart4_privacy != Some(input.privacy) {
+                self.last_chart4_privacy = Some(input.privacy);
+                sync_axis_ticks(
+                    ctx.window,
+                    &mut self.coin_y_ticks,
+                    &mut self.coin_y_shown,
+                    &self.coin_build.axes.y_ticks,
+                    true,
+                    input.privacy,
+                    self.coin_build.plot,
+                    self.last_chart4_cw,
+                    CHART_BAR_H_PX,
+                );
+            }
+            return;
+        }
+        self.last_chart4_sig = sig;
+        self.last_chart4_privacy = Some(input.privacy);
+        self.last_chart4_cw = cw;
+        bump_counter(|c| c.chart_base_rebuilds += 1);
+
+        self.cached_coins.clear();
+        self.cached_coins
+            .extend_from_slice(&input.output.coin_attribution);
+        let (output, hit_boxes) = build_coin_net_pnl_chart(
+            &self.cached_coins,
+            MAX_COIN_BARS,
+            cw,
+            CHART_BAR_H_PX,
+            &theme.palette,
+            false,
+            &mut self.scratch,
+        );
+        self.coin_build = output;
+        self.coin_hit_boxes = hit_boxes;
+        ctx.window
+            .set_chart(self.coin_base, self.coin_build.content.clone());
+        let show_coin_empty = self.coin_hit_boxes.is_empty();
+        if self.coin_empty_shown != Some(show_coin_empty) {
+            self.coin_empty_shown = Some(show_coin_empty);
+            let _ = ctx.window.set_layout_style(
+                self.coin_empty,
+                if show_coin_empty {
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(12.0), px(70.0))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+        sync_axis_ticks(
+            ctx.window,
+            &mut self.coin_y_ticks,
+            &mut self.coin_y_shown,
+            &self.coin_build.axes.y_ticks,
+            true,
+            input.privacy,
+            self.coin_build.plot,
+            cw,
+            CHART_BAR_H_PX,
+        );
+        sync_axis_ticks(
+            ctx.window,
+            &mut self.coin_x_ticks,
+            &mut self.coin_x_shown,
+            &self.coin_build.axes.x_ticks,
+            false,
+            false,
+            self.coin_build.plot,
+            cw,
+            CHART_BAR_H_PX,
+        );
     }
 
     pub fn handle_equity_hover(
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        wallet: &mut WalletAccountState,
-        eq_mode: EquityChartMode,
-        range: PortfolioRange,
-        scope: PortfolioScope,
-        privacy_mode: bool,
-        time_zone: UtcOffset,
+        local_x: f32,
+        local_y: f32,
+        screen_pos: LogicalPoint,
+        series_mode: AnalyticsSeriesMode,
+        privacy: bool,
+        tz: UtcOffset,
         lang: &LanguageState,
-        position: LogicalPoint,
     ) {
-        let Some(geom) = window.node_geometry(self.eq_chart_box) else {
-            return;
-        };
-        let Some(eq_base) = self.eq_scene.as_ref() else {
-            return;
-        };
-        let lx = position.x.0 - geom.world_rect.origin.x.0;
-        let ly = position.y.0 - geom.world_rect.origin.y.0;
-        let Some(probe_idx) = eq_base.plot.x_to_index(lx, eq_base.point_count) else {
-            return;
-        };
-        let sig = (probe_idx, privacy_mode);
-        if self.last_eq_hover_sig == Some(sig) {
+        if let Some((px_x, px_y)) = self.last_hover_cursor
+            && self.active_hover == ActiveHoverChart::Equity
+            && (local_x - px_x).abs() < 0.5
+            && (local_y - px_y).abs() < 0.5
+        {
             return;
         }
-        let pa = wallet.portfolio_analytics(range, scope);
-        if let Some(frame) = build_equity_pnl_hover(
-            pa,
-            eq_mode,
-            eq_base,
-            lx,
-            ly,
-            time_zone,
-            privacy_mode,
-            theme,
-            lang,
-        ) {
-            self.last_eq_hover_sig = Some((frame.hovered_index, privacy_mode));
-            self.last_dd_hover_hud = Some((frame.hovered_index, privacy_mode));
-            window.set_chart(self.eq_hover_chart, frame.hover_content);
-            apply_hud_diff(
-                window,
-                theme,
-                self.eq_hud_val,
-                self.eq_hud_sub,
-                &mut self.last_eq_hud_val,
-                &mut self.last_eq_hud_sub,
-                &frame.hud,
-            );
-            if let Some(dd_base) = self.dd_scene.as_ref()
-                && let Some(dd_frame) = build_drawdown_hover_at_index(
-                    pa,
-                    dd_base,
-                    frame.hovered_index,
-                    f32::NAN,
-                    time_zone,
-                    theme,
-                    lang,
-                )
-            {
-                window.set_chart(self.dd_hover_chart, dd_frame.hover_content);
-                apply_hud_diff(
-                    window,
-                    theme,
-                    self.dd_hud_val,
-                    self.dd_hud_sub,
-                    &mut self.last_dd_hud_val,
-                    &mut self.last_dd_hud_sub,
-                    &dd_frame.hud,
-                );
-            }
-            self.hover_card.show(
-                window,
-                theme,
-                self.eq_chart_box,
-                frame.tooltip_title,
-                &frame.tooltip_lines,
-            );
-        }
-    }
+        let Some((idx, sx, sy)) = snap_hover_timestamp(
+            &self.cached_eq_series,
+            self.eq_build.plot,
+            self.eq_build.y_min,
+            self.eq_build.y_max,
+            local_x,
+        ) else {
+            self.handle_hover_leave(window, theme);
+            return;
+        };
+        self.last_hover_cursor = Some((local_x, local_y));
 
-    pub fn handle_drawdown_hover(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        wallet: &mut WalletAccountState,
-        eq_mode: EquityChartMode,
-        range: PortfolioRange,
-        scope: PortfolioScope,
-        privacy_mode: bool,
-        time_zone: UtcOffset,
-        lang: &LanguageState,
-        position: LogicalPoint,
-    ) {
-        let Some(geom) = window.node_geometry(self.dd_chart_box) else {
-            return;
-        };
-        let Some(dd_base) = self.dd_scene.as_ref() else {
-            return;
-        };
-        let lx = position.x.0 - geom.world_rect.origin.x.0;
-        let ly = position.y.0 - geom.world_rect.origin.y.0;
-        let Some(probe_idx) = dd_base.plot.x_to_index(lx, dd_base.point_count) else {
-            return;
-        };
-        let sig = (probe_idx, privacy_mode);
-        if self.last_dd_hover_hud == Some(sig) {
+        if self.active_hover == ActiveHoverChart::Equity && self.last_hover_idx == Some(idx) {
+            self.hover_card
+                .show_at_point(window, screen_pos, None, theme);
             return;
         }
-        let pa = wallet.portfolio_analytics(range, scope);
-        if let Some(dd_frame) = build_drawdown_hover(pa, dd_base, lx, ly, time_zone, theme, lang) {
-            self.last_dd_hover_hud = Some((dd_frame.hovered_index, privacy_mode));
-            self.last_eq_hover_sig = Some((dd_frame.hovered_index, privacy_mode));
-            window.set_chart(self.dd_hover_chart, dd_frame.hover_content);
-            apply_hud_diff(
-                window,
-                theme,
-                self.dd_hud_val,
-                self.dd_hud_sub,
-                &mut self.last_dd_hud_val,
-                &mut self.last_dd_hud_sub,
-                &dd_frame.hud,
-            );
-            if let Some(eq_base) = self.eq_scene.as_ref()
-                && let Some(eq_frame) = build_equity_pnl_hover(
-                    pa,
-                    eq_mode,
-                    eq_base,
-                    lx,
-                    eq_base.plot.y + eq_base.plot.height * 0.5,
-                    time_zone,
-                    privacy_mode,
-                    theme,
-                    lang,
-                )
-            {
-                window.set_chart(self.eq_hover_chart, eq_frame.hover_content);
-                apply_hud_diff(
-                    window,
-                    theme,
-                    self.eq_hud_val,
-                    self.eq_hud_sub,
-                    &mut self.last_eq_hud_val,
-                    &mut self.last_eq_hud_sub,
-                    &eq_frame.hud,
-                );
-            }
-            self.hover_card.show(
-                window,
-                theme,
-                self.dd_chart_box,
-                dd_frame.tooltip_title,
-                &dd_frame.tooltip_lines,
-            );
-        }
-    }
 
-    pub fn clear_linked_equity_hover(&mut self, window: &mut Window, theme: &Theme) {
-        let had = self.last_eq_hover_sig.take().is_some() | self.last_dd_hover_hud.take().is_some();
-        if had {
-            window.set_chart(self.eq_hover_chart, ChartContent::default());
-            window.set_chart(self.dd_hover_chart, ChartContent::default());
+        self.hide_other_crosshairs(window, ActiveHoverChart::Equity);
+        self.active_hover = ActiveHoverChart::Equity;
+        self.last_hover_idx = Some(idx);
+
+        window.set_motion_scalar(self.eq_crosshair_v, PropertyKind::TranslateX, sx);
+        window.set_motion_scalar(self.eq_crosshair_v, PropertyKind::Opacity, 1.0);
+        window.set_motion_scalar(self.eq_hover_dot, PropertyKind::TranslateX, sx - 3.5);
+        window.set_motion_scalar(self.eq_hover_dot, PropertyKind::TranslateY, sy - 3.5);
+        window.set_motion_scalar(self.eq_hover_dot, PropertyKind::Opacity, 1.0);
+        if self.dd_visible {
+            window.set_motion_scalar(self.dd_crosshair_v, PropertyKind::TranslateX, sx);
+            window.set_motion_scalar(self.dd_crosshair_v, PropertyKind::Opacity, 1.0);
         }
-        if let Some(eq_base) = self.eq_scene.as_ref() {
-            apply_hud_diff(
-                window,
-                theme,
-                self.eq_hud_val,
-                self.eq_hud_sub,
-                &mut self.last_eq_hud_val,
-                &mut self.last_eq_hud_sub,
-                &eq_base.rest_hud,
+
+        let (ts, val) = self.cached_eq_series[idx];
+        let dd_val = self.cached_dd_series.get(idx).map(|d| d.drawdown_pct);
+        let mask = PrivacyMask::new(privacy);
+        let tr = lang.translate();
+        let val_lbl = if series_mode == AnalyticsSeriesMode::CumulativePnl {
+            tr.text("widget.hyperliquid_wallet.analytics.hover_pnl")
+        } else {
+            tr.text("widget.hyperliquid_wallet.analytics.hover_equity")
+        };
+        let mut rows: [(SmolStr, SmolStr); 5] = Default::default();
+        rows[0] = (
+            val_lbl,
+            if series_mode == AnalyticsSeriesMode::CumulativePnl {
+                mask.signed_compact_usd(val)
+            } else {
+                mask.compact_usd(val)
+            },
+        );
+        if let Some(dd) = dd_val {
+            rows[1] = (
+                tr.text("widget.hyperliquid_wallet.analytics.hover_drawdown"),
+                format_pct(dd),
             );
         }
-        if let Some(dd_base) = self.dd_scene.as_ref() {
-            apply_hud_diff(
-                window,
-                theme,
-                self.dd_hud_val,
-                self.dd_hud_sub,
-                &mut self.last_dd_hud_val,
-                &mut self.last_dd_hud_sub,
-                &dd_base.rest_hud,
-            );
-        }
-        self.hover_card.hide(window, theme);
+        self.sync_hover_card_fields(window, theme, format_date_short(ts, tz), &rows);
+        self.hover_card
+            .show_at_point(window, screen_pos, None, theme);
     }
 
     pub fn handle_daily_hover(
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        wallet: &mut WalletAccountState,
-        history_window: HistoryWindow,
-        now_ms: i64,
-        privacy_mode: bool,
-        time_zone: UtcOffset,
+        local_x: f32,
+        local_y: f32,
+        screen_pos: LogicalPoint,
+        privacy: bool,
+        tz: UtcOffset,
         lang: &LanguageState,
-        position: LogicalPoint,
     ) {
-        let Some(geom) = window.node_geometry(self.daily_chart_box) else {
-            return;
-        };
-        let Some(base) = self.daily_scene.as_ref() else {
-            return;
-        };
-        let lx = position.x.0 - geom.world_rect.origin.x.0;
-        let ly = position.y.0 - geom.world_rect.origin.y.0;
-        let Some(probe_idx) = base.plot.x_to_index(lx, base.point_count) else {
-            return;
-        };
-        let sig = (probe_idx, privacy_mode);
-        if self.last_daily_hover_sig == Some(sig) {
+        if let Some((px_x, px_y)) = self.last_hover_cursor
+            && self.active_hover == ActiveHoverChart::Daily
+            && (local_x - px_x).abs() < 0.5
+            && (local_y - px_y).abs() < 0.5
+        {
             return;
         }
-        let (alpha, _) = wallet.alpha_and_coins(history_window, now_ms);
-        if let Some(frame) = build_daily_pnl_hover(
-            &alpha.daily_bars,
-            base,
-            lx,
-            ly,
-            time_zone,
-            privacy_mode,
-            theme,
-            lang,
-        ) {
-            self.last_daily_hover_sig = Some((frame.hovered_index, privacy_mode));
-            window.set_chart(self.daily_hover_chart, frame.hover_content);
-            self.hover_card.show(
-                window,
-                theme,
-                self.daily_chart_box,
-                frame.tooltip_title,
-                &frame.tooltip_lines,
-            );
+        let Some(idx) = hit_test_bar_index(self.cached_daily.len(), self.daily_build.plot, local_x)
+        else {
+            self.handle_hover_leave(window, theme);
+            return;
+        };
+        self.last_hover_cursor = Some((local_x, local_y));
+        if self.active_hover == ActiveHoverChart::Daily && self.last_hover_idx == Some(idx) {
+            self.hover_card
+                .show_at_point(window, screen_pos, None, theme);
+            return;
         }
-    }
+        self.hide_other_crosshairs(window, ActiveHoverChart::Daily);
+        self.active_hover = ActiveHoverChart::Daily;
+        self.last_hover_idx = Some(idx);
 
-    pub fn clear_daily_hover(&mut self, window: &mut Window, theme: &Theme) {
-        if self.last_daily_hover_sig.take().is_some() {
-            window.set_chart(self.daily_hover_chart, ChartContent::default());
-        }
-        self.hover_card.hide(window, theme);
+        let sx = self
+            .daily_build
+            .plot
+            .index_to_x(idx, self.cached_daily.len());
+        window.set_motion_scalar(self.daily_crosshair_v, PropertyKind::TranslateX, sx);
+        window.set_motion_scalar(self.daily_crosshair_v, PropertyKind::Opacity, 1.0);
+
+        let b = self.cached_daily[idx];
+        let mask = PrivacyMask::new(privacy);
+        let tr = lang.translate();
+        let rows = [
+            (
+                tr.text("widget.hyperliquid_wallet.analytics.hover_net_pnl"),
+                mask.signed_compact_usd(b.net_pnl),
+            ),
+            (
+                tr.text("widget.hyperliquid_wallet.analytics.realized_trading_pnl"),
+                mask.signed_compact_usd(b.realized_trading_pnl),
+            ),
+            (
+                tr.text("widget.hyperliquid_wallet.analytics.funding_pnl"),
+                mask.signed_compact_usd(b.funding_pnl),
+            ),
+            (
+                tr.text("widget.hyperliquid_wallet.analytics.fees"),
+                mask.compact_usd(b.fees),
+            ),
+            (
+                tr.text("widget.hyperliquid_wallet.analytics.hover_fills"),
+                format_smolstr!("{}", b.fill_count),
+            ),
+        ];
+        self.sync_hover_card_fields(window, theme, format_date_short(b.day_start_ms, tz), &rows);
+        self.hover_card
+            .show_at_point(window, screen_pos, None, theme);
     }
 
     pub fn handle_coin_hover(
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        wallet: &mut WalletAccountState,
-        history_window: HistoryWindow,
-        now_ms: i64,
-        privacy_mode: bool,
+        local_x: f32,
+        local_y: f32,
+        screen_pos: LogicalPoint,
+        privacy: bool,
         lang: &LanguageState,
-        position: LogicalPoint,
     ) {
-        let Some(geom) = window.node_geometry(self.coin_chart_box) else {
-            return;
-        };
-        let Some(base) = self.coin_scene.as_ref() else {
-            return;
-        };
-        let ly = position.y.0 - geom.world_rect.origin.y.0;
-        let Some(slot_idx) = coin_hit_slot(base, ly) else {
-            return;
-        };
-        let sig = (slot_idx, privacy_mode);
-        if self.last_coin_hover_sig == Some(sig) {
+        if let Some((px_x, px_y)) = self.last_hover_cursor
+            && self.active_hover == ActiveHoverChart::Coin
+            && (local_x - px_x).abs() < 0.5
+            && (local_y - px_y).abs() < 0.5
+        {
             return;
         }
-        let (_, coins) = wallet.alpha_and_coins(history_window, now_ms);
-        if let Some((idx, content, title, lines)) =
-            build_coin_pnl_hover(coins, base, ly, privacy_mode, theme, lang)
-        {
-            self.last_coin_hover_sig = Some((idx, privacy_mode));
-            window.set_chart(self.coin_hover_chart, content);
+        let Some(idx) = hit_test_coin_bar(&self.coin_hit_boxes, local_x) else {
+            self.handle_hover_leave(window, theme);
+            return;
+        };
+        self.last_hover_cursor = Some((local_x, local_y));
+        if self.active_hover == ActiveHoverChart::Coin && self.last_hover_idx == Some(idx) {
             self.hover_card
-                .show(window, theme, self.coin_chart_box, title, &lines);
+                .show_at_point(window, screen_pos, None, theme);
+            return;
+        }
+        self.hide_other_crosshairs(window, ActiveHoverChart::Coin);
+        self.active_hover = ActiveHoverChart::Coin;
+        self.last_hover_idx = Some(idx);
+
+        let hb = &self.coin_hit_boxes[idx];
+        let sx = (hb.x_min + hb.x_max) * 0.5;
+        window.set_motion_scalar(self.coin_crosshair_v, PropertyKind::TranslateX, sx);
+        window.set_motion_scalar(self.coin_crosshair_v, PropertyKind::Opacity, 1.0);
+
+        if let Some(c) = self.cached_coins.get(idx) {
+            let mask = PrivacyMask::new(privacy);
+            let tr = lang.translate();
+            let rows = [
+                (
+                    tr.text("widget.hyperliquid_wallet.analytics.hover_net_pnl"),
+                    mask.signed_compact_usd(c.net_pnl),
+                ),
+                (
+                    tr.text("widget.hyperliquid_wallet.analytics.realized_trading_pnl"),
+                    mask.signed_compact_usd(c.realized_trading_pnl),
+                ),
+                (
+                    tr.text("widget.hyperliquid_wallet.analytics.funding_pnl"),
+                    mask.signed_compact_usd(c.funding_pnl),
+                ),
+                (
+                    tr.text("widget.hyperliquid_wallet.analytics.fees"),
+                    mask.compact_usd(c.fees),
+                ),
+                (
+                    tr.text("widget.hyperliquid_wallet.analytics.hover_fills"),
+                    format_smolstr!("{}", c.fill_count),
+                ),
+            ];
+            self.sync_hover_card_fields(window, theme, c.coin.clone(), &rows);
+            self.hover_card
+                .show_at_point(window, screen_pos, None, theme);
         }
     }
 
-    pub fn clear_coin_hover(&mut self, window: &mut Window, theme: &Theme) {
-        if self.last_coin_hover_sig.take().is_some() {
-            window.set_chart(self.coin_hover_chart, ChartContent::default());
+    pub fn handle_hover_leave(&mut self, window: &mut Window, theme: &Theme) {
+        if self.active_hover != ActiveHoverChart::None {
+            self.hide_other_crosshairs(window, ActiveHoverChart::None);
+            self.active_hover = ActiveHoverChart::None;
+            self.last_hover_idx = None;
+            self.last_hover_cursor = None;
         }
         self.hover_card.hide(window, theme);
     }
 
-    pub fn handle_timeline_hover(
+    fn hide_other_crosshairs(&self, window: &mut Window, keep: ActiveHoverChart) {
+        if keep != ActiveHoverChart::Equity {
+            window.set_motion_scalar(self.eq_crosshair_v, PropertyKind::Opacity, 0.0);
+            window.set_motion_scalar(self.eq_hover_dot, PropertyKind::Opacity, 0.0);
+            window.set_motion_scalar(self.dd_crosshair_v, PropertyKind::Opacity, 0.0);
+        }
+        if keep != ActiveHoverChart::Daily {
+            window.set_motion_scalar(self.daily_crosshair_v, PropertyKind::Opacity, 0.0);
+        }
+        if keep != ActiveHoverChart::Coin {
+            window.set_motion_scalar(self.coin_crosshair_v, PropertyKind::Opacity, 0.0);
+        }
+    }
+
+    fn sync_hover_card_fields(
         &mut self,
         window: &mut Window,
-        theme: &Theme,
-        timeline: &ExecutionTimelineModel,
-        metric: TimelineMetric,
-        privacy_mode: bool,
-        time_zone: UtcOffset,
-        lang: &LanguageState,
-        position: LogicalPoint,
+        _theme: &Theme,
+        title: SmolStr,
+        rows: &[(SmolStr, SmolStr); 5],
     ) {
-        let Some(geom) = window.node_geometry(self.tl_chart_box) else {
-            return;
-        };
-        let Some(base) = self.tl_scene.as_ref() else {
-            return;
-        };
-        let lx = position.x.0 - geom.world_rect.origin.x.0;
-        let ly = position.y.0 - geom.world_rect.origin.y.0;
-        let Some((bucket_idx, _, _)) = timeline_hit_bucket(base, lx) else {
-            return;
-        };
-        let tl_sig = (bucket_idx, privacy_mode);
-        if self.last_tl_hover_sig == Some(tl_sig) {
-            return;
-        }
-        if let Some(frame) = build_timeline_hover(TimelineHoverParams {
-            timeline,
-            metric,
-            base,
-            local_x: lx,
-            local_y: ly,
-            time_zone,
-            privacy_mode,
-            theme,
-            lang,
-        }) {
-            self.last_tl_hover_sig = Some((frame.hovered_index, privacy_mode));
-            window.set_chart(self.tl_hover_chart, frame.hover_content);
-            self.hover_card.show(
-                window,
-                theme,
-                self.tl_chart_box,
-                frame.tooltip_title,
-                &frame.tooltip_lines,
-            );
-        }
-    }
-
-    pub fn clear_timeline_hover(&mut self, window: &mut Window, theme: &Theme) {
-        if self.last_tl_hover_sig.take().is_some() {
-            window.set_chart(self.tl_hover_chart, ChartContent::default());
-        }
-        self.hover_card.hide(window, theme);
-    }
-
-    pub fn hit_test_timeline_bucket(
-        &self,
-        window: &Window,
-        position: LogicalPoint,
-    ) -> Option<(i64, i64)> {
-        let geom = window.node_geometry(self.tl_chart_box)?;
-        let base = self.tl_scene.as_ref()?;
-        let lx = position.x.0 - geom.world_rect.origin.x.0;
-        let (_, start, end) = timeline_hit_bucket(base, lx)?;
-        Some((start, end))
-    }
-
-    pub fn handle_treemap_hover(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        lang: &LanguageState,
-        hovered: Option<usize>,
-    ) {
-        self.treemap
-            .set_hovered(window, theme, &self.treemap_items, hovered);
-        if let Some(idx) = hovered
-            && let Some(item) = self.treemap_items.get(idx)
-        {
-            let lines = [PlotTooltipLine {
-                label: lang.text("widget.hyperliquid_wallet.equity_share"),
-                value: item.subtitle.clone(),
-                color: theme.palette.text_primary,
-            }];
-            self.hover_card.show(
-                window,
-                theme,
-                self.treemap.root(),
-                item.title.clone(),
-                &lines,
-            );
-        } else {
-            self.hover_card.hide(window, theme);
-        }
-    }
-
-    pub fn sync(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        wallet: &mut WalletAccountState,
-        oracle: &FastPriceBook,
-        config: &HyperliquidWalletConfig,
-        eq_mode: EquityChartMode,
-        now_ms: i64,
-        mode: LayoutMode,
-        time_zone: UtcOffset,
-        lang: &LanguageState,
-    ) {
-        let theme = ctx.theme.clone();
-        let p = theme.palette;
-        let locale = lang.current();
-
-        let locale_changed = self.last_locale != Some(locale);
-        if self.last_mode != Some(mode) || locale_changed {
-            self.last_mode = Some(mode);
-            self.last_locale = Some(locale);
-            bump_analytics_rebuild();
-
-            let narrow = matches!(mode, LayoutMode::CompactNarrow);
-            let row_style = if narrow {
-                col_w(SECTION_GAP_PX).flex_shrink(0.0)
-            } else {
-                row_w(SECTION_GAP_PX).flex_shrink(0.0)
-            };
-            let _ = ctx.window.set_layout_style(self.mid_row, row_style.clone());
-            let _ = ctx.window.set_layout_style(self.bot_row, row_style);
-
-            let sp = theme.spacing;
-            let card_style = |grow: f32, h: f32| {
-                let mut s = col_w(sp.xs.0)
-                    .height(px(h))
-                    .flex_shrink(0.0)
-                    .padding(LogicalEdges::all(sp.sm))
-                    .overflow_hidden();
-                if !narrow {
-                    s = s.flex_grow(grow).flex_basis(px(0.0)).min_width(px(0.0));
-                }
-                s
-            };
-            let _ = ctx
-                .window
-                .set_layout_style(self.exp_card, card_style(1.1, MID_CARD_H_PX));
-            let _ = ctx
-                .window
-                .set_layout_style(self.alpha_card, card_style(1.0, MID_CARD_H_PX));
-            let _ = ctx
-                .window
-                .set_layout_style(self.coin_card, card_style(1.0, BOT_CARD_H_PX));
-            let _ = ctx
-                .window
-                .set_layout_style(self.tl_card, card_style(1.15, BOT_CARD_H_PX));
-
-            ctx.window.set_text_paint_only(
-                self.eq_title,
-                lang.text("widget.hyperliquid_wallet.chart_equity_pnl"),
-            );
-            ctx.window.set_text_paint_only(
-                self.dd_title,
-                lang.text("widget.hyperliquid_wallet.chart_drawdown"),
-            );
-            ctx.window.set_text_paint_only(
-                self.exp_title,
-                lang.text("widget.hyperliquid_wallet.chart_exposure_allocation"),
-            );
-            ctx.window.set_text_paint_only(
-                self.alpha_title,
-                lang.text("widget.hyperliquid_wallet.alpha_profile"),
-            );
-            ctx.window.set_text_paint_only(
-                self.coin_title,
-                lang.text("widget.hyperliquid_wallet.chart_coin_pnl"),
-            );
-            ctx.window.set_text_paint_only(
-                self.tl_title,
-                lang.text("widget.hyperliquid_wallet.chart_execution_timeline"),
-            );
-            ctx.window.set_text_paint_only(
-                self.tl_hint,
-                lang.text("widget.hyperliquid_wallet.chart_click_filter_fills"),
-            );
-            ctx.window.set_text_paint_only(
-                self.eq_empty,
-                lang.text("widget.hyperliquid_wallet.chart_no_data"),
-            );
-        }
-
-        let eq_idx = match eq_mode {
-            EquityChartMode::Equity => 0,
-            EquityChartMode::CumulativePnl => 1,
-        };
-        self.eq_mode_seg.set_selected(ctx.window, eq_idx, &theme);
-
-        let tl_win_idx = TimelineWindow::ALL
-            .iter()
-            .position(|&w| w == config.timeline_window)
-            .unwrap_or(1);
-        self.tl_win_seg.set_selected(ctx.window, tl_win_idx, &theme);
-
-        let tl_metric_idx = TimelineMetric::ALL
-            .iter()
-            .position(|&m| m == config.timeline_metric)
-            .unwrap_or(0);
-        self.tl_metric_seg
-            .set_selected(ctx.window, tl_metric_idx, &theme);
-
-        let tz_secs = time_zone.whole_seconds();
-        let portfolio_rev = wallet.portfolio_rev;
-        let (eq_w, eq_h) = measure_box(ctx.window, self.eq_chart_box, 520.0, 124.0);
-        let eq_sig = (
-            wallet.address,
-            portfolio_rev,
-            eq_idx as u8,
-            config.portfolio_range as u8,
-            config.portfolio_scope as u8,
-            tz_secs,
-            config.privacy_mode,
-            eq_w as u32,
-            eq_h as u32,
-        );
-        let eq_dirty = self.eq_base_sig != Some(eq_sig);
-
-        let (dd_w, dd_h) = measure_box(ctx.window, self.dd_chart_box, 520.0, 56.0);
-        let dd_sig = (
-            wallet.address,
-            portfolio_rev,
-            config.portfolio_range as u8,
-            config.portfolio_scope as u8,
-            tz_secs,
-            dd_w as u32,
-            dd_h as u32,
-        );
-        let dd_dirty = self.dd_base_sig != Some(dd_sig);
-
-        if eq_dirty || dd_dirty {
-            let pa = wallet.portfolio_analytics(config.portfolio_range, config.portfolio_scope);
-            if eq_dirty {
-                self.eq_base_sig = Some(eq_sig);
-                self.last_eq_hover_sig = None;
-                bump_chart_base_rebuild();
-                let mut built = build_equity_pnl_base(
-                    pa,
-                    eq_mode,
-                    eq_w,
-                    eq_h,
-                    time_zone,
-                    config.privacy_mode,
-                    &theme,
-                    lang,
-                    &mut self.scratch,
-                );
-                let empty_op = if built.point_count == 0 { 1.0 } else { 0.0 };
-                ctx.window
-                    .set_motion_scalar(self.eq_empty, PropertyKind::Opacity, empty_op);
-                ctx.window
-                    .set_chart(self.eq_base_chart, std::mem::take(&mut built.content));
-                apply_hud_diff(
-                    ctx.window,
-                    &theme,
-                    self.eq_hud_val,
-                    self.eq_hud_sub,
-                    &mut self.last_eq_hud_val,
-                    &mut self.last_eq_hud_sub,
-                    &built.rest_hud,
-                );
-                self.eq_scene = Some(built);
-            }
-
-            if dd_dirty {
-                self.dd_base_sig = Some(dd_sig);
-                self.last_dd_hover_hud = None;
-                bump_chart_base_rebuild();
-                let mut built =
-                    build_drawdown_base(pa, dd_w, dd_h, time_zone, &theme, lang, &mut self.scratch);
-                ctx.window
-                    .set_chart(self.dd_base_chart, std::mem::take(&mut built.content));
-                apply_hud_diff(
-                    ctx.window,
-                    &theme,
-                    self.dd_hud_val,
-                    self.dd_hud_sub,
-                    &mut self.last_dd_hud_val,
-                    &mut self.last_dd_hud_sub,
-                    &built.rest_hud,
-                );
-                self.dd_scene = Some(built);
-            }
-        }
-
-        let (tm_w, tm_h) = measure_box(ctx.window, self.treemap_host, 240.0, 150.0);
-        let exp_kpi_sig = (
-            wallet.address,
-            wallet.core_rev,
-            wallet.vaults_rev,
-            wallet.price_rev,
-            config.privacy_mode,
-            locale,
-        );
-        let tm_sig = (
-            wallet.address,
-            wallet.core_rev.wrapping_add(wallet.vaults_rev),
-            wallet.price_rev,
-            config.privacy_mode,
-            tm_w as u32,
-            tm_h as u32,
-        );
-        let exp_kpi_dirty = locale_changed || self.exp_kpi_sig != Some(exp_kpi_sig);
-        let tm_dirty = self.treemap_sig != Some(tm_sig);
-
-        if exp_kpi_dirty || tm_dirty {
-            let exposure = wallet.exposure_arc(oracle);
-            if exp_kpi_dirty {
-                self.exp_kpi_sig = Some(exp_kpi_sig);
-                let risk_score = exposure.risk_score;
-                let risk_tier = if risk_score >= 80 {
-                    2u8
-                } else if risk_score >= 50 {
-                    1u8
-                } else {
-                    0u8
-                };
-                if locale_changed || self.last_risk_sig != Some(risk_tier) {
-                    self.last_risk_sig = Some(risk_tier);
-                    let (lbl, tone) = match risk_tier {
-                        2 => (
-                            lang.text("widget.hyperliquid_wallet.margin_risk_high"),
-                            BadgeTone::Danger,
-                        ),
-                        1 => (
-                            lang.text("widget.hyperliquid_wallet.margin_risk_medium"),
-                            BadgeTone::Warning,
-                        ),
-                        _ => (
-                            lang.text("widget.hyperliquid_wallet.margin_risk_low"),
-                            BadgeTone::Success,
-                        ),
-                    };
-                    self.risk_badge.set_content(ctx.window, lbl, tone, &theme);
-                }
-
-                if locale_changed || self.last_gauge_sig != Some((risk_score, risk_tier)) {
-                    self.last_gauge_sig = Some((risk_score, risk_tier));
-                    self.margin_gauge.set_state(
-                        ctx.window,
-                        ArcGaugeState::new(
-                            f32::from(risk_score),
-                            lang.text("widget.hyperliquid_wallet.margin_risk_score"),
-                        ),
-                        &theme,
-                    );
-                }
-
-                let ls_ratio = exposure.long_ratio as f32;
-                self.ls_bar.set_ratio(ctx.window, ls_ratio, 116.0);
-                let ls_txt = format_smolstr!(
-                    "{} / {}",
-                    PrivacyMask::compact_usd(exposure.long_notional, config.privacy_mode),
-                    PrivacyMask::compact_usd(exposure.short_notional, config.privacy_mode)
-                );
-                if update_text_diff(
-                    ctx.window,
-                    self.ls_label,
-                    &mut self.last_ls_text,
-                    ls_txt,
-                    p.text_muted,
-                ) {
-                    bump_slot_update();
-                }
-            }
-
-            if tm_dirty {
-                self.treemap_sig = Some(tm_sig);
-                let tm_struct_sig = (
-                    wallet.address,
-                    wallet.core_rev.wrapping_add(wallet.vaults_rev),
-                    config.privacy_mode,
-                    tm_w as u32,
-                    tm_h as u32,
-                );
-                let struct_changed = self.treemap_struct_sig != Some(tm_struct_sig);
-                let next_items = build_exposure_treemap_items(
-                    &wallet.perp,
-                    &wallet.spot,
-                    exposure.as_ref(),
-                    config.privacy_mode,
-                );
-                let should_sync = struct_changed
-                    || !treemap_items_effectively_equal(&self.treemap_items, &next_items);
-                if should_sync {
-                    self.treemap_struct_sig = Some(tm_struct_sig);
-                    self.treemap_items = next_items;
-                    self.treemap.sync(
-                        ctx,
-                        &self.treemap_items,
-                        LogicalSize::new(px(tm_w), px(tm_h)),
-                        6,
-                        None,
-                    );
-                }
-            }
-        }
-
-        let minute_bucket = now_ms / 60_000;
-        let alpha_sig = (
-            wallet.address,
-            wallet.fills_rev,
-            wallet.fundings_rev,
-            config.history_window as u8,
-            minute_bucket,
-            config.privacy_mode,
-            locale,
-        );
-        let alpha_dirty = locale_changed || self.alpha_cells_sig != Some(alpha_sig);
-
-        let (dy_w, dy_h) = measure_box(ctx.window, self.daily_chart_box, 280.0, 92.0);
-        let daily_sig = (
-            wallet.address,
-            wallet.fills_rev,
-            wallet.fundings_rev,
-            config.history_window as u8,
-            tz_secs,
-            config.privacy_mode,
-            dy_w as u32,
-            dy_h as u32,
-        );
-        let daily_dirty = self.daily_base_sig != Some(daily_sig);
-
-        let (cn_w, cn_h) = measure_box(ctx.window, self.coin_chart_box, 280.0, 140.0);
-        let coin_sig = (
-            wallet.address,
-            wallet.fills_rev,
-            wallet.fundings_rev,
-            config.history_window as u8,
-            config.privacy_mode,
-            cn_w as u32,
-            cn_h as u32,
-        );
-        let coin_dirty = self.coin_base_sig != Some(coin_sig);
-
-        if alpha_dirty || daily_dirty || coin_dirty {
-            let (alpha, coins) = wallet.alpha_and_coins(config.history_window, now_ms);
-            if alpha_dirty {
-                self.alpha_cells_sig = Some(alpha_sig);
-                let tr = lang.translate();
-                let win_txt = if alpha.win_count + alpha.loss_count > 0 {
-                    format_smolstr!(
-                        "{} ({})",
-                        format_pct(alpha.win_rate_pct),
-                        t!(
-                            tr,
-                            "widget.hyperliquid_wallet.alpha_wins_losses",
-                            wins = alpha.win_count,
-                            losses = alpha.loss_count
-                        )
-                    )
-                } else {
-                    SmolStr::new_static("--")
-                };
-                let pf_txt = alpha.profit_factor.map_or_else(
-                    || SmolStr::new_static("--"),
-                    |pf| format_smolstr!("{pf:.2}"),
-                );
-                let alpha_entries = [
-                    (
-                        format_smolstr!(
-                            "{}: {win_txt}",
-                            lang.text("widget.hyperliquid_wallet.alpha_win_rate")
-                        ),
-                        p.text_primary,
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {pf_txt}",
-                            lang.text("widget.hyperliquid_wallet.alpha_profit_factor")
-                        ),
-                        p.text_primary,
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {}",
-                            lang.text("widget.hyperliquid_wallet.alpha_avg_win"),
-                            PrivacyMask::compact_usd(alpha.avg_win, config.privacy_mode)
-                        ),
-                        p.market_up,
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {}",
-                            lang.text("widget.hyperliquid_wallet.alpha_avg_loss"),
-                            PrivacyMask::compact_usd(alpha.avg_loss, config.privacy_mode)
-                        ),
-                        p.market_down,
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {}",
-                            lang.text("widget.hyperliquid_wallet.alpha_realized_pnl"),
-                            PrivacyMask::signed_compact_usd(
-                                alpha.total_realized_pnl,
-                                config.privacy_mode
-                            )
-                        ),
-                        signed_col(&theme, alpha.total_realized_pnl),
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {}",
-                            lang.text("widget.hyperliquid_wallet.alpha_funding_pnl"),
-                            PrivacyMask::signed_compact_usd(
-                                alpha.total_funding_pnl,
-                                config.privacy_mode
-                            )
-                        ),
-                        signed_col(&theme, alpha.total_funding_pnl),
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {}",
-                            lang.text("widget.hyperliquid_wallet.alpha_fees"),
-                            PrivacyMask::compact_usd(alpha.total_fees, config.privacy_mode)
-                        ),
-                        p.text_secondary,
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {}",
-                            lang.text("widget.hyperliquid_wallet.alpha_net_pnl"),
-                            PrivacyMask::signed_compact_usd(alpha.net_pnl, config.privacy_mode)
-                        ),
-                        signed_col(&theme, alpha.net_pnl),
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {}",
-                            lang.text("widget.hyperliquid_wallet.alpha_long_pnl"),
-                            PrivacyMask::signed_compact_usd(alpha.long_pnl, config.privacy_mode)
-                        ),
-                        signed_col(&theme, alpha.long_pnl),
-                    ),
-                    (
-                        format_smolstr!(
-                            "{}: {}",
-                            lang.text("widget.hyperliquid_wallet.alpha_short_pnl"),
-                            PrivacyMask::signed_compact_usd(alpha.short_pnl, config.privacy_mode)
-                        ),
-                        signed_col(&theme, alpha.short_pnl),
-                    ),
-                ];
-                for (i, (txt, col)) in alpha_entries.into_iter().enumerate() {
-                    if update_text_diff(
-                        ctx.window,
-                        self.alpha_cells[i],
-                        &mut self.last_alpha_vals[i],
-                        txt,
-                        col,
-                    ) {
-                        bump_slot_update();
-                    }
-                }
-            }
-
-            if daily_dirty {
-                self.daily_base_sig = Some(daily_sig);
-                self.last_daily_hover_sig = None;
-                bump_chart_base_rebuild();
-                let mut built = build_daily_pnl_base(
-                    &alpha.daily_bars,
-                    dy_w,
-                    dy_h,
-                    time_zone,
-                    config.privacy_mode,
-                    &theme,
-                    lang,
-                    &mut self.scratch,
-                );
-                ctx.window
-                    .set_chart(self.daily_base_chart, std::mem::take(&mut built.content));
-                if let Some(tok) = built.rest_hud.as_slice().first() {
-                    update_text_diff(
-                        ctx.window,
-                        self.daily_hud_val,
-                        &mut self.last_daily_hud_val,
-                        tok.value.clone(),
-                        tok.color,
-                    );
-                }
-                self.daily_scene = Some(built);
-            }
-
-            if coin_dirty {
-                self.coin_base_sig = Some(coin_sig);
-                self.last_coin_hover_sig = None;
-                bump_chart_base_rebuild();
-                let mut built = build_coin_pnl_base(coins, cn_w, cn_h, &theme, &mut self.scratch);
-                ctx.window
-                    .set_chart(self.coin_base_chart, std::mem::take(&mut built.content));
-                for (idx, &node) in self.coin_labels.iter().enumerate() {
-                    if let Some((y_center, coin)) = built.row_labels.get(idx) {
-                        let top = (y_center - 7.0).max(0.0);
-                        let prev = &mut self.last_coin_labels[idx];
-                        if !prev.2 || (prev.1 - top).abs() > 0.5 {
-                            let _ = ctx.window.set_layout_style(
-                                node,
-                                ls().absolute().inset_xy(px(4.0), px(top)).width(px(52.0)),
-                            );
-                        }
-                        if prev.0 != *coin {
-                            ctx.window.set_text_paint_only(node, coin.clone());
-                        }
-                        *prev = (coin.clone(), top, true);
-                    } else if self.last_coin_labels[idx].2 {
-                        self.last_coin_labels[idx].2 = false;
-                        let _ = ctx.window.set_layout_style(node, ls().display_none());
-                        ctx.window
-                            .set_text_paint_only(node, SmolStr::new_static(""));
-                    }
-                }
-                self.coin_scene = Some(built);
-            }
-        }
-
-        let (tl_w, tl_h) = measure_box(ctx.window, self.tl_chart_box, 320.0, 112.0);
-        let tl_sig = (
-            wallet.address,
-            wallet.fills_rev.wrapping_add(wallet.ledger_rev),
-            tl_win_idx as u8,
-            tl_metric_idx as u8,
-            config.privacy_mode,
-            tz_secs,
-            tl_w as u32,
-            tl_h as u32,
-        );
-        if self.tl_base_sig != Some(tl_sig) {
-            self.tl_base_sig = Some(tl_sig);
-            self.last_tl_hover_sig = None;
-            bump_chart_base_rebuild();
-            let tl = wallet.execution_timeline(config.timeline_window, now_ms, 24);
-            let mut built = build_timeline_base(
-                tl,
-                config.timeline_metric,
-                tl_w,
-                tl_h,
-                time_zone,
-                config.privacy_mode,
-                &theme,
-                &mut self.scratch,
-            );
-            ctx.window
-                .set_chart(self.tl_base_chart, std::mem::take(&mut built.content));
-            self.tl_scene = Some(built);
-        }
-
-        self.set_scroll(ctx.window, self.scroll_y);
-    }
-
-    fn measured_viewport_height(&mut self, window: &Window) -> f32 {
-        if let Some(geom) = window.node_geometry(self.viewport) {
-            let h = geom.world_rect.size.height.value();
-            if h > 24.0 {
-                self.last_vp_h = h;
-                return h;
-            }
-        }
-        self.last_vp_h
-    }
-
-    fn total_content_height(&self) -> f32 {
-        let narrow = matches!(self.last_mode, Some(LayoutMode::CompactNarrow));
-        let mid_h = if narrow {
-            MID_CARD_H_PX * 2.0 + SECTION_GAP_PX
-        } else {
-            MID_CARD_H_PX
-        };
-        let bot_h = if narrow {
-            BOT_CARD_H_PX * 2.0 + SECTION_GAP_PX
-        } else {
-            BOT_CARD_H_PX
-        };
-        16.0 + EQ_CARD_H_PX + DD_CARD_H_PX + mid_h + bot_h + SECTION_GAP_PX * 3.0
-    }
-
-    fn sync_culling(&mut self, window: &mut Window, vp_h: f32) {
-        let narrow = matches!(self.last_mode, Some(LayoutMode::CompactNarrow));
-        let mid_h = if narrow {
-            MID_CARD_H_PX * 2.0 + SECTION_GAP_PX
-        } else {
-            MID_CARD_H_PX
-        };
-        let bot_h = if narrow {
-            BOT_CARD_H_PX * 2.0 + SECTION_GAP_PX
-        } else {
-            BOT_CARD_H_PX
-        };
-        let y0 = 8.0;
-        let y1 = y0 + EQ_CARD_H_PX + SECTION_GAP_PX;
-        let y2 = y1 + DD_CARD_H_PX + SECTION_GAP_PX;
-        let y3 = y2 + mid_h + SECTION_GAP_PX;
-        let spans = [
-            (self.eq_card, y0, y0 + EQ_CARD_H_PX),
-            (self.dd_card, y1, y1 + DD_CARD_H_PX),
-            (self.mid_row, y2, y2 + mid_h),
-            (self.bot_row, y3, y3 + bot_h),
-        ];
-        for (idx, (node, top, bot)) in spans.into_iter().enumerate() {
-            let visible = bot >= self.scroll_y - 4.0 && top <= self.scroll_y + vp_h + 4.0;
-            if self.row_opacity[idx] != visible {
-                self.row_opacity[idx] = visible;
+        self.hc_title.sync_text(window, title);
+        for (slot, (lbl, val)) in self.hc_rows.iter_mut().zip(rows.iter()) {
+            let show = !lbl.is_empty();
+            if slot.visible != show {
+                slot.visible = show;
                 window.set_motion_scalar(
-                    node,
+                    slot.row,
                     PropertyKind::Opacity,
-                    if visible { 1.0 } else { 0.0 },
+                    if show { 1.0 } else { 0.0 },
                 );
             }
+            if show {
+                slot.label.sync_text(window, lbl.clone());
+                slot.value.sync_text(window, val.clone());
+            } else {
+                slot.label.sync_text(window, SmolStr::new_static(""));
+                slot.value.sync_text(window, SmolStr::new_static(""));
+            }
         }
     }
 
-    fn sync_scrollbar(&mut self, window: &mut Window, vp_h: f32, content_h: f32) {
-        let next = (vp_h, content_h, self.scroll_y);
-        if (next.0 - self.last_sb_state.0).abs() > 0.25
-            || (next.1 - self.last_sb_state.1).abs() > 0.25
-            || (next.2 - self.last_sb_state.2).abs() > 0.25
-        {
-            self.last_sb_state = next;
-            self.scrollbar.sync(window, vp_h, content_h, self.scroll_y);
+    pub fn on_theme_or_locale(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
+        let p = theme.palette;
+        let tr = lang.translate();
+        let title_ts = single_line_ts(
+            theme,
+            TextRole::SectionTitle,
+            p.text_primary,
+            TextAlign::Start,
+        );
+        let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
+
+        self.scroll.sync_theme(window, theme);
+        self.hover_card.apply_theme(window, theme);
+        self.compare_title.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.analytics.bundle_comparison_title"),
+            title_ts.clone(),
+        );
+        self.eq_title.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.analytics.chart_equity_pnl"),
+            title_ts.clone(),
+        );
+        self.dd_label.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.analytics.chart_drawdown_label"),
+            meta_ts.clone(),
+        );
+        self.exp_title.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.analytics.chart_exposure_risk"),
+            title_ts.clone(),
+        );
+        self.daily_title.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.analytics.chart_net_pnl_daily"),
+            title_ts.clone(),
+        );
+        self.coin_title.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.analytics.chart_coin_net_pnl"),
+            title_ts,
+        );
+        self.coin_hint.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.analytics.click_bar_filter"),
+            meta_ts.clone(),
+        );
+
+        let sc_keys = [
+            "widget.hyperliquid_wallet.analytics.net_pnl",
+            "widget.hyperliquid_wallet.analytics.realized_trading_pnl",
+            "widget.hyperliquid_wallet.analytics.funding_pnl",
+            "widget.hyperliquid_wallet.analytics.fees",
+            "widget.hyperliquid_wallet.analytics.win_rate",
+            "widget.hyperliquid_wallet.analytics.profit_factor",
+            "widget.hyperliquid_wallet.analytics.max_drawdown",
+            "widget.hyperliquid_wallet.analytics.long_pnl",
+        ];
+        for (lbl, key) in self.sc_labels.iter_mut().zip(sc_keys.iter()) {
+            lbl.sync_styled(window, tr.text(key), meta_ts.clone());
         }
+        let no_data = tr.text("widget.hyperliquid_wallet.analytics.no_data");
+        let _ = window.set_text(self.eq_empty, no_data.clone());
+        let _ = window.set_text(self.daily_empty, no_data.clone());
+        let _ = window.set_text(self.coin_empty, no_data);
+        let _ = window.set_text(
+            self.exp_treemap_empty,
+            tr.text("widget.hyperliquid_wallet.empty.no_positions"),
+        );
+        self.last_chart1_sig = 0;
+        self.last_chart3_sig = 0;
+        self.last_chart4_sig = 0;
+        self.last_gauge_sig = 0;
+        self.last_treemap_struct_sig = 0;
+        self.last_treemap_privacy = None;
+    }
+
+    pub fn unmount(&mut self, window: &mut Window) {
+        self.hover_card.unmount(window);
     }
 }
 
-fn treemap_items_effectively_equal(prev: &[TreemapItem], next: &[TreemapItem]) -> bool {
-    let prev_n = prev.len().min(6);
-    let next_n = next.len().min(6);
-    if prev_n != next_n {
-        return false;
-    }
-    if prev_n == 0 {
-        return true;
-    }
-    let prev_total: f64 = prev[..prev_n].iter().map(|i| i.weight.max(0.0)).sum();
-    let next_total: f64 = next[..next_n].iter().map(|i| i.weight.max(0.0)).sum();
-    if !(prev_total.is_finite() && prev_total > 0.0 && next_total.is_finite() && next_total > 0.0) {
-        return false;
-    }
-    for (a, b) in prev[..prev_n].iter().zip(&next[..next_n]) {
-        if a.id != b.id
-            || a.title != b.title
-            || a.subtitle != b.subtitle
-            || a.detail != b.detail
-            || a.color != b.color
-            || a.highlighted != b.highlighted
-            || a.dimmed != b.dimmed
-        {
-            return false;
-        }
-        let na = a.weight / prev_total;
-        let nb = b.weight / next_total;
-        if (na - nb).abs() > 0.0025 {
-            return false;
-        }
-    }
-    true
+fn mount_gpu_crosshair(ctx: &mut UiContext<'_>, parent: NodeId, height: f32) -> NodeId {
+    let n = ctx.mount_box(
+        parent,
+        LayoutStyle::default()
+            .absolute()
+            .inset_xy(px(0.0), px(8.0))
+            .width(px(1.0))
+            .height(px((height - 28.0).max(16.0))),
+        VisualStyle::default().with_background(ctx.theme.palette.text_muted.with_opacity(0.45)),
+    );
+    ctx.set_local_layer(n, LocalLayer::Overlay);
+    set_pointer_transparent(ctx, n);
+    ctx.set_a11y_hidden(n, true);
+    ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+    n
 }
 
-fn measure_box(window: &Window, node: NodeId, def_w: f32, def_h: f32) -> (f32, f32) {
-    window
-        .node_geometry(node)
-        .map(|g| {
-            (
-                g.world_rect.size.width.value().max(120.0),
-                g.world_rect.size.height.value().max(40.0),
-            )
-        })
-        .unwrap_or((def_w, def_h))
+fn mount_gpu_hover_dot(ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+    let n = ctx.mount_box(
+        parent,
+        LayoutStyle::default()
+            .absolute()
+            .inset_xy(px(0.0), px(0.0))
+            .size(px(7.0), px(7.0)),
+        VisualStyle::default()
+            .with_background(ctx.theme.palette.accent)
+            .with_radius(ctx.theme.radius.pill),
+    );
+    ctx.set_local_layer(n, LocalLayer::Overlay);
+    set_pointer_transparent(ctx, n);
+    ctx.set_a11y_hidden(n, true);
+    ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+    n
 }
 
-fn signed_col(theme: &Theme, val: Decimal) -> Color {
-    if val.is_zero() {
-        theme.palette.text_primary
-    } else {
-        theme.market_color(val > Decimal::ZERO)
-    }
+fn mount_y_ticks<const N: usize>(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    ts: &ui::text::shaper::TextStyle,
+) -> [FixedBoxText; N] {
+    std::array::from_fn(|_| {
+        let n = ctx.mount_text_styled(
+            parent,
+            SmolStr::new_static(""),
+            ts.clone(),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(2.0), px(0.0))
+                .width(px(52.0)),
+        );
+        set_pointer_transparent(ctx, n);
+        ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+        FixedBoxText::new(n, SmolStr::new_static(""), ts)
+    })
 }
 
-fn apply_hud_diff(
-    window: &mut Window,
-    theme: &Theme,
-    val_node: NodeId,
-    sub_node: NodeId,
-    val_cache: &mut (SmolStr, Color),
-    sub_cache: &mut (SmolStr, Color),
-    hud: &HudSnapshot,
+fn mount_x_ticks<const N: usize>(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    ts: &ui::text::shaper::TextStyle,
+) -> [FixedBoxText; N] {
+    std::array::from_fn(|_| {
+        let n = ctx.mount_text_styled(
+            parent,
+            SmolStr::new_static(""),
+            ts.clone(),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .width(px(56.0)),
+        );
+        set_pointer_transparent(ctx, n);
+        ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+        FixedBoxText::new(n, SmolStr::new_static(""), ts)
+    })
+}
+
+fn wire_chart_host_resize(
+    ctx: &mut UiContext<'_>,
+    host: NodeId,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
 ) {
-    let slice = hud.as_slice();
-    let (v_txt, v_col) = match slice.first() {
-        Some(tok) => (format_smolstr!("{} {}", tok.label, tok.value), tok.color),
-        None => (SmolStr::new_static("--"), theme.palette.text_primary),
-    };
-    let (sub_txt, s_col) = match slice.len() {
-        0 | 1 if !hud.has_time || hud.time_label.is_empty() => {
-            (SmolStr::new_static(""), theme.palette.text_muted)
+    let a = Rc::clone(actions);
+    let d = dispatcher.clone();
+    let last_w = Rc::new(Cell::new(0.0f32));
+    ctx.window.on_layout_change(host, move |geom, _| {
+        let w = geom.world_rect.size.width.0;
+        if w.is_finite() && w > 1.0 && (w - last_w.get()).abs() > 0.5 {
+            last_w.set(w);
+            push_action(&a, &d, ViewAction::AnalyticsChartHostResized);
         }
-        1 => (hud.time_label.clone(), theme.palette.text_muted),
-        2 if !hud.has_time || hud.time_label.is_empty() => {
-            let t = &slice[1];
-            (format_smolstr!("{} {}", t.label, t.value), t.color)
-        }
-        _ => {
-            let mut sub_parts = String::new();
-            for tok in slice.iter().skip(1) {
-                if !sub_parts.is_empty() {
-                    sub_parts.push_str("  ·  ");
+    });
+}
+
+fn wire_chart_hover(
+    ctx: &mut UiContext<'_>,
+    host: NodeId,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+    make_hover: fn(f32, f32, LogicalPoint) -> ViewAction,
+    leave_action: ViewAction,
+) {
+    let a = Rc::clone(actions);
+    let d = dispatcher.clone();
+    let last_pos: Rc<Cell<Option<(f32, f32)>>> = Rc::new(Cell::new(None));
+    ctx.window.on_event(host, EventPhase::Target, move |ev, _| {
+        match ev.event {
+            RoutedEvent::PointerMove { position, .. } => {
+                let lx = position.x.0 - ev.current_rect.origin.x.0;
+                let ly = position.y.0 - ev.current_rect.origin.y.0;
+                let moved = match last_pos.get() {
+                    None => true,
+                    Some((px0, py0)) => (lx - px0).abs() >= 0.5 || (ly - py0).abs() >= 0.5,
+                };
+                if moved {
+                    last_pos.set(Some((lx, ly)));
+                    push_action(&a, &d, make_hover(lx, ly, position));
                 }
-                sub_parts.push_str(tok.label.as_str());
-                sub_parts.push(' ');
-                sub_parts.push_str(tok.value.as_str());
             }
-            if hud.has_time && !hud.time_label.is_empty() {
-                if !sub_parts.is_empty() {
-                    sub_parts.push_str("  ·  ");
-                }
-                sub_parts.push_str(hud.time_label.as_str());
+            RoutedEvent::PointerLeave => {
+                last_pos.set(None);
+                push_action(&a, &d, leave_action.clone());
             }
-            (
-                SmolStr::new(sub_parts),
-                slice.get(1).map_or(theme.palette.text_muted, |t| t.color),
-            )
+            _ => {}
         }
-    };
-    let _ = update_text_diff(window, val_node, val_cache, v_txt, v_col);
-    let _ = update_text_diff(window, sub_node, sub_cache, sub_txt, s_col);
+        Propagation::Continue
+    });
+}
+
+fn mount_scorecard_cell(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    label: SmolStr,
+) -> (FixedBoxText, FixedBoxText) {
+    let theme_arc = std::sync::Arc::clone(&ctx.theme);
+    let theme: &Theme = &theme_arc;
+    let p = theme.palette;
+    let cell = mount_box_plain(
+        ctx,
+        parent,
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0))
+            .gap(px(0.0), px(1.0)),
+    );
+    let l_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
+    let ln = ctx.mount_text_styled(
+        cell,
+        label.clone(),
+        l_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    let v_ts = single_line_ts(
+        theme,
+        TextRole::NumericCompact,
+        p.text_primary,
+        TextAlign::Start,
+    );
+    let vn = ctx.mount_text_styled(
+        cell,
+        SmolStr::new_static("—"),
+        v_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    (
+        FixedBoxText::new(ln, label, &l_ts),
+        FixedBoxText::new(vn, SmolStr::new_static("—"), &v_ts),
+    )
+}
+
+fn mount_compare_row(ctx: &mut UiContext<'_>, parent: NodeId) -> CompareRowSlot {
+    let theme_arc = std::sync::Arc::clone(&ctx.theme);
+    let theme: &Theme = &theme_arc;
+    let p = theme.palette;
+    let root = mount_box_plain(ctx, parent, LayoutStyle::default().display_none());
+    let l_ts = single_line_ts(
+        theme,
+        TextRole::CompactLabel,
+        p.text_primary,
+        TextAlign::Start,
+    );
+    let n_ts = single_line_ts(
+        theme,
+        TextRole::NumericCompact,
+        p.text_primary,
+        TextAlign::End,
+    );
+    let nn = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        l_ts.clone(),
+        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+    );
+    let en = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        n_ts.clone(),
+        LayoutStyle::default().width(px(88.0)).flex_shrink(0.0),
+    );
+    let un = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        n_ts.clone(),
+        LayoutStyle::default().width(px(88.0)).flex_shrink(0.0),
+    );
+    let mn = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        n_ts.clone(),
+        LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+    );
+    CompareRowSlot {
+        root,
+        name: FixedBoxText::new(nn, SmolStr::new_static(""), &l_ts),
+        equity: FixedBoxText::new(en, SmolStr::new_static(""), &n_ts),
+        upnl: FixedBoxText::new(un, SmolStr::new_static(""), &n_ts),
+        margin: FixedBoxText::new(mn, SmolStr::new_static(""), &n_ts),
+        visible: false,
+    }
+}
+
+fn mount_narrow_exp_row(ctx: &mut UiContext<'_>, parent: NodeId) -> NarrowExposureRowSlot {
+    let theme_arc = std::sync::Arc::clone(&ctx.theme);
+    let theme: &Theme = &theme_arc;
+    let p = theme.palette;
+    let root = mount_box_plain(ctx, parent, LayoutStyle::default().display_none());
+    let l_ts = single_line_ts(
+        theme,
+        TextRole::CompactLabel,
+        p.text_primary,
+        TextAlign::Start,
+    );
+    let n_ts = single_line_ts(
+        theme,
+        TextRole::NumericCompact,
+        p.text_secondary,
+        TextAlign::End,
+    );
+    let cn = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        l_ts.clone(),
+        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+    );
+    let nn = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        n_ts.clone(),
+        LayoutStyle::default().width(px(76.0)).flex_shrink(0.0),
+    );
+    let rn = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        n_ts.clone(),
+        LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+    );
+    NarrowExposureRowSlot {
+        root,
+        coin: FixedBoxText::new(cn, SmolStr::new_static(""), &l_ts),
+        notional: FixedBoxText::new(nn, SmolStr::new_static(""), &n_ts),
+        roe: FixedBoxText::new(rn, SmolStr::new_static(""), &n_ts),
+        visible: false,
+    }
 }

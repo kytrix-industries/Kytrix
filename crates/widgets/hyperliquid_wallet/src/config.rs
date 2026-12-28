@@ -1,250 +1,293 @@
-use ahash::AHashSet;
 use data_core::address::EvmAddress;
-use market_model::hyperliquid::HyperliquidPortfolioPeriod;
-use serde::{Deserialize, Deserializer, Serialize, de};
-use smol_str::{SmolStr, format_smolstr};
-use thiserror::Error;
-use widget::{
-    persistence::{WidgetConfig, WidgetConfigSchemaVersion},
-    services::LanguageState,
-};
+use serde::{Deserialize, Serialize};
+use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
-pub const MAX_WALLET_ADDRESSES: usize = 10;
-pub const MAX_ALIAS_LEN: usize = 24;
-pub const MAX_NOTE_LEN: usize = 120;
-pub const MAX_TAGS_PER_WALLET: usize = 8;
-pub const MAX_TAG_LEN: usize = 24;
-pub const WALLET_COLOR_COUNT: u8 = 9;
-pub const DEFAULT_MIN_NOTIONAL_USD: u64 = 100_000;
+use crate::address_book::{AddressBookDocument, BundleId};
 
-const MS_PER_HOUR: i64 = 3_600_000;
-const MS_PER_DAY: i64 = 86_400_000;
+pub const HYPERLIQUID_WALLET_SCHEMA_VERSION: WidgetConfigSchemaVersion =
+    WidgetConfigSchemaVersion::new(3);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum AddressValidationError {
-    #[error("wallet address is empty")]
-    Empty,
-    #[error("invalid Hyperliquid wallet address")]
-    Invalid,
-    #[error("wallet address is already monitored")]
-    Duplicate,
-    #[error("monitoring limit reached")]
-    LimitReached,
+pub const MIN_ALERT_NOTIONAL_USD: u64 = 100;
+pub const MAX_ALERT_NOTIONAL_USD: u64 = 100_000_000;
+pub const DEFAULT_ALERT_NOTIONAL_USD: u64 = 25_000;
+pub const MIN_LIQ_DISTANCE_THRESHOLD_PCT: u8 = 1;
+pub const MAX_LIQ_DISTANCE_THRESHOLD_PCT: u8 = 50;
+pub const DEFAULT_LIQ_DISTANCE_THRESHOLD_PCT: u8 = 10;
+
+const fn default_true() -> bool {
+    true
 }
 
-impl AddressValidationError {
-    pub fn localize(self, lang: &LanguageState) -> SmolStr {
-        match self {
-            Self::Empty | Self::Invalid => lang.text("widget.hyperliquid_wallet.invalid_address"),
-            Self::Duplicate => lang.text("widget.hyperliquid_wallet.already_monitored"),
-            Self::LimitReached => lang.text("widget.hyperliquid_wallet.limit_reached"),
-        }
-    }
+const fn default_liq_distance_threshold_pct() -> u8 {
+    DEFAULT_LIQ_DISTANCE_THRESHOLD_PCT
 }
 
-pub fn normalize_wallet_address(raw: &str) -> Result<EvmAddress, AddressValidationError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(AddressValidationError::Empty);
-    }
-    let hex = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    if hex.len() != 40 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(AddressValidationError::Invalid);
-    }
-    let canonical = format_smolstr!("0x{}", hex.to_ascii_lowercase());
-    EvmAddress::parse(canonical.as_str()).map_err(|_| AddressValidationError::Invalid)
+const fn default_min_notional_usd() -> u64 {
+    DEFAULT_ALERT_NOTIONAL_USD
 }
 
-pub const fn clamp_color_index(index: u8) -> u8 {
-    if index >= WALLET_COLOR_COUNT {
-        WALLET_COLOR_COUNT - 1
-    } else {
-        index
-    }
-}
-
-pub fn next_color_index(wallets: &[WalletEntry]) -> u8 {
-    (wallets.len() as u8) % WALLET_COLOR_COUNT
-}
-
-pub fn sanitize_alias(raw: &str) -> SmolStr {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= MAX_ALIAS_LEN {
-        SmolStr::new(trimmed)
-    } else {
-        trimmed.chars().take(MAX_ALIAS_LEN).collect()
-    }
-}
-
-pub fn sanitize_note(raw: &str) -> SmolStr {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= MAX_NOTE_LEN {
-        SmolStr::new(trimmed)
-    } else {
-        trimmed.chars().take(MAX_NOTE_LEN).collect()
-    }
-}
-
-pub fn sanitize_tags<I, S>(tags: I) -> Vec<SmolStr>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut seen: AHashSet<SmolStr> = AHashSet::with_capacity(MAX_TAGS_PER_WALLET);
-    let mut out = Vec::new();
-    for item in tags {
-        if out.len() >= MAX_TAGS_PER_WALLET {
-            break;
-        }
-        let trimmed = item.as_ref().trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let truncated: SmolStr = if trimmed.chars().count() <= MAX_TAG_LEN {
-            SmolStr::new(trimmed)
-        } else {
-            trimmed.chars().take(MAX_TAG_LEN).collect()
-        };
-        let key = SmolStr::new(truncated.to_ascii_lowercase());
-        if seen.insert(key) {
-            out.push(truncated);
-        }
-    }
-    out
-}
-
-pub fn parse_tags_csv(raw: &str) -> Vec<SmolStr> {
-    sanitize_tags(raw.split(','))
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OverviewChartMode {
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActiveScope {
     #[default]
-    EquityCurve,
-    ActivityTimeline,
+    AllWallets,
+    Bundle {
+        bundle_id: BundleId,
+    },
+    Wallet {
+        address: EvmAddress,
+        #[serde(default)]
+        sub_account: Option<EvmAddress>,
+        #[serde(default)]
+        merge_sub_accounts: bool,
+    },
 }
 
-impl OverviewChartMode {
-    pub const ALL: [Self; 2] = [Self::EquityCurve, Self::ActivityTimeline];
+impl ActiveScope {
+    pub const fn focused_wallet(&self) -> Option<EvmAddress> {
+        match self {
+            Self::Wallet {
+                address,
+                sub_account,
+                ..
+            } => match sub_account {
+                Some(sub) => Some(*sub),
+                None => Some(*address),
+            },
+            Self::AllWallets | Self::Bundle { .. } => None,
+        }
+    }
+
+    pub const fn is_all_wallets(&self) -> bool {
+        matches!(self, Self::AllWallets)
+    }
+
+    pub const fn is_single_wallet(&self) -> bool {
+        matches!(self, Self::Wallet { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainTab {
+    #[default]
+    Overview,
+    Positions,
+    Orders,
+    Activity,
+    Analytics,
+}
+
+impl DomainTab {
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Positions,
+        Self::Orders,
+        Self::Activity,
+        Self::Analytics,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Positions => 1,
+            Self::Orders => 2,
+            Self::Activity => 3,
+            Self::Analytics => 4,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Overview),
+            1 => Some(Self::Positions),
+            2 => Some(Self::Orders),
+            3 => Some(Self::Activity),
+            4 => Some(Self::Analytics),
+            _ => None,
+        }
+    }
 
     pub const fn label_key(self) -> &'static str {
         match self {
-            Self::EquityCurve => "widget.hyperliquid_wallet.chart_mode_equity",
-            Self::ActivityTimeline => "widget.hyperliquid_wallet.chart_mode_timeline",
+            Self::Overview => "widget.hyperliquid_wallet.tabs.overview",
+            Self::Positions => "widget.hyperliquid_wallet.tabs.positions",
+            Self::Orders => "widget.hyperliquid_wallet.tabs.orders",
+            Self::Activity => "widget.hyperliquid_wallet.tabs.activity",
+            Self::Analytics => "widget.hyperliquid_wallet.tabs.analytics",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PortfolioRange {
-    Day,
+pub enum OverviewViewMode {
     #[default]
-    Week,
-    Month,
-    All,
+    Table,
+    Cards,
 }
 
-impl PortfolioRange {
-    pub const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::All];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Day => "widget.hyperliquid_wallet.range_24h",
-            Self::Week => "widget.hyperliquid_wallet.range_7d",
-            Self::Month => "widget.hyperliquid_wallet.range_30d",
-            Self::All => "widget.hyperliquid_wallet.range_all",
-        }
-    }
-
-    pub const fn to_hl_period(self, scope: PortfolioScope) -> HyperliquidPortfolioPeriod {
-        match (scope, self) {
-            (PortfolioScope::Total, Self::Day) => HyperliquidPortfolioPeriod::Day,
-            (PortfolioScope::Total, Self::Week) => HyperliquidPortfolioPeriod::Week,
-            (PortfolioScope::Total, Self::Month) => HyperliquidPortfolioPeriod::Month,
-            (PortfolioScope::Total, Self::All) => HyperliquidPortfolioPeriod::AllTime,
-            (PortfolioScope::Perp, Self::Day) => HyperliquidPortfolioPeriod::PerpDay,
-            (PortfolioScope::Perp, Self::Week) => HyperliquidPortfolioPeriod::PerpWeek,
-            (PortfolioScope::Perp, Self::Month) => HyperliquidPortfolioPeriod::PerpMonth,
-            (PortfolioScope::Perp, Self::All) => HyperliquidPortfolioPeriod::PerpAllTime,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PortfolioScope {
+pub enum PositionsSubTab {
     #[default]
-    Total,
-    Perp,
+    Perps,
+    Spot,
+    VaultsAndStaking,
+    BorrowLend,
 }
 
-impl PortfolioScope {
-    pub const ALL: [Self; 2] = [Self::Total, Self::Perp];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Total => "widget.hyperliquid_wallet.scope_total",
-            Self::Perp => "widget.hyperliquid_wallet.scope_perp",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WalletSortKey {
-    #[default]
-    Manual,
-    Equity,
-    UnrealizedPnl,
-    PeriodPnl,
-}
-
-impl WalletSortKey {
+impl PositionsSubTab {
     pub const ALL: [Self; 4] = [
-        Self::Manual,
-        Self::Equity,
-        Self::UnrealizedPnl,
-        Self::PeriodPnl,
+        Self::Perps,
+        Self::Spot,
+        Self::VaultsAndStaking,
+        Self::BorrowLend,
     ];
 
     pub const fn label_key(self) -> &'static str {
         match self {
-            Self::Manual => "widget.hyperliquid_wallet.sort_manual",
-            Self::Equity => "widget.hyperliquid_wallet.sort_equity",
-            Self::UnrealizedPnl => "widget.hyperliquid_wallet.sort_upnl",
-            Self::PeriodPnl => "widget.hyperliquid_wallet.sort_period_pnl",
+            Self::Perps => "widget.hyperliquid_wallet.positions.subtab_perps",
+            Self::Spot => "widget.hyperliquid_wallet.positions.subtab_spot",
+            Self::VaultsAndStaking => "widget.hyperliquid_wallet.positions.subtab_vaults_staking",
+            Self::BorrowLend => "widget.hyperliquid_wallet.positions.subtab_borrow_lend",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SortDirection {
-    Asc,
+pub enum OrdersSubTab {
     #[default]
-    Desc,
+    OpenOrders,
+    Twap,
+    HistoricalOrders,
 }
 
-impl SortDirection {
-    pub const fn flipped(self) -> Self {
+impl OrdersSubTab {
+    pub const ALL: [Self; 3] = [Self::OpenOrders, Self::Twap, Self::HistoricalOrders];
+
+    pub const fn label_key(self) -> &'static str {
         match self {
-            Self::Asc => Self::Desc,
-            Self::Desc => Self::Asc,
+            Self::OpenOrders => "widget.hyperliquid_wallet.orders.subtab_open",
+            Self::Twap => "widget.hyperliquid_wallet.orders.subtab_twap",
+            Self::HistoricalOrders => "widget.hyperliquid_wallet.orders.subtab_historical",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivitySubTab {
+    #[default]
+    LiveFeed,
+    Fills,
+    Funding,
+    Ledger,
+}
+
+impl ActivitySubTab {
+    pub const ALL: [Self; 4] = [Self::LiveFeed, Self::Fills, Self::Funding, Self::Ledger];
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::LiveFeed => "widget.hyperliquid_wallet.activity.subtab_live_feed",
+            Self::Fills => "widget.hyperliquid_wallet.activity.subtab_fills",
+            Self::Funding => "widget.hyperliquid_wallet.activity.subtab_funding",
+            Self::Ledger => "widget.hyperliquid_wallet.activity.subtab_ledger",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DustFilter {
+    Off,
+    #[default]
+    Usd1,
+    Usd10,
+    Usd100,
+}
+
+impl DustFilter {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Usd1, Self::Usd10, Self::Usd100];
+
+    pub const fn threshold_usd(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Usd1 => 1.0,
+            Self::Usd10 => 10.0,
+            Self::Usd100 => 100.0,
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Off => "widget.hyperliquid_wallet.toolbar.dust_off",
+            Self::Usd1 => "widget.hyperliquid_wallet.toolbar.dust_1",
+            Self::Usd10 => "widget.hyperliquid_wallet.toolbar.dust_10",
+            Self::Usd100 => "widget.hyperliquid_wallet.toolbar.dust_100",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplorerProvider {
+    #[default]
+    Hyperliquid,
+    HypurrScan,
+}
+
+impl ExplorerProvider {
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Hyperliquid => "widget.hyperliquid_wallet.manage.explorer_hyperliquid",
+            Self::HypurrScan => "widget.hyperliquid_wallet.manage.explorer_hypurrscan",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyticsRange {
+    Day,
+    Week,
+    #[default]
+    Month,
+    AllTime,
+}
+
+impl AnalyticsRange {
+    pub const ALL: [Self; 4] = [Self::Day, Self::Week, Self::Month, Self::AllTime];
+
+    pub const fn duration_ms(self) -> Option<i64> {
+        match self {
+            Self::Day => Some(86_400_000),
+            Self::Week => Some(7 * 86_400_000),
+            Self::Month => Some(30 * 86_400_000),
+            Self::AllTime => None,
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Day => "widget.hyperliquid_wallet.toolbar.window_24h",
+            Self::Week => "widget.hyperliquid_wallet.toolbar.window_7d",
+            Self::Month => "widget.hyperliquid_wallet.toolbar.window_30d",
+            Self::AllTime => "widget.hyperliquid_wallet.toolbar.window_all",
+        }
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryWindow {
     H24,
-    D7,
     #[default]
+    D7,
     D30,
     D90,
 }
@@ -254,98 +297,196 @@ impl HistoryWindow {
 
     pub const fn duration_ms(self) -> i64 {
         match self {
-            Self::H24 => 24 * MS_PER_HOUR,
-            Self::D7 => 7 * MS_PER_DAY,
-            Self::D30 => 30 * MS_PER_DAY,
-            Self::D90 => 90 * MS_PER_DAY,
+            Self::H24 => 86_400_000,
+            Self::D7 => 7 * 86_400_000,
+            Self::D30 => 30 * 86_400_000,
+            Self::D90 => 90 * 86_400_000,
         }
+    }
+
+    pub const fn covers(self, other: Self) -> bool {
+        self.duration_ms() >= other.duration_ms()
     }
 
     pub const fn label_key(self) -> &'static str {
         match self {
-            Self::H24 => "widget.hyperliquid_wallet.history_24h",
-            Self::D7 => "widget.hyperliquid_wallet.history_7d",
-            Self::D30 => "widget.hyperliquid_wallet.history_30d",
-            Self::D90 => "widget.hyperliquid_wallet.history_90d",
+            Self::H24 => "widget.hyperliquid_wallet.toolbar.window_24h",
+            Self::D7 => "widget.hyperliquid_wallet.toolbar.window_7d",
+            Self::D30 => "widget.hyperliquid_wallet.toolbar.window_30d",
+            Self::D90 => "widget.hyperliquid_wallet.toolbar.window_90d",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TimelineWindow {
-    H6,
+pub enum AnalyticsSeriesMode {
     #[default]
-    H24,
-    D7,
+    Equity,
+    CumulativePnl,
 }
 
-impl TimelineWindow {
-    pub const ALL: [Self; 3] = [Self::H6, Self::H24, Self::D7];
-
-    pub const fn duration_ms(self) -> i64 {
-        match self {
-            Self::H6 => 6 * MS_PER_HOUR,
-            Self::H24 => 24 * MS_PER_HOUR,
-            Self::D7 => 7 * MS_PER_DAY,
-        }
-    }
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::H6 => "widget.hyperliquid_wallet.timeline_6h",
-            Self::H24 => "widget.hyperliquid_wallet.timeline_24h",
-            Self::D7 => "widget.hyperliquid_wallet.timeline_7d",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TimelineMetric {
+pub enum AnalyticsScopeMode {
     #[default]
-    Notional,
-    RealizedPnl,
-    Count,
+    TotalAccount,
+    PerpOnly,
 }
 
-impl TimelineMetric {
-    pub const ALL: [Self; 3] = [Self::Notional, Self::RealizedPnl, Self::Count];
-
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Notional => "widget.hyperliquid_wallet.timeline_metric_notional",
-            Self::RealizedPnl => "widget.hyperliquid_wallet.timeline_metric_realized_pnl",
-            Self::Count => "widget.hyperliquid_wallet.timeline_metric_count",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExplorerProvider {
+pub enum SortDirection {
+    Asc,
     #[default]
-    Hyperliquid,
-    HypurrScan,
+    Desc,
 }
 
-impl ExplorerProvider {
-    pub const ALL: [Self; 2] = [Self::Hyperliquid, Self::HypurrScan];
-
-    pub const fn label_key(self) -> &'static str {
+impl SortDirection {
+    pub const fn toggle(self) -> Self {
         match self {
-            Self::Hyperliquid => "widget.hyperliquid_wallet.explorer_hyperliquid",
-            Self::HypurrScan => "widget.hyperliquid_wallet.explorer_hypurrscan",
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct SortSpec {
+    pub column: u8,
+    pub direction: SortDirection,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TableKind {
+    Overview,
+    Perps,
+    Spot,
+    VaultsAndStaking,
+    BorrowLend,
+    OpenOrders,
+    Twap,
+    HistoricalOrders,
+    Fills,
+    Funding,
+    Ledger,
+}
+
+impl TableKind {
+    pub const fn max_columns(self) -> u8 {
+        match self {
+            Self::Overview => 9,
+            Self::Perps => 13,
+            Self::Spot => 8,
+            Self::VaultsAndStaking => 6,
+            Self::BorrowLend => 6,
+            Self::OpenOrders => 10,
+            Self::Twap => 9,
+            Self::HistoricalOrders => 8,
+            Self::Fills => 9,
+            Self::Funding => 6,
+            Self::Ledger => 7,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TableSortPrefs {
+    pub overview: Option<SortSpec>,
+    pub perps: Option<SortSpec>,
+    pub spot: Option<SortSpec>,
+    pub vaults_staking: Option<SortSpec>,
+    pub borrow_lend: Option<SortSpec>,
+    pub open_orders: Option<SortSpec>,
+    pub twap: Option<SortSpec>,
+    pub historical_orders: Option<SortSpec>,
+    pub fills: Option<SortSpec>,
+    pub funding: Option<SortSpec>,
+    pub ledger: Option<SortSpec>,
+}
+
+impl TableSortPrefs {
+    pub const fn get(&self, table: TableKind) -> Option<SortSpec> {
+        match table {
+            TableKind::Overview => self.overview,
+            TableKind::Perps => self.perps,
+            TableKind::Spot => self.spot,
+            TableKind::VaultsAndStaking => self.vaults_staking,
+            TableKind::BorrowLend => self.borrow_lend,
+            TableKind::OpenOrders => self.open_orders,
+            TableKind::Twap => self.twap,
+            TableKind::HistoricalOrders => self.historical_orders,
+            TableKind::Fills => self.fills,
+            TableKind::Funding => self.funding,
+            TableKind::Ledger => self.ledger,
+        }
+    }
+
+    pub fn set(&mut self, table: TableKind, spec: Option<SortSpec>) {
+        let valid = spec.filter(|s| s.column < table.max_columns());
+        match table {
+            TableKind::Overview => self.overview = valid,
+            TableKind::Perps => self.perps = valid,
+            TableKind::Spot => self.spot = valid,
+            TableKind::VaultsAndStaking => self.vaults_staking = valid,
+            TableKind::BorrowLend => self.borrow_lend = valid,
+            TableKind::OpenOrders => self.open_orders = valid,
+            TableKind::Twap => self.twap = valid,
+            TableKind::HistoricalOrders => self.historical_orders = valid,
+            TableKind::Fills => self.fills = valid,
+            TableKind::Funding => self.funding = valid,
+            TableKind::Ledger => self.ledger = valid,
+        }
+    }
+
+    pub fn toggle_column(&mut self, table: TableKind, column: u8) -> SortSpec {
+        let clamped = column.min(table.max_columns().saturating_sub(1));
+        let next = match self.get(table) {
+            Some(prev) if prev.column == clamped => SortSpec {
+                column: clamped,
+                direction: prev.direction.toggle(),
+            },
+            _ => SortSpec {
+                column: clamped,
+                direction: SortDirection::Desc,
+            },
+        };
+        self.set(table, Some(next));
+        next
+    }
+
+    pub fn sanitize(&mut self) {
+        sanitize_sort_slot(&mut self.overview, TableKind::Overview);
+        sanitize_sort_slot(&mut self.perps, TableKind::Perps);
+        sanitize_sort_slot(&mut self.spot, TableKind::Spot);
+        sanitize_sort_slot(&mut self.vaults_staking, TableKind::VaultsAndStaking);
+        sanitize_sort_slot(&mut self.borrow_lend, TableKind::BorrowLend);
+        sanitize_sort_slot(&mut self.open_orders, TableKind::OpenOrders);
+        sanitize_sort_slot(&mut self.twap, TableKind::Twap);
+        sanitize_sort_slot(&mut self.historical_orders, TableKind::HistoricalOrders);
+        sanitize_sort_slot(&mut self.fills, TableKind::Fills);
+        sanitize_sort_slot(&mut self.funding, TableKind::Funding);
+        sanitize_sort_slot(&mut self.ledger, TableKind::Ledger);
+    }
+}
+
+fn sanitize_sort_slot(slot: &mut Option<SortSpec>, table: TableKind) {
+    if let Some(spec) = slot
+        && spec.column >= table.max_columns()
+    {
+        *slot = None;
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AlertConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_min_notional_usd")]
-    pub min_notional_usd: u64,
+    #[serde(default = "default_true")]
+    pub toast_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
     #[serde(default = "default_true")]
     pub large_fill: bool,
     #[serde(default = "default_true")]
@@ -353,218 +494,90 @@ pub struct AlertConfig {
     #[serde(default = "default_true")]
     pub liquidation: bool,
     #[serde(default = "default_true")]
+    pub liq_distance_warning: bool,
+    #[serde(default = "default_liq_distance_threshold_pct")]
+    pub liq_distance_threshold_pct: u8,
+    #[serde(default = "default_true")]
+    pub twap_lifecycle: bool,
+    #[serde(default = "default_true")]
     pub large_transfer: bool,
+    #[serde(default = "default_min_notional_usd")]
+    pub min_notional_usd: u64,
 }
 
 impl Default for AlertConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            min_notional_usd: DEFAULT_MIN_NOTIONAL_USD,
+            toast_enabled: true,
+            sound_enabled: true,
             large_fill: true,
             position_flip: true,
             liquidation: true,
+            liq_distance_warning: true,
+            liq_distance_threshold_pct: DEFAULT_LIQ_DISTANCE_THRESHOLD_PCT,
+            twap_lifecycle: true,
             large_transfer: true,
+            min_notional_usd: DEFAULT_ALERT_NOTIONAL_USD,
         }
     }
 }
 
-const fn default_true() -> bool {
-    true
-}
-
-const fn default_min_notional_usd() -> u64 {
-    DEFAULT_MIN_NOTIONAL_USD
-}
-
-fn deserialize_evm_address<'de, D>(deserializer: D) -> Result<EvmAddress, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = SmolStr::deserialize(deserializer)?;
-    normalize_wallet_address(raw.as_str()).map_err(de::Error::custom)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WalletEntry {
-    #[serde(deserialize_with = "deserialize_evm_address")]
-    pub address: EvmAddress,
-    #[serde(default)]
-    pub alias: SmolStr,
-    #[serde(default)]
-    pub note: SmolStr,
-    #[serde(default)]
-    pub tags: Vec<SmolStr>,
-    #[serde(default)]
-    pub color_index: u8,
-    #[serde(default = "default_true")]
-    pub alerts_enabled: bool,
-}
-
-impl WalletEntry {
-    pub fn new(address: EvmAddress) -> Self {
-        Self {
-            address,
-            alias: SmolStr::new_static(""),
-            note: SmolStr::new_static(""),
-            tags: Vec::new(),
-            color_index: 0,
-            alerts_enabled: true,
-        }
-    }
-
-    pub fn sanitize(&mut self) -> bool {
-        let mut changed = false;
-        let clean_alias = sanitize_alias(self.alias.as_str());
-        if clean_alias != self.alias {
-            self.alias = clean_alias;
-            changed = true;
-        }
-        let clean_note = sanitize_note(self.note.as_str());
-        if clean_note != self.note {
-            self.note = clean_note;
-            changed = true;
-        }
-        let clean_tags = sanitize_tags(self.tags.iter().map(SmolStr::as_str));
-        if clean_tags != self.tags {
-            self.tags = clean_tags;
-            changed = true;
-        }
-        let clamped_color = clamp_color_index(self.color_index);
-        if clamped_color != self.color_index {
-            self.color_index = clamped_color;
-            changed = true;
-        }
-        changed
-    }
-
-    pub fn sanitized(mut self) -> Self {
-        let _ = self.sanitize();
-        self
-    }
-
-    pub fn has_tag(&self, tag: &str) -> bool {
-        self.tags
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(tag))
+impl AlertConfig {
+    pub fn sanitize(&mut self) {
+        self.liq_distance_threshold_pct = self.liq_distance_threshold_pct.clamp(
+            MIN_LIQ_DISTANCE_THRESHOLD_PCT,
+            MAX_LIQ_DISTANCE_THRESHOLD_PCT,
+        );
+        self.min_notional_usd = self
+            .min_notional_usd
+            .clamp(MIN_ALERT_NOTIONAL_USD, MAX_ALERT_NOTIONAL_USD);
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HyperliquidWalletConfig {
-    #[serde(default, deserialize_with = "deserialize_wallets")]
-    pub wallets: Vec<WalletEntry>,
-    #[serde(default)]
-    pub overview_chart_mode: OverviewChartMode,
-    #[serde(default)]
-    pub portfolio_range: PortfolioRange,
-    #[serde(default)]
-    pub portfolio_scope: PortfolioScope,
-    #[serde(default)]
-    pub wallet_sort_key: WalletSortKey,
-    #[serde(default)]
-    pub wallet_sort_dir: SortDirection,
-    #[serde(default)]
-    pub tag_filter: Option<SmolStr>,
-    #[serde(default)]
-    pub hide_spot_dust: bool,
-    #[serde(default)]
-    pub privacy_mode: bool,
-    #[serde(default)]
+    pub scope: ActiveScope,
+    pub active_tab: DomainTab,
+    pub overview_view_mode: OverviewViewMode,
+    pub positions_subtab: PositionsSubTab,
+    pub orders_subtab: OrdersSubTab,
+    pub activity_subtab: ActivitySubTab,
+    pub analytics_range: AnalyticsRange,
+    pub analytics_series: AnalyticsSeriesMode,
+    pub analytics_scope: AnalyticsScopeMode,
+    pub analytics_show_drawdown: bool,
     pub history_window: HistoryWindow,
-    #[serde(default)]
-    pub timeline_window: TimelineWindow,
-    #[serde(default)]
-    pub timeline_metric: TimelineMetric,
-    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    pub privacy_mode: bool,
+    pub dust_filter: DustFilter,
     pub explorer: ExplorerProvider,
-    #[serde(default)]
     pub alerts: AlertConfig,
-}
-
-impl WidgetConfig for HyperliquidWalletConfig {
-    const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::new(2);
+    pub sort_prefs: TableSortPrefs,
 }
 
 impl HyperliquidWalletConfig {
-    pub fn validate_add_address(&self, raw: &str) -> Result<EvmAddress, AddressValidationError> {
-        let address = normalize_wallet_address(raw)?;
-        if self.wallets.iter().any(|w| w.address == address) {
-            return Err(AddressValidationError::Duplicate);
-        }
-        if self.wallets.len() >= MAX_WALLET_ADDRESSES {
-            return Err(AddressValidationError::LimitReached);
-        }
-        Ok(address)
+    pub fn sanitize(&mut self) {
+        self.alerts.sanitize();
+        self.sort_prefs.sanitize();
     }
 
-    pub fn entry(&self, address: EvmAddress) -> Option<&WalletEntry> {
-        self.wallets.iter().find(|w| w.address == address)
-    }
-
-    pub fn entry_mut(&mut self, address: EvmAddress) -> Option<&mut WalletEntry> {
-        self.wallets.iter_mut().find(|w| w.address == address)
-    }
-
-    pub fn all_tags(&self) -> Vec<SmolStr> {
-        let mut seen: AHashSet<SmolStr> = AHashSet::new();
-        let mut tags = Vec::new();
-        for wallet in &self.wallets {
-            for tag in &wallet.tags {
-                let key = SmolStr::new(tag.to_ascii_lowercase());
-                if seen.insert(key) {
-                    tags.push(tag.clone());
-                }
-            }
-        }
-        tags.sort_unstable_by_key(|a| a.to_ascii_lowercase());
-        tags
-    }
-
-    pub fn sanitize(&mut self) -> bool {
-        let (cleaned, mut changed) = sanitize_wallet_entries(std::mem::take(&mut self.wallets));
-        self.wallets = cleaned;
-        if let Some(tag) = &self.tag_filter {
-            let trimmed = tag.trim();
-            if trimmed.is_empty() {
-                self.tag_filter = None;
-                changed = true;
-            } else if trimmed != tag.as_str() {
-                self.tag_filter = Some(SmolStr::new(trimmed));
-                changed = true;
-            }
-        }
-        changed
-    }
-}
-
-pub fn sanitize_wallet_entries(raw: Vec<WalletEntry>) -> (Vec<WalletEntry>, bool) {
-    let mut seen: AHashSet<EvmAddress> =
-        AHashSet::with_capacity(raw.len().min(MAX_WALLET_ADDRESSES));
-    let mut cleaned: Vec<WalletEntry> = Vec::with_capacity(raw.len().min(MAX_WALLET_ADDRESSES));
-    let mut changed = false;
-    for mut entry in raw {
-        if cleaned.len() >= MAX_WALLET_ADDRESSES {
-            changed = true;
-            break;
-        }
-        if entry.sanitize() {
-            changed = true;
-        }
-        if seen.insert(entry.address) {
-            cleaned.push(entry);
+    pub fn reconcile_scope(&mut self, book: &AddressBookDocument) -> bool {
+        let valid = match &self.scope {
+            ActiveScope::AllWallets => true,
+            ActiveScope::Bundle { bundle_id } => book.bundle(bundle_id).is_some(),
+            ActiveScope::Wallet { address, .. } => book.wallet(*address).is_some(),
+        };
+        if !valid {
+            self.scope = ActiveScope::AllWallets;
+            true
         } else {
-            changed = true;
+            false
         }
     }
-    (cleaned, changed)
 }
 
-fn deserialize_wallets<'de, D>(deserializer: D) -> Result<Vec<WalletEntry>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let raw = Vec::<WalletEntry>::deserialize(deserializer)?;
-    let (cleaned, _) = sanitize_wallet_entries(raw);
-    Ok(cleaned)
+impl WidgetConfig for HyperliquidWalletConfig {
+    const SCHEMA_VERSION: WidgetConfigSchemaVersion = HYPERLIQUID_WALLET_SCHEMA_VERSION;
 }

@@ -5,6 +5,7 @@ publish.workspace = true
 edition.workspace = true
 
 [dependencies]
+market_model = { workspace = true }
 widget = { workspace = true }
 
 widget_candlestick = { workspace = true }
@@ -32,7 +33,6 @@ i18n = { workspace = true }
 i18n_locales = { workspace = true }
 image = { workspace = true }
 kytrix_model.workspace = true
-market_model.workspace = true
 platform_audio.workspace = true
 serde_json = { workspace = true }
 smol_str = { workspace = true }

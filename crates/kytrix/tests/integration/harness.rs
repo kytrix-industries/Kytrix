@@ -490,6 +490,7 @@ pub(crate) fn build_loopback_avatar_store(
 
 struct HarnessBuildSpec {
     corrupt_config: bool,
+    corrupt_hyperliquid_wallets: bool,
     manifest: Option<ReleaseManifest>,
     clock_ts: Timestamp,
     initial_doc: Option<widget::persistence::WorkspacesDocument>,
@@ -572,6 +573,7 @@ impl TestHarness {
             tmp,
             HarnessBuildSpec {
                 corrupt_config,
+                corrupt_hyperliquid_wallets: false,
                 manifest,
                 clock_ts,
                 initial_doc,
@@ -579,6 +581,23 @@ impl TestHarness {
                 custom_auth: None,
             },
             setup_market,
+        )
+    }
+
+    pub(crate) fn build_with_corrupt_hyperliquid_wallets(clock_ts: Timestamp) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        Self::build_in_dir(
+            tmp,
+            HarnessBuildSpec {
+                corrupt_config: false,
+                corrupt_hyperliquid_wallets: true,
+                manifest: None,
+                clock_ts,
+                initial_doc: None,
+                custom_avatar_store: None,
+                custom_auth: None,
+            },
+            |_| {},
         )
     }
 
@@ -592,6 +611,7 @@ impl TestHarness {
             tmp,
             HarnessBuildSpec {
                 corrupt_config: false,
+                corrupt_hyperliquid_wallets: false,
                 manifest,
                 clock_ts,
                 initial_doc: None,
@@ -608,6 +628,7 @@ impl TestHarness {
             tmp,
             HarnessBuildSpec {
                 corrupt_config: false,
+                corrupt_hyperliquid_wallets: false,
                 manifest: None,
                 clock_ts,
                 initial_doc: None,
@@ -625,6 +646,7 @@ impl TestHarness {
     ) -> Self {
         let HarnessBuildSpec {
             corrupt_config,
+            corrupt_hyperliquid_wallets,
             manifest,
             clock_ts,
             initial_doc,
@@ -633,8 +655,13 @@ impl TestHarness {
         } = spec;
         let cfg_path = tmp.path().join("config.json");
         let ws_path = tmp.path().join("workspaces.json");
+        let hl_wallets_path = tmp.path().join("hyperliquid_wallets.json");
         if corrupt_config {
             std::fs::write(&cfg_path, "{broken json!!!").expect("write corrupt config");
+        }
+        if corrupt_hyperliquid_wallets {
+            std::fs::write(&hl_wallets_path, "{broken hl wallets!!!")
+                .expect("write corrupt hyperliquid wallets");
         }
         if let Some(doc) = initial_doc {
             std::fs::write(
@@ -714,6 +741,7 @@ impl TestHarness {
             config,
             config_recovery,
             workspaces_path: ws_path,
+            hyperliquid_wallets_path: hl_wallets_path,
             secrets: Arc::clone(&secrets) as Arc<dyn SecretStore>,
             transport: None,
             venue_directory,
@@ -780,6 +808,7 @@ impl TestHarness {
             self.tmp,
             HarnessBuildSpec {
                 corrupt_config: false,
+                corrupt_hyperliquid_wallets: false,
                 manifest: None,
                 clock_ts,
                 initial_doc: None,

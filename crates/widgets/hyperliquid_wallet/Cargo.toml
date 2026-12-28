@@ -7,6 +7,7 @@ edition.workspace = true
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
+arc-swap.workspace = true
 audio.workspace = true
 bitflags.workspace = true
 data_core.workspace = true
@@ -14,22 +15,25 @@ futures.workspace = true
 i18n.workspace = true
 log.workspace = true
 market_model.workspace = true
+parking_lot.workspace = true
+rust_decimal.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 smallvec.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
+tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 ui = { workspace = true }
+uuid.workspace = true
 widget.workspace = true
 
 [dev-dependencies]
 i18n_locales.workspace = true
-parking_lot.workspace = true
 platform_audio.workspace = true
 proptest.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

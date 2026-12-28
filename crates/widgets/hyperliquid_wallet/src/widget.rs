@@ -1,2222 +1,2824 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use ahash::AHashSet;
-use audio::hub::AudioHub;
+use ahash::AHashMap;
+use bitflags::bitflags;
 use data_core::address::EvmAddress;
-use i18n::locale::Locale;
 use market_model::{
-    error::VenueLoadState,
-    hyperliquid::{HyperliquidLedgerEvent, HyperliquidUserFill},
-    ports::{CatalogReader, HyperliquidWalletSource},
-    venue::{VenueId, VenueMask},
+    hyperliquid::HyperliquidUserRole,
+    instrument::InstrumentSelection,
+    ports::{CatalogReader, HyperliquidWalletSource, MarketDataSource, VenueDirectory},
+    venue::{CapabilityId, VenueId, VenueMask},
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    controls::feedback::{ToastItem, ToastTone},
+    controls::{
+        feedback::{AlertTone, ToastItem, ToastTone},
+        menu::{ContextMenu, MenuEntry, MenuItem},
+        tabs::TabBarHandle,
+    },
     kit::icon::IconName,
-    math::{clamp_f32, px},
-    theme::MarketColorScheme,
+    math::LogicalPoint,
     tree::NodeId,
 };
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
-    descriptor::{WidgetCategory, WidgetDescriptor},
-    header::mount_trailing_header,
+    descriptor::{InstrumentCapabilitySpec, InstrumentRole, WidgetCategory, WidgetDescriptor},
     identity::WidgetId,
-    persistence::WidgetConfig,
     services::VenueHostRequest,
-    status::{
-        ACTION_CONFIGURE_CREDENTIALS, WidgetStatusState, action_connect_venue, venue_waiting_notice,
-    },
 };
 
 use crate::{
-    alerts::{AlertBatchInput, is_live_feed_ledger_kind},
-    charts::EquityChartMode,
+    address_book::{
+        AddressBookError, AddressBookWakerGuard, BundleDraft, BundleId,
+        HyperliquidAddressBookStore, MAX_WALLETS, WalletEdit, WalletStreamMode,
+        parse_batch_wallet_lines, parse_tags_csv,
+    },
+    alerts::{AlertWatermarkState, WalletAlertEngine},
+    analytics::{
+        ExposureRiskSummary, PortfolioAnalyticsOutput, compute_exposure_risk,
+        compute_portfolio_analytics,
+    },
     clock::{SystemWalletClock, WalletClock},
     config::{
-        HistoryWindow, HyperliquidWalletConfig, OverviewChartMode, SortDirection, WalletEntry,
-        next_color_index, parse_tags_csv, sanitize_alias, sanitize_note,
+        ActiveScope, ActivitySubTab, DomainTab, HYPERLIQUID_WALLET_SCHEMA_VERSION,
+        HyperliquidWalletConfig, OrdersSubTab, PositionsSubTab, SortDirection, SortSpec, TableKind,
     },
-    dialog::{AlertSettingsPopover, ManageWalletsDialog, WalletDraft},
-    engine::{
-        FastPriceBook, LiveFeedFilter, LiveFeedStore, TableKind, TableQuery, TableSortColumn,
-        TableViewProjection, WalletAccountState, WalletDirtyFlags, WalletEngine,
+    coordinator::{
+        CoordinatorConfig, CoordinatorGenerations, CoordinatorSources, CoordinatorWakerGuard,
+        HyperliquidWalletCoordinator, PaneInterest, PaneLease, WsSlotAllocationSnapshot,
     },
-    format::DisplayPrecision,
-    service::{DetailHistoryData, HistoryFetchKind, HyperliquidWalletService, WalletServiceEvent},
-    sound::HYPERLIQUID_WALLET_SOUND_CUES,
+    engine::{OverviewWalletRow, PerpPositionRow, ProjectionScratch, WalletEngine},
+    format::{explorer_address_url, explorer_tx_url, format_short_address},
+    model::{ACTIVITY_RING_CAP, ActivityEvent, WalletAccountState},
+    sound::{HYPERLIQUID_WALLET_SOUND_CUES, WalletSoundThrottle, play_wallet_sound},
     view::{
-        detail::{DetailSyncParams, DetailView, detail_table_kind},
-        live_feed::{LiveFeedSyncParams, LiveFeedView},
-        overview::{OverviewSyncParams, OverviewView},
-        sidebar::SidebarPool,
-        table_pool::{TableRowContextData, TableSyncContext},
-        types::{
-            LayoutMode, LedgerSubTab, OrdersSubTab, PositionsSubTab, PrimaryDetailTab,
-            TABLE_ROW_HEIGHT_PX, ViewAction, WorkspaceStage, ls, mount_divider_v, row_w,
+        actions::{ActionSink, ViewAction, bump_counter, push_action},
+        analytics::{AnalyticsSyncInput, AnalyticsView},
+        modals::{ModalsHost, PendingDeleteTarget},
+        overview::{OverviewSyncInput, OverviewView},
+        projections::{
+            LiveFeedProjectionCtx, active_table_kind, build_live_feed_rows_from_events,
+            build_table_rows, export_overview_csv, export_table_csv, table_columns,
         },
+        shell::{ScopeComboTarget, ShellDom, ShellSyncInput},
+        table::TableView,
     },
+    viewport::{ViewportLayout, ViewportState},
 };
 
-#[derive(Clone, Debug)]
-pub struct WalletWarm {
-    pub stage: WorkspaceStage,
-    pub detail_tab: PrimaryDetailTab,
-    pub pos_sub: PositionsSubTab,
-    pub ord_sub: OrdersSubTab,
-    pub led_sub: LedgerSubTab,
-    pub eq_mode: EquityChartMode,
-    pub search_coin: SmolStr,
-    pub dex_filter: Option<SmolStr>,
-    pub time_bucket: Option<(i64, i64)>,
+pub const WIDGET_ID: WidgetId = WidgetId::new_static("kytrix.hyperliquid_wallet");
+
+bitflags! {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct DirtyFlags: u32 {
+        const SHELL_CHROME = 1 << 0;
+        const SIDEBAR_LIST = 1 << 1;
+        const SIDEBAR_VALUES = 1 << 2;
+        const TOOLBAR_STATE = 1 << 3;
+        const KPI_STRIP = 1 << 4;
+        const TABLE_PROJECTION = 1 << 5;
+        const TABLE_LAYOUT = 1 << 6;
+        const TABLE_VIEWPORT = 1 << 7;
+        const TABLE_VALUES = 1 << 8;
+        const OVERVIEW_POOL = 1 << 9;
+        const CHART1_BASE = 1 << 10;
+        const CHART2_RISK = 1 << 11;
+        const CHART3_BASE = 1 << 12;
+        const CHART4_BASE = 1 << 13;
+        const MODAL_SYNC = 1 << 14;
+        const FAULT_BANNERS = 1 << 15;
+        const WS_SUBSCRIPTIONS = 1 << 16;
+        const LOCALE_OR_THEME = 1 << 17;
+        const PRIVACY_ONLY = 1 << 18;
+        const LIVE_FEED_APPEND = 1 << 19;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HyperliquidWalletWarm {
+    pub sidebar_scroll_y: f32,
     pub overview_scroll_y: f32,
-    pub analytics_scroll_y: f32,
     pub table_scroll_y: f32,
-    pub live_feed_filter: LiveFeedFilter,
-    pub sort_col: TableSortColumn,
-    pub sort_dir: SortDirection,
-    pub precision: DisplayPrecision,
-    pub price_book: FastPriceBook,
-    pub wallets: Vec<(EvmAddress, WalletAccountState)>,
-    pub live_feed: LiveFeedStore,
+    pub sidebar_search: SmolStr,
+    pub tag_filter: Option<SmolStr>,
+    pub dex_filter: Option<SmolStr>,
+    pub coin_filter: Option<SmolStr>,
+    pub per_tab_search: [SmolStr; 5],
+    pub expanded_subaccounts: Vec<EvmAddress>,
+    pub feed_wallet_filter: Option<EvmAddress>,
+    pub feed_category_filter: u8,
+    pub feed_min_notional_usd: u64,
+    pub alert_watermarks: AlertWatermarkState,
 }
 
 pub struct HyperliquidWalletWidget {
-    body_slot: NodeId,
-    header_slot: NodeId,
-    sidebar_divider: NodeId,
-    sidebar: SidebarPool,
-    overview: OverviewView,
-    live_feed_view: LiveFeedView,
-    detail: DetailView,
-
-    actions: Rc<RefCell<Vec<ViewAction>>>,
     config: HyperliquidWalletConfig,
-    engine: WalletEngine,
-    stage: WorkspaceStage,
-    layout_mode: LayoutMode,
-    detail_tab: PrimaryDetailTab,
-    pos_sub: PositionsSubTab,
-    ord_sub: OrdersSubTab,
-    led_sub: LedgerSubTab,
-    eq_mode: EquityChartMode,
-    search_coin: SmolStr,
-    dex_filter: Option<SmolStr>,
-    time_bucket: Option<(i64, i64)>,
-    table_scroll_y: f32,
-    sort_col: TableSortColumn,
-    sort_dir: SortDirection,
-    live_feed_filter: LiveFeedFilter,
-    live_feed_indices: Vec<usize>,
-    last_live_feed_proj_sig: Option<(
-        u64,
-        LiveFeedFilter,
-        SmolStr,
-        TableSortColumn,
-        SortDirection,
-        u64,
-    )>,
-    config_tags_rev: u64,
-    table_cache: TableViewProjection,
-
-    manage_dialog: Option<ManageWalletsDialog>,
-    alerts_popover: AlertSettingsPopover,
-    alerts_anchor: Option<NodeId>,
-
+    warm: HyperliquidWalletWarm,
+    address_book: Arc<HyperliquidAddressBookStore>,
+    coordinator: Arc<HyperliquidWalletCoordinator>,
     clock: Arc<dyn WalletClock>,
-    audio: Option<Arc<AudioHub>>,
-    catalog: Option<Arc<dyn CatalogReader>>,
-    wallet_source: Option<Arc<dyn HyperliquidWalletSource>>,
-    service: Option<HyperliquidWalletService>,
-    wallet_generations: ahash::AHashMap<EvmAddress, u64>,
-    loaded_history: ahash::AHashMap<(EvmAddress, HistoryFetchKind), HistoryWindow>,
-    suppress_alerts: bool,
-
-    last_catalog_gen: u64,
+    engine: WalletEngine,
+    alert_engine: WalletAlertEngine,
+    sound_throttle: WalletSoundThrottle,
+    viewport_state: ViewportState,
+    viewport: ViewportLayout,
+    dirty: DirtyFlags,
+    pane_lease: Option<PaneLease>,
+    book_waker: Option<AddressBookWakerGuard>,
+    coord_waker: Option<CoordinatorWakerGuard>,
+    focus_seq: u64,
+    last_book_gen: u64,
+    last_coord_gens: CoordinatorGenerations,
+    last_wallet_core_revs: AHashMap<EvmAddress, u64>,
+    last_wallet_hist_revs: AHashMap<EvmAddress, u64>,
+    pending_hist_sync: bool,
     last_venue_gen: u64,
-    last_language: Locale,
-    last_time_zone: UtcOffset,
-    last_market_scheme: MarketColorScheme,
-    last_body_w: f32,
-    last_narrow: Option<bool>,
-    status_dirty: bool,
-    modal_dirty: bool,
+    last_tz: UtcOffset,
+    last_seen_activity_seq: u64,
+    last_ingested_activity_seq: u64,
+    was_visible: bool,
+    overview_sort_mode: u8,
+    overview_rows_cache: Vec<OverviewWalletRow>,
+    single_top_positions_cache: Vec<PerpPositionRow>,
+    activity_cache: Vec<ActivityEvent>,
+    pending_live_feed_events: Vec<ActivityEvent>,
+    live_feed_incremental_valid: bool,
+    analytics_cache: PortfolioAnalyticsOutput,
+    exposure_cache: ExposureRiskSummary,
+    table_hover_frozen: bool,
+    table_sort_deferred: bool,
+    table_values_may_resort: bool,
+    scratch: ProjectionScratch,
+    actions: ActionSink,
+    shell: ShellDom,
+    overview: OverviewView,
+    table: TableView,
+    analytics: AnalyticsView,
+    modals: ModalsHost,
 }
 
 impl HyperliquidWalletWidget {
-    pub fn config_ref(&self) -> &HyperliquidWalletConfig {
-        &self.config
+    pub fn address_book(&self) -> &Arc<HyperliquidAddressBookStore> {
+        &self.address_book
+    }
+
+    pub fn coordinator(&self) -> &Arc<HyperliquidWalletCoordinator> {
+        &self.coordinator
     }
 
     pub fn engine(&self) -> &WalletEngine {
         &self.engine
     }
 
-    pub fn engine_mut(&mut self) -> &mut WalletEngine {
-        &mut self.engine
+    pub const fn body_root(&self) -> NodeId {
+        self.shell.body_root()
     }
 
-    pub fn service_mut(&mut self) -> Option<&mut HyperliquidWalletService> {
-        self.service.as_mut()
+    pub fn config_ref(&self) -> &HyperliquidWalletConfig {
+        &self.config
     }
 
-    pub const fn stage(&self) -> WorkspaceStage {
-        self.stage
+    pub const fn viewport_layout(&self) -> ViewportLayout {
+        self.viewport
     }
 
-    pub const fn detail_tab(&self) -> PrimaryDetailTab {
-        self.detail_tab
+    pub const fn is_table_hover_frozen(&self) -> bool {
+        self.table_hover_frozen
     }
 
-    pub const fn layout_mode(&self) -> LayoutMode {
-        self.layout_mode
+    pub const fn header_tab_bar(&self) -> &TabBarHandle {
+        self.shell.header_tab_bar()
     }
 
-    pub const fn is_manage_dialog_open(&self) -> bool {
-        self.manage_dialog.is_some()
-    }
-
-    pub fn is_alerts_popover_open(&self, ctx: &WidgetContext<'_>) -> bool {
-        self.alerts_popover.is_open(ctx.ui.window)
+    pub const fn shell(&self) -> &ShellDom {
+        &self.shell
     }
 
     pub const fn overview(&self) -> &OverviewView {
         &self.overview
     }
 
-    pub const fn detail(&self) -> &DetailView {
-        &self.detail
+    pub const fn table(&self) -> &TableView {
+        &self.table
     }
 
-    pub const fn live_feed_view(&self) -> &LiveFeedView {
-        &self.live_feed_view
+    pub const fn analytics(&self) -> &AnalyticsView {
+        &self.analytics
     }
 
-    pub const fn sidebar(&self) -> &SidebarPool {
-        &self.sidebar
+    pub const fn modals(&self) -> &ModalsHost {
+        &self.modals
     }
 
-    fn next_generation(&mut self, address: EvmAddress) -> u64 {
-        let entry = self.wallet_generations.entry(address).or_insert(0);
-        *entry = entry.wrapping_add(1);
-        *entry
+    pub const fn viewport(&self) -> ViewportLayout {
+        self.viewport
     }
 
-    fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.catalog.is_none() {
-            self.catalog = ctx.host.service::<dyn CatalogReader>();
+    pub const fn dirty_flags(&self) -> DirtyFlags {
+        self.dirty
+    }
+
+    fn current_pane_interest(&self, visible: bool) -> PaneInterest {
+        PaneInterest {
+            visible,
+            focused_wallet: self.config.scope.focused_wallet(),
+            active_tab: self.config.active_tab,
+            history_window: self.config.history_window,
+            focus_seq: self.focus_seq,
         }
-        if self.wallet_source.is_none() {
-            self.wallet_source = ctx.host.service::<dyn HyperliquidWalletSource>();
-        }
-        if self.service.is_none()
-            && let (Some(cat), Some(src)) = (&self.catalog, &self.wallet_source)
-        {
-            self.service = Some(HyperliquidWalletService::new(
-                Arc::clone(cat),
-                Arc::clone(src),
-                Arc::clone(&self.clock),
-                ctx.host.runtime.clone(),
-                ctx.host.dispatcher.clone(),
-            ));
-        }
-        self.service.is_some()
     }
 
-    fn is_venue_ready(&self, ctx: &WidgetContext<'_>) -> bool {
-        matches!(
-            ctx.host.venue_state(VenueId::Hyperliquid),
-            VenueLoadState::Loaded
-        )
-    }
+    fn sync_from_shared(&mut self, ctx: &mut WidgetContext<'_>) {
+        let now_ms = self.clock.now_ms();
+        let now_s = ctx.ui.window.clock_s();
+        let reduce_motion = ctx.ui.window.reduce_motion() || ctx.ui.theme.config.reduce_motion;
 
-    fn sync_streams_with_config(&mut self, ctx: &WidgetContext<'_>, force_restart: bool) {
-        if !self.is_venue_ready(ctx) {
-            if let Some(svc) = self.service.as_mut() {
-                svc.stop_all();
+        let book_snap = self.address_book.load();
+        if book_snap.generation != self.last_book_gen {
+            self.last_book_gen = book_snap.generation;
+            if self.config.reconcile_scope(&book_snap.document) {
+                ctx.mark_config_dirty();
             }
-            self.wallet_generations.clear();
-            self.loaded_history.clear();
+            self.engine.sync_address_book(&book_snap.document);
+            self.dirty |= DirtyFlags::SHELL_CHROME
+                | DirtyFlags::SIDEBAR_LIST
+                | DirtyFlags::TOOLBAR_STATE
+                | DirtyFlags::KPI_STRIP
+                | DirtyFlags::OVERVIEW_POOL
+                | DirtyFlags::TABLE_PROJECTION
+                | DirtyFlags::TABLE_LAYOUT
+                | DirtyFlags::TABLE_VIEWPORT
+                | DirtyFlags::CHART1_BASE
+                | DirtyFlags::CHART2_RISK
+                | DirtyFlags::CHART3_BASE
+                | DirtyFlags::CHART4_BASE
+                | DirtyFlags::MODAL_SYNC
+                | DirtyFlags::FAULT_BANNERS
+                | DirtyFlags::WS_SUBSCRIPTIONS;
+        }
+        drop(book_snap);
+
+        let venue_gen = ctx.host.venue_tracker_generation();
+        if venue_gen != self.last_venue_gen {
+            self.last_venue_gen = venue_gen;
+            let loaded = ctx.host.venue_states.is_loaded(VenueId::Hyperliquid);
+            self.coordinator.set_venue_loaded(loaded);
+            self.dirty |=
+                DirtyFlags::FAULT_BANNERS | DirtyFlags::SIDEBAR_VALUES | DirtyFlags::KPI_STRIP;
+        }
+
+        let gens = self.coordinator.generations();
+        if gens != self.last_coord_gens {
+            if gens.slots_gen != self.last_coord_gens.slots_gen {
+                self.dirty |= DirtyFlags::SIDEBAR_VALUES
+                    | DirtyFlags::KPI_STRIP
+                    | DirtyFlags::OVERVIEW_POOL
+                    | DirtyFlags::MODAL_SYNC;
+            }
+            if gens.wallets_gen != self.last_coord_gens.wallets_gen {
+                let mut changed: Vec<(EvmAddress, u64, u64, WalletAccountState)> = Vec::new();
+                let mut removed: Vec<EvmAddress> = Vec::new();
+                let mut hist_only_changed = false;
+                self.coordinator.read_state(|s| {
+                    for (&addr, &crev) in &s.wallet_core_revs {
+                        let hrev = s.wallet_hist_revs.get(&addr).copied().unwrap_or(0);
+                        if self.last_wallet_core_revs.get(&addr).copied() != Some(crev) {
+                            if let Some(st) = s.wallets.get(&addr) {
+                                changed.push((addr, crev, hrev, st.clone()));
+                            }
+                        } else if self.last_wallet_hist_revs.get(&addr).copied() != Some(hrev) {
+                            hist_only_changed = true;
+                        }
+                    }
+                    for &addr in self.last_wallet_core_revs.keys() {
+                        if !s.wallet_core_revs.contains_key(&addr) {
+                            removed.push(addr);
+                        }
+                    }
+                });
+                if !changed.is_empty() || !removed.is_empty() {
+                    let mut list_changed = !removed.is_empty();
+                    for addr in removed {
+                        self.last_wallet_core_revs.remove(&addr);
+                        self.last_wallet_hist_revs.remove(&addr);
+                    }
+                    for (addr, crev, hrev, st) in changed {
+                        let subs_changed = match self.engine.state(addr) {
+                            None => true,
+                            Some(prev) => {
+                                prev.sub_accounts.len() != st.sub_accounts.len()
+                                    || prev.sub_accounts.iter().zip(st.sub_accounts.iter()).any(
+                                        |(a, b)| {
+                                            a.sub_account_user != b.sub_account_user
+                                                || a.name != b.name
+                                        },
+                                    )
+                            }
+                        };
+                        if subs_changed {
+                            list_changed = true;
+                        }
+                        self.last_wallet_core_revs.insert(addr, crev);
+                        self.last_wallet_hist_revs.insert(addr, hrev);
+                        self.engine.upsert_wallet_state(st);
+                    }
+                    self.dirty |= if list_changed {
+                        DirtyFlags::SIDEBAR_LIST
+                    } else {
+                        DirtyFlags::SIDEBAR_VALUES
+                    };
+                    self.dirty |=
+                        DirtyFlags::KPI_STRIP | DirtyFlags::FAULT_BANNERS | DirtyFlags::MODAL_SYNC;
+                    match self.config.active_tab {
+                        DomainTab::Overview => {
+                            self.dirty |= DirtyFlags::OVERVIEW_POOL;
+                        }
+                        DomainTab::Positions | DomainTab::Orders => {
+                            self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                        }
+                        DomainTab::Activity => {
+                            if self.config.activity_subtab != ActivitySubTab::LiveFeed {
+                                self.dirty |=
+                                    DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                            }
+                        }
+                        DomainTab::Analytics => {
+                            self.dirty |= DirtyFlags::CHART1_BASE
+                                | DirtyFlags::CHART2_RISK
+                                | DirtyFlags::CHART3_BASE
+                                | DirtyFlags::CHART4_BASE;
+                        }
+                    }
+                }
+                if hist_only_changed {
+                    self.pending_hist_sync = true;
+                    match self.config.active_tab {
+                        DomainTab::Analytics => {
+                            self.dirty |= DirtyFlags::CHART1_BASE
+                                | DirtyFlags::CHART2_RISK
+                                | DirtyFlags::CHART3_BASE
+                                | DirtyFlags::CHART4_BASE;
+                        }
+                        DomainTab::Activity
+                            if self.config.activity_subtab != ActivitySubTab::LiveFeed =>
+                        {
+                            self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                        }
+                        DomainTab::Orders
+                            if self.config.orders_subtab == OrdersSubTab::HistoricalOrders =>
+                        {
+                            self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if gens.prices_gen != self.last_coord_gens.prices_gen {
+                let (ctxs, snaps) = self
+                    .coordinator
+                    .read_state(|s| (Arc::clone(&s.latest_fast_ctxs), s.perp_snapshots.clone()));
+                if !snaps.is_empty() {
+                    self.engine.set_funding_snapshots(&snaps);
+                }
+                if !ctxs.is_empty() {
+                    bump_counter(|c| c.incremental_coin_revals += 1);
+                    let delta = self.engine.on_fast_asset_ctxs(&ctxs, now_s, reduce_motion);
+                    if !delta.liq_risk_updates.is_empty() {
+                        self.evaluate_liq_alerts(ctx, &delta.liq_risk_updates, now_ms);
+                    }
+                    if delta.changed_coins > 0 {
+                        self.dirty |= DirtyFlags::SIDEBAR_VALUES | DirtyFlags::KPI_STRIP;
+                        match self.config.active_tab {
+                            DomainTab::Overview => self.dirty |= DirtyFlags::OVERVIEW_POOL,
+                            DomainTab::Positions => {
+                                if self.table_hover_frozen {
+                                    self.table_sort_deferred = true;
+                                    self.table_values_may_resort = false;
+                                } else {
+                                    self.table_values_may_resort = true;
+                                }
+                                self.dirty |= DirtyFlags::TABLE_VALUES;
+                            }
+                            DomainTab::Orders | DomainTab::Activity => {
+                                self.dirty |= DirtyFlags::TABLE_VALUES;
+                            }
+                            DomainTab::Analytics => {
+                                self.dirty |= DirtyFlags::CHART2_RISK;
+                            }
+                        }
+                    }
+                }
+            }
+            if gens.feed_gen != self.last_coord_gens.feed_gen {
+                let mut new_events: Vec<ActivityEvent> = Vec::new();
+                self.coordinator.read_state(|s| {
+                    for ev in &s.activity_ring {
+                        if ev.seq <= self.last_ingested_activity_seq {
+                            break;
+                        }
+                        new_events.push(ev.clone());
+                    }
+                });
+                if !new_events.is_empty() {
+                    self.last_ingested_activity_seq = new_events[0].seq;
+                    self.evaluate_activity_alerts(ctx, &new_events, now_ms);
+                    let keep_old = ACTIVITY_RING_CAP.saturating_sub(new_events.len());
+                    let old_cache = std::mem::take(&mut self.activity_cache);
+                    let mut next_cache =
+                        Vec::with_capacity((new_events.len() + keep_old).min(ACTIVITY_RING_CAP));
+                    next_cache.extend(new_events.iter().cloned());
+                    if keep_old > 0 {
+                        next_cache.extend(old_cache.into_iter().take(keep_old));
+                    }
+                    if next_cache.len() > ACTIVITY_RING_CAP {
+                        next_cache.truncate(ACTIVITY_RING_CAP);
+                    }
+                    self.activity_cache = next_cache;
+                    if self.config.active_tab == DomainTab::Activity
+                        && self.config.activity_subtab == ActivitySubTab::LiveFeed
+                    {
+                        if self.live_feed_incremental_valid {
+                            if self.pending_live_feed_events.is_empty() {
+                                self.pending_live_feed_events = new_events;
+                            } else {
+                                let prev = std::mem::take(&mut self.pending_live_feed_events);
+                                new_events.extend(prev);
+                                if new_events.len() > ACTIVITY_RING_CAP {
+                                    new_events.truncate(ACTIVITY_RING_CAP);
+                                }
+                                self.pending_live_feed_events = new_events;
+                            }
+                            self.dirty |= DirtyFlags::LIVE_FEED_APPEND;
+                        } else {
+                            self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                        }
+                    }
+                }
+            }
+            self.last_coord_gens = gens;
+        }
+    }
+
+    fn evaluate_activity_alerts(
+        &mut self,
+        ctx: &WidgetContext<'_>,
+        events: &[ActivityEvent],
+        _now_ms: i64,
+    ) {
+        let book = self.address_book.load();
+        let tr = ctx.host.language.translate();
+        let wall_ms = SystemWalletClock.now_ms();
+        let mut max_seq = self.last_seen_activity_seq;
+        for ev in events.iter().rev() {
+            if ev.seq <= self.last_seen_activity_seq {
+                continue;
+            }
+            if ev.seq > max_seq {
+                max_seq = ev.seq;
+            }
+            let (label, wallet_alerts) = book.document.wallet(ev.wallet).map_or_else(
+                || (format_short_address(ev.wallet), true),
+                |w| (w.display_name(), w.alerts_enabled),
+            );
+            if let Some(em) = self.alert_engine.evaluate_activity(
+                ev,
+                label.as_str(),
+                wallet_alerts,
+                &self.config.alerts,
+                self.config.privacy_mode,
+                false,
+                tr,
+            ) {
+                if self.config.alerts.toast_enabled {
+                    ctx.push_toast(em.toast);
+                }
+                if self.config.alerts.sound_enabled {
+                    let audio = ctx.host.audio();
+                    play_wallet_sound(
+                        audio.as_deref(),
+                        &mut self.sound_throttle,
+                        wall_ms,
+                        em.sound,
+                        true,
+                    );
+                }
+            }
+        }
+        self.last_seen_activity_seq = max_seq;
+    }
+
+    fn evaluate_liq_alerts(
+        &mut self,
+        ctx: &WidgetContext<'_>,
+        updates: &[(EvmAddress, SmolStr, Option<f64>, f64)],
+        _now_ms: i64,
+    ) {
+        let book = self.address_book.load();
+        let tr = ctx.host.language.translate();
+        let wall_ms = SystemWalletClock.now_ms();
+        for (addr, coin, dist, mark_px) in updates {
+            let (label, wallet_alerts) = book.document.wallet(*addr).map_or_else(
+                || (format_short_address(*addr), true),
+                |w| (w.display_name(), w.alerts_enabled),
+            );
+            if let Some(em) = self.alert_engine.evaluate_liq_distance(
+                *addr,
+                label.as_str(),
+                coin.as_str(),
+                *dist,
+                *mark_px,
+                wallet_alerts,
+                &self.config.alerts,
+                false,
+                tr,
+            ) {
+                if self.config.alerts.toast_enabled {
+                    ctx.push_toast(em.toast);
+                }
+                if self.config.alerts.sound_enabled {
+                    let audio = ctx.host.audio();
+                    play_wallet_sound(
+                        audio.as_deref(),
+                        &mut self.sound_throttle,
+                        wall_ms,
+                        em.sound,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    fn process_actions(&mut self, ctx: &mut WidgetContext<'_>) {
+        let pending: Vec<ViewAction> = self.actions.borrow_mut().drain(..).collect();
+        for action in pending {
+            self.handle_action(action, ctx);
+        }
+    }
+
+    fn handle_action(&mut self, action: ViewAction, ctx: &mut WidgetContext<'_>) {
+        let now_ms = self.clock.now_ms();
+        match action {
+            ViewAction::SelectDomainTab(tab) => {
+                if self.config.active_tab != tab {
+                    self.config.active_tab = tab;
+                    ctx.mark_config_dirty();
+                    self.shell.set_active_tab(ctx.ui.window, tab, &ctx.ui.theme);
+                    self.table_hover_frozen = false;
+                    self.table_sort_deferred = false;
+                    self.scratch.set_hover_frozen(false, &[]);
+                    self.table
+                        .sync_hover_card(ctx.ui.window, &ctx.ui.theme, None, None);
+                    self.analytics
+                        .handle_hover_leave(ctx.ui.window, &ctx.ui.theme);
+                    self.dirty |= DirtyFlags::SHELL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::OVERVIEW_POOL
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_LAYOUT
+                        | DirtyFlags::TABLE_VIEWPORT
+                        | DirtyFlags::CHART1_BASE
+                        | DirtyFlags::CHART2_RISK
+                        | DirtyFlags::CHART3_BASE
+                        | DirtyFlags::CHART4_BASE
+                        | DirtyFlags::WS_SUBSCRIPTIONS;
+                }
+            }
+            ViewAction::BodyResized { width, .. } => {
+                let next = self
+                    .viewport_state
+                    .update(width, self.config.sidebar_collapsed);
+                if next != self.viewport {
+                    let tier_changed = next.width_tier != self.viewport.width_tier
+                        || next.toolbar_tier != self.viewport.toolbar_tier
+                        || next.sidebar_visible != self.viewport.sidebar_visible;
+                    self.viewport = next;
+                    self.dirty |= DirtyFlags::SHELL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::KPI_STRIP
+                        | DirtyFlags::TABLE_LAYOUT
+                        | DirtyFlags::TABLE_VIEWPORT
+                        | DirtyFlags::OVERVIEW_POOL;
+                    if tier_changed {
+                        self.dirty |= DirtyFlags::SIDEBAR_LIST
+                            | DirtyFlags::CHART1_BASE
+                            | DirtyFlags::CHART2_RISK
+                            | DirtyFlags::CHART3_BASE
+                            | DirtyFlags::CHART4_BASE;
+                    }
+                }
+            }
+            ViewAction::ToggleSidebarCollapsed => {
+                self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
+                ctx.mark_config_dirty();
+                self.viewport = self
+                    .viewport_state
+                    .update(self.viewport.pane_width, self.config.sidebar_collapsed);
+                self.dirty |= DirtyFlags::SHELL_CHROME
+                    | DirtyFlags::SIDEBAR_LIST
+                    | DirtyFlags::TOOLBAR_STATE
+                    | DirtyFlags::KPI_STRIP
+                    | DirtyFlags::OVERVIEW_POOL
+                    | DirtyFlags::TABLE_LAYOUT
+                    | DirtyFlags::TABLE_VIEWPORT
+                    | DirtyFlags::CHART1_BASE
+                    | DirtyFlags::CHART2_RISK
+                    | DirtyFlags::CHART3_BASE
+                    | DirtyFlags::CHART4_BASE;
+            }
+            ViewAction::SidebarSearchChanged(q) => {
+                if self.warm.sidebar_search != q {
+                    self.warm.sidebar_search = q;
+                    self.shell.set_sidebar_scroll_y(0.0);
+                    self.dirty |= DirtyFlags::SIDEBAR_LIST;
+                }
+            }
+            ViewAction::SelectScopeCombobox(opt) => {
+                let next_scope = match opt
+                    .and_then(|idx| self.shell.resolve_scope_combo_target(idx))
+                {
+                    None => ActiveScope::AllWallets,
+                    Some(ScopeComboTarget::Bundle(bundle_id)) => ActiveScope::Bundle { bundle_id },
+                    Some(ScopeComboTarget::Wallet(address)) => ActiveScope::Wallet {
+                        address,
+                        sub_account: None,
+                        merge_sub_accounts: false,
+                    },
+                    Some(ScopeComboTarget::SubAccount { master, sub }) => ActiveScope::Wallet {
+                        address: master,
+                        sub_account: Some(sub),
+                        merge_sub_accounts: false,
+                    },
+                };
+                self.apply_scope(next_scope, ctx);
+            }
+            ViewAction::ClickSidebarBundle(bundle_id) => {
+                let next = match &self.config.scope {
+                    ActiveScope::Bundle { bundle_id: cur } if cur == &bundle_id => {
+                        ActiveScope::AllWallets
+                    }
+                    _ => ActiveScope::Bundle { bundle_id },
+                };
+                self.apply_scope(next, ctx);
+            }
+            ViewAction::ClickSidebarWallet(address) => {
+                let next = match &self.config.scope {
+                    ActiveScope::Wallet {
+                        address: cur,
+                        sub_account: None,
+                        ..
+                    } if *cur == address => ActiveScope::AllWallets,
+                    _ => ActiveScope::Wallet {
+                        address,
+                        sub_account: None,
+                        merge_sub_accounts: false,
+                    },
+                };
+                self.apply_scope(next, ctx);
+            }
+            ViewAction::ClickSidebarSubAccount { master, sub } => {
+                let next = match &self.config.scope {
+                    ActiveScope::Wallet {
+                        address: cur,
+                        sub_account: Some(cur_sub),
+                        ..
+                    } if *cur == master && *cur_sub == sub => ActiveScope::AllWallets,
+                    _ => ActiveScope::Wallet {
+                        address: master,
+                        sub_account: Some(sub),
+                        merge_sub_accounts: false,
+                    },
+                };
+                self.apply_scope(next, ctx);
+            }
+            ViewAction::ToggleSubAccountsExpand(addr) => {
+                if let Some(pos) = self
+                    .warm
+                    .expanded_subaccounts
+                    .iter()
+                    .position(|a| *a == addr)
+                {
+                    self.warm.expanded_subaccounts.remove(pos);
+                } else {
+                    self.warm.expanded_subaccounts.push(addr);
+                }
+                self.dirty |= DirtyFlags::SIDEBAR_LIST;
+            }
+            ViewAction::ToggleMergeSubAccounts(addr) => {
+                let next = match &self.config.scope {
+                    ActiveScope::Wallet {
+                        address,
+                        sub_account: None,
+                        merge_sub_accounts,
+                    } if *address == addr => ActiveScope::Wallet {
+                        address: addr,
+                        sub_account: None,
+                        merge_sub_accounts: !merge_sub_accounts,
+                    },
+                    _ => ActiveScope::Wallet {
+                        address: addr,
+                        sub_account: None,
+                        merge_sub_accounts: true,
+                    },
+                };
+                self.apply_scope(next, ctx);
+            }
+            ViewAction::OpenSidebarWalletMenu { address, pos } => {
+                self.open_wallet_context_menu(ctx, address, pos);
+            }
+            ViewAction::OpenSidebarBundleMenu { bundle_id, pos } => {
+                self.open_bundle_context_menu(ctx, bundle_id, pos);
+            }
+            ViewAction::SidebarScrollDelta(delta) => {
+                self.shell.scroll_sidebar_by(delta);
+                self.warm.sidebar_scroll_y = self.shell.sidebar_scroll_y();
+                self.dirty |= DirtyFlags::SIDEBAR_VALUES;
+            }
+            ViewAction::SidebarScrollTo(off) => {
+                self.shell.set_sidebar_scroll_y(off);
+                self.warm.sidebar_scroll_y = self.shell.sidebar_scroll_y();
+                self.dirty |= DirtyFlags::SIDEBAR_VALUES;
+            }
+            ViewAction::SidebarViewportResized { height } => {
+                self.shell.set_sidebar_viewport_h(height);
+                self.dirty |= DirtyFlags::SIDEBAR_LIST;
+            }
+            ViewAction::SetOverviewViewMode(mode) => {
+                if self.config.overview_view_mode != mode {
+                    self.config.overview_view_mode = mode;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE | DirtyFlags::OVERVIEW_POOL;
+                }
+            }
+            ViewAction::SetTagFilter(tag) => {
+                if self.warm.tag_filter != tag {
+                    self.warm.tag_filter = tag;
+                    self.dirty |= DirtyFlags::OVERVIEW_POOL;
+                }
+            }
+            ViewAction::SetOverviewSort(col) => {
+                self.overview_sort_mode = col;
+                self.dirty |= DirtyFlags::OVERVIEW_POOL;
+            }
+            ViewAction::SetPositionsSubTab(sub) => {
+                if self.config.positions_subtab != sub {
+                    self.config.positions_subtab = sub;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_LAYOUT
+                        | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::SetDexFilter(dex) => {
+                if self.warm.dex_filter != dex {
+                    self.warm.dex_filter = dex;
+                    self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::SetDustFilter(dust) => {
+                if self.config.dust_filter != dust {
+                    self.config.dust_filter = dust;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::SetCoinSearch(q) => {
+                let idx = self.config.active_tab.index();
+                if self.warm.per_tab_search[idx] != q {
+                    self.warm.per_tab_search[idx] = q;
+                    self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::SetOrdersSubTab(sub) => {
+                if self.config.orders_subtab != sub {
+                    self.config.orders_subtab = sub;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_LAYOUT
+                        | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::SetActivitySubTab(sub) => {
+                if self.config.activity_subtab != sub {
+                    self.config.activity_subtab = sub;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_LAYOUT
+                        | DirtyFlags::TABLE_VIEWPORT
+                        | DirtyFlags::WS_SUBSCRIPTIONS;
+                }
+            }
+            ViewAction::SetHistoryWindow(win) => {
+                if self.config.history_window != win {
+                    self.config.history_window = win;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_VIEWPORT
+                        | DirtyFlags::WS_SUBSCRIPTIONS;
+                }
+            }
+            ViewAction::SetFeedCategory(cat) => {
+                if self.warm.feed_category_filter != cat {
+                    self.warm.feed_category_filter = cat;
+                    self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::SetAnalyticsRange(r) => {
+                if self.config.analytics_range != r {
+                    self.config.analytics_range = r;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::CHART1_BASE
+                        | DirtyFlags::CHART3_BASE
+                        | DirtyFlags::CHART4_BASE;
+                }
+            }
+            ViewAction::SetAnalyticsSeries(s) => {
+                if self.config.analytics_series != s {
+                    self.config.analytics_series = s;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE | DirtyFlags::CHART1_BASE;
+                }
+            }
+            ViewAction::SetAnalyticsScope(s) => {
+                if self.config.analytics_scope != s {
+                    self.config.analytics_scope = s;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::TOOLBAR_STATE | DirtyFlags::CHART1_BASE;
+                }
+            }
+            ViewAction::ToggleAnalyticsDrawdown => {
+                self.config.analytics_show_drawdown = !self.config.analytics_show_drawdown;
+                ctx.mark_config_dirty();
+                self.dirty |= DirtyFlags::TOOLBAR_STATE | DirtyFlags::CHART1_BASE;
+            }
+            ViewAction::ExportCsv => {
+                let tr = ctx.host.language.translate();
+                let csv = match self.config.active_tab {
+                    DomainTab::Overview => {
+                        export_overview_csv(&self.overview_rows_cache, self.config.privacy_mode, tr)
+                    }
+                    _ => {
+                        let (cols, rows) = self.table.projected_rows_for_csv();
+                        export_table_csv(cols, &rows, tr)
+                    }
+                };
+                ctx.host.set_clipboard(&csv);
+                ctx.push_toast(ToastItem::new(
+                    ToastTone::Success,
+                    tr.text("widget.hyperliquid_wallet.toolbar.csv_copied"),
+                ));
+            }
+            ViewAction::ToggleOverflowPopover => {
+                self.shell.toggle_overflow_popover(
+                    &mut ctx.ui,
+                    &self.config,
+                    self.viewport.toolbar_tier,
+                    &ctx.host.language,
+                );
+            }
+            ViewAction::OverflowPopoverDismissed => {
+                self.shell.on_overflow_dismissed();
+            }
+            ViewAction::ToggleAlertsPopover => {
+                self.shell.dismiss_overflow(ctx.ui.window);
+                let anchor =
+                    if self.viewport.toolbar_tier == crate::viewport::ToolbarTier::UltraNarrow {
+                        self.shell.overflow_btn().root()
+                    } else {
+                        self.shell.alerts_btn().root()
+                    };
+                self.modals.toggle_alerts_popover(
+                    &mut ctx.ui,
+                    anchor,
+                    &self.config.alerts,
+                    &ctx.host.language,
+                );
+            }
+            ViewAction::AlertsPopoverDismissed => {
+                self.modals.on_alerts_dismissed();
+            }
+            ViewAction::TogglePrivacy => {
+                self.config.privacy_mode = !self.config.privacy_mode;
+                ctx.mark_config_dirty();
+                self.shell.sync_privacy_button(
+                    ctx.ui.window,
+                    self.config.privacy_mode,
+                    &ctx.ui.theme,
+                    &ctx.host.language,
+                );
+                self.live_feed_incremental_valid = false;
+                self.pending_live_feed_events.clear();
+                self.dirty |= DirtyFlags::PRIVACY_ONLY;
+            }
+            ViewAction::ConnectHyperliquid => {
+                ctx.request_venue_action(VenueHostRequest::Connect(VenueId::Hyperliquid));
+            }
+            ViewAction::OpenConnections => {
+                ctx.request_venue_action(VenueHostRequest::OpenConnectionCenter);
+            }
+            ViewAction::RetryWallet(addr) => {
+                self.coordinator.retry_wallet(addr);
+            }
+            ViewAction::RetryAllFailed => {
+                let _ = self.coordinator.retry_failed_wallets();
+            }
+            ViewAction::InspectWallet(addr) => {
+                self.apply_scope(
+                    ActiveScope::Wallet {
+                        address: addr,
+                        sub_account: None,
+                        merge_sub_accounts: false,
+                    },
+                    ctx,
+                );
+            }
+            ViewAction::OverviewScrollDelta(delta) => {
+                self.overview.scroll_by(delta);
+                self.warm.overview_scroll_y = self.overview.scroll_y();
+                self.dirty |= DirtyFlags::OVERVIEW_POOL;
+            }
+            ViewAction::OverviewScrollTo(off) => {
+                self.overview.set_scroll_y(off);
+                self.warm.overview_scroll_y = self.overview.scroll_y();
+                self.dirty |= DirtyFlags::OVERVIEW_POOL;
+            }
+            ViewAction::OverviewViewportResized { width, height } => {
+                self.overview.set_viewport(width, height);
+                self.dirty |= DirtyFlags::OVERVIEW_POOL;
+            }
+            ViewAction::OverviewCurveHover {
+                local_x,
+                screen_pos,
+                ..
+            } => {
+                self.overview.handle_curve_hover(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    local_x,
+                    screen_pos,
+                    self.config.privacy_mode,
+                    self.last_tz,
+                );
+            }
+            ViewAction::OverviewCurveLeave => {
+                self.overview
+                    .handle_curve_leave(ctx.ui.window, &ctx.ui.theme);
+            }
+            ViewAction::OverviewTopPosClick(listing) => {
+                ctx.publish_follow(InstrumentSelection::new(listing));
+            }
+            ViewAction::TableSortColumn(col) => {
+                if let Some(kind) = active_table_kind(
+                    self.config.active_tab,
+                    self.config.positions_subtab,
+                    self.config.orders_subtab,
+                    self.config.activity_subtab,
+                ) {
+                    let spec = self.config.sort_prefs.toggle_column(kind, col);
+                    ctx.mark_config_dirty();
+                    self.table_hover_frozen = false;
+                    self.table_sort_deferred = false;
+                    self.scratch.set_hover_frozen(false, &[]);
+                    let q = self.warm.per_tab_search[self.config.active_tab.index()].clone();
+                    self.table
+                        .reproject_only(spec, q.as_str(), &mut self.scratch);
+                    self.dirty |= DirtyFlags::TABLE_LAYOUT | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::TableScrollDelta {
+                delta_x,
+                delta_y,
+                shift,
+            } => {
+                self.table.scroll_by(delta_x, delta_y, shift);
+                self.warm.table_scroll_y = self.table.scroll_y();
+                self.dirty |= DirtyFlags::TABLE_VIEWPORT;
+            }
+            ViewAction::TableScrollYTo(off) => {
+                self.table.set_scroll_y(off);
+                self.warm.table_scroll_y = self.table.scroll_y();
+                self.dirty |= DirtyFlags::TABLE_VIEWPORT;
+            }
+            ViewAction::TableScrollXTo(off) => {
+                self.table.set_scroll_x(off);
+                self.dirty |= DirtyFlags::TABLE_VIEWPORT;
+            }
+            ViewAction::TableViewportResized { width, height } => {
+                self.table.set_viewport(width, height);
+                self.dirty |= DirtyFlags::TABLE_LAYOUT | DirtyFlags::TABLE_VIEWPORT;
+            }
+            ViewAction::TableHoverState {
+                key,
+                point,
+                inside_table,
+            } => {
+                if inside_table && !self.table_hover_frozen {
+                    let keys = self.table.current_projected_keys();
+                    self.scratch.set_hover_frozen(true, &keys);
+                    self.table_hover_frozen = true;
+                } else if !inside_table && self.table_hover_frozen {
+                    self.scratch.set_hover_frozen(false, &[]);
+                    self.table_hover_frozen = false;
+                    if std::mem::take(&mut self.table_sort_deferred) {
+                        let kind = active_table_kind(
+                            self.config.active_tab,
+                            self.config.positions_subtab,
+                            self.config.orders_subtab,
+                            self.config.activity_subtab,
+                        )
+                        .unwrap_or(TableKind::Perps);
+                        let sort = self.config.sort_prefs.get(kind).unwrap_or(SortSpec {
+                            column: default_sort_column(kind),
+                            direction: SortDirection::Desc,
+                        });
+                        let q = self.warm.per_tab_search[self.config.active_tab.index()].clone();
+                        self.table
+                            .reproject_only(sort, q.as_str(), &mut self.scratch);
+                        self.dirty |= DirtyFlags::TABLE_VIEWPORT;
+                    }
+                }
+                self.table
+                    .sync_hover_card(ctx.ui.window, &ctx.ui.theme, key, point);
+            }
+            ViewAction::TableRowClick(key) => {
+                if let Some(row) = self.table.find_row(key)
+                    && let Some(listing) = row.listing.clone()
+                {
+                    ctx.publish_follow(InstrumentSelection::new(listing));
+                }
+            }
+            ViewAction::TableRowContextMenu { key, pos } => {
+                self.open_table_row_context_menu(ctx, key, pos);
+            }
+            ViewAction::ContextPublishInstrument(listing) => {
+                ctx.publish_follow(InstrumentSelection::new(listing));
+            }
+            ViewAction::ContextFilterCoin(coin) => {
+                let idx = self.config.active_tab.index();
+                self.shell.sync_tab_search_value(
+                    ctx.ui.window,
+                    self.config.active_tab,
+                    coin.as_str(),
+                );
+                self.warm.per_tab_search[idx] = coin;
+                self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+            }
+            ViewAction::ContextClearCoinFilter => {
+                let idx = self.config.active_tab.index();
+                self.shell
+                    .sync_tab_search_value(ctx.ui.window, self.config.active_tab, "");
+                self.warm.per_tab_search[idx] = SmolStr::default();
+                self.dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
+            }
+            ViewAction::ContextCopyAddress(addr) => {
+                ctx.host.set_clipboard(&addr.to_hex());
+                ctx.push_toast(ToastItem::new(
+                    ToastTone::Success,
+                    ctx.text("widget.hyperliquid_wallet.context.copied_address"),
+                ));
+            }
+            ViewAction::ContextCopyCoin(coin) => {
+                ctx.host.set_clipboard(coin.as_str());
+                let msg = ctx.host.language.translate().format(
+                    "widget.hyperliquid_wallet.context.copied_coin",
+                    &[("coin", &coin.as_str())],
+                );
+                ctx.push_toast(ToastItem::new(ToastTone::Success, msg));
+            }
+            ViewAction::ContextCopyTx(hash) => {
+                ctx.host.set_clipboard(&hash.to_hex());
+                ctx.push_toast(ToastItem::new(
+                    ToastTone::Success,
+                    ctx.text("widget.hyperliquid_wallet.context.copied_tx"),
+                ));
+            }
+            ViewAction::ContextOpenAddressExplorer(addr) => {
+                let url = explorer_address_url(self.config.explorer, addr);
+                ctx.host.open_url(url.as_str());
+            }
+            ViewAction::ContextOpenTxExplorer(hash) => {
+                let url = explorer_tx_url(self.config.explorer, hash);
+                ctx.host.open_url(url.as_str());
+            }
+            ViewAction::AnalyticsViewportResized { width, .. } => {
+                self.analytics.set_viewport_w(width);
+                self.dirty |= DirtyFlags::CHART1_BASE
+                    | DirtyFlags::CHART2_RISK
+                    | DirtyFlags::CHART3_BASE
+                    | DirtyFlags::CHART4_BASE;
+            }
+            ViewAction::AnalyticsChartHostResized => {
+                self.dirty |= DirtyFlags::CHART1_BASE
+                    | DirtyFlags::CHART2_RISK
+                    | DirtyFlags::CHART3_BASE
+                    | DirtyFlags::CHART4_BASE;
+            }
+            ViewAction::EquityChartHover {
+                local_x,
+                local_y,
+                screen_pos,
+            }
+            | ViewAction::DrawdownChartHover {
+                local_x,
+                local_y,
+                screen_pos,
+            } => {
+                self.analytics.handle_equity_hover(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    local_x,
+                    local_y,
+                    screen_pos,
+                    self.config.analytics_series,
+                    self.config.privacy_mode,
+                    self.last_tz,
+                    &ctx.host.language,
+                );
+            }
+            ViewAction::EquityChartLeave
+            | ViewAction::DrawdownChartLeave
+            | ViewAction::DailyPnlChartLeave
+            | ViewAction::CoinPnlChartLeave => {
+                self.analytics
+                    .handle_hover_leave(ctx.ui.window, &ctx.ui.theme);
+            }
+            ViewAction::DailyPnlChartHover {
+                local_x,
+                local_y,
+                screen_pos,
+            } => {
+                self.analytics.handle_daily_hover(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    local_x,
+                    local_y,
+                    screen_pos,
+                    self.config.privacy_mode,
+                    self.last_tz,
+                    &ctx.host.language,
+                );
+            }
+            ViewAction::CoinPnlChartHover {
+                local_x,
+                local_y,
+                screen_pos,
+            } => {
+                self.analytics.handle_coin_hover(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    local_x,
+                    local_y,
+                    screen_pos,
+                    self.config.privacy_mode,
+                    &ctx.host.language,
+                );
+            }
+            ViewAction::CoinPnlBarClick(local_x) => {
+                if let Some(coin) = self.analytics.coin_bar_at(local_x) {
+                    self.config.active_tab = DomainTab::Activity;
+                    self.config.activity_subtab = ActivitySubTab::Fills;
+                    self.warm.per_tab_search[DomainTab::Activity.index()] = coin;
+                    self.shell
+                        .set_active_tab(ctx.ui.window, DomainTab::Activity, &ctx.ui.theme);
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::SHELL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_LAYOUT
+                        | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::TreemapTileHover(idx) => {
+                self.analytics.set_treemap_hover(idx);
+                self.dirty |= DirtyFlags::CHART2_RISK;
+            }
+            ViewAction::TreemapTileClick(idx) => {
+                if let Some(coin) = self.analytics.treemap_coin_at(idx) {
+                    self.config.active_tab = DomainTab::Positions;
+                    self.config.positions_subtab = PositionsSubTab::Perps;
+                    self.shell.sync_tab_search_value(
+                        ctx.ui.window,
+                        DomainTab::Positions,
+                        coin.as_str(),
+                    );
+                    self.warm.per_tab_search[DomainTab::Positions.index()] = coin;
+                    self.shell
+                        .set_active_tab(ctx.ui.window, DomainTab::Positions, &ctx.ui.theme);
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::SHELL_CHROME
+                        | DirtyFlags::TOOLBAR_STATE
+                        | DirtyFlags::TABLE_PROJECTION
+                        | DirtyFlags::TABLE_LAYOUT
+                        | DirtyFlags::TABLE_VIEWPORT;
+                }
+            }
+            ViewAction::OpenManageModal => {
+                self.modals.draft.active_tab = 0;
+                self.modals.draft.notice = None;
+                self.open_or_sync_manage_modal(ctx, now_ms);
+            }
+            ViewAction::OpenManageModalEditWallet(addr) => {
+                self.modals.draft.active_tab = 0;
+                let book = self.address_book.load();
+                if let Some(w) = book.document.wallet(addr) {
+                    self.modals.draft.editing_wallet = Some(addr);
+                    self.modals.draft.edit_alias = w.alias.clone();
+                    self.modals.draft.edit_tags = SmolStr::new(w.tags.join(", "));
+                    self.modals.draft.edit_note = w.note.clone();
+                    self.modals.draft.edit_color = w.color_slot;
+                    self.modals.draft.edit_alerts = w.alerts_enabled;
+                }
+                drop(book);
+                self.open_or_sync_manage_modal(ctx, now_ms);
+            }
+            ViewAction::OpenManageModalEditBundle(id) => {
+                self.modals.draft.active_tab = 1;
+                let book = self.address_book.load();
+                if let Some(b) = book.document.bundle(&id) {
+                    self.modals.draft.editing_bundle = Some(Some(b.id.clone()));
+                    self.modals.draft.bundle_name = b.name.clone();
+                    self.modals.draft.bundle_include_subs = b.include_sub_accounts;
+                    self.modals.draft.bundle_members = b.members.clone();
+                }
+                drop(book);
+                self.open_or_sync_manage_modal(ctx, now_ms);
+            }
+            ViewAction::CloseManageModal => {
+                self.modals.on_manage_dismissed();
+            }
+            ViewAction::ManageModalTab(tab) => {
+                self.modals.draft.active_tab = tab.min(1);
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::ManageBatchDraftChanged(val) => {
+                self.modals.draft.batch_input = val;
+            }
+            ViewAction::ManageBatchImportSubmit => {
+                let raw = self.modals.draft.batch_input.replace(';', "\n");
+                let parsed = parse_batch_wallet_lines(&raw, now_ms);
+                let tr = ctx.host.language.translate();
+                if parsed.drafts.is_empty() {
+                    self.modals.draft.notice = Some((
+                        AlertTone::Danger,
+                        tr.text("widget.hyperliquid_wallet.error.invalid_address"),
+                    ));
+                } else {
+                    let report = self.address_book.add_wallets_batch(parsed.drafts);
+                    let skipped = report.skipped_duplicates
+                        + report.skipped_limit
+                        + parsed.invalid_lines.len();
+                    let added_cnt = report.added.len();
+                    if added_cnt == 0 && report.skipped_limit > 0 {
+                        self.modals.draft.notice = Some((
+                            AlertTone::Warning,
+                            tr.format(
+                                "widget.hyperliquid_wallet.error.wallet_limit_reached",
+                                &[("limit", &MAX_WALLETS)],
+                            ),
+                        ));
+                    } else if added_cnt == 0 && report.skipped_duplicates > 0 {
+                        self.modals.draft.notice = Some((
+                            AlertTone::Warning,
+                            tr.text("widget.hyperliquid_wallet.error.duplicate_address"),
+                        ));
+                    } else {
+                        self.modals.draft.notice = Some((
+                            AlertTone::Success,
+                            tr.format(
+                                "widget.hyperliquid_wallet.manage.batch_import_result",
+                                &[("added", &added_cnt), ("skipped", &skipped)],
+                            ),
+                        ));
+                        self.modals.clear_batch_input(ctx.ui.window);
+                        for addr in report.added {
+                            if let Some(st) = self.engine.state(addr)
+                                && let Some(role) = st.role
+                            {
+                                self.apply_role_notice(role, tr);
+                            }
+                            let coord = Arc::clone(&self.coordinator);
+                            ctx.host.runtime.spawn(async move {
+                                let _ = coord.fetch_user_role_once(addr).await;
+                            });
+                        }
+                    }
+                }
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::ManageEditDraftAlias(v) => self.modals.draft.edit_alias = v,
+            ViewAction::ManageEditDraftTags(v) => self.modals.draft.edit_tags = v,
+            ViewAction::ManageEditDraftNote(v) => self.modals.draft.edit_note = v,
+            ViewAction::ManageEditDraftColor(c) => self.modals.draft.edit_color = c,
+            ViewAction::ManageEditDraftAlerts(b) => self.modals.draft.edit_alerts = b,
+            ViewAction::ManageEditSave => {
+                if let Some(addr) = self.modals.draft.editing_wallet.take() {
+                    let edit = WalletEdit {
+                        alias: self.modals.draft.edit_alias.clone(),
+                        note: self.modals.draft.edit_note.clone(),
+                        tags: parse_tags_csv(self.modals.draft.edit_tags.as_str()),
+                        color_slot: self.modals.draft.edit_color,
+                        alerts_enabled: self.modals.draft.edit_alerts,
+                    };
+                    let _ = self.address_book.update_wallet(addr, edit);
+                }
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::ManageEditCancel => {
+                self.modals.draft.editing_wallet = None;
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::ManageExplorerChanged(prov) => {
+                if self.config.explorer != prov {
+                    self.config.explorer = prov;
+                    ctx.mark_config_dirty();
+                    self.dirty |= DirtyFlags::MODAL_SYNC;
+                }
+            }
+            ViewAction::ManageListScrollDelta(d) => {
+                let total = self.address_book.load().document.wallets.len();
+                self.modals.scroll_manage_by(d, total);
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::ManageListScrollTo(off) => {
+                let total = self.address_book.load().document.wallets.len();
+                self.modals.set_manage_scroll_px(off, total);
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::BundleDraftStartNew => {
+                self.modals.draft.editing_bundle = Some(None);
+                self.modals.draft.bundle_name = SmolStr::default();
+                self.modals.draft.bundle_include_subs = false;
+                self.modals.draft.bundle_members.clear();
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::BundleDraftName(v) => self.modals.draft.bundle_name = v,
+            ViewAction::BundleDraftIncludeSubs(b) => {
+                self.modals.draft.bundle_include_subs = b;
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::BundleDraftToggleMember(addr) => {
+                if let Some(pos) = self
+                    .modals
+                    .draft
+                    .bundle_members
+                    .iter()
+                    .position(|a| *a == addr)
+                {
+                    self.modals.draft.bundle_members.remove(pos);
+                } else {
+                    self.modals.draft.bundle_members.push(addr);
+                }
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::BundleDraftSave => {
+                if let Some(id_opt) = self.modals.draft.editing_bundle.clone() {
+                    let draft = BundleDraft {
+                        id: id_opt,
+                        name: self.modals.draft.bundle_name.clone(),
+                        color_slot: 0,
+                        pinned: false,
+                        members: self.modals.draft.bundle_members.clone(),
+                        include_sub_accounts: self.modals.draft.bundle_include_subs,
+                    };
+                    match self.address_book.upsert_bundle(draft) {
+                        Ok(_) => {
+                            self.modals.draft.editing_bundle = None;
+                            self.modals.draft.notice = None;
+                        }
+                        Err(AddressBookError::InvalidBundleName) => {
+                            self.modals.draft.notice = Some((
+                                AlertTone::Danger,
+                                ctx.text("widget.hyperliquid_wallet.error.bundle_name_required"),
+                            ));
+                        }
+                        Err(AddressBookError::BundleLimitReached { max }) => {
+                            let msg = ctx.host.language.translate().format(
+                                "widget.hyperliquid_wallet.error.bundle_limit_reached",
+                                &[("limit", &max)],
+                            );
+                            self.modals.draft.notice = Some((AlertTone::Warning, msg));
+                        }
+                        Err(err) => {
+                            self.modals.draft.notice =
+                                Some((AlertTone::Danger, SmolStr::new(err.to_string())));
+                        }
+                    }
+                }
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::BundleDraftCancel => {
+                self.modals.draft.editing_bundle = None;
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::TogglePinWallet(addr) => {
+                let current = self
+                    .address_book
+                    .load()
+                    .document
+                    .wallet(addr)
+                    .is_some_and(|w| w.pinned);
+                let _ = self.address_book.set_pinned(addr, !current);
+            }
+            ViewAction::TogglePinBundle(id) => {
+                let current = self
+                    .address_book
+                    .load()
+                    .document
+                    .bundle(&id)
+                    .is_some_and(|b| b.pinned);
+                let _ = self.address_book.set_bundle_pinned(&id, !current);
+            }
+            ViewAction::RequestUpgradeWs(addr) => {
+                match self
+                    .address_book
+                    .set_stream_mode(addr, WalletStreamMode::RealtimeWs)
+                {
+                    Ok(_) => {
+                        self.coordinator.reconcile_slots();
+                    }
+                    Err(AddressBookError::WsSlotLimitReached { .. }) => {
+                        let book = self.address_book.snapshot();
+                        self.modals.open_swap_picker(
+                            &mut ctx.ui,
+                            addr,
+                            &book.document,
+                            &self.engine,
+                            self.config.privacy_mode,
+                            &ctx.host.language,
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+            ViewAction::RequestDowngradeRest(addr) => {
+                let _ = self
+                    .address_book
+                    .set_stream_mode(addr, WalletStreamMode::RestPoll);
+                self.coordinator.reconcile_slots();
+            }
+            ViewAction::ConfirmSwapWsSlot { upgrade, downgrade } => {
+                let _ = self.address_book.swap_ws_slot(upgrade, downgrade);
+                self.modals.close_swap_picker(ctx.ui.window);
+                self.coordinator.reconcile_slots();
+            }
+            ViewAction::CloseSwapModal => {
+                self.modals.on_swap_dismissed();
+            }
+            ViewAction::RequestDeleteWallet(addr) => {
+                let label = self
+                    .address_book
+                    .load()
+                    .document
+                    .wallet(addr)
+                    .map_or_else(|| format_short_address(addr), |w| w.display_name());
+                self.modals.open_delete_confirm(
+                    &mut ctx.ui,
+                    PendingDeleteTarget::Wallet {
+                        address: addr,
+                        label,
+                    },
+                    &ctx.host.language,
+                );
+            }
+            ViewAction::RequestDeleteBundle(id) => {
+                let name = self
+                    .address_book
+                    .load()
+                    .document
+                    .bundle(&id)
+                    .map_or_else(|| SmolStr::new(id.as_str()), |b| b.name.clone());
+                self.modals.open_delete_confirm(
+                    &mut ctx.ui,
+                    PendingDeleteTarget::Bundle { id, name },
+                    &ctx.host.language,
+                );
+            }
+            ViewAction::ConfirmDelete(target) => {
+                self.modals.close_delete_confirm(ctx.ui.window);
+                match target {
+                    PendingDeleteTarget::Wallet { address, .. } => {
+                        let _ = self.address_book.remove_wallet(address);
+                    }
+                    PendingDeleteTarget::Bundle { id, .. } => {
+                        let _ = self.address_book.delete_bundle(&id);
+                    }
+                }
+            }
+            ViewAction::CancelDelete => {
+                self.modals.close_delete_confirm(ctx.ui.window);
+            }
+            ViewAction::AlertToggleMaster => {
+                self.config.alerts.enabled = !self.config.alerts.enabled;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertToggleToast => {
+                self.config.alerts.toast_enabled = !self.config.alerts.toast_enabled;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertToggleSound => {
+                self.config.alerts.sound_enabled = !self.config.alerts.sound_enabled;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertToggleLargeFill => {
+                self.config.alerts.large_fill = !self.config.alerts.large_fill;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertTogglePositionFlip => {
+                self.config.alerts.position_flip = !self.config.alerts.position_flip;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertToggleLiquidation => {
+                self.config.alerts.liquidation = !self.config.alerts.liquidation;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertToggleLiqDistance => {
+                self.config.alerts.liq_distance_warning = !self.config.alerts.liq_distance_warning;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertToggleTwap => {
+                self.config.alerts.twap_lifecycle = !self.config.alerts.twap_lifecycle;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertToggleLargeTransfer => {
+                self.config.alerts.large_transfer = !self.config.alerts.large_transfer;
+                self.sync_alerts_after_change(ctx);
+            }
+            ViewAction::AlertSetMinNotional(usd) => {
+                self.config.alerts.min_notional_usd = usd;
+                self.config.alerts.sanitize();
+                ctx.mark_config_dirty();
+            }
+            ViewAction::AlertSetLiqDistancePct(pct) => {
+                self.config.alerts.liq_distance_threshold_pct = pct;
+                self.config.alerts.sanitize();
+                ctx.mark_config_dirty();
+            }
+        }
+    }
+
+    fn apply_role_notice(&mut self, role: HyperliquidUserRole, tr: &i18n::translate::Translate) {
+        match role {
+            HyperliquidUserRole::Agent { .. } => {
+                self.modals.draft.notice = Some((
+                    AlertTone::Warning,
+                    tr.text("widget.hyperliquid_wallet.manage.role_check_agent_warning"),
+                ));
+            }
+            HyperliquidUserRole::Missing => {
+                self.modals.draft.notice = Some((
+                    AlertTone::Warning,
+                    tr.text("widget.hyperliquid_wallet.manage.role_check_missing_warning"),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_alerts_after_change(&mut self, ctx: &mut WidgetContext<'_>) {
+        ctx.mark_config_dirty();
+        self.shell
+            .sync_alerts_button(ctx.ui.window, self.config.alerts.enabled, &ctx.ui.theme);
+        self.modals
+            .sync_alerts_popover(ctx.ui.window, &ctx.ui.theme, &self.config.alerts);
+    }
+
+    fn apply_scope(&mut self, next_scope: ActiveScope, ctx: &mut WidgetContext<'_>) {
+        if self.config.scope == next_scope {
             return;
         }
-        if !self.ensure_service(ctx) {
-            return;
-        }
-        let wanted: Vec<EvmAddress> = self.config.wallets.iter().map(|w| w.address).collect();
-        let wanted_set: AHashSet<EvmAddress> = wanted.iter().copied().collect();
-
-        let existing_keys: Vec<EvmAddress> = self.wallet_generations.keys().copied().collect();
-        for addr in existing_keys {
-            if !wanted_set.contains(&addr) {
-                if let Some(svc) = self.service.as_mut() {
-                    svc.stop_wallet(addr);
-                }
-                self.wallet_generations.remove(&addr);
-                self.loaded_history.retain(|(a, _), _| *a != addr);
-            }
-        }
-
-        if wanted.is_empty() {
-            if let Some(svc) = self.service.as_mut() {
-                svc.stop_shared_fast_contexts();
-                svc.stop_detail_live();
-            }
-            return;
-        }
-
-        for addr in wanted {
-            let need_start = force_restart || !self.wallet_generations.contains_key(&addr);
-            if need_start {
-                let generation = self.next_generation(addr);
-                if let Some(svc) = self.service.as_mut() {
-                    svc.start_wallet_core(addr, generation);
-                }
-            }
-        }
-
-        match self.stage {
-            WorkspaceStage::Detail(addr) if wanted_set.contains(&addr) => {
-                let generation = self
-                    .wallet_generations
-                    .get(&addr)
-                    .copied()
-                    .unwrap_or_else(|| self.next_generation(addr));
-                let need_live = force_restart
-                    || self.service.as_mut().is_some_and(|s| {
-                        !s.is_stream_active(&crate::service::WalletStreamKey::DetailLive(addr))
-                    });
-                if need_live && let Some(svc) = self.service.as_mut() {
-                    svc.start_detail_live(addr, generation);
-                }
-                self.ensure_detail_history_for(addr);
-            }
-            _ => {
-                if let Some(svc) = self.service.as_mut() {
-                    svc.stop_detail_live();
-                }
-            }
-        }
+        self.config.scope = next_scope;
+        self.focus_seq = self.focus_seq.saturating_add(1);
+        ctx.mark_config_dirty();
+        self.dirty |= DirtyFlags::SIDEBAR_LIST
+            | DirtyFlags::TOOLBAR_STATE
+            | DirtyFlags::KPI_STRIP
+            | DirtyFlags::OVERVIEW_POOL
+            | DirtyFlags::TABLE_PROJECTION
+            | DirtyFlags::TABLE_LAYOUT
+            | DirtyFlags::TABLE_VIEWPORT
+            | DirtyFlags::CHART1_BASE
+            | DirtyFlags::CHART2_RISK
+            | DirtyFlags::CHART3_BASE
+            | DirtyFlags::CHART4_BASE
+            | DirtyFlags::FAULT_BANNERS
+            | DirtyFlags::WS_SUBSCRIPTIONS;
     }
 
-    fn ensure_detail_history_for(&mut self, addr: EvmAddress) {
-        let win = self.config.history_window;
-        let generation = self.wallet_generations.get(&addr).copied().unwrap_or(1);
-        let kinds = [
-            HistoryFetchKind::Fills,
-            HistoryFetchKind::Fundings,
-            HistoryFetchKind::Ledger,
-        ];
-        for kind in kinds {
-            if self.loaded_history.get(&(addr, kind)) == Some(&win) {
-                if let Some(svc) = self.service.as_mut() {
-                    svc.cancel_detail_history(addr, kind);
-                }
-            } else if let Some(svc) = self.service.as_mut() {
-                svc.request_detail_history(addr, kind, win, generation);
-            }
-        }
-    }
-
-    fn set_stage(&mut self, next: WorkspaceStage, _ctx: &mut WidgetContext<'_>) {
-        if self.stage == next {
-            return;
-        }
-        let prev = self.stage;
-        self.stage = next;
-        self.table_scroll_y = 0.0;
-
-        if matches!(prev, WorkspaceStage::Detail(_))
-            && !matches!(next, WorkspaceStage::Detail(_))
-            && let Some(svc) = self.service.as_mut()
-        {
-            svc.stop_detail_live();
-        }
-        if let WorkspaceStage::Detail(addr) = next {
-            self.time_bucket = None;
-            let generation = self.wallet_generations.get(&addr).copied().unwrap_or(1);
-            if let Some(svc) = self.service.as_mut() {
-                svc.start_detail_live(addr, generation);
-            }
-            self.ensure_detail_history_for(addr);
-        }
-
-        self.engine.dirty.insert(
-            WalletDirtyFlags::SIDEBAR
-                | WalletDirtyFlags::OVERVIEW
-                | WalletDirtyFlags::LIVE_FEED
-                | WalletDirtyFlags::DETAIL_KPI
-                | WalletDirtyFlags::DETAIL_ANALYTICS
-                | WalletDirtyFlags::DETAIL_TABLE
-                | WalletDirtyFlags::TOOLBAR,
+    fn open_or_sync_manage_modal(&mut self, ctx: &mut WidgetContext<'_>, now_ms: i64) {
+        let book = self.address_book.snapshot();
+        let slots = self.coordinator.slot_snapshot();
+        let coord = Arc::clone(&self.coordinator);
+        let stream_fn = |addr: EvmAddress| coord.effective_stream_status(addr);
+        self.modals.open_manage_modal(
+            &mut ctx.ui,
+            &book.document,
+            self.config.explorer,
+            &slots,
+            &stream_fn,
+            now_ms,
+            &ctx.host.language,
         );
     }
 
-    fn drain_service_events(&mut self, ctx: &mut WidgetContext<'_>) {
-        let events = match self.service.as_mut() {
-            Some(svc) => svc.drain_events(),
-            None => return,
-        };
-        if events.is_empty() {
-            return;
-        }
-
-        let now_ms = self.clock.now_ms();
-        let tr = ctx.host.language.translate();
-
-        for ev in events {
-            match ev {
-                WalletServiceEvent::PrecisionReady {
-                    precision,
-                    spot_pairs,
-                } => {
-                    self.engine.set_precision(precision);
-                    self.engine.apply_spot_pairs(&spot_pairs);
-                }
-                WalletServiceEvent::FastAssetContexts { contexts } => {
-                    let active_detail = match self.stage {
-                        WorkspaceStage::Detail(addr) => Some(addr),
-                        _ => None,
-                    };
-                    let active_table_price_sensitive =
-                        matches!(self.detail_tab, PrimaryDetailTab::Positions)
-                            && matches!(
-                                self.pos_sub,
-                                PositionsSubTab::Perps | PositionsSubTab::Spot
-                            );
-                    let _ = self.engine.apply_fast_contexts_scoped(
-                        &contexts,
-                        active_detail,
-                        active_table_price_sensitive,
-                    );
-                }
-                WalletServiceEvent::WalletCoreSnapshot {
-                    address,
-                    generation,
-                    perp,
-                    spot,
-                    vaults,
-                    portfolio,
-                    fills,
-                    ledger,
-                    synced_at_ms,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    let (added_fills, added_ledger) = {
-                        let Some(state) = self.engine.wallets.get_mut(&address) else {
-                            continue;
-                        };
-                        state.initial_loaded = true;
-                        state.degraded = false;
-                        state.error = None;
-                        state.last_sync_ms = Some(synced_at_ms);
-                        state.set_clearinghouse(perp);
-                        state.set_spot(spot);
-                        state.set_vaults(vaults);
-                        state.set_portfolio(portfolio);
-                        let af = state.ingest_fills(fills);
-                        let al = state.ingest_ledger(ledger);
-                        (af, al)
-                    };
-                    self.record_feed_and_alerts(
-                        address,
-                        true,
-                        &added_fills,
-                        &added_ledger,
-                        now_ms,
-                        tr,
-                        ctx,
-                    );
-                    self.mark_wallet_dirty(address);
-                }
-                WalletServiceEvent::ClearinghouseUpdate {
-                    address,
-                    generation,
-                    state: perp,
-                    ..
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.initial_loaded = true;
-                        st.degraded = false;
-                        st.error = None;
-                        st.last_sync_ms = Some(now_ms);
-                        st.set_clearinghouse(perp);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::SpotUpdate {
-                    address,
-                    generation,
-                    state: spot,
-                    ..
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.initial_loaded = true;
-                        st.degraded = false;
-                        st.error = None;
-                        st.last_sync_ms = Some(now_ms);
-                        st.set_spot(spot);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::UserFillsUpdate {
-                    address,
-                    generation,
-                    is_snapshot,
-                    is_backfill,
-                    fills,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    let added = if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.ingest_fills(fills)
-                    } else {
-                        continue;
-                    };
-                    self.record_feed_and_alerts(
-                        address,
-                        is_snapshot || is_backfill,
-                        &added,
-                        &[],
-                        now_ms,
-                        tr,
-                        ctx,
-                    );
-                    if self.config.overview_chart_mode == OverviewChartMode::ActivityTimeline {
-                        self.engine.dirty.insert(WalletDirtyFlags::OVERVIEW);
-                    }
-                    if self.stage == WorkspaceStage::Detail(address) {
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::DETAIL_ANALYTICS | WalletDirtyFlags::DETAIL_TABLE,
-                        );
-                    }
-                }
-                WalletServiceEvent::UserLedgerUpdate {
-                    address,
-                    generation,
-                    is_snapshot,
-                    is_backfill,
-                    events,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    let added = if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.ingest_ledger(events)
-                    } else {
-                        continue;
-                    };
-                    self.record_feed_and_alerts(
-                        address,
-                        is_snapshot || is_backfill,
-                        &[],
-                        &added,
-                        now_ms,
-                        tr,
-                        ctx,
-                    );
-                    self.mark_wallet_dirty(address);
-                }
-                WalletServiceEvent::PortfolioAndVaultsRefreshed {
-                    address,
-                    generation,
-                    portfolio,
-                    vaults,
-                    synced_at_ms,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.set_portfolio(portfolio);
-                        st.set_vaults(vaults);
-                        st.last_sync_ms = Some(synced_at_ms);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::WalletCoreStatus {
-                    address,
-                    generation,
-                    degraded,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.degraded = degraded;
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::WalletCoreFailed {
-                    address,
-                    generation,
-                    error,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.error = Some(error);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::DetailLiveSnapshot {
-                    address,
-                    generation,
-                    open_orders,
-                    historical_orders,
-                    fundings,
-                    twap_fills,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.replace_all_open_orders(open_orders);
-                        st.set_historical_orders(historical_orders);
-                        st.ingest_fundings(fundings);
-                        st.ingest_twap_fills(twap_fills);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::OpenOrdersUpdate {
-                    address,
-                    generation,
-                    dex,
-                    replace_all,
-                    orders,
-                    ..
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        if replace_all {
-                            st.replace_all_open_orders(orders);
-                        } else {
-                            st.replace_open_orders(dex, orders);
-                        }
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::UserFundingsUpdate {
-                    address,
-                    generation,
-                    events,
-                    ..
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.ingest_fundings(events);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::UserTwapFillsUpdate {
-                    address,
-                    generation,
-                    fills,
-                    ..
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.ingest_twap_fills(fills);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::DetailLiveFailed {
-                    address,
-                    generation,
-                    error,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.error = Some(error);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::DetailHistoryLoaded {
-                    address,
-                    kind,
-                    window,
-                    generation,
-                    data,
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation)
-                        || window != self.config.history_window
-                    {
-                        continue;
-                    }
-                    self.loaded_history.insert((address, kind), window);
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        match data {
-                            DetailHistoryData::Fills(fills) => {
-                                st.ingest_fills(fills);
-                            }
-                            DetailHistoryData::Fundings(events) => {
-                                st.ingest_fundings(events);
-                            }
-                            DetailHistoryData::Ledger(events) => {
-                                st.ingest_ledger(events);
-                            }
-                        }
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-                WalletServiceEvent::DetailHistoryFailed {
-                    address,
-                    generation,
-                    error,
-                    ..
-                } => {
-                    if self.wallet_generations.get(&address).copied() != Some(generation) {
-                        continue;
-                    }
-                    if let Some(st) = self.engine.wallets.get_mut(&address) {
-                        st.error = Some(error);
-                        self.mark_wallet_dirty(address);
-                    }
-                }
-            }
-        }
-    }
-
-    fn record_feed_and_alerts(
-        &mut self,
-        address: EvmAddress,
-        is_snapshot: bool,
-        fills: &[HyperliquidUserFill],
-        ledger: &[HyperliquidLedgerEvent],
-        now_ms: i64,
-        tr: &i18n::translate::Translate,
-        ctx: &WidgetContext<'_>,
-    ) {
-        let mut feed_changed = false;
-        for fill in fills {
-            if self.engine.live_feed.would_accept_timestamp(fill.timestamp) {
-                feed_changed |= self.engine.live_feed.push_fill(fill.clone());
-            }
-        }
-        for ev in ledger {
-            if is_live_feed_ledger_kind(ev.kind.as_str())
-                && self.engine.live_feed.would_accept_timestamp(ev.timestamp)
-            {
-                feed_changed |= self.engine.live_feed.push_ledger(ev.clone());
-            }
-        }
-        if feed_changed {
-            self.engine.dirty.insert(WalletDirtyFlags::LIVE_FEED);
-        }
-
-        if let Some(entry) = self.config.entry(address) {
-            let fill_refs: Vec<&HyperliquidUserFill> = fills.iter().collect();
-            let ledger_refs: Vec<&HyperliquidLedgerEvent> = ledger.iter().collect();
-            let out = self.engine.alerts.evaluate_batch(AlertBatchInput {
-                entry,
-                config: &self.config,
-                is_snapshot,
-                suppress_alerts: self.suppress_alerts,
-                new_fills: &fill_refs,
-                new_ledger: &ledger_refs,
-                precision: &self.engine.precision,
-                now_ms,
-                translate: tr,
-            });
-            if let Some(toast) = out.toast {
-                ctx.push_toast(toast);
-            }
-            if let Some(tone) = out.tone
-                && let Some(audio) = &self.audio
-            {
-                audio.play_cue(tone.cue_id().as_str());
-            }
-        }
-    }
-
-    fn mark_wallet_dirty(&mut self, address: EvmAddress) {
-        self.engine
-            .dirty
-            .insert(WalletDirtyFlags::SIDEBAR | WalletDirtyFlags::OVERVIEW);
-        if self.stage == WorkspaceStage::Detail(address) {
-            self.engine.dirty.insert(
-                WalletDirtyFlags::DETAIL_KPI
-                    | WalletDirtyFlags::DETAIL_ANALYTICS
-                    | WalletDirtyFlags::DETAIL_TABLE,
-            );
-        }
-    }
-
-    fn drain_and_apply_actions(&mut self, ctx: &mut WidgetContext<'_>) {
-        let drained: Vec<ViewAction> = self.actions.borrow_mut().drain(..).collect();
-        if drained.is_empty() {
-            return;
-        }
-        let now_ms = self.clock.now_ms();
-        let theme = ctx.ui.theme.clone();
-
-        for action in drained {
-            match action {
-                ViewAction::OpenOverview => self.set_stage(WorkspaceStage::Overview, ctx),
-                ViewAction::OpenLiveFeed => self.set_stage(WorkspaceStage::LiveFeed, ctx),
-                ViewAction::SelectWallet(addr) => {
-                    self.set_stage(WorkspaceStage::Detail(addr), ctx);
-                }
-                ViewAction::BackFromDetail => self.set_stage(WorkspaceStage::Overview, ctx),
-                ViewAction::SelectDetailTab(tab) => {
-                    if self.detail_tab != tab {
-                        self.detail_tab = tab;
-                        self.table_scroll_y = 0.0;
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::DETAIL_ANALYTICS
-                                | WalletDirtyFlags::DETAIL_TABLE
-                                | WalletDirtyFlags::TOOLBAR,
-                        );
-                    }
-                }
-                ViewAction::SelectPositionsSubTab(sub) => {
-                    if self.pos_sub != sub {
-                        self.pos_sub = sub;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::DETAIL_TABLE | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SelectOrdersSubTab(sub) => {
-                    if self.ord_sub != sub {
-                        self.ord_sub = sub;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::DETAIL_TABLE | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SelectLedgerSubTab(sub) => {
-                    if self.led_sub != sub {
-                        self.led_sub = sub;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::DETAIL_TABLE | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SetPortfolioRange(range) => {
-                    if self.config.portfolio_range != range {
-                        self.config.portfolio_range = range;
-                        ctx.mark_config_dirty();
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::OVERVIEW
-                                | WalletDirtyFlags::DETAIL_ANALYTICS
-                                | WalletDirtyFlags::TOOLBAR,
-                        );
-                    }
-                }
-                ViewAction::SetPortfolioScope(scope) => {
-                    if self.config.portfolio_scope != scope {
-                        self.config.portfolio_scope = scope;
-                        ctx.mark_config_dirty();
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::OVERVIEW
-                                | WalletDirtyFlags::DETAIL_ANALYTICS
-                                | WalletDirtyFlags::TOOLBAR,
-                        );
-                    }
-                }
-                ViewAction::SetWalletSortKey(key) => {
-                    if self.config.wallet_sort_key != key {
-                        self.config.wallet_sort_key = key;
-                        ctx.mark_config_dirty();
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::OVERVIEW | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::FlipWalletSortDir => {
-                    self.config.wallet_sort_dir = self.config.wallet_sort_dir.flipped();
-                    ctx.mark_config_dirty();
-                    self.engine
-                        .dirty
-                        .insert(WalletDirtyFlags::OVERVIEW | WalletDirtyFlags::TOOLBAR);
-                }
-                ViewAction::SetTagFilter(tag) => {
-                    if self.config.tag_filter != tag {
-                        self.config.tag_filter = tag;
-                        ctx.mark_config_dirty();
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::OVERVIEW | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SetOverviewChartMode(mode) => {
-                    if self.config.overview_chart_mode != mode {
-                        self.config.overview_chart_mode = mode;
-                        ctx.mark_config_dirty();
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::OVERVIEW | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::TogglePrivacy => {
-                    self.config.privacy_mode = !self.config.privacy_mode;
-                    ctx.mark_config_dirty();
-                    match self.stage {
-                        WorkspaceStage::Overview => {
-                            self.overview.sync_privacy_button(
-                                ctx.ui.window,
-                                &theme,
-                                &ctx.host.language,
-                                self.config.privacy_mode,
-                            );
-                            self.engine
-                                .dirty
-                                .insert(WalletDirtyFlags::SIDEBAR | WalletDirtyFlags::OVERVIEW);
-                        }
-                        WorkspaceStage::LiveFeed => {
-                            self.engine.dirty.insert(
-                                WalletDirtyFlags::SIDEBAR
-                                    | WalletDirtyFlags::LIVE_FEED
-                                    | WalletDirtyFlags::TOOLBAR,
-                            );
-                        }
-                        WorkspaceStage::Detail(_) => {
-                            self.engine.dirty.insert(
-                                WalletDirtyFlags::SIDEBAR
-                                    | WalletDirtyFlags::DETAIL_KPI
-                                    | WalletDirtyFlags::DETAIL_ANALYTICS
-                                    | WalletDirtyFlags::DETAIL_TABLE
-                                    | WalletDirtyFlags::TOOLBAR,
-                            );
-                        }
-                    }
-                }
-                ViewAction::SetExplorer(exp) => {
-                    if self.config.explorer != exp {
-                        self.config.explorer = exp;
-                        ctx.mark_config_dirty();
-                        self.engine.dirty.insert(WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::ToggleHideSpotDust(hide) => {
-                    if self.config.hide_spot_dust != hide {
-                        self.config.hide_spot_dust = hide;
-                        ctx.mark_config_dirty();
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::DETAIL_TABLE | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SetHistoryWindow(win) => {
-                    if self.config.history_window != win {
-                        self.config.history_window = win;
-                        ctx.mark_config_dirty();
-                        if let WorkspaceStage::Detail(addr) = self.stage {
-                            self.ensure_detail_history_for(addr);
-                        }
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::DETAIL_ANALYTICS
-                                | WalletDirtyFlags::DETAIL_TABLE
-                                | WalletDirtyFlags::TOOLBAR,
-                        );
-                    }
-                }
-                ViewAction::SetTimelineWindow(win) => {
-                    if self.config.timeline_window != win {
-                        self.config.timeline_window = win;
-                        ctx.mark_config_dirty();
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::OVERVIEW | WalletDirtyFlags::DETAIL_ANALYTICS,
-                        );
-                    }
-                }
-                ViewAction::SetTimelineMetric(metric) => {
-                    if self.config.timeline_metric != metric {
-                        self.config.timeline_metric = metric;
-                        ctx.mark_config_dirty();
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::OVERVIEW | WalletDirtyFlags::DETAIL_ANALYTICS,
-                        );
-                    }
-                }
-                ViewAction::SetEquityChartMode(mode) => {
-                    if self.eq_mode != mode {
-                        self.eq_mode = mode;
-                        self.engine.dirty.insert(WalletDirtyFlags::DETAIL_ANALYTICS);
-                    }
-                }
-                ViewAction::RefreshAll => {
-                    self.sync_streams_with_config(ctx, true);
-                }
-                ViewAction::RefreshWallet(addr) => {
-                    if self.config.entry(addr).is_some() {
-                        let generation = self.next_generation(addr);
-                        if let Some(svc) = self.service.as_mut() {
-                            svc.start_wallet_core(addr, generation);
-                            if self.stage == WorkspaceStage::Detail(addr) {
-                                svc.start_detail_live(addr, generation);
-                                self.loaded_history.retain(|(a, _), _| *a != addr);
-                                self.ensure_detail_history_for(addr);
-                            }
-                        }
-                    }
-                }
-                ViewAction::SetFeedWallet(target) => {
-                    if self.live_feed_filter.wallet != target {
-                        self.live_feed_filter.wallet = target;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::LIVE_FEED | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SetFeedTag(tag) => {
-                    if self.live_feed_filter.tag != tag {
-                        self.live_feed_filter.tag = tag;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::LIVE_FEED | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SetFeedCategory(cat) => {
-                    if self.live_feed_filter.category != cat {
-                        self.live_feed_filter.category = cat;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::LIVE_FEED | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SetFeedMinNotional(min_usd) => {
-                    if self.live_feed_filter.min_notional_usd != min_usd {
-                        self.live_feed_filter.min_notional_usd = min_usd;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::LIVE_FEED | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SetSearchCoin(coin) => {
-                    if self.search_coin != coin {
-                        self.search_coin = coin;
-                        self.table_scroll_y = 0.0;
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::LIVE_FEED
-                                | WalletDirtyFlags::DETAIL_TABLE
-                                | WalletDirtyFlags::TOOLBAR,
-                        );
-                    }
-                }
-                ViewAction::SetDexFilter(dex) => {
-                    if self.dex_filter != dex {
-                        self.dex_filter = dex;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::DETAIL_TABLE | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::ClearTimeBucketFilter => {
-                    if self.time_bucket.is_some() {
-                        self.time_bucket = None;
-                        self.table_scroll_y = 0.0;
-                        self.engine
-                            .dirty
-                            .insert(WalletDirtyFlags::DETAIL_TABLE | WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::ToggleTableSort(col) => {
-                    if self.sort_col == col {
-                        self.sort_dir = self.sort_dir.flipped();
-                    } else {
-                        self.sort_col = col;
-                        self.sort_dir = SortDirection::Desc;
-                    }
-                    self.table_scroll_y = 0.0;
-                    self.engine
-                        .dirty
-                        .insert(WalletDirtyFlags::LIVE_FEED | WalletDirtyFlags::DETAIL_TABLE);
-                }
-                ViewAction::ScrollTable(dy) => {
-                    let next = self.table_scroll_y + dy;
-                    self.apply_table_scroll(ctx, next);
-                }
-                ViewAction::SetTableScroll(next_y) => {
-                    self.apply_table_scroll(ctx, next_y);
-                }
-                ViewAction::TableRowClick(row_idx) => {
-                    if self.stage == WorkspaceStage::LiveFeed
-                        && let Some(&feed_idx) = self.live_feed_indices.get(row_idx)
-                        && let Some(entry) = self.engine.live_feed.get(feed_idx)
-                    {
-                        self.set_stage(WorkspaceStage::Detail(entry.wallet), ctx);
-                    }
-                }
-                ViewAction::TableRightClick {
-                    row_index,
-                    position,
-                } => {
-                    self.open_table_context_menu(ctx, row_index, position);
-                }
-                ViewAction::ScrollOverview(dy) => {
-                    let next_y = self.overview.scroll_y() + dy;
-                    if self.overview.scroll_only(ctx.ui.window, next_y) {
-                        self.engine.dirty.insert(WalletDirtyFlags::OVERVIEW);
-                    }
-                }
-                ViewAction::SetOverviewScroll(next_y) => {
-                    if self.overview.scroll_only(ctx.ui.window, next_y) {
-                        self.engine.dirty.insert(WalletDirtyFlags::OVERVIEW);
-                    }
-                }
-                ViewAction::ScrollAnalytics(dy) => {
-                    self.detail.analytics_mut().scroll_by(ctx.ui.window, dy);
-                }
-                ViewAction::SetAnalyticsScroll(next_y) => {
-                    self.detail
-                        .analytics_mut()
-                        .set_scroll(ctx.ui.window, next_y);
-                }
-                ViewAction::OverviewChartHover { slot, position } => {
-                    self.overview.handle_chart_hover(
-                        ctx.ui.window,
-                        &theme,
-                        &ctx.host.language,
-                        &self.config,
-                        &mut self.engine,
-                        self.last_time_zone,
-                        now_ms,
-                        slot,
-                        position,
-                    );
-                }
-                ViewAction::OverviewChartLeave(slot) => {
-                    self.overview
-                        .handle_chart_leave(ctx.ui.window, &theme, slot);
-                }
-                ViewAction::EquityChartHover(position) => {
-                    if let WorkspaceStage::Detail(addr) = self.stage
-                        && let Some(w) = self.engine.wallets.get_mut(&addr)
-                    {
-                        self.detail.analytics_mut().handle_equity_hover(
-                            ctx.ui.window,
-                            &theme,
-                            w,
-                            self.eq_mode,
-                            self.config.portfolio_range,
-                            self.config.portfolio_scope,
-                            self.config.privacy_mode,
-                            self.last_time_zone,
-                            &ctx.host.language,
-                            position,
-                        );
-                    }
-                }
-                ViewAction::EquityChartLeave | ViewAction::DrawdownChartLeave => {
-                    self.detail
-                        .analytics_mut()
-                        .clear_linked_equity_hover(ctx.ui.window, &theme);
-                }
-                ViewAction::DrawdownChartHover(position) => {
-                    if let WorkspaceStage::Detail(addr) = self.stage
-                        && let Some(w) = self.engine.wallets.get_mut(&addr)
-                    {
-                        self.detail.analytics_mut().handle_drawdown_hover(
-                            ctx.ui.window,
-                            &theme,
-                            w,
-                            self.eq_mode,
-                            self.config.portfolio_range,
-                            self.config.portfolio_scope,
-                            self.config.privacy_mode,
-                            self.last_time_zone,
-                            &ctx.host.language,
-                            position,
-                        );
-                    }
-                }
-                ViewAction::DailyChartHover(position) => {
-                    if let WorkspaceStage::Detail(addr) = self.stage
-                        && let Some(w) = self.engine.wallets.get_mut(&addr)
-                    {
-                        self.detail.analytics_mut().handle_daily_hover(
-                            ctx.ui.window,
-                            &theme,
-                            w,
-                            self.config.history_window,
-                            now_ms,
-                            self.config.privacy_mode,
-                            self.last_time_zone,
-                            &ctx.host.language,
-                            position,
-                        );
-                    }
-                }
-                ViewAction::DailyChartLeave => {
-                    self.detail
-                        .analytics_mut()
-                        .clear_daily_hover(ctx.ui.window, &theme);
-                }
-                ViewAction::CoinChartHover(position) => {
-                    if let WorkspaceStage::Detail(addr) = self.stage
-                        && let Some(w) = self.engine.wallets.get_mut(&addr)
-                    {
-                        self.detail.analytics_mut().handle_coin_hover(
-                            ctx.ui.window,
-                            &theme,
-                            w,
-                            self.config.history_window,
-                            now_ms,
-                            self.config.privacy_mode,
-                            &ctx.host.language,
-                            position,
-                        );
-                    }
-                }
-                ViewAction::CoinChartLeave => {
-                    self.detail
-                        .analytics_mut()
-                        .clear_coin_hover(ctx.ui.window, &theme);
-                }
-                ViewAction::TimelineChartHover(position) => {
-                    if let WorkspaceStage::Detail(addr) = self.stage
-                        && let Some(w) = self.engine.wallets.get_mut(&addr)
-                    {
-                        let tl = w.execution_timeline(self.config.timeline_window, now_ms, 24);
-                        self.detail.analytics_mut().handle_timeline_hover(
-                            ctx.ui.window,
-                            &theme,
-                            tl,
-                            self.config.timeline_metric,
-                            self.config.privacy_mode,
-                            self.last_time_zone,
-                            &ctx.host.language,
-                            position,
-                        );
-                    }
-                }
-                ViewAction::TimelineChartLeave => {
-                    self.detail
-                        .analytics_mut()
-                        .clear_timeline_hover(ctx.ui.window, &theme);
-                }
-                ViewAction::TimelineChartClick(position) => {
-                    if let Some((start_ms, end_ms)) = self
-                        .detail
-                        .analytics()
-                        .hit_test_timeline_bucket(ctx.ui.window, position)
-                    {
-                        self.time_bucket = Some((start_ms, end_ms));
-                        self.detail_tab = PrimaryDetailTab::Fills;
-                        self.table_scroll_y = 0.0;
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::DETAIL_TABLE
-                                | WalletDirtyFlags::DETAIL_ANALYTICS
-                                | WalletDirtyFlags::TOOLBAR,
-                        );
-                    }
-                }
-                ViewAction::TreemapHover(hovered) => {
-                    self.detail.analytics_mut().handle_treemap_hover(
-                        ctx.ui.window,
-                        &theme,
-                        &ctx.host.language,
-                        hovered,
-                    );
-                }
-                ViewAction::CopyText(txt) => {
-                    ctx.host.set_clipboard(txt.as_str());
-                    ctx.push_toast(ToastItem::new(
-                        ToastTone::Success,
-                        ctx.text("widget.hyperliquid_wallet.copied_address"),
-                    ));
-                }
-                ViewAction::OpenUrl(url) => {
-                    ctx.host.open_url(url.as_str());
-                }
-                ViewAction::FilterByCoin(coin) => {
-                    self.search_coin = coin;
-                    self.table_scroll_y = 0.0;
-                    self.engine.dirty.insert(
-                        WalletDirtyFlags::LIVE_FEED
-                            | WalletDirtyFlags::DETAIL_TABLE
-                            | WalletDirtyFlags::TOOLBAR,
-                    );
-                }
-                ViewAction::ClearCoinFilter => {
-                    if !self.search_coin.is_empty() {
-                        self.search_coin = SmolStr::new_static("");
-                        self.table_scroll_y = 0.0;
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::LIVE_FEED
-                                | WalletDirtyFlags::DETAIL_TABLE
-                                | WalletDirtyFlags::TOOLBAR,
-                        );
-                    }
-                }
-                ViewAction::OpenManageWallets => {
-                    if let Some(mut old) = self.manage_dialog.take() {
-                        old.close(&mut ctx.ui);
-                    }
-                    let draft = WalletDraft::new_for_config(&self.config);
-                    self.manage_dialog = Some(ManageWalletsDialog::new(draft));
-                    self.modal_dirty = true;
-                }
-                ViewAction::EditWallet(addr) => {
-                    if let Some(entry) = self.config.entry(addr) {
-                        if let Some(mut old) = self.manage_dialog.take() {
-                            old.close(&mut ctx.ui);
-                        }
-                        let draft = WalletDraft::from_entry(entry);
-                        self.manage_dialog = Some(ManageWalletsDialog::new(draft));
-                        self.modal_dirty = true;
-                    }
-                }
-                ViewAction::CloseManageWallets => {
-                    if let Some(mut dlg) = self.manage_dialog.take() {
-                        dlg.close(&mut ctx.ui);
-                    }
-                    self.modal_dirty = false;
-                }
-                ViewAction::ToggleAlertsPopover(anchor) => {
-                    if self.alerts_popover.is_open(ctx.ui.window) {
-                        self.alerts_popover.close(ctx.ui.window);
-                        self.alerts_anchor = None;
-                    } else {
-                        self.alerts_anchor = Some(anchor);
-                        self.alerts_popover.open(
-                            &mut ctx.ui,
-                            anchor,
-                            self.config.alerts,
-                            &self.actions,
-                            &ctx.host.dispatcher,
-                            &ctx.host.language,
-                        );
-                    }
-                }
-                ViewAction::CloseAlertsPopover => {
-                    self.alerts_popover.close(ctx.ui.window);
-                    self.alerts_anchor = None;
-                }
-                ViewAction::UpdateAlertConfig(alerts) => {
-                    if self.config.alerts != alerts {
-                        self.config.alerts = alerts;
-                        ctx.mark_config_dirty();
-                        self.engine.dirty.insert(WalletDirtyFlags::TOOLBAR);
-                    }
-                }
-                ViewAction::SubmitAddWallet {
-                    address,
-                    alias,
-                    note,
-                    tags_csv,
-                    color_index,
-                    alerts_enabled,
-                } => match self.config.validate_add_address(address.as_str()) {
-                    Ok(addr) => {
-                        let mut entry = WalletEntry::new(addr);
-                        entry.alias = sanitize_alias(alias.as_str());
-                        entry.note = sanitize_note(note.as_str());
-                        entry.tags = parse_tags_csv(tags_csv.as_str());
-                        entry.color_index = color_index;
-                        entry.alerts_enabled = alerts_enabled;
-                        entry.sanitize();
-                        self.config.wallets.push(entry);
-                        self.config_tags_rev = self.config_tags_rev.wrapping_add(1);
-                        self.engine.sync_config(&self.config);
-                        self.sync_streams_with_config(ctx, false);
-                        ctx.mark_config_dirty();
-                        self.status_dirty = true;
-                        if let Some(dlg) = self.manage_dialog.as_mut() {
-                            dlg.set_draft(WalletDraft::new_for_config(&self.config));
-                            dlg.set_notice(None);
-                        }
-                        self.modal_dirty = true;
-                    }
-                    Err(err) => {
-                        let msg = err.localize(&ctx.host.language);
-                        if let Some(dlg) = self.manage_dialog.as_mut() {
-                            dlg.set_notice(Some(msg));
-                        }
-                        self.modal_dirty = true;
-                    }
-                },
-                ViewAction::SubmitUpdateWallet {
-                    address,
-                    alias,
-                    note,
-                    tags_csv,
-                    color_index,
-                    alerts_enabled,
-                } => {
-                    if let Some(entry) = self.config.entry_mut(address) {
-                        entry.alias = sanitize_alias(alias.as_str());
-                        entry.note = sanitize_note(note.as_str());
-                        entry.tags = parse_tags_csv(tags_csv.as_str());
-                        entry.color_index = color_index;
-                        entry.alerts_enabled = alerts_enabled;
-                        entry.sanitize();
-                        self.config_tags_rev = self.config_tags_rev.wrapping_add(1);
-                        ctx.mark_config_dirty();
-                        self.engine.dirty.insert(
-                            WalletDirtyFlags::SIDEBAR
-                                | WalletDirtyFlags::OVERVIEW
-                                | WalletDirtyFlags::DETAIL_KPI
-                                | WalletDirtyFlags::LIVE_FEED
-                                | WalletDirtyFlags::TOOLBAR,
-                        );
-                        if let Some(dlg) = self.manage_dialog.as_mut() {
-                            dlg.set_draft(WalletDraft::new_for_config(&self.config));
-                            dlg.set_notice(None);
-                        }
-                        self.modal_dirty = true;
-                    }
-                }
-                ViewAction::MoveWallet { address, delta } => {
-                    if let Some(idx) = self
-                        .config
-                        .wallets
-                        .iter()
-                        .position(|w| w.address == address)
-                    {
-                        let target = if delta < 0 {
-                            idx.saturating_sub((-delta) as usize)
-                        } else {
-                            (idx + delta as usize).min(self.config.wallets.len().saturating_sub(1))
-                        };
-                        if target != idx {
-                            let item = self.config.wallets.remove(idx);
-                            self.config.wallets.insert(target, item);
-                            ctx.mark_config_dirty();
-                            self.engine.dirty.insert(
-                                WalletDirtyFlags::SIDEBAR
-                                    | WalletDirtyFlags::OVERVIEW
-                                    | WalletDirtyFlags::TOOLBAR,
-                            );
-                            if let Some(dlg) = self.manage_dialog.as_mut() {
-                                dlg.mark_body_dirty();
-                            }
-                            self.modal_dirty = true;
-                        }
-                    }
-                }
-                ViewAction::DeleteWallet(address) => {
-                    let prev_len = self.config.wallets.len();
-                    self.config.wallets.retain(|w| w.address != address);
-                    if self.config.wallets.len() != prev_len {
-                        self.config_tags_rev = self.config_tags_rev.wrapping_add(1);
-                        self.engine.sync_config(&self.config);
-                        self.sync_streams_with_config(ctx, false);
-                        if self.stage == WorkspaceStage::Detail(address) {
-                            self.set_stage(WorkspaceStage::Overview, ctx);
-                        }
-                        ctx.mark_config_dirty();
-                        self.status_dirty = true;
-                        if let Some(dlg) = self.manage_dialog.as_mut() {
-                            let next_draft = WalletDraft {
-                                color_index: next_color_index(&self.config.wallets),
-                                ..WalletDraft::new_for_config(&self.config)
-                            };
-                            dlg.set_draft(next_draft);
-                        }
-                        self.modal_dirty = true;
-                    }
-                }
-                ViewAction::ScrollDialogWallets(dy) => {
-                    let count = self.config.wallets.len();
-                    if let Some(dlg) = self.manage_dialog.as_mut() {
-                        dlg.scroll_list(dy, count);
-                        self.modal_dirty = true;
-                    }
-                }
-                ViewAction::SetDialogWalletsScroll(next_y) => {
-                    let count = self.config.wallets.len();
-                    if let Some(dlg) = self.manage_dialog.as_mut() {
-                        dlg.set_scroll_y(next_y, count);
-                        self.modal_dirty = true;
-                    }
-                }
-            }
-        }
-    }
-
-    fn apply_table_scroll(&mut self, ctx: &mut WidgetContext<'_>, next_y: f32) {
-        let (vp_h, total_rows) = match self.stage {
-            WorkspaceStage::LiveFeed => (
-                self.live_feed_view
-                    .table_mut()
-                    .measured_viewport_height(ctx.ui.window),
-                self.live_feed_indices.len(),
-            ),
-            WorkspaceStage::Detail(_) => (
-                self.detail
-                    .table_mut()
-                    .measured_viewport_height(ctx.ui.window),
-                self.table_cache.indices().len(),
-            ),
-            WorkspaceStage::Overview => return,
-        };
-        let max_scroll = (total_rows as f32 * TABLE_ROW_HEIGHT_PX - vp_h).max(0.0);
-        let clamped = clamp_f32(next_y, 0.0, max_scroll);
-        if (self.table_scroll_y - clamped).abs() > 0.05 {
-            self.table_scroll_y = clamped;
-            match self.stage {
-                WorkspaceStage::LiveFeed => {
-                    if self.engine.dirty.is_empty() {
-                        let theme = ctx.ui.theme.clone();
-                        let sync = TableSyncContext {
-                            theme: &theme,
-                            lang: &ctx.host.language,
-                            time_zone: self.last_time_zone,
-                            now_ms: self.clock.now_ms(),
-                            precision: &self.engine.precision,
-                            privacy_mode: self.config.privacy_mode,
-                            explorer: self.config.explorer,
-                            kind: TableKind::LiveFeed,
-                            mode: self.layout_mode,
-                            sort_col: self.sort_col,
-                            sort_dir: self.sort_dir,
-                            scroll_y: clamped,
-                        };
-                        self.live_feed_view.table_mut().sync_live_feed_scroll_only(
-                            ctx.ui.window,
-                            &sync,
-                            self.engine.live_feed.entries(),
-                            &self.config,
-                            &self.live_feed_indices,
-                        );
-                    } else {
-                        self.engine.dirty.insert(WalletDirtyFlags::LIVE_FEED);
-                    }
-                }
-                WorkspaceStage::Detail(addr) => {
-                    if self.engine.dirty.is_empty()
-                        && let Some(wallet) = self.engine.wallets.get_mut(&addr)
-                    {
-                        let theme = ctx.ui.theme.clone();
-                        let kind = detail_table_kind(
-                            self.detail_tab,
-                            self.pos_sub,
-                            self.ord_sub,
-                            self.led_sub,
-                        );
-                        let sync = TableSyncContext {
-                            theme: &theme,
-                            lang: &ctx.host.language,
-                            time_zone: self.last_time_zone,
-                            now_ms: self.clock.now_ms(),
-                            precision: &self.engine.precision,
-                            privacy_mode: self.config.privacy_mode,
-                            explorer: self.config.explorer,
-                            kind,
-                            mode: self.layout_mode,
-                            sort_col: self.sort_col,
-                            sort_dir: self.sort_dir,
-                            scroll_y: clamped,
-                        };
-                        self.detail.table_mut().sync_wallet_scroll_only(
-                            ctx.ui.window,
-                            &sync,
-                            wallet,
-                            &self.engine.price_book,
-                            self.table_cache.indices(),
-                        );
-                    } else {
-                        self.engine.dirty.insert(WalletDirtyFlags::DETAIL_TABLE);
-                    }
-                }
-                WorkspaceStage::Overview => {}
-            }
-        }
-    }
-
-    fn open_table_context_menu(
-        &mut self,
+    fn open_wallet_context_menu(
+        &self,
         ctx: &mut WidgetContext<'_>,
-        row_index: usize,
-        position: ui::math::LogicalPoint,
+        address: EvmAddress,
+        pos: LogicalPoint,
     ) {
-        let has_coin_filter = !self.search_coin.trim().is_empty();
-        let explorer = self.config.explorer;
-        match self.stage {
-            WorkspaceStage::LiveFeed => {
-                let Some(&idx) = self.live_feed_indices.get(row_index) else {
-                    return;
-                };
-                let Some(entry) = self.engine.live_feed.get(idx) else {
-                    return;
-                };
-                let row_data = TableRowContextData {
-                    coin: Some(entry.coin.clone()),
-                    address: Some(entry.wallet),
-                    tx_hash: entry.tx_hash,
-                };
-                self.live_feed_view.table_mut().open_row_context_menu(
-                    &mut ctx.ui,
-                    position,
-                    &row_data,
-                    has_coin_filter,
-                    explorer,
-                    Rc::clone(&self.actions),
-                    ctx.host.dispatcher.clone(),
-                    &ctx.host.language,
-                );
+        let tr = ctx.host.language.translate();
+        let book = self.address_book.load();
+        let Some(entry) = book.document.wallet(address) else {
+            return;
+        };
+        let is_ws = entry.stream_mode == WalletStreamMode::RealtimeWs;
+        let is_pinned = entry.pinned;
+        let has_subs = self
+            .engine
+            .state(address)
+            .is_some_and(|s| !s.sub_accounts.is_empty());
+        let explorer_name = tr.text(self.config.explorer.label_key());
+
+        let mut items = vec![
+            MenuEntry::Item(
+                MenuItem::new(
+                    if is_ws { "downgrade" } else { "upgrade" },
+                    if is_ws {
+                        tr.text("widget.hyperliquid_wallet.context.downgrade_rest")
+                    } else {
+                        tr.text("widget.hyperliquid_wallet.context.upgrade_ws")
+                    },
+                )
+                .icon(if is_ws {
+                    IconName::WifiSlash
+                } else {
+                    IconName::PlugsConnected
+                }),
+            ),
+            MenuEntry::Item(
+                MenuItem::new(
+                    "pin",
+                    if is_pinned {
+                        tr.text("widget.hyperliquid_wallet.context.unpin_wallet")
+                    } else {
+                        tr.text("widget.hyperliquid_wallet.context.pin_wallet")
+                    },
+                )
+                .icon(if is_pinned {
+                    IconName::Pin
+                } else {
+                    IconName::PinFill
+                }),
+            ),
+        ];
+        if has_subs {
+            items.push(MenuEntry::Item(
+                MenuItem::new(
+                    "merge",
+                    tr.text("widget.hyperliquid_wallet.context.merge_subaccounts"),
+                )
+                .icon(IconName::Layers),
+            ));
+        }
+        items.push(MenuEntry::Divider);
+        items.push(MenuEntry::Item(
+            MenuItem::new(
+                "copy",
+                tr.text("widget.hyperliquid_wallet.context.copy_address"),
+            )
+            .icon(IconName::Copy),
+        ));
+        items.push(MenuEntry::Item(
+            MenuItem::new(
+                "explorer",
+                tr.format(
+                    "widget.hyperliquid_wallet.context.open_explorer",
+                    &[("explorer", &explorer_name)],
+                ),
+            )
+            .icon(IconName::ExternalLink),
+        ));
+        items.push(MenuEntry::Item(
+            MenuItem::new(
+                "retry",
+                tr.text("widget.hyperliquid_wallet.context.retry_wallet"),
+            )
+            .icon(IconName::Refresh),
+        ));
+        items.push(MenuEntry::Divider);
+        items.push(MenuEntry::Item(
+            MenuItem::new(
+                "edit",
+                tr.text("widget.hyperliquid_wallet.context.edit_wallet"),
+            )
+            .icon(IconName::PencilSimpleLine),
+        ));
+        items.push(MenuEntry::Item(
+            MenuItem::new(
+                "delete",
+                tr.text("widget.hyperliquid_wallet.context.delete_wallet"),
+            )
+            .icon(IconName::Trash)
+            .danger(true),
+        ));
+
+        let actions = Rc::clone(&self.actions);
+        let dispatcher = ctx.host.dispatcher.clone();
+        ContextMenu::new(items).open_at(&mut ctx.ui, pos, move |id| {
+            let act = match id.as_str() {
+                "upgrade" => ViewAction::RequestUpgradeWs(address),
+                "downgrade" => ViewAction::RequestDowngradeRest(address),
+                "pin" => ViewAction::TogglePinWallet(address),
+                "merge" => ViewAction::ToggleMergeSubAccounts(address),
+                "copy" => ViewAction::ContextCopyAddress(address),
+                "explorer" => ViewAction::ContextOpenAddressExplorer(address),
+                "retry" => ViewAction::RetryWallet(address),
+                "edit" => ViewAction::OpenManageModalEditWallet(address),
+                "delete" => ViewAction::RequestDeleteWallet(address),
+                _ => return,
+            };
+            push_action(&actions, &dispatcher, act);
+        });
+    }
+
+    fn open_bundle_context_menu(
+        &self,
+        ctx: &mut WidgetContext<'_>,
+        bundle_id: BundleId,
+        pos: LogicalPoint,
+    ) {
+        let tr = ctx.host.language.translate();
+        let is_pinned = self
+            .address_book
+            .load()
+            .document
+            .bundle(&bundle_id)
+            .is_some_and(|b| b.pinned);
+        let items = vec![
+            MenuEntry::Item(
+                MenuItem::new(
+                    "pin",
+                    if is_pinned {
+                        tr.text("widget.hyperliquid_wallet.sidebar.unpin")
+                    } else {
+                        tr.text("widget.hyperliquid_wallet.sidebar.pin")
+                    },
+                )
+                .icon(if is_pinned {
+                    IconName::Pin
+                } else {
+                    IconName::PinFill
+                }),
+            ),
+            MenuEntry::Item(
+                MenuItem::new(
+                    "edit",
+                    tr.text("widget.hyperliquid_wallet.manage.bundle_edit"),
+                )
+                .icon(IconName::PencilSimpleLine),
+            ),
+            MenuEntry::Item(
+                MenuItem::new("delete", tr.text("widget.hyperliquid_wallet.manage.delete"))
+                    .icon(IconName::Trash)
+                    .danger(true),
+            ),
+        ];
+        let actions = Rc::clone(&self.actions);
+        let dispatcher = ctx.host.dispatcher.clone();
+        ContextMenu::new(items).open_at(&mut ctx.ui, pos, move |id| {
+            let act = match id.as_str() {
+                "pin" => ViewAction::TogglePinBundle(bundle_id.clone()),
+                "edit" => ViewAction::OpenManageModalEditBundle(bundle_id.clone()),
+                "delete" => ViewAction::RequestDeleteBundle(bundle_id.clone()),
+                _ => return,
+            };
+            push_action(&actions, &dispatcher, act);
+        });
+    }
+
+    fn open_table_row_context_menu(
+        &self,
+        ctx: &mut WidgetContext<'_>,
+        key: crate::model::RowKey,
+        pos: LogicalPoint,
+    ) {
+        let Some(row) = self.table.find_row(key).cloned() else {
+            return;
+        };
+        let tr = ctx.host.language.translate();
+        let explorer_name = tr.text(self.config.explorer.label_key());
+        let mut items = Vec::new();
+        if let (Some(_), Some(coin)) = (&row.listing, &row.coin) {
+            items.push(MenuEntry::Item(
+                MenuItem::new(
+                    "publish",
+                    tr.format(
+                        "widget.hyperliquid_wallet.context.publish_instrument",
+                        &[("coin", &coin.as_str())],
+                    ),
+                )
+                .icon(IconName::Link),
+            ));
+        }
+        if let Some(coin) = &row.coin {
+            items.push(MenuEntry::Item(
+                MenuItem::new(
+                    "filter_coin",
+                    tr.format(
+                        "widget.hyperliquid_wallet.context.filter_coin",
+                        &[("coin", &coin.as_str())],
+                    ),
+                )
+                .icon(IconName::Filter),
+            ));
+            if !self.warm.per_tab_search[self.config.active_tab.index()].is_empty() {
+                items.push(MenuEntry::Item(
+                    MenuItem::new(
+                        "clear_filter",
+                        tr.text("widget.hyperliquid_wallet.context.clear_coin_filter"),
+                    )
+                    .icon(IconName::FilterOff),
+                ));
             }
-            WorkspaceStage::Detail(addr) => {
-                let Some(&rec_idx) = self.table_cache.indices().get(row_index) else {
-                    return;
-                };
-                let Some(wallet) = self.engine.wallets.get(&addr) else {
-                    return;
-                };
-                let kind =
-                    detail_table_kind(self.detail_tab, self.pos_sub, self.ord_sub, self.led_sub);
-                let row_data = build_wallet_row_context(addr, kind, wallet, rec_idx);
-                self.detail.table_mut().open_row_context_menu(
-                    &mut ctx.ui,
-                    position,
-                    &row_data,
-                    has_coin_filter,
-                    explorer,
-                    Rc::clone(&self.actions),
-                    ctx.host.dispatcher.clone(),
-                    &ctx.host.language,
-                );
+            items.push(MenuEntry::Item(
+                MenuItem::new(
+                    "copy_coin",
+                    tr.format(
+                        "widget.hyperliquid_wallet.context.copy_coin",
+                        &[("coin", &coin.as_str())],
+                    ),
+                )
+                .icon(IconName::Copy),
+            ));
+        }
+        items.push(MenuEntry::Divider);
+        items.push(MenuEntry::Item(
+            MenuItem::new(
+                "copy_addr",
+                tr.text("widget.hyperliquid_wallet.context.copy_address"),
+            )
+            .icon(IconName::Copy),
+        ));
+        items.push(MenuEntry::Item(
+            MenuItem::new(
+                "open_addr",
+                tr.format(
+                    "widget.hyperliquid_wallet.context.open_explorer",
+                    &[("explorer", &explorer_name)],
+                ),
+            )
+            .icon(IconName::ExternalLink),
+        ));
+        if row.tx_hash.is_some() {
+            items.push(MenuEntry::Item(
+                MenuItem::new(
+                    "copy_tx",
+                    tr.text("widget.hyperliquid_wallet.context.copy_tx"),
+                )
+                .icon(IconName::Copy),
+            ));
+            items.push(MenuEntry::Item(
+                MenuItem::new(
+                    "open_tx",
+                    tr.format(
+                        "widget.hyperliquid_wallet.context.open_tx_explorer",
+                        &[("explorer", &explorer_name)],
+                    ),
+                )
+                .icon(IconName::ExternalLink),
+            ));
+        }
+
+        let actions = Rc::clone(&self.actions);
+        let dispatcher = ctx.host.dispatcher.clone();
+        ContextMenu::new(items).open_at(&mut ctx.ui, pos, move |id| {
+            let act = match id.as_str() {
+                "publish" => match row.listing.clone() {
+                    Some(lk) => ViewAction::ContextPublishInstrument(lk),
+                    None => return,
+                },
+                "filter_coin" => match row.coin.clone() {
+                    Some(c) => ViewAction::ContextFilterCoin(c),
+                    None => return,
+                },
+                "clear_filter" => ViewAction::ContextClearCoinFilter,
+                "copy_coin" => match row.coin.clone() {
+                    Some(c) => ViewAction::ContextCopyCoin(c),
+                    None => return,
+                },
+                "copy_addr" => ViewAction::ContextCopyAddress(row.wallet),
+                "open_addr" => ViewAction::ContextOpenAddressExplorer(row.wallet),
+                "copy_tx" => match row.tx_hash {
+                    Some(h) => ViewAction::ContextCopyTx(h),
+                    None => return,
+                },
+                "open_tx" => match row.tx_hash {
+                    Some(h) => ViewAction::ContextOpenTxExplorer(h),
+                    None => return,
+                },
+                _ => return,
+            };
+            push_action(&actions, &dispatcher, act);
+        });
+    }
+
+    fn sync_pending_wallet_history(&mut self) {
+        if !self.pending_hist_sync {
+            return;
+        }
+        self.pending_hist_sync = false;
+        let mut updates: Vec<(EvmAddress, u64)> = Vec::new();
+        self.coordinator.read_state(|s| {
+            for (&addr, &hrev) in &s.wallet_hist_revs {
+                if self.last_wallet_hist_revs.get(&addr).copied() != Some(hrev)
+                    && let Some(st) = s.wallets.get(&addr)
+                {
+                    self.engine.update_wallet_history_from(st);
+                    updates.push((addr, hrev));
+                }
             }
-            WorkspaceStage::Overview => {}
+        });
+        for (addr, hrev) in updates {
+            self.last_wallet_hist_revs.insert(addr, hrev);
         }
     }
 
-    fn flush(&mut self, ctx: &mut WidgetContext<'_>) {
-        if let Some(dlg) = self.manage_dialog.as_mut()
-            && dlg.is_externally_dismissed(&ctx.ui)
-        {
-            dlg.close(&mut ctx.ui);
-            self.manage_dialog = None;
-            self.modal_dirty = false;
+    fn flush_dirty(&mut self, ctx: &mut WidgetContext<'_>) {
+        if self.dirty.is_empty() {
+            return;
         }
-        if self.modal_dirty {
-            self.modal_dirty = false;
-            if let Some(dlg) = self.manage_dialog.as_mut() {
-                dlg.sync_ui(
-                    &mut ctx.ui,
-                    &self.config,
-                    &self.actions,
-                    &ctx.host.dispatcher,
-                    &ctx.host.language,
-                );
+        let mut dirty = self.dirty;
+        self.dirty = DirtyFlags::empty();
+
+        if dirty == DirtyFlags::LIVE_FEED_APPEND {
+            let new_events = std::mem::take(&mut self.pending_live_feed_events);
+            if self.live_feed_incremental_valid
+                && !new_events.is_empty()
+                && self.config.active_tab == DomainTab::Activity
+                && self.config.activity_subtab == ActivitySubTab::LiveFeed
+            {
+                let book_snap = self.address_book.snapshot();
+                let book = &book_snap.document;
+                if !book.wallets.is_empty() {
+                    let new_rows = build_live_feed_rows_from_events(
+                        &new_events,
+                        LiveFeedProjectionCtx {
+                            scope: &self.config.scope,
+                            book,
+                            engine: &self.engine,
+                            feed_category: self.warm.feed_category_filter,
+                            privacy: self.config.privacy_mode,
+                            tz: self.last_tz,
+                            tr: ctx.host.language.translate(),
+                        },
+                        &mut self.scratch,
+                    );
+                    if !new_rows.is_empty() {
+                        let sort =
+                            self.config
+                                .sort_prefs
+                                .get(TableKind::Fills)
+                                .unwrap_or(SortSpec {
+                                    column: default_sort_column(TableKind::Fills),
+                                    direction: SortDirection::Desc,
+                                });
+                        let q = self.warm.per_tab_search[DomainTab::Activity.index()].clone();
+                        self.table.prepend_live_feed_rows(
+                            new_rows,
+                            ACTIVITY_RING_CAP,
+                            sort,
+                            q.as_str(),
+                            &mut self.scratch,
+                        );
+                        let now_s = ctx.ui.window.clock_s();
+                        self.table.sync_viewport_and_rows(
+                            &mut ctx.ui,
+                            self.engine.flash_mut(),
+                            self.viewport.width_tier,
+                            "widget.hyperliquid_wallet.empty.no_activity",
+                            now_s,
+                            &ctx.host.language,
+                        );
+                    }
+                }
+                return;
             }
+            dirty = DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
         }
 
-        if self.status_dirty {
-            self.status_dirty = false;
-            let state = if !self.is_venue_ready(ctx) {
-                let v_state = ctx.host.venue_state(VenueId::Hyperliquid);
-                let needs_creds = ctx.host.needs_credentials(VenueId::Hyperliquid);
-                WidgetStatusState::Waiting(venue_waiting_notice(
-                    VenueId::Hyperliquid,
-                    &v_state,
-                    needs_creds,
-                    &ctx.host.language,
-                    None,
-                ))
-            } else {
-                WidgetStatusState::Ready
-            };
-            let has_content = !matches!(state, WidgetStatusState::Waiting(..));
-            ctx.set_status(state, has_content);
-        }
-
-        if self.engine.dirty.is_empty() {
+        if dirty == DirtyFlags::PRIVACY_ONLY {
+            let book_snap = self.address_book.snapshot();
+            let book = &book_snap.document;
+            if book.wallets.is_empty() {
+                return;
+            }
+            let agg = self
+                .engine
+                .compute_scope_aggregate(&self.config.scope, book);
+            self.shell.sync_sidebar_privacy(
+                ctx.ui.window,
+                self.viewport.sidebar_visible,
+                self.config.privacy_mode,
+            );
+            self.shell.sync_kpi_privacy(
+                ctx.ui.window,
+                agg,
+                self.config.privacy_mode,
+                &ctx.host.language,
+            );
+            match self.config.active_tab {
+                DomainTab::Overview => {
+                    self.overview.sync_privacy(
+                        ctx.ui.window,
+                        self.config.scope.is_single_wallet(),
+                        self.config.overview_view_mode,
+                        self.config.privacy_mode,
+                        &self.overview_rows_cache,
+                        &self.single_top_positions_cache,
+                    );
+                }
+                DomainTab::Analytics => {
+                    let an_in = AnalyticsSyncInput {
+                        is_single_wallet: self.config.scope.is_single_wallet(),
+                        series_mode: self.config.analytics_series,
+                        show_drawdown: self.config.analytics_show_drawdown,
+                        width_tier: self.viewport.width_tier,
+                        privacy: self.config.privacy_mode,
+                        output: &self.analytics_cache,
+                        exposure: &self.exposure_cache,
+                        wallet_rows: &self.overview_rows_cache,
+                        tz: self.last_tz,
+                        lang: &ctx.host.language,
+                    };
+                    self.analytics.sync_all(&mut ctx.ui, &an_in);
+                }
+                DomainTab::Positions | DomainTab::Orders | DomainTab::Activity => {
+                    let now_ms = self.clock.now_ms();
+                    let now_s = ctx.ui.window.clock_s();
+                    let kind = active_table_kind(
+                        self.config.active_tab,
+                        self.config.positions_subtab,
+                        self.config.orders_subtab,
+                        self.config.activity_subtab,
+                    )
+                    .unwrap_or(TableKind::Perps);
+                    let (rows, staking, empty_key) = build_table_rows(
+                        self.config.active_tab,
+                        self.config.positions_subtab,
+                        self.config.orders_subtab,
+                        self.config.activity_subtab,
+                        &self.config.scope,
+                        book,
+                        &self.engine,
+                        &self.activity_cache,
+                        self.warm.dex_filter.as_deref(),
+                        self.config.dust_filter,
+                        self.warm.feed_category_filter,
+                        self.config.privacy_mode,
+                        now_ms,
+                        self.last_tz,
+                        ctx.host.language.translate(),
+                        &mut self.scratch,
+                    );
+                    self.table
+                        .sync_staking_summary(ctx.ui.window, &ctx.ui.theme, &staking);
+                    let sort = self.config.sort_prefs.get(kind).unwrap_or(SortSpec {
+                        column: default_sort_column(kind),
+                        direction: SortDirection::Desc,
+                    });
+                    let q = self.warm.per_tab_search[self.config.active_tab.index()].clone();
+                    self.table.update_values_preserving_order(
+                        rows,
+                        sort,
+                        q.as_str(),
+                        false,
+                        &mut self.scratch,
+                    );
+                    self.table.sync_viewport_and_rows(
+                        &mut ctx.ui,
+                        self.engine.flash_mut(),
+                        self.viewport.width_tier,
+                        empty_key,
+                        now_s,
+                        &ctx.host.language,
+                    );
+                    self.live_feed_incremental_valid = self.config.active_tab
+                        == DomainTab::Activity
+                        && self.config.activity_subtab == ActivitySubTab::LiveFeed;
+                }
+            }
             return;
         }
 
-        let dirty = self.engine.dirty;
-        self.engine.dirty = WalletDirtyFlags::empty();
-        let theme = ctx.ui.theme.clone();
-
-        let narrow = matches!(self.layout_mode, LayoutMode::CompactNarrow);
-        self.sidebar.set_visible(ctx.ui.window, !narrow);
-        if self.last_narrow != Some(narrow) {
-            self.last_narrow = Some(narrow);
-            let _ = ctx.ui.window.set_layout_style(
-                self.sidebar_divider,
-                if narrow {
-                    ls().display_none()
-                } else {
-                    ls().width(px(1.0)).height_percent(1.0).flex_shrink(0.0)
-                },
-            );
-        }
-
-        let is_ov = matches!(self.stage, WorkspaceStage::Overview);
-        let is_lf = matches!(self.stage, WorkspaceStage::LiveFeed);
-        let detail_addr = match self.stage {
-            WorkspaceStage::Detail(a) if self.config.entry(a).is_some() => Some(a),
-            _ => None,
-        };
-        if matches!(self.stage, WorkspaceStage::Detail(_)) && detail_addr.is_none() {
-            self.stage = WorkspaceStage::Overview;
-        }
-        let is_det = detail_addr.is_some();
-        self.overview.set_visible(ctx.ui.window, &theme, is_ov);
-        self.live_feed_view.set_visible(ctx.ui.window, is_lf);
-        self.detail.set_visible(ctx.ui.window, &theme, is_det);
-
-        let now_ms = self.clock.now_ms();
-
-        let sync_sidebar = !narrow && dirty.intersects(WalletDirtyFlags::SIDEBAR);
-        let sync_ov =
-            is_ov && dirty.intersects(WalletDirtyFlags::OVERVIEW | WalletDirtyFlags::TOOLBAR);
-        let ordered =
-            (sync_sidebar || sync_ov).then(|| self.engine.sorted_filtered_wallets(&self.config));
-
-        if sync_sidebar && let Some(ordered) = ordered.as_deref() {
-            self.sidebar.sync(
-                ctx.ui.window,
-                &theme,
-                &ctx.host.language,
-                &self.config,
-                &mut self.engine,
-                ordered,
-                self.stage,
-            );
-        }
-
-        if sync_ov && let Some(ordered) = ordered.as_deref() {
-            let sync_tb = dirty.intersects(WalletDirtyFlags::TOOLBAR);
-            self.overview.sync(
-                &mut ctx.ui,
-                OverviewSyncParams {
-                    lang: &ctx.host.language,
-                    config: &self.config,
-                    ordered_wallets: ordered,
-                    mode: self.layout_mode,
-                    time_zone: self.last_time_zone,
-                    now_ms,
-                    sync_toolbar: sync_tb,
-                },
-                &mut self.engine,
-                &self.actions,
-                &ctx.host.dispatcher,
-            );
-        }
-
-        if is_lf && dirty.intersects(WalletDirtyFlags::LIVE_FEED | WalletDirtyFlags::TOOLBAR) {
-            let proj_sig = (
-                self.engine.live_feed.rev(),
-                self.live_feed_filter.clone(),
-                self.search_coin.clone(),
-                self.sort_col,
-                self.sort_dir,
-                self.config_tags_rev,
-            );
-            if dirty.intersects(WalletDirtyFlags::LIVE_FEED)
-                || self.last_live_feed_proj_sig.as_ref() != Some(&proj_sig)
-            {
-                self.last_live_feed_proj_sig = Some(proj_sig);
-                self.engine.live_feed.project_indices(
-                    &self.live_feed_filter,
-                    &self.config,
-                    &mut self.live_feed_indices,
-                );
-                let needle = self.search_coin.trim();
-                if !needle.is_empty() {
-                    let entries = &self.engine.live_feed;
-                    self.live_feed_indices.retain(|&idx| {
-                        entries
-                            .get(idx)
-                            .is_some_and(|e| crate::engine::contains_ci(e.coin.as_str(), needle))
-                    });
+        if dirty.contains(DirtyFlags::PRIVACY_ONLY) {
+            dirty.remove(DirtyFlags::PRIVACY_ONLY);
+            dirty |= DirtyFlags::SIDEBAR_VALUES | DirtyFlags::KPI_STRIP;
+            match self.config.active_tab {
+                DomainTab::Overview => dirty |= DirtyFlags::OVERVIEW_POOL,
+                DomainTab::Positions | DomainTab::Orders | DomainTab::Activity => {
+                    dirty |= DirtyFlags::TABLE_VALUES;
                 }
-                if !matches!(
-                    self.sort_col,
-                    TableSortColumn::Default | TableSortColumn::Time
-                ) || self.sort_dir == SortDirection::Asc
-                {
-                    let entries = &self.engine.live_feed;
-                    let dir = self.sort_dir;
-                    let col = self.sort_col;
-                    self.live_feed_indices.sort_unstable_by(|&ia, &ib| {
-                        let ea = entries.get(ia);
-                        let eb = entries.get(ib);
-                        match (ea, eb, col) {
-                            (Some(a), Some(b), TableSortColumn::Coin) => match dir {
-                                SortDirection::Asc => a.coin.cmp(&b.coin),
-                                SortDirection::Desc => b.coin.cmp(&a.coin),
-                            },
-                            (Some(a), Some(b), TableSortColumn::Value) => match dir {
-                                SortDirection::Asc => a.notional_usd.cmp(&b.notional_usd),
-                                SortDirection::Desc => b.notional_usd.cmp(&a.notional_usd),
-                            },
-                            (Some(a), Some(b), _) => match dir {
-                                SortDirection::Asc => a.timestamp.cmp(&b.timestamp),
-                                SortDirection::Desc => b.timestamp.cmp(&a.timestamp),
-                            },
-                            _ => ia.cmp(&ib),
-                        }
-                        .then_with(|| ia.cmp(&ib))
-                    });
+                DomainTab::Analytics => {
+                    dirty |= DirtyFlags::CHART1_BASE
+                        | DirtyFlags::CHART2_RISK
+                        | DirtyFlags::CHART3_BASE
+                        | DirtyFlags::CHART4_BASE;
                 }
             }
-            let max_s = (self.live_feed_indices.len() as f32 * TABLE_ROW_HEIGHT_PX
-                - self
-                    .live_feed_view
-                    .table_mut()
-                    .measured_viewport_height(ctx.ui.window))
-            .max(0.0);
-            self.table_scroll_y = clamp_f32(self.table_scroll_y, 0.0, max_s);
-
-            self.live_feed_view.sync(
-                &mut ctx.ui,
-                LiveFeedSyncParams {
-                    config: &self.config,
-                    filter: &self.live_feed_filter,
-                    search_coin: self.search_coin.as_str(),
-                    entries: self.engine.live_feed.entries(),
-                    indices: &self.live_feed_indices,
-                    sort_col: self.sort_col,
-                    sort_dir: self.sort_dir,
-                    scroll_y: self.table_scroll_y,
-                    mode: self.layout_mode,
-                    lang: &ctx.host.language,
-                    time_zone: self.last_time_zone,
-                    now_ms,
-                    precision: &self.engine.precision,
-                    explorer: self.config.explorer,
-                },
-            );
+        }
+        if dirty.contains(DirtyFlags::LIVE_FEED_APPEND) {
+            dirty.remove(DirtyFlags::LIVE_FEED_APPEND);
+            self.pending_live_feed_events.clear();
+            dirty |= DirtyFlags::TABLE_PROJECTION | DirtyFlags::TABLE_VIEWPORT;
         }
 
-        if let Some(addr) = detail_addr
-            && dirty.intersects(
-                WalletDirtyFlags::DETAIL_KPI
-                    | WalletDirtyFlags::DETAIL_ANALYTICS
-                    | WalletDirtyFlags::DETAIL_TABLE
-                    | WalletDirtyFlags::TOOLBAR,
-            )
-            && self.engine.wallets.contains_key(&addr)
+        if dirty.contains(DirtyFlags::WS_SUBSCRIPTIONS)
+            && let Some(lease) = &self.pane_lease
         {
-            let kind = detail_table_kind(self.detail_tab, self.pos_sub, self.ord_sub, self.led_sub);
-            let query = TableQuery {
-                kind,
-                sort_col: self.sort_col,
-                sort_dir: self.sort_dir,
-                search_coin: self.search_coin.clone(),
-                dex_filter: self.dex_filter.clone(),
-                hide_spot_dust: self.config.hide_spot_dust,
-                time_bucket_filter: self.time_bucket,
-            };
-            let oracle = &self.engine.price_book;
-            let Some(wallet) = self.engine.wallets.get_mut(&addr) else {
-                return;
-            };
-            let show_dex = matches!(self.detail_tab, PrimaryDetailTab::Positions)
-                && matches!(self.pos_sub, PositionsSubTab::Perps);
-            let available_dexes = if show_dex {
-                wallet.available_dexes()
+            lease.update(self.current_pane_interest(ctx.is_visible()));
+        }
+
+        let now_ms = self.clock.now_ms();
+        let now_s = ctx.ui.window.clock_s();
+        let book_snap = self.address_book.snapshot();
+        let book = &book_snap.document;
+        let need_slot_snap = dirty.intersects(
+            DirtyFlags::SHELL_CHROME
+                | DirtyFlags::TOOLBAR_STATE
+                | DirtyFlags::SIDEBAR_LIST
+                | DirtyFlags::SIDEBAR_VALUES
+                | DirtyFlags::KPI_STRIP
+                | DirtyFlags::MODAL_SYNC,
+        );
+        let slot_snap = if need_slot_snap {
+            self.coordinator.slot_snapshot()
+        } else {
+            WsSlotAllocationSnapshot::default()
+        };
+        let coord = Arc::clone(&self.coordinator);
+        let stream_fn = |addr: EvmAddress| coord.effective_stream_status(addr);
+
+        let dex_options = if dirty.intersects(DirtyFlags::SHELL_CHROME | DirtyFlags::TOOLBAR_STATE)
+        {
+            self.engine.collect_scope_dexes(&self.config.scope, book)
+        } else {
+            Vec::new()
+        };
+        let agg = if dirty.intersects(
+            DirtyFlags::SHELL_CHROME
+                | DirtyFlags::TOOLBAR_STATE
+                | DirtyFlags::SIDEBAR_LIST
+                | DirtyFlags::SIDEBAR_VALUES
+                | DirtyFlags::KPI_STRIP,
+        ) {
+            self.engine
+                .compute_scope_aggregate(&self.config.scope, book)
+        } else {
+            Default::default()
+        };
+        let focused_addr = self.config.scope.focused_wallet();
+        let focused_wallet_state = focused_addr.and_then(|a| self.engine.state(a));
+        let focused_stream = if dirty.intersects(DirtyFlags::KPI_STRIP | DirtyFlags::FAULT_BANNERS)
+        {
+            focused_addr.map(stream_fn)
+        } else {
+            None
+        };
+        let venue_loaded = self.coordinator.is_venue_loaded();
+
+        let (failed_wallet_count, focused_first_fault) =
+            if dirty.contains(DirtyFlags::FAULT_BANNERS) {
+                let mut count = 0usize;
+                for w in &book.wallets {
+                    if self
+                        .engine
+                        .state(w.address)
+                        .is_some_and(|s| s.faults.has_failures())
+                    {
+                        count += 1;
+                    }
+                }
+                let first_fault = focused_wallet_state.and_then(|st| {
+                    st.faults
+                        .failed_endpoints()
+                        .into_iter()
+                        .next()
+                        .map(|(k, err)| (SmolStr::new_static(k.display_name()), err))
+                });
+                (count, first_fault)
             } else {
-                Vec::new()
-            };
-            let indices: &[usize] = if matches!(self.detail_tab, PrimaryDetailTab::Analytics) {
-                &[]
-            } else {
-                let projected = self.table_cache.project_wallet(wallet, oracle, &query);
-                let max_s = (projected.len() as f32 * TABLE_ROW_HEIGHT_PX
-                    - self
-                        .detail
-                        .table_mut()
-                        .measured_viewport_height(ctx.ui.window))
-                .max(0.0);
-                self.table_scroll_y = clamp_f32(self.table_scroll_y, 0.0, max_s);
-                projected
+                (0, None)
             };
 
-            self.detail.sync(
+        let shell_input = ShellSyncInput {
+            config: &self.config,
+            book,
+            engine: &self.engine,
+            agg,
+            focused_wallet_state,
+            focused_stream: focused_stream.as_ref(),
+            stream_lookup: &stream_fn,
+            slot_snapshot: &slot_snap,
+            viewport: self.viewport,
+            sidebar_search: self.warm.sidebar_search.as_str(),
+            tag_filter: self.warm.tag_filter.as_deref(),
+            dex_filter: self.warm.dex_filter.as_deref(),
+            dex_options: &dex_options,
+            coin_search: self.warm.per_tab_search[self.config.active_tab.index()].as_str(),
+            feed_category: self.warm.feed_category_filter,
+            expanded_subs: &self.warm.expanded_subaccounts,
+            venue_loaded,
+            failed_wallet_count,
+            focused_first_fault,
+            now_ms,
+            lang: &ctx.host.language,
+        };
+
+        if dirty.contains(DirtyFlags::SHELL_CHROME) {
+            self.shell.sync_shell_visibility(&mut ctx.ui, &shell_input);
+        } else if dirty.contains(DirtyFlags::TOOLBAR_STATE) {
+            self.shell.sync_toolbar_state(&mut ctx.ui, &shell_input);
+        }
+
+        if dirty.contains(DirtyFlags::SIDEBAR_LIST) {
+            self.shell.sync_sidebar_list(&mut ctx.ui, &shell_input);
+        } else if dirty.contains(DirtyFlags::SIDEBAR_VALUES) {
+            self.shell
+                .sync_sidebar_values(ctx.ui.window, &ctx.ui.theme, &shell_input);
+        }
+
+        if dirty.contains(DirtyFlags::KPI_STRIP) {
+            self.shell
+                .sync_kpi_strip(ctx.ui.window, &ctx.ui.theme, &shell_input);
+        }
+
+        if dirty.contains(DirtyFlags::FAULT_BANNERS) {
+            self.shell
+                .sync_fault_banners(ctx.ui.window, &ctx.ui.theme, &shell_input);
+        }
+
+        if !book.wallets.is_empty() {
+            match self.config.active_tab {
+                DomainTab::Overview if dirty.contains(DirtyFlags::OVERVIEW_POOL) => {
+                    self.overview_rows_cache = self.engine.collect_overview_rows(
+                        &self.config.scope,
+                        book,
+                        self.warm.tag_filter.as_deref(),
+                    );
+                    match self.overview_sort_mode {
+                        1 => self.overview_rows_cache.sort_by(|a, b| {
+                            b.metrics.total_equity.total_cmp(&a.metrics.total_equity)
+                        }),
+                        2 => self
+                            .overview_rows_cache
+                            .sort_by(|a, b| b.metrics.total_upnl.total_cmp(&a.metrics.total_upnl)),
+                        3 => self.overview_rows_cache.sort_by(|a, b| {
+                            b.metrics
+                                .margin_usage_pct
+                                .total_cmp(&a.metrics.margin_usage_pct)
+                        }),
+                        _ => {}
+                    }
+                    let single_equity = if self.config.scope.is_single_wallet() {
+                        self.recompute_analytics_cache(book, now_ms);
+                        self.analytics_cache.equity_series.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let single_positions = if self.config.scope.is_single_wallet() {
+                        let mut p = self
+                            .engine
+                            .collect_perp_rows(&self.config.scope, book, None);
+                        p.sort_by(|a, b| b.notional_usd.total_cmp(&a.notional_usd));
+                        p
+                    } else {
+                        Vec::new()
+                    };
+                    self.single_top_positions_cache = single_positions;
+                    let ov_in = OverviewSyncInput {
+                        is_single_wallet: self.config.scope.is_single_wallet(),
+                        view_mode: self.config.overview_view_mode,
+                        width_tier: self.viewport.width_tier,
+                        privacy: self.config.privacy_mode,
+                        rows: &self.overview_rows_cache,
+                        stream_lookup: &stream_fn,
+                        single_equity_series: single_equity,
+                        single_top_positions: &self.single_top_positions_cache,
+                        sort_col: self.overview_sort_mode,
+                        sort_dir: SortDirection::Desc,
+                        now_ms,
+                        now_s,
+                        tz: self.last_tz,
+                        lang: &ctx.host.language,
+                    };
+                    self.overview
+                        .sync(&mut ctx.ui, self.engine.flash_mut(), &ov_in);
+                }
+                DomainTab::Positions | DomainTab::Orders | DomainTab::Activity => {
+                    let full_proj = dirty.contains(DirtyFlags::TABLE_PROJECTION);
+                    let values_only = !full_proj && dirty.contains(DirtyFlags::TABLE_VALUES);
+                    let need_layout = dirty.contains(DirtyFlags::TABLE_LAYOUT);
+                    let need_vp =
+                        dirty.contains(DirtyFlags::TABLE_VIEWPORT) || full_proj || values_only;
+                    let allow_resort = std::mem::take(&mut self.table_values_may_resort);
+
+                    if full_proj || values_only || need_layout || need_vp {
+                        let kind = active_table_kind(
+                            self.config.active_tab,
+                            self.config.positions_subtab,
+                            self.config.orders_subtab,
+                            self.config.activity_subtab,
+                        )
+                        .unwrap_or(TableKind::Perps);
+                        let mut empty_key = "widget.hyperliquid_wallet.empty.no_positions";
+                        if full_proj || values_only {
+                            let needs_hist = matches!(
+                                (
+                                    self.config.active_tab,
+                                    self.config.orders_subtab,
+                                    self.config.activity_subtab,
+                                ),
+                                (DomainTab::Orders, OrdersSubTab::HistoricalOrders, _)
+                                    | (
+                                        DomainTab::Activity,
+                                        _,
+                                        ActivitySubTab::Fills
+                                            | ActivitySubTab::Funding
+                                            | ActivitySubTab::Ledger,
+                                    )
+                            );
+                            if needs_hist {
+                                self.sync_pending_wallet_history();
+                            }
+                            let (rows, staking, ekey) = build_table_rows(
+                                self.config.active_tab,
+                                self.config.positions_subtab,
+                                self.config.orders_subtab,
+                                self.config.activity_subtab,
+                                &self.config.scope,
+                                book,
+                                &self.engine,
+                                &self.activity_cache,
+                                self.warm.dex_filter.as_deref(),
+                                self.config.dust_filter,
+                                self.warm.feed_category_filter,
+                                self.config.privacy_mode,
+                                now_ms,
+                                self.last_tz,
+                                ctx.host.language.translate(),
+                                &mut self.scratch,
+                            );
+                            empty_key = ekey;
+                            self.table
+                                .sync_staking_summary(ctx.ui.window, &ctx.ui.theme, &staking);
+                            let sort = self.config.sort_prefs.get(kind).unwrap_or(SortSpec {
+                                column: default_sort_column(kind),
+                                direction: SortDirection::Desc,
+                            });
+                            let q =
+                                self.warm.per_tab_search[self.config.active_tab.index()].clone();
+                            if full_proj {
+                                bump_counter(|c| c.full_projections += 1);
+                                let cols = table_columns(
+                                    self.config.active_tab,
+                                    self.config.positions_subtab,
+                                    self.config.orders_subtab,
+                                    self.config.activity_subtab,
+                                    !self.config.scope.is_single_wallet(),
+                                );
+                                self.table.set_data_and_project(
+                                    kind,
+                                    cols,
+                                    rows,
+                                    sort,
+                                    q.as_str(),
+                                    &mut self.scratch,
+                                );
+                                self.live_feed_incremental_valid = self.config.active_tab
+                                    == DomainTab::Activity
+                                    && self.config.activity_subtab == ActivitySubTab::LiveFeed;
+                            } else {
+                                self.table.update_values_preserving_order(
+                                    rows,
+                                    sort,
+                                    q.as_str(),
+                                    allow_resort,
+                                    &mut self.scratch,
+                                );
+                            }
+                        }
+                        if need_layout || full_proj {
+                            self.table.sync_layout_and_header(
+                                ctx.ui.window,
+                                &ctx.ui.theme,
+                                self.viewport.width_tier,
+                                &ctx.host.language,
+                            );
+                        }
+                        if need_vp || need_layout {
+                            self.table.sync_viewport_and_rows(
+                                &mut ctx.ui,
+                                self.engine.flash_mut(),
+                                self.viewport.width_tier,
+                                empty_key,
+                                now_s,
+                                &ctx.host.language,
+                            );
+                        }
+                    }
+                }
+                DomainTab::Analytics
+                    if dirty.intersects(
+                        DirtyFlags::CHART1_BASE
+                            | DirtyFlags::CHART2_RISK
+                            | DirtyFlags::CHART3_BASE
+                            | DirtyFlags::CHART4_BASE,
+                    ) =>
+                {
+                    self.recompute_analytics_cache(book, now_ms);
+                    self.overview_rows_cache = self.engine.collect_overview_rows(
+                        &self.config.scope,
+                        book,
+                        self.warm.tag_filter.as_deref(),
+                    );
+                    let an_in = AnalyticsSyncInput {
+                        is_single_wallet: self.config.scope.is_single_wallet(),
+                        series_mode: self.config.analytics_series,
+                        show_drawdown: self.config.analytics_show_drawdown,
+                        width_tier: self.viewport.width_tier,
+                        privacy: self.config.privacy_mode,
+                        output: &self.analytics_cache,
+                        exposure: &self.exposure_cache,
+                        wallet_rows: &self.overview_rows_cache,
+                        tz: self.last_tz,
+                        lang: &ctx.host.language,
+                    };
+                    self.analytics.sync_all(&mut ctx.ui, &an_in);
+                }
+                _ => {}
+            }
+        }
+
+        if dirty.contains(DirtyFlags::MODAL_SYNC) && self.modals.is_manage_open() {
+            self.modals.sync_manage_modal(
                 &mut ctx.ui,
-                DetailSyncParams {
-                    config: &self.config,
-                    wallet_addr: addr,
-                    wallet,
-                    oracle,
-                    tab: self.detail_tab,
-                    pos_sub: self.pos_sub,
-                    ord_sub: self.ord_sub,
-                    led_sub: self.led_sub,
-                    eq_mode: self.eq_mode,
-                    query: &query,
-                    table_indices: indices,
-                    sort_col: self.sort_col,
-                    sort_dir: self.sort_dir,
-                    table_scroll_y: self.table_scroll_y,
-                    available_dexes: &available_dexes,
-                    mode: self.layout_mode,
-                    lang: &ctx.host.language,
-                    time_zone: self.last_time_zone,
-                    now_ms,
-                    precision: &self.engine.precision,
-                    explorer: self.config.explorer,
-                },
-                &self.actions,
-                &ctx.host.dispatcher,
+                book,
+                self.config.explorer,
+                &slot_snap,
+                &stream_fn,
+                now_ms,
+                &ctx.host.language,
             );
         }
+    }
+
+    fn recompute_analytics_cache(
+        &mut self,
+        book: &crate::address_book::AddressBookDocument,
+        now_ms: i64,
+    ) {
+        self.sync_pending_wallet_history();
+        let addrs = self
+            .engine
+            .resolve_scope_addresses(&self.config.scope, book);
+        let mut all_fills = Vec::new();
+        let mut all_funding = Vec::new();
+        let mut all_ledger = Vec::new();
+        let mut states_ref = Vec::with_capacity(addrs.len());
+        let mut any_fills_trunc = false;
+        let mut any_orders_trunc = false;
+        let mut single_portfolio = None;
+
+        for &addr in &addrs {
+            if let Some(st) = self.engine.state(addr) {
+                all_fills.extend(st.fills.iter().cloned());
+                all_funding.extend(st.funding.iter().cloned());
+                all_ledger.extend(st.ledger.iter().cloned());
+                any_fills_trunc |= st.fills_truncated;
+                any_orders_trunc |= st.orders_truncated;
+                if addrs.len() == 1 {
+                    single_portfolio = st.portfolio.as_ref();
+                }
+                states_ref.push(st);
+            }
+        }
+        let price_fn = |k: &str| self.engine.mark_price(k);
+        self.analytics_cache = compute_portfolio_analytics(
+            &all_fills,
+            &all_funding,
+            &all_ledger,
+            single_portfolio,
+            self.config.analytics_range,
+            self.config.analytics_scope,
+            now_ms,
+            &price_fn,
+            any_fills_trunc,
+            any_orders_trunc,
+        );
+        self.exposure_cache = compute_exposure_risk(states_ref, &price_fn);
+    }
+}
+
+const fn default_sort_column(kind: TableKind) -> u8 {
+    match kind {
+        TableKind::Perps => 2,
+        TableKind::Spot => 5,
+        TableKind::VaultsAndStaking | TableKind::BorrowLend => 1,
+        TableKind::OpenOrders => 2,
+        TableKind::Twap => 3,
+        TableKind::HistoricalOrders
+        | TableKind::Fills
+        | TableKind::Funding
+        | TableKind::Ledger
+        | TableKind::Overview => 0,
     }
 }
 
 impl Widget for HyperliquidWalletWidget {
     type Config = HyperliquidWalletConfig;
-    type Warm = WalletWarm;
+    type Warm = HyperliquidWalletWarm;
 
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
-        WidgetId::new_static("kytrix.hyperliquid_wallet"),
+        WIDGET_ID,
         "widget.names.hyperliquid_wallet",
         WidgetCategory::Wallets,
-        IconName::Wallet,
-        HyperliquidWalletConfig::SCHEMA_VERSION,
+        IconName::BrandHyperliquid,
+        HYPERLIQUID_WALLET_SCHEMA_VERSION,
     )
     .with_description("widget.descriptions.hyperliquid_wallet")
+    .with_instrument_role(InstrumentRole::PublishOnly(
+        InstrumentCapabilitySpec::new(CapabilityId::Tickers).with_venue(VenueId::Hyperliquid),
+    ))
     .with_min_size(360.0, 280.0)
     .with_sound_cues(HYPERLIQUID_WALLET_SOUND_CUES);
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
-        mount_trailing_header(&mut ctx.ui, init.header_slot);
+        let mut config = init.config;
+        config.sanitize();
+        let warm = init.warm.unwrap_or_default();
+
+        let address_book = ctx
+            .host
+            .services
+            .get_or_insert_with(|| Arc::new(HyperliquidAddressBookStore::in_memory_empty()));
+        let sources = CoordinatorSources {
+            wallet_source: ctx.host.service::<dyn HyperliquidWalletSource>(),
+            market_source: ctx.host.service::<dyn MarketDataSource>(),
+            catalog: ctx.host.service::<dyn CatalogReader>(),
+            venue_directory: ctx.host.service::<dyn VenueDirectory>(),
+        };
         let clock: Arc<dyn WalletClock> = ctx
             .host
             .service::<dyn WalletClock>()
             .unwrap_or_else(|| Arc::new(SystemWalletClock));
-        let audio = ctx.host.audio();
-
-        let mut config = init.config;
-        if config.sanitize() {
-            ctx.mark_config_dirty();
+        let book_for_coord = Arc::clone(&address_book);
+        let clock_for_coord = Arc::clone(&clock);
+        let coordinator = ctx.host.services.get_or_insert_with(|| {
+            HyperliquidWalletCoordinator::new(
+                CoordinatorConfig::default(),
+                ctx.host.runtime.clone(),
+                book_for_coord,
+                sources,
+                Some(clock_for_coord),
+            )
+        });
+        if ctx.host.venue_states.is_loaded(VenueId::Hyperliquid) {
+            coordinator.set_venue_loaded(true);
         }
 
-        let actions: Rc<RefCell<Vec<ViewAction>>> = Rc::new(RefCell::new(Vec::with_capacity(8)));
-        let dispatcher = ctx.host.dispatcher.clone();
-        let theme = ctx.ui.theme.clone();
-        let p = theme.palette;
-
-        let body_w = ctx
-            .ui
-            .window
-            .node_geometry(init.body_slot)
-            .map_or(1280.0, |g| g.world_rect.size.width.value().max(360.0));
-        let layout_mode = LayoutMode::from_width(body_w);
-
-        let shell_row = ctx.ui.mount_box(
-            init.body_slot,
-            row_w(0.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            ui::style::VisualStyle::default(),
-        );
-
-        let sidebar = SidebarPool::mount(
-            &mut ctx.ui,
-            shell_row,
-            Rc::clone(&actions),
-            dispatcher.clone(),
-            &ctx.host.language,
-        );
-        let sidebar_divider = mount_divider_v(&mut ctx.ui, shell_row, p.divider);
-
-        let stage_host = ctx.ui.mount_box(
-            shell_row,
-            ls().column()
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            ui::style::VisualStyle::default(),
-        );
-
-        let mut overview = OverviewView::mount(
-            &mut ctx.ui,
-            stage_host,
-            &config,
-            Rc::clone(&actions),
-            dispatcher.clone(),
-            &ctx.host.language,
-        );
-        let mut live_feed_view = LiveFeedView::mount(
-            &mut ctx.ui,
-            stage_host,
-            &config,
-            Rc::clone(&actions),
-            dispatcher.clone(),
-            &ctx.host.language,
-        );
-        let mut detail = DetailView::mount(
-            &mut ctx.ui,
-            stage_host,
-            &config,
-            Rc::clone(&actions),
-            dispatcher,
-            &ctx.host.language,
-        );
+        let book_snap = address_book.snapshot();
+        config.reconcile_scope(&book_snap.document);
 
         let mut engine = WalletEngine::new();
-        let (
-            stage,
-            detail_tab,
-            pos_sub,
-            ord_sub,
-            led_sub,
-            eq_mode,
-            search_coin,
-            dex_filter,
-            time_bucket,
-            overview_scroll_y,
-            analytics_scroll_y,
-            table_scroll_y,
-            live_feed_filter,
-            sort_col,
-            sort_dir,
-            suppress_alerts,
-        ) = if let Some(warm) = init.warm {
-            engine.precision = warm.precision;
-            engine.price_book = warm.price_book;
-            engine.live_feed = warm.live_feed;
-            for (addr, st) in warm.wallets {
-                engine.wallets.insert(addr, st);
-            }
-            (
-                warm.stage,
-                warm.detail_tab,
-                warm.pos_sub,
-                warm.ord_sub,
-                warm.led_sub,
-                warm.eq_mode,
-                warm.search_coin,
-                warm.dex_filter,
-                warm.time_bucket,
-                warm.overview_scroll_y,
-                warm.analytics_scroll_y,
-                warm.table_scroll_y,
-                warm.live_feed_filter,
-                warm.sort_col,
-                warm.sort_dir,
-                true,
-            )
-        } else {
-            (
-                WorkspaceStage::Overview,
-                PrimaryDetailTab::Analytics,
-                PositionsSubTab::Perps,
-                OrdersSubTab::Open,
-                LedgerSubTab::Transfers,
-                EquityChartMode::Equity,
-                SmolStr::new_static(""),
-                None,
-                None,
-                0.0,
-                0.0,
-                0.0,
-                LiveFeedFilter::default(),
-                TableSortColumn::Default,
-                SortDirection::Desc,
-                false,
-            )
-        };
+        engine.sync_address_book(&book_snap.document);
 
-        engine.sync_config(&config);
-        overview.set_scroll_y(overview_scroll_y);
-        detail
-            .analytics_mut()
-            .set_scroll(ctx.ui.window, analytics_scroll_y);
+        let book_waker = Some(address_book.register_waker(ctx.host.dispatcher.clone()));
+        let coord_waker = Some(coordinator.register_waker(ctx.host.dispatcher.clone()));
 
-        overview.set_visible(
-            ctx.ui.window,
-            &theme,
-            matches!(stage, WorkspaceStage::Overview),
+        let pane_lease = Some(coordinator.register_pane(PaneInterest {
+            visible: ctx.is_visible(),
+            focused_wallet: config.scope.focused_wallet(),
+            active_tab: config.active_tab,
+            history_window: config.history_window,
+            focus_seq: 1,
+        }));
+
+        let actions: ActionSink = Rc::new(RefCell::new(Vec::with_capacity(16)));
+        let dispatcher = ctx.host.dispatcher.clone();
+
+        let mut shell = ShellDom::mount(
+            init.header_slot,
+            init.body_slot,
+            &mut ctx.ui,
+            &ctx.host.language,
+            &config,
+            Rc::clone(&actions),
+            dispatcher.clone(),
         );
-        live_feed_view.set_visible(ctx.ui.window, matches!(stage, WorkspaceStage::LiveFeed));
-        detail.set_visible(
-            ctx.ui.window,
-            &theme,
-            matches!(stage, WorkspaceStage::Detail(_)),
-        );
+        shell.set_sidebar_scroll_y(warm.sidebar_scroll_y);
 
-        let last_catalog_gen = ctx.host.catalog.generation();
+        let mut overview = OverviewView::mount(
+            shell.overview_host(),
+            &mut ctx.ui,
+            &ctx.host.language,
+            Rc::clone(&actions),
+            dispatcher.clone(),
+        );
+        overview.set_scroll_y(warm.overview_scroll_y);
+
+        let mut table = TableView::mount(
+            shell.table_host(),
+            &mut ctx.ui,
+            &ctx.host.language,
+            Rc::clone(&actions),
+            dispatcher.clone(),
+        );
+        table.set_scroll_y(warm.table_scroll_y);
+
+        let analytics = AnalyticsView::mount(
+            shell.analytics_host(),
+            &mut ctx.ui,
+            &ctx.host.language,
+            Rc::clone(&actions),
+            dispatcher.clone(),
+        );
+        let modals = ModalsHost::new(Rc::clone(&actions), dispatcher);
+
+        let mut viewport_state = ViewportState::default();
+        let init_w = ctx.ui.window.viewport().width.0.max(360.0);
+        let viewport = viewport_state.update(init_w, config.sidebar_collapsed);
+        let alert_engine = WalletAlertEngine::from_watermarks(warm.alert_watermarks.clone());
+        let last_tz = ctx.host.current_time_zone(ctx.reactive);
         let last_venue_gen = ctx.host.venue_tracker_generation();
-        let last_language = ctx.host.language.current();
-        let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        let last_market_scheme = ctx.ui.theme.config.market_scheme;
 
         let mut widget = Self {
-            body_slot: init.body_slot,
-            header_slot: init.header_slot,
-            sidebar_divider,
-            sidebar,
-            overview,
-            live_feed_view,
-            detail,
-            actions,
             config,
-            engine,
-            stage,
-            layout_mode,
-            detail_tab,
-            pos_sub,
-            ord_sub,
-            led_sub,
-            eq_mode,
-            search_coin,
-            dex_filter,
-            time_bucket,
-            table_scroll_y,
-            sort_col,
-            sort_dir,
-            live_feed_filter,
-            live_feed_indices: Vec::new(),
-            last_live_feed_proj_sig: None,
-            config_tags_rev: 0,
-            table_cache: TableViewProjection::default(),
-            manage_dialog: None,
-            alerts_popover: AlertSettingsPopover::new(),
-            alerts_anchor: None,
+            warm,
+            address_book,
+            coordinator,
             clock,
-            audio,
-            catalog: None,
-            wallet_source: None,
-            service: None,
-            wallet_generations: ahash::AHashMap::new(),
-            loaded_history: ahash::AHashMap::new(),
-            suppress_alerts,
-            last_catalog_gen,
+            engine,
+            alert_engine,
+            sound_throttle: WalletSoundThrottle::new(),
+            viewport_state,
+            viewport,
+            dirty: DirtyFlags::all() - DirtyFlags::LOCALE_OR_THEME,
+            pane_lease,
+            book_waker,
+            coord_waker,
+            focus_seq: 1,
+            last_book_gen: book_snap.generation,
+            last_coord_gens: CoordinatorGenerations::default(),
+            last_wallet_core_revs: AHashMap::new(),
+            last_wallet_hist_revs: AHashMap::new(),
+            pending_hist_sync: false,
             last_venue_gen,
-            last_language,
-            last_time_zone,
-            last_market_scheme,
-            last_body_w: body_w,
-            last_narrow: None,
-            status_dirty: true,
-            modal_dirty: false,
+            last_tz,
+            last_seen_activity_seq: 0,
+            last_ingested_activity_seq: 0,
+            was_visible: ctx.is_visible(),
+            overview_sort_mode: 0,
+            overview_rows_cache: Vec::new(),
+            single_top_positions_cache: Vec::new(),
+            activity_cache: Vec::new(),
+            pending_live_feed_events: Vec::new(),
+            live_feed_incremental_valid: false,
+            analytics_cache: PortfolioAnalyticsOutput::default(),
+            exposure_cache: ExposureRiskSummary::default(),
+            table_hover_frozen: false,
+            table_sort_deferred: false,
+            table_values_may_resort: false,
+            scratch: ProjectionScratch::new(),
+            actions,
+            shell,
+            overview,
+            table,
+            analytics,
+            modals,
         };
-
-        widget.sync_streams_with_config(ctx, false);
-        widget.flush(ctx);
+        widget.sync_from_shared(ctx);
+        widget.flush_dirty(ctx);
         widget
     }
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
-        let cat_gen = ctx.host.catalog.generation();
-        let venue_gen = ctx.host.venue_tracker_generation();
-        if cat_gen != self.last_catalog_gen || venue_gen != self.last_venue_gen {
-            self.last_catalog_gen = cat_gen;
-            self.last_venue_gen = venue_gen;
-            self.status_dirty = true;
-            self.sync_streams_with_config(ctx, false);
-        } else if self.service.is_none() && self.is_venue_ready(ctx) {
-            self.sync_streams_with_config(ctx, false);
-        }
-
-        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot) {
-            let w = geom.world_rect.size.width.value();
-            if w > 100.0 && (w - self.last_body_w).abs() > 1.0 {
-                self.last_body_w = w;
-                let next_mode = LayoutMode::from_width(w);
-                if next_mode != self.layout_mode {
-                    self.layout_mode = next_mode;
-                    self.engine.dirty.insert(
-                        WalletDirtyFlags::SIDEBAR
-                            | WalletDirtyFlags::OVERVIEW
-                            | WalletDirtyFlags::LIVE_FEED
-                            | WalletDirtyFlags::DETAIL_KPI
-                            | WalletDirtyFlags::DETAIL_ANALYTICS
-                            | WalletDirtyFlags::DETAIL_TABLE,
-                    );
-                } else if matches!(self.stage, WorkspaceStage::Detail(_))
-                    && matches!(self.detail_tab, PrimaryDetailTab::Analytics)
-                {
-                    self.engine.dirty.insert(WalletDirtyFlags::DETAIL_ANALYTICS);
-                }
+        let visible = ctx.is_visible();
+        if visible != self.was_visible {
+            self.was_visible = visible;
+            if let Some(lease) = &self.pane_lease {
+                lease.update(self.current_pane_interest(visible));
             }
-        }
-
-        let current_lang = ctx.host.language.current();
-        let current_tz = ctx.host.current_time_zone(ctx.reactive);
-        let current_scheme = ctx.ui.theme.config.market_scheme;
-        if current_lang != self.last_language
-            || current_tz != self.last_time_zone
-            || current_scheme != self.last_market_scheme
-        {
-            self.last_language = current_lang;
-            self.last_time_zone = current_tz;
-            self.last_market_scheme = current_scheme;
-            self.engine.dirty.insert(WalletDirtyFlags::all());
-            if let Some(dlg) = self.manage_dialog.as_mut() {
-                dlg.mark_shell_dirty();
-                self.modal_dirty = true;
+            if !visible {
+                return;
             }
+            self.dirty |= DirtyFlags::SIDEBAR_VALUES | DirtyFlags::KPI_STRIP;
+        }
+        if !visible {
+            return;
         }
 
-        self.drain_service_events(ctx);
-        if self.suppress_alerts
-            && self.config.wallets.iter().all(|w| {
-                self.engine
-                    .wallets
-                    .get(&w.address)
-                    .is_some_and(|st| st.initial_loaded || st.error.is_some())
-            })
+        let has_actions = !self.actions.borrow().is_empty();
+        let book_changed = self.address_book.generation() != self.last_book_gen;
+        let coord_changed = self.coordinator.generations() != self.last_coord_gens;
+        let venue_changed = ctx.host.venue_tracker_generation() != self.last_venue_gen;
+        let tz = ctx.host.current_time_zone(ctx.reactive);
+        let tz_changed = tz != self.last_tz;
+
+        if !has_actions
+            && !book_changed
+            && !coord_changed
+            && !venue_changed
+            && !tz_changed
+            && self.dirty.is_empty()
         {
-            self.suppress_alerts = false;
+            return;
         }
-        self.drain_and_apply_actions(ctx);
-        self.flush(ctx);
+
+        if tz_changed {
+            self.last_tz = tz;
+            self.dirty |= DirtyFlags::TABLE_PROJECTION
+                | DirtyFlags::TABLE_VIEWPORT
+                | DirtyFlags::CHART1_BASE
+                | DirtyFlags::CHART3_BASE;
+        }
+        if book_changed || coord_changed || venue_changed {
+            self.sync_from_shared(ctx);
+        }
+        if has_actions {
+            self.process_actions(ctx);
+        }
+        self.flush_dirty(ctx);
     }
 
-    fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.sync_streams_with_config(ctx, true);
-        self.status_dirty = true;
-        self.flush(ctx);
+    fn on_layout_ready(&mut self, ctx: &mut WidgetContext<'_>) {
+        let rect = ctx.ui.window.node_screen_rect(self.shell.body_root());
+        if rect.size.width.0.is_finite() && rect.size.width.0 > 1.0 {
+            let next = self
+                .viewport_state
+                .update(rect.size.width.0, self.config.sidebar_collapsed);
+            if next != self.viewport {
+                self.viewport = next;
+                self.dirty |= DirtyFlags::SHELL_CHROME
+                    | DirtyFlags::SIDEBAR_LIST
+                    | DirtyFlags::TOOLBAR_STATE
+                    | DirtyFlags::KPI_STRIP
+                    | DirtyFlags::OVERVIEW_POOL
+                    | DirtyFlags::TABLE_LAYOUT
+                    | DirtyFlags::TABLE_VIEWPORT
+                    | DirtyFlags::CHART1_BASE
+                    | DirtyFlags::CHART2_RISK
+                    | DirtyFlags::CHART3_BASE
+                    | DirtyFlags::CHART4_BASE;
+            }
+        }
+        self.flush_dirty(ctx);
     }
 
-    fn on_surface_action(&mut self, action_id: u16, ctx: &mut WidgetContext<'_>) {
-        if action_id == ACTION_CONFIGURE_CREDENTIALS {
-            ctx.request_venue_action(VenueHostRequest::ConfigureCredentials(VenueId::Hyperliquid));
-        } else if action_id == action_connect_venue(VenueId::Hyperliquid) {
-            ctx.request_venue_action(VenueHostRequest::Connect(VenueId::Hyperliquid));
+    fn retry(&mut self, _ctx: &mut WidgetContext<'_>) {
+        if let Some(addr) = self.config.scope.focused_wallet() {
+            self.coordinator.retry_wallet(addr);
+        } else {
+            let _ = self.coordinator.retry_failed_wallets();
         }
     }
 
     fn referenced_venues(&self) -> VenueMask {
-        if self.config.wallets.is_empty() {
-            VenueMask::EMPTY
-        } else {
-            VenueMask::EMPTY.with(VenueId::Hyperliquid)
-        }
+        VenueMask::single(VenueId::Hyperliquid)
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.last_language = ctx.host.language.current();
-        self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        self.last_market_scheme = ctx.ui.theme.config.market_scheme;
-        ctx.surface
-            .refresh_presentation(&mut ctx.ui, &ctx.host.language);
-        self.engine.dirty.insert(WalletDirtyFlags::all());
-        if let Some(dlg) = self.manage_dialog.as_mut() {
-            dlg.mark_shell_dirty();
-            self.modal_dirty = true;
-        }
-        self.status_dirty = true;
-        self.flush(ctx);
+        self.shell
+            .on_theme_or_locale(&mut ctx.ui, &ctx.host.language, &self.config);
+        self.overview
+            .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+        self.table
+            .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+        self.analytics
+            .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+        self.modals.on_theme_or_locale(ctx.ui.window, &ctx.ui.theme);
+        self.dirty |= DirtyFlags::SHELL_CHROME
+            | DirtyFlags::SIDEBAR_LIST
+            | DirtyFlags::TOOLBAR_STATE
+            | DirtyFlags::KPI_STRIP
+            | DirtyFlags::OVERVIEW_POOL
+            | DirtyFlags::TABLE_PROJECTION
+            | DirtyFlags::TABLE_LAYOUT
+            | DirtyFlags::TABLE_VIEWPORT
+            | DirtyFlags::CHART1_BASE
+            | DirtyFlags::CHART2_RISK
+            | DirtyFlags::CHART3_BASE
+            | DirtyFlags::CHART4_BASE
+            | DirtyFlags::FAULT_BANNERS
+            | DirtyFlags::MODAL_SYNC;
+        self.flush_dirty(ctx);
     }
 
     fn config(&self) -> Self::Config {
@@ -2224,132 +2826,21 @@ impl Widget for HyperliquidWalletWidget {
     }
 
     fn dehydrate(&mut self, _ctx: &mut WidgetContext<'_>) -> Option<Self::Warm> {
-        Some(WalletWarm {
-            stage: self.stage,
-            detail_tab: self.detail_tab,
-            pos_sub: self.pos_sub,
-            ord_sub: self.ord_sub,
-            led_sub: self.led_sub,
-            eq_mode: self.eq_mode,
-            search_coin: self.search_coin.clone(),
-            dex_filter: self.dex_filter.clone(),
-            time_bucket: self.time_bucket,
-            overview_scroll_y: self.overview.scroll_y(),
-            analytics_scroll_y: self.detail.analytics().scroll_y(),
-            table_scroll_y: self.table_scroll_y,
-            live_feed_filter: self.live_feed_filter.clone(),
-            sort_col: self.sort_col,
-            sort_dir: self.sort_dir,
-            precision: self.engine.precision.clone(),
-            price_book: self.engine.price_book.clone(),
-            wallets: self
-                .engine
-                .wallets
-                .iter()
-                .map(|(a, w)| (*a, w.clone()))
-                .collect(),
-            live_feed: self.engine.live_feed.clone(),
-        })
+        self.warm.sidebar_scroll_y = self.shell.sidebar_scroll_y();
+        self.warm.overview_scroll_y = self.overview.scroll_y();
+        self.warm.table_scroll_y = self.table.scroll_y();
+        self.warm.alert_watermarks = self.alert_engine.clone_watermarks();
+        Some(self.warm.clone())
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
-        if let Some(svc) = self.service.as_mut() {
-            svc.stop_all();
-        }
-        self.alerts_popover.close(ctx.ui.window);
-        if let Some(mut dlg) = self.manage_dialog.take() {
-            dlg.close(&mut ctx.ui);
-        }
-        let theme = ctx.ui.theme.clone();
-        self.overview.hide_hover(ctx.ui.window, &theme);
-        self.detail
-            .analytics_mut()
-            .clear_all_hover(ctx.ui.window, &theme);
-        self.live_feed_view
-            .table_mut()
-            .close_context_menu(ctx.ui.window);
-        self.detail.table_mut().close_context_menu(ctx.ui.window);
-        ctx.ui.clear_children(self.header_slot);
-        ctx.ui.clear_children(self.body_slot);
-    }
-}
-
-fn build_wallet_row_context(
-    address: EvmAddress,
-    kind: TableKind,
-    wallet: &WalletAccountState,
-    rec_idx: usize,
-) -> TableRowContextData {
-    match kind {
-        TableKind::PerpPositions => TableRowContextData {
-            coin: wallet
-                .perp
-                .positions
-                .get(rec_idx)
-                .map(|p| p.listing.symbol.clone()),
-            address: Some(address),
-            tx_hash: None,
-        },
-        TableKind::SpotBalances => TableRowContextData {
-            coin: wallet.spot.balances.get(rec_idx).map(|b| b.asset.clone()),
-            address: Some(address),
-            tx_hash: None,
-        },
-        TableKind::VaultEquities => TableRowContextData {
-            coin: None,
-            address: wallet
-                .vaults
-                .get(rec_idx)
-                .map(|v| v.vault_address)
-                .or(Some(address)),
-            tx_hash: None,
-        },
-        TableKind::OpenOrders => TableRowContextData {
-            coin: wallet
-                .merged_open_orders
-                .get(rec_idx)
-                .map(|o| o.listing.symbol.clone()),
-            address: Some(address),
-            tx_hash: None,
-        },
-        TableKind::HistoricalOrders => TableRowContextData {
-            coin: wallet
-                .historical_orders
-                .get(rec_idx)
-                .map(|o| o.listing.symbol.clone()),
-            address: Some(address),
-            tx_hash: None,
-        },
-        TableKind::TwapFills => TableRowContextData {
-            coin: wallet
-                .twap_fills
-                .get(rec_idx)
-                .map(|f| f.fill.listing.symbol.clone()),
-            address: Some(address),
-            tx_hash: wallet.twap_fills.get(rec_idx).and_then(|f| f.fill.hash),
-        },
-        TableKind::Fills => TableRowContextData {
-            coin: wallet.fills.get(rec_idx).map(|f| f.listing.symbol.clone()),
-            address: Some(address),
-            tx_hash: wallet.fills.get(rec_idx).and_then(|f| f.hash),
-        },
-        TableKind::LedgerTransfers => TableRowContextData {
-            coin: wallet.ledger.get(rec_idx).and_then(|e| e.asset.clone()),
-            address: Some(address),
-            tx_hash: wallet.ledger.get(rec_idx).and_then(|e| e.hash),
-        },
-        TableKind::FundingHistory => TableRowContextData {
-            coin: wallet
-                .fundings
-                .get(rec_idx)
-                .map(|f| f.listing.symbol.clone()),
-            address: Some(address),
-            tx_hash: wallet.fundings.get(rec_idx).and_then(|f| f.hash),
-        },
-        TableKind::LiveFeed => TableRowContextData {
-            coin: None,
-            address: Some(address),
-            tx_hash: None,
-        },
+        self.shell.dismiss_overflow(ctx.ui.window);
+        self.modals.close_all(ctx.ui.window);
+        self.overview.unmount(ctx.ui.window);
+        self.table.unmount(ctx.ui.window);
+        self.analytics.unmount(ctx.ui.window);
+        self.pane_lease = None;
+        self.book_waker = None;
+        self.coord_waker = None;
     }
 }

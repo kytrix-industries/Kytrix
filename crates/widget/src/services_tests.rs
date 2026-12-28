@@ -98,3 +98,38 @@ fn service_map_get_or_insert_with_is_single_init_under_concurrency() {
         assert!(Arc::ptr_eq(canonical, item));
     }
 }
+
+struct CompositeService {
+    named: Arc<dyn NamedService>,
+    dependency: Arc<DummyService>,
+    missing_present: bool,
+}
+
+#[test]
+fn service_map_get_or_insert_with_allows_reentrant_reads_and_nested_init() {
+    let map = ServiceMap::new();
+    let named: Arc<dyn NamedService> = Arc::new(AlphaService);
+    map.insert(Arc::clone(&named));
+
+    let composite = map.get_or_insert_with(|| {
+        let fetched_named = map
+            .get::<dyn NamedService>()
+            .expect("reentrant get must not deadlock");
+        let nested_dep = map.get_or_insert_with(|| Arc::new(DummyService { id: 7 }));
+        let missing_present = map.get::<String>().is_some();
+        Arc::new(CompositeService {
+            named: fetched_named,
+            dependency: nested_dep,
+            missing_present,
+        })
+    });
+
+    assert_eq!(composite.named.name(), "alpha");
+    assert_eq!(composite.dependency.id, 7);
+    assert!(!composite.missing_present);
+    assert!(Arc::ptr_eq(&composite.named, &named));
+    assert!(Arc::ptr_eq(
+        &composite.dependency,
+        &map.get::<DummyService>().expect("nested dependency stored")
+    ));
+}

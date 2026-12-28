@@ -1,234 +1,177 @@
 use data_core::address::EvmAddress;
-use market_model::hyperliquid::HyperliquidPortfolioPeriod;
-use proptest::prelude::*;
 use smol_str::SmolStr;
-use widget::persistence::{
-    VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion, decode_or_default,
+use widget::persistence::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion};
+
+use crate::{
+    address_book::{AddressBookDocument, BundleId, WalletBundle, WalletEntry, WalletStreamMode},
+    config::{
+        ActiveScope, ActivitySubTab, AlertConfig, AnalyticsRange, AnalyticsScopeMode,
+        AnalyticsSeriesMode, DomainTab, DustFilter, ExplorerProvider,
+        HYPERLIQUID_WALLET_SCHEMA_VERSION, HistoryWindow, HyperliquidWalletConfig,
+        MAX_ALERT_NOTIONAL_USD, MAX_LIQ_DISTANCE_THRESHOLD_PCT, MIN_ALERT_NOTIONAL_USD,
+        MIN_LIQ_DISTANCE_THRESHOLD_PCT, OrdersSubTab, OverviewViewMode, PositionsSubTab,
+        SortDirection, SortSpec, TableKind,
+    },
 };
 
-use super::config::{
-    AddressValidationError, DEFAULT_MIN_NOTIONAL_USD, ExplorerProvider, HistoryWindow,
-    HyperliquidWalletConfig, MAX_ALIAS_LEN, MAX_NOTE_LEN, MAX_TAGS_PER_WALLET,
-    MAX_WALLET_ADDRESSES, OverviewChartMode, PortfolioRange, PortfolioScope, SortDirection,
-    TimelineMetric, TimelineWindow, WALLET_COLOR_COUNT, WalletEntry, WalletSortKey,
-    clamp_color_index, normalize_wallet_address, parse_tags_csv,
-};
-
-fn addr_from_byte(b: u8) -> EvmAddress {
-    EvmAddress::from_bytes([b; 20])
+fn sample_addr(n: u8) -> EvmAddress {
+    let mut b = [0u8; 20];
+    b[19] = n;
+    EvmAddress::from_bytes(b)
 }
 
 #[test]
-fn config_schema_is_v2_and_defaults_are_safe() {
+fn schema_v3_roundtrip_and_rejects_v1_v2() {
     assert_eq!(
         HyperliquidWalletConfig::SCHEMA_VERSION,
-        WidgetConfigSchemaVersion::new(2)
+        HYPERLIQUID_WALLET_SCHEMA_VERSION
     );
-    let cfg = HyperliquidWalletConfig::default();
-    assert!(cfg.wallets.is_empty());
-    assert_eq!(cfg.overview_chart_mode, OverviewChartMode::EquityCurve);
-    assert_eq!(cfg.portfolio_range, PortfolioRange::Week);
-    assert_eq!(cfg.portfolio_scope, PortfolioScope::Total);
-    assert_eq!(cfg.wallet_sort_key, WalletSortKey::Manual);
-    assert_eq!(cfg.wallet_sort_dir, SortDirection::Desc);
-    assert_eq!(cfg.history_window, HistoryWindow::D30);
-    assert_eq!(cfg.timeline_window, TimelineWindow::H24);
-    assert_eq!(cfg.timeline_metric, TimelineMetric::Notional);
-    assert_eq!(cfg.explorer, ExplorerProvider::Hyperliquid);
-    assert!(!cfg.privacy_mode);
-    assert!(!cfg.hide_spot_dust);
-    assert!(!cfg.alerts.enabled);
-    assert_eq!(cfg.alerts.min_notional_usd, DEFAULT_MIN_NOTIONAL_USD);
-    assert!(cfg.alerts.large_fill);
-    assert!(cfg.alerts.position_flip);
-    assert!(cfg.alerts.liquidation);
-    assert!(cfg.alerts.large_transfer);
-}
+    assert_eq!(HYPERLIQUID_WALLET_SCHEMA_VERSION.get(), 3);
 
-#[test]
-fn legacy_v1_config_safely_decodes_to_v2_default() {
-    let encoded = serde_json::json!({
-        "schema_version": 1,
-        "payload": r#"{"addresses":["0x1111111111111111111111111111111111111111"]}"#
-    });
-    let versioned: VersionedWidgetConfig = serde_json::from_value(encoded).expect("versioned");
-    assert!(versioned.decode::<HyperliquidWalletConfig>().is_none());
-    let decoded = decode_or_default::<HyperliquidWalletConfig>(Some(versioned));
-    assert_eq!(decoded, HyperliquidWalletConfig::default());
-}
-
-#[test]
-fn validates_case_insensitive_dedup_and_10_wallet_cap() {
     let mut cfg = HyperliquidWalletConfig::default();
-    assert_eq!(
-        cfg.validate_add_address("   "),
-        Err(AddressValidationError::Empty)
-    );
-    assert_eq!(
-        cfg.validate_add_address("0x1234"),
-        Err(AddressValidationError::Invalid)
-    );
+    assert!(!cfg.alerts.enabled);
+    assert_eq!(cfg.scope, ActiveScope::AllWallets);
+    assert_eq!(cfg.active_tab, DomainTab::Overview);
+    assert_eq!(cfg.overview_view_mode, OverviewViewMode::Table);
+    assert_eq!(cfg.dust_filter, DustFilter::Usd1);
+    assert_eq!(cfg.explorer, ExplorerProvider::Hyperliquid);
 
-    let upper = "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    let parsed = cfg.validate_add_address(upper).expect("valid upper");
-    cfg.wallets.push(WalletEntry::new(parsed));
+    cfg.scope = ActiveScope::Wallet {
+        address: sample_addr(5),
+        sub_account: Some(sample_addr(6)),
+        merge_sub_accounts: true,
+    };
+    cfg.active_tab = DomainTab::Analytics;
+    cfg.overview_view_mode = OverviewViewMode::Cards;
+    cfg.positions_subtab = PositionsSubTab::BorrowLend;
+    cfg.orders_subtab = OrdersSubTab::Twap;
+    cfg.activity_subtab = ActivitySubTab::Fills;
+    cfg.analytics_range = AnalyticsRange::AllTime;
+    cfg.analytics_series = AnalyticsSeriesMode::CumulativePnl;
+    cfg.analytics_scope = AnalyticsScopeMode::PerpOnly;
+    cfg.analytics_show_drawdown = true;
+    cfg.history_window = HistoryWindow::D90;
+    cfg.privacy_mode = true;
+    cfg.dust_filter = DustFilter::Usd100;
+    cfg.explorer = ExplorerProvider::HypurrScan;
 
-    let lower = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    assert_eq!(
-        cfg.validate_add_address(lower),
-        Err(AddressValidationError::Duplicate)
-    );
+    let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode");
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::new(3));
+    let decoded = encoded
+        .decode::<HyperliquidWalletConfig>()
+        .expect("decode v3");
+    assert_eq!(decoded, cfg);
 
-    for i in 1..MAX_WALLET_ADDRESSES {
-        cfg.wallets.push(WalletEntry::new(addr_from_byte(i as u8)));
-    }
-    assert_eq!(
-        cfg.validate_add_address("0xffffffffffffffffffffffffffffffffffffffff"),
-        Err(AddressValidationError::LimitReached)
-    );
+    let v2 = VersionedWidgetConfig {
+        schema_version: WidgetConfigSchemaVersion::new(2),
+        payload: encoded.payload.clone(),
+    };
+    assert!(v2.decode::<HyperliquidWalletConfig>().is_none());
+
+    let v1 = VersionedWidgetConfig {
+        schema_version: WidgetConfigSchemaVersion::V1,
+        payload: encoded.payload,
+    };
+    assert!(v1.decode::<HyperliquidWalletConfig>().is_none());
 }
 
 #[test]
-fn sanitizes_color_index_alias_note_tags_and_duplicates() {
-    let a1 = addr_from_byte(1);
-    let mut e1 = WalletEntry {
-        address: a1,
-        alias: SmolStr::new("  ".to_owned() + &"x".repeat(40)),
-        note: SmolStr::new("n".repeat(160)),
-        tags: (0..12)
-            .map(|i| SmolStr::new(format!("Tag{}", i % 9)))
-            .collect(),
-        color_index: 250,
-        alerts_enabled: false,
+fn sanitize_clamps_alerts_and_sort_columns() {
+    let mut cfg = HyperliquidWalletConfig {
+        alerts: AlertConfig {
+            liq_distance_threshold_pct: 0,
+            min_notional_usd: 1,
+            ..AlertConfig::default()
+        },
+        ..HyperliquidWalletConfig::default()
     };
-    let mut e2 = WalletEntry::new(a1);
-    e2.color_index = 9;
+    cfg.sort_prefs.perps = Some(SortSpec {
+        column: 99,
+        direction: SortDirection::Asc,
+    });
+    cfg.sort_prefs.spot = Some(SortSpec {
+        column: 2,
+        direction: SortDirection::Desc,
+    });
+    cfg.sanitize();
+    assert_eq!(
+        cfg.alerts.liq_distance_threshold_pct,
+        MIN_LIQ_DISTANCE_THRESHOLD_PCT
+    );
+    assert_eq!(cfg.alerts.min_notional_usd, MIN_ALERT_NOTIONAL_USD);
+    assert!(cfg.sort_prefs.perps.is_none());
+    assert_eq!(cfg.sort_prefs.spot.unwrap().column, 2);
+
+    cfg.alerts.liq_distance_threshold_pct = 250;
+    cfg.alerts.min_notional_usd = u64::MAX;
+    cfg.sanitize();
+    assert_eq!(
+        cfg.alerts.liq_distance_threshold_pct,
+        MAX_LIQ_DISTANCE_THRESHOLD_PCT
+    );
+    assert_eq!(cfg.alerts.min_notional_usd, MAX_ALERT_NOTIONAL_USD);
+}
+
+#[test]
+fn reconcile_scope_resets_deleted_wallet_or_bundle() {
+    let bid = BundleId::new_static("b1");
+    let book = AddressBookDocument {
+        schema_version: 1,
+        wallets: vec![WalletEntry {
+            address: sample_addr(1),
+            alias: SmolStr::new("W1"),
+            note: SmolStr::default(),
+            tags: Vec::new(),
+            color_slot: 0,
+            pinned: false,
+            stream_mode: WalletStreamMode::RealtimeWs,
+            alerts_enabled: true,
+            created_at_ms: 0,
+        }],
+        bundles: vec![WalletBundle {
+            id: bid.clone(),
+            name: SmolStr::new("B1"),
+            color_slot: 0,
+            pinned: false,
+            members: vec![sample_addr(1)],
+            include_sub_accounts: false,
+        }],
+    };
 
     let mut cfg = HyperliquidWalletConfig {
-        wallets: vec![e1.clone(), e2],
-        ..Default::default()
+        scope: ActiveScope::Bundle { bundle_id: bid },
+        ..HyperliquidWalletConfig::default()
     };
-    assert!(cfg.sanitize());
-    assert_eq!(cfg.wallets.len(), 1);
-    let w = &cfg.wallets[0];
-    assert_eq!(w.alias.chars().count(), MAX_ALIAS_LEN);
-    assert_eq!(w.note.chars().count(), MAX_NOTE_LEN);
-    assert!(w.tags.len() <= MAX_TAGS_PER_WALLET);
-    assert_eq!(w.color_index, WALLET_COLOR_COUNT - 1);
-    assert!(e1.sanitize());
-    assert_eq!(clamp_color_index(8), 8);
-    assert_eq!(clamp_color_index(9), 8);
+    assert!(!cfg.reconcile_scope(&book));
 
-    let parsed_tags = parse_tags_csv(" whale, Fund , WHALE,  , alpha ");
-    assert_eq!(
-        parsed_tags,
-        vec![
-            SmolStr::new("whale"),
-            SmolStr::new("Fund"),
-            SmolStr::new("alpha")
-        ]
-    );
+    cfg.scope = ActiveScope::Bundle {
+        bundle_id: BundleId::new_static("deleted"),
+    };
+    assert!(cfg.reconcile_scope(&book));
+    assert_eq!(cfg.scope, ActiveScope::AllWallets);
+
+    cfg.scope = ActiveScope::Wallet {
+        address: sample_addr(9),
+        sub_account: None,
+        merge_sub_accounts: false,
+    };
+    assert!(cfg.reconcile_scope(&book));
+    assert_eq!(cfg.scope, ActiveScope::AllWallets);
 }
 
 #[test]
-fn portfolio_range_maps_to_expected_hyperliquid_periods() {
-    assert_eq!(
-        PortfolioRange::Day.to_hl_period(PortfolioScope::Total),
-        HyperliquidPortfolioPeriod::Day
-    );
-    assert_eq!(
-        PortfolioRange::Week.to_hl_period(PortfolioScope::Perp),
-        HyperliquidPortfolioPeriod::PerpWeek
-    );
-    assert_eq!(
-        PortfolioRange::All.to_hl_period(PortfolioScope::Perp),
-        HyperliquidPortfolioPeriod::PerpAllTime
-    );
-}
+fn history_window_and_sort_toggle_invariants() {
+    assert!(HistoryWindow::D90.covers(HistoryWindow::D30));
+    assert!(HistoryWindow::D90.covers(HistoryWindow::D7));
+    assert!(HistoryWindow::D90.covers(HistoryWindow::H24));
+    assert!(!HistoryWindow::D7.covers(HistoryWindow::D30));
 
-#[test]
-fn deserialize_clamps_more_than_10_wallets_and_dedups_case_insensitively() {
-    let mut list = Vec::new();
-    list.push(serde_json::json!({
-        "address": "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "color_index": 99
-    }));
-    list.push(serde_json::json!({
-        "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "color_index": 2
-    }));
-    for i in 1u8..=12 {
-        list.push(serde_json::json!({
-            "address": addr_from_byte(i).to_hex(),
-            "color_index": i
-        }));
-    }
-    let json = serde_json::json!({ "wallets": list });
-    let cfg: HyperliquidWalletConfig = serde_json::from_value(json).expect("deser");
-    assert_eq!(cfg.wallets.len(), MAX_WALLET_ADDRESSES);
-    assert!(
-        cfg.wallets
-            .iter()
-            .all(|w| w.color_index < WALLET_COLOR_COUNT)
-    );
-}
-
-proptest! {
-    #[test]
-    fn prop_v2_config_json_roundtrip_preserves_invariants(
-        bytes_list in prop::collection::vec(prop::array::uniform20(any::<u8>()), 0..14),
-        color_indices in prop::collection::vec(any::<u8>(), 0..14),
-        privacy_mode in any::<bool>(),
-        hide_spot_dust in any::<bool>(),
-        alerts_enabled in any::<bool>(),
-        min_notional in 0u64..10_000_000u64,
-    ) {
-        let wallets: Vec<WalletEntry> = bytes_list
-            .into_iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let mut e = WalletEntry::new(EvmAddress::from_bytes(b));
-                e.color_index = color_indices.get(i).copied().unwrap_or(0);
-                e.alias = SmolStr::new(format!("W{i}"));
-                e.tags = vec![SmolStr::new("whale"), SmolStr::new("WHALE")];
-                e
-            })
-            .collect();
-
-        let mut cfg = HyperliquidWalletConfig {
-            wallets,
-            privacy_mode,
-            hide_spot_dust,
-            ..Default::default()
-        };
-        cfg.alerts.enabled = alerts_enabled;
-        cfg.alerts.min_notional_usd = min_notional;
-        let _ = cfg.sanitize();
-
-        let json = serde_json::to_string(&cfg).expect("serialize");
-        let decoded: HyperliquidWalletConfig = serde_json::from_str(&json).expect("deserialize");
-        prop_assert_eq!(&cfg, &decoded);
-        prop_assert!(decoded.wallets.len() <= MAX_WALLET_ADDRESSES);
-        for w in &decoded.wallets {
-            prop_assert!(w.color_index < WALLET_COLOR_COUNT);
-            prop_assert!(w.tags.len() <= MAX_TAGS_PER_WALLET);
-        }
-    }
-
-    #[test]
-    fn prop_normalize_wallet_address_case_insensitive(
-        bytes in prop::array::uniform20(any::<u8>()),
-        uppercase in any::<bool>(),
-        padded in any::<bool>(),
-    ) {
-        let hex = EvmAddress::from_bytes(bytes).to_hex();
-        let body = if uppercase {
-            hex.as_str().to_ascii_uppercase()
-        } else {
-            hex.as_str().to_owned()
-        };
-        let input = if padded { format!("  {body}  ") } else { body };
-        let parsed = normalize_wallet_address(&input).expect("valid hex");
-        prop_assert_eq!(parsed, EvmAddress::from_bytes(bytes));
-    }
+    let mut cfg = HyperliquidWalletConfig::default();
+    let s1 = cfg.sort_prefs.toggle_column(TableKind::Overview, 1);
+    assert_eq!(s1.direction, SortDirection::Desc);
+    let s2 = cfg.sort_prefs.toggle_column(TableKind::Overview, 1);
+    assert_eq!(s2.direction, SortDirection::Asc);
+    let s3 = cfg.sort_prefs.toggle_column(TableKind::Overview, 3);
+    assert_eq!(s3.column, 3);
+    assert_eq!(s3.direction, SortDirection::Desc);
 }

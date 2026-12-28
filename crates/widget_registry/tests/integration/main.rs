@@ -1,16 +1,25 @@
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use audio::{
     catalog::{DEFAULT_PRESET, preset_index},
     types::AudioPriority,
 };
-use i18n::locale::Locale;
+use data_core::address::EvmAddress;
+use i18n::{locale::Locale, translate::Translate};
+use market_model::venue::VenueId;
 use smol_str::SmolStr;
 use ui::{
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
-    theme::MarketColorScheme,
+    reactive::ReactiveRuntime,
+    runtime::types::Dispatcher,
+    theme::{MarketColorScheme, ThemeConfig, ThemeSignal},
 };
 use widget::{
     descriptor::{InstrumentKindFilter, InstrumentRole, WidgetCategory},
@@ -28,6 +37,7 @@ use widget::{
         WidgetConfigSchemaVersion, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
         WorkspacesDocument,
     },
+    services::WidgetHost,
 };
 use widget_crypto_wallets::sound::{
     CRYPTO_WALLETS_SOUND_CUES, CUE_WALLET_IN, CUE_WALLET_IN_WHALE, CUE_WALLET_OUT,
@@ -36,15 +46,20 @@ use widget_crypto_wallets::sound::{
 use widget_economic_calendar::sound::{
     CUE_CALENDAR_LIVE_RELEASE, CUE_CALENDAR_PRE_RELEASE, ECONOMIC_CALENDAR_SOUND_CUES,
 };
-use widget_hyperliquid_wallet::sound::{
-    CUE_WALLET_LARGE_FILL, CUE_WALLET_LARGE_TRANSFER, CUE_WALLET_LIQUIDATION,
-    HYPERLIQUID_WALLET_SOUND_CUES, PRESET_CLEARING_GONG, PRESET_CRITICAL_GUARD, PRESET_FILL_STAMP,
+use widget_hyperliquid_wallet::{
+    address_book::{HyperliquidAddressBookStore, WalletDraft},
+    coordinator::HyperliquidWalletCoordinator,
+    sound::{
+        CUE_WALLET_LARGE_FILL, CUE_WALLET_LARGE_TRANSFER, CUE_WALLET_LIQUIDATION,
+        HYPERLIQUID_WALLET_SOUND_CUES, PRESET_CLEARING_GONG, PRESET_CRITICAL_GUARD,
+        PRESET_FILL_STAMP,
+    },
 };
 use widget_liquidations::sound::{
     CUE_LONG_LIQ, CUE_LONG_WHALE, CUE_SHORT_LIQ, CUE_SHORT_WHALE, LIQUIDATIONS_SOUND_CUES,
 };
 use widget_news::sound::{CUE_NEWS_ALERT, NEWS_SOUND_CUES};
-use widget_registry::catalogue::build_registry;
+use widget_registry::{catalogue::build_registry, host_services::WidgetHostRuntimeHandles};
 use widget_x_feed::sound::{
     CUE_X_FEED_KEYWORD, CUE_X_FEED_POST, CUE_X_FEED_STARRED, X_FEED_SOUND_CUES,
 };
@@ -76,15 +91,12 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
         let desc = reg.descriptor();
         let expected_schema = if matches!(
             desc.id.as_str(),
-            "kytrix.news" | "kytrix.market_indices" | "kytrix.x_feed"
+            "kytrix.news" | "kytrix.market_indices" | "kytrix.x_feed" | "kytrix.hyperliquid_wallet"
         ) {
             WidgetConfigSchemaVersion::new(3)
         } else if matches!(
             desc.id.as_str(),
-            "kytrix.crypto_etf"
-                | "kytrix.economic_calendar"
-                | "kytrix.fear_and_greed"
-                | "kytrix.hyperliquid_wallet"
+            "kytrix.crypto_etf" | "kytrix.economic_calendar" | "kytrix.fear_and_greed"
         ) {
             WidgetConfigSchemaVersion::new(2)
         } else {
@@ -103,13 +115,20 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
                 assert!(
                     matches!(
                         desc.id.as_str(),
-                        "kytrix.watchlist" | "kytrix.market_heatmap" | "kytrix.x_feed"
+                        "kytrix.watchlist"
+                            | "kytrix.market_heatmap"
+                            | "kytrix.x_feed"
+                            | "kytrix.hyperliquid_wallet"
                     ),
                     "unexpected publish-only widget: {}",
                     desc.id
                 );
                 if desc.id.as_str() == "kytrix.x_feed" {
                     assert_eq!(spec.kind_filter, InstrumentKindFilter::SpotOnly);
+                }
+                if desc.id.as_str() == "kytrix.hyperliquid_wallet" {
+                    assert_eq!(spec.kind_filter, InstrumentKindFilter::All);
+                    assert_eq!(spec.venue_only, Some(VenueId::Hyperliquid));
                 }
             }
             InstrumentRole::None => {
@@ -129,8 +148,8 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
     }
 
     assert_eq!(tabbed_count, 9);
-    assert_eq!(publish_only_count, 3);
-    assert_eq!(none_count, 8);
+    assert_eq!(publish_only_count, 4);
+    assert_eq!(none_count, 7);
     assert_eq!(registered_crates.len(), 16);
 
     assert_eq!(registry.by_category(WidgetCategory::Market).len(), 6);
@@ -340,7 +359,11 @@ fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
 #[test]
 fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right_geometry() {
     let i18n = i18n_locales::catalog::embedded();
-    let leading_header_ids = ["kytrix.market_indices", "kytrix.market_heatmap"];
+    let leading_header_ids = [
+        "kytrix.market_indices",
+        "kytrix.market_heatmap",
+        "kytrix.hyperliquid_wallet",
+    ];
     let registry = build_registry().expect("catalogue");
     let plain_entries: Vec<(WidgetId, &'static str)> = registry
         .iter()
@@ -350,10 +373,14 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
             (desc.id.clone(), desc.display_name_key)
         })
         .collect();
-    assert_eq!(plain_entries.len(), 8);
+    assert_eq!(plain_entries.len(), 7);
 
     let mut checked_entries = plain_entries;
-    for extra_id in ["kytrix.market_heatmap", "kytrix.x_feed"] {
+    for extra_id in [
+        "kytrix.market_heatmap",
+        "kytrix.x_feed",
+        "kytrix.hyperliquid_wallet",
+    ] {
         if let Some(reg) = registry.get_by_str(extra_id) {
             let desc = reg.descriptor();
             checked_entries.push((desc.id.clone(), desc.display_name_key));
@@ -780,4 +807,125 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
         }
     }
     assert_eq!(cue_count, 18);
+}
+
+struct ScopedTempDir(PathBuf);
+
+impl ScopedTempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kytrix-widget-registry-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn host_runtime_handles_install_persist_recover_and_shutdown_hyperliquid_services() {
+    let dir = ScopedTempDir::new("hl-host-services");
+    let wallets_path = dir.path().join("hyperliquid_wallets.json");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let addr = EvmAddress::parse_case_insensitive("0x1111111111111111111111111111111111111111")
+        .expect("valid address");
+
+    {
+        let mut reactive = ReactiveRuntime::new();
+        let theme = ThemeSignal::new(&mut reactive, ThemeConfig::default());
+        let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+        let host = WidgetHost::new(
+            &mut reactive,
+            rt.handle().clone(),
+            Dispatcher::new(),
+            theme,
+            tr,
+        );
+        let (handles, recovery) = WidgetHostRuntimeHandles::install(&host, wallets_path.clone());
+        assert!(recovery.is_none());
+
+        let book = host
+            .service::<HyperliquidAddressBookStore>()
+            .expect("address book installed in host.services");
+        let coord = host
+            .service::<HyperliquidWalletCoordinator>()
+            .expect("coordinator installed in host.services");
+        assert!(std::sync::Arc::ptr_eq(&book, coord.address_book()));
+
+        let mut draft = WalletDraft::new(addr);
+        draft.alias = SmolStr::new_static("Desk Primary");
+        book.add_wallet(draft).expect("add wallet");
+        handles.shutdown();
+    }
+
+    assert!(wallets_path.exists());
+
+    {
+        let mut reactive = ReactiveRuntime::new();
+        let theme = ThemeSignal::new(&mut reactive, ThemeConfig::default());
+        let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+        let host = WidgetHost::new(
+            &mut reactive,
+            rt.handle().clone(),
+            Dispatcher::new(),
+            theme,
+            tr,
+        );
+        let (handles, recovery) = WidgetHostRuntimeHandles::install(&host, wallets_path.clone());
+        assert!(recovery.is_none());
+
+        let book = host
+            .service::<HyperliquidAddressBookStore>()
+            .expect("reloaded address book");
+        let entry = book
+            .snapshot()
+            .document
+            .wallet(addr)
+            .cloned()
+            .expect("persisted wallet reloaded");
+        assert_eq!(entry.alias.as_str(), "Desk Primary");
+        handles.shutdown();
+    }
+
+    fs::write(&wallets_path, "{corrupt json!!!").expect("write corrupt address book");
+
+    {
+        let mut reactive = ReactiveRuntime::new();
+        let theme = ThemeSignal::new(&mut reactive, ThemeConfig::default());
+        let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+        let host = WidgetHost::new(
+            &mut reactive,
+            rt.handle().clone(),
+            Dispatcher::new(),
+            theme,
+            tr,
+        );
+        let (handles, recovery) = WidgetHostRuntimeHandles::install(&host, wallets_path);
+        let info = recovery.expect("corrupt address book must return recovery info");
+        assert!(info.backup_path.exists());
+        assert!(!info.reason.is_empty());
+
+        let book = host
+            .service::<HyperliquidAddressBookStore>()
+            .expect("recovered address book");
+        assert!(book.snapshot().document.wallets.is_empty());
+        handles.shutdown();
+    }
 }

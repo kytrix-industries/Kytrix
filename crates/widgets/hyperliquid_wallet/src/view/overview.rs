@@ -3,2083 +3,2404 @@ use std::{
     rc::Rc,
 };
 
-use data_core::{address::EvmAddress, decimal::Decimal};
+use data_core::address::EvmAddress;
+use market_model::{instrument::ListingKey, market::PositionSide};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    animation::PropertyKind,
+    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{LocalLayer, Window},
     chart::ChartContent,
     color::Color,
     controls::{
-        button::{
-            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
-            SegmentedOption,
-        },
+        feedback::{Badge, BadgeHandle, BadgeTone},
+        navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{HoverCard, PersistentHoverCardHandle},
         scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
-        select::{Select, SelectHandle, SelectOption},
+        virtual_list::KeyedSlotPool,
     },
     event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
+    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     runtime::types::Dispatcher,
-    style::{Cursor, VisualStyle},
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::TextAlign,
     theme::{SurfaceRole, TextRole, Theme},
-    tree::NodeId,
+    tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
 
 use crate::{
-    analytics::PortfolioAnalytics,
-    charts::{
-        BuiltSeriesScene, BuiltTimelineScene, EquityChartMode, SceneScratch, SeriesHoverFrame,
-        TimelineHoverParams, build_equity_pnl_base, build_equity_pnl_hover, build_timeline_base,
-        build_timeline_hover, timeline_hit_bucket,
+    config::{OverviewViewMode, SortDirection},
+    engine::{OverviewWalletRow, PerpPositionRow},
+    flash::{SlotFlashAction, TickFlashTracker},
+    format::{
+        PRIVACY_MASK, PrivacyMask, format_date_short, format_leverage, format_pct,
+        format_short_address, format_signed_pct,
     },
-    config::{
-        ExplorerProvider, HyperliquidWalletConfig, MAX_WALLET_ADDRESSES, OverviewChartMode,
-        PortfolioRange, SortDirection, TimelineMetric, TimelineWindow, WalletSortKey,
-        clamp_color_index,
+    model::{RowKey, WalletStreamStatus},
+    scene::{
+        ChartBuildOutput, SceneScratch, build_compact_overview_curve, build_hover_overlay,
+        snap_hover_timestamp,
     },
-    engine::WalletEngine,
-    format::{PrivacyMask, format_leverage, format_pct, format_signed_pct},
-    view::types::{
-        GpuRatioBar, LayoutMode, TOOLBAR_HEIGHT_PX, ViewAction, bg_vis, bump_hover_card_rebuild,
-        bump_overview_rebuild, bump_slot_update, bump_toolbar_rebuild, col_g, ls, mount_divider_h,
-        row_c, row_w, single_line_ts, update_text_diff,
+    view::{
+        actions::{ActionSink, ViewAction, bump_counter, push_action},
+        badge_sync::StreamBadgeSlot,
+        shell::single_line_ts,
+        text_sync::{
+            FixedBoxText, compute_visible_pool_count, configure_interactive, effective_row_height,
+            is_activate, mount_box_plain, mount_icon_px, set_pointer_transparent,
+        },
     },
+    viewport::{OVERVIEW_CARD_GAP_PX, WidthTier, solve_grid_columns},
 };
 
-const CARD_HEIGHT_PX: f32 = 188.0;
-const CARD_GAP_PX: f32 = 8.0;
-const CARD_STRIDE_PX: f32 = CARD_HEIGHT_PX + CARD_GAP_PX;
-const CARD_CHART_HEIGHT_PX: f32 = 78.0;
-const CARD_CHART_MAX_POINTS: usize = 96;
-const HOVER_CARD_WIDTH_PX: f32 = 236.0;
-const SUMMARY_BAR_HEIGHT_PX: f32 = 48.0;
+const TABLE_HEADER_H_PX: f32 = 28.0;
+const TABLE_ROW_H_PX: f32 = 36.0;
+const TABLE_NARROW_ROW_H_PX: f32 = 48.0;
+const CARD_HEIGHT_PX: f32 = 112.0;
+const CARD_PAD_PX: f32 = 8.0;
+const CURVE_HEIGHT_PX: f32 = 164.0;
+const TOP_POS_POOL: usize = 8;
+const MAX_OVERVIEW_Y_TICKS: usize = 6;
+const MAX_OVERVIEW_X_TICKS: usize = 6;
 
-enum CardSceneCache {
-    None,
-    Equity(BuiltSeriesScene, PortfolioAnalytics),
-    Timeline(BuiltTimelineScene),
+struct OverviewTableRowSlot {
+    root: NodeId,
+    flash_bar: NodeId,
+    color_dot: NodeId,
+    pin_icon: NodeId,
+    name: FixedBoxText,
+    sub_meta: FixedBoxText,
+    stream_badge: StreamBadgeSlot,
+    equity: FixedBoxText,
+    upnl: FixedBoxText,
+    margin_wrap: NodeId,
+    margin_risk: FixedBoxText,
+    pos_wrap: NodeId,
+    positions: FixedBoxText,
+    carry_wrap: NodeId,
+    carry: FixedBoxText,
+    bound_addr: Rc<Cell<Option<EvmAddress>>>,
+    visible: bool,
+    last_y: f32,
+    last_tier: Option<WidthTier>,
+    last_pinned: bool,
+    last_color: Option<Color>,
+    last_key: Option<RowKey>,
+    last_row_idx: Option<usize>,
 }
 
-struct OverviewCardDom {
+struct OverviewCardSlot {
     root: NodeId,
     color_dot: NodeId,
-    name_node: NodeId,
-    tags_node: NodeId,
-    status_node: NodeId,
-    equity_val: NodeId,
-    equity_sub: NodeId,
-    upnl_val: NodeId,
-    period_pnl_val: NodeId,
-    margin_val: NodeId,
-    lev_val: NodeId,
-    ls_bar: GpuRatioBar,
-    chart_box: NodeId,
-    base_chart: NodeId,
-    hover_chart: NodeId,
-    bound_addr: Rc<RefCell<Option<EvmAddress>>>,
-    active: bool,
-    in_view: bool,
-    has_opacity_motion: bool,
-    data_stale: bool,
-    last_dot_color: Color,
-    last_name: (SmolStr, Color),
-    last_tags: (SmolStr, Color),
-    last_status: (SmolStr, Color),
-    last_equity: (SmolStr, Color),
-    last_equity_sub: (SmolStr, Color),
-    last_upnl: (SmolStr, Color),
-    last_period_pnl: (SmolStr, Color),
-    last_margin: (SmolStr, Color),
-    last_lev: (SmolStr, Color),
-    last_raw_tags: Vec<SmolStr>,
-    last_exp_sig: Option<(u64, u64, u64, bool)>,
-    last_pa_sig: Option<(u64, u8, u8, bool)>,
-    last_chart_sig: Option<(u64, u8, u8, u8, bool, u32, u32)>,
-    scene_cache: CardSceneCache,
+    pin_icon: NodeId,
+    name: FixedBoxText,
+    addr: FixedBoxText,
+    stream_badge: StreamBadgeSlot,
+    equity_lbl: FixedBoxText,
+    equity_val: FixedBoxText,
+    upnl_lbl: FixedBoxText,
+    upnl_val: FixedBoxText,
+    meta_line: FixedBoxText,
+    bound_addr: Rc<Cell<Option<EvmAddress>>>,
+    visible: bool,
+    last_x: f32,
+    last_y: f32,
+    last_w: f32,
+    last_pinned: bool,
+    last_color: Option<Color>,
+    last_row_idx: Option<usize>,
 }
 
-struct OverviewHoverCardDom {
-    handle: PersistentHoverCardHandle,
-    surface_painted: bool,
-    title: NodeId,
-    lines: [(NodeId, NodeId); 3],
-    last_title: SmolStr,
-    last_lines: [(SmolStr, SmolStr, Color); 3],
+struct TopPositionSlot {
+    root: NodeId,
+    side_badge: BadgeHandle,
+    coin: FixedBoxText,
+    notional: FixedBoxText,
+    upnl: FixedBoxText,
+    liq_dist: FixedBoxText,
+    bound_listing: Rc<RefCell<Option<ListingKey>>>,
+    visible: bool,
 }
 
-impl OverviewHoverCardDom {
-    fn mount(ctx: &mut UiContext<'_>) -> Self {
-        bump_hover_card_rebuild();
-        let theme = ctx.theme.clone();
-        let p = theme.palette;
-        let sp = theme.spacing;
-        let mut nodes_out: Option<(NodeId, [(NodeId, NodeId); 3])> = None;
-
-        let handle = HoverCard::new()
-            .side(PopupSide::Top)
-            .align(PopupAlign::Center)
-            .offset(8.0)
-            .margin(8.0)
-            .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::all(sp.sm))
-            .animate_enter(false)
-            .mount_persistent(ctx, |c, root| {
-                let title = c.mount_text_styled(
-                    root,
-                    SmolStr::new_static(""),
-                    single_line_ts(
-                        &c.theme,
-                        TextRole::CompactLabel,
-                        p.text_primary,
-                        TextAlign::Start,
-                    ),
-                    ls().width_percent(1.0),
-                );
-                c.window.set_pointer_transparent(title, true);
-
-                let mut mk_line = || -> (NodeId, NodeId) {
-                    let row = c.mount_box(
-                        root,
-                        row_w(sp.sm.0).justify_between(),
-                        VisualStyle::default(),
-                    );
-                    c.window.set_pointer_transparent(row, true);
-                    let l = c.mount_text_styled(
-                        row,
-                        SmolStr::new_static(""),
-                        single_line_ts(&c.theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-                        ls().flex_shrink(0.0),
-                    );
-                    c.window.set_pointer_transparent(l, true);
-                    let v = c.mount_text_styled(
-                        row,
-                        SmolStr::new_static(""),
-                        single_line_ts(
-                            &c.theme,
-                            TextRole::NumericCompact,
-                            p.text_primary,
-                            TextAlign::End,
-                        ),
-                        ls().flex_grow(1.0).min_width(px(0.0)),
-                    );
-                    c.window.set_pointer_transparent(v, true);
-                    (l, v)
-                };
-
-                let lines = [mk_line(), mk_line(), mk_line()];
-                nodes_out = Some((title, lines));
-            });
-
-        let (title, lines) = nodes_out.expect("overview hover nodes");
-        Self {
-            handle,
-            surface_painted: false,
-            title,
-            lines,
-            last_title: SmolStr::new_static(""),
-            last_lines: std::array::from_fn(|_| {
-                (
-                    SmolStr::new_static(""),
-                    SmolStr::new_static(""),
-                    p.text_primary,
-                )
-            }),
-        }
-    }
-
-    fn show_frame(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        frame: &SeriesHoverFrame,
-        screen_pos: LogicalPoint,
-    ) {
-        if !self.surface_painted {
-            self.surface_painted = true;
-            self.handle.apply_theme(window, theme);
-        }
-        if self.last_title != frame.tooltip_title {
-            self.last_title = frame.tooltip_title.clone();
-            window.set_text_paint_only(self.title, frame.tooltip_title.clone());
-        }
-        for (i, (lbl_node, val_node)) in self.lines.iter().enumerate() {
-            if let Some(line) = frame.tooltip_lines.get(i) {
-                if self.last_lines[i].0 != line.label {
-                    self.last_lines[i].0 = line.label.clone();
-                    window.set_text_paint_only(*lbl_node, line.label.clone());
-                }
-                if self.last_lines[i].1 != line.value {
-                    self.last_lines[i].1 = line.value.clone();
-                    window.set_text_paint_only(*val_node, line.value.clone());
-                }
-                if self.last_lines[i].2 != line.color {
-                    self.last_lines[i].2 = line.color;
-                    window.set_text_color(*val_node, line.color);
-                }
-            } else {
-                if !self.last_lines[i].0.is_empty() {
-                    self.last_lines[i].0 = SmolStr::new_static("");
-                    window.set_text_paint_only(*lbl_node, SmolStr::new_static(""));
-                }
-                if !self.last_lines[i].1.is_empty() {
-                    self.last_lines[i].1 = SmolStr::new_static("");
-                    window.set_text_paint_only(*val_node, SmolStr::new_static(""));
-                }
-            }
-        }
-        self.handle.show_at_point(window, screen_pos, None, theme);
-    }
-
-    fn hide(&mut self, window: &mut Window, theme: &Theme) {
-        self.handle.hide(window, theme);
-    }
-}
-
-pub struct OverviewSyncParams<'a> {
-    pub lang: &'a LanguageState,
-    pub config: &'a HyperliquidWalletConfig,
-    pub ordered_wallets: &'a [EvmAddress],
-    pub mode: LayoutMode,
-    pub time_zone: UtcOffset,
+pub struct OverviewSyncInput<'a> {
+    pub is_single_wallet: bool,
+    pub view_mode: OverviewViewMode,
+    pub width_tier: WidthTier,
+    pub privacy: bool,
+    pub rows: &'a [OverviewWalletRow],
+    pub stream_lookup: &'a dyn Fn(EvmAddress) -> WalletStreamStatus,
+    pub single_equity_series: &'a [(i64, f64)],
+    pub single_top_positions: &'a [PerpPositionRow],
+    pub sort_col: u8,
+    pub sort_dir: SortDirection,
     pub now_ms: i64,
-    pub sync_toolbar: bool,
+    pub now_s: f64,
+    pub tz: UtcOffset,
+    pub lang: &'a LanguageState,
 }
 
 pub struct OverviewView {
-    root: NodeId,
-    sum_equity_lbl: NodeId,
-    sum_equity_val: NodeId,
-    sum_upnl_lbl: NodeId,
-    sum_upnl_val: NodeId,
-    sum_period_lbl: NodeId,
-    sum_period_val: NodeId,
-    sum_ls_lbl: NodeId,
-    sum_ls_bar: GpuRatioBar,
-    sum_ls_val: NodeId,
-    last_sum_equity: (SmolStr, Color),
-    last_sum_upnl: (SmolStr, Color),
-    last_sum_period: (SmolStr, Color),
-    last_sum_ls: (SmolStr, Color),
-
-    range_seg_host: NodeId,
-    range_seg: SegmentedControlHandle,
-    sort_select: SelectHandle,
-    sort_dir_btn: ButtonHandle,
-    tag_select: SelectHandle,
-    tags_cb_state: Rc<RefCell<Vec<SmolStr>>>,
-    chart_mode_host: NodeId,
-    chart_mode_seg: SegmentedControlHandle,
-    privacy_btn: ButtonHandle,
-    alerts_btn: ButtonHandle,
-    explorer_select: SelectHandle,
-    refresh_btn: ButtonHandle,
-    manage_btn: ButtonHandle,
-    live_feed_btn: ButtonHandle,
-
-    cards_viewport: NodeId,
-    cards_layer: NodeId,
-    cards: [OverviewCardDom; MAX_WALLET_ADDRESSES],
-    empty_notice: NodeId,
-    empty_visible: bool,
-    last_empty_text: SmolStr,
-    scrollbar: OverlayScrollbarHandle,
-    hover_card: OverviewHoverCardDom,
-    last_hover_sig: Option<(usize, EvmAddress, usize, bool)>,
-    last_hover_pos: Option<LogicalPoint>,
-
-    visible: bool,
+    multi_root: NodeId,
+    table_panel: NodeId,
+    table_header: NodeId,
+    hdr_labels: [FixedBoxText; 7],
+    table_viewport: NodeId,
+    table_slots: Vec<OverviewTableRowSlot>,
+    table_pool: KeyedSlotPool<RowKey>,
+    table_scrollbar: OverlayScrollbarHandle,
+    card_panel: NodeId,
+    card_slots: Vec<OverviewCardSlot>,
+    card_pool: KeyedSlotPool<RowKey>,
+    card_scrollbar: OverlayScrollbarHandle,
+    single_root: NodeId,
+    single_scroll: ScrollAreaHandle,
+    curve_title: FixedBoxText,
+    curve_host: NodeId,
+    curve_base: NodeId,
+    curve_hover: NodeId,
+    curve_empty: NodeId,
+    curve_empty_shown: Option<bool>,
+    curve_y_ticks: [FixedBoxText; MAX_OVERVIEW_Y_TICKS],
+    curve_x_ticks: [FixedBoxText; MAX_OVERVIEW_X_TICKS],
+    curve_y_shown: [bool; MAX_OVERVIEW_Y_TICKS],
+    curve_x_shown: [bool; MAX_OVERVIEW_X_TICKS],
+    curve_hover_card: PersistentHoverCardHandle,
+    curve_hc_date: FixedBoxText,
+    curve_hc_val: FixedBoxText,
+    curve_build: ChartBuildOutput,
+    curve_points: Vec<(i64, f64)>,
+    curve_last_hover_idx: Option<usize>,
+    curve_hover_active: bool,
+    top_pos_title: FixedBoxText,
+    top_pos_empty: NodeId,
+    top_pos_empty_shown: Option<bool>,
+    top_pos_slots: Vec<TopPositionSlot>,
     scroll_y: f32,
-    scroll_y_ref: Rc<Cell<f32>>,
-    last_translate_y: f32,
-    has_translate_y: bool,
-    last_vp_h: f32,
-    last_wallet_count: usize,
-    last_sb_state: (f32, f32, f32),
-    last_tags_sig: Vec<SmolStr>,
-    last_range_sig: Option<u8>,
-    last_sort_sig: Option<(u8, u8)>,
-    last_tag_sel: Option<Option<SmolStr>>,
-    last_chart_mode_sig: Option<u8>,
-    last_privacy_btn_sig: Option<bool>,
-    last_alerts_btn_sig: Option<bool>,
-    last_explorer_sig: Option<u8>,
-    last_locale: Option<i18n::locale::Locale>,
-    last_mode: Option<LayoutMode>,
+    viewport_w: f32,
+    viewport_h: f32,
+    content_h: f32,
+    grid_cols: usize,
+    last_is_single: Option<bool>,
+    last_view_mode: Option<OverviewViewMode>,
+    last_width_tier: Option<WidthTier>,
+    last_curve_sig: u64,
+    last_curve_privacy: Option<bool>,
+    last_curve_cw: f32,
+    prev_flash_keys: Vec<Option<RowKey>>,
+    vis_flash_keys: Vec<Option<RowKey>>,
+    flash_actions: Vec<SlotFlashAction>,
     scratch: SceneScratch,
+    actions: ActionSink,
+    dispatcher: Dispatcher,
 }
 
 impl OverviewView {
     pub fn mount(
-        ctx: &mut UiContext<'_>,
         parent: NodeId,
-        config: &HyperliquidWalletConfig,
-        actions: Rc<RefCell<Vec<ViewAction>>>,
-        dispatcher: Dispatcher,
+        ctx: &mut UiContext<'_>,
         lang: &LanguageState,
+        actions: ActionSink,
+        dispatcher: Dispatcher,
     ) -> Self {
-        bump_overview_rebuild();
-        bump_toolbar_rebuild();
         let theme = ctx.theme.clone();
-        let p = theme.palette;
-        let sp = theme.spacing;
+        let (p, sp) = (theme.palette, theme.spacing);
 
-        let root = ctx.mount_box(
+        let multi_root = mount_box_plain(
+            ctx,
             parent,
-            ls().column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
+            LayoutStyle::default()
+                .column()
+                .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
+        let a_mr = Rc::clone(&actions);
+        let d_mr = dispatcher.clone();
+        ctx.window.on_layout_change(multi_root, move |geom, _| {
+            let w = geom.world_rect.size.width.0;
+            let h = geom.world_rect.size.height.0;
+            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                push_action(
+                    &a_mr,
+                    &d_mr,
+                    ViewAction::OverviewViewportResized {
+                        width: w,
+                        height: h,
+                    },
+                );
+            }
+        });
 
-        let top_band = ctx.mount_box(
-            root,
-            ls().column_reverse().width_percent(1.0).flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        let toolbar_row = ctx.mount_surface(
-            top_band,
-            SurfaceRole::FlatRow,
-            row_w(sp.xs.0)
-                .min_height(px(TOOLBAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .wrap()
-                .padding(LogicalEdges::all(sp.xs))
-                .align_center()
-                .justify_between(),
-        );
-
-        let tb_left = ctx.mount_box(
-            toolbar_row,
-            row_c(sp.xs.0).wrap().flex_grow(1.0).min_width(px(0.0)),
-            VisualStyle::default(),
-        );
-
-        let range_seg_host = ctx.mount_box(tb_left, ls().flex_shrink(0.0), VisualStyle::default());
-        let range_seg = mount_range_seg(
+        let table_panel = mount_box_plain(
             ctx,
-            range_seg_host,
-            config.portfolio_range,
-            Rc::clone(&actions),
-            dispatcher.clone(),
-            lang,
-        );
-
-        let sort_opts = build_sort_options(lang);
-        let sort_idx = WalletSortKey::ALL
-            .iter()
-            .position(|&k| k == config.wallet_sort_key)
-            .unwrap_or(0);
-        let q_sort = Rc::clone(&actions);
-        let w_sort = dispatcher.clone();
-        let sort_select = Select::new(sort_opts, Some(sort_idx))
-            .size(ui::theme::ControlSize::Xs)
-            .width(px(116.0))
-            .mount_with(ctx, tb_left, move |idx| {
-                if let Some(&k) = WalletSortKey::ALL.get(idx) {
-                    q_sort.borrow_mut().push(ViewAction::SetWalletSortKey(k));
-                    w_sort.wake();
-                }
-            });
-
-        let q_dir = Rc::clone(&actions);
-        let w_dir = dispatcher.clone();
-        let sort_dir_btn = Button::icon(
-            match config.wallet_sort_dir {
-                SortDirection::Asc => IconName::SortAsc,
-                SortDirection::Desc => IconName::SortDesc,
-            },
-            lang.text("widget.hyperliquid_wallet.sort_by"),
-        )
-        .tone(ButtonTone::Default)
-        .size(ui::theme::ControlSize::Xs)
-        .mount_with(ctx, tb_left, move || {
-            q_dir.borrow_mut().push(ViewAction::FlipWalletSortDir);
-            w_dir.wake();
-        });
-
-        let initial_tags = config.all_tags();
-        let tag_opts = build_tag_options(&initial_tags, lang);
-        let tag_idx = config
-            .tag_filter
-            .as_ref()
-            .and_then(|tf| {
-                initial_tags
-                    .iter()
-                    .position(|t| t.eq_ignore_ascii_case(tf.as_str()))
-            })
-            .map_or(0, |i| i + 1);
-        let tags_cb_state = Rc::new(RefCell::new(initial_tags.clone()));
-        let tags_cb = Rc::clone(&tags_cb_state);
-        let q_tag = Rc::clone(&actions);
-        let w_tag = dispatcher.clone();
-        let tag_select = Select::new(tag_opts, Some(tag_idx))
-            .size(ui::theme::ControlSize::Xs)
-            .width(px(104.0))
-            .mount_with(ctx, tb_left, move |idx| {
-                let tag = if idx == 0 {
-                    None
-                } else {
-                    tags_cb.borrow().get(idx - 1).cloned()
-                };
-                q_tag.borrow_mut().push(ViewAction::SetTagFilter(tag));
-                w_tag.wake();
-            });
-
-        let chart_mode_host = ctx.mount_box(tb_left, ls().flex_shrink(0.0), VisualStyle::default());
-        let chart_mode_seg = mount_chart_mode_seg(
-            ctx,
-            chart_mode_host,
-            config.overview_chart_mode,
-            Rc::clone(&actions),
-            dispatcher.clone(),
-            lang,
-        );
-
-        let tb_right = ctx.mount_box(
-            toolbar_row,
-            row_c(sp.xs.0).flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-
-        let q_feed = Rc::clone(&actions);
-        let w_feed = dispatcher.clone();
-        let live_feed_btn = Button::new(lang.text("widget.hyperliquid_wallet.nav_live_feed"))
-            .tone(ButtonTone::Default)
-            .size(ui::theme::ControlSize::Xs)
-            .leading_icon(IconName::Activity)
-            .mount_with(ctx, tb_right, move || {
-                q_feed.borrow_mut().push(ViewAction::OpenLiveFeed);
-                w_feed.wake();
-            });
-
-        let q_priv = Rc::clone(&actions);
-        let w_priv = dispatcher.clone();
-        let privacy_btn = Button::icon(
-            if config.privacy_mode {
-                IconName::EyeOff
-            } else {
-                IconName::Eye
-            },
-            lang.text(if config.privacy_mode {
-                "widget.hyperliquid_wallet.privacy_show"
-            } else {
-                "widget.hyperliquid_wallet.privacy_hide"
-            }),
-        )
-        .tone(ButtonTone::Default)
-        .size(ui::theme::ControlSize::Xs)
-        .active(config.privacy_mode)
-        .mount_with(ctx, tb_right, move || {
-            q_priv.borrow_mut().push(ViewAction::TogglePrivacy);
-            w_priv.wake();
-        });
-
-        let q_al = Rc::clone(&actions);
-        let w_al = dispatcher.clone();
-        let alerts_anchor_slot: Rc<Cell<Option<NodeId>>> = Rc::new(Cell::new(None));
-        let alerts_anchor_cb = Rc::clone(&alerts_anchor_slot);
-        let alerts_btn = Button::new(lang.text("widget.hyperliquid_wallet.alerts_button"))
-            .tone(ButtonTone::Default)
-            .size(ui::theme::ControlSize::Xs)
-            .leading_icon(IconName::Bell)
-            .active(config.alerts.enabled)
-            .mount_with(ctx, tb_right, move || {
-                if let Some(anchor) = alerts_anchor_cb.get() {
-                    q_al.borrow_mut()
-                        .push(ViewAction::ToggleAlertsPopover(anchor));
-                    w_al.wake();
-                }
-            });
-        alerts_anchor_slot.set(Some(alerts_btn.root()));
-
-        let exp_opts = build_explorer_options(lang);
-        let exp_idx = ExplorerProvider::ALL
-            .iter()
-            .position(|&e| e == config.explorer)
-            .unwrap_or(0);
-        let q_exp = Rc::clone(&actions);
-        let w_exp = dispatcher.clone();
-        let explorer_select = Select::new(exp_opts, Some(exp_idx))
-            .size(ui::theme::ControlSize::Xs)
-            .width(px(120.0))
-            .mount_with(ctx, tb_right, move |idx| {
-                if let Some(&e) = ExplorerProvider::ALL.get(idx) {
-                    q_exp.borrow_mut().push(ViewAction::SetExplorer(e));
-                    w_exp.wake();
-                }
-            });
-
-        let q_ref = Rc::clone(&actions);
-        let w_ref = dispatcher.clone();
-        let refresh_btn = Button::icon(
-            IconName::Refresh,
-            lang.text("widget.hyperliquid_wallet.refresh_all"),
-        )
-        .tone(ButtonTone::Default)
-        .size(ui::theme::ControlSize::Xs)
-        .mount_with(ctx, tb_right, move || {
-            q_ref.borrow_mut().push(ViewAction::RefreshAll);
-            w_ref.wake();
-        });
-
-        let q_mgr = Rc::clone(&actions);
-        let w_mgr = dispatcher.clone();
-        let manage_btn = Button::new(lang.text("widget.hyperliquid_wallet.manage_wallets"))
-            .tone(ButtonTone::Primary)
-            .size(ui::theme::ControlSize::Xs)
-            .leading_icon(IconName::Wallet)
-            .mount_with(ctx, tb_right, move || {
-                q_mgr.borrow_mut().push(ViewAction::OpenManageWallets);
-                w_mgr.wake();
-            });
-
-        mount_divider_h(ctx, top_band, p.divider);
-
-        let summary_bar = ctx.mount_surface(
-            top_band,
-            SurfaceRole::SectionCard,
-            row_w(sp.sm.0)
-                .height(px(SUMMARY_BAR_HEIGHT_PX))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(sp.md, sp.xs))
-                .align_center()
+            multi_root,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
         );
-
-        let mk_sum_kpi = |c: &mut UiContext<'_>, lbl_key: &str| -> (NodeId, NodeId) {
-            let box_n = c.mount_box(
-                summary_bar,
-                col_g(2.0)
-                    .flex_grow(1.0)
-                    .flex_basis(px(0.0))
-                    .min_width(px(0.0)),
-                VisualStyle::default(),
-            );
-            let l = c.mount_text_styled(
-                box_n,
-                lang.text(lbl_key),
-                single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-                ls().width_percent(1.0).min_width(px(0.0)),
-            );
-            let v = c.mount_text_styled(
-                box_n,
-                SmolStr::new_static("--"),
-                single_line_ts(&theme, TextRole::Numeric, p.text_primary, TextAlign::Start),
-                ls().width_percent(1.0).min_width(px(0.0)),
-            );
-            (l, v)
-        };
-
-        let (sum_equity_lbl, sum_equity_val) =
-            mk_sum_kpi(ctx, "widget.hyperliquid_wallet.total_equity");
-        let (sum_upnl_lbl, sum_upnl_val) =
-            mk_sum_kpi(ctx, "widget.hyperliquid_wallet.unrealized_pnl");
-        let (sum_period_lbl, sum_period_val) =
-            mk_sum_kpi(ctx, "widget.hyperliquid_wallet.period_pnl");
-
-        let ls_box = ctx.mount_box(
-            summary_bar,
-            col_g(2.0)
-                .flex_grow(1.1)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0)),
-            VisualStyle::default(),
-        );
-        let ls_top = ctx.mount_box(
-            ls_box,
-            row_w(sp.xs.0)
-                .justify_between()
+        let table_header = mount_box_plain(
+            ctx,
+            table_panel,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(TABLE_HEADER_H_PX))
                 .align_center()
+                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                .gap(sp.sm, px(0.0))
+                .flex_shrink(0.0)
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
-        let sum_ls_lbl = ctx.mount_text_styled(
-            ls_top,
-            lang.text("widget.hyperliquid_wallet.long_short_ratio"),
-            single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-            ls().flex_shrink(1.0).min_width(px(0.0)).overflow_hidden(),
-        );
-        let sum_ls_val = ctx.mount_text_styled(
-            ls_top,
-            SmolStr::new_static("50% / 50%"),
-            single_line_ts(
-                &theme,
-                TextRole::NumericCompact,
-                p.text_secondary,
-                TextAlign::End,
+        let hdr_ts_l = single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start);
+        let hdr_ts_r = single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::End);
+        let hdr_defs = [
+            (
+                "widget.hyperliquid_wallet.overview.col_wallet",
+                LayoutStyle::default().flex_grow(1.0).min_width(px(120.0)),
+                &hdr_ts_l,
+                Some(0u8),
             ),
-            ls().flex_shrink(0.0),
-        );
-        let sum_ls_bar = GpuRatioBar::mount(ctx, ls_box, 4.0);
+            (
+                "widget.hyperliquid_wallet.overview.col_stream",
+                LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+                &hdr_ts_l,
+                None,
+            ),
+            (
+                "widget.hyperliquid_wallet.overview.col_equity",
+                LayoutStyle::default().width(px(96.0)).flex_shrink(0.0),
+                &hdr_ts_r,
+                Some(1u8),
+            ),
+            (
+                "widget.hyperliquid_wallet.overview.col_upnl",
+                LayoutStyle::default().width(px(96.0)).flex_shrink(0.0),
+                &hdr_ts_r,
+                Some(2u8),
+            ),
+            (
+                "widget.hyperliquid_wallet.overview.col_margin_risk",
+                LayoutStyle::default().width(px(88.0)).flex_shrink(0.0),
+                &hdr_ts_r,
+                Some(3u8),
+            ),
+            (
+                "widget.hyperliquid_wallet.overview.col_positions",
+                LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+                &hdr_ts_r,
+                None,
+            ),
+            (
+                "widget.hyperliquid_wallet.positions.funding_carry",
+                LayoutStyle::default().width(px(82.0)).flex_shrink(0.0),
+                &hdr_ts_r,
+                None,
+            ),
+        ];
+        let hdr_labels: [FixedBoxText; 7] = std::array::from_fn(|idx| {
+            let (key, lay, ts, sort_opt) = &hdr_defs[idx];
+            let txt = lang.text(key);
+            let cell = mount_box_plain(ctx, table_header, lay.clone().row().align_center());
+            if let Some(col_idx) = *sort_opt {
+                ctx.set_cursor(cell, Cursor::Pointer);
+                let a = Rc::clone(&actions);
+                let d = dispatcher.clone();
+                ctx.window.on_event(cell, EventPhase::Target, move |ev, _| {
+                    if is_activate(&ev.event) {
+                        push_action(&a, &d, ViewAction::SetOverviewSort(col_idx));
+                        return Propagation::Stop;
+                    }
+                    Propagation::Continue
+                });
+            }
+            let tn = ctx.mount_text_styled(
+                cell,
+                txt.clone(),
+                (*ts).clone(),
+                LayoutStyle::default().width_percent(1.0),
+            );
+            set_pointer_transparent(ctx, tn);
+            FixedBoxText::new(tn, txt, ts)
+        });
+        Separator::horizontal().mount(ctx, table_panel);
 
-        mount_divider_h(ctx, root, p.divider);
-
-        let cards_viewport = ctx.mount_box(
-            root,
-            ls().column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .padding(LogicalEdges::all(sp.sm))
+        let table_viewport = mount_box_plain(
+            ctx,
+            table_panel,
+            LayoutStyle::default()
                 .relative()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
-        let cards_layer = ctx.mount_box(
-            cards_viewport,
-            ls().width_percent(1.0)
-                .height(px(MAX_WALLET_ADDRESSES as f32 * CARD_STRIDE_PX))
-                .flex_shrink(0.0)
-                .relative(),
-            VisualStyle::default(),
-        );
-
-        let cards = std::array::from_fn(|slot_idx| {
-            mount_overview_card(
-                ctx,
-                cards_layer,
-                slot_idx,
-                &theme,
-                lang,
-                Rc::clone(&actions),
-                dispatcher.clone(),
-            )
+        for phase in [EventPhase::Target, EventPhase::Bubble] {
+            let a_tw = Rc::clone(&actions);
+            let d_tw = dispatcher.clone();
+            ctx.window.on_event(table_viewport, phase, move |ev, _| {
+                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                    && delta_y.is_finite()
+                    && delta_y != 0.0
+                {
+                    push_action(&a_tw, &d_tw, ViewAction::OverviewScrollDelta(delta_y));
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
+        }
+        let a_tsb = Rc::clone(&actions);
+        let d_tsb = dispatcher.clone();
+        let table_scrollbar = OverlayScrollbar::vertical().mount(ctx, table_viewport, move |off| {
+            push_action(&a_tsb, &d_tsb, ViewAction::OverviewScrollTo(off));
         });
 
-        let empty_notice = ctx.mount_text_styled(
-            cards_viewport,
-            SmolStr::new_static(""),
-            single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Center),
-            ls().absolute()
-                .inset_xy(px(16.0), px(48.0))
-                .width_percent(0.9),
-        );
-        ctx.window.set_pointer_transparent(empty_notice, true);
-        ctx.window
-            .set_motion_scalar(empty_notice, PropertyKind::Opacity, 0.0);
+        let mut table_slots = Vec::with_capacity(18);
+        for _ in 0..18 {
+            table_slots.push(mount_overview_table_row(
+                ctx,
+                table_viewport,
+                &actions,
+                &dispatcher,
+            ));
+        }
 
-        let q_wheel = Rc::clone(&actions);
-        let w_wheel = dispatcher.clone();
-        ctx.window
-            .on_event(cards_viewport, EventPhase::Bubble, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
-                    let dy = -delta_y;
-                    if dy.abs() > 0.1 {
-                        q_wheel.borrow_mut().push(ViewAction::ScrollOverview(dy));
-                        w_wheel.wake();
-                    }
-                    Propagation::Stop
-                } else {
-                    Propagation::Continue
+        let card_panel = mount_box_plain(
+            ctx,
+            multi_root,
+            LayoutStyle::default()
+                .display_none()
+                .relative()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+        );
+        for phase in [EventPhase::Target, EventPhase::Bubble] {
+            let a_cw = Rc::clone(&actions);
+            let d_cw = dispatcher.clone();
+            ctx.window.on_event(card_panel, phase, move |ev, _| {
+                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
+                    && delta_y.is_finite()
+                    && delta_y != 0.0
+                {
+                    push_action(&a_cw, &d_cw, ViewAction::OverviewScrollDelta(delta_y));
+                    return Propagation::Stop;
                 }
+                Propagation::Continue
+            });
+        }
+        let a_csb = Rc::clone(&actions);
+        let d_csb = dispatcher.clone();
+        let card_scrollbar = OverlayScrollbar::vertical().mount(ctx, card_panel, move |off| {
+            push_action(&a_csb, &d_csb, ViewAction::OverviewScrollTo(off));
+        });
+
+        let mut card_slots = Vec::with_capacity(18);
+        for _ in 0..18 {
+            card_slots.push(mount_overview_card(ctx, card_panel, &actions, &dispatcher));
+        }
+
+        let single_root = mount_box_plain(
+            ctx,
+            parent,
+            LayoutStyle::default()
+                .display_none()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+        );
+        let single_scroll = ScrollArea::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .padding(LogicalEdges::all(sp.sm)),
+            )
+            .mount(ctx, single_root);
+        let single_col = mount_box_plain(
+            ctx,
+            single_scroll.viewport(),
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .gap(px(0.0), sp.sm),
+        );
+
+        let curve_card = ctx.mount_surface(
+            single_col,
+            SurfaceRole::SectionCard,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.xs),
+        );
+        let ct_ts = single_line_ts(
+            &theme,
+            TextRole::SectionTitle,
+            p.text_primary,
+            TextAlign::Start,
+        );
+        let ct_txt = lang.text("widget.hyperliquid_wallet.overview.compact_equity_curve");
+        let ct_node = ctx.mount_text_styled(
+            curve_card,
+            ct_txt.clone(),
+            ct_ts.clone(),
+            LayoutStyle::default().width_percent(1.0),
+        );
+        let curve_title = FixedBoxText::new(ct_node, ct_txt, &ct_ts);
+
+        let curve_host = mount_box_plain(
+            ctx,
+            curve_card,
+            LayoutStyle::default()
+                .relative()
+                .width_percent(1.0)
+                .height(px(CURVE_HEIGHT_PX))
+                .overflow_hidden(),
+        );
+        let a_cr = Rc::clone(&actions);
+        let d_cr = dispatcher.clone();
+        let last_cw = Rc::new(Cell::new(0.0f32));
+        ctx.window.on_layout_change(curve_host, move |geom, _| {
+            let w = geom.world_rect.size.width.0;
+            let h = geom.world_rect.size.height.0;
+            if w.is_finite() && h.is_finite() && w > 1.0 && (w - last_cw.get()).abs() > 0.5 {
+                last_cw.set(w);
+                push_action(
+                    &a_cr,
+                    &d_cr,
+                    ViewAction::OverviewViewportResized {
+                        width: w,
+                        height: h,
+                    },
+                );
+            }
+        });
+        let curve_base = ctx.mount_chart(
+            curve_host,
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
+        );
+        ctx.set_local_layer(curve_base, LocalLayer::Base);
+        set_pointer_transparent(ctx, curve_base);
+
+        let curve_hover = ctx.mount_chart(
+            curve_host,
+            ChartContent::new(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
+        );
+        ctx.set_local_layer(curve_hover, LocalLayer::Overlay);
+        set_pointer_transparent(ctx, curve_hover);
+
+        let tick_ts_y =
+            single_line_ts(&theme, TextRole::NumericCompact, p.text_dim, TextAlign::End);
+        let tick_ts_x = single_line_ts(
+            &theme,
+            TextRole::NumericCompact,
+            p.text_dim,
+            TextAlign::Center,
+        );
+        let curve_y_ticks: [FixedBoxText; MAX_OVERVIEW_Y_TICKS] = std::array::from_fn(|_| {
+            let n = ctx.mount_text_styled(
+                curve_host,
+                SmolStr::new_static(""),
+                tick_ts_y.clone(),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(2.0), px(0.0))
+                    .width(px(52.0)),
+            );
+            set_pointer_transparent(ctx, n);
+            ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+            FixedBoxText::new(n, SmolStr::new_static(""), &tick_ts_y)
+        });
+        let curve_x_ticks: [FixedBoxText; MAX_OVERVIEW_X_TICKS] = std::array::from_fn(|_| {
+            let n = ctx.mount_text_styled(
+                curve_host,
+                SmolStr::new_static(""),
+                tick_ts_x.clone(),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .width(px(56.0)),
+            );
+            set_pointer_transparent(ctx, n);
+            ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
+            FixedBoxText::new(n, SmolStr::new_static(""), &tick_ts_x)
+        });
+
+        let curve_empty = ctx.mount_text(
+            curve_host,
+            lang.text("widget.hyperliquid_wallet.analytics.no_data"),
+            TextRole::Meta,
+            p.text_muted,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(12.0), px(70.0)),
+        );
+        set_pointer_transparent(ctx, curve_empty);
+
+        let a_ch = Rc::clone(&actions);
+        let d_ch = dispatcher.clone();
+        ctx.window
+            .on_event(curve_host, EventPhase::Target, move |ev, _| {
+                match ev.event {
+                    RoutedEvent::PointerMove { position, .. } => {
+                        let local_x = position.x.0 - ev.current_rect.origin.x.0;
+                        let local_y = position.y.0 - ev.current_rect.origin.y.0;
+                        push_action(
+                            &a_ch,
+                            &d_ch,
+                            ViewAction::OverviewCurveHover {
+                                local_x,
+                                local_y,
+                                screen_pos: position,
+                            },
+                        );
+                    }
+                    RoutedEvent::PointerLeave => {
+                        push_action(&a_ch, &d_ch, ViewAction::OverviewCurveLeave);
+                    }
+                    _ => {}
+                }
+                Propagation::Continue
             });
 
-        let q_sb = Rc::clone(&actions);
-        let w_sb = dispatcher;
-        let scrollbar = OverlayScrollbar::vertical().mount(ctx, cards_viewport, move |next_y| {
-            q_sb.borrow_mut()
-                .push(ViewAction::SetOverviewScroll(next_y));
-            w_sb.wake();
-        });
+        let hc_date_slot: Rc<RefCell<Option<FixedBoxText>>> = Rc::new(RefCell::new(None));
+        let hc_val_slot: Rc<RefCell<Option<FixedBoxText>>> = Rc::new(RefCell::new(None));
+        let hd_ref = Rc::clone(&hc_date_slot);
+        let hv_ref = Rc::clone(&hc_val_slot);
+        let curve_hover_card = HoverCard::new()
+            .side(PopupSide::Top)
+            .align(PopupAlign::Center)
+            .width(px(164.0))
+            .animate_enter(false)
+            .mount_persistent(ctx, move |c, root| {
+                let d_ts = single_line_ts(
+                    &c.theme,
+                    TextRole::Meta,
+                    c.theme.palette.text_muted,
+                    TextAlign::Start,
+                );
+                let dn = c.mount_text_styled(
+                    root,
+                    SmolStr::new_static(""),
+                    d_ts.clone(),
+                    LayoutStyle::default().width_percent(1.0),
+                );
+                set_pointer_transparent(c, dn);
+                let v_ts = single_line_ts(
+                    &c.theme,
+                    TextRole::Numeric,
+                    c.theme.palette.text_primary,
+                    TextAlign::Start,
+                );
+                let vn = c.mount_text_styled(
+                    root,
+                    SmolStr::new_static(""),
+                    v_ts.clone(),
+                    LayoutStyle::default().width_percent(1.0),
+                );
+                set_pointer_transparent(c, vn);
+                *hd_ref.borrow_mut() = Some(FixedBoxText::new(dn, SmolStr::new_static(""), &d_ts));
+                *hv_ref.borrow_mut() = Some(FixedBoxText::new(vn, SmolStr::new_static(""), &v_ts));
+            });
+        let curve_hc_date = hc_date_slot.borrow_mut().take().expect("curve hover date");
+        let curve_hc_val = hc_val_slot.borrow_mut().take().expect("curve hover val");
 
-        let hover_card = OverviewHoverCardDom::mount(ctx);
+        let top_pos_card = ctx.mount_surface(
+            single_col,
+            SurfaceRole::SectionCard,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .padding(LogicalEdges::all(sp.sm))
+                .gap(px(0.0), sp.xs),
+        );
+        let tp_txt = lang.text("widget.hyperliquid_wallet.overview.top_positions");
+        let tp_node = ctx.mount_text_styled(
+            top_pos_card,
+            tp_txt.clone(),
+            ct_ts.clone(),
+            LayoutStyle::default().width_percent(1.0),
+        );
+        let top_pos_title = FixedBoxText::new(tp_node, tp_txt, &ct_ts);
+        let top_pos_empty = ctx.mount_text(
+            top_pos_card,
+            lang.text("widget.hyperliquid_wallet.empty.no_positions"),
+            TextRole::Meta,
+            p.text_muted,
+            LayoutStyle::default().padding(LogicalEdges::xy(px(0.0), sp.xs)),
+        );
+        let mut top_pos_slots = Vec::with_capacity(TOP_POS_POOL);
+        for _ in 0..TOP_POS_POOL {
+            top_pos_slots.push(mount_top_pos_slot(ctx, top_pos_card, &actions, &dispatcher));
+        }
 
         Self {
-            root,
-            sum_equity_lbl,
-            sum_equity_val,
-            sum_upnl_lbl,
-            sum_upnl_val,
-            sum_period_lbl,
-            sum_period_val,
-            sum_ls_lbl,
-            sum_ls_bar,
-            sum_ls_val,
-            last_sum_equity: (SmolStr::new_static(""), p.text_primary),
-            last_sum_upnl: (SmolStr::new_static(""), p.text_primary),
-            last_sum_period: (SmolStr::new_static(""), p.text_primary),
-            last_sum_ls: (SmolStr::new_static(""), p.text_secondary),
-            range_seg_host,
-            range_seg,
-            sort_select,
-            sort_dir_btn,
-            tag_select,
-            tags_cb_state,
-            chart_mode_host,
-            chart_mode_seg,
-            privacy_btn,
-            alerts_btn,
-            explorer_select,
-            refresh_btn,
-            manage_btn,
-            live_feed_btn,
-            cards_viewport,
-            cards_layer,
-            cards,
-            empty_notice,
-            empty_visible: false,
-            last_empty_text: SmolStr::new_static(""),
-            scrollbar,
-            hover_card,
-            last_hover_sig: None,
-            last_hover_pos: None,
-            visible: true,
+            multi_root,
+            table_panel,
+            table_header,
+            hdr_labels,
+            table_viewport,
+            table_slots,
+            table_pool: KeyedSlotPool::with_capacity(18),
+            table_scrollbar,
+            card_panel,
+            card_slots,
+            card_pool: KeyedSlotPool::with_capacity(18),
+            card_scrollbar,
+            single_root,
+            single_scroll,
+            curve_title,
+            curve_host,
+            curve_base,
+            curve_hover,
+            curve_empty,
+            curve_empty_shown: None,
+            curve_y_ticks,
+            curve_x_ticks,
+            curve_y_shown: [false; MAX_OVERVIEW_Y_TICKS],
+            curve_x_shown: [false; MAX_OVERVIEW_X_TICKS],
+            curve_hover_card,
+            curve_hc_date,
+            curve_hc_val,
+            curve_build: ChartBuildOutput::default(),
+            curve_points: Vec::new(),
+            curve_last_hover_idx: None,
+            curve_hover_active: false,
+            top_pos_title,
+            top_pos_empty,
+            top_pos_empty_shown: None,
+            top_pos_slots,
             scroll_y: 0.0,
-            scroll_y_ref: Rc::new(Cell::new(0.0)),
-            last_translate_y: 0.0,
-            has_translate_y: false,
-            last_vp_h: 480.0,
-            last_wallet_count: 0,
-            last_sb_state: (0.0, 0.0, 0.0),
-            last_tags_sig: initial_tags,
-            last_range_sig: None,
-            last_sort_sig: None,
-            last_tag_sel: None,
-            last_chart_mode_sig: None,
-            last_privacy_btn_sig: None,
-            last_alerts_btn_sig: None,
-            last_explorer_sig: None,
-            last_locale: Some(lang.current()),
-            last_mode: None,
+            viewport_w: 640.0,
+            viewport_h: 360.0,
+            content_h: 0.0,
+            grid_cols: 2,
+            last_is_single: None,
+            last_view_mode: None,
+            last_width_tier: None,
+            last_curve_sig: 0,
+            last_curve_privacy: None,
+            last_curve_cw: 200.0,
+            prev_flash_keys: Vec::with_capacity(32),
+            vis_flash_keys: Vec::with_capacity(32),
+            flash_actions: Vec::with_capacity(32),
             scratch: SceneScratch::default(),
+            actions,
+            dispatcher,
         }
-    }
-
-    pub const fn root(&self) -> NodeId {
-        self.root
     }
 
     pub const fn scroll_y(&self) -> f32 {
         self.scroll_y
     }
 
-    pub fn set_scroll_y(&mut self, next_y: f32) {
-        self.scroll_y = next_y.max(0.0);
-        self.scroll_y_ref.set(self.scroll_y);
+    pub fn set_scroll_y(&mut self, y: f32) {
+        let max_scroll = (self.content_h - self.viewport_h).max(0.0);
+        self.scroll_y = clamp_f32(y, 0.0, max_scroll);
     }
 
-    pub fn scroll_by(&mut self, delta_y: f32, count: usize) {
-        let content_h = count as f32 * CARD_STRIDE_PX;
-        let max_scroll = (content_h - self.last_vp_h).max(0.0);
-        let dy = if delta_y.is_finite() { delta_y } else { 0.0 };
-        self.scroll_y = clamp_f32(self.scroll_y + dy, 0.0, max_scroll);
-        self.scroll_y_ref.set(self.scroll_y);
-    }
-
-    pub fn scroll_only(&mut self, window: &mut Window, next_y: f32) -> bool {
-        if let Some(geom) = window.node_geometry(self.cards_viewport) {
-            let h = geom.world_rect.size.height.value();
-            if h > 24.0 {
-                self.last_vp_h = h;
-            }
-        }
-        let vp_h = self.last_vp_h;
-        let count = self.last_wallet_count;
-        let content_h = count as f32 * CARD_STRIDE_PX;
-        let max_scroll = (content_h - vp_h).max(0.0);
-        let clamped = if next_y.is_finite() {
-            clamp_f32(next_y, 0.0, max_scroll)
-        } else {
-            self.scroll_y
-        };
-        if (self.scroll_y - clamped).abs() <= 0.05 {
-            return false;
-        }
-        self.scroll_y = clamped;
-        self.scroll_y_ref.set(clamped);
-
-        let next_ty = -clamped;
-        if (self.last_translate_y - next_ty).abs() > 0.05 {
-            if next_ty.abs() <= 0.05 {
-                self.last_translate_y = 0.0;
-                if self.has_translate_y {
-                    self.has_translate_y = false;
-                    window.clear_motion_property(self.cards_layer, PropertyKind::TranslateY);
-                }
-            } else {
-                self.last_translate_y = next_ty;
-                self.has_translate_y = true;
-                window.set_motion_scalar(self.cards_layer, PropertyKind::TranslateY, next_ty);
-            }
-        }
-
-        let mut needs_sync = false;
-        for (slot_idx, card) in self.cards.iter_mut().enumerate().take(count) {
-            let card_top = slot_idx as f32 * CARD_STRIDE_PX;
-            let card_bot = card_top + CARD_HEIGHT_PX;
-            let in_view = card_bot >= clamped - 4.0 && card_top <= clamped + vp_h + 4.0;
-            if !card.active {
-                if in_view {
-                    needs_sync = true;
-                }
-                continue;
-            }
-            if card.in_view != in_view {
-                card.in_view = in_view;
-                if in_view {
-                    if card.has_opacity_motion {
-                        card.has_opacity_motion = false;
-                        window.clear_motion_property(card.root, PropertyKind::Opacity);
-                    }
-                } else {
-                    card.has_opacity_motion = true;
-                    window.set_motion_scalar(card.root, PropertyKind::Opacity, 0.0);
-                }
-                window.set_pointer_transparent(card.root, !in_view);
-                window.set_a11y_hidden(card.root, !in_view);
-                if in_view && card.data_stale {
-                    needs_sync = true;
-                }
-            }
-        }
-
-        let sb_state = (vp_h, content_h, clamped);
-        if (sb_state.0 - self.last_sb_state.0).abs() > 0.25
-            || (sb_state.1 - self.last_sb_state.1).abs() > 0.25
-            || (sb_state.2 - self.last_sb_state.2).abs() > 0.25
-        {
-            self.last_sb_state = sb_state;
-            self.scrollbar.sync(window, vp_h, content_h, clamped);
-        }
-
-        needs_sync
-    }
-
-    pub fn set_visible(&mut self, window: &mut Window, theme: &Theme, visible: bool) {
-        if self.visible == visible {
-            return;
-        }
-        self.visible = visible;
-        if !visible {
-            self.hide_hover(window, theme);
-        }
-        let lay = if visible {
-            ls().column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden()
-        } else {
-            ls().display_none()
-        };
-        let _ = window.set_layout_style(self.root, lay);
-    }
-
-    pub fn hide_hover(&mut self, window: &mut Window, theme: &Theme) {
-        if let Some((prev_slot, _, _, _)) = self.last_hover_sig.take()
-            && let Some(card) = self.cards.get(prev_slot)
-        {
-            window.set_chart(card.hover_chart, ChartContent::new());
-        }
-        self.last_hover_pos = None;
-        self.hover_card.hide(window, theme);
-    }
-
-    pub fn handle_chart_hover(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        lang: &LanguageState,
-        config: &HyperliquidWalletConfig,
-        engine: &mut WalletEngine,
-        time_zone: UtcOffset,
-        now_ms: i64,
-        slot: usize,
-        screen_pos: LogicalPoint,
-    ) {
-        let Some(card) = self.cards.get(slot) else {
-            return;
-        };
-        if !card.active || !card.in_view {
-            return;
-        }
-        let Some(addr) = *card.bound_addr.borrow() else {
-            return;
-        };
-        let rect = window.node_screen_rect(card.chart_box);
-        let local_x = screen_pos.x.0 - rect.origin.x.0;
-        let local_y = screen_pos.y.0 - rect.origin.y.0;
-
-        let snapped_idx = match &card.scene_cache {
-            CardSceneCache::Equity(base, _) => base.plot.x_to_index(local_x, base.point_count),
-            CardSceneCache::Timeline(base) => {
-                timeline_hit_bucket(base, local_x).map(|(idx, _, _)| idx)
-            }
-            CardSceneCache::None => None,
-        };
-
-        let Some(idx) = snapped_idx else {
-            self.hide_hover(window, theme);
-            return;
-        };
-
-        let sig = (slot, addr, idx, config.privacy_mode);
-        if self.last_hover_sig == Some(sig) {
-            let moved_enough = self.last_hover_pos.is_none_or(|prev| {
-                (screen_pos.x.0 - prev.x.0).abs() >= 4.0 || (screen_pos.y.0 - prev.y.0).abs() >= 4.0
-            });
-            if moved_enough {
-                self.last_hover_pos = Some(screen_pos);
-                self.hover_card
-                    .handle
-                    .show_at_point(window, screen_pos, None, theme);
-            }
-            return;
-        }
-
-        if let Some((prev_slot, _, _, _)) = self.last_hover_sig
-            && prev_slot != slot
-            && let Some(prev_card) = self.cards.get(prev_slot)
-        {
-            window.set_chart(prev_card.hover_chart, ChartContent::new());
-        }
-
-        let Some(wallet) = engine.wallets.get_mut(&addr) else {
-            return;
-        };
-
-        let hover_frame = match &card.scene_cache {
-            CardSceneCache::Equity(base, pa) => build_equity_pnl_hover(
-                pa,
-                EquityChartMode::Equity,
-                base,
-                local_x,
-                local_y,
-                time_zone,
-                config.privacy_mode,
-                theme,
-                lang,
-            ),
-            CardSceneCache::Timeline(base) => {
-                let tl = wallet.execution_timeline(TimelineWindow::H24, now_ms, 24);
-                build_timeline_hover(TimelineHoverParams {
-                    timeline: tl,
-                    metric: TimelineMetric::Notional,
-                    base,
-                    local_x,
-                    local_y,
-                    time_zone,
-                    privacy_mode: config.privacy_mode,
-                    theme,
-                    lang,
-                })
-            }
-            CardSceneCache::None => None,
-        };
-
-        if let Some(frame) = hover_frame {
-            self.last_hover_sig = Some(sig);
-            self.last_hover_pos = Some(screen_pos);
-            self.hover_card
-                .show_frame(window, theme, &frame, screen_pos);
-            window.set_chart(card.hover_chart, frame.hover_content);
-        } else {
-            self.hide_hover(window, theme);
+    pub fn scroll_by(&mut self, delta: f32) {
+        if delta.is_finite() {
+            self.set_scroll_y(self.scroll_y + delta);
         }
     }
 
-    pub fn handle_chart_leave(&mut self, window: &mut Window, theme: &Theme, slot: usize) {
-        if let Some((prev_slot, _, _, _)) = self.last_hover_sig
-            && prev_slot == slot
-        {
-            self.hide_hover(window, theme);
+    pub fn set_viewport(&mut self, width: f32, height: f32) {
+        if width.is_finite() && width > 1.0 {
+            self.viewport_w = width;
+        }
+        if height.is_finite() && height > 1.0 {
+            self.viewport_h = height;
         }
     }
 
-    pub fn sync_privacy_button(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        lang: &LanguageState,
-        privacy_mode: bool,
-    ) {
-        if self.last_privacy_btn_sig == Some(privacy_mode) {
-            return;
-        }
-        self.last_privacy_btn_sig = Some(privacy_mode);
-        self.privacy_btn.set_icon(
-            window,
-            if privacy_mode {
-                IconName::EyeOff
-            } else {
-                IconName::Eye
-            },
-            theme,
-        );
-        self.privacy_btn.set_active(window, privacy_mode, theme);
-        window.set_a11y_label(
-            self.privacy_btn.root(),
-            lang.text(if privacy_mode {
-                "widget.hyperliquid_wallet.privacy_show"
-            } else {
-                "widget.hyperliquid_wallet.privacy_hide"
-            }),
-        );
+    pub fn first_row_stream_badge_node(&self) -> Option<NodeId> {
+        self.table_slots
+            .iter()
+            .find(|s| s.visible)
+            .map(|s| s.stream_badge.root())
+            .or_else(|| {
+                self.card_slots
+                    .iter()
+                    .find(|s| s.visible)
+                    .map(|s| s.stream_badge.root())
+            })
     }
 
     pub fn sync(
         &mut self,
         ctx: &mut UiContext<'_>,
-        params: OverviewSyncParams<'_>,
-        engine: &mut WalletEngine,
-        actions: &Rc<RefCell<Vec<ViewAction>>>,
-        dispatcher: &Dispatcher,
+        flash: &mut TickFlashTracker,
+        input: &OverviewSyncInput<'_>,
     ) {
-        if !self.visible {
-            return;
-        }
-        let OverviewSyncParams {
-            lang,
-            config,
-            ordered_wallets,
-            mode,
-            time_zone,
-            now_ms,
-            sync_toolbar,
-        } = params;
-        let theme = ctx.theme.clone();
-        let p = theme.palette;
-        let window = &mut *ctx.window;
-
-        if self.last_mode != Some(mode) {
-            self.last_mode = Some(mode);
-            let show_narrow_feed = matches!(mode, LayoutMode::CompactNarrow);
-            let _ = window.set_layout_style(
-                self.live_feed_btn.root(),
-                if show_narrow_feed {
-                    row_c(4.0)
-                        .height(ui::theme::ControlSize::Xs.height())
-                        .padding(LogicalEdges::xy(
-                            ui::theme::ControlSize::Xs.pad_x(),
-                            px(0.0),
-                        ))
-                        .justify_center()
+        if self.last_is_single != Some(input.is_single_wallet) {
+            self.last_is_single = Some(input.is_single_wallet);
+            let _ = ctx.window.set_layout_style(
+                self.multi_root,
+                if input.is_single_wallet {
+                    LayoutStyle::default().display_none()
                 } else {
-                    ls().display_none()
-                },
-            );
-            let _ = window.set_layout_style(
-                self.explorer_select.root(),
-                if show_narrow_feed {
-                    ls().display_none()
-                } else {
-                    row_c(4.0)
-                        .height(ui::theme::ControlSize::Xs.height())
-                        .width(px(120.0))
-                        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                        .justify_between()
+                    LayoutStyle::default()
+                        .column()
+                        .fill()
+                        .min_size(px(0.0), px(0.0))
                         .overflow_hidden()
                 },
             );
-            let _ = window.set_layout_style(
-                self.sum_ls_lbl,
-                if show_narrow_feed {
-                    ls().display_none()
+            let _ = ctx.window.set_layout_style(
+                self.single_root,
+                if input.is_single_wallet {
+                    LayoutStyle::default()
+                        .column()
+                        .fill()
+                        .min_size(px(0.0), px(0.0))
+                        .overflow_hidden()
                 } else {
-                    ls().flex_shrink(1.0).min_width(px(0.0)).overflow_hidden()
+                    LayoutStyle::default().display_none()
                 },
             );
         }
 
-        let locale_changed = self.last_locale != Some(lang.current());
-        if locale_changed {
-            self.last_locale = Some(lang.current());
-            ctx.window.set_text(
-                self.sum_equity_lbl,
-                lang.text("widget.hyperliquid_wallet.total_equity"),
-            );
-            ctx.window.set_text(
-                self.sum_upnl_lbl,
-                lang.text("widget.hyperliquid_wallet.unrealized_pnl"),
-            );
-            ctx.window.set_text(
-                self.sum_period_lbl,
-                lang.text("widget.hyperliquid_wallet.period_pnl"),
-            );
-            ctx.window.set_text(
-                self.sum_ls_lbl,
-                lang.text("widget.hyperliquid_wallet.long_short_ratio"),
-            );
-            self.alerts_btn.set_label(
-                ctx.window,
-                lang.text("widget.hyperliquid_wallet.alerts_button"),
-            );
-            self.manage_btn.set_label(
-                ctx.window,
-                lang.text("widget.hyperliquid_wallet.manage_wallets"),
-            );
-            self.live_feed_btn.set_label(
-                ctx.window,
-                lang.text("widget.hyperliquid_wallet.nav_live_feed"),
-            );
-            ctx.window.set_a11y_label(
-                self.sort_dir_btn.root(),
-                lang.text("widget.hyperliquid_wallet.sort_by"),
-            );
-            ctx.window.set_a11y_label(
-                self.refresh_btn.root(),
-                lang.text("widget.hyperliquid_wallet.refresh_all"),
-            );
-            ctx.window.set_a11y_label(
-                self.privacy_btn.root(),
-                lang.text(if config.privacy_mode {
-                    "widget.hyperliquid_wallet.privacy_show"
+        if input.is_single_wallet {
+            self.sync_single_wallet(ctx, input);
+            return;
+        }
+
+        if self.last_view_mode != Some(input.view_mode) {
+            self.last_view_mode = Some(input.view_mode);
+            self.scroll_y = 0.0;
+            let show_table = input.view_mode == OverviewViewMode::Table;
+            let _ = ctx.window.set_layout_style(
+                self.table_panel,
+                if show_table {
+                    LayoutStyle::default()
+                        .column()
+                        .fill()
+                        .min_size(px(0.0), px(0.0))
+                        .overflow_hidden()
                 } else {
-                    "widget.hyperliquid_wallet.privacy_hide"
-                }),
+                    LayoutStyle::default().display_none()
+                },
             );
-            ctx.window.clear_children(self.range_seg_host);
-            self.range_seg = mount_range_seg(
-                ctx,
-                self.range_seg_host,
-                config.portfolio_range,
-                Rc::clone(actions),
-                dispatcher.clone(),
-                lang,
-            );
-            ctx.window.clear_children(self.chart_mode_host);
-            self.chart_mode_seg = mount_chart_mode_seg(
-                ctx,
-                self.chart_mode_host,
-                config.overview_chart_mode,
-                Rc::clone(actions),
-                dispatcher.clone(),
-                lang,
+            let _ = ctx.window.set_layout_style(
+                self.card_panel,
+                if show_table {
+                    LayoutStyle::default().display_none()
+                } else {
+                    LayoutStyle::default()
+                        .relative()
+                        .column()
+                        .fill()
+                        .min_size(px(0.0), px(0.0))
+                        .overflow_hidden()
+                },
             );
         }
 
-        if sync_toolbar {
-            let range_sig = config.portfolio_range as u8;
-            if self.last_range_sig != Some(range_sig) {
-                self.last_range_sig = Some(range_sig);
-                let range_idx = PortfolioRange::ALL
-                    .iter()
-                    .position(|&r| r == config.portfolio_range)
-                    .unwrap_or(1);
-                self.range_seg.set_selected(ctx.window, range_idx, &theme);
-            }
+        match input.view_mode {
+            OverviewViewMode::Table => self.sync_comparison_table(ctx, flash, input),
+            OverviewViewMode::Cards => self.sync_card_grid(ctx, input),
+        }
+    }
 
-            let sort_sig = (config.wallet_sort_key as u8, config.wallet_sort_dir as u8);
-            if locale_changed || self.last_sort_sig != Some(sort_sig) {
-                self.last_sort_sig = Some(sort_sig);
-                let sort_idx = WalletSortKey::ALL
-                    .iter()
-                    .position(|&k| k == config.wallet_sort_key)
-                    .unwrap_or(0);
-                if locale_changed {
-                    self.sort_select.set_options(
-                        ctx.window,
-                        build_sort_options(lang),
-                        Some(sort_idx),
-                        &theme,
-                    );
+    fn sync_comparison_table(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        flash: &mut TickFlashTracker,
+        input: &OverviewSyncInput<'_>,
+    ) {
+        let is_narrow = input.width_tier == WidthTier::Narrow;
+        let is_wide = input.width_tier == WidthTier::Wide;
+        if self.last_width_tier != Some(input.width_tier) {
+            self.last_width_tier = Some(input.width_tier);
+            let sp = ctx.theme.spacing;
+            let _ = ctx.window.set_layout_style(
+                self.table_header,
+                if is_narrow {
+                    LayoutStyle::default().display_none()
                 } else {
-                    self.sort_select
-                        .set_selected(ctx.window, Some(sort_idx), &theme);
-                }
-                self.sort_dir_btn.set_icon(
-                    ctx.window,
-                    match config.wallet_sort_dir {
-                        SortDirection::Asc => IconName::SortAsc,
-                        SortDirection::Desc => IconName::SortDesc,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height(px(TABLE_HEADER_H_PX))
+                        .align_center()
+                        .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                        .gap(sp.sm, px(0.0))
+                        .flex_shrink(0.0)
+                        .overflow_hidden()
+                },
+            );
+        }
+
+        let dpr = ctx.window.scale().value();
+        let raw_row_h = if is_narrow {
+            TABLE_NARROW_ROW_H_PX
+        } else {
+            TABLE_ROW_H_PX
+        };
+        let row_h = effective_row_height(raw_row_h, dpr);
+        let vp_rect = ctx.window.node_screen_rect(self.table_viewport);
+        let vp_h = if vp_rect.size.height.0 > 1.0 {
+            vp_rect.size.height.0
+        } else {
+            (self.viewport_h - TABLE_HEADER_H_PX - 1.0).max(120.0)
+        };
+        self.content_h = (input.rows.len() as f32) * row_h;
+        let max_scroll = (self.content_h - vp_h).max(0.0);
+        self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll);
+        self.table_scrollbar
+            .sync(ctx.window, vp_h, self.content_h, self.scroll_y);
+
+        let needed = compute_visible_pool_count(vp_h, row_h, 2, 18);
+        if self.table_slots.len() < needed {
+            bump_counter(|c| c.overview_table_rebuilds += 1);
+            while self.table_slots.len() < needed {
+                self.table_slots.push(mount_overview_table_row(
+                    ctx,
+                    self.table_viewport,
+                    &self.actions,
+                    &self.dispatcher,
+                ));
+            }
+            self.table_pool.ensure_capacity(self.table_slots.len());
+        }
+
+        let first = ((self.scroll_y / row_h).floor().max(0.0) as usize)
+            .min(input.rows.len().saturating_sub(1));
+        let vis_count = ((vp_h / row_h).ceil() as usize + 2).min(self.table_slots.len());
+        let end = (first + vis_count).min(input.rows.len());
+
+        self.prev_flash_keys.clear();
+        for slot in &self.table_slots {
+            self.prev_flash_keys.push(slot.last_key);
+        }
+
+        if input.rows.is_empty() {
+            self.table_pool.clear();
+        } else {
+            self.table_pool
+                .reconcile(input.rows[first..end].iter().map(|r| r.key));
+        }
+
+        for &vac in self.table_pool.vacated() {
+            hide_overview_table_slot(ctx.window, &mut self.table_slots[vac]);
+        }
+
+        let theme_arc = std::sync::Arc::clone(&ctx.theme);
+        let theme: &Theme = &theme_arc;
+        let p = theme.palette;
+        let mask = PrivacyMask::new(input.privacy);
+        let tr = input.lang.translate();
+
+        for binding in self.table_pool.bindings() {
+            let row = &input.rows[first + binding.visible_index];
+            let slot = &mut self.table_slots[binding.slot];
+            let y = ((first + binding.visible_index) as f32) * row_h - self.scroll_y;
+            if !slot.visible || (slot.last_y - y).abs() > 0.05 {
+                ctx.window
+                    .set_motion_scalar(slot.root, PropertyKind::TranslateY, y);
+                slot.last_y = y;
+            }
+            if !slot.visible {
+                ctx.window
+                    .set_motion_scalar(slot.root, PropertyKind::Opacity, 1.0);
+                ctx.window.set_pointer_transparent(slot.root, false);
+                ctx.window.set_a11y_hidden(slot.root, false);
+                ctx.window.set_focus_policy(slot.root, FocusPolicy::TabStop);
+                slot.visible = true;
+            }
+            if slot.last_tier != Some(input.width_tier) {
+                slot.last_tier = Some(input.width_tier);
+                let _ = ctx.window.set_layout_style(
+                    slot.margin_wrap,
+                    if is_narrow {
+                        LayoutStyle::default().display_none()
+                    } else {
+                        LayoutStyle::default().width(px(88.0)).flex_shrink(0.0)
                     },
-                    &theme,
+                );
+                let _ = ctx.window.set_layout_style(
+                    slot.pos_wrap,
+                    if is_narrow {
+                        LayoutStyle::default().display_none()
+                    } else {
+                        LayoutStyle::default().width(px(64.0)).flex_shrink(0.0)
+                    },
+                );
+                let _ = ctx.window.set_layout_style(
+                    slot.carry_wrap,
+                    if is_wide {
+                        LayoutStyle::default().width(px(82.0)).flex_shrink(0.0)
+                    } else {
+                        LayoutStyle::default().display_none()
+                    },
                 );
             }
 
-            let all_tags = config.all_tags();
-            let tags_changed = all_tags != self.last_tags_sig;
-            if locale_changed
-                || tags_changed
-                || self.last_tag_sel.as_ref() != Some(&config.tag_filter)
-            {
-                self.last_tag_sel = Some(config.tag_filter.clone());
-                let sel_idx = config
-                    .tag_filter
-                    .as_ref()
-                    .and_then(|tf| {
-                        all_tags
-                            .iter()
-                            .position(|t| t.eq_ignore_ascii_case(tf.as_str()))
-                    })
-                    .map_or(0, |i| i + 1);
-                if tags_changed || locale_changed {
-                    *self.tags_cb_state.borrow_mut() = all_tags.clone();
-                    self.last_tags_sig = all_tags;
-                    let opts = build_tag_options(&self.last_tags_sig, lang);
-                    self.tag_select
-                        .set_options(ctx.window, opts, Some(sel_idx), &theme);
-                } else {
-                    self.tag_select
-                        .set_selected(ctx.window, Some(sel_idx), &theme);
-                }
+            slot.bound_addr.set(Some(row.address));
+            slot.last_key = Some(row.key);
+            slot.last_row_idx = Some(first + binding.visible_index);
+
+            let dot_col = p.follow_groups[(row.color_slot as usize) % p.follow_groups.len()].dot;
+            if slot.last_color != Some(dot_col) {
+                slot.last_color = Some(dot_col);
+                let _ = ctx.window.set_visual_style(
+                    slot.color_dot,
+                    VisualStyle::default()
+                        .with_background(dot_col)
+                        .with_radius(theme.radius.pill),
+                );
+            }
+            if slot.last_pinned != row.pinned {
+                slot.last_pinned = row.pinned;
+                ctx.window.set_motion_scalar(
+                    slot.pin_icon,
+                    PropertyKind::Opacity,
+                    if row.pinned { 1.0 } else { 0.0 },
+                );
             }
 
-            let cm_sig = config.overview_chart_mode as u8;
-            if self.last_chart_mode_sig != Some(cm_sig) {
-                self.last_chart_mode_sig = Some(cm_sig);
-                let cm_idx = OverviewChartMode::ALL
-                    .iter()
-                    .position(|&m| m == config.overview_chart_mode)
-                    .unwrap_or(0);
-                self.chart_mode_seg.set_selected(ctx.window, cm_idx, &theme);
-            }
+            let name_ts = single_line_ts(
+                theme,
+                TextRole::ControlLabel,
+                p.text_primary,
+                TextAlign::Start,
+            );
+            slot.name
+                .sync_styled(ctx.window, row.display_name.clone(), name_ts);
+            let sub_txt = format_short_address(row.address);
+            let sub_ts = single_line_ts(theme, TextRole::Meta, p.text_dim, TextAlign::Start);
+            slot.sub_meta.sync_styled(ctx.window, sub_txt, sub_ts);
 
-            self.sync_privacy_button(ctx.window, &theme, lang, config.privacy_mode);
+            let stream = (input.stream_lookup)(row.address);
+            slot.stream_badge
+                .sync(ctx.window, theme, &stream, input.now_ms, tr);
 
-            if locale_changed || self.last_alerts_btn_sig != Some(config.alerts.enabled) {
-                self.last_alerts_btn_sig = Some(config.alerts.enabled);
-                self.alerts_btn
-                    .set_active(ctx.window, config.alerts.enabled, &theme);
-            }
-
-            let exp_sig = config.explorer as u8;
-            if locale_changed || self.last_explorer_sig != Some(exp_sig) {
-                self.last_explorer_sig = Some(exp_sig);
-                let exp_idx = ExplorerProvider::ALL
-                    .iter()
-                    .position(|&e| e == config.explorer)
-                    .unwrap_or(0);
-                if locale_changed {
-                    self.explorer_select.set_options(
-                        ctx.window,
-                        build_explorer_options(lang),
-                        Some(exp_idx),
-                        &theme,
-                    );
-                } else {
-                    self.explorer_select
-                        .set_selected(ctx.window, Some(exp_idx), &theme);
-                }
-            }
-        }
-        let window = &mut *ctx.window;
-
-        let summary = engine.aggregate_summary(config);
-        let eq_txt = PrivacyMask::compact_usd(summary.total_equity, config.privacy_mode);
-        let up_txt = PrivacyMask::signed_compact_usd(summary.total_upnl, config.privacy_mode);
-        let up_col = if summary.total_upnl.is_zero() {
-            p.text_primary
-        } else {
-            theme.market_color(summary.total_upnl > Decimal::ZERO)
-        };
-        let pp_txt = PrivacyMask::signed_compact_usd(summary.total_period_pnl, config.privacy_mode);
-        let pp_col = if summary.total_period_pnl.is_zero() {
-            p.text_primary
-        } else {
-            theme.market_color(summary.total_period_pnl > Decimal::ZERO)
-        };
-        let long_pct = (summary.long_ratio * 100.0).round();
-        let short_pct = (100.0 - long_pct).max(0.0);
-        let ls_txt = format_smolstr!("{long_pct:.0}% / {short_pct:.0}%");
-
-        update_text_diff(
-            window,
-            self.sum_equity_val,
-            &mut self.last_sum_equity,
-            eq_txt,
-            p.text_primary,
-        );
-        update_text_diff(
-            window,
-            self.sum_upnl_val,
-            &mut self.last_sum_upnl,
-            up_txt,
-            up_col,
-        );
-        update_text_diff(
-            window,
-            self.sum_period_val,
-            &mut self.last_sum_period,
-            pp_txt,
-            pp_col,
-        );
-        update_text_diff(
-            window,
-            self.sum_ls_val,
-            &mut self.last_sum_ls,
-            ls_txt,
-            p.text_secondary,
-        );
-        self.sum_ls_bar
-            .set_ratio(window, summary.long_ratio as f32, 120.0);
-
-        if let Some(geom) = window.node_geometry(self.cards_viewport) {
-            let h = geom.world_rect.size.height.value();
-            if h > 24.0 {
-                self.last_vp_h = h;
-            }
-        }
-        let vp_h = self.last_vp_h;
-        self.last_wallet_count = ordered_wallets.len();
-        let content_h = ordered_wallets.len() as f32 * CARD_STRIDE_PX;
-        let max_scroll = (content_h - vp_h).max(0.0);
-        self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll);
-        self.scroll_y_ref.set(self.scroll_y);
-
-        let next_ty = -self.scroll_y;
-        if (self.last_translate_y - next_ty).abs() > 0.05 {
-            if next_ty.abs() <= 0.05 {
-                self.last_translate_y = 0.0;
-                if self.has_translate_y {
-                    self.has_translate_y = false;
-                    window.clear_motion_property(self.cards_layer, PropertyKind::TranslateY);
-                }
+            let num_ts =
+                |col: Color| single_line_ts(theme, TextRole::NumericCompact, col, TextAlign::End);
+            slot.equity.sync_styled(
+                ctx.window,
+                mask.compact_usd(row.metrics.total_equity),
+                num_ts(p.text_primary),
+            );
+            let upnl_col = if row.metrics.total_upnl > 0.0 {
+                p.market_up
+            } else if row.metrics.total_upnl < 0.0 {
+                p.market_down
             } else {
-                self.last_translate_y = next_ty;
-                self.has_translate_y = true;
-                window.set_motion_scalar(self.cards_layer, PropertyKind::TranslateY, next_ty);
-            }
-        }
-
-        if ordered_wallets.is_empty() && !config.wallets.is_empty() {
-            let msg = lang.text("widget.hyperliquid_wallet.empty_filtered_wallets");
-            if !self.empty_visible || self.last_empty_text != msg {
-                self.empty_visible = true;
-                self.last_empty_text = msg.clone();
-                window.set_text_paint_only(self.empty_notice, msg);
-                window.set_motion_scalar(self.empty_notice, PropertyKind::Opacity, 1.0);
-            }
-        } else if self.empty_visible {
-            self.empty_visible = false;
-            self.last_empty_text = SmolStr::new_static("");
-            window.set_text_paint_only(self.empty_notice, SmolStr::new_static(""));
-            window.set_motion_scalar(self.empty_notice, PropertyKind::Opacity, 0.0);
-        }
-
-        let sp = theme.spacing;
-        for (slot_idx, card) in self.cards.iter_mut().enumerate() {
-            let Some(&addr) = ordered_wallets.get(slot_idx) else {
-                if card.active {
-                    card.active = false;
-                    card.in_view = false;
-                    card.data_stale = false;
-                    if card.has_opacity_motion {
-                        card.has_opacity_motion = false;
-                        window.clear_motion_property(card.root, PropertyKind::Opacity);
-                    }
-                    let _ = window.set_layout_style(card.root, ls().display_none());
-                    window.set_pointer_transparent(card.root, true);
-                    window.set_a11y_hidden(card.root, true);
-                }
-                *card.bound_addr.borrow_mut() = None;
-                continue;
+                p.text_secondary
             };
+            slot.upnl.sync_styled(
+                ctx.window,
+                mask.signed_compact_usd(row.metrics.total_upnl),
+                num_ts(upnl_col),
+            );
+            let risk_col = if row.metrics.margin_usage_pct >= 80.0 {
+                p.danger
+            } else if row.metrics.margin_usage_pct >= 60.0 {
+                p.warning
+            } else {
+                p.text_secondary
+            };
+            slot.margin_risk.sync_styled(
+                ctx.window,
+                format_pct(row.metrics.margin_usage_pct),
+                num_ts(risk_col),
+            );
+            slot.positions.sync_styled(
+                ctx.window,
+                format_smolstr!("{}", row.metrics.position_count),
+                num_ts(p.text_secondary),
+            );
+            let carry_col = if row.metrics.carry_24h_usd > 0.0 {
+                p.market_up
+            } else if row.metrics.carry_24h_usd < 0.0 {
+                p.market_down
+            } else {
+                p.text_muted
+            };
+            slot.carry.sync_styled(
+                ctx.window,
+                mask.signed_compact_usd(row.metrics.carry_24h_usd),
+                num_ts(carry_col),
+            );
+        }
 
-            let card_top = slot_idx as f32 * CARD_STRIDE_PX;
-            let card_bot = card_top + CARD_HEIGHT_PX;
-            let in_view = card_bot >= self.scroll_y - 4.0 && card_top <= self.scroll_y + vp_h + 4.0;
-            let addr_changed = *card.bound_addr.borrow() != Some(addr);
-            if addr_changed {
-                *card.bound_addr.borrow_mut() = Some(addr);
+        self.vis_flash_keys.clear();
+        for slot in &self.table_slots {
+            self.vis_flash_keys.push(slot.last_key);
+        }
+        let reduce_motion = ctx.window.reduce_motion() || theme.config.reduce_motion;
+        flash.reconcile_slots(
+            &self.vis_flash_keys,
+            &self.prev_flash_keys,
+            input.now_s,
+            reduce_motion,
+            &mut self.flash_actions,
+        );
+        for (slot, &action) in self.table_slots.iter().zip(self.flash_actions.iter()) {
+            apply_flash_action(ctx.window, slot.flash_bar, theme, action);
+        }
+    }
+
+    fn sync_card_grid(&mut self, ctx: &mut UiContext<'_>, input: &OverviewSyncInput<'_>) {
+        let vp_rect = ctx.window.node_screen_rect(self.card_panel);
+        let vp_w = if vp_rect.size.width.0 > 1.0 {
+            vp_rect.size.width.0
+        } else {
+            self.viewport_w.max(240.0)
+        };
+        let vp_h = if vp_rect.size.height.0 > 1.0 {
+            vp_rect.size.height.0
+        } else {
+            self.viewport_h.max(160.0)
+        };
+        let inner_w = (vp_w - CARD_PAD_PX * 2.0).max(120.0);
+        let (cols, card_w) = solve_grid_columns(inner_w, self.grid_cols);
+        self.grid_cols = cols;
+
+        let stride_y = CARD_HEIGHT_PX + OVERVIEW_CARD_GAP_PX;
+        let total_rows = input.rows.len().div_ceil(cols);
+        self.content_h = if total_rows == 0 {
+            0.0
+        } else {
+            CARD_PAD_PX * 2.0 + (total_rows as f32) * stride_y - OVERVIEW_CARD_GAP_PX
+        };
+        let max_scroll = (self.content_h - vp_h).max(0.0);
+        self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll);
+        self.card_scrollbar
+            .sync(ctx.window, vp_h, self.content_h, self.scroll_y);
+
+        let vis_rows = ((vp_h / stride_y).ceil() as usize + 2).max(2);
+        let needed = (vis_rows * cols).clamp(6, 48);
+        if self.card_slots.len() < needed {
+            bump_counter(|c| c.overview_card_rebuilds += 1);
+            while self.card_slots.len() < needed {
+                self.card_slots.push(mount_overview_card(
+                    ctx,
+                    self.card_panel,
+                    &self.actions,
+                    &self.dispatcher,
+                ));
             }
+            self.card_pool.ensure_capacity(self.card_slots.len());
+        }
 
-            if !card.active {
-                if !in_view {
-                    card.data_stale = true;
-                    continue;
-                }
-                card.active = true;
-                card.in_view = true;
-                if card.has_opacity_motion {
-                    card.has_opacity_motion = false;
-                    window.clear_motion_property(card.root, PropertyKind::Opacity);
-                }
-                let _ = window.set_layout_style(
-                    card.root,
-                    ls().absolute()
-                        .inset_xy(px(0.0), px(card_top))
+        let first_row = ((self.scroll_y / stride_y).floor().max(0.0) as usize)
+            .min(total_rows.saturating_sub(1));
+        let first_idx = (first_row * cols).min(input.rows.len());
+        let end_idx = (first_idx + self.card_slots.len()).min(input.rows.len());
+
+        if input.rows.is_empty() {
+            self.card_pool.clear();
+        } else {
+            self.card_pool
+                .reconcile(input.rows[first_idx..end_idx].iter().map(|r| r.key));
+        }
+
+        for &vac in self.card_pool.vacated() {
+            hide_overview_card_slot(ctx.window, &mut self.card_slots[vac]);
+        }
+
+        let theme_arc = std::sync::Arc::clone(&ctx.theme);
+        let theme: &Theme = &theme_arc;
+        let p = theme.palette;
+        let sp = theme.spacing;
+        let mask = PrivacyMask::new(input.privacy);
+        let tr = input.lang.translate();
+
+        for binding in self.card_pool.bindings() {
+            let item_idx = first_idx + binding.visible_index;
+            let row = &input.rows[item_idx];
+            let slot = &mut self.card_slots[binding.slot];
+            let grid_r = item_idx / cols;
+            let grid_c = item_idx % cols;
+            let x = CARD_PAD_PX + (grid_c as f32) * (card_w + OVERVIEW_CARD_GAP_PX);
+            let y = CARD_PAD_PX + (grid_r as f32) * stride_y - self.scroll_y;
+
+            if (slot.last_w - card_w).abs() > 0.5 {
+                slot.last_w = card_w;
+                let _ = ctx.window.set_layout_style(
+                    slot.root,
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(0.0))
                         .column()
-                        .width_percent(1.0)
+                        .width(px(card_w))
                         .height(px(CARD_HEIGHT_PX))
                         .padding(LogicalEdges::all(sp.sm))
                         .gap(px(0.0), sp.xs)
                         .overflow_hidden(),
                 );
-                window.set_pointer_transparent(card.root, false);
-                window.set_a11y_hidden(card.root, false);
-            } else if card.in_view != in_view {
-                card.in_view = in_view;
-                if in_view {
-                    if card.has_opacity_motion {
-                        card.has_opacity_motion = false;
-                        window.clear_motion_property(card.root, PropertyKind::Opacity);
-                    }
-                } else {
-                    card.has_opacity_motion = true;
-                    window.set_motion_scalar(card.root, PropertyKind::Opacity, 0.0);
-                }
-                window.set_pointer_transparent(card.root, !in_view);
-                window.set_a11y_hidden(card.root, !in_view);
+            }
+            if !slot.visible || (slot.last_x - x).abs() > 0.05 {
+                ctx.window
+                    .set_motion_scalar(slot.root, PropertyKind::TranslateX, x);
+                slot.last_x = x;
+            }
+            if !slot.visible || (slot.last_y - y).abs() > 0.05 {
+                ctx.window
+                    .set_motion_scalar(slot.root, PropertyKind::TranslateY, y);
+                slot.last_y = y;
+            }
+            if !slot.visible {
+                ctx.window
+                    .set_motion_scalar(slot.root, PropertyKind::Opacity, 1.0);
+                ctx.window.set_pointer_transparent(slot.root, false);
+                ctx.window.set_a11y_hidden(slot.root, false);
+                ctx.window.set_focus_policy(slot.root, FocusPolicy::TabStop);
+                slot.visible = true;
             }
 
-            if !in_view {
-                card.data_stale = true;
-                continue;
+            slot.bound_addr.set(Some(row.address));
+            slot.last_row_idx = Some(item_idx);
+            let dot_col = p.follow_groups[(row.color_slot as usize) % p.follow_groups.len()].dot;
+            if slot.last_color != Some(dot_col) {
+                slot.last_color = Some(dot_col);
+                let _ = ctx.window.set_visual_style(
+                    slot.color_dot,
+                    VisualStyle::default()
+                        .with_background(dot_col)
+                        .with_radius(theme.radius.pill),
+                );
             }
-            card.data_stale = false;
-
-            let entry = config.entry(addr);
-            let color_idx = entry.map_or(0, |e| clamp_color_index(e.color_index));
-            let dot_col = p.follow_groups[color_idx as usize].dot;
-            if card.last_dot_color != dot_col {
-                card.last_dot_color = dot_col;
-                let _ = window.set_visual_style(card.color_dot, bg_vis(dot_col, theme.radius.pill));
+            if slot.last_pinned != row.pinned {
+                slot.last_pinned = row.pinned;
+                ctx.window.set_motion_scalar(
+                    slot.pin_icon,
+                    PropertyKind::Opacity,
+                    if row.pinned { 1.0 } else { 0.0 },
+                );
             }
 
-            let alias = entry.map_or("", |e| e.alias.as_str());
-            let name_txt = PrivacyMask::wallet_label(alias, addr, config.privacy_mode);
-            let raw_tags: &[SmolStr] = entry.map_or(&[], |e| e.tags.as_slice());
-            let tags_txt = if !addr_changed && card.last_raw_tags.as_slice() == raw_tags {
-                card.last_tags.0.clone()
-            } else {
-                card.last_raw_tags.clear();
-                card.last_raw_tags.extend_from_slice(raw_tags);
-                if raw_tags.is_empty() {
-                    SmolStr::new_static("")
-                } else {
-                    SmolStr::new(
-                        raw_tags
-                            .iter()
-                            .map(SmolStr::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" · "),
-                    )
-                }
-            };
-
-            let (chart_w, chart_h) = window
-                .node_geometry(card.chart_box)
-                .map(|g| {
-                    (
-                        g.world_rect.size.width.value().max(120.0),
-                        g.world_rect.size.height.value().max(48.0),
-                    )
-                })
-                .unwrap_or((360.0, CARD_CHART_HEIGHT_PX));
-
-            if let Some(state) = engine.wallets.get_mut(&addr) {
-                let (st_txt, st_col) = if state.error.is_some() {
-                    (
-                        lang.text("widget.hyperliquid_wallet.status_degraded"),
-                        p.danger,
-                    )
-                } else if state.degraded {
-                    (
-                        lang.text("widget.hyperliquid_wallet.status_reconnecting"),
-                        p.warning,
-                    )
-                } else if state.initial_loaded {
-                    (
-                        lang.text("widget.hyperliquid_wallet.status_live"),
-                        p.success,
-                    )
-                } else {
-                    (
-                        lang.text("widget.hyperliquid_wallet.loading_wallet"),
-                        p.text_muted,
-                    )
-                };
-
-                let mut changed = false;
-                changed |= update_text_diff(
-                    window,
-                    card.name_node,
-                    &mut card.last_name,
-                    name_txt,
+            slot.name.sync_styled(
+                ctx.window,
+                row.display_name.clone(),
+                single_line_ts(
+                    theme,
+                    TextRole::ControlLabel,
                     p.text_primary,
-                );
-                changed |= update_text_diff(
-                    window,
-                    card.tags_node,
-                    &mut card.last_tags,
-                    tags_txt,
-                    p.text_muted,
-                );
-                changed |= update_text_diff(
-                    window,
-                    card.status_node,
-                    &mut card.last_status,
-                    st_txt,
-                    st_col,
-                );
+                    TextAlign::Start,
+                ),
+            );
+            slot.addr.sync_styled(
+                ctx.window,
+                format_short_address(row.address),
+                single_line_ts(theme, TextRole::Meta, p.text_dim, TextAlign::Start),
+            );
 
-                let exp_sig = (
-                    state.price_rev,
-                    state.core_rev,
-                    state.vaults_rev,
-                    config.privacy_mode,
-                );
-                if addr_changed || card.last_exp_sig != Some(exp_sig) {
-                    card.last_exp_sig = Some(exp_sig);
-                    let (
-                        total_equity,
-                        live_perp_equity,
-                        live_spot_value,
-                        total_vault_equity,
-                        perp_upnl,
-                        margin_usage_pct,
-                        effective_leverage,
-                        long_ratio_f64,
-                    ) = {
-                        let exp = state.exposure(&engine.price_book);
-                        (
-                            exp.total_equity,
-                            exp.live_perp_equity,
-                            exp.live_spot_value,
-                            exp.total_vault_equity,
-                            exp.perp_upnl,
-                            exp.margin_usage_pct,
-                            exp.effective_leverage,
-                            exp.long_ratio,
-                        )
-                    };
-                    let eq_s = PrivacyMask::compact_usd(total_equity, config.privacy_mode);
-                    let sub_s = format_smolstr!(
-                        "P {} · S {} · V {}",
-                        PrivacyMask::compact_usd(live_perp_equity, config.privacy_mode),
-                        PrivacyMask::compact_usd(live_spot_value, config.privacy_mode),
-                        PrivacyMask::compact_usd(total_vault_equity, config.privacy_mode),
-                    );
-                    let up_s = PrivacyMask::signed_compact_usd(perp_upnl, config.privacy_mode);
-                    let up_c = if perp_upnl.is_zero() {
-                        p.text_primary
+            let stream = (input.stream_lookup)(row.address);
+            slot.stream_badge
+                .sync(ctx.window, theme, &stream, input.now_ms, tr);
+
+            slot.equity_val.sync_styled(
+                ctx.window,
+                mask.compact_usd(row.metrics.total_equity),
+                single_line_ts(theme, TextRole::Numeric, p.text_primary, TextAlign::Start),
+            );
+            let upnl_col = if row.metrics.total_upnl > 0.0 {
+                p.market_up
+            } else if row.metrics.total_upnl < 0.0 {
+                p.market_down
+            } else {
+                p.text_secondary
+            };
+            slot.upnl_val.sync_styled(
+                ctx.window,
+                mask.signed_compact_usd(row.metrics.total_upnl),
+                single_line_ts(theme, TextRole::Numeric, upnl_col, TextAlign::End),
+            );
+
+            let meta_txt = format_smolstr!(
+                "{}: {} · {} · {} pos",
+                tr.text("widget.hyperliquid_wallet.kpi.margin_usage"),
+                format_pct(row.metrics.margin_usage_pct),
+                format_leverage(row.metrics.eff_leverage),
+                row.metrics.position_count,
+            );
+            slot.meta_line.sync_styled(
+                ctx.window,
+                meta_txt,
+                single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start),
+            );
+        }
+    }
+
+    fn sync_single_wallet(&mut self, ctx: &mut UiContext<'_>, input: &OverviewSyncInput<'_>) {
+        let theme_arc = std::sync::Arc::clone(&ctx.theme);
+        let theme: &Theme = &theme_arc;
+        let p = theme.palette;
+        let tr = input.lang.translate();
+        let mask = PrivacyMask::new(input.privacy);
+
+        let rect = ctx.window.node_screen_rect(self.curve_host);
+        let cw = if rect.size.width.0 > 1.0 {
+            rect.size.width.0
+        } else {
+            (self.viewport_w - 32.0).max(200.0)
+        };
+        let ch = CURVE_HEIGHT_PX;
+
+        let mut sig = (cw.round() as u64) ^ ((input.single_equity_series.len() as u64) << 16);
+        if let Some(&(ts, v)) = input.single_equity_series.last() {
+            sig ^= (ts as u64).wrapping_mul(31) ^ v.to_bits();
+        }
+        if self.last_curve_sig != sig {
+            self.last_curve_sig = sig;
+            self.last_curve_privacy = Some(input.privacy);
+            self.last_curve_cw = cw;
+            self.curve_points.clear();
+            self.curve_points
+                .extend_from_slice(input.single_equity_series);
+            self.curve_build = build_compact_overview_curve(
+                &self.curve_points,
+                cw,
+                ch,
+                &theme.palette,
+                false,
+                input.tz,
+                &mut self.scratch,
+            );
+            ctx.window
+                .set_chart(self.curve_base, self.curve_build.content.clone());
+            let show_curve_empty = self.curve_points.is_empty();
+            if self.curve_empty_shown != Some(show_curve_empty) {
+                self.curve_empty_shown = Some(show_curve_empty);
+                let _ = ctx.window.set_layout_style(
+                    self.curve_empty,
+                    if show_curve_empty {
+                        LayoutStyle::default()
+                            .absolute()
+                            .inset_xy(px(12.0), px(70.0))
                     } else {
-                        theme.market_color(perp_upnl > Decimal::ZERO)
-                    };
-                    let m_s = format_pct(margin_usage_pct);
-                    let m_c = if margin_usage_pct >= 80.0 {
-                        p.danger
-                    } else if margin_usage_pct >= 50.0 {
-                        p.warning
-                    } else {
-                        p.text_primary
-                    };
-                    let lev_s = format_leverage(effective_leverage);
-                    let ls_ratio = long_ratio_f64 as f32;
-
-                    changed |= update_text_diff(
-                        window,
-                        card.equity_val,
-                        &mut card.last_equity,
-                        eq_s,
-                        p.text_primary,
-                    );
-                    changed |= update_text_diff(
-                        window,
-                        card.equity_sub,
-                        &mut card.last_equity_sub,
-                        sub_s,
-                        p.text_muted,
-                    );
-                    changed |=
-                        update_text_diff(window, card.upnl_val, &mut card.last_upnl, up_s, up_c);
-                    changed |=
-                        update_text_diff(window, card.margin_val, &mut card.last_margin, m_s, m_c);
-                    changed |= update_text_diff(
-                        window,
-                        card.lev_val,
-                        &mut card.last_lev,
-                        lev_s,
-                        p.text_primary,
-                    );
-                    card.ls_bar.set_ratio(window, ls_ratio, 84.0);
-                }
-
-                let pa_key = (
-                    state.portfolio_rev,
-                    config.portfolio_range as u8,
-                    config.portfolio_scope as u8,
-                    config.privacy_mode,
+                        LayoutStyle::default().display_none()
+                    },
                 );
-                if addr_changed || card.last_pa_sig != Some(pa_key) {
-                    card.last_pa_sig = Some(pa_key);
-                    let pa =
-                        state.portfolio_analytics(config.portfolio_range, config.portfolio_scope);
-                    let period_pnl = pa.period_pnl;
-                    let period_roi_pct = pa.period_roi_pct;
-                    let pp_s = match period_roi_pct {
-                        Some(roi) => format_smolstr!(
-                            "{} ({})",
-                            PrivacyMask::signed_compact_usd(period_pnl, config.privacy_mode),
-                            format_signed_pct(roi)
-                        ),
-                        None => PrivacyMask::signed_compact_usd(period_pnl, config.privacy_mode),
-                    };
-                    let pp_c = if period_pnl.is_zero() {
-                        p.text_primary
-                    } else {
-                        theme.market_color(period_pnl > Decimal::ZERO)
-                    };
-                    changed |= update_text_diff(
-                        window,
-                        card.period_pnl_val,
-                        &mut card.last_period_pnl,
-                        pp_s,
-                        pp_c,
+            }
+            sync_axis_ticks(
+                ctx.window,
+                &mut self.curve_y_ticks,
+                &mut self.curve_y_shown,
+                &self.curve_build.axes.y_ticks,
+                true,
+                input.privacy,
+                self.curve_build.plot,
+                cw,
+                ch,
+            );
+            sync_axis_ticks(
+                ctx.window,
+                &mut self.curve_x_ticks,
+                &mut self.curve_x_shown,
+                &self.curve_build.axes.x_ticks,
+                false,
+                false,
+                self.curve_build.plot,
+                cw,
+                ch,
+            );
+        } else if self.last_curve_privacy != Some(input.privacy) {
+            self.last_curve_privacy = Some(input.privacy);
+            sync_axis_ticks(
+                ctx.window,
+                &mut self.curve_y_ticks,
+                &mut self.curve_y_shown,
+                &self.curve_build.axes.y_ticks,
+                true,
+                input.privacy,
+                self.curve_build.plot,
+                self.last_curve_cw,
+                ch,
+            );
+        }
+
+        let pos_count = input.single_top_positions.len().min(TOP_POS_POOL);
+        let show_top_empty = pos_count == 0;
+        if self.top_pos_empty_shown != Some(show_top_empty) {
+            self.top_pos_empty_shown = Some(show_top_empty);
+            let _ = ctx.window.set_layout_style(
+                self.top_pos_empty,
+                if show_top_empty {
+                    LayoutStyle::default().padding(LogicalEdges::xy(px(0.0), theme.spacing.xs))
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+        for (idx, slot) in self.top_pos_slots.iter_mut().enumerate() {
+            if let Some(pos) = input.single_top_positions.get(idx) {
+                if !slot.visible {
+                    slot.visible = true;
+                    let _ = ctx.window.set_layout_style(
+                        slot.root,
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .height(px(30.0))
+                            .align_center()
+                            .padding(LogicalEdges::xy(theme.spacing.xs, px(0.0)))
+                            .gap(theme.spacing.sm, px(0.0)),
                     );
                 }
-                if changed {
-                    bump_slot_update();
-                }
-
-                let rev = match config.overview_chart_mode {
-                    OverviewChartMode::EquityCurve => state.portfolio_rev,
-                    OverviewChartMode::ActivityTimeline => state.fills_rev,
+                *slot.bound_listing.borrow_mut() = Some(pos.listing.clone());
+                let (side_txt, side_tone) = match pos.side {
+                    PositionSide::Long => (
+                        tr.text("widget.hyperliquid_wallet.positions.long"),
+                        BadgeTone::Up,
+                    ),
+                    PositionSide::Short => (
+                        tr.text("widget.hyperliquid_wallet.positions.short"),
+                        BadgeTone::Down,
+                    ),
                 };
-                let chart_sig = (
-                    rev,
-                    config.overview_chart_mode as u8,
-                    config.portfolio_range as u8,
-                    config.portfolio_scope as u8,
-                    config.privacy_mode,
-                    chart_w.round() as u32,
-                    chart_h.round() as u32,
+                slot.side_badge
+                    .set_content(ctx.window, side_txt, side_tone, theme);
+                slot.coin.sync_styled(
+                    ctx.window,
+                    pos.coin.clone(),
+                    single_line_ts(
+                        theme,
+                        TextRole::ControlLabel,
+                        p.text_primary,
+                        TextAlign::Start,
+                    ),
                 );
-                if addr_changed || card.last_chart_sig != Some(chart_sig) {
-                    card.last_chart_sig = Some(chart_sig);
-                    if self
-                        .last_hover_sig
-                        .is_some_and(|(h_slot, _, _, _)| h_slot == slot_idx)
-                    {
-                        self.last_hover_sig = None;
-                        self.last_hover_pos = None;
-                    }
-                    match config.overview_chart_mode {
-                        OverviewChartMode::EquityCurve => {
-                            let pa = downsample_card_portfolio(state.portfolio_analytics(
-                                config.portfolio_range,
-                                config.portfolio_scope,
-                            ));
-                            let mut built = build_equity_pnl_base(
-                                &pa,
-                                EquityChartMode::Equity,
-                                chart_w,
-                                chart_h,
-                                time_zone,
-                                config.privacy_mode,
-                                &theme,
-                                lang,
-                                &mut self.scratch,
-                            );
-                            for layer in &mut built.content.layers {
-                                if let ui::chart::ChartLayer::Polyline(poly) = layer {
-                                    poly.glow = None;
-                                }
-                            }
-                            window.set_chart(card.base_chart, std::mem::take(&mut built.content));
-                            card.scene_cache = CardSceneCache::Equity(built, pa);
-                        }
-                        OverviewChartMode::ActivityTimeline => {
-                            let tl = state.execution_timeline(TimelineWindow::H24, now_ms, 24);
-                            let mut built = build_timeline_base(
-                                tl,
-                                TimelineMetric::Notional,
-                                chart_w,
-                                chart_h,
-                                time_zone,
-                                config.privacy_mode,
-                                &theme,
-                                &mut self.scratch,
-                            );
-                            window.set_chart(card.base_chart, std::mem::take(&mut built.content));
-                            card.scene_cache = CardSceneCache::Timeline(built);
-                        }
-                    }
+                slot.notional.sync_styled(
+                    ctx.window,
+                    mask.compact_usd(pos.notional_usd),
+                    single_line_ts(
+                        theme,
+                        TextRole::NumericCompact,
+                        p.text_secondary,
+                        TextAlign::End,
+                    ),
+                );
+                let up_col = if pos.upnl_usd >= 0.0 {
+                    p.market_up
+                } else {
+                    p.market_down
+                };
+                slot.upnl.sync_styled(
+                    ctx.window,
+                    format_smolstr!(
+                        "{} ({})",
+                        mask.signed_compact_usd(pos.upnl_usd),
+                        format_signed_pct(pos.roe_pct)
+                    ),
+                    single_line_ts(theme, TextRole::NumericCompact, up_col, TextAlign::End),
+                );
+                let liq_txt = pos
+                    .liq_distance_pct
+                    .map(format_pct)
+                    .unwrap_or_else(|| SmolStr::new_static("—"));
+                slot.liq_dist.sync_styled(
+                    ctx.window,
+                    liq_txt,
+                    single_line_ts(
+                        theme,
+                        TextRole::NumericCompact,
+                        p.text_muted,
+                        TextAlign::End,
+                    ),
+                );
+            } else if slot.visible {
+                slot.visible = false;
+                *slot.bound_listing.borrow_mut() = None;
+                let _ = ctx
+                    .window
+                    .set_layout_style(slot.root, LayoutStyle::default().display_none());
+            }
+        }
+    }
+
+    pub fn sync_privacy(
+        &mut self,
+        window: &mut Window,
+        is_single_wallet: bool,
+        view_mode: OverviewViewMode,
+        privacy: bool,
+        rows: &[OverviewWalletRow],
+        single_top_positions: &[PerpPositionRow],
+    ) {
+        let mask = PrivacyMask::new(privacy);
+        if is_single_wallet {
+            if self.last_curve_privacy != Some(privacy) {
+                self.last_curve_privacy = Some(privacy);
+                sync_axis_ticks(
+                    window,
+                    &mut self.curve_y_ticks,
+                    &mut self.curve_y_shown,
+                    &self.curve_build.axes.y_ticks,
+                    true,
+                    privacy,
+                    self.curve_build.plot,
+                    self.last_curve_cw,
+                    CURVE_HEIGHT_PX,
+                );
+            }
+            for (idx, slot) in self.top_pos_slots.iter_mut().enumerate() {
+                if !slot.visible {
+                    continue;
+                }
+                if let Some(pos) = single_top_positions.get(idx) {
+                    slot.notional
+                        .sync_text(window, mask.compact_usd(pos.notional_usd));
+                    slot.upnl.sync_text(
+                        window,
+                        format_smolstr!(
+                            "{} ({})",
+                            mask.signed_compact_usd(pos.upnl_usd),
+                            format_signed_pct(pos.roe_pct)
+                        ),
+                    );
+                }
+            }
+        } else if view_mode == OverviewViewMode::Table {
+            for slot in &mut self.table_slots {
+                if !slot.visible {
+                    continue;
+                }
+                if let Some(row) = slot.last_row_idx.and_then(|i| rows.get(i)) {
+                    slot.equity
+                        .sync_text(window, mask.compact_usd(row.metrics.total_equity));
+                    slot.upnl
+                        .sync_text(window, mask.signed_compact_usd(row.metrics.total_upnl));
+                    slot.carry
+                        .sync_text(window, mask.signed_compact_usd(row.metrics.carry_24h_usd));
+                }
+            }
+        } else {
+            for slot in &mut self.card_slots {
+                if !slot.visible {
+                    continue;
+                }
+                if let Some(row) = slot.last_row_idx.and_then(|i| rows.get(i)) {
+                    slot.equity_val
+                        .sync_text(window, mask.compact_usd(row.metrics.total_equity));
+                    slot.upnl_val
+                        .sync_text(window, mask.signed_compact_usd(row.metrics.total_upnl));
                 }
             }
         }
+    }
 
-        let sb_state = (vp_h, content_h, self.scroll_y);
-        if (sb_state.0 - self.last_sb_state.0).abs() > 0.25
-            || (sb_state.1 - self.last_sb_state.1).abs() > 0.25
-            || (sb_state.2 - self.last_sb_state.2).abs() > 0.25
-        {
-            self.last_sb_state = sb_state;
-            self.scrollbar.sync(window, vp_h, content_h, self.scroll_y);
+    pub fn handle_curve_hover(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        local_x: f32,
+        screen_pos: LogicalPoint,
+        privacy: bool,
+        tz: UtcOffset,
+    ) {
+        let Some((idx, sx, sy)) = snap_hover_timestamp(
+            &self.curve_points,
+            self.curve_build.plot,
+            self.curve_build.y_min,
+            self.curve_build.y_max,
+            local_x,
+        ) else {
+            self.handle_curve_leave(window, theme);
+            return;
+        };
+        if self.curve_last_hover_idx != Some(idx) {
+            self.curve_last_hover_idx = Some(idx);
+            self.curve_hover_active = true;
+            let overlay = build_hover_overlay(
+                self.curve_build.plot,
+                sx,
+                sy,
+                theme.palette.accent,
+                theme.palette.text_muted.with_opacity(0.45),
+            );
+            window.set_chart(self.curve_hover, overlay);
+            let (ts, val) = self.curve_points[idx];
+            let mask = PrivacyMask::new(privacy);
+            self.curve_hc_date
+                .sync_text(window, format_date_short(ts, tz));
+            self.curve_hc_val.sync_text(window, mask.compact_usd(val));
         }
+        self.curve_hover_card
+            .show_at_point(window, screen_pos, None, theme);
+    }
+
+    pub fn handle_curve_leave(&mut self, window: &mut Window, theme: &Theme) {
+        if self.curve_hover_active {
+            self.curve_hover_active = false;
+            self.curve_last_hover_idx = None;
+            window.set_chart(self.curve_hover, ChartContent::new());
+        }
+        self.curve_hover_card.hide(window, theme);
+    }
+
+    pub fn on_theme_or_locale(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
+        let p = theme.palette;
+        let tr = lang.translate();
+        let hdr_keys = [
+            "widget.hyperliquid_wallet.overview.col_wallet",
+            "widget.hyperliquid_wallet.overview.col_stream",
+            "widget.hyperliquid_wallet.overview.col_equity",
+            "widget.hyperliquid_wallet.overview.col_upnl",
+            "widget.hyperliquid_wallet.overview.col_margin_risk",
+            "widget.hyperliquid_wallet.overview.col_positions",
+            "widget.hyperliquid_wallet.positions.funding_carry",
+        ];
+        for (idx, lbl) in self.hdr_labels.iter_mut().enumerate() {
+            let align = if idx <= 1 {
+                TextAlign::Start
+            } else {
+                TextAlign::End
+            };
+            lbl.sync_styled(
+                window,
+                tr.text(hdr_keys[idx]),
+                single_line_ts(theme, TextRole::Meta, p.text_muted, align),
+            );
+        }
+        for slot in &mut self.table_slots {
+            slot.stream_badge.sync_theme(window, theme);
+            slot.name.invalidate_style();
+            slot.sub_meta.invalidate_style();
+            slot.equity.invalidate_style();
+            slot.upnl.invalidate_style();
+            slot.margin_risk.invalidate_style();
+            slot.positions.invalidate_style();
+            slot.carry.invalidate_style();
+        }
+        for slot in &mut self.card_slots {
+            let _ =
+                window.set_visual_style(slot.root, theme.surface_visual(SurfaceRole::SectionCard));
+            slot.stream_badge.sync_theme(window, theme);
+            slot.equity_lbl.sync_styled(
+                window,
+                tr.text("widget.hyperliquid_wallet.kpi.total_equity"),
+                single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start),
+            );
+            slot.upnl_lbl.sync_styled(
+                window,
+                tr.text("widget.hyperliquid_wallet.kpi.total_upnl"),
+                single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::End),
+            );
+            slot.name.invalidate_style();
+            slot.addr.invalidate_style();
+            slot.equity_val.invalidate_style();
+            slot.upnl_val.invalidate_style();
+            slot.meta_line.invalidate_style();
+        }
+        self.table_scrollbar.sync_theme(window, theme);
+        self.card_scrollbar.sync_theme(window, theme);
+        self.single_scroll.sync_theme(window, theme);
+        self.curve_hover_card.apply_theme(window, theme);
+        self.curve_title.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.overview.compact_equity_curve"),
+            single_line_ts(
+                theme,
+                TextRole::SectionTitle,
+                p.text_primary,
+                TextAlign::Start,
+            ),
+        );
+        self.top_pos_title.sync_styled(
+            window,
+            tr.text("widget.hyperliquid_wallet.overview.top_positions"),
+            single_line_ts(
+                theme,
+                TextRole::SectionTitle,
+                p.text_primary,
+                TextAlign::Start,
+            ),
+        );
+        let _ = window.set_text(
+            self.curve_empty,
+            tr.text("widget.hyperliquid_wallet.analytics.no_data"),
+        );
+        let _ = window.set_text(
+            self.top_pos_empty,
+            tr.text("widget.hyperliquid_wallet.empty.no_positions"),
+        );
+        self.last_curve_sig = 0;
+    }
+
+    pub fn unmount(&mut self, window: &mut Window) {
+        self.curve_hover_card.unmount(window);
     }
 }
 
-fn mount_range_seg(
+fn mount_overview_table_row(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
-    active: PortfolioRange,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-    dispatcher: Dispatcher,
-    lang: &LanguageState,
-) -> SegmentedControlHandle {
-    let range_opts: Vec<SegmentedOption> = PortfolioRange::ALL
-        .iter()
-        .map(|r| {
-            let lbl = lang.text(r.label_key());
-            SegmentedOption::new(lbl.clone(), lbl)
-        })
-        .collect();
-    let range_idx = PortfolioRange::ALL
-        .iter()
-        .position(|&r| r == active)
-        .unwrap_or(1);
-    SegmentedControl::new(range_opts, range_idx)
-        .size(ui::theme::ControlSize::Xs)
-        .mount_with(ctx, parent, move |idx| {
-            if let Some(&r) = PortfolioRange::ALL.get(idx) {
-                actions.borrow_mut().push(ViewAction::SetPortfolioRange(r));
-                dispatcher.wake();
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> OverviewTableRowSlot {
+    let theme_arc = std::sync::Arc::clone(&ctx.theme);
+    let theme: &Theme = &theme_arc;
+    let (p, sp) = (theme.palette, theme.spacing);
+
+    let root = ctx.mount_box(
+        parent,
+        LayoutStyle::default()
+            .absolute()
+            .inset_xy(px(0.0), px(0.0))
+            .row()
+            .width_percent(1.0)
+            .height(px(TABLE_ROW_H_PX))
+            .align_center()
+            .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+            .gap(sp.sm, px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default().with_radius(theme.radius.base),
+    );
+    configure_interactive(
+        ctx,
+        root,
+        accesskit::Role::Row,
+        SmolStr::new_static(""),
+        None,
+        false,
+        Cursor::Pointer,
+    );
+    ctx.window.set_state_style(
+        root,
+        NodeStateStyle::default()
+            .with_rest(StateStyleTarget::default().with_fill(Color::TRANSPARENT))
+            .with_hover(StateStyleTarget::default().with_fill(p.hover_veil))
+            .with_pressed(StateStyleTarget::default().with_fill(p.active_veil)),
+    );
+    set_pointer_transparent(ctx, root);
+    ctx.set_a11y_hidden(root, true);
+    ctx.window
+        .set_motion_scalar(root, PropertyKind::TranslateY, -10_000.0);
+    ctx.window
+        .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
+
+    let flash_bar = ctx.mount_box(
+        root,
+        LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
+        VisualStyle::default()
+            .with_background(p.market_up)
+            .with_radius(theme.radius.base),
+    );
+    ctx.set_local_layer(flash_bar, LocalLayer::Base);
+    set_pointer_transparent(ctx, flash_bar);
+    ctx.set_a11y_hidden(flash_bar, true);
+    ctx.window
+        .set_motion_scalar(flash_bar, PropertyKind::Opacity, 0.0);
+
+    let wallet_col = mount_box_plain(
+        ctx,
+        root,
+        LayoutStyle::default()
+            .row()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(110.0))
+            .align_center()
+            .gap(sp.xs, px(0.0))
+            .overflow_hidden(),
+    );
+    set_pointer_transparent(ctx, wallet_col);
+
+    let color_dot = ctx.mount_box(
+        wallet_col,
+        LayoutStyle::default()
+            .size(px(6.0), px(6.0))
+            .flex_shrink(0.0),
+        VisualStyle::default()
+            .with_background(p.follow_groups[0].dot)
+            .with_radius(theme.radius.pill),
+    );
+    set_pointer_transparent(ctx, color_dot);
+
+    let pin_icon = mount_icon_px(ctx, wallet_col, IconName::PinFill, px(10.0).0, p.accent);
+    set_pointer_transparent(ctx, pin_icon);
+    ctx.window
+        .set_motion_scalar(pin_icon, PropertyKind::Opacity, 0.0);
+
+    let name_col = mount_box_plain(
+        ctx,
+        wallet_col,
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0)),
+    );
+    set_pointer_transparent(ctx, name_col);
+    let name_ts = single_line_ts(
+        theme,
+        TextRole::ControlLabel,
+        p.text_primary,
+        TextAlign::Start,
+    );
+    let name_n = ctx.mount_text_styled(
+        name_col,
+        SmolStr::new_static(""),
+        name_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    set_pointer_transparent(ctx, name_n);
+    let sub_ts = single_line_ts(theme, TextRole::Meta, p.text_dim, TextAlign::Start);
+    let sub_n = ctx.mount_text_styled(
+        name_col,
+        SmolStr::new_static(""),
+        sub_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    set_pointer_transparent(ctx, sub_n);
+
+    let badge_cell = mount_box_plain(
+        ctx,
+        root,
+        LayoutStyle::default()
+            .row()
+            .width(px(64.0))
+            .align_center()
+            .flex_shrink(0.0),
+    );
+    let stream_badge = StreamBadgeSlot::mount(ctx, badge_cell);
+
+    let num_ts = single_line_ts(
+        theme,
+        TextRole::NumericCompact,
+        p.text_primary,
+        TextAlign::End,
+    );
+    let eq_n = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        num_ts.clone(),
+        LayoutStyle::default().width(px(96.0)).flex_shrink(0.0),
+    );
+    set_pointer_transparent(ctx, eq_n);
+
+    let up_n = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        num_ts.clone(),
+        LayoutStyle::default().width(px(96.0)).flex_shrink(0.0),
+    );
+    set_pointer_transparent(ctx, up_n);
+
+    let margin_wrap = mount_box_plain(
+        ctx,
+        root,
+        LayoutStyle::default().width(px(88.0)).flex_shrink(0.0),
+    );
+    set_pointer_transparent(ctx, margin_wrap);
+    let m_n = ctx.mount_text_styled(
+        margin_wrap,
+        SmolStr::new_static(""),
+        num_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    set_pointer_transparent(ctx, m_n);
+
+    let pos_wrap = mount_box_plain(
+        ctx,
+        root,
+        LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
+    );
+    set_pointer_transparent(ctx, pos_wrap);
+    let pos_n = ctx.mount_text_styled(
+        pos_wrap,
+        SmolStr::new_static(""),
+        num_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    set_pointer_transparent(ctx, pos_n);
+
+    let carry_wrap = mount_box_plain(
+        ctx,
+        root,
+        LayoutStyle::default().width(px(82.0)).flex_shrink(0.0),
+    );
+    set_pointer_transparent(ctx, carry_wrap);
+    let car_n = ctx.mount_text_styled(
+        carry_wrap,
+        SmolStr::new_static(""),
+        num_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    set_pointer_transparent(ctx, car_n);
+
+    let bound_addr: Rc<Cell<Option<EvmAddress>>> = Rc::new(Cell::new(None));
+    let ba_ev = Rc::clone(&bound_addr);
+    let a_ev = Rc::clone(actions);
+    let d_ev = dispatcher.clone();
+    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
+        match ev.event {
+            RoutedEvent::PointerDown {
+                button: PointerButton::Secondary,
+                position,
+                ..
+            } => {
+                if let Some(address) = ba_ev.get() {
+                    push_action(
+                        &a_ev,
+                        &d_ev,
+                        ViewAction::OpenSidebarWalletMenu {
+                            address,
+                            pos: position,
+                        },
+                    );
+                    return Propagation::Stop;
+                }
             }
-        })
-}
-
-fn mount_chart_mode_seg(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    active: OverviewChartMode,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-    dispatcher: Dispatcher,
-    lang: &LanguageState,
-) -> SegmentedControlHandle {
-    let mode_opts: Vec<SegmentedOption> = OverviewChartMode::ALL
-        .iter()
-        .map(|m| {
-            let lbl = lang.text(m.label_key());
-            SegmentedOption::new(lbl.clone(), lbl)
-        })
-        .collect();
-    let mode_idx = OverviewChartMode::ALL
-        .iter()
-        .position(|&m| m == active)
-        .unwrap_or(0);
-    SegmentedControl::new(mode_opts, mode_idx)
-        .size(ui::theme::ControlSize::Xs)
-        .mount_with(ctx, parent, move |idx| {
-            if let Some(&m) = OverviewChartMode::ALL.get(idx) {
-                actions
-                    .borrow_mut()
-                    .push(ViewAction::SetOverviewChartMode(m));
-                dispatcher.wake();
+            _ if is_activate(&ev.event) => {
+                if let Some(addr) = ba_ev.get() {
+                    push_action(&a_ev, &d_ev, ViewAction::InspectWallet(addr));
+                    return Propagation::Stop;
+                }
             }
-        })
-}
-
-fn build_sort_options(lang: &LanguageState) -> Vec<SelectOption> {
-    WalletSortKey::ALL
-        .iter()
-        .map(|k| SelectOption::new(lang.text(k.label_key()), lang.text(k.label_key())))
-        .collect()
-}
-
-fn build_explorer_options(lang: &LanguageState) -> Vec<SelectOption> {
-    ExplorerProvider::ALL
-        .iter()
-        .map(|e| SelectOption::new(lang.text(e.label_key()), lang.text(e.label_key())))
-        .collect()
-}
-
-fn downsample_card_portfolio(pa: &PortfolioAnalytics) -> PortfolioAnalytics {
-    let n = pa.account_value_points.len();
-    if n <= CARD_CHART_MAX_POINTS {
-        return pa.clone();
-    }
-    let mut av = Vec::with_capacity(CARD_CHART_MAX_POINTS);
-    let mut pnl = Vec::with_capacity(CARD_CHART_MAX_POINTS);
-    let last = n - 1;
-    let denom = (CARD_CHART_MAX_POINTS - 1) as f64;
-    for i in 0..CARD_CHART_MAX_POINTS {
-        let idx = ((i as f64 / denom) * last as f64).round() as usize;
-        let idx = idx.min(last);
-        av.push(pa.account_value_points[idx]);
-        if let Some(p) = pa.pnl_points.get(idx) {
-            pnl.push(*p);
+            _ => {}
         }
-    }
-    PortfolioAnalytics {
-        account_value_points: av,
-        pnl_points: pnl,
-        drawdown_points: Vec::new(),
-        period_pnl: pa.period_pnl,
-        period_roi_pct: pa.period_roi_pct,
-        volume: pa.volume,
-        max_drawdown_pct: pa.max_drawdown_pct,
+        Propagation::Continue
+    });
+
+    OverviewTableRowSlot {
+        root,
+        flash_bar,
+        color_dot,
+        pin_icon,
+        name: FixedBoxText::new(name_n, SmolStr::new_static(""), &name_ts),
+        sub_meta: FixedBoxText::new(sub_n, SmolStr::new_static(""), &sub_ts),
+        stream_badge,
+        equity: FixedBoxText::new(eq_n, SmolStr::new_static(""), &num_ts),
+        upnl: FixedBoxText::new(up_n, SmolStr::new_static(""), &num_ts),
+        margin_wrap,
+        margin_risk: FixedBoxText::new(m_n, SmolStr::new_static(""), &num_ts),
+        pos_wrap,
+        positions: FixedBoxText::new(pos_n, SmolStr::new_static(""), &num_ts),
+        carry_wrap,
+        carry: FixedBoxText::new(car_n, SmolStr::new_static(""), &num_ts),
+        bound_addr,
+        visible: false,
+        last_y: -10_000.0,
+        last_tier: None,
+        last_pinned: false,
+        last_color: None,
+        last_key: None,
+        last_row_idx: None,
     }
 }
 
-fn build_tag_options(tags: &[SmolStr], lang: &LanguageState) -> Vec<SelectOption> {
-    let mut opts = Vec::with_capacity(tags.len() + 1);
-    let all_lbl = lang.text("widget.hyperliquid_wallet.filter_all_tags");
-    opts.push(SelectOption::new(all_lbl.clone(), all_lbl));
-    for tag in tags {
-        opts.push(SelectOption::new(tag.clone(), tag.clone()));
+fn hide_overview_table_slot(window: &mut Window, slot: &mut OverviewTableRowSlot) {
+    if !slot.visible {
+        return;
     }
-    opts
+    slot.visible = false;
+    slot.last_y = -10_000.0;
+    slot.last_key = None;
+    slot.last_row_idx = None;
+    slot.bound_addr.set(None);
+    window.set_motion_scalar(slot.root, PropertyKind::TranslateY, -10_000.0);
+    window.set_motion_scalar(slot.root, PropertyKind::Opacity, 0.0);
+    window.set_pointer_transparent(slot.root, true);
+    window.set_a11y_hidden(slot.root, true);
+    window.set_focus_policy(slot.root, FocusPolicy::None);
 }
 
 fn mount_overview_card(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
-    slot_idx: usize,
-    theme: &Theme,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-    dispatcher: Dispatcher,
-) -> OverviewCardDom {
-    let p = theme.palette;
-    let sp = theme.spacing;
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> OverviewCardSlot {
+    let theme_arc = std::sync::Arc::clone(&ctx.theme);
+    let theme: &Theme = &theme_arc;
+    let (p, sp) = (theme.palette, theme.spacing);
 
-    let root = ctx.mount_surface(parent, SurfaceRole::SectionCard, ls().display_none());
-    let bound_addr: Rc<RefCell<Option<EvmAddress>>> = Rc::new(RefCell::new(None));
-
-    let header_row = ctx.mount_box(
+    let root = ctx.mount_surface(
+        parent,
+        SurfaceRole::SectionCard,
+        LayoutStyle::default()
+            .absolute()
+            .inset_xy(px(0.0), px(0.0))
+            .column()
+            .width(px(260.0))
+            .height(px(CARD_HEIGHT_PX))
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(px(0.0), sp.xs)
+            .overflow_hidden(),
+    );
+    configure_interactive(
+        ctx,
         root,
-        row_w(sp.xs.0)
+        accesskit::Role::Button,
+        SmolStr::new_static(""),
+        None,
+        false,
+        Cursor::Pointer,
+    );
+    ctx.window.set_state_style(
+        root,
+        NodeStateStyle::default()
+            .with_rest(StateStyleTarget::default().with_fill(p.section_card))
+            .with_hover(StateStyleTarget::default().with_fill(p.control))
+            .with_pressed(StateStyleTarget::default().with_fill(p.control_press)),
+    );
+    set_pointer_transparent(ctx, root);
+    ctx.set_a11y_hidden(root, true);
+    ctx.window
+        .set_motion_scalar(root, PropertyKind::TranslateY, -10_000.0);
+    ctx.window
+        .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
+
+    let top_row = mount_box_plain(
+        ctx,
+        root,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
             .align_center()
             .justify_between()
-            .flex_shrink(0.0),
-        VisualStyle::default(),
+            .gap(sp.xs, px(0.0)),
     );
-    ctx.set_cursor(header_row, Cursor::Pointer);
-
-    let left_hdr = ctx.mount_box(
-        header_row,
-        row_c(sp.xs.0).flex_grow(1.0).min_width(px(0.0)),
-        VisualStyle::default(),
+    let left_id = mount_box_plain(
+        ctx,
+        top_row,
+        LayoutStyle::default()
+            .row()
+            .flex_grow(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .gap(sp.xs, px(0.0)),
     );
-    ctx.window.set_pointer_transparent(left_hdr, true);
+    set_pointer_transparent(ctx, left_id);
 
     let color_dot = ctx.mount_box(
-        left_hdr,
-        ls().size(px(8.0), px(8.0)).flex_shrink(0.0),
-        bg_vis(p.follow_groups[0].dot, theme.radius.pill),
+        left_id,
+        LayoutStyle::default()
+            .size(px(6.0), px(6.0))
+            .flex_shrink(0.0),
+        VisualStyle::default()
+            .with_background(p.follow_groups[0].dot)
+            .with_radius(theme.radius.pill),
     );
-    ctx.window.set_pointer_transparent(color_dot, true);
+    set_pointer_transparent(ctx, color_dot);
 
-    let name_node = ctx.mount_text_styled(
-        left_hdr,
-        SmolStr::new_static(""),
-        single_line_ts(
-            theme,
-            TextRole::SectionTitle,
-            p.text_primary,
-            TextAlign::Start,
-        ),
-        ls().flex_shrink(1.0).min_width(px(0.0)),
-    );
-    ctx.window.set_pointer_transparent(name_node, true);
-
-    let tags_node = ctx.mount_text_styled(
-        left_hdr,
-        SmolStr::new_static(""),
-        single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-        ls().flex_shrink(1.0).min_width(px(0.0)),
-    );
-    ctx.window.set_pointer_transparent(tags_node, true);
-
-    let status_node = ctx.mount_text_styled(
-        header_row,
-        SmolStr::new_static(""),
-        single_line_ts(theme, TextRole::CompactLabel, p.text_muted, TextAlign::End),
-        ls().flex_shrink(0.0),
-    );
-    ctx.window.set_pointer_transparent(status_node, true);
-
-    let kpi_row = ctx.mount_box(
-        root,
-        row_w(sp.sm.0).align_center().flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-    ctx.set_cursor(kpi_row, Cursor::Pointer);
-
-    let eq_box = ctx.mount_box(
-        kpi_row,
-        col_g(1.0)
-            .flex_grow(1.3)
-            .flex_basis(px(0.0))
-            .min_width(px(0.0)),
-        VisualStyle::default(),
-    );
-    ctx.window.set_pointer_transparent(eq_box, true);
-    ctx.mount_text_styled(
-        eq_box,
-        lang.text("widget.hyperliquid_wallet.total_equity"),
-        single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-        ls().width_percent(1.0),
-    );
-    let equity_val = ctx.mount_text_styled(
-        eq_box,
-        SmolStr::new_static("--"),
-        single_line_ts(theme, TextRole::Numeric, p.text_primary, TextAlign::Start),
-        ls().width_percent(1.0),
-    );
-    let equity_sub = ctx.mount_text_styled(
-        eq_box,
-        SmolStr::new_static(""),
-        single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-        ls().width_percent(1.0),
-    );
-
-    let mk_kpi = |c: &mut UiContext<'_>, key: &str, grow: f32| -> NodeId {
-        let b = c.mount_box(
-            kpi_row,
-            col_g(1.0)
-                .flex_grow(grow)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0)),
-            VisualStyle::default(),
-        );
-        c.window.set_pointer_transparent(b, true);
-        c.mount_text_styled(
-            b,
-            lang.text(key),
-            single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-            ls().width_percent(1.0),
-        );
-        c.mount_text_styled(
-            b,
-            SmolStr::new_static("--"),
-            single_line_ts(
-                theme,
-                TextRole::NumericCompact,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().width_percent(1.0),
-        )
-    };
-
-    let upnl_val = mk_kpi(ctx, "widget.hyperliquid_wallet.unrealized_pnl", 1.0);
-    let period_pnl_val = mk_kpi(ctx, "widget.hyperliquid_wallet.period_pnl", 1.1);
-    let margin_val = mk_kpi(ctx, "widget.hyperliquid_wallet.margin_usage", 0.8);
-    let lev_val = mk_kpi(ctx, "widget.hyperliquid_wallet.effective_leverage", 0.8);
-
-    let ls_box = ctx.mount_box(
-        kpi_row,
-        col_g(3.0)
-            .flex_grow(0.9)
-            .flex_basis(px(0.0))
-            .min_width(px(0.0)),
-        VisualStyle::default(),
-    );
-    ctx.window.set_pointer_transparent(ls_box, true);
-    ctx.mount_text_styled(
-        ls_box,
-        lang.text("widget.hyperliquid_wallet.long_short_ratio"),
-        single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start),
-        ls().width_percent(1.0),
-    );
-    let ls_bar = GpuRatioBar::mount(ctx, ls_box, 4.0);
-
-    let chart_box = ctx.mount_box(
-        root,
-        ls().width_percent(1.0)
-            .height(px(CARD_CHART_HEIGHT_PX))
-            .flex_shrink(0.0)
-            .relative()
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ctx.set_cursor(chart_box, Cursor::Crosshair);
-
-    let base_chart = ctx.mount_chart(chart_box, ChartContent::default(), ls().fill());
-    ctx.set_local_layer(base_chart, LocalLayer::Base);
-    ctx.window.set_pointer_transparent(base_chart, true);
-
-    let hover_chart = ctx.mount_chart(
-        chart_box,
-        ChartContent::default(),
-        ls().absolute().inset_all(px(0.0)),
-    );
-    ctx.set_local_layer(hover_chart, LocalLayer::Overlay);
-    ctx.window.set_pointer_transparent(hover_chart, true);
-
-    for click_target in [header_row, kpi_row] {
-        let ba = Rc::clone(&bound_addr);
-        let q = Rc::clone(&actions);
-        let w = dispatcher.clone();
-        ctx.window
-            .on_event(click_target, EventPhase::Target, move |ev, _| {
-                if matches!(
-                    ev.event,
-                    RoutedEvent::PointerDown {
-                        button: PointerButton::Primary,
-                        ..
-                    }
-                ) {
-                    if let Some(addr) = *ba.borrow() {
-                        q.borrow_mut().push(ViewAction::SelectWallet(addr));
-                        w.wake();
-                    }
-                    Propagation::Stop
-                } else {
-                    Propagation::Continue
-                }
-            });
-    }
-
-    let q_hv = Rc::clone(&actions);
-    let w_hv = dispatcher;
+    let pin_icon = mount_icon_px(ctx, left_id, IconName::PinFill, px(10.0).0, p.accent);
+    set_pointer_transparent(ctx, pin_icon);
     ctx.window
-        .on_event(chart_box, EventPhase::Target, move |ev, _| match ev.event {
-            RoutedEvent::PointerMove { position, .. } => {
-                q_hv.borrow_mut().push(ViewAction::OverviewChartHover {
-                    slot: slot_idx,
-                    position,
-                });
-                w_hv.wake();
-                Propagation::Continue
-            }
-            RoutedEvent::PointerLeave => {
-                q_hv.borrow_mut()
-                    .push(ViewAction::OverviewChartLeave(slot_idx));
-                w_hv.wake();
-                Propagation::Continue
-            }
-            _ => Propagation::Continue,
-        });
+        .set_motion_scalar(pin_icon, PropertyKind::Opacity, 0.0);
 
-    OverviewCardDom {
+    let name_ts = single_line_ts(
+        theme,
+        TextRole::ControlLabel,
+        p.text_primary,
+        TextAlign::Start,
+    );
+    let name_n = ctx.mount_text_styled(
+        left_id,
+        SmolStr::new_static(""),
+        name_ts.clone(),
+        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+    );
+    set_pointer_transparent(ctx, name_n);
+
+    let stream_badge = StreamBadgeSlot::mount(ctx, top_row);
+
+    let addr_ts = single_line_ts(theme, TextRole::Meta, p.text_dim, TextAlign::Start);
+    let addr_n = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        addr_ts.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    set_pointer_transparent(ctx, addr_n);
+
+    let kpi_row = mount_box_plain(
+        ctx,
+        root,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .justify_between()
+            .align_center()
+            .gap(sp.sm, px(0.0)),
+    );
+    set_pointer_transparent(ctx, kpi_row);
+
+    let eq_col = mount_box_plain(
+        ctx,
+        kpi_row,
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .min_width(px(0.0)),
+    );
+    let meta_l = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
+    let eq_lbl_n = ctx.mount_text_styled(
+        eq_col,
+        SmolStr::new_static("Equity"),
+        meta_l.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    let num_l = single_line_ts(theme, TextRole::Numeric, p.text_primary, TextAlign::Start);
+    let eq_val_n = ctx.mount_text_styled(
+        eq_col,
+        SmolStr::new_static("$0.00"),
+        num_l.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+
+    let up_col = mount_box_plain(
+        ctx,
+        kpi_row,
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .min_width(px(0.0)),
+    );
+    let meta_r = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::End);
+    let up_lbl_n = ctx.mount_text_styled(
+        up_col,
+        SmolStr::new_static("uPnL"),
+        meta_r.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    let num_r = single_line_ts(theme, TextRole::Numeric, p.text_secondary, TextAlign::End);
+    let up_val_n = ctx.mount_text_styled(
+        up_col,
+        SmolStr::new_static("$0.00"),
+        num_r.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+
+    let meta_line_n = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        meta_l.clone(),
+        LayoutStyle::default().width_percent(1.0),
+    );
+    set_pointer_transparent(ctx, meta_line_n);
+
+    let bound_addr: Rc<Cell<Option<EvmAddress>>> = Rc::new(Cell::new(None));
+    let ba_ev = Rc::clone(&bound_addr);
+    let a_ev = Rc::clone(actions);
+    let d_ev = dispatcher.clone();
+    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
+        match ev.event {
+            RoutedEvent::PointerDown {
+                button: PointerButton::Secondary,
+                position,
+                ..
+            } => {
+                if let Some(address) = ba_ev.get() {
+                    push_action(
+                        &a_ev,
+                        &d_ev,
+                        ViewAction::OpenSidebarWalletMenu {
+                            address,
+                            pos: position,
+                        },
+                    );
+                    return Propagation::Stop;
+                }
+            }
+            _ if is_activate(&ev.event) => {
+                if let Some(addr) = ba_ev.get() {
+                    push_action(&a_ev, &d_ev, ViewAction::InspectWallet(addr));
+                    return Propagation::Stop;
+                }
+            }
+            _ => {}
+        }
+        Propagation::Continue
+    });
+
+    OverviewCardSlot {
         root,
         color_dot,
-        name_node,
-        tags_node,
-        status_node,
-        equity_val,
-        equity_sub,
-        upnl_val,
-        period_pnl_val,
-        margin_val,
-        lev_val,
-        ls_bar,
-        chart_box,
-        base_chart,
-        hover_chart,
+        pin_icon,
+        name: FixedBoxText::new(name_n, SmolStr::new_static(""), &name_ts),
+        addr: FixedBoxText::new(addr_n, SmolStr::new_static(""), &addr_ts),
+        stream_badge,
+        equity_lbl: FixedBoxText::new(eq_lbl_n, SmolStr::new_static("Equity"), &meta_l),
+        equity_val: FixedBoxText::new(eq_val_n, SmolStr::new_static("$0.00"), &num_l),
+        upnl_lbl: FixedBoxText::new(up_lbl_n, SmolStr::new_static("uPnL"), &meta_r),
+        upnl_val: FixedBoxText::new(up_val_n, SmolStr::new_static("$0.00"), &num_r),
+        meta_line: FixedBoxText::new(meta_line_n, SmolStr::new_static(""), &meta_l),
         bound_addr,
-        active: false,
-        in_view: false,
-        has_opacity_motion: false,
-        data_stale: false,
-        last_dot_color: p.follow_groups[0].dot,
-        last_name: (SmolStr::new_static(""), p.text_primary),
-        last_tags: (SmolStr::new_static(""), p.text_muted),
-        last_status: (SmolStr::new_static(""), p.text_muted),
-        last_equity: (SmolStr::new_static(""), p.text_primary),
-        last_equity_sub: (SmolStr::new_static(""), p.text_muted),
-        last_upnl: (SmolStr::new_static(""), p.text_primary),
-        last_period_pnl: (SmolStr::new_static(""), p.text_primary),
-        last_margin: (SmolStr::new_static(""), p.text_primary),
-        last_lev: (SmolStr::new_static(""), p.text_primary),
-        last_raw_tags: Vec::new(),
-        last_exp_sig: None,
-        last_pa_sig: None,
-        last_chart_sig: None,
-        scene_cache: CardSceneCache::None,
+        visible: false,
+        last_x: 0.0,
+        last_y: -10_000.0,
+        last_w: 260.0,
+        last_pinned: false,
+        last_color: None,
+        last_row_idx: None,
+    }
+}
+
+fn hide_overview_card_slot(window: &mut Window, slot: &mut OverviewCardSlot) {
+    if !slot.visible {
+        return;
+    }
+    slot.visible = false;
+    slot.last_y = -10_000.0;
+    slot.last_row_idx = None;
+    slot.bound_addr.set(None);
+    window.set_motion_scalar(slot.root, PropertyKind::TranslateY, -10_000.0);
+    window.set_motion_scalar(slot.root, PropertyKind::Opacity, 0.0);
+    window.set_pointer_transparent(slot.root, true);
+    window.set_a11y_hidden(slot.root, true);
+    window.set_focus_policy(slot.root, FocusPolicy::None);
+}
+
+fn mount_top_pos_slot(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    actions: &ActionSink,
+    dispatcher: &Dispatcher,
+) -> TopPositionSlot {
+    let theme_arc = std::sync::Arc::clone(&ctx.theme);
+    let theme: &Theme = &theme_arc;
+    let p = theme.palette;
+    let root = ctx.mount_box(
+        parent,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default().with_radius(theme.radius.base),
+    );
+    configure_interactive(
+        ctx,
+        root,
+        accesskit::Role::Button,
+        SmolStr::new_static(""),
+        None,
+        false,
+        Cursor::Pointer,
+    );
+    ctx.window.set_state_style(
+        root,
+        NodeStateStyle::default()
+            .with_rest(StateStyleTarget::default().with_fill(Color::TRANSPARENT))
+            .with_hover(StateStyleTarget::default().with_fill(p.hover_veil))
+            .with_pressed(StateStyleTarget::default().with_fill(p.active_veil)),
+    );
+
+    let side_badge = Badge::new("Long").tone(BadgeTone::Up).mount(ctx, root);
+    let coin_ts = single_line_ts(
+        theme,
+        TextRole::ControlLabel,
+        p.text_primary,
+        TextAlign::Start,
+    );
+    let coin_n = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        coin_ts.clone(),
+        LayoutStyle::default().flex_grow(1.0).min_width(px(64.0)),
+    );
+    set_pointer_transparent(ctx, coin_n);
+    let num_ts = single_line_ts(
+        theme,
+        TextRole::NumericCompact,
+        p.text_secondary,
+        TextAlign::End,
+    );
+    let ntl_n = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        num_ts.clone(),
+        LayoutStyle::default().width(px(80.0)).flex_shrink(0.0),
+    );
+    set_pointer_transparent(ctx, ntl_n);
+    let up_n = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        num_ts.clone(),
+        LayoutStyle::default().width(px(124.0)).flex_shrink(0.0),
+    );
+    set_pointer_transparent(ctx, up_n);
+    let liq_n = ctx.mount_text_styled(
+        root,
+        SmolStr::new_static(""),
+        num_ts.clone(),
+        LayoutStyle::default().width(px(60.0)).flex_shrink(0.0),
+    );
+    set_pointer_transparent(ctx, liq_n);
+
+    let bound_listing: Rc<RefCell<Option<ListingKey>>> = Rc::new(RefCell::new(None));
+    let bl_ev = Rc::clone(&bound_listing);
+    let a_ev = Rc::clone(actions);
+    let d_ev = dispatcher.clone();
+    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
+        if is_activate(&ev.event) {
+            if let Some(lk) = bl_ev.borrow().clone() {
+                push_action(&a_ev, &d_ev, ViewAction::OverviewTopPosClick(lk));
+            }
+            return Propagation::Stop;
+        }
+        Propagation::Continue
+    });
+
+    TopPositionSlot {
+        root,
+        side_badge,
+        coin: FixedBoxText::new(coin_n, SmolStr::new_static(""), &coin_ts),
+        notional: FixedBoxText::new(ntl_n, SmolStr::new_static(""), &num_ts),
+        upnl: FixedBoxText::new(up_n, SmolStr::new_static(""), &num_ts),
+        liq_dist: FixedBoxText::new(liq_n, SmolStr::new_static(""), &num_ts),
+        bound_listing,
+        visible: false,
+    }
+}
+
+pub(crate) fn apply_flash_action(
+    window: &mut Window,
+    flash_bar: NodeId,
+    theme: &Theme,
+    action: SlotFlashAction,
+) {
+    match action {
+        SlotFlashAction::TriggerFresh {
+            direction,
+            peak_opacity,
+            duration_s,
+        } => {
+            let color = direction.color(&theme.palette);
+            let _ = window.set_visual_style(
+                flash_bar,
+                VisualStyle::default()
+                    .with_background(color)
+                    .with_radius(theme.radius.base),
+            );
+            window.animate_scalar(
+                Some(flash_bar),
+                PropertyKind::Opacity,
+                peak_opacity,
+                0.0,
+                TransitionCurve::Timed {
+                    duration_s,
+                    easing: Easing::EaseOut,
+                    repeat: RepeatMode::Once,
+                },
+                0.0,
+            );
+        }
+        SlotFlashAction::TransferRemaining {
+            direction,
+            from_opacity,
+            remaining_s,
+        } => {
+            let color = direction.color(&theme.palette);
+            let _ = window.set_visual_style(
+                flash_bar,
+                VisualStyle::default()
+                    .with_background(color)
+                    .with_radius(theme.radius.base),
+            );
+            window.animate_scalar(
+                Some(flash_bar),
+                PropertyKind::Opacity,
+                from_opacity,
+                0.0,
+                TransitionCurve::Timed {
+                    duration_s: remaining_s.max(0.01),
+                    easing: Easing::EaseOut,
+                    repeat: RepeatMode::Once,
+                },
+                0.0,
+            );
+        }
+        SlotFlashAction::KeepRunning => {}
+        SlotFlashAction::EnsureOff => {
+            if window.node_motion(flash_bar).opacity.unwrap_or(0.0) > 0.001 {
+                window.cancel_node_animations(flash_bar);
+                window.set_motion_scalar(flash_bar, PropertyKind::Opacity, 0.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_axis_ticks<const N: usize>(
+    window: &mut Window,
+    slots: &mut [FixedBoxText; N],
+    shown: &mut [bool; N],
+    ticks: &[crate::scene::AxisTick],
+    is_y: bool,
+    mask_labels: bool,
+    plot: ui::finance::plot_frame::PlotRect,
+    canvas_w: f32,
+    canvas_h: f32,
+) {
+    let x_y = (canvas_h - 14.5).max(0.0);
+    let max_y_top = (x_y - 16.5).max(0.0);
+    let min_x = (plot.x + 2.0).max(0.0);
+    let max_x = (canvas_w - 56.0).max(min_x);
+
+    let mut chosen_idx: [usize; N] = [usize::MAX; N];
+    let mut chosen_pos: [f32; N] = [0.0; N];
+    let mut chosen_n = 0usize;
+
+    let min_sep = if is_y { 15.5 } else { 58.0 };
+    let compute_pos = |coord: f32| -> f32 {
+        if is_y {
+            clamp_f32(coord - 6.5, 0.0, max_y_top)
+        } else {
+            clamp_f32(coord - 28.0, min_x, max_x)
+        }
+    };
+
+    if !ticks.is_empty() && N > 0 {
+        let mut try_add = |tick_i: usize| {
+            if chosen_n >= N {
+                return;
+            }
+            let pos = compute_pos(ticks[tick_i].coord);
+            for prev in &chosen_pos[..chosen_n] {
+                if (pos - *prev).abs() < min_sep {
+                    return;
+                }
+            }
+            chosen_idx[chosen_n] = tick_i;
+            chosen_pos[chosen_n] = pos;
+            chosen_n += 1;
+        };
+
+        try_add(0);
+        if ticks.len() > 1 {
+            try_add(ticks.len() - 1);
+        }
+        for tick_i in 1..ticks.len().saturating_sub(1) {
+            try_add(tick_i);
+        }
+    }
+
+    for slot_i in 0..N {
+        if slot_i < chosen_n {
+            let tick = &ticks[chosen_idx[slot_i]];
+            let pos = chosen_pos[slot_i];
+            let lbl = if mask_labels {
+                SmolStr::new_static(PRIVACY_MASK)
+            } else {
+                tick.label.clone()
+            };
+            slots[slot_i].sync_text(window, lbl);
+            if is_y {
+                window.set_motion_scalar(slots[slot_i].node(), PropertyKind::TranslateY, pos);
+            } else {
+                window.set_motion_scalar(slots[slot_i].node(), PropertyKind::TranslateX, pos);
+                window.set_motion_scalar(slots[slot_i].node(), PropertyKind::TranslateY, x_y);
+            }
+            if !shown[slot_i] {
+                shown[slot_i] = true;
+                window.set_motion_scalar(slots[slot_i].node(), PropertyKind::Opacity, 1.0);
+            }
+        } else if shown[slot_i] {
+            shown[slot_i] = false;
+            window.set_motion_scalar(slots[slot_i].node(), PropertyKind::Opacity, 0.0);
+        }
     }
 }

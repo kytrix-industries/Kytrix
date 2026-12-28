@@ -1,141 +1,184 @@
-use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
+use data_core::{
+    address::{EvmAddress, EvmTxHash},
+    decimal::Decimal,
+    time::UnixMillis,
+};
 use i18n::{locale::Locale, translate::Translate};
-use i18n_locales::catalog::embedded;
-use market_model::market::PositionSide;
-use ui::{reactive::ReactiveRuntime, theme::Theme};
-use widget::services::LanguageState;
+use proptest::prelude::*;
+use time::UtcOffset;
 
-use super::{
+use crate::{
     config::ExplorerProvider,
     format::{
-        DisplayPrecision, LiqRiskTier, PRIVACY_MASK, PrivacyMask, explorer_address_url,
-        explorer_tx_url, format_compact_usd, format_liq_distance, format_relative_age,
-        format_signed_compact_usd, format_truncated_address, format_vault_lockup, liq_distance_pct,
-        liq_risk_color, liq_risk_tier,
+        DASH_PLACEHOLDER, PRIVACY_MASK, PrivacyMask, explorer_address_url, explorer_tx_url,
+        export_csv, format_compact_usd, format_cross_day_timestamp, format_leverage,
+        format_lock_remaining, format_pct, format_price_with_tick, format_profit_factor,
+        format_qty_with_step, format_relative_age, format_short_address, format_signed_pct,
+        format_signed_usd, format_usd,
     },
 };
 
-fn en_lang() -> LanguageState {
-    let mut rt = ReactiveRuntime::new();
-    LanguageState::new(&mut rt, Translate::new(embedded(), Locale::En))
+fn parse_rfc4180(input: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut chars = input.chars().peekable();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' && at_field_start {
+            in_quotes = true;
+            at_field_start = false;
+        } else if ch == ',' {
+            row.push(std::mem::take(&mut field));
+            at_field_start = true;
+        } else if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+            at_field_start = true;
+        } else if ch == '\n' {
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+            at_field_start = true;
+        } else {
+            field.push(ch);
+            at_field_start = false;
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
 }
 
 #[test]
-fn privacy_mask_masks_amounts_addresses_and_preserves_aliases() {
-    let addr = EvmAddress::parse("0x1234567890abcdef1234567890abcdef12345678").expect("addr");
-    assert_eq!(format_truncated_address(addr), "0x1234…5678");
-    assert_eq!(PrivacyMask::mask_address(false, addr), "0x1234…5678");
-    assert_eq!(PrivacyMask::mask_address(true, addr), PRIVACY_MASK);
-
-    assert_eq!(PrivacyMask::wallet_label("Whale A", addr, true), "Whale A");
-    assert_eq!(PrivacyMask::wallet_label("  ", addr, true), PRIVACY_MASK);
-    assert_eq!(PrivacyMask::wallet_label("  ", addr, false), "0x1234…5678");
-
-    assert_eq!(PrivacyMask::usd(Decimal::from(1234), true), PRIVACY_MASK);
-    assert_eq!(PrivacyMask::usd(Decimal::from(1234), false), "$1,234.00");
+fn price_tick_and_qty_step_preserve_sub_dollar_precision() {
     assert_eq!(
-        PrivacyMask::signed_compact_usd(Decimal::from(-250_000), false),
-        "-$250.00K"
+        format_price_with_tick(0.00001234, None).as_str(),
+        "0.00001234"
     );
     assert_eq!(
-        PrivacyMask::signed_compact_usd(Decimal::from(-250_000), true),
-        PRIVACY_MASK
-    );
-
-    let precision = DisplayPrecision::money_only();
-    assert_eq!(
-        PrivacyMask::asset_quantity(&precision, "USDC", Decimal::from(500), true),
-        PRIVACY_MASK
+        format_price_with_tick(0.00456, Some(Decimal::new(1, 2))).as_str(),
+        "0.00456"
     );
     assert_eq!(
-        PrivacyMask::asset_quantity(&precision, "USDC", Decimal::from(500), false),
-        "500.00"
+        format_price_with_tick(95_123.5, Some(Decimal::new(1, 1))).as_str(),
+        "95123.5"
+    );
+    assert_eq!(
+        format_qty_with_step(0.00045, Some(Decimal::new(1, 2))).as_str(),
+        "0.00045"
+    );
+    assert_eq!(
+        format_qty_with_step(12.345, Some(Decimal::new(1, 3))).as_str(),
+        "12.345"
+    );
+    assert_eq!(
+        format_price_with_tick(f64::NAN, None).as_str(),
+        DASH_PLACEHOLDER
     );
 }
 
 #[test]
-fn liq_distance_and_tiers_match_contract() {
-    let theme = Theme::dark();
-    let p = &theme.palette;
+fn privacy_mask_hides_usd_and_qty_but_preserves_percentages_and_ratios() {
+    let masked = PrivacyMask::new(true);
+    assert_eq!(masked.usd(123_456.78).as_str(), PRIVACY_MASK);
+    assert_eq!(masked.signed_usd(-987.65).as_str(), PRIVACY_MASK);
+    assert_eq!(masked.compact_usd(5_200_000.0).as_str(), PRIVACY_MASK);
+    assert_eq!(masked.qty(42.5, None).as_str(), PRIVACY_MASK);
 
-    let long_danger =
-        liq_distance_pct(PositionSide::Long, Decimal::from(100), Decimal::from(97)).expect("dist");
-    assert!((long_danger - 3.0).abs() < 1e-9);
-    assert_eq!(liq_risk_tier(long_danger), LiqRiskTier::Danger);
-    assert_eq!(liq_risk_color(LiqRiskTier::Danger, p), p.danger);
+    assert_eq!(masked.pct(14.25).as_str(), "14.25%");
+    assert_eq!(masked.signed_pct(-3.45).as_str(), "-3.45%");
+    assert_eq!(masked.leverage(4.5).as_str(), "4.50x");
+    assert_eq!(format_profit_factor(Some(2.15), true).as_str(), "2.15");
+    assert_eq!(format_profit_factor(None, true).as_str(), "∞");
+    assert_eq!(format_profit_factor(None, false).as_str(), DASH_PLACEHOLDER);
 
-    let short_warn = liq_distance_pct(PositionSide::Short, Decimal::from(100), Decimal::from(110))
-        .expect("dist");
-    assert!((short_warn - 10.0).abs() < 1e-9);
-    assert_eq!(liq_risk_tier(short_warn), LiqRiskTier::Warning);
-    assert_eq!(liq_risk_color(LiqRiskTier::Warning, p), p.warning);
-
-    let long_safe =
-        liq_distance_pct(PositionSide::Long, Decimal::from(100), Decimal::from(70)).expect("dist");
-    assert!((long_safe - 30.0).abs() < 1e-9);
-    assert_eq!(liq_risk_tier(long_safe), LiqRiskTier::Safe);
-    assert_eq!(liq_risk_color(LiqRiskTier::Safe, p), p.text_secondary);
-
-    let breached =
-        liq_distance_pct(PositionSide::Long, Decimal::from(90), Decimal::from(95)).expect("dist");
-    assert_eq!(breached, 0.0);
-    let (label, color) = format_liq_distance(Some(breached), p);
-    assert_eq!(label, "0.00%");
-    assert_eq!(color, p.danger);
+    assert_eq!(format_usd(1_234_567.89, false).as_str(), "$1,234,567.89");
+    assert_eq!(format_signed_usd(-12.5, false).as_str(), "-$12.50");
+    assert_eq!(format_compact_usd(2_500_000.0, false).as_str(), "$2.50M");
+    assert_eq!(format_pct(12.345).as_str(), "12.35%");
+    assert_eq!(format_signed_pct(8.1).as_str(), "+8.10%");
+    assert_eq!(format_leverage(3.0).as_str(), "3.00x");
 }
 
 #[test]
-fn vault_lockup_explorer_urls_and_compact_formatting_work() {
-    let lang = en_lang();
-    let now = 1_750_000_000_000i64;
-
-    assert_eq!(format_vault_lockup(None, now, &lang), "Unlocked");
+fn cross_day_timestamp_and_explorer_urls_and_relative_age() {
+    let ts = UnixMillis::new(1_735_398_240_000).expect("valid ts");
     assert_eq!(
-        format_vault_lockup(UnixMillis::new(now - 1_000), now, &lang),
-        "Unlocked"
-    );
-    assert_eq!(
-        format_vault_lockup(
-            UnixMillis::new(now + 3 * 86_400_000 + 2 * 3_600_000),
-            now,
-            &lang
-        ),
-        "3d 2h"
-    );
-    assert_eq!(
-        format_vault_lockup(
-            UnixMillis::new(now + 5 * 3_600_000 + 15 * 60_000),
-            now,
-            &lang
-        ),
-        "5h 15m"
-    );
-    assert_eq!(
-        format_vault_lockup(UnixMillis::new(now + 45_000), now, &lang),
-        "1m"
+        format_cross_day_timestamp(ts, UtcOffset::UTC).as_str(),
+        "12-28 15:04"
     );
 
-    let addr = EvmAddress::from_bytes([0xab; 20]);
-    assert_eq!(
-        explorer_address_url(ExplorerProvider::Hyperliquid, addr),
-        "https://app.hyperliquid.xyz/explorer/address/0xabababababababababababababababababababab"
+    let mut addr_bytes = [0u8; 20];
+    addr_bytes[0] = 0x12;
+    addr_bytes[1] = 0x34;
+    addr_bytes[18] = 0xab;
+    addr_bytes[19] = 0xcd;
+    let addr = EvmAddress::from_bytes(addr_bytes);
+    assert_eq!(format_short_address(addr).as_str(), "0x1234…abcd");
+    assert!(
+        explorer_address_url(ExplorerProvider::Hyperliquid, addr)
+            .starts_with("https://app.hyperliquid.xyz/explorer/address/0x1234")
     );
-    assert_eq!(
-        explorer_address_url(ExplorerProvider::HypurrScan, addr),
-        "https://hypurrscan.io/address/0xabababababababababababababababababababab"
+    assert!(
+        explorer_address_url(ExplorerProvider::HypurrScan, addr)
+            .starts_with("https://hypurrscan.io/address/0x1234")
     );
-    assert_eq!(
-        explorer_tx_url(ExplorerProvider::Hyperliquid, "0xdeadbeef"),
-        "https://app.hyperliquid.xyz/explorer/tx/0xdeadbeef"
+    let tx = EvmTxHash::from_bytes([0xaa; 32]);
+    assert!(
+        explorer_tx_url(ExplorerProvider::Hyperliquid, tx)
+            .starts_with("https://app.hyperliquid.xyz/explorer/tx/0xaaaa")
     );
-    assert_eq!(
-        explorer_tx_url(ExplorerProvider::HypurrScan, "0xdeadbeef"),
-        "https://hypurrscan.io/tx/0xdeadbeef"
+    assert!(
+        explorer_tx_url(ExplorerProvider::HypurrScan, tx)
+            .starts_with("https://hypurrscan.io/tx/0xaaaa")
     );
 
-    assert_eq!(format_compact_usd(1_500_000_000.0), "$1.50B");
-    assert_eq!(format_compact_usd(-2_500_000.0), "-$2.50M");
-    assert_eq!(format_signed_compact_usd(12_340.0), "+$12.34K");
-    assert_eq!(format_relative_age(now - 30_000, now, &lang), "30s ago");
-    assert_eq!(format_relative_age(now - 120_000, now, &lang), "2min ago");
+    let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
+    assert_eq!(format_relative_age(10_000, 8_000, &tr).as_str(), "Just now");
+    assert_eq!(format_relative_age(30_000, 0, &tr).as_str(), "30s ago");
+    assert_eq!(format_lock_remaining(1_000, None, &tr).as_str(), "Unlocked");
+    assert_eq!(
+        format_lock_remaining(0, UnixMillis::new(90 * 60_000), &tr).as_str(),
+        "1h 30m"
+    );
+}
+
+proptest! {
+    #[test]
+    fn csv_rfc4180_roundtrips_arbitrary_cells(
+        rows in prop::collection::vec(
+            prop::collection::vec("[a-zA-Z0-9 ,\"'\r\n$-]{0,24}", 3..=3),
+            0..12
+        )
+    ) {
+        let headers = ["Col A", "Col,B", "Col \"C\""];
+        let csv = export_csv(&headers, &rows);
+        let parsed = parse_rfc4180(&csv);
+        prop_assert_eq!(parsed.len(), rows.len() + 1);
+        prop_assert_eq!(
+            parsed[0].as_slice(),
+            &["Col A".to_owned(), "Col,B".to_owned(), "Col \"C\"".to_owned()]
+        );
+        for (i, expected) in rows.iter().enumerate() {
+            prop_assert_eq!(&parsed[i + 1], expected);
+        }
+    }
 }

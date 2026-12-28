@@ -1,16 +1,12 @@
-use ahash::AHashMap;
-use data_core::{
-    address::{EvmAddress, EvmTxHash},
-    decimal::Decimal,
-    time::UnixMillis,
-};
+use data_core::{address::EvmAddress, decimal::Decimal, time::UnixMillis};
 use market_model::{
     hyperliquid::{
+        HyperliquidBorrowLendAmount, HyperliquidBorrowLendHealth, HyperliquidBorrowLendTokenState,
+        HyperliquidBorrowLendUserState, HyperliquidDelegatorSummary,
         HyperliquidDexClearinghouseState, HyperliquidFillDirection, HyperliquidFundingEvent,
-        HyperliquidMarginSummary, HyperliquidPerpetualPosition, HyperliquidPerpetualState,
-        HyperliquidPortfolio, HyperliquidPortfolioPeriod, HyperliquidPortfolioPoint,
-        HyperliquidPortfolioSeries, HyperliquidSpotBalance, HyperliquidSpotState,
-        HyperliquidUserFill, HyperliquidVaultEquity,
+        HyperliquidLedgerEvent, HyperliquidMarginSummary, HyperliquidPerpetualPosition,
+        HyperliquidPerpetualState, HyperliquidSpotBalance, HyperliquidSpotState,
+        HyperliquidUserAbstraction, HyperliquidUserFill, HyperliquidVaultEquity,
     },
     instrument::ListingKey,
     market::{PositionSide, TradeSide},
@@ -19,390 +15,383 @@ use market_model::{
 use proptest::prelude::*;
 use smol_str::SmolStr;
 
-use super::{
+use crate::{
     analytics::{
-        PriceOracle, build_execution_timeline, compute_coin_pnl_attribution,
-        compute_exposure_breakdown, compute_portfolio_analytics, compute_trader_alpha,
+        LiquidationSeverity, compute_exposure_risk, compute_portfolio_analytics,
+        compute_underwater_drawdown, compute_wallet_metrics, liq_distance_pct, liq_severity,
+        live_hourly_carry_usd,
     },
-    config::{PortfolioRange, PortfolioScope, TimelineWindow},
+    config::{AnalyticsRange, AnalyticsScopeMode},
+    model::{WalletAccountState, canonical_listing_key},
 };
 
-struct StubOracle {
-    listings: AHashMap<ListingKey, Decimal>,
-    spots: AHashMap<SmolStr, Decimal>,
+fn addr(n: u8) -> EvmAddress {
+    let mut b = [0u8; 20];
+    b[19] = n;
+    EvmAddress::from_bytes(b)
 }
 
-impl StubOracle {
-    fn new() -> Self {
-        Self {
-            listings: AHashMap::new(),
-            spots: AHashMap::new(),
-        }
-    }
-}
-
-impl PriceOracle for StubOracle {
-    fn listing_price(&self, listing: &ListingKey) -> Option<Decimal> {
-        self.listings.get(listing).copied()
-    }
-
-    fn spot_price(&self, asset: &str) -> Option<Decimal> {
-        if self.is_stable(asset) {
-            Some(Decimal::ONE)
-        } else {
-            self.spots.get(asset).copied()
-        }
-    }
-
-    fn is_stable(&self, asset: &str) -> bool {
-        matches!(asset, "USDC" | "USDT")
-    }
-}
-
-fn core_perp_listing(sym: &str) -> ListingKey {
+fn perp_listing(symbol: &str) -> ListingKey {
     ListingKey::new(
         VenueRoute::new_static(VenueId::Hyperliquid, HYPERLIQUID_CORE_PERP),
-        sym,
+        symbol,
     )
 }
 
-fn make_fill(
-    coin: &str,
-    ts_ms: i64,
-    side: TradeSide,
-    qty: i64,
-    price: i64,
-    closed_pnl: i64,
-    fee: i64,
-    dir: Option<HyperliquidFillDirection>,
-) -> HyperliquidUserFill {
-    HyperliquidUserFill {
-        address: EvmAddress::from_bytes([1; 20]),
-        listing: core_perp_listing(coin),
-        tid: ts_ms as u64,
-        oid: 1,
-        hash: Some(EvmTxHash::from_bytes([1; 32])),
-        timestamp: UnixMillis::new(ts_ms.max(0)).expect("ts"),
-        side,
-        quantity: Decimal::from(qty),
-        price: Decimal::from(price),
-        start_position: Decimal::ZERO,
-        closed_pnl: Decimal::from(closed_pnl),
-        fee: Decimal::from(fee),
-        fee_token: SmolStr::new_static("USDC"),
-        crossed: true,
-        liquidation: false,
-        direction: dir,
-    }
+fn hip3_listing(dex: &str, symbol: &str) -> ListingKey {
+    ListingKey::new(
+        VenueRoute::new(VenueId::Hyperliquid, format!("perp-dex:{dex}")),
+        symbol,
+    )
+}
+
+fn dec(v: i64, scale: u32) -> Decimal {
+    Decimal::new(v, scale)
 }
 
 #[test]
-fn multi_dex_live_valuation_and_spot_entry_ntl_follow_spec() {
-    let btc = core_perp_listing("BTC/USDC:USDC");
-    let xyz_sol = ListingKey::new(
-        VenueRoute::new(VenueId::Hyperliquid, "xyz"),
-        "SOL/USDC:USDC",
-    );
-
-    let perp = HyperliquidPerpetualState {
-        margin_summary: HyperliquidMarginSummary {
-            account_value: Decimal::from(10_000),
-            total_ntl_pos: Decimal::from(20_000),
-            total_raw_usd: Decimal::from(5_000),
-            total_margin_used: Decimal::from(2_000),
-        },
-        cross_margin_summary: HyperliquidMarginSummary::default(),
-        cross_maintenance_margin_used: Decimal::from(500),
-        withdrawable: Decimal::from(7_000),
-        positions: vec![
-            HyperliquidPerpetualPosition {
-                listing: btc.clone(),
-                dex: None,
-                size: Decimal::from(1),
-                side: PositionSide::Long,
-                entry_price: Some(Decimal::from(50_000)),
-                mark_price: Some(Decimal::from(51_000)),
-                liquidation_price: Some(Decimal::from(40_000)),
-                position_value: Some(Decimal::from(51_000)),
-                unrealized_pnl: Decimal::from(1_000),
-                margin: Some(Decimal::from(5_000)),
-                funding_since_open: Decimal::ZERO,
-                leverage: None,
-                return_on_equity: None,
-                max_leverage: Some(40),
-            },
-            HyperliquidPerpetualPosition {
-                listing: xyz_sol.clone(),
-                dex: Some(SmolStr::new_static("xyz")),
-                size: Decimal::from(100),
-                side: PositionSide::Short,
-                entry_price: Some(Decimal::from(150)),
-                mark_price: Some(Decimal::from(140)),
-                liquidation_price: Some(Decimal::from(180)),
-                position_value: Some(Decimal::from(14_000)),
-                unrealized_pnl: Decimal::from(1_000),
-                margin: Some(Decimal::from(2_000)),
-                funding_since_open: Decimal::ZERO,
-                leverage: None,
-                return_on_equity: None,
-                max_leverage: Some(20),
-            },
-        ],
-        dex_states: vec![HyperliquidDexClearinghouseState {
-            dex: SmolStr::new_static("xyz"),
-            margin_summary: HyperliquidMarginSummary {
-                account_value: Decimal::from(4_000),
-                total_ntl_pos: Decimal::from(14_000),
-                total_raw_usd: Decimal::from(3_000),
-                total_margin_used: Decimal::from(1_000),
-            },
-            cross_margin_summary: HyperliquidMarginSummary::default(),
-            cross_maintenance_margin_used: Decimal::from(200),
-            withdrawable: Decimal::from(1_500),
-            positions: Vec::new(),
-        }],
-    };
-
-    let spot = HyperliquidSpotState {
+fn unified_and_pm_nav_never_double_counts_perp_account_value() {
+    let mut state = WalletAccountState::new(addr(1));
+    state.abstraction = HyperliquidUserAbstraction::UnifiedAccount;
+    state.spot_state = Some(HyperliquidSpotState {
         balances: vec![
             HyperliquidSpotBalance {
-                asset: SmolStr::new_static("USDC"),
-                total: Decimal::from(3_000),
-                hold: Decimal::from(500),
-                entry_ntl: Some(Decimal::from(3_000)),
+                asset: SmolStr::new("USDC"),
+                token_index: Some(0),
+                total: dec(100_000, 0),
+                hold: dec(0, 0),
+                entry_ntl: None,
             },
             HyperliquidSpotBalance {
-                asset: SmolStr::new_static("HYPE"),
-                total: Decimal::from(100),
-                hold: Decimal::ZERO,
-                entry_ntl: Some(Decimal::from(1_500)),
+                asset: SmolStr::new("HYPE"),
+                token_index: Some(150),
+                total: dec(100, 0),
+                hold: dec(0, 0),
+                entry_ntl: Some(dec(2_000, 0)),
             },
         ],
-    };
-
-    let vaults = vec![HyperliquidVaultEquity {
-        vault_address: EvmAddress::from_bytes([9; 20]),
-        equity: Decimal::from(2_500),
+        portfolio_margin_enabled: true,
+        portfolio_margin_ratio: Some(dec(25, 2)),
+        available_after_maintenance: Vec::new(),
+    });
+    state.perp_state = Some(HyperliquidPerpetualState {
+        collateral_token_index: 0,
+        collateral_token: SmolStr::new("USDC"),
+        margin_summary: HyperliquidMarginSummary {
+            account_value: dec(105_000, 0),
+            total_ntl_pos: dec(50_000, 0),
+            total_raw_usd: dec(55_000, 0),
+            total_margin_used: dec(10_000, 0),
+        },
+        positions: vec![HyperliquidPerpetualPosition {
+            listing: perp_listing("BTC/USDC:USDC"),
+            dex: None,
+            size: dec(1, 0),
+            side: PositionSide::Long,
+            entry_price: Some(dec(50_000, 0)),
+            mark_price: Some(dec(55_000, 0)),
+            liquidation_price: Some(dec(45_000, 0)),
+            position_value: Some(dec(55_000, 0)),
+            unrealized_pnl: dec(5_000, 0),
+            margin: Some(dec(10_000, 0)),
+            funding_all_time: None,
+            funding_since_open: dec(0, 0),
+            funding_since_change: None,
+            leverage: None,
+            return_on_equity: None,
+            max_leverage: None,
+        }],
+        dex_states: vec![HyperliquidDexClearinghouseState {
+            dex: SmolStr::new("flx"),
+            collateral_token_index: 360,
+            collateral_token: SmolStr::new("USDH"),
+            margin_summary: HyperliquidMarginSummary {
+                account_value: dec(10_000, 0),
+                total_ntl_pos: dec(0, 0),
+                total_raw_usd: dec(10_000, 0),
+                total_margin_used: dec(0, 0),
+            },
+            ..HyperliquidDexClearinghouseState::default()
+        }],
+        ..HyperliquidPerpetualState::default()
+    });
+    state.borrow_lend = Some(HyperliquidBorrowLendUserState {
+        tokens: vec![HyperliquidBorrowLendTokenState {
+            token_index: 0,
+            asset: SmolStr::new("USDC"),
+            borrow: HyperliquidBorrowLendAmount {
+                basis: dec(20_000, 0),
+                value: dec(20_000, 0),
+            },
+            supply: HyperliquidBorrowLendAmount {
+                basis: dec(100_000, 0),
+                value: dec(100_000, 0),
+            },
+        }],
+        health: HyperliquidBorrowLendHealth::Healthy,
+        health_factor: Some(dec(400, 2)),
+    });
+    state.vault_equities = vec![HyperliquidVaultEquity {
+        vault_address: addr(99),
+        equity: dec(8_000, 0),
         locked_until: None,
     }];
+    state.delegator_summary = Some(HyperliquidDelegatorSummary {
+        delegated: dec(200, 0),
+        undelegated: dec(0, 0),
+        total_pending_withdrawal: dec(0, 0),
+        pending_withdrawals_count: 0,
+    });
 
-    let mut oracle = StubOracle::new();
-    oracle.listings.insert(btc, Decimal::from(52_000));
-    oracle.listings.insert(xyz_sol, Decimal::from(145));
-    oracle
-        .spots
-        .insert(SmolStr::new_static("HYPE"), Decimal::from(20));
-
-    let exp = compute_exposure_breakdown(&perp, &spot, &vaults, &oracle);
-    assert_eq!(exp.snap_perp_equity, Decimal::from(14_000));
-    assert_eq!(exp.snap_upnl, Decimal::from(2_000));
-    assert_eq!(exp.perp_upnl, Decimal::from(2_500));
-    assert_eq!(exp.live_perp_equity, Decimal::from(14_500));
-    assert_eq!(exp.live_spot_value, Decimal::from(5_000));
-    assert_eq!(exp.total_vault_equity, Decimal::from(2_500));
-    assert_eq!(exp.total_equity, Decimal::from(22_000));
-    assert_eq!(exp.withdrawable, Decimal::from(8_500));
-    assert_eq!(exp.long_notional, Decimal::from(52_000));
-    assert_eq!(exp.short_notional, Decimal::from(14_500));
-    assert_eq!(exp.gross_notional, Decimal::from(66_500));
-    assert_eq!(exp.net_exposure, Decimal::from(37_500));
-
-    assert_eq!(exp.spot_rows[0].available, Decimal::from(2_500));
-    assert!(exp.spot_rows[0].avg_entry.is_none());
-    assert!(exp.spot_rows[0].spot_upnl.is_none());
-    assert_eq!(exp.spot_rows[1].avg_entry, Some(Decimal::from(15)));
-    assert_eq!(exp.spot_rows[1].spot_upnl, Some(Decimal::from(500)));
-}
-
-#[test]
-fn portfolio_drawdown_and_alpha_metrics_exact() {
-    let portfolio = HyperliquidPortfolio {
-        periods: vec![HyperliquidPortfolioSeries {
-            period: HyperliquidPortfolioPeriod::Week,
-            account_value_history: vec![
-                HyperliquidPortfolioPoint {
-                    timestamp: UnixMillis::new(1_000).expect("ts"),
-                    value: Decimal::from(1_000),
-                },
-                HyperliquidPortfolioPoint {
-                    timestamp: UnixMillis::new(2_000).expect("ts"),
-                    value: Decimal::from(1_250),
-                },
-                HyperliquidPortfolioPoint {
-                    timestamp: UnixMillis::new(3_000).expect("ts"),
-                    value: Decimal::from(1_000),
-                },
-                HyperliquidPortfolioPoint {
-                    timestamp: UnixMillis::new(4_000).expect("ts"),
-                    value: Decimal::from(1_200),
-                },
-            ],
-            pnl_history: vec![
-                HyperliquidPortfolioPoint {
-                    timestamp: UnixMillis::new(1_000).expect("ts"),
-                    value: Decimal::from(50),
-                },
-                HyperliquidPortfolioPoint {
-                    timestamp: UnixMillis::new(4_000).expect("ts"),
-                    value: Decimal::from(250),
-                },
-            ],
-            volume: Decimal::from(90_000),
-        }],
+    let price_fn = |k: &str| match k {
+        "token:HYPE" | "HYPE" => Some(25.0),
+        "token:USDH" | "USDH" => Some(0.99),
+        _ => None,
     };
-    let pa = compute_portfolio_analytics(&portfolio, PortfolioRange::Week, PortfolioScope::Total);
-    assert_eq!(pa.period_pnl, Decimal::from(200));
-    assert!((pa.period_roi_pct.expect("roi") - 20.0).abs() < 1e-9);
-    assert!((pa.max_drawdown_pct - 20.0).abs() < 1e-9);
-    assert_eq!(pa.drawdown_points.len(), 4);
-    assert!((pa.drawdown_points[2].drawdown_pct - (-20.0)).abs() < 1e-9);
+    let btc_key = canonical_listing_key(&perp_listing("BTC/USDC:USDC"));
+    let funding_fn = |k: &str| (k == btc_key.as_str()).then_some(0.0001);
 
-    let fills = vec![
-        make_fill(
-            "BTC/USDC:USDC",
-            86_400_000,
-            TradeSide::Sell,
-            1,
-            50_000,
-            300,
-            10,
-            Some(HyperliquidFillDirection::CloseLong),
-        ),
-        make_fill(
-            "ETH/USDC:USDC",
-            86_400_000,
-            TradeSide::Buy,
-            2,
-            3_000,
-            -100,
-            5,
-            Some(HyperliquidFillDirection::CloseShort),
-        ),
-    ];
-    let fundings = vec![HyperliquidFundingEvent {
-        address: EvmAddress::from_bytes([1; 20]),
-        listing: core_perp_listing("BTC/USDC:USDC"),
-        timestamp: UnixMillis::new(86_400_000).expect("ts"),
-        hash: Some(EvmTxHash::from_bytes([0x0f; 32])),
-        usdc: Decimal::from(25),
-        position_size: Decimal::ONE,
-        funding_rate: Decimal::ZERO,
-    }];
-    let alpha = compute_trader_alpha(&fills, &fundings, None, None);
-    assert_eq!(alpha.win_count, 1);
-    assert_eq!(alpha.loss_count, 1);
-    assert!((alpha.win_rate_pct - 50.0).abs() < 1e-9);
-    assert!((alpha.profit_factor.expect("pf") - 3.0).abs() < 1e-9);
-    assert_eq!(alpha.total_realized_pnl, Decimal::from(200));
-    assert_eq!(alpha.total_funding_pnl, Decimal::from(25));
-    assert_eq!(alpha.total_fees, Decimal::from(15));
-    assert_eq!(alpha.net_pnl, Decimal::from(210));
-    assert_eq!(alpha.long_pnl, Decimal::from(300));
-    assert_eq!(alpha.short_pnl, Decimal::from(-100));
-
-    let coins = compute_coin_pnl_attribution(&fills, &fundings, None, None);
-    let coin_sum: Decimal = coins.iter().map(|c| c.net_pnl).sum();
-    assert_eq!(coin_sum, alpha.total_realized_pnl + alpha.total_funding_pnl);
+    let m = compute_wallet_metrics(&state, &price_fn, &funding_fn);
+    assert!(m.is_unified_or_pm);
+    assert!((m.spot_equity - 102_500.0).abs() < 1e-6);
+    assert!((m.spot_upnl - 500.0).abs() < 1e-6);
+    assert!((m.perp_upnl - 5_000.0).abs() < 1e-6);
+    assert!((m.total_upnl - 5_500.0).abs() < 1e-6);
+    assert!((m.staked_equity - 5_000.0).abs() < 1e-6);
+    assert!((m.vault_equity - 8_000.0).abs() < 1e-6);
+    let expected_nav = 102_500.0 + 5_000.0 - 20_000.0 + 9_900.0 + 8_000.0 + 5_000.0;
+    assert!((m.total_equity - expected_nav).abs() < 1e-6);
+    assert!((m.ltv_pct.unwrap() - 20.0).abs() < 1e-6);
+    assert!((m.hourly_carry_usd - (-5.5)).abs() < 1e-6);
+    assert!((m.carry_24h_usd - (-132.0)).abs() < 1e-6);
 }
 
 #[test]
-fn execution_timeline_buckets_track_liquidations_and_flips() {
-    let now = 1_750_000_000_000i64;
-    let mut flip_fill = make_fill(
-        "BTC/USDC:USDC",
-        now - 1_000,
-        TradeSide::Sell,
-        2,
-        50_000,
-        0,
-        10,
-        Some(HyperliquidFillDirection::LongToShort),
+fn hip3_non_usdc_collateral_uses_live_price_book() {
+    let mut state = WalletAccountState::new(addr(2));
+    state.perp_state = Some(HyperliquidPerpetualState {
+        collateral_token_index: 0,
+        collateral_token: SmolStr::new("USDC"),
+        margin_summary: HyperliquidMarginSummary {
+            account_value: dec(1_000, 0),
+            ..HyperliquidMarginSummary::default()
+        },
+        dex_states: vec![HyperliquidDexClearinghouseState {
+            dex: SmolStr::new("hyna"),
+            collateral_token_index: 150,
+            collateral_token: SmolStr::new("HYPE"),
+            margin_summary: HyperliquidMarginSummary {
+                account_value: dec(100, 0),
+                ..HyperliquidMarginSummary::default()
+            },
+            positions: vec![HyperliquidPerpetualPosition {
+                listing: hip3_listing("hyna", "ETH/HYPE:HYPE"),
+                dex: Some(SmolStr::new("hyna")),
+                size: dec(2, 0),
+                side: PositionSide::Short,
+                entry_price: Some(dec(100, 0)),
+                mark_price: Some(dec(90, 0)),
+                liquidation_price: Some(dec(94, 0)),
+                position_value: Some(dec(180, 0)),
+                unrealized_pnl: dec(20, 0),
+                margin: Some(dec(30, 0)),
+                funding_all_time: None,
+                funding_since_open: dec(0, 0),
+                funding_since_change: None,
+                leverage: None,
+                return_on_equity: None,
+                max_leverage: None,
+            }],
+            ..HyperliquidDexClearinghouseState::default()
+        }],
+        ..HyperliquidPerpetualState::default()
+    });
+    let price_fn = |k: &str| (k == "token:HYPE" || k == "HYPE").then_some(30.0);
+    let funding_fn = |_: &str| Some(0.0002);
+    let m = compute_wallet_metrics(&state, &price_fn, &funding_fn);
+    assert!((m.perp_equity - (1_000.0 + 3_000.0)).abs() < 1e-6);
+    assert!((m.perp_upnl - 600.0).abs() < 1e-6);
+    assert!((m.short_exposure - (180.0 * 30.0)).abs() < 1e-6);
+    assert!((m.hourly_carry_usd - live_hourly_carry_usd(-5_400.0, 0.0002)).abs() < 1e-6);
+    assert!(m.min_liq_distance_pct.unwrap() < 5.0);
+    assert_eq!(
+        liq_severity(m.min_liq_distance_pct),
+        Some(LiquidationSeverity::Danger)
     );
-    flip_fill.start_position = Decimal::from(1);
-    let mut liq_fill = make_fill(
-        "ETH/USDC:USDC",
-        now - 10_000,
-        TradeSide::Buy,
-        1,
-        3_000,
-        -500,
-        5,
-        Some(HyperliquidFillDirection::LiquidatedCrossShort),
-    );
-    liq_fill.liquidation = true;
+}
 
-    let tl = build_execution_timeline(&[flip_fill, liq_fill], TimelineWindow::H6, now, 12);
-    assert_eq!(tl.buckets.len(), 12);
-    let last = tl.buckets.last().expect("last bucket");
-    assert_eq!(last.total_count, 2);
-    assert!(last.has_flip);
-    assert!(last.has_liquidation);
-    assert_eq!(last.total_notional, Decimal::from(103_000));
+#[test]
+fn closing_leg_flip_attribution_and_liq_distance_bands() {
+    let now = 1_700_000_000_000;
+    let fills = vec![
+        HyperliquidUserFill {
+            address: addr(1),
+            listing: perp_listing("BTC/USDC:USDC"),
+            tid: 1,
+            oid: 1,
+            hash: None,
+            timestamp: UnixMillis::new(now - 1_000).unwrap(),
+            side: TradeSide::Sell,
+            quantity: dec(2, 0),
+            price: dec(50_000, 0),
+            start_position: dec(1, 0),
+            closed_pnl: dec(1_500, 0),
+            fee: dec(25, 0),
+            fee_token: SmolStr::new("USDC"),
+            builder_fee: None,
+            twap_id: None,
+            crossed: true,
+            liquidation: None,
+            direction: Some(HyperliquidFillDirection::LongToShort),
+        },
+        HyperliquidUserFill {
+            address: addr(1),
+            listing: perp_listing("ETH/USDC:USDC"),
+            tid: 2,
+            oid: 2,
+            hash: None,
+            timestamp: UnixMillis::new(now - 500).unwrap(),
+            side: TradeSide::Buy,
+            quantity: dec(10, 0),
+            price: dec(3_000, 0),
+            start_position: dec(-5, 0),
+            closed_pnl: dec(-400, 0),
+            fee: dec(10, 0),
+            fee_token: SmolStr::new("USDC"),
+            builder_fee: None,
+            twap_id: None,
+            crossed: true,
+            liquidation: None,
+            direction: Some(HyperliquidFillDirection::ShortToLong),
+        },
+    ];
+    let ledger = vec![HyperliquidLedgerEvent {
+        address: addr(1),
+        hash: None,
+        kind: SmolStr::new("deposit"),
+        asset: Some(SmolStr::new("USDC")),
+        amount: Some(dec(10_000, 0)),
+        value: Some(dec(10_000, 0)),
+        transfer_direction: None,
+        timestamp: UnixMillis::new(now - 2_000).unwrap(),
+        detail: None,
+    }];
+    let out = compute_portfolio_analytics(
+        &fills,
+        &[],
+        &ledger,
+        None,
+        AnalyticsRange::Month,
+        AnalyticsScopeMode::TotalAccount,
+        now,
+        &|_| None,
+        true,
+        false,
+    );
+    assert!((out.scorecard.long_pnl - 1_500.0).abs() < 1e-6);
+    assert!((out.scorecard.short_pnl - (-400.0)).abs() < 1e-6);
+    assert!((out.scorecard.net_pnl - (1_100.0 - 35.0)).abs() < 1e-6);
+    assert!(out.scorecard.has_cashflow_distortion);
+    assert!(out.scorecard.fills_truncated);
+    assert!(!out.scorecard.orders_truncated);
+
+    assert_eq!(
+        liq_distance_pct(PositionSide::Long, 100.0, Some(96.0)),
+        Some(4.0)
+    );
+    assert_eq!(liq_severity(Some(4.0)), Some(LiquidationSeverity::Danger));
+    assert_eq!(liq_severity(Some(10.0)), Some(LiquidationSeverity::Warning));
+    assert_eq!(liq_severity(Some(20.0)), Some(LiquidationSeverity::Safe));
+    assert_eq!(liq_distance_pct(PositionSide::Long, 100.0, None), None);
+    assert_eq!(liq_distance_pct(PositionSide::Long, 0.0, Some(90.0)), None);
+    assert_eq!(
+        liq_distance_pct(PositionSide::Short, 100.0, Some(112.0)),
+        Some(12.0)
+    );
+
+    let (dd, max_pct, max_usd) = compute_underwater_drawdown(&[
+        (1, 100_000.0),
+        (2, 120_000.0),
+        (3, 90_000.0),
+        (4, 110_000.0),
+    ]);
+    assert_eq!(dd.len(), 4);
+    assert!((max_pct - 25.0).abs() < 1e-6);
+    assert!((max_usd - 30_000.0).abs() < 1e-6);
+
+    let state = WalletAccountState::new(addr(1));
+    let risk = compute_exposure_risk([&state], &|_| None);
+    assert_eq!(risk.long_ratio, 0.5);
 }
 
 proptest! {
     #[test]
-    fn prop_coin_pnl_conservation_and_drawdown_bounds(
-        pnls in prop::collection::vec(-10_000i64..10_000i64, 0..40),
-        fund_vals in prop::collection::vec(-1_000i64..1_000i64, 0..20),
-        eq_vals in prop::collection::vec(1i64..1_000_000i64, 1..40),
+    fn net_pnl_conserves_across_coins_and_days(
+        fill_specs in prop::collection::vec(
+            (0usize..5, -10_000i64..10_000, 0i64..500, 0i64..10),
+            0..40
+        ),
+        funding_specs in prop::collection::vec(
+            (0usize..5, -2_000i64..2_000, 0i64..10),
+            0..25
+        )
     ) {
-        let coins = ["BTC/USDC:USDC", "ETH/USDC:USDC", "SOL/USDC:USDC"];
-        let fills: Vec<HyperliquidUserFill> = pnls
+        let coins = ["BTC/USDC:USDC", "ETH/USDC:USDC", "SOL/USDC:USDC", "HYPE/USDC:USDC", "ARB/USDC:USDC"];
+        let base_ts = 1_700_000_000_000i64;
+        let fills: Vec<HyperliquidUserFill> = fill_specs
             .iter()
             .enumerate()
-            .map(|(i, &p)| {
-                make_fill(
-                    coins[i % coins.len()],
-                    1_700_000_000_000 + (i as i64) * 60_000,
-                    TradeSide::Buy,
-                    1,
-                    100,
-                    p,
-                    1,
-                    None,
-                )
+            .map(|(idx, &(ci, pnl, fee, day))| HyperliquidUserFill {
+                address: addr(1),
+                listing: perp_listing(coins[ci]),
+                tid: idx as u64 + 1,
+                oid: idx as u64 + 1,
+                hash: None,
+                timestamp: UnixMillis::new(base_ts - day * 86_400_000).unwrap(),
+                side: TradeSide::Sell,
+                quantity: dec(1, 0),
+                price: dec(100, 0),
+                start_position: dec(1, 0),
+                closed_pnl: dec(pnl, 2),
+                fee: dec(fee, 2),
+                fee_token: SmolStr::new("USDC"),
+                builder_fee: None,
+                twap_id: None,
+                crossed: true,
+                liquidation: None,
+                direction: Some(HyperliquidFillDirection::CloseLong),
             })
             .collect();
-        let fundings: Vec<HyperliquidFundingEvent> = fund_vals
+        let fundings: Vec<HyperliquidFundingEvent> = funding_specs
             .iter()
-            .enumerate()
-            .map(|(i, &u)| HyperliquidFundingEvent {
-                address: EvmAddress::from_bytes([1; 20]),
-                listing: core_perp_listing(coins[i % coins.len()]),
-                timestamp: UnixMillis::new(1_700_000_000_000 + (i as i64) * 60_000).expect("ts"),
-                hash: Some(EvmTxHash::from_bytes([0x0f; 32])),
-                usdc: Decimal::from(u),
-                position_size: Decimal::ONE,
-                funding_rate: Decimal::ZERO,
+            .map(|&(ci, usdc, day)| HyperliquidFundingEvent {
+                address: addr(1),
+                listing: perp_listing(coins[ci]),
+                timestamp: UnixMillis::new(base_ts - day * 86_400_000).unwrap(),
+                hash: None,
+                usdc: dec(usdc, 2),
+                position_size: dec(1, 0),
+                funding_rate: dec(1, 4),
             })
             .collect();
 
-        let alpha = compute_trader_alpha(&fills, &fundings, None, None);
-        let coin_attr = compute_coin_pnl_attribution(&fills, &fundings, None, None);
-        let sum_coins: Decimal = coin_attr.iter().map(|c| c.net_pnl).sum();
-        prop_assert_eq!(sum_coins, alpha.total_realized_pnl + alpha.total_funding_pnl);
-
-        let av_hist: Vec<HyperliquidPortfolioPoint> = eq_vals
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| HyperliquidPortfolioPoint {
-                timestamp: UnixMillis::new(1_000 + i as i64 * 1_000).expect("ts"),
-                value: Decimal::from(v),
-            })
-            .collect();
-        let portfolio = HyperliquidPortfolio {
-            periods: vec![HyperliquidPortfolioSeries {
-                period: HyperliquidPortfolioPeriod::AllTime,
-                account_value_history: av_hist,
-                pnl_history: Vec::new(),
-                volume: Decimal::ZERO,
-            }],
-        };
-        let pa = compute_portfolio_analytics(&portfolio, PortfolioRange::All, PortfolioScope::Total);
-        prop_assert!(pa.max_drawdown_pct >= 0.0 && pa.max_drawdown_pct <= 100.0);
-        for d in &pa.drawdown_points {
-            prop_assert!(d.drawdown_pct <= 0.0 && d.drawdown_pct >= -100.0);
-        }
+        let out = compute_portfolio_analytics(
+            &fills,
+            &fundings,
+            &[],
+            None,
+            AnalyticsRange::AllTime,
+            AnalyticsScopeMode::TotalAccount,
+            base_ts + 1_000,
+            &|_| None,
+            false,
+            false,
+        );
+        let sum_coins: f64 = out.coin_attribution.iter().map(|c| c.net_pnl).sum();
+        let sum_days: f64 = out.daily_pnl.iter().map(|d| d.net_pnl).sum();
+        let expected = out.scorecard.realized_trading_pnl + out.scorecard.funding_pnl - out.scorecard.fees;
+        prop_assert!((sum_coins - out.scorecard.net_pnl).abs() <= 1e-6);
+        prop_assert!((sum_days - out.scorecard.net_pnl).abs() <= 1e-6);
+        prop_assert!((expected - out.scorecard.net_pnl).abs() <= 1e-6);
     }
 }
