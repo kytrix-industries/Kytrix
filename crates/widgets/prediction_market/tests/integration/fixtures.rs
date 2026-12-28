@@ -42,10 +42,11 @@ use market_model::{
 };
 use platform_audio::api::{AudioOutputBackend, MemoryAudioBackend};
 use smol_str::{SmolStr, format_smolstr};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use ui::{
-    headless::HeadlessBackend,
+    headless::{DomDumpNode, HeadlessBackend, dump_dom_nodes, node_effective_screen_rect},
     math::{LogicalSize, px},
+    tree::NodeId,
 };
 use widget::{
     headless::harness::WidgetHarness,
@@ -85,6 +86,19 @@ pub struct RpcCountersSnapshot {
     pub trades_subs: u64,
 }
 
+type EventsGateEntry = (
+    Option<VenueId>,
+    oneshot::Receiver<Result<PredictionEventsPage, MarketError>>,
+);
+type SeriesGateEntry = (
+    Option<PredictionRange>,
+    oneshot::Receiver<Result<Vec<PredictionSeries>, MarketError>>,
+);
+type TranslatorBatchGate = (
+    oneshot::Sender<Vec<(SmolStr, String)>>,
+    oneshot::Receiver<Result<Vec<(SmolStr, String)>, SmolStr>>,
+);
+
 pub struct MockPredictionHub {
     pub inner: InMemoryMarketHub,
     events_rpcs: AtomicU64,
@@ -98,6 +112,12 @@ pub struct MockPredictionHub {
     range_series: RwLock<
         AHashMap<(PredictionEventRef, PredictionRange), Result<Vec<PredictionSeries>, MarketError>>,
     >,
+    events_gates: Mutex<VecDeque<EventsGateEntry>>,
+    event_detail_gates:
+        Mutex<VecDeque<oneshot::Receiver<Result<PredictionEventDetail, MarketError>>>>,
+    series_gates: Mutex<VecDeque<SeriesGateEntry>>,
+    book_gates: Mutex<VecDeque<oneshot::Receiver<Result<PredictionOrderBook, MarketError>>>>,
+    trades_gates: Mutex<VecDeque<oneshot::Receiver<Result<Vec<PredictionTrade>, MarketError>>>>,
     series_script: Mutex<VecDeque<(u64, Result<Vec<PredictionSeries>, MarketError>)>>,
     book_script: Mutex<VecDeque<(u64, Result<PredictionOrderBook, MarketError>)>>,
     series_producers: Mutex<Vec<StreamProducer<Vec<PredictionSeries>>>>,
@@ -120,6 +140,11 @@ impl MockPredictionHub {
             book_subs: AtomicU64::new(0),
             trades_subs: AtomicU64::new(0),
             range_series: RwLock::new(AHashMap::new()),
+            events_gates: Mutex::new(VecDeque::new()),
+            event_detail_gates: Mutex::new(VecDeque::new()),
+            series_gates: Mutex::new(VecDeque::new()),
+            book_gates: Mutex::new(VecDeque::new()),
+            trades_gates: Mutex::new(VecDeque::new()),
             series_script: Mutex::new(VecDeque::new()),
             book_script: Mutex::new(VecDeque::new()),
             series_producers: Mutex::new(Vec::new()),
@@ -139,6 +164,10 @@ impl MockPredictionHub {
             book_subs: self.book_subs.load(Ordering::Acquire),
             trades_subs: self.trades_subs.load(Ordering::Acquire),
         }
+    }
+
+    pub fn set_venue_state(&self, venue: VenueId, state: VenueLoadState) {
+        self.inner.set_venue_state(venue, state);
     }
 
     pub fn set_venue_loaded(&self, venue: VenueId, loaded: bool) {
@@ -175,6 +204,58 @@ impl MockPredictionHub {
             .write()
             .prediction_details
             .insert(ev, Ok(detail));
+    }
+
+    pub fn gate_events_response(
+        &self,
+        venue: Option<VenueId>,
+    ) -> oneshot::Sender<Result<PredictionEventsPage, MarketError>> {
+        let (tx, rx) = oneshot::channel();
+        self.events_gates
+            .lock()
+            .expect("events_gates")
+            .push_back((venue, rx));
+        tx
+    }
+
+    pub fn gate_event_detail_response(
+        &self,
+    ) -> oneshot::Sender<Result<PredictionEventDetail, MarketError>> {
+        let (tx, rx) = oneshot::channel();
+        self.event_detail_gates
+            .lock()
+            .expect("event_detail_gates")
+            .push_back(rx);
+        tx
+    }
+
+    pub fn gate_series_response(
+        &self,
+        range: Option<PredictionRange>,
+    ) -> oneshot::Sender<Result<Vec<PredictionSeries>, MarketError>> {
+        let (tx, rx) = oneshot::channel();
+        self.series_gates
+            .lock()
+            .expect("series_gates")
+            .push_back((range, rx));
+        tx
+    }
+
+    pub fn gate_book_response(&self) -> oneshot::Sender<Result<PredictionOrderBook, MarketError>> {
+        let (tx, rx) = oneshot::channel();
+        self.book_gates.lock().expect("book_gates").push_back(rx);
+        tx
+    }
+
+    pub fn gate_trades_response(
+        &self,
+    ) -> oneshot::Sender<Result<Vec<PredictionTrade>, MarketError>> {
+        let (tx, rx) = oneshot::channel();
+        self.trades_gates
+            .lock()
+            .expect("trades_gates")
+            .push_back(rx);
+        tx
     }
 
     pub fn set_series_default(&self, event: PredictionEventRef, series: Vec<PredictionSeries>) {
@@ -512,6 +593,16 @@ impl MarketDataSource for MockPredictionHub {
         query: PredictionEventsQuery,
     ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
         self.events_rpcs.fetch_add(1, Ordering::AcqRel);
+        let gated = {
+            let mut q = self.events_gates.lock().expect("events_gates");
+            q.iter()
+                .position(|(v, _)| v.is_none() || *v == Some(query.venue))
+                .and_then(|idx| q.remove(idx))
+                .map(|(_, rx)| rx)
+        };
+        if let Some(rx) = gated {
+            return Box::pin(async move { rx.await.unwrap_or(Err(MarketError::Timeout)) });
+        }
         self.inner.prediction_events(query)
     }
 
@@ -520,6 +611,14 @@ impl MarketDataSource for MockPredictionHub {
         event: PredictionEventRef,
     ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
         self.event_detail_rpcs.fetch_add(1, Ordering::AcqRel);
+        let gated = self
+            .event_detail_gates
+            .lock()
+            .expect("event_detail_gates")
+            .pop_front();
+        if let Some(rx) = gated {
+            return Box::pin(async move { rx.await.unwrap_or(Err(MarketError::Timeout)) });
+        }
         self.inner.prediction_event(event)
     }
 
@@ -530,6 +629,24 @@ impl MarketDataSource for MockPredictionHub {
         range: PredictionRange,
     ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
         self.series_rpcs.fetch_add(1, Ordering::AcqRel);
+        let gated = {
+            let mut q = self.series_gates.lock().expect("series_gates");
+            q.iter()
+                .position(|(r, _)| r.is_none() || *r == Some(range))
+                .and_then(|idx| q.remove(idx))
+                .map(|(_, rx)| rx)
+        };
+        if let Some(rx) = gated {
+            return Box::pin(async move {
+                let res = rx.await.unwrap_or(Err(MarketError::Timeout));
+                res.map(|mut items| {
+                    if !legs.is_empty() {
+                        items.retain(|s| legs.contains(&s.leg));
+                    }
+                    items
+                })
+            });
+        }
         let scripted = self
             .series_script
             .lock()
@@ -589,6 +706,10 @@ impl MarketDataSource for MockPredictionHub {
         leg: PredictionLegRef,
     ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
         self.book_rpcs.fetch_add(1, Ordering::AcqRel);
+        let gated = self.book_gates.lock().expect("book_gates").pop_front();
+        if let Some(rx) = gated {
+            return Box::pin(async move { rx.await.unwrap_or(Err(MarketError::Timeout)) });
+        }
         let scripted = self.book_script.lock().expect("book_script").pop_front();
         if let Some((delay_ms, res)) = scripted {
             return Box::pin(async move {
@@ -625,6 +746,10 @@ impl MarketDataSource for MockPredictionHub {
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<PredictionTrade>, MarketError>> {
         self.trades_rpcs.fetch_add(1, Ordering::AcqRel);
+        let gated = self.trades_gates.lock().expect("trades_gates").pop_front();
+        if let Some(rx) = gated {
+            return Box::pin(async move { rx.await.unwrap_or(Err(MarketError::Timeout)) });
+        }
         self.inner.prediction_trades(event, legs, leg, limit)
     }
 
@@ -647,17 +772,25 @@ impl MarketDataSource for MockPredictionHub {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MockTranslatorMode {
-    Available,
+    Ready,
+    Standby,
+    Loading,
     ModelUnset,
+    ModelFileMissing,
+    LoadFailed,
     Unavailable,
     Failed(SmolStr),
 }
 
 pub struct MockTranslator {
     mode: RwLock<MockTranslatorMode>,
+    ensure_next: Mutex<Option<MockTranslatorMode>>,
     status_tx: watch::Sender<LocalTranslationStatus>,
     calls: AtomicU64,
+    ensure_loaded_calls: AtomicU64,
     items_translated: AtomicU64,
+    recorded_batches: Mutex<Vec<Vec<SmolStr>>>,
+    batch_gates: Mutex<VecDeque<TranslatorBatchGate>>,
 }
 
 impl MockTranslator {
@@ -666,9 +799,13 @@ impl MockTranslator {
         let (status_tx, _) = watch::channel(st);
         Arc::new(Self {
             mode: RwLock::new(mode),
+            ensure_next: Mutex::new(None),
             status_tx,
             calls: AtomicU64::new(0),
+            ensure_loaded_calls: AtomicU64::new(0),
             items_translated: AtomicU64::new(0),
+            recorded_batches: Mutex::new(Vec::new()),
+            batch_gates: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -682,17 +819,45 @@ impl MockTranslator {
         self.calls.load(Ordering::Acquire)
     }
 
+    pub fn ensure_model_loaded_calls(&self) -> u64 {
+        self.ensure_loaded_calls.load(Ordering::Acquire)
+    }
+
     pub fn translated_items(&self) -> u64 {
         self.items_translated.load(Ordering::Acquire)
+    }
+
+    pub fn recorded_batches(&self) -> Vec<Vec<SmolStr>> {
+        self.recorded_batches
+            .lock()
+            .expect("recorded_batches")
+            .clone()
+    }
+
+    pub fn gate_next_batch(
+        &self,
+    ) -> (
+        oneshot::Receiver<Vec<(SmolStr, String)>>,
+        oneshot::Sender<Result<Vec<(SmolStr, String)>, SmolStr>>,
+    ) {
+        let (items_tx, items_rx) = oneshot::channel();
+        let (res_tx, res_rx) = oneshot::channel();
+        self.batch_gates
+            .lock()
+            .expect("batch_gates")
+            .push_back((items_tx, res_rx));
+        (items_rx, res_tx)
     }
 }
 
 fn mode_to_status(mode: &MockTranslatorMode) -> LocalTranslationStatus {
     match mode {
-        MockTranslatorMode::Available | MockTranslatorMode::Failed(_) => {
-            LocalTranslationStatus::Ready
-        }
-        MockTranslatorMode::ModelUnset => LocalTranslationStatus::ModelNotLoaded,
+        MockTranslatorMode::Ready | MockTranslatorMode::Failed(_) => LocalTranslationStatus::Ready,
+        MockTranslatorMode::Standby => LocalTranslationStatus::Standby,
+        MockTranslatorMode::Loading => LocalTranslationStatus::Loading,
+        MockTranslatorMode::ModelUnset => LocalTranslationStatus::ModelUnset,
+        MockTranslatorMode::ModelFileMissing => LocalTranslationStatus::ModelFileMissing,
+        MockTranslatorMode::LoadFailed => LocalTranslationStatus::Failed,
         MockTranslatorMode::Unavailable => LocalTranslationStatus::Unavailable,
     }
 }
@@ -708,7 +873,7 @@ impl LocalTranslator for MockTranslator {
     fn is_model_loaded(&self) -> bool {
         matches!(
             *self.mode.read().expect("mode"),
-            MockTranslatorMode::Available | MockTranslatorMode::Failed(_)
+            MockTranslatorMode::Ready | MockTranslatorMode::Failed(_)
         )
     }
 
@@ -718,11 +883,31 @@ impl LocalTranslator for MockTranslator {
         items: Vec<(SmolStr, String)>,
     ) -> BoxFuture<'a, Result<Vec<(SmolStr, String)>, SmolStr>> {
         self.calls.fetch_add(1, Ordering::AcqRel);
+        let keys: Vec<SmolStr> = items.iter().map(|(k, _)| k.clone()).collect();
+        self.recorded_batches
+            .lock()
+            .expect("recorded_batches")
+            .push(keys);
+        let gated = self.batch_gates.lock().expect("batch_gates").pop_front();
+        if let Some((items_tx, res_rx)) = gated {
+            return Box::pin(async move {
+                let _ = items_tx.send(items);
+                match res_rx.await {
+                    Ok(Ok(out)) => {
+                        self.items_translated
+                            .fetch_add(out.len() as u64, Ordering::AcqRel);
+                        Ok(out)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(SmolStr::new_static("batch gate closed")),
+                }
+            });
+        }
         let mode = self.mode.read().expect("mode").clone();
         let count = items.len() as u64;
         Box::pin(async move {
             match mode {
-                MockTranslatorMode::Available => {
+                MockTranslatorMode::Ready => {
                     self.items_translated.fetch_add(count, Ordering::AcqRel);
                     Ok(items
                         .into_iter()
@@ -730,7 +915,13 @@ impl LocalTranslator for MockTranslator {
                         .collect())
                 }
                 MockTranslatorMode::Failed(err) => Err(err),
-                MockTranslatorMode::ModelUnset => Err(SmolStr::new_static("model not loaded")),
+                MockTranslatorMode::Standby => Err(SmolStr::new_static("model standby")),
+                MockTranslatorMode::Loading => Err(SmolStr::new_static("model loading")),
+                MockTranslatorMode::ModelUnset => Err(SmolStr::new_static("model not configured")),
+                MockTranslatorMode::ModelFileMissing => {
+                    Err(SmolStr::new_static("model file missing"))
+                }
+                MockTranslatorMode::LoadFailed => Err(SmolStr::new_static("model load failed")),
                 MockTranslatorMode::Unavailable => Err(SmolStr::new_static("unavailable")),
             }
         })
@@ -745,6 +936,75 @@ impl LocalTranslationService for MockTranslator {
     fn subscribe_status(&self) -> watch::Receiver<LocalTranslationStatus> {
         self.status_tx.subscribe()
     }
+
+    fn ensure_model_loaded(&self) -> LocalTranslationStatus {
+        self.ensure_loaded_calls.fetch_add(1, Ordering::AcqRel);
+        if let Some(next) = self.ensure_next.lock().expect("ensure_next lock").take() {
+            let st = mode_to_status(&next);
+            *self.mode.write().expect("mode lock") = next;
+            let _ = self.status_tx.send_replace(st);
+            return st;
+        }
+        let mut guard = self.mode.write().expect("mode lock");
+        if *guard == MockTranslatorMode::Standby {
+            *guard = MockTranslatorMode::Loading;
+            let _ = self.status_tx.send_replace(LocalTranslationStatus::Loading);
+            return LocalTranslationStatus::Loading;
+        }
+        mode_to_status(&guard)
+    }
+}
+
+pub fn node_is_descendant_of(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        let Some(parent) = window.parent(node) else {
+            return false;
+        };
+        node = parent;
+    }
+}
+
+pub fn all_visible_brand_loaders(window: &ui::app::Window) -> Vec<DomDumpNode> {
+    dump_dom_nodes(window)
+        .into_iter()
+        .filter(|n| {
+            n.visible
+                && n.kind == "BrandLoader"
+                && node_effective_screen_rect(window, n.id)
+                    .is_some_and(|r| r.size.width.0 > 1.0 && r.size.height.0 > 1.0)
+        })
+        .collect()
+}
+
+pub fn visible_brand_loaders_in(window: &ui::app::Window, ancestor: NodeId) -> Vec<DomDumpNode> {
+    all_visible_brand_loaders(window)
+        .into_iter()
+        .filter(|n| node_is_descendant_of(window, n.id, ancestor))
+        .collect()
+}
+
+pub fn assert_pure_brand_loader_in(
+    window: &ui::app::Window,
+    ancestor: NodeId,
+    expected_px: f32,
+    context: &str,
+) {
+    let loaders = visible_brand_loaders_in(window, ancestor);
+    assert_eq!(
+        loaders.len(),
+        1,
+        "{context}: expected exactly 1 visible BrandLoader({expected_px}px), got {loaders:?}"
+    );
+    let r = node_effective_screen_rect(window, loaders[0].id).expect("loader rect");
+    assert!(
+        (r.size.width.0 - expected_px).abs() <= 0.6 && (r.size.height.0 - expected_px).abs() <= 0.6,
+        "{context}: BrandLoader size ({:.2}x{:.2}) != {expected_px:.1}x{expected_px:.1}",
+        r.size.width.0,
+        r.size.height.0
+    );
 }
 
 pub fn make_test_audio() -> Arc<AudioHub> {

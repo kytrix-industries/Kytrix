@@ -14,12 +14,13 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     color::Color,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
+    headless::node_effective_screen_rect,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     theme::Theme,
     tree::NodeId,
 };
 use widget::{
-    headless::assertions::{assert_contains_text, assert_no_zero_size_charts, assert_not_blank},
+    headless::assertions::{assert_no_zero_size_charts, assert_not_blank},
     instrument_tabs::InstrumentTabsConfig,
 };
 use widget_prediction_market::{
@@ -29,8 +30,9 @@ use widget_prediction_market::{
 };
 
 use crate::fixtures::{
-    BASE_NOW_MS, MockPredictionHub, dec, event_selection, make_book, make_multi_outcome_event,
-    make_scanner_cards, make_series_for_range, mount_single_pane, pm_widget, ts,
+    BASE_NOW_MS, MockPredictionHub, all_visible_brand_loaders, assert_pure_brand_loader_in, dec,
+    event_selection, make_book, make_multi_outcome_event, make_scanner_cards,
+    make_series_for_range, make_trades, mount_single_pane, node_is_descendant_of, pm_widget, ts,
     wait_monitor_ready, wait_scanner_ready,
 };
 
@@ -282,12 +284,14 @@ fn splitter_and_chart_pan_pointer_cancel_recovery() {
     );
     wait_monitor_ready(&mut h);
 
-    let splitter_r = h.rect_of(
+    let splitter_r = node_effective_screen_rect(
+        h.window(),
         pm_widget(&h, &h.primary_pane)
             .subpanel()
             .expect("subpanel")
             .splitter(),
-    );
+    )
+    .expect("main splitter overlay rect");
     let sp_start = LogicalPoint::new(
         px(splitter_r.origin.x.0 + splitter_r.size.width.0 * 0.5),
         px(splitter_r.origin.y.0 + splitter_r.size.height.0 * 0.5),
@@ -540,7 +544,17 @@ fn series_loading_error_empty_and_single_point_states() {
             .event_detail()
             .is_some()
     });
-    assert_contains_text(h.window(), "Loading probability history");
+    let main_cs_root = pm_widget(&h, &h.primary_pane)
+        .chart_surface()
+        .expect("chart")
+        .root();
+    assert_pure_brand_loader_in(h.window(), main_cs_root, 32.0, "series loading probe");
+    assert!(
+        !h.visible_texts()
+            .iter()
+            .any(|t| t.contains("Loading probability history")),
+        "series loading probe must render pure BrandLoader without text"
+    );
 
     h.pump_until(Duration::from_secs(3), |harness| {
         harness.visible_texts().iter().any(|t| t.contains("Retry"))
@@ -678,7 +692,8 @@ fn d6_detail_splitter_pointer_capture_release_on_hide_modal_and_cancel() {
         )
     };
 
-    let spl_r = h.rect_of(det_spl);
+    let spl_r =
+        node_effective_screen_rect(h.window(), det_spl).expect("detail splitter overlay rect");
     let sp_start = LogicalPoint::new(
         px(spl_r.origin.x.0 + spl_r.size.width.0 * 0.5),
         px(spl_r.origin.y.0 + spl_r.size.height.0 * 0.5),
@@ -755,7 +770,8 @@ fn d6_detail_splitter_pointer_capture_release_on_hide_modal_and_cancel() {
         "detail splitter drag must stay stopped after PointerCancel"
     );
 
-    let spl_r2 = h.rect_of(det_spl);
+    let spl_r2 =
+        node_effective_screen_rect(h.window(), det_spl).expect("detail splitter overlay rect 2");
     let sp2 = LogicalPoint::new(
         px(spl_r2.origin.x.0 + spl_r2.size.width.0 * 0.5),
         px(spl_r2.origin.y.0 + spl_r2.size.height.0 * 0.5),
@@ -836,7 +852,8 @@ fn d6_detail_splitter_pointer_capture_release_on_hide_modal_and_cancel() {
         DetailHostMode::DockRight
     );
 
-    let spl_r3 = h.rect_of(det_spl);
+    let spl_r3 =
+        node_effective_screen_rect(h.window(), det_spl).expect("detail splitter overlay rect 3");
     let sp3 = LogicalPoint::new(
         px(spl_r3.origin.x.0 + spl_r3.size.width.0 * 0.5),
         px(spl_r3.origin.y.0 + spl_r3.size.height.0 * 0.5),
@@ -908,5 +925,412 @@ fn d6_detail_splitter_pointer_capture_release_on_hide_modal_and_cancel() {
         ),
         "hairline must be back to palette.divider after Rules roundtrip"
     );
+    h.assert_rendered_text_integrity();
+}
+
+#[test]
+fn r3_probe_rapid_splitter_drag_with_pointer_cancel_and_tab_switch_on_book_depth() {
+    let hub = MockPredictionHub::new();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-r3-probe-drag",
+        "Rapid Splitter Drag Cancel Tab Switch Probe",
+        &[
+            ("pd-0", "Outcome Zero", 0.48, "macro"),
+            ("pd-1", "Outcome One", 0.32, "macro"),
+            ("pd-2", "Outcome Two", 0.20, "macro"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let all_legs: Vec<_> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    hub.set_event_detail(detail);
+    let series = make_series_for_range(&all_legs, PredictionRange::All, 48, BASE_NOW_MS, false);
+    hub.set_series_default(ev.clone(), series.clone());
+    hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
+    for l in &all_legs {
+        hub.set_book(
+            l.clone(),
+            Ok(make_book(l.clone(), 28, Decimal::new(1, 2), BASE_NOW_MS)),
+        );
+        hub.set_trades(l.clone(), Ok(make_trades(l, 24, BASE_NOW_MS, 6)));
+    }
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.40,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("pd-0")),
+                detail_tab: DetailTab::Book,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        hub,
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !pm_widget(harness, &harness.primary_pane)
+            .book_snapshot()
+            .bids
+            .is_empty()
+            && pm_widget(harness, &harness.primary_pane).detail_host_mode()
+                == DetailHostMode::DockRight
+    });
+    h.pump_until_idle(25);
+
+    let (det_spl, bodies_host) = {
+        let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
+        (sub.detail_splitter(), sub.bodies_host())
+    };
+    let tabs = ["Order Book", "Depth", "Trades", "Binary"];
+    for cycle in 0..4usize {
+        h.click_text(tabs[cycle % tabs.len()]);
+        h.pump_until_idle(20);
+        let spl_r = node_effective_screen_rect(h.window(), det_spl).expect("det_spl");
+        let body_r = h.rect_of(bodies_host);
+        let right_edge = body_r.origin.x.0 + body_r.size.width.0;
+        let cy = spl_r.origin.y.0 + spl_r.size.height.0 * 0.5;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerDown {
+                position: LogicalPoint::new(
+                    px(spl_r.origin.x.0 + spl_r.size.width.0 * 0.5),
+                    px(cy),
+                ),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        h.pump_frame(16.6);
+        assert_eq!(h.window().pointer_capture(), Some(det_spl));
+
+        for step in 0..10usize {
+            let target_w = 290.0 + (((cycle * 10 + step) % 9) as f32) * 42.0;
+            let x = right_edge - target_w - 0.5;
+            h.headless.inject_input(
+                h.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(x), px(cy)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let _ = h.pump_frame(16.6);
+            if cycle % tabs.len() == 0 {
+                let bv = pm_widget(&h, &h.primary_pane)
+                    .subpanel()
+                    .and_then(|s| s.book())
+                    .expect("book");
+                let slot_r = h.rect_of(bv.bids_slot());
+                if let Some((bar, _)) = bv.side_bar_and_row(false, 0) {
+                    let bar_r = node_effective_screen_rect(h.window(), bar).expect("bar rect");
+                    assert!(
+                        bar_r.size.width.0.is_finite()
+                            && (bar_r.right().0 - slot_r.right().0).abs() <= 1.5
+                    );
+                }
+            }
+        }
+        h.headless.inject_input(h.win, InputKind::PointerCancel);
+        h.pump_frame(16.6);
+        assert_eq!(
+            h.window().pointer_capture(),
+            None,
+            "cycle {cycle}: PointerCancel must release capture"
+        );
+    }
+
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(40);
+    assert!(!h.window().has_active_animations());
+    assert_eq!(h.window().pointer_capture(), None);
+    assert_not_blank(&h.readback());
+    assert_no_zero_size_charts(h.window());
+    h.assert_rendered_text_integrity();
+}
+
+#[test]
+fn r3_probe_ws_metadata_storm_during_initial_book_load_and_empty_trades_load() {
+    let hub = MockPredictionHub::new();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-r3-probe-storm",
+        "WS Metadata Storm Probe",
+        &[("st-0", "Storm Market", 0.54, "macro")],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let yes_leg = detail.markets[0].legs[0].leg.clone();
+    let all_legs: Vec<_> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    hub.set_event_detail(detail);
+    let series = make_series_for_range(&all_legs, PredictionRange::All, 32, BASE_NOW_MS, false);
+    hub.set_series_default(ev.clone(), series.clone());
+    hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
+
+    let book_tx = hub.gate_book_response();
+    let trades_tx = hub.gate_trades_response();
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.42,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("st-0")),
+                detail_tab: DetailTab::Book,
+                show_bid_ask_guides: true,
+                whale_sound_enabled: true,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub),
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    h.pump_until(Duration::from_secs(3), |_| {
+        hub.active_book_streams() >= 1 && hub.active_trades_streams() >= 1
+    });
+
+    for i in 1..=50i64 {
+        hub.push_book_live(vec![
+            PredictionOrderBookUpdate::TickSize {
+                tick_size: Decimal::new(2, 2),
+                timestamp: ts(BASE_NOW_MS + i * 100),
+            },
+            PredictionOrderBookUpdate::LastTrade {
+                price: dec(0.56),
+                timestamp: ts(BASE_NOW_MS + i * 100),
+            },
+            PredictionOrderBookUpdate::Levels {
+                bids: Vec::new(),
+                asks: Vec::new(),
+                timestamp: ts(BASE_NOW_MS + i * 100),
+            },
+        ]);
+        hub.push_trades_live(Vec::new());
+    }
+    h.pump_frames(8, 16.6);
+    {
+        let bv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book");
+        assert_pure_brand_loader_in(h.window(), bv.root(), 24.0, "storm keeps Book loading");
+    }
+
+    h.click_a11y(accesskit::Role::Tab, "Depth");
+    h.pump_frames(4, 16.6);
+    {
+        let dv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.depth())
+            .expect("depth");
+        assert_pure_brand_loader_in(h.window(), dv.root(), 24.0, "storm keeps Depth loading");
+    }
+
+    h.click_a11y(accesskit::Role::Tab, "Trades");
+    h.pump_frames(4, 16.6);
+    {
+        let tv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.trades())
+            .expect("trades");
+        assert_pure_brand_loader_in(h.window(), tv.root(), 24.0, "storm keeps Trades loading");
+    }
+
+    let rest_book = make_book(yes_leg, 24, Decimal::new(1, 2), BASE_NOW_MS);
+    let _ = book_tx.send(Ok(rest_book));
+    let _ = trades_tx.send(Ok(Vec::new()));
+
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .visible_texts()
+            .iter()
+            .any(|t| t.contains("No recent trades"))
+            && all_visible_brand_loaders(harness.window()).is_empty()
+    });
+    h.click_a11y(accesskit::Role::Tab, "Order Book");
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).book_snapshot().best_bid,
+        Some(dec(0.49)),
+        "initial REST snapshot must NOT be dropped after WS metadata storm"
+    );
+    h.click_a11y(accesskit::Role::Tab, "Depth");
+    h.pump_until_idle(25);
+    assert!(all_visible_brand_loaders(h.window()).is_empty());
+    assert!(!h.window().has_active_animations());
+    h.assert_rendered_text_integrity();
+}
+
+#[test]
+fn r3_probe_rapid_range_outcome_leg_thrash_dual_leg_and_stale_rpc_cancel() {
+    let hub = MockPredictionHub::new();
+    let specs = [
+        ("th-0", "Thrash Alpha", 0.42, "macro"),
+        ("th-1", "Thrash Beta", 0.28, "macro"),
+        ("th-2", "Thrash Gamma", 0.18, "macro"),
+        ("th-3", "Thrash Delta", 0.12, "macro"),
+        ("th-4", "Thrash Epsilon", 0.06, "macro"),
+        ("th-5", "Thrash Zeta", 0.04, "macro"),
+    ];
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-r3-probe-thrash",
+        "Rapid Range Outcome Leg Thrash Probe",
+        &specs,
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let all_legs: Vec<_> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    hub.set_event_detail(detail);
+    for range in [
+        PredictionRange::Hour1,
+        PredictionRange::Hour6,
+        PredictionRange::Day1,
+        PredictionRange::Week1,
+        PredictionRange::Month1,
+        PredictionRange::All,
+    ] {
+        let s = make_series_for_range(&all_legs, range, 32, BASE_NOW_MS, false);
+        hub.set_series_for_range(ev.clone(), range, Ok(s.clone()));
+        if range == PredictionRange::All {
+            hub.set_series_default(ev.clone(), s);
+        }
+    }
+    for l in &all_legs {
+        hub.set_book(
+            l.clone(),
+            Ok(make_book(l.clone(), 16, Decimal::new(1, 2), BASE_NOW_MS)),
+        );
+    }
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                subpanel_dock: SubPanelDock::Bottom,
+                split_ratio: 0.42,
+                primary_tab: PrimarySubpanelTab::Outcomes,
+                detail_market_id: Some(SmolStr::new_static("th-0")),
+                detail_tab: DetailTab::YesNoChart,
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        Arc::clone(&hub),
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+    });
+    h.pump_until_idle(20);
+
+    let tx_1h = hub.gate_series_response(Some(PredictionRange::Hour1));
+    let tx_6h = hub.gate_series_response(Some(PredictionRange::Hour6));
+    let tx_1d = hub.gate_series_response(Some(PredictionRange::Day1));
+    let tx_7d = hub.gate_series_response(Some(PredictionRange::Week1));
+
+    for lbl in ["1H", "6H", "1D", "1W", "1M", "ALL"] {
+        h.click_text(lbl);
+        h.pump_frames(2, 16.6);
+    }
+    h.pump_until(Duration::from_secs(2), |_| {
+        tx_1h.is_closed() && tx_6h.is_closed() && tx_1d.is_closed() && tx_7d.is_closed()
+    });
+
+    let outcomes_root = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.outcomes())
+        .expect("outcomes")
+        .root();
+    for target_lbl in [
+        "Thrash Beta",
+        "Thrash Gamma",
+        "Thrash Delta",
+        "Thrash Alpha",
+    ] {
+        if let Some(n) = h.dom_nodes().into_iter().find(|n| {
+            n.visible
+                && n.text.as_deref() == Some(target_lbl)
+                && node_is_descendant_of(h.window(), n.id, outcomes_root)
+        }) {
+            let r = h.visual_rect_of(n.id);
+            h.click(
+                r.origin.x.0 + r.size.width.0 * 0.5,
+                r.origin.y.0 + r.size.height.0 * 0.5,
+            );
+            h.pump_frames(2, 16.6);
+        }
+    }
+
+    h.click_text("Order Book");
+    h.pump_frames(2, 16.6);
+    h.click_a11y(accesskit::Role::RadioButton, "No");
+    h.pump_frames(2, 16.6);
+    h.click_a11y(accesskit::Role::RadioButton, "Yes");
+    h.pump_frames(2, 16.6);
+    h.click_text("Binary");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .viewport()
+            .has_data
+            && pm_widget(harness, &harness.primary_pane)
+                .detail_viewport()
+                .has_data
+            && all_visible_brand_loaders(harness.window()).is_empty()
+    });
+    h.pump_until_idle(40);
+
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane)
+            .active_tab_config()
+            .expect("cfg")
+            .range,
+        PredictionRange::All
+    );
+    assert!(!h.window().has_active_animations());
+    assert_no_zero_size_charts(h.window());
     h.assert_rendered_text_integrity();
 }

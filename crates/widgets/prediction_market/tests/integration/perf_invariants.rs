@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use data_core::decimal::Decimal;
 use i18n::locale::Locale;
 use market_model::{
-    error::MarketError,
+    error::{MarketError, VenueLoadState},
     market::{OrderBookLevel, TradeSide},
     prediction::{
         PredictionCategory, PredictionEventsPage, PredictionLegRef, PredictionOracleStatus,
@@ -14,9 +14,11 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    color::Color,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::node_effective_screen_rect,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    theme::Theme,
 };
 use widget::{
     headless::assertions::{BarAnchor, assert_edge_anchored_bar, find_node_by_a11y},
@@ -33,10 +35,10 @@ use widget_prediction_market::{
 };
 
 use crate::fixtures::{
-    BASE_NOW_MS, MockPredictionHub, MockTranslator, MockTranslatorMode, dec, event_selection,
-    make_book, make_multi_outcome_event, make_scanner_cards, make_series_for_range,
-    make_test_audio, make_threshold_ladder_event, make_trades, mount_single_pane, pm_widget, ts,
-    wait_monitor_ready, wait_scanner_ready,
+    BASE_NOW_MS, MockPredictionHub, MockTranslator, MockTranslatorMode, all_visible_brand_loaders,
+    dec, event_selection, make_book, make_multi_outcome_event, make_scanner_cards,
+    make_series_for_range, make_test_audio, make_threshold_ladder_event, make_trades,
+    mount_single_pane, pm_widget, ts, wait_monitor_ready, wait_scanner_ready,
 };
 
 fn seed_scanner_fixture(hub: &MockPredictionHub) {
@@ -1284,7 +1286,7 @@ fn inv_27_warm_tab_switch_zero_refetch_preserves_state() {
     hub.set_series_default(ev_b.clone(), sb.clone());
     hub.set_series_for_range(ev_b.clone(), PredictionRange::All, Ok(sb));
 
-    let translator = MockTranslator::new(MockTranslatorMode::Available);
+    let translator = MockTranslator::new(MockTranslatorMode::Ready);
     let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
     let cfg = InstrumentTabsConfig::from_tabs(
         vec![
@@ -2244,7 +2246,8 @@ fn inv_36_detail_splitter_live_drag_zero_mount_zero_slot_rebuild() {
 
     let body_r = h.rect_of(bodies_host);
     let right_edge = body_r.origin.x.0 + body_r.size.width.0;
-    let spl_r = h.rect_of(det_spl);
+    let spl_r =
+        node_effective_screen_rect(h.window(), det_spl).expect("detail splitter overlay right");
     let cy = spl_r.origin.y.0 + spl_r.size.height.0 * 0.5;
     let sp0 = LogicalPoint::new(px(spl_r.origin.x.0 + spl_r.size.width.0 * 0.5), px(cy));
     h.headless.inject_input(
@@ -2258,7 +2261,7 @@ fn inv_36_detail_splitter_live_drag_zero_mount_zero_slot_rebuild() {
     h.pump_frame(16.6);
     for step in 0..24usize {
         let target_w = 320.0 + ((step % 12) as f32) * 28.0;
-        let x = right_edge - target_w - 3.0;
+        let x = right_edge - target_w - 0.5;
         h.headless.inject_input(
             h.win,
             InputKind::PointerMove {
@@ -2293,7 +2296,8 @@ fn inv_36_detail_splitter_live_drag_zero_mount_zero_slot_rebuild() {
 
     let body_rb = h.rect_of(bodies_host);
     let bottom_edge = body_rb.origin.y.0 + body_rb.size.height.0;
-    let spl_rb = h.rect_of(det_spl);
+    let spl_rb =
+        node_effective_screen_rect(h.window(), det_spl).expect("detail splitter overlay bottom");
     let bx = spl_rb.origin.x.0 + spl_rb.size.width.0 * 0.5;
     let spb0 = LogicalPoint::new(px(bx), px(spl_rb.origin.y.0 + spl_rb.size.height.0 * 0.5));
     h.headless.inject_input(
@@ -2307,7 +2311,7 @@ fn inv_36_detail_splitter_live_drag_zero_mount_zero_slot_rebuild() {
     h.pump_frame(16.6);
     for step in 0..24usize {
         let target_h = 210.0 + ((step % 12) as f32) * 12.0;
-        let y = bottom_edge - target_h - 3.0;
+        let y = bottom_edge - target_h - 0.5;
         h.headless.inject_input(
             h.win,
             InputKind::PointerMove {
@@ -2720,17 +2724,17 @@ fn inv_39_clean_empty_state_ready_roundtrip_zero_dom_leak() {
     h.pump_until_idle(25);
     let mut book_pop_nodes = None;
     for cycle in 0..3usize {
-        let empty_label = if cycle % 2 == 0 {
-            "Empty Market"
+        let (empty_label, expected_msg) = if cycle % 2 == 0 {
+            ("Empty Market", "Order book is empty")
         } else {
-            "NoBook Market"
+            ("NoBook Market", "No order book available for this market")
         };
         click_outcome_row_by_label(&mut h, empty_label);
         h.pump_until(Duration::from_secs(3), |harness| {
             harness
                 .visible_texts()
                 .iter()
-                .any(|t| t.contains("No order book available for this market"))
+                .any(|t| t.contains(expected_msg))
         });
         h.pump_until_idle(25);
         for f in 0..30 {
@@ -2760,12 +2764,17 @@ fn inv_39_clean_empty_state_ready_roundtrip_zero_dom_leak() {
     h.pump_until_idle(25);
     let mut depth_pop_nodes = None;
     for cycle in 0..3usize {
-        click_outcome_row_by_label(&mut h, "Empty Market");
+        let (empty_label, expected_msg) = if cycle % 2 == 0 {
+            ("Empty Market", "Depth is empty")
+        } else {
+            ("NoBook Market", "No depth data available")
+        };
+        click_outcome_row_by_label(&mut h, empty_label);
         h.pump_until(Duration::from_secs(3), |harness| {
             harness
                 .visible_texts()
                 .iter()
-                .any(|t| t.contains("No depth data available"))
+                .any(|t| t.contains(expected_msg))
         });
         h.pump_until_idle(25);
         for f in 0..30 {
@@ -2834,4 +2843,718 @@ fn inv_39_clean_empty_state_ready_roundtrip_zero_dom_leak() {
         pm_widget(&h, &h.primary_pane).detail_panel_mounts() - det_mounts0,
         0
     );
+}
+
+fn inv_effective_fill(window: &ui::app::Window, node: ui::tree::NodeId) -> Color {
+    window
+        .node_motion(node)
+        .fill
+        .or_else(|| window.visual_style(node).map(|v| v.background))
+        .unwrap_or(Color::TRANSPARENT)
+}
+
+fn inv_colors_close(a: Color, b: Color) -> bool {
+    let ca = a.to_srgb_u8();
+    let cb = b.to_srgb_u8();
+    ca[0].abs_diff(cb[0]) <= 3
+        && ca[1].abs_diff(cb[1]) <= 3
+        && ca[2].abs_diff(cb[2]) <= 3
+        && ca[3].abs_diff(cb[3]) <= 3
+}
+
+#[test]
+fn inv_40_splitter_drag_zero_frame_sync_book_depth_trades_outcomes_zero_double_build() {
+    let (hub, _, _, _, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Bottom,
+        0.38,
+        LogicalSize::new(px(1400.0), px(960.0)),
+        Some(("m-00", DetailTab::Book)),
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !pm_widget(harness, &harness.primary_pane)
+            .book_snapshot()
+            .bids
+            .is_empty()
+            && hub.active_book_streams() >= 1
+    });
+    h.pump_until_idle(25);
+
+    let (det_spl, bodies_host, det_dock_btn) = {
+        let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
+        let det = sub.inline_detail().expect("inline detail");
+        (
+            sub.detail_splitter(),
+            sub.bodies_host(),
+            det.dock_toggle_button_node().expect("det dock btn"),
+        )
+    };
+
+    let nodes_book = h.dom_nodes().len();
+    let body_r = h.rect_of(bodies_host);
+    let right_edge = body_r.origin.x.0 + body_r.size.width.0;
+    let spl_r = node_effective_screen_rect(h.window(), det_spl).expect("det_spl overlay");
+    let cy = spl_r.origin.y.0 + spl_r.size.height.0 * 0.5;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(spl_r.origin.x.0 + spl_r.size.width.0 * 0.5), px(cy)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    for step in 0..24usize {
+        let target_w = 300.0 + ((step % 12) as f32) * 30.0;
+        let x = right_edge - target_w - 0.5;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(cy)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = h.pump_frame(16.6);
+        assert_eq!(
+            h.dom_nodes().len(),
+            nodes_book,
+            "Book drag step {step} churned DOM nodes"
+        );
+        let w = pm_widget(&h, &h.primary_pane);
+        let bv = w.subpanel().and_then(|s| s.book()).expect("book");
+        let bid_slot_r = h.rect_of(bv.bids_slot());
+        let (bid_bar, _) = bv.side_bar_and_row(false, 0).expect("bid 0");
+        let bar_r = node_effective_screen_rect(h.window(), bid_bar).expect("bid bar");
+        assert!(
+            (bar_r.right().0 - bid_slot_r.right().0).abs() <= 1.5,
+            "Book drag step {step}: bar not synced on same frame"
+        );
+        assert!(
+            !h.window().has_active_animations_for(bid_bar),
+            "Book drag step {step}: spring tail leaked during drag"
+        );
+    }
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(right_edge - 420.0 - 0.5), px(cy)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(20);
+
+    h.click_text("Binary");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .detail_viewport()
+            .has_data
+    });
+    h.pump_until_idle(25);
+    let nodes_chart = h.dom_nodes().len();
+    let spl_rc = node_effective_screen_rect(h.window(), det_spl).expect("det_spl chart");
+    let cyc = spl_rc.origin.y.0 + spl_rc.size.height.0 * 0.5;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(spl_rc.origin.x.0 + spl_rc.size.width.0 * 0.5), px(cyc)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    for step in 0..12usize {
+        let main_b0 = pm_widget(&h, &h.primary_pane).base_chart_builds();
+        let det_b0 = pm_widget(&h, &h.primary_pane).detail_base_chart_builds();
+        let target_w = 320.0 + ((step % 6) as f32) * 44.0;
+        let x = right_edge - target_w - 0.5;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(x), px(cyc)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = h.pump_frame(16.6);
+        let main_db = pm_widget(&h, &h.primary_pane).base_chart_builds() - main_b0;
+        let det_db = pm_widget(&h, &h.primary_pane).detail_base_chart_builds() - det_b0;
+        assert_eq!(main_db, 0, "detail drag must not rebuild Main chart");
+        assert!(
+            det_db <= 1,
+            "detail drag step {step} double-built Detail chart ({det_db} builds)"
+        );
+        assert_eq!(h.dom_nodes().len(), nodes_chart);
+    }
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(right_edge - 420.0 - 0.5), px(cyc)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(20);
+
+    for tab in ["Depth", "Trades"] {
+        h.click_text(tab);
+        h.pump_until_idle(25);
+        let nodes_t = h.dom_nodes().len();
+        let sr = node_effective_screen_rect(h.window(), det_spl).expect("det_spl tab");
+        let ty = sr.origin.y.0 + sr.size.height.0 * 0.5;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerDown {
+                position: LogicalPoint::new(px(sr.origin.x.0 + sr.size.width.0 * 0.5), px(ty)),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        h.pump_frame(16.6);
+        for step in 0..8usize {
+            let target_w = 320.0 + ((step % 4) as f32) * 50.0;
+            h.headless.inject_input(
+                h.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(right_edge - target_w - 0.5), px(ty)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let _ = h.pump_frame(16.6);
+            assert_eq!(
+                h.dom_nodes().len(),
+                nodes_t,
+                "{tab} drag step {step} churned DOM"
+            );
+        }
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerUp {
+                position: LogicalPoint::new(px(right_edge - 420.0 - 0.5), px(ty)),
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        h.pump_until_idle(20);
+    }
+
+    h.click_text("Order Book");
+    h.pump_until_idle(20);
+    h.click_node(det_dock_btn);
+    h.pump_until_idle(25);
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockBottom
+    );
+    let nodes_bot = h.dom_nodes().len();
+    let body_rb = h.rect_of(bodies_host);
+    let bottom_edge = body_rb.origin.y.0 + body_rb.size.height.0;
+    let spl_rb = node_effective_screen_rect(h.window(), det_spl).expect("det_spl bottom");
+    let bx = spl_rb.origin.x.0 + spl_rb.size.width.0 * 0.5;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(bx), px(spl_rb.origin.y.0 + spl_rb.size.height.0 * 0.5)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_frame(16.6);
+    for step in 0..12usize {
+        let target_h = 220.0 + ((step % 6) as f32) * 28.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(bx), px(bottom_edge - target_h - 0.5)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let _ = h.pump_frame(16.6);
+        assert_eq!(h.dom_nodes().len(), nodes_bot);
+        let bv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book");
+        let mid_r = h.rect_of(bv.mid_bar());
+        let (_, ask0) = bv.side_bar_and_row(true, 0).expect("ask0");
+        assert!((mid_r.origin.y.0 - h.visual_rect_of(ask0).bottom().0).abs() <= 2.5);
+    }
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(bx), px(bottom_edge - 260.0 - 0.5)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(20);
+    for f in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint,
+            "post-drag settle frame {f} not idle: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn inv_41_brand_loader_all_9_surfaces_enter_exit_and_hidden_tab_suspend_zero_idle_anim() {
+    let hub = MockPredictionHub::new();
+    hub.set_venue_state(VenueId::Polymarket, VenueLoadState::Loading);
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-inv41",
+        "All 9 Surfaces BrandLoader Invariant Event",
+        &[
+            ("i41-0", "Market Alpha", 0.58, "macro"),
+            ("i41-1", "Market Beta", 0.42, "macro"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let all_legs: Vec<_> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    let all_series = make_series_for_range(&all_legs, PredictionRange::All, 32, BASE_NOW_MS, false);
+    let mut cards = make_scanner_cards(12, BASE_NOW_MS);
+    for (i, c) in cards.iter_mut().enumerate() {
+        c.event.route = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
+        c.event.event_id = format_smolstr!("i41-sc-{i:02}");
+    }
+    let scan_page = PredictionEventsPage {
+        events: cards,
+        categories: Vec::new(),
+        next_cursor: None,
+    };
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+
+    let cfg = InstrumentTabsConfig::from_tabs(
+        vec![
+            InstrumentTabEntry {
+                id: widget::persistence::TabId::generate(),
+                selection: Some(event_selection(&ev)),
+                pinned: true,
+                config: PredictionMarketTabConfig {
+                    mode: WidgetMode::Monitor,
+                    event: Some(ev.clone()),
+                    subpanel_dock: SubPanelDock::Bottom,
+                    split_ratio: 0.42,
+                    primary_tab: PrimarySubpanelTab::Outcomes,
+                    detail_market_id: Some(SmolStr::new_static("i41-0")),
+                    detail_tab: DetailTab::Book,
+                    ..PredictionMarketTabConfig::default()
+                },
+            },
+            InstrumentTabEntry {
+                id: widget::persistence::TabId::generate(),
+                selection: None,
+                pinned: true,
+                config: PredictionMarketTabConfig {
+                    mode: WidgetMode::Scanner,
+                    ..PredictionMarketTabConfig::default()
+                },
+            },
+        ],
+        0,
+    );
+    let mut h = mount_single_pane(
+        cfg,
+        Arc::clone(&hub),
+        clock,
+        None,
+        None,
+        LogicalSize::new(px(1400.0), px(900.0)),
+    );
+    h.pump_frames(4, 16.6);
+    assert_eq!(all_visible_brand_loaders(h.window()).len(), 1);
+
+    let detail_tx = hub.gate_event_detail_response();
+    let main_ser_tx = hub.gate_series_response(Some(PredictionRange::All));
+    let book_tx = hub.gate_book_response();
+    hub.set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
+    h.host.venue_states.sync_from_directory(hub.as_ref());
+    h.pump_frames(4, 16.6);
+    assert_eq!(all_visible_brand_loaders(h.window()).len(), 1);
+
+    hub.set_scanner_page(VenueId::Polymarket, scan_page);
+    let labels = pm_widget(&h, &h.primary_pane).tab_labels(&h.host);
+    h.click_a11y(accesskit::Role::Tab, labels[1].as_str());
+    wait_scanner_ready(&mut h, 12);
+    assert!(
+        all_visible_brand_loaders(h.window()).is_empty(),
+        "switching away from loading Monitor tab must suspend Pane loader"
+    );
+    assert!(
+        !h.window().has_active_animations(),
+        "deactivating loading Monitor tab must leave zero running animations"
+    );
+
+    let detail_tx2 = hub.gate_event_detail_response();
+    let labels2 = pm_widget(&h, &h.primary_pane).tab_labels(&h.host);
+    h.click_a11y(accesskit::Role::Tab, labels2[0].as_str());
+    h.pump_frames(4, 16.6);
+    let _ = detail_tx.send(Ok(detail.clone()));
+    let _ = detail_tx2.send(Ok(detail.clone()));
+    hub.set_event_detail(detail);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .event_detail()
+            .is_some()
+    });
+    h.pump_frames(4, 16.6);
+    assert!(
+        !all_visible_brand_loaders(h.window()).is_empty(),
+        "Main chart & Book must show BrandLoader while gated"
+    );
+
+    h.click_a11y(accesskit::Role::Tab, "Depth");
+    h.pump_frames(3, 16.6);
+    let trades_tx = hub.gate_trades_response();
+    h.click_a11y(accesskit::Role::Tab, "Trades");
+    h.pump_frames(3, 16.6);
+    h.click_a11y(accesskit::Role::Tab, "Binary");
+    h.pump_frames(3, 16.6);
+    h.click_a11y(accesskit::Role::Tab, "Rules");
+    h.pump_frames(3, 16.6);
+    h.click_a11y(accesskit::Role::Button, "Collapse sub-panel");
+    h.pump_frames(3, 16.6);
+
+    let sc_btn = pm_widget(&h, &h.primary_pane).monitor_scanner_button();
+    h.click_node(sc_btn);
+    wait_scanner_ready(&mut h, 12);
+    assert!(
+        all_visible_brand_loaders(h.window()).is_empty(),
+        "Monitor -> Scanner while loading must suspend all Monitor BrandLoaders"
+    );
+    assert!(
+        !h.window().has_active_animations(),
+        "Monitor -> Scanner mid-load must leave zero running animations"
+    );
+
+    hub.set_series_default(ev.clone(), all_series.clone());
+    hub.set_series_for_range(ev, PredictionRange::All, Ok(all_series.clone()));
+    for l in &all_legs {
+        hub.set_book(
+            l.clone(),
+            Ok(make_book(l.clone(), 20, Decimal::new(1, 2), BASE_NOW_MS)),
+        );
+        hub.set_trades(l.clone(), Ok(make_trades(l, 16, BASE_NOW_MS, 0)));
+    }
+    let _ = main_ser_tx.send(Ok(all_series));
+    let _ = book_tx.send(Ok(make_book(
+        all_legs[0].clone(),
+        20,
+        Decimal::new(1, 2),
+        BASE_NOW_MS,
+    )));
+    let _ = trades_tx.send(Ok(make_trades(&all_legs[0], 16, BASE_NOW_MS, 0)));
+
+    h.click_a11y(accesskit::Role::Button, "Back to Event");
+    h.pump_until(Duration::from_secs(3), |harness| {
+        pm_widget(harness, &harness.primary_pane)
+            .viewport()
+            .has_data
+    });
+    h.click_a11y(accesskit::Role::Button, "Expand sub-panel");
+    h.pump_until_idle(25);
+    h.click_a11y(accesskit::Role::Tab, "Outcomes");
+    h.pump_until_idle(25);
+    for tab in [
+        "Order Book",
+        "Depth",
+        "Trades",
+        "Binary",
+        "Rules",
+        "Outcomes",
+    ] {
+        h.click_a11y(accesskit::Role::Tab, tab);
+        h.pump_until_idle(25);
+    }
+
+    assert!(all_visible_brand_loaders(h.window()).is_empty());
+    assert!(
+        !h.window().has_active_animations(),
+        "all 9 surfaces settled must have zero active animations"
+    );
+    let settled_nodes = h.dom_nodes().len();
+    for f in 0..30 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint,
+            "inv_41 idle frame {f} was not idle: {out:?}"
+        );
+    }
+
+    let roundtrip_main_tx = hub.gate_series_response(Some(PredictionRange::Hour1));
+    let roundtrip_det_tx = hub.gate_series_response(Some(PredictionRange::Hour1));
+    h.click_text("1H");
+    h.pump_frames(4, 16.6);
+    assert!(!all_visible_brand_loaders(h.window()).is_empty());
+    let h1_series =
+        make_series_for_range(&all_legs, PredictionRange::Hour1, 24, BASE_NOW_MS, false);
+    let _ = roundtrip_main_tx.send(Ok(h1_series.clone()));
+    let _ = roundtrip_det_tx.send(Ok(h1_series));
+    h.pump_until(Duration::from_secs(3), |harness| {
+        all_visible_brand_loaders(harness.window()).is_empty()
+    });
+    h.click_text("ALL");
+    h.pump_until_idle(25);
+    assert_eq!(
+        h.dom_nodes().len(),
+        settled_nodes,
+        "Loading -> Ready roundtrip leaked DOM nodes"
+    );
+    assert!(!h.window().has_active_animations());
+}
+
+#[test]
+fn inv_42_splitter_overlay_hover_press_paint_only_zero_layout_and_t_junction() {
+    let (_, _, _, _, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Bottom,
+        0.42,
+        LogicalSize::new(px(1400.0), px(900.0)),
+        Some(("m-00", DetailTab::YesNoChart)),
+    );
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).detail_host_mode(),
+        DetailHostMode::DockRight
+    );
+    let theme = Theme::dark();
+    let (main_spl, main_hl, det_spl, det_hl, dock_btn) = {
+        let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
+        (
+            sub.splitter(),
+            sub.splitter_hairline(),
+            sub.detail_splitter(),
+            sub.detail_divider_hairline(),
+            sub.dock_toggle_node(),
+        )
+    };
+
+    for pass in 0..2usize {
+        if pass == 1 {
+            h.click_node(dock_btn);
+            h.pump_until_idle(25);
+        }
+        let sub = pm_widget(&h, &h.primary_pane).subpanel().expect("subpanel");
+        let main_hl_r = h.rect_of(main_hl);
+        let main_spl_r =
+            node_effective_screen_rect(h.window(), main_spl).expect("main splitter overlay");
+        let det_hl_r = h.rect_of(det_hl);
+        let det_spl_r =
+            node_effective_screen_rect(h.window(), det_spl).expect("detail splitter overlay");
+        if pass == 0 {
+            assert!((main_hl_r.size.height.0 - 1.0).abs() <= 0.5);
+            assert!((main_spl_r.size.height.0 - 6.0).abs() <= 0.5);
+            assert!((det_hl_r.size.width.0 - 1.0).abs() <= 0.5);
+            assert!((det_spl_r.size.width.0 - 6.0).abs() <= 0.5);
+            let out_r = h.rect_of(sub.outcomes_list_slot());
+            let det_r = h.rect_of(sub.detail_inline_slot());
+            assert!(((out_r.right().0 + 1.0) - det_r.origin.x.0).abs() <= 0.6);
+        } else {
+            assert!((main_hl_r.size.width.0 - 1.0).abs() <= 0.5);
+            assert!((main_spl_r.size.width.0 - 6.0).abs() <= 0.5);
+            let chart_r = h.rect_of(sub.chart_slot());
+            let insp_r = h.rect_of(sub.inspector_slot());
+            assert!(((chart_r.right().0 + 1.0) - insp_r.origin.x.0).abs() <= 0.6);
+        }
+
+        let nodes0 = h.dom_nodes().len();
+        for (label, spl_r, hl) in [
+            ("main_splitter", main_spl_r, main_hl),
+            ("detail_splitter", det_spl_r, det_hl),
+        ] {
+            let cx = spl_r.origin.x.0 + spl_r.size.width.0 * 0.5;
+            let cy = spl_r.origin.y.0 + spl_r.size.height.0 * 0.5;
+            h.headless.inject_input(
+                h.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(cx), px(cy)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            for _ in 0..8 {
+                let out = h.pump_frame(16.6);
+                assert!(
+                    !out.did_layout,
+                    "pass {pass} {label} hover triggered layout: {out:?}"
+                );
+                assert_eq!(h.dom_nodes().len(), nodes0);
+            }
+            assert!(inv_colors_close(
+                inv_effective_fill(h.window(), hl),
+                theme.palette.accent
+            ));
+
+            h.headless.inject_input(
+                h.win,
+                InputKind::PointerDown {
+                    position: LogicalPoint::new(px(cx), px(cy)),
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out_down = h.pump_frame(16.6);
+            assert!(
+                !out_down.did_layout,
+                "pass {pass} {label} PointerDown triggered layout: {out_down:?}"
+            );
+            assert_eq!(h.dom_nodes().len(), nodes0);
+
+            h.headless.inject_input(
+                h.win,
+                InputKind::PointerUp {
+                    position: LogicalPoint::new(px(cx), px(cy)),
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            let out_up = h.pump_frame(16.6);
+            assert!(
+                !out_up.did_layout,
+                "pass {pass} {label} PointerUp triggered layout: {out_up:?}"
+            );
+            assert_eq!(h.dom_nodes().len(), nodes0);
+
+            h.headless.inject_input(
+                h.win,
+                InputKind::PointerMove {
+                    position: LogicalPoint::new(px(4.0), px(4.0)),
+                    modifiers: Modifiers::empty(),
+                },
+            );
+            for _ in 0..8 {
+                let out = h.pump_frame(16.6);
+                assert!(
+                    !out.did_layout,
+                    "pass {pass} {label} hover leave triggered layout: {out:?}"
+                );
+                assert_eq!(h.dom_nodes().len(), nodes0);
+            }
+            assert!(inv_colors_close(
+                inv_effective_fill(h.window(), hl),
+                theme.palette.divider
+            ));
+        }
+    }
+}
+
+#[test]
+fn inv_43_ai_translation_lazy_load_cancel_and_stale_generation_zero_churn() {
+    let hub = MockPredictionHub::new();
+    let detail = make_multi_outcome_event(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "ev-inv43",
+        "AI Translation Zero Churn Invariant Event",
+        &[
+            ("tr-0", "Outcome Zero", 0.60, "macro"),
+            ("tr-1", "Outcome One", 0.40, "macro"),
+        ],
+        Some(true),
+        PredictionOracleStatus::Active,
+        BASE_NOW_MS,
+    );
+    let ev = detail.event.clone();
+    let all_legs: Vec<_> = detail
+        .markets
+        .iter()
+        .flat_map(|m| m.legs.iter().map(|l| l.leg.clone()))
+        .collect();
+    hub.set_event_detail(detail);
+    let series = make_series_for_range(&all_legs, PredictionRange::All, 32, BASE_NOW_MS, false);
+    hub.set_series_default(ev.clone(), series.clone());
+    hub.set_series_for_range(ev.clone(), PredictionRange::All, Ok(series));
+
+    let translator = MockTranslator::new(MockTranslatorMode::Standby);
+    let clock = Arc::new(ManualPredictionClock::new(BASE_NOW_MS));
+    let mut h = mount_single_pane(
+        InstrumentTabsConfig::single_with_config(
+            Some(event_selection(&ev)),
+            PredictionMarketTabConfig {
+                mode: WidgetMode::Monitor,
+                event: Some(ev),
+                ..PredictionMarketTabConfig::default()
+            },
+        ),
+        hub,
+        clock,
+        Some(Arc::clone(&translator)),
+        None,
+        LogicalSize::new(px(1200.0), px(700.0)),
+    );
+    wait_monitor_ready(&mut h);
+    h.set_language(Locale::ZhCn);
+    h.pump_until_idle(25);
+
+    let nodes_idle = h.dom_nodes().len();
+    assert_eq!(translator.ensure_model_loaded_calls(), 0);
+    assert_eq!(translator.call_count(), 0);
+    for f in 0..30 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint,
+            "Standby idle startup frame {f} was not idle: {out:?}"
+        );
+    }
+
+    translator.set_mode(MockTranslatorMode::Standby);
+    for f in 0..10 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint,
+            "duplicate Standby status frame {f} caused churn: {out:?}"
+        );
+    }
+
+    h.click_a11y(accesskit::Role::Button, "翻译");
+    h.pump_frames(4, 16.6);
+    assert_eq!(translator.ensure_model_loaded_calls(), 1);
+    assert_eq!(translator.call_count(), 0);
+
+    h.click_a11y(accesskit::Role::Button, "翻译");
+    h.pump_until_idle(25);
+    assert!(!h.window().has_active_animations());
+    translator.set_mode(MockTranslatorMode::Ready);
+    for f in 0..15 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint,
+            "Ready arrival after cancelled load frame {f} caused churn: {out:?}"
+        );
+    }
+    assert_eq!(
+        translator.call_count(),
+        0,
+        "cancelling during Loading must not translate when Ready later arrives"
+    );
+
+    let (mut items_rx, res_tx) = translator.gate_next_batch();
+    h.click_a11y(accesskit::Role::Button, "翻译");
+    h.pump_until(Duration::from_secs(3), |_| items_rx.try_recv().is_ok());
+    h.click_a11y(accesskit::Role::Button, "翻译");
+    h.pump_until(Duration::from_secs(2), |_| res_tx.is_closed());
+    h.pump_until_idle(25);
+    assert!(pm_widget(&h, &h.primary_pane).translations().is_empty());
+
+    h.click_a11y(accesskit::Role::Button, "翻译");
+    h.hover(4.0, 4.0);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !pm_widget(harness, &harness.primary_pane)
+            .translations()
+            .is_empty()
+            && !harness.window().has_active_animations()
+    });
+    h.pump_until_idle(40);
+    let nodes_settled = h.dom_nodes().len();
+    for f in 0..30 {
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint,
+            "post-translation idle frame {f} was not idle: {out:?}"
+        );
+        assert_eq!(h.dom_nodes().len(), nodes_settled);
+    }
+    assert!(nodes_settled <= nodes_idle + 8);
 }
