@@ -237,6 +237,13 @@ fn probe_rapid_tab_modal_escape_stress_leaves_clean_state() {
         env.harness
             .click_a11y(accesskit::Role::Button, "Add / Manage");
         env.harness.pump_frame(16.6);
+        env.harness.click_a11y(accesskit::Role::Tab, "Bundles");
+        env.harness.pump_frame(16.6);
+        env.harness
+            .click_a11y(accesskit::Role::Button, "New bundle");
+        env.harness.pump_frame(16.6);
+        env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
+        env.harness.pump_frame(16.6);
         env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
         env.harness.click_a11y(accesskit::Role::Tab, "Analytics");
         env.harness.pump_frame(16.6);

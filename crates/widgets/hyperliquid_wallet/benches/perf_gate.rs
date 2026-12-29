@@ -163,16 +163,19 @@ fn build_50_wallet_book() -> Arc<HyperliquidAddressBookStore> {
     for b in 0..5u8 {
         let start = b * 10 + 1;
         let members: Vec<EvmAddress> = (start..(start + 10)).map(addr).collect();
-        store
-            .upsert_bundle(BundleDraft {
-                id: None,
+        let created = store
+            .create_bundle(BundleDraft {
                 name: format_smolstr!("Bundle {b}"),
                 color_slot: b,
-                pinned: b == 0,
                 members,
                 include_sub_accounts: true,
             })
             .expect("seed bundle");
+        if b == 0 {
+            store
+                .set_bundle_pinned(&created.id, true)
+                .expect("pin bundle");
+        }
     }
     store
 }

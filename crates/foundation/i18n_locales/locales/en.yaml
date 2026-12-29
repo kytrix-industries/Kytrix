@@ -1176,15 +1176,15 @@ widget:
       edit_wallet: Edit wallet
       filter_coin: 'Filter by %{coin}'
       merge_subaccounts: Merge main + sub-accounts
-      open_explorer: 'Open wallet in %{explorer}'
-      open_tx_explorer: 'Open Tx in %{explorer}'
+      open_explorer: Open wallet in Hyperliquid Explorer
+      open_tx_explorer: Open Tx in Hyperliquid Explorer
       pin_wallet: Pin to top
       publish_instrument: 'Sync %{coin} to linked panes'
       retry_wallet: Retry sync
       unpin_wallet: Unpin
       upgrade_ws: Upgrade to live WS
     empty:
-      add_wallet_cta: Add / Import wallets
+      add_wallet_cta: Add wallet
       loading_history: Loading historical data...
       loading_wallet: Syncing wallet state...
       no_activity: No live activity matching filters
@@ -1246,44 +1246,55 @@ widget:
       vault_equity: Vault equity
       withdrawable: Withdrawable
     manage:
+      add_btn: Add
+      addr_placeholder: '0x...'
       address_label: EVM address
-      address_placeholder: 0x... wallet address
       alerts_wallet_toggle: Enable alerts for this wallet
       alias_label: Alias
       alias_placeholder: Optional label (max 24 chars)
-      batch_import_action: Import wallets
-      batch_import_label: Add or batch import (one address or address,alias per line)
-      batch_import_placeholder: 0x... or 0x..., Whale A
-      batch_import_result: 'Imported %{added} wallets (%{skipped} skipped)'
+      bell_disabled_tip: Alerts muted — click to enable for this wallet
+      bell_enabled_tip: Alerts enabled — click to mute this wallet
+      bundle_color_label: Color
       bundle_edit: Edit bundle
       bundle_include_subs: Include sub-accounts
       bundle_members_label: Member wallets
+      bundle_members_search: Search wallets...
       bundle_name_label: Bundle name
       bundle_name_placeholder: e.g. Core Whales (max 32 chars)
       bundle_new: New bundle
+      bundle_selected_count: '%{count} selected'
       cancel: Cancel
+      cancel_btn: Cancel
       color_label: Tag color
       confirm_delete_bundle_body: 'Delete custom bundle "%{name}"? Member wallets remain in your address book.'
       confirm_delete_bundle_title: Delete bundle
       confirm_delete_wallet_body: 'Remove "%{wallet}" from the shared address book across all Hyperliquid Wallet panes?'
       confirm_delete_wallet_title: Delete wallet
+      create_btn: Create
+      create_bundle_title: New Bundle
       delete: Delete
-      edit_wallet: Edit wallet
-      explorer_hyperliquid: Hyperliquid Explorer
-      explorer_hypurrscan: HypurrScan
-      explorer_label: Block explorer
+      edit_bundle_title: Edit Bundle
+      edit_wallet_title: Edit Wallet
+      invalid_single_address: Enter a valid 0x wallet address (42 hex chars)
       note_label: Note
       note_placeholder: Optional strategy or trader note
+      rest_quota_badge: 'REST %{used}/%{limit}'
+      rest_segment: REST
+      rest_segment_tip: Periodic REST polling (conserves WS slots)
       role_check_agent_warning: Address is an API Agent wallet (trades on behalf of a master account) and may hold zero balances.
       role_check_missing_warning: Address has no recorded Hyperliquid activity yet.
       role_check_warning: 'Detected account role: %{role}'
       save: Save
-      stream_mode_label: Live WS
+      save_btn: Save
       tab_bundles: Bundles
       tab_wallets: Wallets
       tags_label: Tags
       tags_placeholder: Comma-separated tags (e.g. whale, fund)
       title: Manage Wallets & Bundles
+      ws_quota_badge: 'WS %{used}/%{limit}'
+      ws_segment: WS
+      ws_segment_full_tip: 8/8 WS slots full — click to swap with an existing WS wallet
+      ws_segment_tip: Realtime WebSocket stream (live updates, up to 8 slots)
     orders:
       buy: Buy
       coin: Coin

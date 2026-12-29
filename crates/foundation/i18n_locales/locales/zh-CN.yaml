@@ -1176,15 +1176,15 @@ widget:
       edit_wallet: 编辑钱包
       filter_coin: '仅看 %{coin}'
       merge_subaccounts: 合并主账户与子账户
-      open_explorer: '在 %{explorer} 打开钱包'
-      open_tx_explorer: '在 %{explorer} 打开交易'
+      open_explorer: 在 Hyperliquid Explorer 打开钱包
+      open_tx_explorer: 在 Hyperliquid Explorer 打开交易
       pin_wallet: 置顶
       publish_instrument: '联动 %{coin} 至同组窗格'
       retry_wallet: 重试同步
       unpin_wallet: 取消置顶
       upgrade_ws: 升级为实时 WS
     empty:
-      add_wallet_cta: 添加 / 批量导入钱包
+      add_wallet_cta: 添加钱包
       loading_history: 正在加载历史数据...
       loading_wallet: 正在同步钱包状态...
       no_activity: 暂无符合筛选条件的实时动态
@@ -1246,44 +1246,55 @@ widget:
       vault_equity: 金库净值
       withdrawable: 可提余额
     manage:
+      add_btn: 添加
+      addr_placeholder: 0x... 钱包地址
       address_label: EVM 地址
-      address_placeholder: 0x... 钱包地址
       alerts_wallet_toggle: 启用该钱包告警
       alias_label: 别名
       alias_placeholder: 可选别名（最多 24 字符）
-      batch_import_action: 批量导入
-      batch_import_label: 添加或批量导入（每行一个地址，支持 地址,别名）
-      batch_import_placeholder: 输入 0x... 或 0x..., 鲸鱼 A
-      batch_import_result: '已导入 %{added} 个钱包（跳过 %{skipped} 条）'
+      bell_disabled_tip: 已静音提醒 — 点击开启该钱包提醒
+      bell_enabled_tip: 已开启提醒 — 点击静音该钱包
+      bundle_color_label: 颜色
       bundle_edit: 编辑组合
       bundle_include_subs: 自动包含子账户
       bundle_members_label: 成员钱包
+      bundle_members_search: 搜索钱包...
       bundle_name_label: 组合名称
       bundle_name_placeholder: 例如：核心鲸鱼（最多 32 字符）
       bundle_new: 新建组合
+      bundle_selected_count: '已选 %{count} 个'
       cancel: 取消
+      cancel_btn: 取消
       color_label: 颜色标记
       confirm_delete_bundle_body: '确认删除自定义组合“%{name}”？成员钱包仍将保留在地址薄中。'
       confirm_delete_bundle_title: 删除组合
       confirm_delete_wallet_body: '确认从全局共享地址薄中移除“%{wallet}”？所有 Hyperliquid 钱包窗格将同步更新。'
       confirm_delete_wallet_title: 删除钱包
+      create_btn: 创建
+      create_bundle_title: 新建组合
       delete: 删除
-      edit_wallet: 编辑钱包
-      explorer_hyperliquid: Hyperliquid 浏览器
-      explorer_hypurrscan: HypurrScan
-      explorer_label: 区块浏览器
+      edit_bundle_title: 编辑组合
+      edit_wallet_title: 编辑钱包
+      invalid_single_address: 请输入有效的 0x 开头 42 位钱包地址
       note_label: 备注
       note_placeholder: 可选策略或交易员备注
+      rest_quota_badge: 'REST %{used}/%{limit}'
+      rest_segment: REST
+      rest_segment_tip: 定时 REST 轮询（不占用 WS 槽位）
       role_check_agent_warning: 该地址为 API Agent 代理地址（代主账户签名），自身通常无持仓或余额。
       role_check_missing_warning: 该地址在 Hyperliquid 上暂无激活记录。
       role_check_warning: '检测到账户角色：%{role}'
       save: 保存
-      stream_mode_label: 实时 WS
-      tab_bundles: 自定义组合
-      tab_wallets: 监控钱包
+      save_btn: 保存
+      tab_bundles: 组合
+      tab_wallets: 钱包
       tags_label: 标签
       tags_placeholder: 逗号分隔标签（如 whale, fund）
       title: 管理钱包与组合
+      ws_quota_badge: 'WS %{used}/%{limit}'
+      ws_segment: WS
+      ws_segment_full_tip: 8/8 WS 槽位已满 — 点击可与已有 WS 钱包交换槽位
+      ws_segment_tip: 实时 WebSocket 推送（低延迟更新，最多 8 个槽位）
     orders:
       buy: 买
       coin: 币种

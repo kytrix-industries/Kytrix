@@ -7,15 +7,11 @@ use i18n::{locale::Locale, translate::Translate};
 use proptest::prelude::*;
 use time::UtcOffset;
 
-use crate::{
-    config::ExplorerProvider,
-    format::{
-        DASH_PLACEHOLDER, PRIVACY_MASK, PrivacyMask, explorer_address_url, explorer_tx_url,
-        export_csv, format_compact_usd, format_cross_day_timestamp, format_leverage,
-        format_lock_remaining, format_pct, format_price_with_tick, format_profit_factor,
-        format_qty_with_step, format_relative_age, format_short_address, format_signed_pct,
-        format_signed_usd, format_usd,
-    },
+use crate::format::{
+    DASH_PLACEHOLDER, PRIVACY_MASK, PrivacyMask, explorer_address_url, explorer_tx_url, export_csv,
+    format_compact_usd, format_cross_day_timestamp, format_leverage, format_lock_remaining,
+    format_pct, format_price_with_tick, format_profit_factor, format_qty_with_step,
+    format_relative_age, format_short_address, format_signed_pct, format_signed_usd, format_usd,
 };
 
 fn parse_rfc4180(input: &str) -> Vec<Vec<String>> {
@@ -133,23 +129,22 @@ fn cross_day_timestamp_and_explorer_urls_and_relative_age() {
     addr_bytes[19] = 0xcd;
     let addr = EvmAddress::from_bytes(addr_bytes);
     assert_eq!(format_short_address(addr).as_str(), "0x1234…abcd");
-    assert!(
-        explorer_address_url(ExplorerProvider::Hyperliquid, addr)
-            .starts_with("https://app.hyperliquid.xyz/explorer/address/0x1234")
+    let addr_url = explorer_address_url(addr);
+    assert_eq!(
+        addr_url.as_str(),
+        format!(
+            "https://app.hyperliquid.xyz/explorer/address/{}",
+            addr.to_hex()
+        )
     );
-    assert!(
-        explorer_address_url(ExplorerProvider::HypurrScan, addr)
-            .starts_with("https://hypurrscan.io/address/0x1234")
-    );
+    assert!(!addr_url.contains("hypurrscan"));
     let tx = EvmTxHash::from_bytes([0xaa; 32]);
-    assert!(
-        explorer_tx_url(ExplorerProvider::Hyperliquid, tx)
-            .starts_with("https://app.hyperliquid.xyz/explorer/tx/0xaaaa")
+    let tx_url = explorer_tx_url(tx);
+    assert_eq!(
+        tx_url.as_str(),
+        format!("https://app.hyperliquid.xyz/explorer/tx/{}", tx.to_hex())
     );
-    assert!(
-        explorer_tx_url(ExplorerProvider::HypurrScan, tx)
-            .starts_with("https://hypurrscan.io/tx/0xaaaa")
-    );
+    assert!(!tx_url.contains("hypurrscan"));
 
     let tr = Translate::new(i18n_locales::catalog::embedded(), Locale::En);
     assert_eq!(format_relative_age(10_000, 8_000, &tr).as_str(), "Just now");

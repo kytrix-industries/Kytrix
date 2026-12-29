@@ -1086,14 +1086,67 @@ fn inv_21_overlays_open_close_zero_dom_leak() {
         .modals()
         .manage_modal_root()
         .expect("manage root");
+    let edit_btn = descendants_of(env.harness.window(), manage_root)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Button)
+                && n.a11y_label.as_deref() == Some("Edit wallet")
+        })
+        .expect("edit wallet button");
+    click_effective_node(&mut env.harness, edit_btn.id);
+    env.harness.pump_until_idle(25);
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane)
+            .modals()
+            .is_edit_wallet_open()
+    );
+    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    env.harness.pump_until_idle(25);
+    assert!(
+        !hl_widget(&env.harness, &env.harness.primary_pane)
+            .modals()
+            .is_edit_wallet_open()
+    );
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane)
+            .modals()
+            .is_manage_open()
+    );
+
+    env.harness.click_a11y(accesskit::Role::Tab, "Bundles");
+    env.harness.pump_until_idle(25);
+    env.harness
+        .click_a11y(accesskit::Role::Button, "New bundle");
+    env.harness.pump_until_idle(25);
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane)
+            .modals()
+            .is_bundle_modal_open()
+    );
+    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    env.harness.pump_until_idle(25);
+    assert!(
+        !hl_widget(&env.harness, &env.harness.primary_pane)
+            .modals()
+            .is_bundle_modal_open()
+    );
+    assert!(
+        hl_widget(&env.harness, &env.harness.primary_pane)
+            .modals()
+            .is_manage_open()
+    );
+
+    env.harness.click_a11y(accesskit::Role::Tab, "Wallets");
+    env.harness.pump_until_idle(25);
     let del_btn = descendants_of(env.harness.window(), manage_root)
         .into_iter()
         .find(|n| {
             n.visible
                 && n.a11y_role == Some(accesskit::Role::Button)
-                && n.a11y_label.as_deref() == Some("Delete")
+                && n.a11y_label.as_deref() == Some("Delete wallet")
         })
-        .expect("delete button");
+        .expect("delete wallet button");
     click_effective_node(&mut env.harness, del_btn.id);
     env.harness.pump_until_idle(25);
     assert!(

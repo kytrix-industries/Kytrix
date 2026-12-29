@@ -46,7 +46,7 @@ use crate::{
     },
     view::{
         actions::{ActionSink, ViewAction, bump_counter, push_action},
-        badge_sync::StreamBadgeSlot,
+        badge_sync::StreamBadge,
         shell::single_line_ts,
         text_sync::{
             FixedBoxText, compute_visible_pool_count, configure_interactive, effective_row_height,
@@ -73,7 +73,7 @@ struct OverviewTableRowSlot {
     pin_icon: NodeId,
     name: FixedBoxText,
     sub_meta: FixedBoxText,
-    stream_badge: StreamBadgeSlot,
+    stream_badge: StreamBadge,
     equity: FixedBoxText,
     upnl: FixedBoxText,
     margin_wrap: NodeId,
@@ -98,7 +98,7 @@ struct OverviewCardSlot {
     pin_icon: NodeId,
     name: FixedBoxText,
     addr: FixedBoxText,
-    stream_badge: StreamBadgeSlot,
+    stream_badge: StreamBadge,
     equity_lbl: FixedBoxText,
     equity_val: FixedBoxText,
     upnl_lbl: FixedBoxText,
@@ -1768,7 +1768,7 @@ fn mount_overview_table_row(
             .align_center()
             .flex_shrink(0.0),
     );
-    let stream_badge = StreamBadgeSlot::mount(ctx, badge_cell);
+    let stream_badge = StreamBadge::mount(ctx, badge_cell);
 
     let num_ts = single_line_ts(
         theme,
@@ -2009,7 +2009,7 @@ fn mount_overview_card(
     );
     set_pointer_transparent(ctx, name_n);
 
-    let stream_badge = StreamBadgeSlot::mount(ctx, top_row);
+    let stream_badge = StreamBadge::mount(ctx, top_row);
 
     let addr_ts = single_line_ts(theme, TextRole::Meta, p.text_dim, TextAlign::Start);
     let addr_n = ctx.mount_text_styled(

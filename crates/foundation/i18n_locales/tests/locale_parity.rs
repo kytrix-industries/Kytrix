@@ -369,6 +369,16 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.hyperliquid_wallet.toolbar.subview_watchlist",
         "widget.hyperliquid_wallet.empty.browse_leaderboard_cta",
         "widget.hyperliquid_wallet.leaderboard.rank",
+        "widget.hyperliquid_wallet.manage.address_placeholder",
+        "widget.hyperliquid_wallet.manage.batch_import_action",
+        "widget.hyperliquid_wallet.manage.batch_import_label",
+        "widget.hyperliquid_wallet.manage.batch_import_placeholder",
+        "widget.hyperliquid_wallet.manage.batch_import_result",
+        "widget.hyperliquid_wallet.manage.edit_wallet",
+        "widget.hyperliquid_wallet.manage.explorer_hyperliquid",
+        "widget.hyperliquid_wallet.manage.explorer_hypurrscan",
+        "widget.hyperliquid_wallet.manage.explorer_label",
+        "widget.hyperliquid_wallet.manage.stream_mode_label",
     ] {
         assert!(
             catalog.try_text(Locale::En, removed_key).is_none(),
@@ -890,8 +900,28 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         "widget.hyperliquid_wallet.manage.title",
         "widget.hyperliquid_wallet.manage.tab_wallets",
         "widget.hyperliquid_wallet.manage.tab_bundles",
+        "widget.hyperliquid_wallet.manage.add_btn",
+        "widget.hyperliquid_wallet.manage.addr_placeholder",
+        "widget.hyperliquid_wallet.manage.invalid_single_address",
+        "widget.hyperliquid_wallet.manage.ws_segment",
+        "widget.hyperliquid_wallet.manage.rest_segment",
+        "widget.hyperliquid_wallet.manage.ws_segment_tip",
+        "widget.hyperliquid_wallet.manage.ws_segment_full_tip",
+        "widget.hyperliquid_wallet.manage.rest_segment_tip",
+        "widget.hyperliquid_wallet.manage.bell_enabled_tip",
+        "widget.hyperliquid_wallet.manage.bell_disabled_tip",
+        "widget.hyperliquid_wallet.manage.edit_wallet_title",
+        "widget.hyperliquid_wallet.manage.create_bundle_title",
+        "widget.hyperliquid_wallet.manage.edit_bundle_title",
+        "widget.hyperliquid_wallet.manage.bundle_members_search",
+        "widget.hyperliquid_wallet.manage.bundle_color_label",
+        "widget.hyperliquid_wallet.manage.save_btn",
+        "widget.hyperliquid_wallet.manage.create_btn",
+        "widget.hyperliquid_wallet.manage.cancel_btn",
         "widget.hyperliquid_wallet.manage.confirm_delete_wallet_title",
         "widget.hyperliquid_wallet.context.copy_address",
+        "widget.hyperliquid_wallet.context.open_explorer",
+        "widget.hyperliquid_wallet.context.open_tx_explorer",
         "widget.hyperliquid_wallet.context.upgrade_ws",
         "widget.hyperliquid_wallet.context.pin_wallet",
         "widget.hyperliquid_wallet.empty.no_wallets_title",
@@ -924,9 +954,27 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
                     !key_str.contains("leaderboard"),
                     "removed leaderboard key present in {locale:?}: `{key_str}`"
                 );
+                assert!(
+                    !key_str.contains("hypurrscan"),
+                    "removed hypurrscan key present in {locale:?}: `{key_str}`"
+                );
+                assert!(
+                    !key_str.contains("batch_import"),
+                    "removed batch_import key present in {locale:?}: `{key_str}`"
+                );
                 let text = catalog
                     .try_text(locale, key_str)
                     .expect("hyperliquid_wallet key text");
+                assert!(
+                    !text.to_lowercase().contains("hypurrscan"),
+                    "forbidden HypurrScan reference in {locale:?} `{key_str}`: `{text}`"
+                );
+                if locale == Locale::ZhCn {
+                    assert!(
+                        !text.contains("编组"),
+                        "forbidden Chinese bundle term `编组` in `{key_str}`: `{text}`"
+                    );
+                }
                 assert!(
                     !text.contains('<') && !text.contains('>'),
                     "raw HTML tag not allowed in {locale:?} `{key_str}`: `{text}`"
@@ -1496,10 +1544,121 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
             "Loading local AI translation model…",
             "正在加载本地 AI 翻译模型…",
         ),
+        (
+            "widget.hyperliquid_wallet.context.open_explorer",
+            "Open wallet in Hyperliquid Explorer",
+            "在 Hyperliquid Explorer 打开钱包",
+        ),
+        (
+            "widget.hyperliquid_wallet.context.open_tx_explorer",
+            "Open Tx in Hyperliquid Explorer",
+            "在 Hyperliquid Explorer 打开交易",
+        ),
+        (
+            "widget.hyperliquid_wallet.empty.add_wallet_cta",
+            "Add wallet",
+            "添加钱包",
+        ),
+        (
+            "widget.hyperliquid_wallet.manage.tab_wallets",
+            "Wallets",
+            "钱包",
+        ),
+        (
+            "widget.hyperliquid_wallet.manage.tab_bundles",
+            "Bundles",
+            "组合",
+        ),
+        ("widget.hyperliquid_wallet.manage.add_btn", "Add", "添加"),
+        (
+            "widget.hyperliquid_wallet.manage.addr_placeholder",
+            "0x...",
+            "0x... 钱包地址",
+        ),
+        ("widget.hyperliquid_wallet.manage.ws_segment", "WS", "WS"),
+        (
+            "widget.hyperliquid_wallet.manage.rest_segment",
+            "REST",
+            "REST",
+        ),
+        (
+            "widget.hyperliquid_wallet.manage.edit_wallet_title",
+            "Edit Wallet",
+            "编辑钱包",
+        ),
+        (
+            "widget.hyperliquid_wallet.manage.create_bundle_title",
+            "New Bundle",
+            "新建组合",
+        ),
+        (
+            "widget.hyperliquid_wallet.manage.edit_bundle_title",
+            "Edit Bundle",
+            "编辑组合",
+        ),
+        (
+            "widget.hyperliquid_wallet.manage.bundle_color_label",
+            "Color",
+            "颜色",
+        ),
+        ("widget.hyperliquid_wallet.manage.save_btn", "Save", "保存"),
+        (
+            "widget.hyperliquid_wallet.manage.create_btn",
+            "Create",
+            "创建",
+        ),
+        (
+            "widget.hyperliquid_wallet.manage.cancel_btn",
+            "Cancel",
+            "取消",
+        ),
     ] {
         assert_eq!(catalog.try_text(Locale::En, key).as_deref(), Some(en_val));
         assert_eq!(catalog.try_text(Locale::ZhCn, key).as_deref(), Some(zh_val));
     }
+
+    for locale in Locale::ALL {
+        assert_eq!(
+            catalog
+                .try_format(
+                    locale,
+                    "widget.hyperliquid_wallet.manage.ws_quota_badge",
+                    &[("used", &5usize), ("limit", &8usize)],
+                )
+                .as_deref(),
+            Some("WS 5/8")
+        );
+        assert_eq!(
+            catalog
+                .try_format(
+                    locale,
+                    "widget.hyperliquid_wallet.manage.rest_quota_badge",
+                    &[("used", &12usize), ("limit", &45usize)],
+                )
+                .as_deref(),
+            Some("REST 12/45")
+        );
+    }
+    assert_eq!(
+        catalog
+            .try_format(
+                Locale::En,
+                "widget.hyperliquid_wallet.manage.bundle_selected_count",
+                &[("count", &3usize)],
+            )
+            .as_deref(),
+        Some("3 selected")
+    );
+    assert_eq!(
+        catalog
+            .try_format(
+                Locale::ZhCn,
+                "widget.hyperliquid_wallet.manage.bundle_selected_count",
+                &[("count", &3usize)],
+            )
+            .as_deref(),
+        Some("已选 3 个")
+    );
 }
 
 #[test]

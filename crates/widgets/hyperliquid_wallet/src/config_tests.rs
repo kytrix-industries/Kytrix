@@ -6,11 +6,10 @@ use crate::{
     address_book::{AddressBookDocument, BundleId, WalletBundle, WalletEntry, WalletStreamMode},
     config::{
         ActiveScope, ActivitySubTab, AlertConfig, AnalyticsRange, AnalyticsScopeMode,
-        AnalyticsSeriesMode, DomainTab, DustFilter, ExplorerProvider,
-        HYPERLIQUID_WALLET_SCHEMA_VERSION, HistoryWindow, HyperliquidWalletConfig,
-        MAX_ALERT_NOTIONAL_USD, MAX_LIQ_DISTANCE_THRESHOLD_PCT, MIN_ALERT_NOTIONAL_USD,
-        MIN_LIQ_DISTANCE_THRESHOLD_PCT, OrdersSubTab, OverviewViewMode, PositionsSubTab,
-        SortDirection, SortSpec, TableKind,
+        AnalyticsSeriesMode, DomainTab, DustFilter, HYPERLIQUID_WALLET_SCHEMA_VERSION,
+        HistoryWindow, HyperliquidWalletConfig, MAX_ALERT_NOTIONAL_USD,
+        MAX_LIQ_DISTANCE_THRESHOLD_PCT, MIN_ALERT_NOTIONAL_USD, MIN_LIQ_DISTANCE_THRESHOLD_PCT,
+        OrdersSubTab, OverviewViewMode, PositionsSubTab, SortDirection, SortSpec, TableKind,
     },
 };
 
@@ -34,7 +33,6 @@ fn schema_v3_roundtrip_and_rejects_v1_v2() {
     assert_eq!(cfg.active_tab, DomainTab::Overview);
     assert_eq!(cfg.overview_view_mode, OverviewViewMode::Table);
     assert_eq!(cfg.dust_filter, DustFilter::Usd1);
-    assert_eq!(cfg.explorer, ExplorerProvider::Hyperliquid);
 
     cfg.scope = ActiveScope::Wallet {
         address: sample_addr(5),
@@ -53,7 +51,10 @@ fn schema_v3_roundtrip_and_rejects_v1_v2() {
     cfg.history_window = HistoryWindow::D90;
     cfg.privacy_mode = true;
     cfg.dust_filter = DustFilter::Usd100;
-    cfg.explorer = ExplorerProvider::HypurrScan;
+
+    let raw_json = serde_json::to_string(&cfg).expect("serialize");
+    assert!(!raw_json.contains("explorer"));
+    assert!(!raw_json.contains("hypurrscan"));
 
     let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode");
     assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::new(3));

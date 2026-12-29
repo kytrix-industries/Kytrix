@@ -233,23 +233,6 @@ impl DustFilter {
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ExplorerProvider {
-    #[default]
-    Hyperliquid,
-    HypurrScan,
-}
-
-impl ExplorerProvider {
-    pub const fn label_key(self) -> &'static str {
-        match self {
-            Self::Hyperliquid => "widget.hyperliquid_wallet.manage.explorer_hyperliquid",
-            Self::HypurrScan => "widget.hyperliquid_wallet.manage.explorer_hypurrscan",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum AnalyticsRange {
     Day,
     Week,
@@ -552,7 +535,6 @@ pub struct HyperliquidWalletConfig {
     pub sidebar_collapsed: bool,
     pub privacy_mode: bool,
     pub dust_filter: DustFilter,
-    pub explorer: ExplorerProvider,
     pub alerts: AlertConfig,
     pub sort_prefs: TableSortPrefs,
 }

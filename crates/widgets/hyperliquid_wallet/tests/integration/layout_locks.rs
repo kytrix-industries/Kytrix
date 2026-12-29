@@ -1,7 +1,8 @@
+use i18n::locale::Locale;
 use ui::{
     event::{KeyCode, Modifiers},
     headless::{effective_opacity, node_effective_screen_rect},
-    math::{LogicalSize, px},
+    math::{CornerRadii, LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme,
     tree::NodeId,
 };
@@ -924,4 +925,464 @@ fn lock_d9_three_tier_responsive_table_alignment_and_standard_ui_gates() {
     env.harness.click_a11y(accesskit::Role::Tab, "Analytics");
     env.harness.pump_until_idle(30);
     env.harness.run_standard_ui_gates();
+}
+
+#[test]
+fn lock_d21_manage_modal_640px_2tab_topbar_dynamic_quota_and_dpr() {
+    let book = seed_wallets_book(12, 8, true);
+    let hub = CountingMarketHub::new(true);
+    seed_rich_wallets_hub(&hub, 12, 16, BASE_NOW_MS);
+    let mut env = mount_wallet_env(
+        HyperliquidWalletConfig::default(),
+        book,
+        hub,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        None,
+        CoordinatorConfig::deterministic_test(),
+    );
+    hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+
+    env.harness
+        .click_a11y(accesskit::Role::Button, "Add / Manage");
+    env.harness.pump_until_idle(60);
+
+    let manage_root = hl_widget(&env.harness, &env.harness.primary_pane)
+        .modals()
+        .manage_modal_root()
+        .expect("manage modal root");
+    let modal_r = node_effective_screen_rect(env.harness.window(), manage_root)
+        .expect("manage modal screen rect");
+    assert!(
+        (modal_r.size.width.0 - 640.0).abs() <= 2.0,
+        "Manage Modal width must be 640px ±2, got {:.2}",
+        modal_r.size.width.0
+    );
+    assert!(
+        modal_r.size.height.0 <= 581.0,
+        "Manage Modal height must stay <= 580px, got {:.2}",
+        modal_r.size.height.0
+    );
+
+    let desc = descendants_of(env.harness.window(), manage_root);
+    let tabs: Vec<_> = desc
+        .iter()
+        .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::Tab))
+        .collect();
+    assert_eq!(
+        tabs.len(),
+        2,
+        "Manage Modal must expose exactly 2 Role::Tab items, got {}",
+        tabs.len()
+    );
+    assert_eq!(tabs[0].a11y_label.as_deref(), Some("Wallets"));
+    assert_eq!(tabs[1].a11y_label.as_deref(), Some("Bundles"));
+
+    let mut tab_strip_root = tabs[0].id;
+    let mut found_33px_strip = false;
+    while let Some(parent) = env.harness.window().parent(tab_strip_root) {
+        if parent == manage_root {
+            break;
+        }
+        let pr = env.harness.rect_of(parent);
+        if (pr.size.height.0 - 33.0).abs() <= 1.0
+            && (pr.size.width.0 - modal_r.size.width.0).abs() <= 2.5
+        {
+            found_33px_strip = true;
+            assert!(
+                (pr.origin.x.0 - modal_r.origin.x.0).abs() <= 2.0,
+                "flush 33px TabBar must align with modal left edge ({:.2} vs {:.2})",
+                pr.origin.x.0,
+                modal_r.origin.x.0
+            );
+            break;
+        }
+        tab_strip_root = parent;
+    }
+    assert!(
+        found_33px_strip,
+        "Manage Modal must have a flush 33px full-width TabBar strip"
+    );
+
+    assert!(
+        !desc
+            .iter()
+            .any(|n| n.visible && n.a11y_role == Some(accesskit::Role::ProgressIndicator)),
+        "Manage Modal must contain ZERO ProgressBar nodes"
+    );
+    assert!(
+        !desc
+            .iter()
+            .any(|n| n.visible && n.a11y_role == Some(accesskit::Role::ComboBox)),
+        "Manage Modal must contain ZERO Explorer Select/ComboBox nodes"
+    );
+
+    let theme = env
+        .harness
+        .host
+        .current_theme(env.harness.headless.reactive());
+
+    for dpr in [1.0f32, 1.5, 2.0] {
+        env.harness.headless.resize_window(
+            env.harness.win,
+            LogicalSize::new(px(1280.0), px(800.0)),
+            ScaleFactor::new(dpr),
+        );
+        env.harness.pump_until_idle(30);
+        env.harness.assert_rendered_text_integrity();
+
+        let mr = node_effective_screen_rect(env.harness.window(), manage_root)
+            .expect("manage modal rect at dpr");
+        let cur_desc = descendants_of(env.harness.window(), manage_root);
+        let ws_txt = cur_desc
+            .iter()
+            .find(|n| n.visible && n.text.as_deref() == Some("WS 8/8"))
+            .unwrap_or_else(|| panic!("missing WS 8/8 quota badge at dpr={dpr}"));
+        let rest_txt = cur_desc
+            .iter()
+            .find(|n| n.visible && n.text.as_deref() == Some("REST 4/42"))
+            .unwrap_or_else(|| panic!("missing REST 4/42 quota badge at dpr={dpr}"));
+        let ws_badge = env
+            .harness
+            .window()
+            .parent(ws_txt.id)
+            .expect("ws badge root");
+        let rest_badge = env
+            .harness
+            .window()
+            .parent(rest_txt.id)
+            .expect("rest badge root");
+        let input_node = cur_desc
+            .iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::TextInput)
+                    && n.a11y_label.as_deref() == Some("EVM address")
+            })
+            .unwrap_or_else(|| panic!("missing single 0x TextInput at dpr={dpr}"));
+        let add_btn = cur_desc
+            .iter()
+            .find(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_label.as_deref() == Some("Add")
+            })
+            .unwrap_or_else(|| panic!("missing Add button at dpr={dpr}"));
+
+        for (name, b_root) in [("WS 8/8", ws_badge), ("REST 4/42", rest_badge)] {
+            let vis = env
+                .harness
+                .window()
+                .visual_style(b_root)
+                .expect("quota badge visual");
+            assert_eq!(
+                vis.corner_radius,
+                CornerRadii::all(theme.radius.base),
+                "quota badge {name} must use radius.base at dpr={dpr}"
+            );
+            assert!(
+                vis.border.width.0 <= 0.01,
+                "quota badge {name} must be borderless at dpr={dpr}"
+            );
+            let br =
+                node_effective_screen_rect(env.harness.window(), b_root).expect("quota badge rect");
+            assert!(
+                (br.size.height.0 - 20.0).abs() <= 0.8,
+                "quota badge {name} height must be 20px at dpr={dpr}, got {:.2}",
+                br.size.height.0
+            );
+        }
+
+        let ws_r = node_effective_screen_rect(env.harness.window(), ws_badge).expect("ws r");
+        let rest_r = node_effective_screen_rect(env.harness.window(), rest_badge).expect("rest r");
+        let in_r =
+            node_effective_screen_rect(env.harness.window(), input_node.id).expect("input r");
+        let add_r = node_effective_screen_rect(env.harness.window(), add_btn.id).expect("add r");
+
+        let cy = ws_r.origin.y.0 + ws_r.size.height.0 * 0.5;
+        for (name, r) in [("REST", rest_r), ("Input", in_r), ("Add", add_r)] {
+            let r_cy = r.origin.y.0 + r.size.height.0 * 0.5;
+            assert!(
+                (r_cy - cy).abs() <= 2.5,
+                "top bar item {name} must stay on single row at dpr={dpr} ({r_cy:.2} vs {cy:.2})"
+            );
+        }
+        assert!(
+            ws_r.right().0 <= rest_r.origin.x.0 + 0.5
+                && rest_r.right().0 <= in_r.origin.x.0 + 0.5
+                && in_r.right().0 <= add_r.origin.x.0 + 0.5
+                && add_r.right().0 <= mr.right().0 + 0.5,
+            "top bar items must not overlap or clip at dpr={dpr}: ws={ws_r:?}, rest={rest_r:?}, in={in_r:?}, add={add_r:?}, modal={mr:?}"
+        );
+    }
+
+    env.harness.headless.resize_window(
+        env.harness.win,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        ScaleFactor::ONE,
+    );
+    env.harness.set_language(Locale::ZhCn);
+    env.harness.pump_until_idle(30);
+    env.harness.assert_rendered_text_integrity();
+    let zh_tabs: Vec<_> = descendants_of(env.harness.window(), manage_root)
+        .into_iter()
+        .filter(|n| n.visible && n.a11y_role == Some(accesskit::Role::Tab))
+        .collect();
+    assert_eq!(zh_tabs.len(), 2);
+    assert_eq!(zh_tabs[0].a11y_label.as_deref(), Some("钱包"));
+    assert_eq!(zh_tabs[1].a11y_label.as_deref(), Some("组合"));
+
+    env.harness.set_language(Locale::En);
+    env.harness.key_tap(KeyCode::Escape, Modifiers::empty());
+    env.harness.pump_until_idle(30);
+    assert!(
+        !hl_widget(&env.harness, &env.harness.primary_pane)
+            .modals()
+            .is_manage_open()
+    );
+}
+
+#[test]
+fn lock_d25_42px_compact_2line_sidebar_rows_collapse_zero_width_stripe_and_dpr() {
+    let book = seed_wallets_book(12, 8, true);
+    let hub = CountingMarketHub::new(true);
+    seed_rich_wallets_hub(&hub, 12, 16, BASE_NOW_MS);
+    let mut env = mount_wallet_env(
+        HyperliquidWalletConfig::default(),
+        book,
+        hub,
+        LogicalSize::new(px(1280.0), px(800.0)),
+        None,
+        CoordinatorConfig::deterministic_test(),
+    );
+    hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
+
+    let (sb_root, sb_list) = {
+        let sh = hl_widget(&env.harness, &env.harness.primary_pane).shell();
+        (sh.sidebar_root(), sh.sidebar_list_host())
+    };
+    let alpha_row = descendants_of(env.harness.window(), sb_list)
+        .into_iter()
+        .find(|n| n.visible && n.a11y_label.as_deref() == Some("Alpha Whale"))
+        .expect("Alpha Whale row");
+    let chevron = descendants_of(env.harness.window(), alpha_row.id)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.kind == "Box"
+                && (n.width - 14.0).abs() <= 1.5
+                && (n.height - 14.0).abs() <= 1.5
+                && effective_opacity(env.harness.window(), n.id) > 0.5
+        })
+        .expect("Alpha Whale sub-account chevron");
+    click_effective_node(&mut env.harness, chevron.id);
+    env.harness.pump_until_idle(30);
+
+    for dpr in [1.0f32, 1.5, 2.0] {
+        env.harness.headless.resize_window(
+            env.harness.win,
+            LogicalSize::new(px(1280.0), px(800.0)),
+            ScaleFactor::new(dpr),
+        );
+        env.harness.pump_until_idle(30);
+        env.harness.assert_rendered_text_integrity();
+
+        let sb_r = env.harness.rect_of(sb_root);
+        assert!(
+            (sb_r.size.width.0 - 216.0).abs() <= 0.6,
+            "sidebar width must remain 216px at dpr={dpr}, got {:.2}",
+            sb_r.size.width.0
+        );
+
+        let sb_desc = descendants_of(env.harness.window(), sb_list);
+        let visible_rows: Vec<_> = sb_desc
+            .iter()
+            .filter(|n| {
+                n.visible
+                    && n.a11y_role == Some(accesskit::Role::ListItem)
+                    && effective_opacity(env.harness.window(), n.id) > 0.5
+            })
+            .collect();
+        assert!(
+            visible_rows.len() >= 5,
+            "expected >=5 visible sidebar rows at dpr={dpr}"
+        );
+        for row in &visible_rows {
+            let rr = node_effective_screen_rect(env.harness.window(), row.id)
+                .expect("sidebar row effective rect");
+            assert!(
+                (rr.size.height.0 - 42.0).abs() <= 1.0,
+                "sidebar row {:?} height must be 42px ±1 at dpr={dpr}, got {:.2}",
+                row.a11y_label,
+                rr.size.height.0
+            );
+            assert!(
+                rr.right().0 <= sb_r.right().0 + 0.8,
+                "sidebar row {:?} overflowed sidebar right edge at dpr={dpr} ({:.2} > {:.2})",
+                row.a11y_label,
+                rr.right().0,
+                sb_r.right().0
+            );
+        }
+
+        let unified_row = visible_rows
+            .iter()
+            .find(|n| n.a11y_label.as_deref() == Some("Unified PM"))
+            .expect("Unified PM row");
+        let u_rr =
+            node_effective_screen_rect(env.harness.window(), unified_row.id).expect("unified rect");
+        let u_desc = descendants_of(env.harness.window(), unified_row.id);
+
+        let stripe = u_desc
+            .iter()
+            .find(|n| {
+                n.visible
+                    && n.kind == "Box"
+                    && (n.width - 2.0).abs() <= 0.6
+                    && (n.height - 24.0).abs() <= 1.0
+            })
+            .unwrap_or_else(|| {
+                panic!("Unified PM must have absolute 2x24 color stripe at dpr={dpr}")
+            });
+        let stripe_r = node_effective_screen_rect(env.harness.window(), stripe.id)
+            .expect("stripe effective rect");
+        assert!(
+            (stripe_r.origin.x.0 - u_rr.origin.x.0).abs() <= 0.8,
+            "left 2px color stripe must sit flush at row left edge at dpr={dpr} ({:.2} vs {:.2})",
+            stripe_r.origin.x.0,
+            u_rr.origin.x.0
+        );
+
+        assert!(
+            !u_desc.iter().any(|n| {
+                n.visible
+                    && n.kind == "Box"
+                    && (n.width - 14.0).abs() <= 1.5
+                    && (n.height - 14.0).abs() <= 1.5
+            }),
+            "absent chevron on Unified PM must genuinely collapse (display_none) at dpr={dpr}"
+        );
+        assert!(
+            !u_desc.iter().any(|n| {
+                n.visible
+                    && n.kind == "Icon"
+                    && (n.width - 10.0).abs() <= 1.5
+                    && (n.height - 10.0).abs() <= 1.5
+            }),
+            "absent pin icon on Unified PM must genuinely collapse (display_none) at dpr={dpr}"
+        );
+
+        let u_name = u_desc
+            .iter()
+            .find(|n| n.visible && n.text.as_deref() == Some("Unified PM"))
+            .expect("Unified PM label text");
+        let u_name_r =
+            node_effective_screen_rect(env.harness.window(), u_name.id).expect("u_name rect");
+        assert!(
+            (u_name_r.origin.x.0 - (u_rr.origin.x.0 + 8.0)).abs() <= 1.2,
+            "absolute 2px color stripe must consume 0px flex width (name x={:.2}, expected {:.2}) at dpr={dpr}",
+            u_name_r.origin.x.0,
+            u_rr.origin.x.0 + 8.0
+        );
+        assert!(
+            u_name_r.size.width.0 >= 115.0,
+            "Unified PM wallet name width must be >= 115px at dpr={dpr}, got {:.2}",
+            u_name_r.size.width.0
+        );
+
+        let u_ws_text = u_desc
+            .iter()
+            .find(|n| n.visible && n.text.as_deref() == Some("WS"))
+            .expect("Unified PM WS badge text");
+        let u_ws_badge = env
+            .harness
+            .window()
+            .parent(u_ws_text.id)
+            .expect("Unified PM WS badge root");
+        let u_ws_r =
+            node_effective_screen_rect(env.harness.window(), u_ws_badge).expect("u_ws rect");
+        assert!(
+            u_name_r.right().0 <= u_ws_r.origin.x.0 + 0.5,
+            "Unified PM name must not overlap WS badge at dpr={dpr} ({:.2} > {:.2})",
+            u_name_r.right().0,
+            u_ws_r.origin.x.0
+        );
+
+        let alpha_cur = visible_rows
+            .iter()
+            .find(|n| n.a11y_label.as_deref() == Some("Alpha Whale"))
+            .expect("Alpha Whale visible row");
+        let a_desc = descendants_of(env.harness.window(), alpha_cur.id);
+        let a_name = a_desc
+            .iter()
+            .find(|n| n.visible && n.text.as_deref() == Some("Alpha Whale"))
+            .expect("Alpha Whale label");
+        let a_name_r =
+            node_effective_screen_rect(env.harness.window(), a_name.id).expect("a_name rect");
+        assert!(
+            a_name_r.size.width.0 >= 115.0,
+            "Alpha Whale wallet name width (even with chevron + pin + WS badge) must be >= 115px at dpr={dpr}, got {:.2}",
+            a_name_r.size.width.0
+        );
+
+        let bundle_row = visible_rows
+            .iter()
+            .find(|n| n.a11y_label.as_deref() == Some("Core Whales"))
+            .expect("Core Whales bundle row");
+        let b_desc = descendants_of(env.harness.window(), bundle_row.id);
+        assert!(
+            !b_desc
+                .iter()
+                .any(|n| n.visible && matches!(n.text.as_deref(), Some("WS" | "REST"))),
+            "Bundle row must collapse StreamBadge via display_none at dpr={dpr}"
+        );
+        let b_name = b_desc
+            .iter()
+            .find(|n| n.visible && n.text.as_deref() == Some("Core Whales"))
+            .expect("Core Whales label");
+        let b_name_r =
+            node_effective_screen_rect(env.harness.window(), b_name.id).expect("b_name rect");
+        assert!(
+            b_name_r.size.width.0 >= 140.0,
+            "Bundle row name must reclaim collapsed badge width (>= 140px) at dpr={dpr}, got {:.2}",
+            b_name_r.size.width.0
+        );
+
+        let sub_row = visible_rows
+            .iter()
+            .find(|n| {
+                n.a11y_label
+                    .as_deref()
+                    .is_some_and(|l| l.contains("Basis Sub"))
+            })
+            .expect("Basis Sub sub-account row");
+        let s_rr = node_effective_screen_rect(env.harness.window(), sub_row.id).expect("sub rect");
+        let s_desc = descendants_of(env.harness.window(), sub_row.id);
+        assert!(
+            !s_desc
+                .iter()
+                .any(|n| n.visible && matches!(n.text.as_deref(), Some("WS" | "REST"))),
+            "SubAccount row must collapse StreamBadge via display_none at dpr={dpr}"
+        );
+        assert!(
+            !s_desc.iter().any(|n| {
+                n.visible
+                    && n.kind == "Box"
+                    && (n.width - 2.0).abs() <= 0.6
+                    && (n.height - 24.0).abs() <= 1.0
+            }),
+            "SubAccount row must hide left 2px color stripe via display_none at dpr={dpr}"
+        );
+        let s_name = s_desc
+            .iter()
+            .find(|n| n.visible && n.text.as_deref().is_some_and(|t| t.contains("Basis Sub")))
+            .expect("Basis Sub label text");
+        let s_name_r =
+            node_effective_screen_rect(env.harness.window(), s_name.id).expect("s_name rect");
+        assert!(
+            s_name_r.origin.x.0 >= s_rr.origin.x.0 + 16.5,
+            "SubAccount row must use 18px left indent at dpr={dpr} ({:.2} vs {:.2})",
+            s_name_r.origin.x.0,
+            s_rr.origin.x.0
+        );
+    }
 }

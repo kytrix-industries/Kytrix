@@ -125,19 +125,6 @@ pub struct WalletEdit {
     pub alerts_enabled: bool,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct BatchParseResult {
-    pub drafts: Vec<WalletDraft>,
-    pub invalid_lines: Vec<SmolStr>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct BatchAddReport {
-    pub added: Vec<EvmAddress>,
-    pub skipped_duplicates: usize,
-    pub skipped_limit: usize,
-}
-
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct BundleId(SmolStr);
@@ -188,10 +175,16 @@ pub struct WalletBundle {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BundleDraft {
-    pub id: Option<BundleId>,
     pub name: SmolStr,
     pub color_slot: u8,
-    pub pinned: bool,
+    pub members: Vec<EvmAddress>,
+    pub include_sub_accounts: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleEdit {
+    pub name: SmolStr,
+    pub color_slot: u8,
     pub members: Vec<EvmAddress>,
     pub include_sub_accounts: bool,
 }
@@ -289,6 +282,17 @@ impl AddressBookDocument {
             .count()
     }
 
+    pub fn rest_wallet_count(&self) -> usize {
+        self.wallets
+            .iter()
+            .filter(|w| w.stream_mode == WalletStreamMode::RestPoll)
+            .count()
+    }
+
+    pub fn rest_capacity(&self) -> usize {
+        MAX_WALLETS.saturating_sub(self.permanent_ws_count())
+    }
+
     pub fn permanent_ws_addresses(&self) -> Vec<EvmAddress> {
         self.wallets
             .iter()
@@ -339,6 +343,20 @@ pub struct AddressBookSnapshot {
     pub generation: u64,
 }
 
+impl AddressBookSnapshot {
+    pub fn permanent_ws_count(&self) -> usize {
+        self.document.permanent_ws_count()
+    }
+
+    pub fn rest_wallet_count(&self) -> usize {
+        self.document.rest_wallet_count()
+    }
+
+    pub fn rest_capacity(&self) -> usize {
+        self.document.rest_capacity()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AddressBookRecovery {
     pub backup_path: PathBuf,
@@ -353,6 +371,8 @@ pub struct AddressBookPersistError {
 
 #[derive(Debug, Error)]
 pub enum AddressBookError {
+    #[error("invalid ethereum wallet address")]
+    InvalidAddress,
     #[error("wallet address already exists: {0}")]
     DuplicateAddress(EvmAddress),
     #[error("wallet address not found: {0}")]
@@ -664,6 +684,18 @@ impl HyperliquidAddressBookStore {
         self.current.load().generation
     }
 
+    pub fn permanent_ws_count(&self) -> usize {
+        self.current.load().permanent_ws_count()
+    }
+
+    pub fn rest_wallet_count(&self) -> usize {
+        self.current.load().rest_wallet_count()
+    }
+
+    pub fn rest_capacity(&self) -> usize {
+        self.current.load().rest_capacity()
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -690,11 +722,11 @@ impl HyperliquidAddressBookStore {
 
     pub fn add_wallet(&self, draft: WalletDraft) -> Result<WalletEntry, AddressBookError> {
         self.mutate(|doc| {
-            if doc.wallets.len() >= MAX_WALLETS {
-                return Err(AddressBookError::WalletLimitReached { max: MAX_WALLETS });
-            }
             if doc.wallets.iter().any(|w| w.address == draft.address) {
                 return Err(AddressBookError::DuplicateAddress(draft.address));
+            }
+            if doc.wallets.len() >= MAX_WALLETS {
+                return Err(AddressBookError::WalletLimitReached { max: MAX_WALLETS });
             }
             let ws_count = doc.permanent_ws_count();
             let stream_mode = match draft.stream_mode {
@@ -736,56 +768,6 @@ impl HyperliquidAddressBookStore {
         })
     }
 
-    pub fn add_wallets_batch(&self, drafts: Vec<WalletDraft>) -> BatchAddReport {
-        self.mutate(|doc| {
-            let mut report = BatchAddReport::default();
-            let mut ws_count = doc.permanent_ws_count();
-            for draft in drafts {
-                if doc.wallets.iter().any(|w| w.address == draft.address) {
-                    report.skipped_duplicates += 1;
-                    continue;
-                }
-                if doc.wallets.len() >= MAX_WALLETS {
-                    report.skipped_limit += 1;
-                    continue;
-                }
-                let stream_mode = match draft.stream_mode {
-                    Some(WalletStreamMode::RealtimeWs) if ws_count < MAX_REALTIME_WS_SLOTS => {
-                        ws_count += 1;
-                        WalletStreamMode::RealtimeWs
-                    }
-                    Some(WalletStreamMode::RealtimeWs) | Some(WalletStreamMode::RestPoll) => {
-                        WalletStreamMode::RestPoll
-                    }
-                    None if ws_count < MAX_REALTIME_WS_SLOTS => {
-                        ws_count += 1;
-                        WalletStreamMode::RealtimeWs
-                    }
-                    None => WalletStreamMode::RestPoll,
-                };
-                let color_slot = draft
-                    .color_slot
-                    .unwrap_or((doc.wallets.len() as u8) % COLOR_SLOT_COUNT)
-                    % COLOR_SLOT_COUNT;
-                doc.wallets.push(WalletEntry {
-                    address: draft.address,
-                    alias: sanitize_text(&draft.alias, MAX_ALIAS_CHARS),
-                    note: sanitize_text(&draft.note, MAX_NOTE_CHARS),
-                    tags: sanitize_tags(&draft.tags),
-                    color_slot,
-                    pinned: draft.pinned,
-                    stream_mode,
-                    alerts_enabled: draft.alerts_enabled,
-                    created_at_ms: draft.created_at_ms,
-                });
-                report.added.push(draft.address);
-            }
-            let changed = !report.added.is_empty();
-            Ok((report, changed))
-        })
-        .unwrap_or_default()
-    }
-
     pub fn update_wallet(
         &self,
         address: EvmAddress,
@@ -825,6 +807,23 @@ impl HyperliquidAddressBookStore {
             }
             entry.pinned = pinned;
             Ok((true, true))
+        })
+    }
+
+    pub fn set_alerts_enabled(
+        &self,
+        address: EvmAddress,
+        enabled: bool,
+    ) -> Result<WalletEntry, AddressBookError> {
+        self.mutate(|doc| {
+            let Some(entry) = doc.wallets.iter_mut().find(|w| w.address == address) else {
+                return Err(AddressBookError::WalletNotFound(address));
+            };
+            if entry.alerts_enabled == enabled {
+                return Ok((entry.clone(), false));
+            }
+            entry.alerts_enabled = enabled;
+            Ok((entry.clone(), true))
         })
     }
 
@@ -893,70 +892,72 @@ impl HyperliquidAddressBookStore {
         })
     }
 
-    pub fn upsert_bundle(&self, draft: BundleDraft) -> Result<WalletBundle, AddressBookError> {
+    pub fn create_bundle(&self, draft: BundleDraft) -> Result<WalletBundle, AddressBookError> {
         self.mutate(|doc| {
             let name = sanitize_text(&draft.name, MAX_BUNDLE_NAME_CHARS);
             if name.is_empty() {
                 return Err(AddressBookError::InvalidBundleName);
             }
-            let lower = name.to_ascii_lowercase();
-            let existing_pos = draft
-                .id
-                .as_ref()
-                .and_then(|id| doc.bundles.iter().position(|b| &b.id == id));
-
-            if draft.id.is_some() && existing_pos.is_none() {
-                return Err(AddressBookError::BundleNotFound(
-                    draft.id.unwrap_or_else(BundleId::generate),
-                ));
-            }
-            if existing_pos.is_none() && doc.bundles.len() >= MAX_BUNDLES {
+            if doc.bundles.len() >= MAX_BUNDLES {
                 return Err(AddressBookError::BundleLimitReached { max: MAX_BUNDLES });
             }
+            let lower = name.to_ascii_lowercase();
+            if doc
+                .bundles
+                .iter()
+                .any(|b| b.name.to_ascii_lowercase() == lower)
+            {
+                return Err(AddressBookError::DuplicateBundleName(name));
+            }
+            let members = sanitize_bundle_members(&doc.wallets, draft.members);
+            let bundle = WalletBundle {
+                id: BundleId::generate(),
+                name,
+                color_slot: draft.color_slot % COLOR_SLOT_COUNT,
+                pinned: false,
+                members,
+                include_sub_accounts: draft.include_sub_accounts,
+            };
+            doc.bundles.push(bundle.clone());
+            Ok((bundle, true))
+        })
+    }
 
+    pub fn update_bundle(
+        &self,
+        id: &BundleId,
+        edit: BundleEdit,
+    ) -> Result<WalletBundle, AddressBookError> {
+        self.mutate(|doc| {
+            let Some(pos) = doc.bundles.iter().position(|b| &b.id == id) else {
+                return Err(AddressBookError::BundleNotFound(id.clone()));
+            };
+            let name = sanitize_text(&edit.name, MAX_BUNDLE_NAME_CHARS);
+            if name.is_empty() {
+                return Err(AddressBookError::InvalidBundleName);
+            }
+            let lower = name.to_ascii_lowercase();
             for (idx, b) in doc.bundles.iter().enumerate() {
-                if Some(idx) != existing_pos && b.name.to_ascii_lowercase() == lower {
+                if idx != pos && b.name.to_ascii_lowercase() == lower {
                     return Err(AddressBookError::DuplicateBundleName(name));
                 }
             }
-
-            let valid_wallets: AHashSet<EvmAddress> =
-                doc.wallets.iter().map(|w| w.address).collect();
-            let mut seen_members = AHashSet::with_capacity(draft.members.len());
-            let members: Vec<EvmAddress> = draft
-                .members
-                .into_iter()
-                .filter(|addr| valid_wallets.contains(addr) && seen_members.insert(*addr))
-                .collect();
-
-            let color_slot = draft.color_slot % COLOR_SLOT_COUNT;
-            if let Some(pos) = existing_pos {
-                let target = &mut doc.bundles[pos];
-                let next = WalletBundle {
-                    id: target.id.clone(),
-                    name,
-                    color_slot,
-                    pinned: draft.pinned,
-                    members,
-                    include_sub_accounts: draft.include_sub_accounts,
-                };
-                if *target == next {
-                    return Ok((next, false));
-                }
-                *target = next.clone();
-                Ok((next, true))
-            } else {
-                let bundle = WalletBundle {
-                    id: BundleId::generate(),
-                    name,
-                    color_slot,
-                    pinned: draft.pinned,
-                    members,
-                    include_sub_accounts: draft.include_sub_accounts,
-                };
-                doc.bundles.push(bundle.clone());
-                Ok((bundle, true))
+            let members = sanitize_bundle_members(&doc.wallets, edit.members);
+            let color_slot = edit.color_slot % COLOR_SLOT_COUNT;
+            let target = &mut doc.bundles[pos];
+            let next = WalletBundle {
+                id: target.id.clone(),
+                name,
+                color_slot,
+                pinned: target.pinned,
+                members,
+                include_sub_accounts: edit.include_sub_accounts,
+            };
+            if *target == next {
+                return Ok((next, false));
             }
+            *target = next.clone();
+            Ok((next, true))
         })
     }
 
@@ -1049,37 +1050,30 @@ impl fmt::Debug for HyperliquidAddressBookStore {
     }
 }
 
-pub fn parse_batch_wallet_lines(raw: &str, now_ms: i64) -> BatchParseResult {
-    let mut out = BatchParseResult::default();
-    let mut seen = AHashSet::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (addr_part, alias_part) = if let Some((left, right)) = trimmed.split_once(',') {
-            (left.trim(), right.trim())
-        } else if let Some((left, right)) = trimmed.split_once(|c: char| c.is_whitespace()) {
-            (left.trim(), right.trim())
-        } else {
-            (trimmed, "")
-        };
-        match EvmAddress::parse_case_insensitive(addr_part) {
-            Ok(address) => {
-                if !seen.insert(address) {
-                    continue;
-                }
-                let mut draft = WalletDraft::new(address);
-                draft.alias = sanitize_text(alias_part, MAX_ALIAS_CHARS);
-                draft.created_at_ms = now_ms;
-                out.drafts.push(draft);
-            }
-            Err(_) => {
-                out.invalid_lines.push(SmolStr::new(trimmed));
-            }
-        }
+pub fn parse_single_evm_address(raw: &str) -> Result<EvmAddress, AddressBookError> {
+    if raw.contains(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}']) {
+        return Err(AddressBookError::InvalidAddress);
     }
-    out
+    let trimmed = raw.trim();
+    let Some(hex_str) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    else {
+        return Err(AddressBookError::InvalidAddress);
+    };
+    if hex_str.len() != 40 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AddressBookError::InvalidAddress);
+    }
+    EvmAddress::parse_case_insensitive(trimmed).map_err(|_| AddressBookError::InvalidAddress)
+}
+
+fn sanitize_bundle_members(wallets: &[WalletEntry], members: Vec<EvmAddress>) -> Vec<EvmAddress> {
+    let valid_wallets: AHashSet<EvmAddress> = wallets.iter().map(|w| w.address).collect();
+    let mut seen_members = AHashSet::with_capacity(members.len());
+    members
+        .into_iter()
+        .filter(|addr| valid_wallets.contains(addr) && seen_members.insert(*addr))
+        .collect()
 }
 
 pub fn parse_tags_csv(raw: &str) -> Vec<SmolStr> {

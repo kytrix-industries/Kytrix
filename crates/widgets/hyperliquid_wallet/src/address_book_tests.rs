@@ -12,10 +12,10 @@ use tempfile::tempdir;
 use ui::runtime::types::Dispatcher;
 
 use crate::address_book::{
-    ADDRESS_BOOK_SCHEMA_VERSION, AddressBookDocument, AddressBookError, BundleDraft, BundleId,
-    HyperliquidAddressBookStore, MAX_ALIAS_CHARS, MAX_BUNDLES, MAX_REALTIME_WS_SLOTS, MAX_WALLETS,
-    WalletDraft, WalletEdit, WalletEntry, WalletStreamMode, parse_batch_wallet_lines,
-    parse_tags_csv,
+    ADDRESS_BOOK_SCHEMA_VERSION, AddressBookDocument, AddressBookError, BundleDraft, BundleEdit,
+    BundleId, COLOR_SLOT_COUNT, HyperliquidAddressBookStore, MAX_ALIAS_CHARS, MAX_BUNDLES,
+    MAX_REALTIME_WS_SLOTS, MAX_WALLETS, WalletDraft, WalletEdit, WalletEntry, WalletStreamMode,
+    parse_single_evm_address, parse_tags_csv,
 };
 
 fn addr(n: u8) -> EvmAddress {
@@ -38,14 +38,23 @@ fn auto_assigns_ws_for_first_8_then_rest_and_decouples_pin() {
             assert_eq!(entry.stream_mode, WalletStreamMode::RestPoll);
         }
     }
+    assert_eq!(store.permanent_ws_count(), 8);
+    assert_eq!(store.rest_wallet_count(), 4);
+    assert_eq!(store.rest_capacity(), MAX_WALLETS - 8);
+    assert_eq!(store.load().permanent_ws_count(), 8);
+    assert_eq!(store.load().rest_wallet_count(), 4);
+    assert_eq!(store.load().rest_capacity(), MAX_WALLETS - 8);
     assert_eq!(store.load().document.permanent_ws_count(), 8);
+    assert_eq!(store.load().document.rest_wallet_count(), 4);
+    assert_eq!(store.load().document.rest_capacity(), MAX_WALLETS - 8);
 
     assert!(store.set_pinned(addr(10), true).expect("pin rest wallet"));
     let snap = store.load();
     let w10 = snap.document.wallet(addr(10)).expect("wallet 10");
     assert!(w10.pinned);
     assert_eq!(w10.stream_mode, WalletStreamMode::RestPoll);
-    assert_eq!(snap.document.permanent_ws_count(), 8);
+    assert_eq!(snap.permanent_ws_count(), 8);
+    assert_eq!(snap.rest_wallet_count(), 4);
 
     assert!(store.set_pinned(addr(1), true).expect("pin ws wallet"));
     assert!(store.set_pinned(addr(1), false).expect("unpin ws wallet"));
@@ -58,6 +67,80 @@ fn auto_assigns_ws_for_first_8_then_rest_and_decouples_pin() {
         let sorted = snap1.document.sorted_wallets_for_sidebar();
         assert_eq!(sorted[0].address, addr(10));
     }
+}
+
+#[test]
+fn dynamic_ws_and_rest_quota_invariants() {
+    let store = HyperliquidAddressBookStore::in_memory_empty();
+    assert_eq!(store.permanent_ws_count(), 0);
+    assert_eq!(store.rest_wallet_count(), 0);
+    assert_eq!(store.rest_capacity(), MAX_WALLETS);
+
+    for i in 1..=50u8 {
+        let mut draft = WalletDraft::new(addr(i));
+        draft.stream_mode = Some(WalletStreamMode::RestPoll);
+        store.add_wallet(draft).expect("add rest wallet");
+    }
+    assert_eq!(store.permanent_ws_count(), 0);
+    assert_eq!(store.rest_wallet_count(), 50);
+    assert_eq!(store.rest_capacity(), 50);
+    assert!(matches!(
+        store.add_wallet(WalletDraft::new(addr(51))),
+        Err(AddressBookError::WalletLimitReached { max: MAX_WALLETS })
+    ));
+
+    for i in 1..=5u8 {
+        assert!(
+            store
+                .set_stream_mode(addr(i), WalletStreamMode::RealtimeWs)
+                .expect("upgrade to ws")
+        );
+    }
+    let snap5 = store.load();
+    assert_eq!(snap5.permanent_ws_count(), 5);
+    assert_eq!(snap5.rest_wallet_count(), 45);
+    assert_eq!(snap5.rest_capacity(), 45);
+    assert_eq!(
+        snap5.permanent_ws_count() + snap5.rest_wallet_count(),
+        MAX_WALLETS
+    );
+
+    for i in 6..=8u8 {
+        assert!(
+            store
+                .set_stream_mode(addr(i), WalletStreamMode::RealtimeWs)
+                .expect("upgrade to ws")
+        );
+    }
+    assert_eq!(store.permanent_ws_count(), 8);
+    assert_eq!(store.rest_wallet_count(), 42);
+    assert_eq!(store.rest_capacity(), 42);
+
+    store.remove_wallet(addr(1)).expect("remove ws wallet");
+    assert_eq!(store.permanent_ws_count(), 7);
+    assert_eq!(store.rest_wallet_count(), 42);
+    assert_eq!(store.rest_capacity(), 43);
+
+    let added_ws = store
+        .add_wallet(WalletDraft::new(addr(60)))
+        .expect("auto ws into free slot");
+    assert_eq!(added_ws.stream_mode, WalletStreamMode::RealtimeWs);
+    assert_eq!(store.permanent_ws_count(), 8);
+    assert_eq!(store.rest_wallet_count(), 42);
+    assert_eq!(store.rest_capacity(), 42);
+
+    store.remove_wallet(addr(10)).expect("remove rest wallet");
+    assert_eq!(store.permanent_ws_count(), 8);
+    assert_eq!(store.rest_wallet_count(), 41);
+    assert_eq!(store.rest_capacity(), 42);
+
+    let added_rest = store
+        .add_wallet(WalletDraft::new(addr(61)))
+        .expect("auto rest when ws full");
+    assert_eq!(added_rest.stream_mode, WalletStreamMode::RestPoll);
+    assert_eq!(store.permanent_ws_count(), 8);
+    assert_eq!(store.rest_wallet_count(), 42);
+    assert_eq!(store.rest_capacity(), 42);
 }
 
 #[test]
@@ -80,7 +163,9 @@ fn enforces_ws_slot_limit_and_atomic_swap() {
     let before_gen = store.generation();
     let snap = store.swap_ws_slot(addr(9), addr(2)).expect("atomic swap");
     assert_eq!(snap.generation, before_gen + 1);
-    assert_eq!(snap.document.permanent_ws_count(), 8);
+    assert_eq!(snap.permanent_ws_count(), 8);
+    assert_eq!(snap.rest_wallet_count(), 2);
+    assert_eq!(snap.rest_capacity(), MAX_WALLETS - 8);
     assert_eq!(
         snap.document.wallet(addr(9)).unwrap().stream_mode,
         WalletStreamMode::RealtimeWs
@@ -104,38 +189,47 @@ fn enforces_ws_slot_limit_and_atomic_swap() {
             .set_stream_mode(addr(9), WalletStreamMode::RestPoll)
             .expect("downgrade")
     );
-    assert_eq!(store.load().document.permanent_ws_count(), 7);
+    assert_eq!(store.permanent_ws_count(), 7);
+    assert_eq!(store.rest_wallet_count(), 3);
+    assert_eq!(store.rest_capacity(), MAX_WALLETS - 7);
     assert!(
         store
             .set_stream_mode(addr(10), WalletStreamMode::RealtimeWs)
             .expect("upgrade into free slot")
     );
-    assert_eq!(store.load().document.permanent_ws_count(), 8);
+    assert_eq!(store.permanent_ws_count(), 8);
+    assert_eq!(store.rest_wallet_count(), 2);
 }
 
 #[test]
-fn wallet_cap_50_and_batch_import_and_bundle_cleanup_on_remove() {
+fn wallet_cap_50_duplicate_check_and_bundle_cleanup_on_remove() {
     let store = HyperliquidAddressBookStore::in_memory_empty();
-    let drafts: Vec<WalletDraft> = (1..=55u8).map(|i| WalletDraft::new(addr(i))).collect();
-    let report = store.add_wallets_batch(drafts);
-    assert_eq!(report.added.len(), MAX_WALLETS);
-    assert_eq!(report.skipped_limit, 5);
-    assert_eq!(report.skipped_duplicates, 0);
-    assert_eq!(store.load().document.permanent_ws_count(), 8);
+    for i in 1..=50u8 {
+        store.add_wallet(WalletDraft::new(addr(i))).expect("add");
+    }
+    assert_eq!(store.permanent_ws_count(), 8);
+    assert_eq!(store.rest_wallet_count(), 42);
+    assert_eq!(store.rest_capacity(), 42);
 
-    let dup_report = store.add_wallets_batch(vec![WalletDraft::new(addr(1))]);
-    assert_eq!(dup_report.skipped_duplicates, 1);
+    assert!(matches!(
+        store.add_wallet(WalletDraft::new(addr(1))),
+        Err(AddressBookError::DuplicateAddress(a)) if a == addr(1)
+    ));
+    assert!(matches!(
+        store.add_wallet(WalletDraft::new(addr(51))),
+        Err(AddressBookError::WalletLimitReached { max: MAX_WALLETS })
+    ));
 
     let bundle = store
-        .upsert_bundle(BundleDraft {
-            id: None,
+        .create_bundle(BundleDraft {
             name: SmolStr::new("Core Whales"),
             color_slot: 2,
-            pinned: true,
             members: vec![addr(1), addr(2), addr(1), addr(99)],
             include_sub_accounts: true,
         })
         .expect("create bundle");
+    assert!(!bundle.pinned);
+    assert_eq!(bundle.color_slot, 2);
     assert_eq!(bundle.members, vec![addr(1), addr(2)]);
 
     store.remove_wallet(addr(1)).expect("remove wallet 1");
@@ -147,15 +241,156 @@ fn wallet_cap_50_and_batch_import_and_bundle_cleanup_on_remove() {
 }
 
 #[test]
+fn bundle_edit_preserves_pinned_and_updates_color_slot_and_fields() {
+    let store = HyperliquidAddressBookStore::in_memory_empty();
+    for i in 1..=4u8 {
+        store.add_wallet(WalletDraft::new(addr(i))).expect("add");
+    }
+
+    let created = store
+        .create_bundle(BundleDraft {
+            name: SmolStr::new("Desk Alpha"),
+            color_slot: 2,
+            members: vec![addr(1), addr(2)],
+            include_sub_accounts: false,
+        })
+        .expect("create bundle");
+    assert!(!created.pinned);
+    assert_eq!(created.color_slot, 2);
+
+    let second = store
+        .create_bundle(BundleDraft {
+            name: SmolStr::new("Desk Beta"),
+            color_slot: 5,
+            members: vec![addr(3)],
+            include_sub_accounts: false,
+        })
+        .expect("create second bundle");
+
+    assert!(
+        store
+            .set_bundle_pinned(&created.id, true)
+            .expect("pin bundle")
+    );
+    let gen_before = store.generation();
+
+    let updated = store
+        .update_bundle(
+            &created.id,
+            BundleEdit {
+                name: SmolStr::new("Desk Alpha Prime"),
+                color_slot: 7,
+                members: vec![addr(2), addr(4), addr(2), addr(99)],
+                include_sub_accounts: true,
+            },
+        )
+        .expect("update pinned bundle");
+    assert_eq!(store.generation(), gen_before + 1);
+    assert!(updated.pinned);
+    assert_eq!(updated.name.as_str(), "Desk Alpha Prime");
+    assert_eq!(updated.color_slot, 7);
+    assert_eq!(updated.members, vec![addr(2), addr(4)]);
+    assert!(updated.include_sub_accounts);
+
+    let gen_after = store.generation();
+    let noop = store
+        .update_bundle(
+            &created.id,
+            BundleEdit {
+                name: SmolStr::new("Desk Alpha Prime"),
+                color_slot: 7,
+                members: vec![addr(2), addr(4)],
+                include_sub_accounts: true,
+            },
+        )
+        .expect("noop edit");
+    assert_eq!(store.generation(), gen_after);
+    assert!(noop.pinned);
+
+    let wrapped = store
+        .update_bundle(
+            &created.id,
+            BundleEdit {
+                name: SmolStr::new("Desk Alpha Prime"),
+                color_slot: 14,
+                members: vec![addr(2), addr(4)],
+                include_sub_accounts: true,
+            },
+        )
+        .expect("update color slot out of range");
+    assert_eq!(wrapped.color_slot, 14 % COLOR_SLOT_COUNT);
+    assert!(wrapped.color_slot < COLOR_SLOT_COUNT);
+    assert!(wrapped.pinned);
+
+    assert!(matches!(
+        store.update_bundle(
+            &created.id,
+            BundleEdit {
+                name: SmolStr::new("desk beta"),
+                color_slot: 1,
+                members: vec![addr(1)],
+                include_sub_accounts: false,
+            },
+        ),
+        Err(AddressBookError::DuplicateBundleName(_))
+    ));
+    assert!(matches!(
+        store.update_bundle(
+            &created.id,
+            BundleEdit {
+                name: SmolStr::new("   "),
+                color_slot: 1,
+                members: vec![addr(1)],
+                include_sub_accounts: false,
+            },
+        ),
+        Err(AddressBookError::InvalidBundleName)
+    ));
+    assert!(matches!(
+        store.update_bundle(
+            &BundleId::new_static("missing"),
+            BundleEdit {
+                name: SmolStr::new("Ghost"),
+                color_slot: 1,
+                members: vec![],
+                include_sub_accounts: false,
+            },
+        ),
+        Err(AddressBookError::BundleNotFound(_))
+    ));
+
+    assert!(
+        store
+            .set_bundle_pinned(&created.id, false)
+            .expect("unpin bundle")
+    );
+    let unpinned_edit = store
+        .update_bundle(
+            &created.id,
+            BundleEdit {
+                name: SmolStr::new("Desk Alpha Final"),
+                color_slot: 3,
+                members: vec![addr(1)],
+                include_sub_accounts: false,
+            },
+        )
+        .expect("update unpinned bundle");
+    assert!(!unpinned_edit.pinned);
+    assert_eq!(unpinned_edit.color_slot, 3);
+    assert_eq!(
+        store.load().document.bundle(&second.id).unwrap().color_slot,
+        5
+    );
+}
+
+#[test]
 fn bundle_validation_and_limits() {
     let store = HyperliquidAddressBookStore::in_memory_empty();
     store.add_wallet(WalletDraft::new(addr(1))).expect("add");
     assert!(matches!(
-        store.upsert_bundle(BundleDraft {
-            id: None,
+        store.create_bundle(BundleDraft {
             name: SmolStr::new("   "),
             color_slot: 0,
-            pinned: false,
             members: vec![addr(1)],
             include_sub_accounts: false,
         }),
@@ -164,38 +399,117 @@ fn bundle_validation_and_limits() {
 
     for i in 0..MAX_BUNDLES {
         store
-            .upsert_bundle(BundleDraft {
-                id: None,
+            .create_bundle(BundleDraft {
                 name: SmolStr::new(format!("Bundle {i}")),
                 color_slot: i as u8,
-                pinned: false,
                 members: vec![addr(1)],
                 include_sub_accounts: false,
             })
             .expect("create bundle");
     }
     assert!(matches!(
-        store.upsert_bundle(BundleDraft {
-            id: None,
+        store.create_bundle(BundleDraft {
             name: SmolStr::new("Overflow"),
             color_slot: 0,
-            pinned: false,
             members: vec![addr(1)],
             include_sub_accounts: false,
         }),
         Err(AddressBookError::BundleLimitReached { max: MAX_BUNDLES })
     ));
     assert!(matches!(
-        store.upsert_bundle(BundleDraft {
-            id: Some(BundleId::new_static("missing")),
-            name: SmolStr::new("X"),
-            color_slot: 0,
-            pinned: false,
-            members: vec![],
-            include_sub_accounts: false,
-        }),
+        store.update_bundle(
+            &BundleId::new_static("missing"),
+            BundleEdit {
+                name: SmolStr::new("X"),
+                color_slot: 0,
+                members: vec![],
+                include_sub_accounts: false,
+            },
+        ),
         Err(AddressBookError::BundleNotFound(_))
     ));
+}
+
+#[test]
+fn set_alerts_enabled_updates_bumps_generation_and_persists() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("hyperliquid_wallets.json");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    let dispatcher = Dispatcher::new();
+    dispatcher.attach_waker(Arc::new(move || {
+        wakes_clone.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    {
+        let (store, recovery) = HyperliquidAddressBookStore::open_at(path.clone()).expect("open");
+        assert!(recovery.is_none());
+        let _guard = store.register_waker(dispatcher);
+        let mut rx = store.subscribe();
+        store
+            .add_wallet(WalletDraft::new(addr(3)))
+            .expect("add wallet");
+        assert!(rx.has_changed().unwrap());
+        let _ = rx.borrow_and_update();
+
+        let gen_after_add = store.generation();
+        let wakes_after_add = wakes.load(Ordering::Relaxed);
+
+        let noop = store
+            .set_alerts_enabled(addr(3), true)
+            .expect("noop set true");
+        assert!(noop.alerts_enabled);
+        assert_eq!(store.generation(), gen_after_add);
+        assert_eq!(wakes.load(Ordering::Relaxed), wakes_after_add);
+        assert!(!rx.has_changed().unwrap());
+
+        let muted = store
+            .set_alerts_enabled(addr(3), false)
+            .expect("mute alerts");
+        assert!(!muted.alerts_enabled);
+        assert_eq!(store.generation(), gen_after_add + 1);
+        assert_eq!(wakes.load(Ordering::Relaxed), wakes_after_add + 1);
+        assert!(rx.has_changed().unwrap());
+        let _ = rx.borrow_and_update();
+
+        assert!(matches!(
+            store.set_alerts_enabled(addr(99), false),
+            Err(AddressBookError::WalletNotFound(a)) if a == addr(99)
+        ));
+
+        store.flush_blocking().expect("flush");
+        store.shutdown().expect("shutdown");
+    }
+
+    {
+        let (reloaded, recovery) =
+            HyperliquidAddressBookStore::open_at(path.clone()).expect("reload");
+        assert!(recovery.is_none());
+        let w = reloaded.load().document.wallet(addr(3)).cloned().unwrap();
+        assert!(!w.alerts_enabled);
+
+        let gen_before = reloaded.generation();
+        let unmuted = reloaded
+            .set_alerts_enabled(addr(3), true)
+            .expect("unmute alerts");
+        assert!(unmuted.alerts_enabled);
+        assert_eq!(reloaded.generation(), gen_before + 1);
+        reloaded.flush_blocking().expect("flush");
+        reloaded.shutdown().expect("shutdown");
+    }
+
+    {
+        let (reloaded2, _) = HyperliquidAddressBookStore::open_at(path).expect("reload 2");
+        assert!(
+            reloaded2
+                .load()
+                .document
+                .wallet(addr(3))
+                .unwrap()
+                .alerts_enabled
+        );
+        reloaded2.shutdown().expect("shutdown");
+    }
 }
 
 #[test]
@@ -283,18 +597,63 @@ fn document_normalize_clamps_excess_ws_and_rejects_bad_schema() {
     }
     doc.validate_and_normalize().expect("normalize");
     assert_eq!(doc.permanent_ws_count(), 8);
+    assert_eq!(doc.rest_wallet_count(), 4);
+    assert_eq!(doc.rest_capacity(), MAX_WALLETS - 8);
     assert_eq!(doc.wallets[0].alias.chars().count(), MAX_ALIAS_CHARS);
     assert_eq!(doc.wallets[0].color_slot, 20 % 9);
 }
 
 #[test]
-fn batch_parser_handles_mixed_case_aliases_and_invalid_lines() {
-    let a1 = addr(1).to_hex().to_uppercase().replace("0X", "0x");
+fn parse_single_evm_address_strict_validation() {
+    let expected = addr(1);
+    let lower = expected.to_hex();
+    let upper = lower.to_uppercase();
+    let mixed_0x = format!("0x{}", &upper[2..]);
+    let upper_0x = format!("0X{}", &lower[2..]);
+
+    assert_eq!(parse_single_evm_address(&lower).unwrap(), expected);
+    assert_eq!(parse_single_evm_address(&upper).unwrap(), expected);
+    assert_eq!(parse_single_evm_address(&mixed_0x).unwrap(), expected);
+    assert_eq!(parse_single_evm_address(&upper_0x).unwrap(), expected);
+    assert_eq!(
+        parse_single_evm_address(&format!("  {lower}  ")).unwrap(),
+        expected
+    );
+    assert_eq!(
+        parse_single_evm_address(&format!("\t {upper} \t")).unwrap(),
+        expected
+    );
+
     let a2 = addr(2).to_hex();
-    let input = format!("{a1}, Desk One\n{a1}, Duplicate\n{a2} Desk Two\nnot-an-address\n");
-    let parsed = parse_batch_wallet_lines(&input, 1234);
-    assert_eq!(parsed.drafts.len(), 2);
-    assert_eq!(parsed.drafts[0].alias.as_str(), "Desk One");
-    assert_eq!(parsed.drafts[1].alias.as_str(), "Desk Two");
-    assert_eq!(parsed.invalid_lines.len(), 1);
+    let invalid_cases = [
+        "".to_owned(),
+        "   ".to_owned(),
+        "0x".to_owned(),
+        lower[2..].to_owned(),
+        lower[..41].to_owned(),
+        format!("{lower}a"),
+        format!("{}g", &lower[..41]),
+        format!("{lower}\n"),
+        format!("\n{lower}"),
+        format!("{lower}\r\n"),
+        format!("{lower}\n{a2}"),
+        format!("{lower}\r\n{a2}"),
+        format!("{lower}, Desk One"),
+        format!("{lower},{a2}"),
+        format!("{lower};{a2}"),
+        format!("{lower};"),
+        format!("{lower} Desk One"),
+        format!("{lower}\tDesk One"),
+        format!("{} {}", &lower[..22], &lower[22..]),
+        "not-an-address".to_owned(),
+    ];
+    for raw in invalid_cases {
+        assert!(
+            matches!(
+                parse_single_evm_address(&raw),
+                Err(AddressBookError::InvalidAddress)
+            ),
+            "expected InvalidAddress for {raw:?}"
+        );
+    }
 }

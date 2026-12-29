@@ -7,8 +7,6 @@ use i18n::translate::Translate;
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::config::ExplorerProvider;
-
 pub const PRIVACY_MASK: &str = "••••";
 pub const DASH_PLACEHOLDER: &str = "—";
 
@@ -460,22 +458,12 @@ pub fn export_csv<S: AsRef<str>>(headers: &[&str], rows: &[Vec<S>]) -> String {
     out
 }
 
-pub fn explorer_address_url(provider: ExplorerProvider, address: EvmAddress) -> SmolStr {
+pub fn explorer_address_url(address: EvmAddress) -> SmolStr {
     let hex = address.to_hex();
-    match provider {
-        ExplorerProvider::Hyperliquid => {
-            format_smolstr!("https://app.hyperliquid.xyz/explorer/address/{hex}")
-        }
-        ExplorerProvider::HypurrScan => format_smolstr!("https://hypurrscan.io/address/{hex}"),
-    }
+    format_smolstr!("https://app.hyperliquid.xyz/explorer/address/{hex}")
 }
 
-pub fn explorer_tx_url(provider: ExplorerProvider, hash: EvmTxHash) -> SmolStr {
+pub fn explorer_tx_url(hash: EvmTxHash) -> SmolStr {
     let hex = hash.to_hex();
-    match provider {
-        ExplorerProvider::Hyperliquid => {
-            format_smolstr!("https://app.hyperliquid.xyz/explorer/tx/{hex}")
-        }
-        ExplorerProvider::HypurrScan => format_smolstr!("https://hypurrscan.io/tx/{hex}"),
-    }
+    format_smolstr!("https://app.hyperliquid.xyz/explorer/tx/{hex}")
 }

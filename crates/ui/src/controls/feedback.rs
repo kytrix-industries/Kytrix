@@ -82,16 +82,10 @@ fn badge_text_style(
     ts
 }
 
-fn badge_dot_layout() -> LayoutStyle {
-    ls().size(px(6.0), px(6.0)).flex_shrink(0.0)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct BadgeHandle {
     root: NodeId,
     dot_node: Option<NodeId>,
-    dot_visible: bool,
-    dot_radius: LogicalPx,
     icon_node: Option<(NodeId, IconName)>,
     label_node: NodeId,
     tabular: bool,
@@ -116,40 +110,6 @@ impl BadgeHandle {
 
     pub const fn tone(&self) -> BadgeTone {
         self.tone
-    }
-
-    pub const fn live_dot(&self) -> bool {
-        self.dot_visible
-    }
-
-    pub fn set_live_dot(&mut self, window: &mut Window, visible: bool) -> bool {
-        if !window.is_alive(self.root) || self.dot_visible == visible {
-            return false;
-        }
-        match self.dot_node {
-            Some(dot) => {
-                let layout = if visible {
-                    badge_dot_layout()
-                } else {
-                    ls().display_none()
-                };
-                let _ = window.set_layout_style(dot, layout);
-            }
-            None => {
-                let dot = window
-                    .create_box(
-                        self.root,
-                        badge_dot_layout(),
-                        bg_vis(self.fg, self.dot_radius),
-                    )
-                    .expect("badge root alive");
-                window.set_pointer_transparent(dot, true);
-                let _ = window.reorder_child(self.root, dot, 0);
-                self.dot_node = Some(dot);
-            }
-        }
-        self.dot_visible = visible;
-        true
     }
 
     pub fn set_content(
@@ -183,7 +143,6 @@ impl BadgeHandle {
             self.tone = tone;
             self.fg = fg;
             self.bg = bg;
-            self.dot_radius = theme.radius.pill;
             let _ = window.set_visual_style(self.root, bg_vis(bg, theme.radius.base));
             if let Some(dot) = self.dot_node {
                 let _ = window.set_visual_style(dot, bg_vis(fg, theme.radius.pill));
@@ -257,7 +216,12 @@ impl Badge {
         };
         let node = ctx.box_bg(parent, root_layout, bg, ctx.theme.radius.base);
         let dot_node = self.live_dot.then(|| {
-            let dot = ctx.box_bg(node, badge_dot_layout(), fg, ctx.theme.radius.pill);
+            let dot = ctx.box_bg(
+                node,
+                ls().size(px(6.0), px(6.0)).flex_shrink(0.0),
+                fg,
+                ctx.theme.radius.pill,
+            );
             ctx.set_pointer_transparent(dot);
             dot
         });
@@ -287,8 +251,6 @@ impl Badge {
         BadgeHandle {
             root: node,
             dot_node,
-            dot_visible: self.live_dot,
-            dot_radius: ctx.theme.radius.pill,
             icon_node,
             label_node,
             tabular: self.tabular,

@@ -823,23 +823,22 @@ pub fn seed_wallets_book(
     }
     if with_bundles && count >= 6 {
         let b1_members: Vec<EvmAddress> = (1..=count.min(5)).map(|i| addr(i as u8)).collect();
-        store
-            .upsert_bundle(BundleDraft {
-                id: None,
+        let core = store
+            .create_bundle(BundleDraft {
                 name: SmolStr::new_static("Core Whales"),
                 color_slot: 0,
-                pinned: true,
                 members: b1_members,
                 include_sub_accounts: true,
             })
             .expect("seed core bundle");
+        store
+            .set_bundle_pinned(&core.id, true)
+            .expect("pin core bundle");
         let b2_members: Vec<EvmAddress> = (4..=count.min(12)).map(|i| addr(i as u8)).collect();
         store
-            .upsert_bundle(BundleDraft {
-                id: None,
+            .create_bundle(BundleDraft {
                 name: SmolStr::new_static("HIP-3 Desks"),
                 color_slot: 2,
-                pinned: false,
                 members: b2_members,
                 include_sub_accounts: false,
             })
@@ -847,11 +846,9 @@ pub fn seed_wallets_book(
         if count >= 20 {
             let b3_members: Vec<EvmAddress> = (13..=count.min(25)).map(|i| addr(i as u8)).collect();
             store
-                .upsert_bundle(BundleDraft {
-                    id: None,
+                .create_bundle(BundleDraft {
                     name: SmolStr::new_static("DeFi Vaults"),
                     color_slot: 4,
-                    pinned: false,
                     members: b3_members,
                     include_sub_accounts: false,
                 })

@@ -30,9 +30,9 @@ use widget::{
 
 use crate::{
     address_book::{
-        AddressBookError, AddressBookWakerGuard, BundleDraft, BundleId,
-        HyperliquidAddressBookStore, MAX_WALLETS, WalletEdit, WalletStreamMode,
-        parse_batch_wallet_lines, parse_tags_csv,
+        AddressBookError, AddressBookWakerGuard, BundleDraft, BundleEdit, BundleId,
+        COLOR_SLOT_COUNT, HyperliquidAddressBookStore, WalletDraft, WalletEdit, WalletStreamMode,
+        parse_single_evm_address, parse_tags_csv,
     },
     alerts::{AlertWatermarkState, WalletAlertEngine},
     analytics::{
@@ -133,6 +133,7 @@ pub struct HyperliquidWalletWidget {
     last_wallet_core_revs: AHashMap<EvmAddress, u64>,
     last_wallet_hist_revs: AHashMap<EvmAddress, u64>,
     pending_hist_sync: bool,
+    pending_role_check_wallet: Option<EvmAddress>,
     last_venue_gen: u64,
     last_tz: UtcOffset,
     last_seen_activity_seq: u64,
@@ -304,6 +305,15 @@ impl HyperliquidWalletWidget {
                         self.last_wallet_hist_revs.remove(&addr);
                     }
                     for (addr, crev, hrev, st) in changed {
+                        if self.pending_role_check_wallet == Some(addr)
+                            && let Some(role) = st.role
+                        {
+                            self.pending_role_check_wallet = None;
+                            if self.modals.is_manage_open() && self.modals.draft.notice.is_none() {
+                                let tr = ctx.host.language.translate();
+                                self.apply_role_notice(role, tr);
+                            }
+                        }
                         let subs_changed = match self.engine.state(addr) {
                             None => true,
                             Some(prev) => {
@@ -1101,11 +1111,11 @@ impl HyperliquidWalletWidget {
                 ));
             }
             ViewAction::ContextOpenAddressExplorer(addr) => {
-                let url = explorer_address_url(self.config.explorer, addr);
+                let url = explorer_address_url(addr);
                 ctx.host.open_url(url.as_str());
             }
             ViewAction::ContextOpenTxExplorer(hash) => {
-                let url = explorer_tx_url(self.config.explorer, hash);
+                let url = explorer_tx_url(hash);
                 ctx.host.open_url(url.as_str());
             }
             ViewAction::AnalyticsViewportResized { width, .. } => {
@@ -1226,98 +1236,124 @@ impl HyperliquidWalletWidget {
                 self.open_or_sync_manage_modal(ctx, now_ms);
             }
             ViewAction::OpenManageModalEditWallet(addr) => {
-                self.modals.draft.active_tab = 0;
                 let book = self.address_book.load();
-                if let Some(w) = book.document.wallet(addr) {
+                let found = book.document.wallet(addr).cloned();
+                drop(book);
+                if let Some(w) = found {
                     self.modals.draft.editing_wallet = Some(addr);
-                    self.modals.draft.edit_alias = w.alias.clone();
+                    self.modals.draft.edit_alias = w.alias;
                     self.modals.draft.edit_tags = SmolStr::new(w.tags.join(", "));
-                    self.modals.draft.edit_note = w.note.clone();
+                    self.modals.draft.edit_note = w.note;
                     self.modals.draft.edit_color = w.color_slot;
                     self.modals.draft.edit_alerts = w.alerts_enabled;
+                    self.modals
+                        .open_edit_wallet_modal(&mut ctx.ui, addr, &ctx.host.language);
                 }
-                drop(book);
-                self.open_or_sync_manage_modal(ctx, now_ms);
             }
             ViewAction::OpenManageModalEditBundle(id) => {
-                self.modals.draft.active_tab = 1;
-                let book = self.address_book.load();
-                if let Some(b) = book.document.bundle(&id) {
+                let book_snap = self.address_book.snapshot();
+                if let Some(b) = book_snap.document.bundle(&id) {
                     self.modals.draft.editing_bundle = Some(Some(b.id.clone()));
                     self.modals.draft.bundle_name = b.name.clone();
+                    self.modals.draft.bundle_color = b.color_slot;
                     self.modals.draft.bundle_include_subs = b.include_sub_accounts;
                     self.modals.draft.bundle_members = b.members.clone();
+                    self.modals.draft.bundle_search = SmolStr::default();
+                    self.modals.draft.bundle_error = None;
+                    self.modals.open_bundle_modal(
+                        &mut ctx.ui,
+                        &book_snap.document,
+                        &ctx.host.language,
+                    );
                 }
-                drop(book);
-                self.open_or_sync_manage_modal(ctx, now_ms);
             }
-            ViewAction::CloseManageModal => {
-                self.modals.on_manage_dismissed();
+            ViewAction::CloseManageModal(seq) => {
+                self.modals.on_manage_dismissed(seq);
+                self.pending_role_check_wallet = None;
             }
             ViewAction::ManageModalTab(tab) => {
                 self.modals.draft.active_tab = tab.min(1);
                 self.dirty |= DirtyFlags::MODAL_SYNC;
             }
-            ViewAction::ManageBatchDraftChanged(val) => {
-                self.modals.draft.batch_input = val;
+            ViewAction::ManageAddDraftChanged(val) => {
+                self.modals.draft.add_input = val;
             }
-            ViewAction::ManageBatchImportSubmit => {
-                let raw = self.modals.draft.batch_input.replace(';', "\n");
-                let parsed = parse_batch_wallet_lines(&raw, now_ms);
+            ViewAction::ManageAddWalletSubmit => {
                 let tr = ctx.host.language.translate();
-                if parsed.drafts.is_empty() {
-                    self.modals.draft.notice = Some((
-                        AlertTone::Danger,
-                        tr.text("widget.hyperliquid_wallet.error.invalid_address"),
-                    ));
-                } else {
-                    let report = self.address_book.add_wallets_batch(parsed.drafts);
-                    let skipped = report.skipped_duplicates
-                        + report.skipped_limit
-                        + parsed.invalid_lines.len();
-                    let added_cnt = report.added.len();
-                    if added_cnt == 0 && report.skipped_limit > 0 {
+                match parse_single_evm_address(self.modals.draft.add_input.as_str()) {
+                    Err(_) => {
                         self.modals.draft.notice = Some((
-                            AlertTone::Warning,
-                            tr.format(
-                                "widget.hyperliquid_wallet.error.wallet_limit_reached",
-                                &[("limit", &MAX_WALLETS)],
-                            ),
+                            AlertTone::Danger,
+                            tr.text("widget.hyperliquid_wallet.manage.invalid_single_address"),
                         ));
-                    } else if added_cnt == 0 && report.skipped_duplicates > 0 {
-                        self.modals.draft.notice = Some((
-                            AlertTone::Warning,
-                            tr.text("widget.hyperliquid_wallet.error.duplicate_address"),
-                        ));
-                    } else {
-                        self.modals.draft.notice = Some((
-                            AlertTone::Success,
-                            tr.format(
-                                "widget.hyperliquid_wallet.manage.batch_import_result",
-                                &[("added", &added_cnt), ("skipped", &skipped)],
-                            ),
-                        ));
-                        self.modals.clear_batch_input(ctx.ui.window);
-                        for addr in report.added {
-                            if let Some(st) = self.engine.state(addr)
-                                && let Some(role) = st.role
-                            {
-                                self.apply_role_notice(role, tr);
+                    }
+                    Ok(addr) => {
+                        let mut draft = WalletDraft::new(addr);
+                        draft.created_at_ms = now_ms;
+                        match self.address_book.add_wallet(draft) {
+                            Ok(_) => {
+                                self.modals.draft.notice = None;
+                                self.modals.clear_add_input(ctx.ui.window);
+                                if let Some(st) = self.engine.state(addr)
+                                    && let Some(role) = st.role
+                                {
+                                    self.pending_role_check_wallet = None;
+                                    self.apply_role_notice(role, tr);
+                                } else {
+                                    self.pending_role_check_wallet = Some(addr);
+                                }
+                                let coord = Arc::clone(&self.coordinator);
+                                ctx.host.runtime.spawn(async move {
+                                    let _ = coord.fetch_user_role_once(addr).await;
+                                });
                             }
-                            let coord = Arc::clone(&self.coordinator);
-                            ctx.host.runtime.spawn(async move {
-                                let _ = coord.fetch_user_role_once(addr).await;
-                            });
+                            Err(AddressBookError::DuplicateAddress(_)) => {
+                                self.modals.draft.notice = Some((
+                                    AlertTone::Warning,
+                                    tr.text("widget.hyperliquid_wallet.error.duplicate_address"),
+                                ));
+                            }
+                            Err(AddressBookError::WalletLimitReached { max }) => {
+                                self.modals.draft.notice = Some((
+                                    AlertTone::Warning,
+                                    tr.format(
+                                        "widget.hyperliquid_wallet.error.wallet_limit_reached",
+                                        &[("limit", &max)],
+                                    ),
+                                ));
+                            }
+                            Err(err) => {
+                                self.modals.draft.notice =
+                                    Some((AlertTone::Danger, SmolStr::new(err.to_string())));
+                            }
                         }
                     }
                 }
                 self.dirty |= DirtyFlags::MODAL_SYNC;
             }
+            ViewAction::ToggleWalletAlerts(addr) => {
+                let current = self
+                    .address_book
+                    .load()
+                    .document
+                    .wallet(addr)
+                    .is_some_and(|w| w.alerts_enabled);
+                let _ = self.address_book.set_alerts_enabled(addr, !current);
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
             ViewAction::ManageEditDraftAlias(v) => self.modals.draft.edit_alias = v,
             ViewAction::ManageEditDraftTags(v) => self.modals.draft.edit_tags = v,
             ViewAction::ManageEditDraftNote(v) => self.modals.draft.edit_note = v,
-            ViewAction::ManageEditDraftColor(c) => self.modals.draft.edit_color = c,
-            ViewAction::ManageEditDraftAlerts(b) => self.modals.draft.edit_alerts = b,
+            ViewAction::ManageEditDraftColor(c) => {
+                self.modals.draft.edit_color = c % COLOR_SLOT_COUNT;
+                self.modals
+                    .sync_edit_wallet_color(ctx.ui.window, &ctx.ui.theme);
+            }
+            ViewAction::ManageEditToggleAlerts => {
+                self.modals.draft.edit_alerts = !self.modals.draft.edit_alerts;
+                self.modals
+                    .sync_edit_wallet_alerts(ctx.ui.window, &ctx.ui.theme);
+            }
             ViewAction::ManageEditSave => {
                 if let Some(addr) = self.modals.draft.editing_wallet.take() {
                     let edit = WalletEdit {
@@ -1329,40 +1365,60 @@ impl HyperliquidWalletWidget {
                     };
                     let _ = self.address_book.update_wallet(addr, edit);
                 }
+                self.modals.close_edit_wallet_modal(ctx.ui.window);
                 self.dirty |= DirtyFlags::MODAL_SYNC;
             }
             ViewAction::ManageEditCancel => {
-                self.modals.draft.editing_wallet = None;
-                self.dirty |= DirtyFlags::MODAL_SYNC;
+                self.modals.close_edit_wallet_modal(ctx.ui.window);
             }
-            ViewAction::ManageExplorerChanged(prov) => {
-                if self.config.explorer != prov {
-                    self.config.explorer = prov;
-                    ctx.mark_config_dirty();
-                    self.dirty |= DirtyFlags::MODAL_SYNC;
-                }
+            ViewAction::CloseEditWalletModal(seq) => {
+                self.modals.on_edit_wallet_dismissed(seq);
             }
             ViewAction::ManageListScrollDelta(d) => {
                 let total = self.address_book.load().document.wallets.len();
-                self.modals.scroll_manage_by(d, total);
+                let dpr = ctx.ui.window.scale().value();
+                self.modals.scroll_manage_by(d, total, dpr);
                 self.dirty |= DirtyFlags::MODAL_SYNC;
             }
             ViewAction::ManageListScrollTo(off) => {
                 let total = self.address_book.load().document.wallets.len();
-                self.modals.set_manage_scroll_px(off, total);
+                let dpr = ctx.ui.window.scale().value();
+                self.modals.set_manage_scroll_px(off, total, dpr);
                 self.dirty |= DirtyFlags::MODAL_SYNC;
             }
-            ViewAction::BundleDraftStartNew => {
+            ViewAction::ManageListViewportResized { height } => {
+                self.modals.set_manage_list_viewport_h(height);
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::OpenCreateBundleModal => {
+                let book_snap = self.address_book.snapshot();
                 self.modals.draft.editing_bundle = Some(None);
                 self.modals.draft.bundle_name = SmolStr::default();
+                self.modals.draft.bundle_color =
+                    (book_snap.document.bundles.len() as u8) % COLOR_SLOT_COUNT;
                 self.modals.draft.bundle_include_subs = false;
                 self.modals.draft.bundle_members.clear();
-                self.dirty |= DirtyFlags::MODAL_SYNC;
+                self.modals.draft.bundle_search = SmolStr::default();
+                self.modals.draft.bundle_error = None;
+                self.modals
+                    .open_bundle_modal(&mut ctx.ui, &book_snap.document, &ctx.host.language);
             }
             ViewAction::BundleDraftName(v) => self.modals.draft.bundle_name = v,
-            ViewAction::BundleDraftIncludeSubs(b) => {
-                self.modals.draft.bundle_include_subs = b;
-                self.dirty |= DirtyFlags::MODAL_SYNC;
+            ViewAction::BundleDraftColor(c) => {
+                self.modals.draft.bundle_color = c % COLOR_SLOT_COUNT;
+                self.modals.sync_bundle_color(ctx.ui.window, &ctx.ui.theme);
+            }
+            ViewAction::BundleDraftToggleIncludeSubs => {
+                self.modals.draft.bundle_include_subs = !self.modals.draft.bundle_include_subs;
+                self.modals
+                    .sync_bundle_include_subs(ctx.ui.window, &ctx.ui.theme);
+            }
+            ViewAction::BundleDraftSearchChanged(q) => {
+                if self.modals.draft.bundle_search != q {
+                    self.modals.draft.bundle_search = q;
+                    self.modals
+                        .sync_bundle_members_filter(ctx.ui.window, &ctx.ui.theme);
+                }
             }
             ViewAction::BundleDraftToggleMember(addr) => {
                 if let Some(pos) = self
@@ -1376,47 +1432,68 @@ impl HyperliquidWalletWidget {
                 } else {
                     self.modals.draft.bundle_members.push(addr);
                 }
-                self.dirty |= DirtyFlags::MODAL_SYNC;
+                self.modals.sync_bundle_member_toggle(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    addr,
+                    &ctx.host.language,
+                );
             }
             ViewAction::BundleDraftSave => {
                 if let Some(id_opt) = self.modals.draft.editing_bundle.clone() {
-                    let draft = BundleDraft {
-                        id: id_opt,
-                        name: self.modals.draft.bundle_name.clone(),
-                        color_slot: 0,
-                        pinned: false,
-                        members: self.modals.draft.bundle_members.clone(),
-                        include_sub_accounts: self.modals.draft.bundle_include_subs,
+                    let result = match id_opt {
+                        None => self.address_book.create_bundle(BundleDraft {
+                            name: self.modals.draft.bundle_name.clone(),
+                            color_slot: self.modals.draft.bundle_color,
+                            members: self.modals.draft.bundle_members.clone(),
+                            include_sub_accounts: self.modals.draft.bundle_include_subs,
+                        }),
+                        Some(id) => self.address_book.update_bundle(
+                            &id,
+                            BundleEdit {
+                                name: self.modals.draft.bundle_name.clone(),
+                                color_slot: self.modals.draft.bundle_color,
+                                members: self.modals.draft.bundle_members.clone(),
+                                include_sub_accounts: self.modals.draft.bundle_include_subs,
+                            },
+                        ),
                     };
-                    match self.address_book.upsert_bundle(draft) {
+                    match result {
                         Ok(_) => {
-                            self.modals.draft.editing_bundle = None;
-                            self.modals.draft.notice = None;
+                            self.modals.close_bundle_modal(ctx.ui.window);
+                            self.dirty |= DirtyFlags::MODAL_SYNC;
                         }
                         Err(AddressBookError::InvalidBundleName) => {
-                            self.modals.draft.notice = Some((
+                            self.modals.draft.bundle_error = Some((
                                 AlertTone::Danger,
                                 ctx.text("widget.hyperliquid_wallet.error.bundle_name_required"),
                             ));
+                            self.modals
+                                .sync_bundle_modal_error(ctx.ui.window, &ctx.ui.theme);
                         }
                         Err(AddressBookError::BundleLimitReached { max }) => {
                             let msg = ctx.host.language.translate().format(
                                 "widget.hyperliquid_wallet.error.bundle_limit_reached",
                                 &[("limit", &max)],
                             );
-                            self.modals.draft.notice = Some((AlertTone::Warning, msg));
+                            self.modals.draft.bundle_error = Some((AlertTone::Warning, msg));
+                            self.modals
+                                .sync_bundle_modal_error(ctx.ui.window, &ctx.ui.theme);
                         }
                         Err(err) => {
-                            self.modals.draft.notice =
+                            self.modals.draft.bundle_error =
                                 Some((AlertTone::Danger, SmolStr::new(err.to_string())));
+                            self.modals
+                                .sync_bundle_modal_error(ctx.ui.window, &ctx.ui.theme);
                         }
                     }
                 }
-                self.dirty |= DirtyFlags::MODAL_SYNC;
             }
             ViewAction::BundleDraftCancel => {
-                self.modals.draft.editing_bundle = None;
-                self.dirty |= DirtyFlags::MODAL_SYNC;
+                self.modals.close_bundle_modal(ctx.ui.window);
+            }
+            ViewAction::CloseBundleModal(seq) => {
+                self.modals.on_bundle_modal_dismissed(seq);
             }
             ViewAction::TogglePinWallet(addr) => {
                 let current = self
@@ -1469,8 +1546,13 @@ impl HyperliquidWalletWidget {
                 self.modals.close_swap_picker(ctx.ui.window);
                 self.coordinator.reconcile_slots();
             }
-            ViewAction::CloseSwapModal => {
-                self.modals.on_swap_dismissed();
+            ViewAction::CloseSwapModal(seq) => {
+                self.modals.on_swap_dismissed(seq);
+                self.dirty |= DirtyFlags::MODAL_SYNC;
+            }
+            ViewAction::CancelSwapModal => {
+                self.modals.close_swap_picker(ctx.ui.window);
+                self.dirty |= DirtyFlags::MODAL_SYNC;
             }
             ViewAction::RequestDeleteWallet(addr) => {
                 let label = self
@@ -1620,7 +1702,6 @@ impl HyperliquidWalletWidget {
         self.modals.open_manage_modal(
             &mut ctx.ui,
             &book.document,
-            self.config.explorer,
             &slots,
             &stream_fn,
             now_ms,
@@ -1645,7 +1726,6 @@ impl HyperliquidWalletWidget {
             .engine
             .state(address)
             .is_some_and(|s| !s.sub_accounts.is_empty());
-        let explorer_name = tr.text(self.config.explorer.label_key());
 
         let mut items = vec![
             MenuEntry::Item(
@@ -1699,10 +1779,7 @@ impl HyperliquidWalletWidget {
         items.push(MenuEntry::Item(
             MenuItem::new(
                 "explorer",
-                tr.format(
-                    "widget.hyperliquid_wallet.context.open_explorer",
-                    &[("explorer", &explorer_name)],
-                ),
+                tr.text("widget.hyperliquid_wallet.context.open_explorer"),
             )
             .icon(IconName::ExternalLink),
         ));
@@ -1814,7 +1891,6 @@ impl HyperliquidWalletWidget {
             return;
         };
         let tr = ctx.host.language.translate();
-        let explorer_name = tr.text(self.config.explorer.label_key());
         let mut items = Vec::new();
         if let (Some(_), Some(coin)) = (&row.listing, &row.coin) {
             items.push(MenuEntry::Item(
@@ -1870,10 +1946,7 @@ impl HyperliquidWalletWidget {
         items.push(MenuEntry::Item(
             MenuItem::new(
                 "open_addr",
-                tr.format(
-                    "widget.hyperliquid_wallet.context.open_explorer",
-                    &[("explorer", &explorer_name)],
-                ),
+                tr.text("widget.hyperliquid_wallet.context.open_explorer"),
             )
             .icon(IconName::ExternalLink),
         ));
@@ -1888,10 +1961,7 @@ impl HyperliquidWalletWidget {
             items.push(MenuEntry::Item(
                 MenuItem::new(
                     "open_tx",
-                    tr.format(
-                        "widget.hyperliquid_wallet.context.open_tx_explorer",
-                        &[("explorer", &explorer_name)],
-                    ),
+                    tr.text("widget.hyperliquid_wallet.context.open_tx_explorer"),
                 )
                 .icon(IconName::ExternalLink),
             ));
@@ -2471,7 +2541,6 @@ impl HyperliquidWalletWidget {
             self.modals.sync_manage_modal(
                 &mut ctx.ui,
                 book,
-                self.config.explorer,
                 &slot_snap,
                 &stream_fn,
                 now_ms,
@@ -2680,6 +2749,7 @@ impl Widget for HyperliquidWalletWidget {
             last_wallet_core_revs: AHashMap::new(),
             last_wallet_hist_revs: AHashMap::new(),
             pending_hist_sync: false,
+            pending_role_check_wallet: None,
             last_venue_gen,
             last_tz,
             last_seen_activity_seq: 0,
@@ -2803,7 +2873,8 @@ impl Widget for HyperliquidWalletWidget {
             .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
         self.analytics
             .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
-        self.modals.on_theme_or_locale(ctx.ui.window, &ctx.ui.theme);
+        self.modals
+            .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
         self.dirty |= DirtyFlags::SHELL_CHROME
             | DirtyFlags::SIDEBAR_LIST
             | DirtyFlags::TOOLBAR_STATE

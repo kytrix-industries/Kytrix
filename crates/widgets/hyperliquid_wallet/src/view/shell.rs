@@ -61,7 +61,7 @@ use crate::{
     },
     view::{
         actions::{ActionSink, ViewAction, push_action},
-        badge_sync::StreamBadgeSlot,
+        badge_sync::StreamBadge,
         text_sync::{
             FixedBoxText, compute_visible_pool_count, configure_interactive, effective_row_height,
             is_activate, mount_box_plain, mount_icon_px, set_pointer_transparent,
@@ -70,7 +70,7 @@ use crate::{
     viewport::{SIDEBAR_WIDTH_PX, ToolbarTier, ViewportLayout, WidthTier},
 };
 
-const SIDEBAR_ROW_H_PX: f32 = 32.0;
+pub const SIDEBAR_ROW_H_PX: f32 = 42.0;
 const SIDEBAR_SECTION_H_PX: f32 = 22.0;
 const SIDEBAR_OVERSCAN: usize = 2;
 const SIDEBAR_MAX_POOL: usize = 32;
@@ -91,6 +91,7 @@ enum SidebarEntryKind {
     Bundle {
         id: BundleId,
         name: SmolStr,
+        sub_meta: SmolStr,
         color_slot: u8,
         pinned: bool,
         nav_usd: f64,
@@ -99,6 +100,7 @@ enum SidebarEntryKind {
     Wallet {
         address: EvmAddress,
         label: SmolStr,
+        sub_meta: SmolStr,
         color_slot: u8,
         pinned: bool,
         nav_usd: f64,
@@ -111,6 +113,7 @@ enum SidebarEntryKind {
         master: EvmAddress,
         sub: EvmAddress,
         label: SmolStr,
+        sub_meta: SmolStr,
         nav_usd: f64,
         selected: bool,
     },
@@ -130,24 +133,25 @@ enum SidebarClickTarget {
 
 struct SidebarRowSlot {
     root: NodeId,
+    color_stripe: NodeId,
     chevron_btn: NodeId,
     chevron_icon: NodeId,
-    color_dot: NodeId,
     pin_icon: NodeId,
     label: FixedBoxText,
+    sub_meta: FixedBoxText,
     nav: FixedBoxText,
     badge_wrap: NodeId,
-    stream_badge: StreamBadgeSlot,
+    stream_badge: StreamBadge,
     bound_target: Rc<RefCell<Option<SidebarClickTarget>>>,
     bound_chevron_wallet: Rc<Cell<Option<EvmAddress>>>,
     visible: bool,
     last_y: f32,
-    last_selected: bool,
-    last_pinned: bool,
-    last_has_subs: bool,
+    last_selected: Option<bool>,
+    last_has_chevron: bool,
     last_subs_expanded: bool,
+    last_has_pin: bool,
+    last_has_badge: bool,
     last_is_sub: bool,
-    last_badge_shown: bool,
     last_color: Option<Color>,
     last_tip: SmolStr,
     last_item_idx: Option<usize>,
@@ -290,7 +294,7 @@ pub struct ShellDom {
     kpi_carry_label: FixedBoxText,
     kpi_carry_val: FixedBoxText,
     kpi_stream_wrap: NodeId,
-    kpi_stream_badge: StreamBadgeSlot,
+    kpi_stream_badge: StreamBadge,
     kpi_upgrade_ws_slot: NodeId,
     kpi_upgrade_ws_btn: ButtonHandle,
     kpi_mode_slot: NodeId,
@@ -1383,7 +1387,7 @@ impl ShellDom {
                 .align_center()
                 .flex_shrink(0.0),
         );
-        let kpi_stream_badge = StreamBadgeSlot::mount(ctx, kpi_stream_wrap);
+        let kpi_stream_badge = StreamBadge::mount(ctx, kpi_stream_wrap);
 
         let bound_kpi_wallet: Rc<Cell<Option<EvmAddress>>> = Rc::new(Cell::new(None));
         let kpi_upgrade_ws_slot = mount_box_plain(
@@ -1863,7 +1867,7 @@ impl ShellDom {
         self.kpi_strip
     }
 
-    pub const fn kpi_stream_badge(&self) -> &StreamBadgeSlot {
+    pub const fn kpi_stream_badge(&self) -> &StreamBadge {
         &self.kpi_stream_badge
     }
 
@@ -2443,6 +2447,7 @@ impl ShellDom {
         self.sidebar_wallets_hdr_y = None;
         let mut cursor_y = 0.0f32;
 
+        let tr = input.lang.translate();
         let bundles = input.book.sorted_bundles_for_sidebar();
         let matching_bundles: Vec<_> = bundles
             .into_iter()
@@ -2460,11 +2465,24 @@ impl ShellDom {
                     &input.config.scope,
                     ActiveScope::Bundle { bundle_id } if bundle_id == &b.id
                 );
+                let cnt = b.members.len();
+                let sub_meta = if cnt == 1 {
+                    tr.format(
+                        "widget.hyperliquid_wallet.sidebar.wallets_count_one",
+                        &[("count", &cnt)],
+                    )
+                } else {
+                    tr.format(
+                        "widget.hyperliquid_wallet.sidebar.wallets_count",
+                        &[("count", &cnt)],
+                    )
+                };
                 self.sidebar_items.push(SidebarRowItem {
                     y: cursor_y,
                     kind: SidebarEntryKind::Bundle {
                         id: b.id.clone(),
                         name: b.name.clone(),
+                        sub_meta,
                         color_slot: b.color_slot,
                         pinned: b.pinned,
                         nav_usd,
@@ -2515,12 +2533,33 @@ impl ShellDom {
                     &input.config.scope,
                     ActiveScope::Wallet { address, sub_account: None, .. } if *address == w.address
                 );
+                let sub_meta = if !w.alias.trim().is_empty() {
+                    format_short_address(w.address)
+                } else if let Some(first_tag) = w.tags.first() {
+                    first_tag.clone()
+                } else if has_subs {
+                    let sub_cnt = subs.len();
+                    if sub_cnt == 1 {
+                        tr.format(
+                            "widget.hyperliquid_wallet.sidebar.subaccounts_count_one",
+                            &[("count", &sub_cnt)],
+                        )
+                    } else {
+                        tr.format(
+                            "widget.hyperliquid_wallet.sidebar.subaccounts_count",
+                            &[("count", &sub_cnt)],
+                        )
+                    }
+                } else {
+                    SmolStr::default()
+                };
                 let stream = (input.stream_lookup)(w.address);
                 self.sidebar_items.push(SidebarRowItem {
                     y: cursor_y,
                     kind: SidebarEntryKind::Wallet {
                         address: w.address,
                         label: w.display_name(),
+                        sub_meta,
                         color_slot: w.color_slot,
                         pinned: w.pinned,
                         nav_usd,
@@ -2534,8 +2573,9 @@ impl ShellDom {
 
                 if subs_expanded {
                     for sub in subs {
+                        let short_sub = format_short_address(sub.sub_account_user);
                         let sub_label = if sub.name.trim().is_empty() {
-                            format_short_address(sub.sub_account_user)
+                            short_sub.clone()
                         } else {
                             sub.name.clone()
                         };
@@ -2555,6 +2595,7 @@ impl ShellDom {
                                 master: w.address,
                                 sub: sub.sub_account_user,
                                 label: sub_label,
+                                sub_meta: short_sub,
                                 nav_usd: sub_nav,
                                 selected: sub_sel,
                             },
@@ -2723,8 +2764,9 @@ impl ShellDom {
                 target,
                 chevron_wallet,
                 label_txt,
+                sub_meta_txt,
                 nav_txt,
-                dot_color,
+                stripe_color,
                 pinned,
                 has_subs,
                 subs_expanded,
@@ -2735,6 +2777,7 @@ impl ShellDom {
                 SidebarEntryKind::Bundle {
                     id,
                     name,
+                    sub_meta,
                     color_slot,
                     pinned,
                     nav_usd,
@@ -2743,8 +2786,9 @@ impl ShellDom {
                     SidebarClickTarget::Bundle(id.clone()),
                     None,
                     name.clone(),
+                    sub_meta.clone(),
                     mask.compact_usd(*nav_usd),
-                    p.follow_groups[(*color_slot as usize) % p.follow_groups.len()].dot,
+                    Some(p.follow_groups[(*color_slot as usize) % p.follow_groups.len()].dot),
                     *pinned,
                     false,
                     false,
@@ -2755,6 +2799,7 @@ impl ShellDom {
                 SidebarEntryKind::Wallet {
                     address,
                     label,
+                    sub_meta,
                     color_slot,
                     pinned,
                     nav_usd,
@@ -2766,8 +2811,9 @@ impl ShellDom {
                     SidebarClickTarget::Wallet(*address),
                     has_subs.then_some(*address),
                     label.clone(),
+                    sub_meta.clone(),
                     mask.compact_usd(*nav_usd),
-                    p.follow_groups[(*color_slot as usize) % p.follow_groups.len()].dot,
+                    Some(p.follow_groups[(*color_slot as usize) % p.follow_groups.len()].dot),
                     *pinned,
                     *has_subs,
                     *subs_expanded,
@@ -2779,6 +2825,7 @@ impl ShellDom {
                     master,
                     sub,
                     label,
+                    sub_meta,
                     nav_usd,
                     selected,
                 } => (
@@ -2788,8 +2835,9 @@ impl ShellDom {
                     },
                     None,
                     format_smolstr!("↳ {label}"),
+                    sub_meta.clone(),
                     mask.compact_usd(*nav_usd),
-                    p.text_dim,
+                    None,
                     false,
                     false,
                     false,
@@ -2802,8 +2850,8 @@ impl ShellDom {
             *slot.bound_target.borrow_mut() = Some(target);
             slot.bound_chevron_wallet.set(chevron_wallet);
 
-            if slot.last_selected != selected {
-                slot.last_selected = selected;
+            if slot.last_selected != Some(selected) {
+                slot.last_selected = Some(selected);
                 window.set_a11y_selected(slot.root, Some(selected));
                 let bg = if selected {
                     p.accent_soft
@@ -2850,33 +2898,42 @@ impl ShellDom {
                 }
             }
 
-            if slot.last_color != Some(dot_color) {
-                slot.last_color = Some(dot_color);
+            if slot.last_is_sub != is_sub {
+                slot.last_is_sub = is_sub;
+                let _ = window.set_layout_style(slot.root, sidebar_row_root_layout(is_sub));
+                let _ = window.set_layout_style(
+                    slot.color_stripe,
+                    if is_sub {
+                        LayoutStyle::default().display_none()
+                    } else {
+                        sidebar_color_stripe_layout()
+                    },
+                );
+            }
+            if let Some(col) = stripe_color
+                && slot.last_color != Some(col)
+            {
+                slot.last_color = Some(col);
                 let _ = window.set_visual_style(
-                    slot.color_dot,
+                    slot.color_stripe,
                     VisualStyle::default()
-                        .with_background(dot_color)
+                        .with_background(col)
                         .with_radius(theme.radius.pill),
                 );
             }
-            if slot.last_pinned != pinned {
-                slot.last_pinned = pinned;
-                window.set_motion_scalar(
-                    slot.pin_icon,
-                    PropertyKind::Opacity,
-                    if pinned { 1.0 } else { 0.0 },
-                );
-            }
-            if slot.last_has_subs != has_subs || slot.last_subs_expanded != subs_expanded {
-                slot.last_has_subs = has_subs;
-                slot.last_subs_expanded = subs_expanded;
-                window.set_motion_scalar(
+            if slot.last_has_chevron != has_subs {
+                slot.last_has_chevron = has_subs;
+                let _ = window.set_layout_style(
                     slot.chevron_btn,
-                    PropertyKind::Opacity,
-                    if has_subs { 1.0 } else { 0.0 },
+                    if has_subs {
+                        sidebar_chevron_layout()
+                    } else {
+                        LayoutStyle::default().display_none()
+                    },
                 );
                 window.set_pointer_transparent(slot.chevron_btn, !has_subs);
                 if has_subs {
+                    slot.last_subs_expanded = subs_expanded;
                     let ic = if subs_expanded {
                         IconName::ChevronDown
                     } else {
@@ -2887,14 +2944,47 @@ impl ShellDom {
                         .color(p.text_muted)
                         .update_node(window, slot.chevron_icon, p.text_muted);
                 }
+            } else if has_subs && slot.last_subs_expanded != subs_expanded {
+                slot.last_subs_expanded = subs_expanded;
+                let ic = if subs_expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                Icon::new(ic)
+                    .icon_size(IconSize::Xs)
+                    .color(p.text_muted)
+                    .update_node(window, slot.chevron_icon, p.text_muted);
             }
-            if slot.last_is_sub != is_sub {
-                slot.last_is_sub = is_sub;
-                window.set_motion_scalar(
-                    slot.label.node(),
-                    PropertyKind::TranslateX,
-                    if is_sub { 8.0 } else { 0.0 },
+            if slot.last_has_pin != pinned {
+                slot.last_has_pin = pinned;
+                let _ = window.set_layout_style(
+                    slot.pin_icon,
+                    if pinned {
+                        LayoutStyle::default()
+                            .size(px(10.0), px(10.0))
+                            .flex_shrink(0.0)
+                    } else {
+                        LayoutStyle::default().display_none()
+                    },
                 );
+            }
+
+            let has_badge = stream_opt.is_some();
+            if slot.last_has_badge != has_badge {
+                slot.last_has_badge = has_badge;
+                let _ = window.set_layout_style(
+                    slot.badge_wrap,
+                    if has_badge {
+                        LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                    } else {
+                        LayoutStyle::default().display_none()
+                    },
+                );
+                window.set_pointer_transparent(slot.badge_wrap, !has_badge);
+            }
+            if let Some(st) = stream_opt {
+                slot.stream_badge.sync(window, theme, st, input.now_ms, tr);
             }
 
             let lbl_col = if selected {
@@ -2908,6 +2998,9 @@ impl ShellDom {
             slot.label.sync_styled(window, label_txt.clone(), lbl_ts);
             window.set_a11y_label(slot.root, label_txt);
 
+            let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
+            slot.sub_meta.sync_styled(window, sub_meta_txt, meta_ts);
+
             let nav_ts = single_line_ts(
                 theme,
                 TextRole::NumericCompact,
@@ -2915,24 +3008,6 @@ impl ShellDom {
                 TextAlign::End,
             );
             slot.nav.sync_styled(window, nav_txt, nav_ts);
-
-            match stream_opt {
-                Some(st) => {
-                    if !slot.last_badge_shown {
-                        slot.last_badge_shown = true;
-                        window.set_motion_scalar(slot.badge_wrap, PropertyKind::Opacity, 1.0);
-                        window.set_pointer_transparent(slot.badge_wrap, false);
-                    }
-                    slot.stream_badge.sync(window, theme, st, input.now_ms, tr);
-                }
-                None => {
-                    if slot.last_badge_shown {
-                        slot.last_badge_shown = false;
-                        window.set_motion_scalar(slot.badge_wrap, PropertyKind::Opacity, 0.0);
-                        window.set_pointer_transparent(slot.badge_wrap, true);
-                    }
-                }
-            }
         }
 
         let used = input.slot_snapshot.active_ws_count;
@@ -3648,8 +3723,23 @@ impl ShellDom {
         for slot in &mut self.sidebar_slots {
             slot.stream_badge.sync_theme(ctx.window, theme);
             slot.label.invalidate_style();
+            slot.sub_meta.invalidate_style();
             slot.nav.invalidate_style();
-            slot.last_selected = !slot.last_selected;
+            slot.last_color = None;
+            slot.last_selected = None;
+            Icon::new(IconName::PinFill)
+                .size(px(10.0))
+                .color(p.accent)
+                .update_node(ctx.window, slot.pin_icon, p.accent);
+            let ch_icon = if slot.last_subs_expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            Icon::new(ch_icon)
+                .icon_size(IconSize::Xs)
+                .color(p.text_muted)
+                .update_node(ctx.window, slot.chevron_icon, p.text_muted);
         }
         self.sidebar_quota_text.invalidate_style();
         self.sidebar_bundles_hdr_text.invalidate_style();
@@ -3938,6 +4028,35 @@ fn position_sidebar_header(
     window.set_motion_scalar(node, PropertyKind::Opacity, 0.0);
 }
 
+fn sidebar_row_root_layout(is_sub: bool) -> LayoutStyle {
+    let left_pad = if is_sub { px(18.0) } else { px(8.0) };
+    LayoutStyle::default()
+        .absolute()
+        .inset_xy(px(0.0), px(0.0))
+        .column()
+        .width_percent(1.0)
+        .height(px(SIDEBAR_ROW_H_PX))
+        .justify_between()
+        .padding(LogicalEdges::new(left_pad, px(4.0), px(6.0), px(4.0)))
+        .overflow_hidden()
+}
+
+fn sidebar_color_stripe_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .absolute()
+        .inset_xy(px(0.0), px(9.0))
+        .size(px(2.0), px(24.0))
+}
+
+fn sidebar_chevron_layout() -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .size(px(14.0), px(14.0))
+        .align_center()
+        .justify_center()
+        .flex_shrink(0.0)
+}
+
 fn mount_sidebar_slot(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
@@ -3950,16 +4069,7 @@ fn mount_sidebar_slot(
 
     let root = ctx.mount_box(
         parent,
-        LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .row()
-            .width_percent(1.0)
-            .height(px(SIDEBAR_ROW_H_PX))
-            .align_center()
-            .padding(LogicalEdges::xy(sp.xs, px(0.0)))
-            .gap(sp.xs, px(0.0))
-            .overflow_hidden(),
+        sidebar_row_root_layout(false),
         VisualStyle::default().with_radius(theme.radius.base),
     );
     configure_interactive(
@@ -3981,20 +4091,36 @@ fn mount_sidebar_slot(
     let bound_target: Rc<RefCell<Option<SidebarClickTarget>>> = Rc::new(RefCell::new(None));
     let bound_chevron_wallet: Rc<Cell<Option<EvmAddress>>> = Rc::new(Cell::new(None));
 
-    let chevron_btn = ctx.mount_box(
+    let color_stripe = ctx.mount_box(
+        root,
+        sidebar_color_stripe_layout(),
+        VisualStyle::default()
+            .with_background(p.follow_groups[0].dot)
+            .with_radius(theme.radius.pill),
+    );
+    set_pointer_transparent(ctx, color_stripe);
+    ctx.set_a11y_hidden(color_stripe, true);
+
+    let line1 = mount_box_plain(
+        ctx,
         root,
         LayoutStyle::default()
             .row()
-            .size(px(14.0), px(14.0))
+            .width_percent(1.0)
+            .height(px(20.0))
             .align_center()
-            .justify_center()
-            .flex_shrink(0.0),
+            .gap(sp.xs, px(0.0))
+            .overflow_hidden(),
+    );
+    set_pointer_transparent(ctx, line1);
+
+    let chevron_btn = ctx.mount_box(
+        line1,
+        LayoutStyle::default().display_none(),
         VisualStyle::default().with_radius(theme.radius.base),
     );
     ctx.set_cursor(chevron_btn, Cursor::Pointer);
     set_pointer_transparent(ctx, chevron_btn);
-    ctx.window
-        .set_motion_scalar(chevron_btn, PropertyKind::Opacity, 0.0);
     let chevron_icon = mount_icon_px(
         ctx,
         chevron_btn,
@@ -4019,22 +4145,6 @@ fn mount_sidebar_slot(
             }
         });
 
-    let color_dot = ctx.mount_box(
-        root,
-        LayoutStyle::default()
-            .size(px(6.0), px(6.0))
-            .flex_shrink(0.0),
-        VisualStyle::default()
-            .with_background(p.follow_groups[0].dot)
-            .with_radius(theme.radius.pill),
-    );
-    set_pointer_transparent(ctx, color_dot);
-
-    let pin_icon = mount_icon_px(ctx, root, IconName::PinFill, px(10.0).0, p.accent);
-    set_pointer_transparent(ctx, pin_icon);
-    ctx.window
-        .set_motion_scalar(pin_icon, PropertyKind::Opacity, 0.0);
-
     let lbl_ts = single_line_ts(
         theme,
         TextRole::CompactLabel,
@@ -4042,7 +4152,7 @@ fn mount_sidebar_slot(
         TextAlign::Start,
     );
     let lbl_node = ctx.mount_text_styled(
-        root,
+        line1,
         SmolStr::new_static(""),
         lbl_ts.clone(),
         LayoutStyle::default()
@@ -4052,6 +4162,42 @@ fn mount_sidebar_slot(
     );
     set_pointer_transparent(ctx, lbl_node);
 
+    let pin_icon = mount_icon_px(ctx, line1, IconName::PinFill, px(10.0).0, p.accent);
+    ctx.set_layout_style(pin_icon, LayoutStyle::default().display_none());
+    set_pointer_transparent(ctx, pin_icon);
+
+    let badge_wrap = mount_box_plain(
+        ctx,
+        line1,
+        LayoutStyle::default().row().align_center().flex_shrink(0.0),
+    );
+    let stream_badge = StreamBadge::mount(ctx, badge_wrap);
+
+    let line2 = mount_box_plain(
+        ctx,
+        root,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .align_center()
+            .justify_between()
+            .gap(sp.xs, px(0.0))
+            .overflow_hidden(),
+    );
+    set_pointer_transparent(ctx, line2);
+
+    let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
+    let sub_meta_node = ctx.mount_text_styled(
+        line2,
+        SmolStr::new_static(""),
+        meta_ts.clone(),
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .flex_shrink(1.0)
+            .min_width(px(0.0)),
+    );
+    set_pointer_transparent(ctx, sub_meta_node);
+
     let nav_ts = single_line_ts(
         theme,
         TextRole::NumericCompact,
@@ -4059,19 +4205,12 @@ fn mount_sidebar_slot(
         TextAlign::End,
     );
     let nav_node = ctx.mount_text_styled(
-        root,
+        line2,
         SmolStr::new_static(""),
         nav_ts.clone(),
-        LayoutStyle::default().width(px(52.0)).flex_shrink(0.0),
+        LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
     );
     set_pointer_transparent(ctx, nav_node);
-
-    let badge_wrap = mount_box_plain(
-        ctx,
-        root,
-        LayoutStyle::default().row().align_center().flex_shrink(0.0),
-    );
-    let stream_badge = StreamBadgeSlot::mount(ctx, badge_wrap);
 
     let bt_ev = Rc::clone(&bound_target);
     let a_row = Rc::clone(actions);
@@ -4139,11 +4278,12 @@ fn mount_sidebar_slot(
 
     SidebarRowSlot {
         root,
+        color_stripe,
         chevron_btn,
         chevron_icon,
-        color_dot,
         pin_icon,
         label: FixedBoxText::new(lbl_node, SmolStr::new_static(""), &lbl_ts),
+        sub_meta: FixedBoxText::new(sub_meta_node, SmolStr::new_static(""), &meta_ts),
         nav: FixedBoxText::new(nav_node, SmolStr::new_static(""), &nav_ts),
         badge_wrap,
         stream_badge,
@@ -4151,12 +4291,12 @@ fn mount_sidebar_slot(
         bound_chevron_wallet,
         visible: false,
         last_y: -10_000.0,
-        last_selected: false,
-        last_pinned: false,
-        last_has_subs: false,
+        last_selected: None,
+        last_has_chevron: false,
         last_subs_expanded: false,
+        last_has_pin: false,
+        last_has_badge: true,
         last_is_sub: false,
-        last_badge_shown: true,
         last_color: None,
         last_tip: SmolStr::default(),
         last_item_idx: None,
