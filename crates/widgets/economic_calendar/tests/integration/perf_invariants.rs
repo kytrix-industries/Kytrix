@@ -284,7 +284,7 @@ fn cal_scroll_4k_zero_node_churn() {
     let (mut h, _, _, _) = build_4k_harness((1000.0, 700.0));
     EconomicCalendarWidget::reset_render_counters();
     let base_nodes = h.dom_nodes().len();
-    let base_slots = widget_ref(&h).view().row_slot_count();
+    let base_slots = widget_ref(&h).view().allocated_slot_count();
     assert!(base_slots > 0 && base_slots <= 64);
 
     let mut max_delta = 0usize;
@@ -294,7 +294,7 @@ fn cal_scroll_4k_zero_node_churn() {
         let dy = if step < 10 { 280.0 } else { -280.0 };
         h.wheel_px(sx, sy, 0.0, dy, Modifiers::empty());
         max_delta = max_delta.max(h.dom_nodes().len().abs_diff(base_nodes));
-        assert_eq!(widget_ref(&h).view().row_slot_count(), base_slots);
+        assert_eq!(widget_ref(&h).view().allocated_slot_count(), base_slots);
     }
     assert_eq!(max_delta, 0);
     assert_eq!(
@@ -333,14 +333,15 @@ fn cal_sticky_header_pushup_zero_layout() {
     h.pump_until_idle(80);
 
     let base_nodes = h.dom_nodes().len();
-    let (sticky_root, _) = widget_ref(&h).view().sticky_header_nodes();
-    let rows_clip_host = widget_ref(&h).view().rows_clip_host_node();
-    let rows_layer = widget_ref(&h).view().rows_layer_node();
-    let initial_sticky_ty = h.window().node_motion(sticky_root).translate.y;
-    let initial_clip_ty = h.window().node_motion(rows_clip_host).translate.y;
-    let initial_rows_ty = h.window().node_motion(rows_layer).translate.y;
-
+    let (sticky_root, _) = widget_ref(&h)
+        .view()
+        .sticky_header_nodes(h.window())
+        .expect("sticky header");
     let ev_slot = first_visible_event_slot(&h);
+    let ev_root = widget_ref(&h).view().row_slot_root(ev_slot).expect("slot");
+    let initial_sticky_ty = h.window().node_motion(sticky_root).translate.y;
+    let initial_row_ty = h.visual_rect_of(ev_root).origin.y.value();
+
     let (sx, sy) = slot_visual_center(&h, ev_slot);
     let (_, vp_h, _) = widget_ref(&h).view().measure_list_viewport(h.window());
     let cur_scroll = widget_ref(&h).scroll_y();
@@ -364,8 +365,6 @@ fn cal_sticky_header_pushup_zero_layout() {
     } else {
         1.0
     };
-    let target_y = (cur_scroll + delta).max(0.0);
-    let _ = target_y;
     h.headless.inject_input(
         h.win,
         InputKind::Scroll {
@@ -386,16 +385,10 @@ fn cal_sticky_header_pushup_zero_layout() {
         .expect("sticky state");
     assert!(push_state.push_up_offset_y < 0.0);
     let next_sticky_ty = h.window().node_motion(sticky_root).translate.y;
-    let next_clip_ty = h.window().node_motion(rows_clip_host).translate.y;
-    let next_rows_ty = h.window().node_motion(rows_layer).translate.y;
+    let next_row_ty = h.visual_rect_of(ev_root).origin.y.value();
     assert_ne!(initial_sticky_ty, next_sticky_ty);
-    assert_ne!(initial_clip_ty, next_clip_ty);
-    assert!((next_rows_ty - initial_rows_ty).abs() <= 0.2);
-    assert!(
-        ((next_clip_ty + next_rows_ty) - (initial_clip_ty + initial_rows_ty) + delta).abs() <= 0.2
-    );
+    assert!(((next_row_ty - initial_row_ty) + delta).abs() <= 0.2);
     assert!((next_sticky_ty - push_state.push_up_offset_y).abs() <= 0.1);
-    assert!((next_clip_ty - (28.0 + push_state.push_up_offset_y).max(0.0)).abs() <= 0.1);
 }
 
 #[test]
@@ -520,11 +513,17 @@ fn cal_flash_transfer_across_scroll() {
         .view()
         .row_slot_flash_node(new_slot)
         .expect("new flash node");
+    assert_eq!(new_flash_node, old_flash_node);
     assert!(h.window().has_active_animations_for(new_flash_node));
-    assert!(!h.window().has_active_animations_for(old_flash_node));
+    let other_flash_node = widget_ref(&h)
+        .view()
+        .row_slot_flash_node(old_slot)
+        .expect("other flash node");
+    assert_ne!(other_flash_node, new_flash_node);
+    assert!(!h.window().has_active_animations_for(other_flash_node));
     assert_eq!(
         h.window()
-            .node_motion(old_flash_node)
+            .node_motion(other_flash_node)
             .opacity
             .unwrap_or(0.0),
         0.0
@@ -1445,7 +1444,7 @@ fn cal_modal_chart_crosshair_scrub_zero_layout_zero_dom_growth() {
         .dom_nodes()
         .into_iter()
         .find(|n| {
-            n.visible && n.kind == "Chart" && {
+            n.visible && n.kind == "Canvas" && {
                 let mut cur = Some(n.id);
                 let mut inside = false;
                 while let Some(c) = cur {
@@ -1943,7 +1942,7 @@ fn econ_cal_modal_chart_same_point_cursor_follow_motion_only() {
         .dom_nodes()
         .into_iter()
         .find(|n| {
-            n.visible && n.kind == "Chart" && {
+            n.visible && n.kind == "Canvas" && {
                 let mut cur = Some(n.id);
                 let mut inside = false;
                 while let Some(c) = cur {

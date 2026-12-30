@@ -142,6 +142,7 @@ impl ComputedQuote {
 #[derive(Clone, Debug, PartialEq)]
 pub struct IntradayBuffer {
     pub points: Vec<MarketIndexIntradayPoint>,
+    pub prices: Vec<f64>,
     pub prev_close_price: f64,
     pub is_previous_session: bool,
     pub min_price: f64,
@@ -153,6 +154,7 @@ impl Default for IntradayBuffer {
     fn default() -> Self {
         Self {
             points: Vec::new(),
+            prices: Vec::new(),
             prev_close_price: 0.0,
             is_previous_session: false,
             min_price: f64::INFINITY,
@@ -177,6 +179,7 @@ impl IntradayBuffer {
 
     pub fn apply_series(&mut self, series: &MarketIndexIntradaySeries) {
         self.points.clear();
+        self.prices.clear();
         self.min_price = f64::INFINITY;
         self.max_price = f64::NEG_INFINITY;
         self.prev_close_price = series.prev_close_price.get();
@@ -185,14 +188,17 @@ impl IntradayBuffer {
         let count = series.points.len();
         if count <= MAX_INDEX_INTRADAY_POINTS {
             self.points.reserve(count);
+            self.prices.reserve(count);
             for pt in &series.points {
                 let price = pt.price.get();
                 self.min_price = self.min_price.min(price);
                 self.max_price = self.max_price.max(price);
                 self.points.push(*pt);
+                self.prices.push(price);
             }
         } else {
             self.points.reserve(MAX_INDEX_INTRADAY_POINTS);
+            self.prices.reserve(MAX_INDEX_INTRADAY_POINTS);
             let step = (count - 1) as f64 / (MAX_INDEX_INTRADAY_POINTS - 1) as f64;
             for i in 0..MAX_INDEX_INTRADAY_POINTS {
                 let idx = ((i as f64 * step).round() as usize).min(count - 1);
@@ -201,6 +207,7 @@ impl IntradayBuffer {
                 self.min_price = self.min_price.min(price);
                 self.max_price = self.max_price.max(price);
                 self.points.push(pt);
+                self.prices.push(price);
             }
         }
         self.version = self.version.wrapping_add(1).max(1);
@@ -218,6 +225,7 @@ impl IntradayBuffer {
                 self.prev_close_price = quote.prev_close_price;
             } else if (quote.prev_close_price - self.prev_close_price).abs() > 1e-9 {
                 self.points.clear();
+                self.prices.clear();
                 self.min_price = f64::INFINITY;
                 self.max_price = f64::NEG_INFINITY;
                 self.prev_close_price = quote.prev_close_price;
@@ -242,6 +250,9 @@ impl IntradayBuffer {
                     return;
                 }
                 *last = pt;
+                if let Some(lp) = self.prices.last_mut() {
+                    *lp = last_price.get();
+                }
                 self.is_previous_session = false;
                 self.recompute_extrema_if_needed();
                 self.version = self.version.wrapping_add(1).max(1);
@@ -252,11 +263,14 @@ impl IntradayBuffer {
         if self.points.len() >= MAX_INDEX_INTRADAY_POINTS {
             let remove_count = self.points.len() + 1 - MAX_INDEX_INTRADAY_POINTS;
             self.points.drain(..remove_count);
+            self.prices.drain(..remove_count);
             self.points.push(pt);
+            self.prices.push(pt.price.get());
             self.recompute_extrema_if_needed();
         } else {
             let price = pt.price.get();
             self.points.push(pt);
+            self.prices.push(price);
             self.min_price = self.min_price.min(price);
             self.max_price = self.max_price.max(price);
         }

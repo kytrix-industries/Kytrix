@@ -16,14 +16,15 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
-    chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
+    canvas::{BarInstance, CanvasCapability, CanvasContent, CanvasLayer, PolylineLayer},
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         feedback::{Badge, BadgeHandle, BadgeTone},
-        navigation::ScrollArea,
+        icon::IconName,
+        scroll_area::ScrollArea,
     },
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
     runtime::types::Dispatcher,
@@ -359,6 +360,7 @@ impl Widget for PerfInstrumentWidget {
 struct RichChartPaneWidget {
     strip: PaneTabStrip,
     chart_node: NodeId,
+    canvas_cap: CanvasCapability,
     price_node: NodeId,
     stat_badges: [BadgeHandle; 2],
     candles: Vec<BarInstance>,
@@ -366,14 +368,16 @@ struct RichChartPaneWidget {
 }
 
 impl RichChartPaneWidget {
-    fn build_chart(&self, ctx: &UiContext<'_>) -> ChartContent {
-        let mut content = ChartContent::default();
-        content.layers.push(ChartLayer::Bars(self.candles.clone()));
-        content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-            self.ma_pts.clone(),
-            px(1.5),
-            ctx.theme.series_color(1),
-        )));
+    fn build_chart(&self, ctx: &UiContext<'_>) -> CanvasContent {
+        let mut content = CanvasContent::default();
+        content.layers.push(CanvasLayer::Bars(self.candles.clone()));
+        content
+            .layers
+            .push(CanvasLayer::Polyline(PolylineLayer::new(
+                self.ma_pts.clone(),
+                px(1.5),
+                ctx.theme.series_color(1),
+            )));
         content
     }
 
@@ -408,11 +412,13 @@ impl RichChartPaneWidget {
         };
         self.stat_badges[0].set_content(ctx.ui.window, pct, tone, &ctx.ui.theme);
         let content = self.build_chart(&ctx.ui);
-        ctx.ui.window.set_chart(self.chart_node, content);
+        ctx.ui
+            .window
+            .set_canvas(self.chart_node, content, self.canvas_cap);
     }
 }
 
-impl Widget for RichChartPaneWidget {
+impl Widget<CanvasCapability> for RichChartPaneWidget {
     type Config = ();
     type Warm = ();
 
@@ -424,7 +430,10 @@ impl Widget for RichChartPaneWidget {
         WidgetConfigSchemaVersion::V1,
     );
 
-    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+    fn mount(
+        init: WidgetInit<Self::Config, Self::Warm, CanvasCapability>,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Self {
         let items = vec![
             PaneTabItem {
                 id: TabId::new_static("rc-btc"),
@@ -539,25 +548,29 @@ impl Widget for RichChartPaneWidget {
                 ));
             }
         }
-        let mut content = ChartContent::default();
-        content.layers.push(ChartLayer::Bars(candles.clone()));
-        content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-            ma_pts.clone(),
-            px(1.5),
-            ctx.ui.theme.series_color(1),
-        )));
-        let chart_node = ctx.ui.mount_chart(
+        let mut content = CanvasContent::default();
+        content.layers.push(CanvasLayer::Bars(candles.clone()));
+        content
+            .layers
+            .push(CanvasLayer::Polyline(PolylineLayer::new(
+                ma_pts.clone(),
+                px(1.5),
+                ctx.ui.theme.series_color(1),
+            )));
+        let chart_node = ctx.ui.mount_canvas(
             init.body_slot,
             content,
             LayoutStyle::default()
                 .width_percent(1.0)
                 .flex_grow(1.0)
                 .min_height(px(80.0)),
+            init.cap,
         );
 
         Self {
             strip,
             chart_node,
+            canvas_cap: init.cap,
             price_node,
             stat_badges: [b0, b1],
             candles,
@@ -911,7 +924,7 @@ impl Widget for RichWatchlistPaneWidget {
                     .gap(px(6.0), px(0.0))
                     .flex_shrink(0.0)
                     .clip(Clip::Bounds),
-                ctx.ui.theme.surface_visual(SurfaceRole::FlatRow),
+                VisualStyle::default().with_radius(ctx.ui.theme.radius.base),
             );
             ctx.ui.mount_text_styled(
                 row,
@@ -1033,7 +1046,7 @@ fn main() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let p_strip = PaneId::new_static("p-strip");
@@ -1531,7 +1544,7 @@ fn main() {
     );
     let mut rich_registry = WidgetRegistry::new();
     rich_registry
-        .register_widget::<RichChartPaneWidget>()
+        .register_canvas_widget::<RichChartPaneWidget>(rich_headless.canvas_capability())
         .expect("reg rich chart");
     rich_registry
         .register_widget::<RichBookPaneWidget>()
@@ -1543,7 +1556,7 @@ fn main() {
     let rich_canvas = {
         let th = rich_host.current_theme(rich_headless.reactive());
         let mut ui = UiContext::new(rich_headless.window_mut(rich_win).expect("rich win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let rp_chart_1 = PaneId::new_static("rp-chart-1");

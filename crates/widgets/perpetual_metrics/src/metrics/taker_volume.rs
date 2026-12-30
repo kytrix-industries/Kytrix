@@ -1,13 +1,16 @@
 use smol_str::SmolStr;
 use ui::{
-    chart::{BarInstance, ChartContent, DiscInstance, PolylineLayer},
-    finance::plot_frame::{PlotRect, compute_nice_scale, push_horizontal_grid},
-    math::{LogicalPoint, px},
+    canvas::{BarInstance, CanvasContent, DiscInstance, PolylineLayer},
+    controls::plot::{
+        scale::{AxisScale, PlotRect, compute_nice_scale},
+        series::push_horizontal_grid,
+    },
+    math::{LogicalPoint, clamp_f32, px},
 };
 
 use super::common::{
-    BaseSceneInput, BuiltBaseScene, HoverEvalInput, HoverFrameData, HudSnapshot, HudToken,
-    MetricAux, SceneScratch, YAxisGeometry, compute_padded_scale, compute_x_ticks,
+    BaseSceneInput, BuiltBaseScene, HoverCursor, HoverEvalInput, HoverFrameData, HudSnapshot,
+    HudToken, MetricAux, SceneScratch, YAxisGeometry, compute_padded_scale, compute_x_ticks,
     has_finite_visible_prices, push_horizontal_line, push_price_overlay_layer, scale_ticks,
     value_to_y_band, y_to_value_band,
 };
@@ -20,10 +23,21 @@ use crate::{
     viewport::{StatsXProjection, VisibleRange},
 };
 
+struct TakerHudCtx<'a> {
+    mode: TakerVolumeViewMode,
+    visible: VisibleRange,
+    idx: usize,
+    effective_show_price: bool,
+    prices: Option<&'a crate::model::AlignedPriceSeries>,
+    meta: Option<&'a crate::model::ListingMeta>,
+    time_zone: time::UtcOffset,
+    has_time: bool,
+}
+
 fn side_by_side_geometry(step_px: f64) -> (f32, f32) {
     let step = step_px as f32;
-    let pair_gap = (step * 0.08).clamp(0.5, 3.0);
-    let single_w = ((step * 0.74 - pair_gap) * 0.5).clamp(1.0, 14.0);
+    let pair_gap = clamp_f32(step * 0.08, 0.5, 3.0);
+    let single_w = clamp_f32((step * 0.74 - pair_gap) * 0.5, 1.0, 14.0);
     let half_offset = (single_w + pair_gap) * 0.5;
     (single_w, half_offset)
 }
@@ -47,7 +61,7 @@ pub fn build_scene(
     let glow = theme.palette.glow;
     let price_tick = input.meta.map(|m| m.price_tick);
 
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
     let (left_axis, right_axis, latest_right_badge, delta_max_abs) = match mode {
         TakerVolumeViewMode::Volume => {
             let mut max_vol = 0.0f64;
@@ -61,7 +75,12 @@ pub fn build_scene(
                     max_vol = max_vol.max(s);
                 }
             }
-            let vol_scale = compute_nice_scale(0.0, if max_vol > 0.0 { max_vol } else { 1.0 }, 5);
+            let vol_scale = compute_nice_scale(
+                0.0,
+                if max_vol > 0.0 { max_vol } else { 1.0 },
+                5,
+                AxisScale::Linear,
+            );
 
             for &tick_val in &vol_scale.ticks {
                 scratch.grid_ys.push(value_to_y_band(
@@ -74,6 +93,7 @@ pub fn build_scene(
             }
             push_horizontal_grid(
                 &mut content,
+                &mut scratch.layer_pool,
                 plot,
                 &scratch.grid_ys,
                 theme.palette.grid_line,
@@ -163,7 +183,7 @@ pub fn build_scene(
             let cvd_scale = if min_cvd.is_finite() && max_cvd.is_finite() {
                 compute_padded_scale(min_cvd, max_cvd, false, 5)
             } else {
-                compute_nice_scale(-1.0, 1.0, 5)
+                compute_nice_scale(-1.0, 1.0, 5, AxisScale::Linear)
             };
             let max_abs = if raw_max_abs.is_finite() {
                 raw_max_abs.max(1.0)
@@ -182,6 +202,7 @@ pub fn build_scene(
             }
             push_horizontal_grid(
                 &mut content,
+                &mut scratch.layer_pool,
                 plot,
                 &scratch.grid_ys,
                 theme.palette.grid_line,
@@ -196,13 +217,14 @@ pub fn build_scene(
                 let zero_y = (d_top + d_bot) * 0.5;
                 push_horizontal_line(
                     &mut content,
+                    &mut scratch.layer_pool,
                     plot.x,
                     plot.x + plot.width,
                     zero_y,
                     theme.palette.divider,
                     None,
                 );
-                let bar_w = (proj.step_px as f32 * 0.62).clamp(1.0, 18.0);
+                let bar_w = clamp_f32(proj.step_px as f32 * 0.62, 1.0, 18.0);
                 for (i, &d) in (start..end).zip(&tv.net_delta_f64[start..end]) {
                     if d.is_finite() {
                         let x = proj.index_to_x(i);
@@ -234,17 +256,18 @@ pub fn build_scene(
                 });
                 (price_axis, max_abs)
             } else {
-                let d_scale = compute_nice_scale(-max_abs, max_abs, 5);
+                let d_scale = compute_nice_scale(-max_abs, max_abs, 5, AxisScale::Linear);
                 let zero_y = value_to_y_band(0.0, d_scale.min, d_scale.max, plot.y, plot_bottom);
                 push_horizontal_line(
                     &mut content,
+                    &mut scratch.layer_pool,
                     plot.x,
                     plot.x + plot.width,
                     zero_y,
                     theme.palette.divider,
                     None,
                 );
-                let bar_w = (proj.step_px as f32 * 0.62).clamp(1.0, 18.0);
+                let bar_w = clamp_f32(proj.step_px as f32 * 0.62, 1.0, 18.0);
                 for (i, &d) in (start..end).zip(&tv.net_delta_f64[start..end]) {
                     if d.is_finite() {
                         let x = proj.index_to_x(i);
@@ -333,14 +356,16 @@ pub fn build_scene(
     let rest_idx = end.saturating_sub(1);
     let rest_hud = build_hud(
         tv,
-        mode,
-        visible,
-        rest_idx,
-        effective_show_price,
-        input.prices,
-        input.meta,
-        input.time_zone,
-        false,
+        TakerHudCtx {
+            mode,
+            visible,
+            idx: rest_idx,
+            effective_show_price,
+            prices: input.prices,
+            meta: input.meta,
+            time_zone: input.time_zone,
+            has_time: false,
+        },
         theme,
         input.lang,
     );
@@ -364,15 +389,17 @@ pub fn build_scene(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_hover(
     tv: &TakerVolumeStore,
     mode: TakerVolumeViewMode,
-    hovered_index: usize,
-    snapped_x: f32,
-    crosshair_y: f32,
+    cursor: HoverCursor,
     input: &HoverEvalInput<'_>,
 ) -> HoverFrameData {
+    let HoverCursor {
+        hovered_index,
+        snapped_x,
+        crosshair_y,
+    } = cursor;
     let base = input.base;
     let theme = input.theme;
     let glow = theme.palette.glow;
@@ -382,7 +409,7 @@ pub fn evaluate_hover(
     let plot_bottom = base.plot.y + base.plot.height;
     let price_tick = input.meta.map(|m| m.price_tick);
 
-    let mut hover_content = ChartContent::new();
+    let mut hover_content = CanvasContent::new();
     let mut beacons = Vec::with_capacity(3);
 
     match mode {
@@ -519,14 +546,16 @@ pub fn evaluate_hover(
     );
     let hud = build_hud(
         tv,
-        mode,
-        base.visible,
-        hovered_index,
-        base.effective_show_price,
-        input.prices,
-        input.meta,
-        input.time_zone,
-        true,
+        TakerHudCtx {
+            mode,
+            visible: base.visible,
+            idx: hovered_index,
+            effective_show_price: base.effective_show_price,
+            prices: input.prices,
+            meta: input.meta,
+            time_zone: input.time_zone,
+            has_time: true,
+        },
         theme,
         input.lang,
     );
@@ -543,20 +572,22 @@ pub fn evaluate_hover(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_hud(
     tv: &TakerVolumeStore,
-    mode: TakerVolumeViewMode,
-    visible: VisibleRange,
-    idx: usize,
-    effective_show_price: bool,
-    prices: Option<&crate::model::AlignedPriceSeries>,
-    meta: Option<&crate::model::ListingMeta>,
-    time_zone: time::UtcOffset,
-    has_time: bool,
+    ctx: TakerHudCtx<'_>,
     theme: &ui::theme::Theme,
     lang: &widget::services::LanguageState,
 ) -> HudSnapshot {
+    let TakerHudCtx {
+        mode,
+        visible,
+        idx,
+        effective_show_price,
+        prices,
+        meta,
+        time_zone,
+        has_time,
+    } = ctx;
     let mut hud = HudSnapshot {
         has_time,
         time_label: if has_time {

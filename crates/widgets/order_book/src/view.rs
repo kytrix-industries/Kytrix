@@ -1,36 +1,38 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{cell::RefCell, rc::Rc};
 
 use data_core::decimal::{Decimal, format_decimal_places};
 use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
+    animation::{PropertyKind, SpringConfig, TransitionCurve},
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
+        icon::{Icon, IconName},
         overlay::{HoverCard, PersistentHoverCardHandle},
         pane::{PaneFooter, PaneToolbar},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        row_fill::{RowFill, RowFillAnchor, RowFillHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
         select::{Select, SelectOption},
-        virtual_list::KeyedSlotPool,
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowExtent, RowSlot, RowSlotHost, StackDirection,
+            VirtualList, VirtualListConfig, VirtualListHandle,
+        },
     },
-    finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
-    interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-    },
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
-    style::{GradientKind, GradientStyle, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
+    interaction::{PopupAlign, PopupSide},
+    math::{LogicalEdges, LogicalRect, clamp_f32, px, scale_logical_length, snap_hairline_px},
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, IconSize, TextRole, Theme},
     tree::NodeId,
 };
-use widget::services::LanguageState;
+use widget::{
+    market_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
+    services::LanguageState,
+};
 
 use crate::{
     book::{
@@ -64,13 +66,8 @@ const IMBALANCE_BAR_HEIGHT_INNER_PX: f32 = 6.0;
 const IMBALANCE_GAP_PX: f32 = 1.5;
 const IMBALANCE_LABEL_WIDTH_PX: f32 = 44.0;
 const HOVER_CARD_WIDTH_PX: f32 = 224.0;
-const DEPTH_SPRING_STIFFNESS: f64 = 340.0;
 const DEPTH_SPRING_MIN_DELTA_PX: f32 = 4.0;
-const DEPTH_SNAP_DEADBAND_PX: f32 = 0.75;
 const IMBALANCE_SPRING_STIFFNESS: f64 = 300.0;
-const HOVER_RANGE_OPACITY: f32 = 0.018;
-const HOVER_EDGE_ROW_OPACITY: f32 = 0.022;
-const HOVER_EDGE_LINE_OPACITY: f32 = 0.38;
 
 fn pixel_spring(stiffness: f64) -> TransitionCurve {
     let mut cfg = SpringConfig::critical(stiffness, 1.0);
@@ -84,10 +81,8 @@ pub enum ViewAction {
     SelectDisplayMode(OrderBookDisplayMode),
     SelectPriceStep(Decimal),
     SelectWindowSize(usize),
-    Scroll(BookSide, f32),
-    SetScroll(BookSide, usize),
-    HoverMove(BookSide, LogicalPoint),
-    HoverLeave(BookSide),
+    Scrolled(BookSide, f32),
+    HoverRow(BookSide, Option<usize>),
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +96,24 @@ pub struct ToolbarSyncParams<'a> {
     pub force: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SideSyncFlags {
+    step_places: u32,
+    qty_places: u32,
+    now_s: f64,
+    allow_flash: bool,
+    snap_widths: bool,
+    reduce_motion: bool,
+    force_styles: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct SyncBookParams {
+    pub allow_flash: bool,
+    pub snap_widths: bool,
+    pub force_styles: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoverTarget {
     pub side: BookSide,
@@ -108,53 +121,330 @@ pub struct HoverTarget {
     pub visible_slot: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HoverOverlayDom {
-    range_veil: NodeId,
-    edge_row: NodeId,
-    edge_line: NodeId,
-    range_visible: bool,
-    edge_visible: bool,
+struct OrderBookRowCtx<'a> {
+    vp_rect: LogicalRect,
+    step_places: u32,
+    qty_places: u32,
+    bar_inset: f32,
+    snap_widths: bool,
+    reduce_motion: bool,
+    force_styles: bool,
+    flash_start: usize,
+    flash_actions: &'a [SlotFlashAction],
 }
 
-struct RowSlotDom {
-    bar_node: NodeId,
+struct OrderBookRowSlot<const IS_BID: bool> {
     row_node: NodeId,
-    price_node: NodeId,
-    amount_node: NodeId,
-    total_node: NodeId,
-    active: bool,
+    content_row: NodeId,
+    fill: RowFillHandle,
+    flash: RowFlashHandle,
+    price: RetainedTextHandle,
+    amount: RetainedTextHandle,
+    total: RetainedTextHandle,
     bound_price: Option<Decimal>,
     last_amount: Option<Decimal>,
     last_total: Option<Decimal>,
     last_price_text: SmolStr,
     last_amount_text: SmolStr,
-    a11y_dirty: bool,
     last_step_places: u32,
     last_qty_places: u32,
-    width_initialized: bool,
-    target_x: f32,
-    target_w: f32,
-    last_y: f32,
-    last_h: f32,
-    last_translate_y: f32,
+    a11y_dirty: bool,
+    content_visible: bool,
+    flash_at_rest: bool,
+    bar_initialized: bool,
 }
 
-struct SidePool {
-    side: BookSide,
+impl<const IS_BID: bool> OrderBookRowSlot<IS_BID> {
+    const fn bar_node(&self) -> NodeId {
+        self.fill.node()
+    }
+
+    const fn is_content_visible(&self) -> bool {
+        self.content_visible
+    }
+}
+
+impl<const IS_BID: bool> RowSlot for OrderBookRowSlot<IS_BID> {
+    type Item<'a> = &'a GroupedLevel;
+    type Context<'a> = OrderBookRowCtx<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let side_col = ctx.theme.market_color(IS_BID);
+        let fill = RowFill::new(side_col)
+            .anchor(RowFillAnchor::Trailing)
+            .inset_y(px(row_inset_logical(ctx.window)))
+            .min_width(2.0)
+            .spring_min_delta(DEPTH_SPRING_MIN_DELTA_PX)
+            .gradient(true)
+            .gradient_opacities(Some((0.06, 0.34)))
+            .mount(ctx, host.backdrop_slot.fill_host);
+        let flash = RowFlashHandle::bind_existing(fill.node());
+        ctx.window
+            .set_motion_scalar(fill.node(), PropertyKind::Opacity, 0.0);
+
+        let content_row = ctx.mount_box(
+            host.row_node,
+            data_row_content_layout(),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(content_row, true);
+        ctx.set_a11y_hidden(content_row, true);
+
+        let price = RetainedText::new(RetainedTextMode::FixedBox, TextRole::Numeric, side_col)
+            .align(TextAlign::Start)
+            .tabular(true)
+            .wrap(TextWrap::NoWrap)
+            .overflow(TextOverflow::Clip)
+            .layout(price_col_layout())
+            .pointer_transparent(true)
+            .a11y_hidden(true)
+            .mount(ctx, content_row, "");
+
+        let amount = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            ctx.theme.palette.text_primary,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .layout(amount_col_layout())
+        .pointer_transparent(true)
+        .a11y_hidden(true)
+        .mount(ctx, content_row, "");
+
+        let total = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            ctx.theme.palette.text_muted,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .layout(total_col_layout())
+        .pointer_transparent(true)
+        .a11y_hidden(true)
+        .mount(ctx, content_row, "");
+
+        Self {
+            row_node: host.row_node,
+            content_row,
+            fill,
+            flash,
+            price,
+            amount,
+            total,
+            bound_price: None,
+            last_amount: None,
+            last_total: None,
+            last_price_text: SmolStr::new_static(""),
+            last_amount_text: SmolStr::new_static(""),
+            last_step_places: u32::MAX,
+            last_qty_places: u32::MAX,
+            a11y_dirty: false,
+            content_visible: true,
+            flash_at_rest: false,
+            bar_initialized: false,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        level: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        let vp_top = user.vp_rect.origin.y.0;
+        let vp_bot = vp_top + user.vp_rect.size.height.0;
+        let has_rect = user.vp_rect.size.width.0 > 1.0 && user.vp_rect.size.height.0 > 1.0;
+        let clipped = has_rect
+            && (meta.row_rect[1] < vp_top - 0.5
+                || meta.row_rect[1] + meta.row_rect[3] > vp_bot + 0.5);
+
+        if clipped {
+            if self.content_visible {
+                ctx.window
+                    .set_motion_scalar(self.content_row, PropertyKind::Opacity, 0.0);
+                self.content_visible = false;
+            }
+            self.fill.hide(ctx.window);
+            if self.flash_at_rest || self.bar_initialized {
+                self.flash.reset(ctx.window, 0.0);
+                self.flash_at_rest = false;
+                self.bar_initialized = false;
+            }
+            return;
+        }
+
+        if !self.content_visible {
+            ctx.window
+                .set_motion_scalar(self.content_row, PropertyKind::Opacity, 1.0);
+            self.content_visible = true;
+        }
+
+        let price_dirty = user.force_styles
+            || self.bound_price != Some(level.price)
+            || self.last_step_places != user.step_places;
+        let amount_dirty = user.force_styles
+            || self.last_amount != Some(level.amount)
+            || self.last_qty_places != user.qty_places;
+        let total_dirty = user.force_styles
+            || self.last_total != Some(level.total)
+            || self.last_qty_places != user.qty_places;
+
+        if price_dirty {
+            let text = format_decimal_places(level.price, user.step_places);
+            self.last_price_text = text.clone();
+            let _ = self.price.set_text(ctx.window, text.as_str());
+            self.bound_price = Some(level.price);
+            self.last_step_places = user.step_places;
+            self.a11y_dirty = true;
+        }
+        if amount_dirty {
+            let text = format_decimal_places(level.amount, user.qty_places);
+            self.last_amount_text = text.clone();
+            let _ = self.amount.set_dimmed_decimal(
+                ctx.window,
+                text.as_str(),
+                ctx.theme.palette.text_primary,
+                ctx.theme.palette.text_dim,
+            );
+            self.last_amount = Some(level.amount);
+            self.a11y_dirty = true;
+        }
+        if total_dirty {
+            let text = format_decimal_places(level.total, user.qty_places);
+            let _ = self.total.set_text(ctx.window, text.as_str());
+            self.last_total = Some(level.total);
+        }
+        self.last_qty_places = user.qty_places;
+
+        if ctx.window.is_a11y_active() && self.a11y_dirty {
+            let side_prefix = if IS_BID { "Bid" } else { "Ask" };
+            ctx.window.set_a11y(
+                self.row_node,
+                accesskit::Role::ListItem,
+                format_smolstr!(
+                    "{side_prefix} {} {}",
+                    self.last_price_text,
+                    self.last_amount_text
+                ),
+                None,
+            );
+            self.a11y_dirty = false;
+        }
+
+        if has_rect {
+            self.fill.set_inset_y(user.bar_inset);
+            let ratio = if level.depth_ratio.is_finite() && level.depth_ratio > 0.0 {
+                clamp_f32(level.depth_ratio, 0.002, 1.0)
+            } else {
+                0.0
+            };
+            let animate = !user.snap_widths
+                && !user.reduce_motion
+                && meta.slot_reused
+                && self.bar_initialized;
+            self.fill
+                .sync_geometry(ctx.window, meta.row_rect, ratio, animate);
+            self.bar_initialized = true;
+
+            let action = if meta.row_index >= user.flash_start {
+                user.flash_actions
+                    .get(meta.row_index - user.flash_start)
+                    .copied()
+                    .unwrap_or(SlotFlashAction::EnsureRest)
+            } else {
+                SlotFlashAction::EnsureRest
+            };
+            match action {
+                SlotFlashAction::TriggerFresh => {
+                    self.flash.trigger(
+                        ctx.window,
+                        None,
+                        RowFlashSpec {
+                            peak_opacity: DEPTH_BAR_FLASH_PEAK_OPACITY,
+                            rest_opacity: DEPTH_BAR_REST_OPACITY,
+                            duration_s: DEPTH_FLASH_DURATION_S,
+                        },
+                    );
+                    self.flash_at_rest = false;
+                }
+                SlotFlashAction::KeepRunning => {
+                    self.flash_at_rest = false;
+                }
+                SlotFlashAction::TransferRemaining {
+                    from_opacity,
+                    remaining_s,
+                } => {
+                    self.flash.trigger(
+                        ctx.window,
+                        None,
+                        RowFlashSpec {
+                            peak_opacity: from_opacity,
+                            rest_opacity: DEPTH_BAR_REST_OPACITY,
+                            duration_s: remaining_s,
+                        },
+                    );
+                    self.flash_at_rest = false;
+                }
+                SlotFlashAction::EnsureRest => {
+                    if !self.flash_at_rest {
+                        self.flash.reset(ctx.window, DEPTH_BAR_REST_OPACITY);
+                        self.flash_at_rest = true;
+                    }
+                }
+            }
+        } else {
+            self.fill.hide(ctx.window);
+            if self.flash_at_rest || self.bar_initialized {
+                self.flash.reset(ctx.window, 0.0);
+                self.flash_at_rest = false;
+                self.bar_initialized = false;
+            }
+        }
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        self.bound_price = None;
+        self.last_amount = None;
+        self.last_total = None;
+        self.last_price_text = SmolStr::new_static("");
+        self.last_amount_text = SmolStr::new_static("");
+        self.a11y_dirty = false;
+        self.bar_initialized = false;
+        self.flash_at_rest = false;
+        self.fill.hide(window);
+        self.flash.reset(window, 0.0);
+        let _ = self.price.set_text(window, "");
+        let _ = self.amount.set_text(window, "");
+        let _ = self.total.set_text(window, "");
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let side_col = theme.market_color(IS_BID);
+        self.fill.set_color(window, side_col);
+        self.price.sync_theme(window, theme, side_col);
+        self.amount
+            .sync_theme(window, theme, theme.palette.text_primary);
+        self.total
+            .sync_theme(window, theme, theme.palette.text_muted);
+        self.amount.invalidate_style();
+        self.last_amount = None;
+    }
+}
+
+struct SideList<const IS_BID: bool> {
     slot: NodeId,
-    bars_layer: NodeId,
-    hover: HoverOverlayDom,
-    rows_layer: NodeId,
-    rows: Vec<RowSlotDom>,
-    keyed: KeyedSlotPool<Decimal>,
-    scrollbar: OverlayScrollbarHandle,
-    row_h_cell: Rc<Cell<f32>>,
-    visible_count: usize,
+    list: VirtualListHandle<Decimal, OrderBookRowSlot<IS_BID>>,
+    shown: bool,
     last_rect: LogicalRect,
     last_logical_row_h: f32,
     last_eff_row_h: f32,
-    shown: bool,
+    keys_scratch: Vec<Decimal>,
     prev_prices_scratch: Vec<Option<Decimal>>,
     flash_scratch: Vec<SlotFlashAction>,
 }
@@ -177,14 +467,14 @@ pub struct OrderBookView {
     header_amount: NodeId,
     header_total: NodeId,
     divider_top: NodeId,
-    asks: SidePool,
+    asks: SideList<false>,
     mid_divider_top: NodeId,
     mid_bar: NodeId,
     mid_divider_bottom: NodeId,
     mid_price_node: NodeId,
     mid_arrow_node: NodeId,
     spread_node: NodeId,
-    bids: SidePool,
+    bids: SideList<true>,
     imbalance_bar: NodeId,
     bid_pct_node: NodeId,
     imbalance_track: NodeId,
@@ -316,7 +606,7 @@ impl OrderBookView {
             VisualStyle::default().with_background(divider_color),
         );
 
-        let asks = mount_side_pool(ui, body_root, BookSide::Ask, Rc::clone(&actions));
+        let asks = mount_side_list::<false>(ui, body_root, Rc::clone(&actions));
 
         let mid_divider_top = ui.mount_box(
             body_root,
@@ -377,7 +667,7 @@ impl OrderBookView {
             VisualStyle::default().with_background(divider_color),
         );
 
-        let bids = mount_side_pool(ui, body_root, BookSide::Bid, Rc::clone(&actions));
+        let bids = mount_side_list::<true>(ui, body_root, Rc::clone(&actions));
 
         let (imbalance_bar, imbalance_left, imbalance_right) =
             PaneFooter::new().mount(ui, body_root);
@@ -522,45 +812,78 @@ impl OrderBookView {
         self.imbalance_ask_bar
     }
 
-    pub fn side_slot(&self, side: BookSide) -> NodeId {
+    pub fn side_viewport_node(&self, side: BookSide) -> NodeId {
         match side {
-            BookSide::Ask => self.asks.slot,
-            BookSide::Bid => self.bids.slot,
+            BookSide::Ask => self.asks.list.root(),
+            BookSide::Bid => self.bids.list.root(),
         }
     }
 
-    pub fn side_scrollbar(&self, side: BookSide) -> &OverlayScrollbarHandle {
+    pub fn is_side_scrollbar_visible(&self, side: BookSide) -> bool {
         match side {
-            BookSide::Ask => &self.asks.scrollbar,
-            BookSide::Bid => &self.bids.scrollbar,
+            BookSide::Ask => self.asks.shown && self.asks.list.is_scrollbar_visible(),
+            BookSide::Bid => self.bids.shown && self.bids.list.is_scrollbar_visible(),
         }
+    }
+
+    pub fn side_scroll_y(&self, side: BookSide) -> f32 {
+        match side {
+            BookSide::Ask => self.asks.list.scroll_y(),
+            BookSide::Bid => self.bids.list.scroll_y(),
+        }
+    }
+
+    pub fn reset_scroll(&mut self, window: &mut Window) {
+        self.asks.list.set_scroll_y(window, 0.0);
+        self.bids.list.set_scroll_y(window, 0.0);
     }
 
     pub fn side_bar_node(&self, side: BookSide, slot: usize) -> Option<NodeId> {
-        let pool = match side {
-            BookSide::Ask => &self.asks,
-            BookSide::Bid => &self.bids,
-        };
-        if let Some(binding) = pool.keyed.bindings().get(slot) {
-            return pool.rows.get(binding.slot).map(|r| r.bar_node);
+        match side {
+            BookSide::Ask => self
+                .asks
+                .list
+                .slot_for_visible(slot)
+                .filter(|s| s.is_content_visible())
+                .map(OrderBookRowSlot::bar_node),
+            BookSide::Bid => self
+                .bids
+                .list
+                .slot_for_visible(slot)
+                .filter(|s| s.is_content_visible())
+                .map(OrderBookRowSlot::bar_node),
         }
-        pool.rows.get(slot).map(|r| r.bar_node)
     }
 
     pub fn side_row_node(&self, side: BookSide, slot: usize) -> Option<NodeId> {
-        let pool = match side {
-            BookSide::Ask => &self.asks,
-            BookSide::Bid => &self.bids,
-        };
-        pool.rows.get(slot).map(|r| r.row_node)
+        match side {
+            BookSide::Ask => self
+                .asks
+                .list
+                .slot_for_visible(slot)
+                .filter(|s| s.is_content_visible())
+                .map(|s| s.row_node),
+            BookSide::Bid => self
+                .bids
+                .list
+                .slot_for_visible(slot)
+                .filter(|s| s.is_content_visible())
+                .map(|s| s.row_node),
+        }
+    }
+
+    pub fn side_row_node_for_rank(&self, side: BookSide, key: &Decimal) -> Option<NodeId> {
+        match side {
+            BookSide::Ask => self.asks.list.row_node_for_key(key),
+            BookSide::Bid => self.bids.list.row_node_for_key(key),
+        }
     }
 
     pub fn hover_nodes(&self, side: BookSide) -> (NodeId, NodeId, NodeId) {
-        let h = match side {
-            BookSide::Ask => self.asks.hover,
-            BookSide::Bid => self.bids.hover,
-        };
-        (h.range_veil, h.edge_row, h.edge_line)
+        match side {
+            BookSide::Ask => self.asks.list.hover_overlay_nodes(),
+            BookSide::Bid => self.bids.list.hover_overlay_nodes(),
+        }
     }
 
     pub fn set_display_mode(
@@ -587,8 +910,7 @@ impl OrderBookView {
             let _ = window.set_layout_style(self.asks.slot, side_slot_layout(show_asks));
             let _ = window.set_layout_style(self.mid_divider_top, divider_layout(show_asks));
             if !show_asks {
-                hide_hover_overlay(window, &mut self.asks.hover);
-                self.asks.scrollbar.sync(window, 0.0, 0.0, 0.0);
+                self.asks.list.clear_content(window);
             }
         }
         if self.bids.shown != show_bids {
@@ -596,8 +918,7 @@ impl OrderBookView {
             let _ = window.set_layout_style(self.bids.slot, side_slot_layout(show_bids));
             let _ = window.set_layout_style(self.mid_divider_bottom, divider_layout(show_bids));
             if !show_bids {
-                hide_hover_overlay(window, &mut self.bids.hover);
-                self.bids.scrollbar.sync(window, 0.0, 0.0, 0.0);
+                self.bids.list.clear_content(window);
             }
         }
     }
@@ -861,9 +1182,19 @@ impl OrderBookView {
         );
         self.mode_seg = mode_seg;
         self.mode_glyphs = mode_glyphs;
+
         let row_h = logical_row_height(&theme);
-        restyle_side_pool(ui.window, &theme, &mut self.asks, row_h);
-        restyle_side_pool(ui.window, &theme, &mut self.bids, row_h);
+        self.asks.list.set_row_extent(RowExtent::Uniform(row_h));
+        self.asks.list.sync_theme(ui.window, &theme);
+        self.asks
+            .list
+            .set_hover_color(ui.window, theme.market_color(false));
+        self.bids.list.set_row_extent(RowExtent::Uniform(row_h));
+        self.bids.list.sync_theme(ui.window, &theme);
+        self.bids
+            .list
+            .set_hover_color(ui.window, theme.market_color(true));
+
         self.last_mid_raw = None;
         self.last_ratio_tenths = None;
         self.sync_header(ui.window, &theme, lang, meta, true);
@@ -947,7 +1278,6 @@ impl OrderBookView {
     pub fn geometry_changed(&self, window: &Window, theme: &Theme) -> bool {
         let logical_h = logical_row_height(theme);
         let eff_row_h = effective_row_height(window, theme);
-        let inset = row_inset_logical(window);
         let asks_rect = window.node_screen_rect(self.asks.slot);
         let bids_rect = window.node_screen_rect(self.bids.slot);
         let imb_rect = window.node_screen_rect(self.imbalance_track);
@@ -958,76 +1288,54 @@ impl OrderBookView {
             || (logical_h - self.bids.last_logical_row_h).abs() > 0.05
             || (eff_row_h - self.asks.last_eff_row_h).abs() > 0.01
             || (eff_row_h - self.bids.last_eff_row_h).abs() > 0.01
-            || side_bar_alignment_stale(window, &self.asks, inset)
-            || side_bar_alignment_stale(window, &self.bids, inset)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn sync_book(
         &mut self,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
         snapshot: &GroupedBookSnapshot,
         flash: &mut DepthFlashTracker,
-        asks_scroll: usize,
-        bids_scroll: usize,
-        asks_cap: usize,
-        bids_cap: usize,
-        allow_flash: bool,
-        snap_widths: bool,
-        force_styles: bool,
+        params: SyncBookParams,
     ) {
         let theme = ui.theme.clone();
         let now_s = ui.window.clock_s();
         let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
 
-        let asks_end = (asks_scroll + asks_cap).min(snapshot.asks.len());
-        let visible_asks = if self.active_mode.shows_asks() && asks_scroll < asks_end {
-            &snapshot.asks[asks_scroll..asks_end]
-        } else {
-            &[]
+        let flags = SideSyncFlags {
+            step_places: snapshot.step_places,
+            qty_places: snapshot.qty_places,
+            now_s,
+            allow_flash: params.allow_flash,
+            snap_widths: params.snap_widths,
+            reduce_motion,
+            force_styles: params.force_styles,
         };
-        sync_side_pool(
+        sync_side_list(
             ui,
             &theme,
             &mut self.asks,
-            &snapshot.asks,
-            visible_asks,
-            asks_scroll,
-            asks_cap,
-            snapshot.step_places,
-            snapshot.qty_places,
-            now_s,
-            allow_flash,
-            snap_widths,
-            reduce_motion,
-            force_styles,
+            if self.active_mode.shows_asks() {
+                &snapshot.asks
+            } else {
+                &[]
+            },
+            flags,
             flash,
         );
 
-        self.sync_mid_bar(ui.window, &theme, lang, snapshot, force_styles);
+        self.sync_mid_bar(ui.window, &theme, lang, snapshot, params.force_styles);
 
-        let bids_end = (bids_scroll + bids_cap).min(snapshot.bids.len());
-        let visible_bids = if self.active_mode.shows_bids() && bids_scroll < bids_end {
-            &snapshot.bids[bids_scroll..bids_end]
-        } else {
-            &[]
-        };
-        sync_side_pool(
+        sync_side_list(
             ui,
             &theme,
             &mut self.bids,
-            &snapshot.bids,
-            visible_bids,
-            bids_scroll,
-            bids_cap,
-            snapshot.step_places,
-            snapshot.qty_places,
-            now_s,
-            allow_flash,
-            snap_widths,
-            reduce_motion,
-            force_styles,
+            if self.active_mode.shows_bids() {
+                &snapshot.bids
+            } else {
+                &[]
+            },
+            flags,
             flash,
         );
 
@@ -1036,137 +1344,55 @@ impl OrderBookView {
             &theme,
             snapshot.bid_ratio,
             snapshot.ask_ratio,
-            snap_widths || reduce_motion,
+            params.snap_widths || reduce_motion,
         );
     }
 
     pub fn clear_content(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
-        clear_side_pool(window, &mut self.asks);
-        clear_side_pool(window, &mut self.bids);
+        self.asks.list.clear_content(window);
+        self.bids.list.clear_content(window);
         let empty = GroupedBookSnapshot::default();
         self.sync_mid_bar(window, theme, lang, &empty, false);
         self.sync_imbalance_bar(window, theme, 0.5, 0.5, true);
     }
 
-    pub fn hit_test_hover(
-        &self,
-        window: &Window,
-        theme: &Theme,
-        side: BookSide,
-        position: LogicalPoint,
-        scroll_offset: usize,
-        level_count: usize,
-    ) -> Option<(HoverTarget, LogicalRect)> {
-        let pool = match side {
-            BookSide::Ask => &self.asks,
-            BookSide::Bid => &self.bids,
-        };
-        if !pool.shown || pool.visible_count == 0 {
-            return None;
-        }
-        let rect = window.node_screen_rect(pool.slot);
-        if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-            return None;
-        }
-        let px_x = position.x.value();
-        let px_y = position.y.value();
-        if px_x < rect.origin.x.value()
-            || px_x > rect.origin.x.value() + rect.size.width.value()
-            || px_y < rect.origin.y.value()
-            || px_y > rect.origin.y.value() + rect.size.height.value()
-        {
-            return None;
-        }
-        let eff_row_h = effective_row_height(window, theme);
-        let slot_f = match side {
-            BookSide::Ask => {
-                ((rect.origin.y.value() + rect.size.height.value()) - px_y) / eff_row_h
-            }
-            BookSide::Bid => (px_y - rect.origin.y.value()) / eff_row_h,
-        };
-        if slot_f < 0.0 {
-            return None;
-        }
-        let mut visible_slot = slot_f.floor() as usize;
-        if visible_slot >= pool.visible_count {
-            return None;
-        }
-        if let Some(slot) = pool.rows.get(visible_slot) {
-            let r = window.node_screen_rect(slot.row_node);
-            if r.size.height.value() > 1.0 {
-                let top = r.origin.y.value();
-                let bot = top + r.size.height.value();
-                match side {
-                    BookSide::Ask => {
-                        if px_y < top && visible_slot + 1 < pool.visible_count {
-                            visible_slot += 1;
-                        } else if px_y >= bot && visible_slot > 0 {
-                            visible_slot -= 1;
-                        }
-                    }
-                    BookSide::Bid => {
-                        if px_y >= bot && visible_slot + 1 < pool.visible_count {
-                            visible_slot += 1;
-                        } else if px_y < top && visible_slot > 0 {
-                            visible_slot -= 1;
-                        }
-                    }
-                }
-            }
-        }
-        let rank = scroll_offset + visible_slot;
-        if rank >= level_count {
-            return None;
-        }
-        let (y, h) = row_node_vertical_span(
-            window,
-            pool.rows.get(visible_slot).map(|s| s.row_node),
-            side,
-            rect,
-            eff_row_h,
-            visible_slot,
-        );
-        let row_rect = LogicalRect::new(rect.origin.x, px(y), rect.size.width, px(h));
-        Some((
-            HoverTarget {
-                side,
-                rank,
-                visible_slot,
-            },
-            row_rect,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn sync_hover_overlays(
         &mut self,
         window: &mut Window,
-        theme: &Theme,
         target: Option<HoverTarget>,
         snapshot: &GroupedBookSnapshot,
-        asks_scroll: usize,
-        bids_scroll: usize,
     ) {
-        let eff_row_h = effective_row_height(window, theme);
-        let hairline = row_inset_logical(window);
-        sync_side_hover_overlay(
-            window,
-            &mut self.asks,
-            target,
-            snapshot.asks.len(),
-            asks_scroll,
-            eff_row_h,
-            hairline,
-        );
-        sync_side_hover_overlay(
-            window,
-            &mut self.bids,
-            target,
-            snapshot.bids.len(),
-            bids_scroll,
-            eff_row_h,
-            hairline,
-        );
+        let Some(target) = target else {
+            self.asks.list.set_hover_index(window, None, 0.0);
+            self.bids.list.set_hover_index(window, None, 0.0);
+            return;
+        };
+        if self.asks.shown && !snapshot.asks.is_empty() {
+            let ask_rank = target.rank.min(snapshot.asks.len() - 1);
+            let emphasis = if target.side == BookSide::Ask {
+                1.0
+            } else {
+                0.72
+            };
+            self.asks
+                .list
+                .set_hover_index(window, Some(ask_rank), emphasis);
+        } else {
+            self.asks.list.set_hover_index(window, None, 0.0);
+        }
+        if self.bids.shown && !snapshot.bids.is_empty() {
+            let bid_rank = target.rank.min(snapshot.bids.len() - 1);
+            let emphasis = if target.side == BookSide::Bid {
+                1.0
+            } else {
+                0.72
+            };
+            self.bids
+                .list
+                .set_hover_index(window, Some(bid_rank), emphasis);
+        } else {
+            self.bids.list.set_hover_index(window, None, 0.0);
+        }
     }
 
     fn sync_mid_bar(
@@ -1376,155 +1602,143 @@ impl OrderBookView {
     }
 }
 
-fn mount_side_pool(
+fn mount_side_list<const IS_BID: bool>(
     ui: &mut UiContext<'_>,
     parent: NodeId,
-    side: BookSide,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> SidePool {
+) -> SideList<IS_BID> {
+    let side = if IS_BID { BookSide::Bid } else { BookSide::Ask };
     let slot = ui.mount_box(parent, side_slot_layout(true), VisualStyle::default());
-    ui.set_a11y(
-        slot,
-        accesskit::Role::List,
-        match side {
-            BookSide::Ask => SmolStr::new_static("Asks"),
-            BookSide::Bid => SmolStr::new_static("Bids"),
-        },
-        None,
-    );
-
-    let act_target = Rc::clone(&actions);
-    ui.window
-        .on_event(slot, EventPhase::Target, move |ev, _| match ev.event {
-            RoutedEvent::PointerMove { position, .. }
-            | RoutedEvent::PointerEnter { position, .. } => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::HoverMove(side, position));
-                Propagation::Continue
-            }
-            RoutedEvent::PointerLeave => {
-                act_target.borrow_mut().push(ViewAction::HoverLeave(side));
-                Propagation::Continue
-            }
-            RoutedEvent::Scroll { delta_y, .. } if delta_y.is_finite() && delta_y != 0.0 => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::Scroll(side, delta_y));
-                Propagation::Stop
-            }
-            _ => Propagation::Continue,
+    let row_h = logical_row_height(&ui.theme);
+    let act_scroll = Rc::clone(&actions);
+    let act_hover = actions;
+    let config = VirtualListConfig::<Decimal>::new(if IS_BID { "Bids" } else { "Asks" })
+        .direction(if IS_BID {
+            StackDirection::TopDown
+        } else {
+            StackDirection::BottomUp
+        })
+        .extent(RowExtent::Uniform(row_h))
+        .overscan(0)
+        .hover_overlay(HoverOverlay::CumulativeFromEdge)
+        .on_scroll(move |y| {
+            act_scroll.borrow_mut().push(ViewAction::Scrolled(side, y));
+        })
+        .on_hover(move |info| {
+            let idx = info.map(|(_, row_index, _)| row_index);
+            act_hover.borrow_mut().push(ViewAction::HoverRow(side, idx));
         });
-    let act_bubble = Rc::clone(&actions);
-    ui.window.on_event(slot, EventPhase::Bubble, move |ev, _| {
-        if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-            && delta_y.is_finite()
-            && delta_y != 0.0
-        {
-            act_bubble
-                .borrow_mut()
-                .push(ViewAction::Scroll(side, delta_y));
-            return Propagation::Stop;
-        }
-        Propagation::Continue
-    });
+    let mut list = VirtualList::<Decimal, OrderBookRowSlot<IS_BID>>::mount(ui, slot, config);
+    list.set_hover_color(ui.window, ui.theme.market_color(IS_BID));
 
-    let bars_layer = ui.mount_box(
+    SideList {
         slot,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(bars_layer, true);
-    ui.set_a11y_hidden(bars_layer, true);
-
-    let hover_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(hover_layer, true);
-    ui.set_a11y_hidden(hover_layer, true);
-    let hover = mount_hover_overlay(ui, hover_layer, side);
-
-    let rows_layout = match side {
-        BookSide::Ask => LayoutStyle::default()
-            .column_reverse()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        BookSide::Bid => LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-    };
-    let rows_layer = ui.mount_box(slot, rows_layout, VisualStyle::default());
-    ui.window.set_pointer_transparent(rows_layer, true);
-
-    let eff_row_h = effective_row_height(ui.window, &ui.theme);
-    let row_h_cell = Rc::new(Cell::new(eff_row_h));
-    let row_h_cb = Rc::clone(&row_h_cell);
-    let act_scroll = actions;
-    let scrollbar = OverlayScrollbar::vertical()
-        .reversed(matches!(side, BookSide::Ask))
-        .mount(ui, slot, move |next_off| {
-            let row_h = row_h_cb.get().max(1.0);
-            let row_idx = (next_off / row_h).round().max(0.0) as usize;
-            act_scroll
-                .borrow_mut()
-                .push(ViewAction::SetScroll(side, row_idx));
-        });
-
-    SidePool {
-        side,
-        slot,
-        bars_layer,
-        hover,
-        rows_layer,
-        rows: Vec::with_capacity(32),
-        keyed: KeyedSlotPool::with_capacity(0),
-        scrollbar,
-        row_h_cell,
-        visible_count: 0,
-        last_rect: LogicalRect::ZERO,
-        last_logical_row_h: logical_row_height(&ui.theme),
-        last_eff_row_h: eff_row_h,
+        list,
         shown: true,
+        last_rect: LogicalRect::ZERO,
+        last_logical_row_h: row_h,
+        last_eff_row_h: effective_row_height(ui.window, &ui.theme),
+        keys_scratch: Vec::with_capacity(64),
         prev_prices_scratch: Vec::with_capacity(32),
         flash_scratch: Vec::with_capacity(32),
     }
 }
 
-fn mount_hover_overlay(ui: &mut UiContext<'_>, parent: NodeId, side: BookSide) -> HoverOverlayDom {
-    let side_col = ui.theme.market_color(matches!(side, BookSide::Bid));
-    let range_veil = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(Color::WHITE.with_opacity(HOVER_RANGE_OPACITY)),
-    );
-    let edge_row = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(Color::WHITE.with_opacity(HOVER_EDGE_ROW_OPACITY)),
-    );
-    let edge_line = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(side_col.with_opacity(HOVER_EDGE_LINE_OPACITY)),
-    );
-    HoverOverlayDom {
-        range_veil,
-        edge_row,
-        edge_line,
-        range_visible: false,
-        edge_visible: false,
+fn sync_side_list<const IS_BID: bool>(
+    ui: &mut UiContext<'_>,
+    theme: &Theme,
+    side_list: &mut SideList<IS_BID>,
+    all_levels: &[GroupedLevel],
+    flags: SideSyncFlags,
+    flash: &mut DepthFlashTracker,
+) {
+    let side = if IS_BID { BookSide::Bid } else { BookSide::Ask };
+    let logical_h = logical_row_height(theme);
+    let eff_row_h = effective_row_height(ui.window, theme);
+    let bar_inset = row_inset_logical(ui.window);
+    let slot_rect = ui.window.node_screen_rect(side_list.slot);
+    let rect_changed = !rects_close(slot_rect, side_list.last_rect);
+    let logical_h_changed = (logical_h - side_list.last_logical_row_h).abs() > 0.05;
+    let eff_h_changed = (eff_row_h - side_list.last_eff_row_h).abs() > 0.01;
+    side_list.last_rect = slot_rect;
+    side_list.last_logical_row_h = logical_h;
+    side_list.last_eff_row_h = eff_row_h;
+
+    if logical_h_changed {
+        side_list.list.set_row_extent(RowExtent::Uniform(logical_h));
     }
+
+    side_list.keys_scratch.clear();
+    side_list
+        .keys_scratch
+        .extend(all_levels.iter().map(|l| l.price));
+
+    let vp_h = slot_rect.size.height.0.max(0.0);
+    let scroll_y = side_list.list.scroll_y();
+    let vis_start = if eff_row_h > 0.5 && vp_h > 0.5 {
+        ((scroll_y / eff_row_h).floor().max(0.0) as usize).min(all_levels.len())
+    } else {
+        0
+    };
+    let vis_end = if eff_row_h > 0.5 && vp_h > 0.5 {
+        (((scroll_y + vp_h) / eff_row_h).ceil().max(0.0) as usize).min(all_levels.len())
+    } else {
+        0
+    };
+    let visible_slice = if vis_start < vis_end {
+        &all_levels[vis_start..vis_end]
+    } else {
+        &[]
+    };
+    let tracked_end = vis_end.saturating_add(4).min(all_levels.len());
+    let tracked_slice = if vis_start < tracked_end {
+        &all_levels[vis_start..tracked_end]
+    } else {
+        visible_slice
+    };
+
+    side_list.prev_prices_scratch.clear();
+    for level in visible_slice {
+        side_list.prev_prices_scratch.push(
+            side_list
+                .list
+                .slot_for_key(&level.price)
+                .map(|_| level.price),
+        );
+    }
+    flash.reconcile_side(
+        side,
+        tracked_slice,
+        visible_slice,
+        &side_list.prev_prices_scratch,
+        flags.now_s,
+        flags.allow_flash,
+        flags.reduce_motion,
+        &mut side_list.flash_scratch,
+    );
+
+    let snap = flags.snap_widths
+        || rect_changed
+        || logical_h_changed
+        || eff_h_changed
+        || flags.reduce_motion;
+    let mut row_ctx = OrderBookRowCtx {
+        vp_rect: slot_rect,
+        step_places: flags.step_places,
+        qty_places: flags.qty_places,
+        bar_inset,
+        snap_widths: snap,
+        reduce_motion: flags.reduce_motion,
+        force_styles: flags.force_styles,
+        flash_start: vis_start,
+        flash_actions: &side_list.flash_scratch,
+    };
+    side_list.list.sync_uniform(
+        ui,
+        &side_list.keys_scratch,
+        |idx| &all_levels[idx],
+        &mut row_ctx,
+    );
 }
 
 fn mount_motion_quad(ui: &mut UiContext<'_>, parent: NodeId, vis: VisualStyle) -> NodeId {
@@ -1555,601 +1769,6 @@ fn mount_imbalance_segment(ui: &mut UiContext<'_>, parent: NodeId, color: Color)
             .with_background(color)
             .with_radius(ui.theme.radius.base),
     )
-}
-
-fn ensure_side_pool_capacity(
-    ui: &mut UiContext<'_>,
-    theme: &Theme,
-    pool: &mut SidePool,
-    required: usize,
-    row_h: f32,
-) {
-    if pool.rows.len() >= required {
-        return;
-    }
-    let side_col = theme.market_color(matches!(pool.side, BookSide::Bid));
-    let bar_vis = depth_bar_visual(side_col);
-    let price_ts = numeric_text_style(theme, side_col, TextAlign::Start);
-    let amount_ts = numeric_text_style(theme, theme.palette.text_primary, TextAlign::End);
-    let total_ts = numeric_text_style(theme, theme.palette.text_muted, TextAlign::End);
-
-    while pool.rows.len() < required {
-        let bar_node = mount_motion_quad(ui, pool.bars_layer, bar_vis.clone());
-        let row_node = ui.mount_box(
-            pool.rows_layer,
-            data_row_layout(row_h),
-            VisualStyle::default().with_opacity(0.0),
-        );
-        ui.window.set_pointer_transparent(row_node, true);
-        ui.set_a11y(
-            row_node,
-            accesskit::Role::ListItem,
-            SmolStr::new_static(""),
-            None,
-        );
-        ui.set_a11y_hidden(row_node, true);
-
-        let price_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            price_ts.clone(),
-            price_col_layout(),
-        );
-        ui.window.set_pointer_transparent(price_node, true);
-        ui.set_a11y_hidden(price_node, true);
-
-        let amount_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            amount_ts.clone(),
-            amount_col_layout(),
-        );
-        ui.window.set_pointer_transparent(amount_node, true);
-        ui.set_a11y_hidden(amount_node, true);
-
-        let total_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            total_ts.clone(),
-            total_col_layout(),
-        );
-        ui.window.set_pointer_transparent(total_node, true);
-        ui.set_a11y_hidden(total_node, true);
-
-        pool.rows.push(RowSlotDom {
-            bar_node,
-            row_node,
-            price_node,
-            amount_node,
-            total_node,
-            active: false,
-            bound_price: None,
-            last_amount: None,
-            last_total: None,
-            last_price_text: SmolStr::new_static(""),
-            last_amount_text: SmolStr::new_static(""),
-            a11y_dirty: false,
-            last_step_places: u32::MAX,
-            last_qty_places: u32::MAX,
-            width_initialized: false,
-            target_x: 0.0,
-            target_w: 0.0,
-            last_y: 0.0,
-            last_h: 0.0,
-            last_translate_y: 0.0,
-        });
-    }
-    pool.keyed.ensure_capacity(pool.rows.len());
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sync_side_pool(
-    ui: &mut UiContext<'_>,
-    theme: &Theme,
-    pool: &mut SidePool,
-    all_levels: &[GroupedLevel],
-    visible_levels: &[GroupedLevel],
-    scroll_offset: usize,
-    cap: usize,
-    step_places: u32,
-    qty_places: u32,
-    now_s: f64,
-    allow_flash: bool,
-    snap_widths: bool,
-    reduce_motion: bool,
-    force_styles: bool,
-    flash: &mut DepthFlashTracker,
-) {
-    let logical_h = logical_row_height(theme);
-    let eff_row_h = effective_row_height(ui.window, theme);
-    pool.row_h_cell.set(eff_row_h);
-    let bar_inset = row_inset_logical(ui.window);
-    ensure_side_pool_capacity(ui, theme, pool, cap, logical_h);
-
-    let slot_rect = ui.window.node_screen_rect(pool.slot);
-    let rect_changed = !rects_close(slot_rect, pool.last_rect);
-    let logical_h_changed = (logical_h - pool.last_logical_row_h).abs() > 0.05;
-    let eff_h_changed = (eff_row_h - pool.last_eff_row_h).abs() > 0.01;
-    pool.last_rect = slot_rect;
-    pool.last_logical_row_h = logical_h;
-    pool.last_eff_row_h = eff_row_h;
-
-    if logical_h_changed {
-        let lay = data_row_layout(logical_h);
-        for slot in &pool.rows {
-            let _ = ui.window.set_layout_style(slot.row_node, lay.clone());
-        }
-    }
-
-    pool.keyed.reconcile(visible_levels.iter().map(|l| l.price));
-
-    for &vac_slot in pool.keyed.vacated() {
-        deactivate_row_slot(ui.window, &mut pool.rows[vac_slot]);
-    }
-
-    pool.prev_prices_scratch.clear();
-    for binding in pool.keyed.bindings() {
-        pool.prev_prices_scratch.push(if binding.reused {
-            Some(binding.key)
-        } else {
-            None
-        });
-    }
-
-    let tracked_end = (scroll_offset + visible_levels.len() + 4).min(all_levels.len());
-    let tracked_levels = if scroll_offset < tracked_end {
-        &all_levels[scroll_offset..tracked_end]
-    } else {
-        visible_levels
-    };
-
-    flash.reconcile_side(
-        pool.side,
-        tracked_levels,
-        visible_levels,
-        &pool.prev_prices_scratch,
-        now_s,
-        allow_flash,
-        reduce_motion,
-        &mut pool.flash_scratch,
-    );
-
-    let side_col = theme.market_color(matches!(pool.side, BookSide::Bid));
-    let price_ts = numeric_text_style(theme, side_col, TextAlign::Start);
-    let amount_ts = numeric_text_style(theme, theme.palette.text_primary, TextAlign::End);
-    let total_ts = numeric_text_style(theme, theme.palette.text_muted, TextAlign::End);
-    let dim_col = theme.palette.text_dim;
-    let side_prefix = match pool.side {
-        BookSide::Ask => "Ask",
-        BookSide::Bid => "Bid",
-    };
-    let a11y_active = ui.window.is_a11y_active();
-
-    let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
-    let right_edge = slot_rect.origin.x.value() + slot_rect.size.width.value();
-    let width_curve = pixel_spring(DEPTH_SPRING_STIFFNESS);
-    let snap = snap_widths || rect_changed || logical_h_changed || eff_h_changed || reduce_motion;
-
-    pool.visible_count = visible_levels.len();
-
-    let binding_count = pool.keyed.bindings().len().min(visible_levels.len());
-    for bind_i in 0..binding_count {
-        let binding = pool.keyed.bindings()[bind_i];
-        let phys_slot = binding.slot;
-        let vis_idx = binding.visible_index;
-        let level = &visible_levels[vis_idx];
-        let (vis_y, vis_h) = row_node_vertical_span(
-            ui.window,
-            pool.rows.get(vis_idx).map(|s| s.row_node),
-            pool.side,
-            slot_rect,
-            eff_row_h,
-            vis_idx,
-        );
-        let (phys_y, _) = row_node_vertical_span(
-            ui.window,
-            pool.rows.get(phys_slot).map(|s| s.row_node),
-            pool.side,
-            slot_rect,
-            eff_row_h,
-            phys_slot,
-        );
-        let translate_y = if has_rect { vis_y - phys_y } else { 0.0 };
-
-        let slot = &mut pool.rows[phys_slot];
-        let was_inactive = !slot.active;
-        if was_inactive {
-            slot.active = true;
-            let _ = ui
-                .window
-                .set_visual_style(slot.row_node, VisualStyle::default());
-            ui.window.set_a11y_hidden(slot.row_node, false);
-        }
-        if was_inactive || (slot.last_translate_y - translate_y).abs() > 0.05 {
-            if translate_y.abs() <= 0.05 {
-                ui.window
-                    .clear_motion_property(slot.row_node, PropertyKind::TranslateY);
-                slot.last_translate_y = 0.0;
-            } else {
-                ui.window
-                    .set_motion_scalar(slot.row_node, PropertyKind::TranslateY, translate_y);
-                slot.last_translate_y = translate_y;
-            }
-        }
-
-        let price_dirty = force_styles
-            || slot.bound_price != Some(level.price)
-            || slot.last_step_places != step_places;
-        let amount_dirty = force_styles
-            || slot.last_amount != Some(level.amount)
-            || slot.last_qty_places != qty_places;
-        let total_dirty = force_styles
-            || slot.last_total != Some(level.total)
-            || slot.last_qty_places != qty_places;
-
-        if price_dirty {
-            let text = format_decimal_places(level.price, step_places);
-            slot.last_price_text = text.clone();
-            ui.window.set_text_content_paint_only(
-                slot.price_node,
-                TextContent::styled(text, price_ts.clone()),
-            );
-            slot.bound_price = Some(level.price);
-            slot.last_step_places = step_places;
-            slot.a11y_dirty = true;
-        }
-        if amount_dirty {
-            let text = format_decimal_places(level.amount, qty_places);
-            slot.last_amount_text = text.clone();
-            let spans = trailing_zero_spans(&text, dim_col);
-            ui.window.set_text_content_paint_only(
-                slot.amount_node,
-                TextContent {
-                    text,
-                    spans,
-                    style_override: Some(amount_ts.clone()),
-                    version: 1,
-                },
-            );
-            slot.last_amount = Some(level.amount);
-            slot.a11y_dirty = true;
-        }
-        if total_dirty {
-            let text = format_decimal_places(level.total, qty_places);
-            ui.window.set_text_content_paint_only(
-                slot.total_node,
-                TextContent::styled(text, total_ts.clone()),
-            );
-            slot.last_total = Some(level.total);
-        }
-        slot.last_qty_places = qty_places;
-
-        if a11y_active && slot.a11y_dirty {
-            ui.window.set_a11y(
-                slot.row_node,
-                accesskit::Role::ListItem,
-                format_smolstr!(
-                    "{side_prefix} {} {}",
-                    slot.last_price_text,
-                    slot.last_amount_text
-                ),
-                None,
-            );
-            slot.a11y_dirty = false;
-        }
-
-        if has_rect {
-            let bar_y = vis_y + bar_inset;
-            let bar_h = (vis_h - bar_inset * 2.0).max(2.0);
-            let target_w = if level.depth_ratio > 0.002 {
-                (slot_rect.size.width.value() * level.depth_ratio.clamp(0.0, 1.0)).max(2.0)
-            } else {
-                0.0
-            };
-            let target_x = right_edge - target_w;
-
-            if (slot.last_y - bar_y).abs() > 0.05 || !slot.width_initialized {
-                ui.window
-                    .set_motion_scalar(slot.bar_node, PropertyKind::RectY, bar_y);
-                slot.last_y = bar_y;
-            }
-            if (slot.last_h - bar_h).abs() > 0.05 || !slot.width_initialized {
-                ui.window
-                    .set_motion_scalar(slot.bar_node, PropertyKind::RectH, bar_h);
-                slot.last_h = bar_h;
-            }
-            let snap_slot = snap || !slot.width_initialized || !binding.reused;
-            if snap_slot {
-                ui.window
-                    .set_motion_scalar(slot.bar_node, PropertyKind::RectX, target_x);
-                ui.window
-                    .set_motion_scalar(slot.bar_node, PropertyKind::RectW, target_w);
-                slot.width_initialized = true;
-                slot.target_x = target_x;
-                slot.target_w = target_w;
-            } else {
-                let delta_w = (slot.target_w - target_w).abs();
-                let delta_x = (slot.target_x - target_x).abs();
-                if delta_w >= DEPTH_SPRING_MIN_DELTA_PX {
-                    ui.window.animate_scalar(
-                        Some(slot.bar_node),
-                        PropertyKind::RectX,
-                        slot.target_x,
-                        target_x,
-                        width_curve,
-                        0.0,
-                    );
-                    ui.window.animate_scalar(
-                        Some(slot.bar_node),
-                        PropertyKind::RectW,
-                        slot.target_w,
-                        target_w,
-                        width_curve,
-                        0.0,
-                    );
-                    slot.target_x = target_x;
-                    slot.target_w = target_w;
-                } else if delta_w >= DEPTH_SNAP_DEADBAND_PX || delta_x >= DEPTH_SNAP_DEADBAND_PX {
-                    ui.window
-                        .set_motion_scalar(slot.bar_node, PropertyKind::RectX, target_x);
-                    ui.window
-                        .set_motion_scalar(slot.bar_node, PropertyKind::RectW, target_w);
-                    slot.target_x = target_x;
-                    slot.target_w = target_w;
-                }
-            }
-
-            let flash_action = pool
-                .flash_scratch
-                .get(vis_idx)
-                .copied()
-                .unwrap_or(SlotFlashAction::EnsureRest);
-            apply_slot_flash(ui.window, slot.bar_node, flash_action);
-        } else {
-            ui.window
-                .set_motion_scalar(slot.bar_node, PropertyKind::RectW, 0.0);
-            ui.window
-                .set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 0.0);
-            slot.width_initialized = false;
-        }
-    }
-
-    let slot_h = slot_rect.size.height.value();
-    if !pool.shown || slot_h <= 0.5 {
-        pool.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
-    } else {
-        let effective_vp_len = if cap > 0 {
-            cap as f32 * eff_row_h
-        } else {
-            slot_h
-        };
-        pool.scrollbar.sync(
-            ui.window,
-            effective_vp_len,
-            all_levels.len() as f32 * eff_row_h,
-            scroll_offset as f32 * eff_row_h,
-        );
-    }
-}
-
-fn apply_slot_flash(window: &mut Window, bar_node: NodeId, action: SlotFlashAction) {
-    match action {
-        SlotFlashAction::TriggerFresh => {
-            window.clear_motion_property(bar_node, PropertyKind::Opacity);
-            window.animate_scalar(
-                Some(bar_node),
-                PropertyKind::Opacity,
-                DEPTH_BAR_FLASH_PEAK_OPACITY,
-                DEPTH_BAR_REST_OPACITY,
-                TransitionCurve::Timed {
-                    duration_s: DEPTH_FLASH_DURATION_S,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-        }
-        SlotFlashAction::KeepRunning => {}
-        SlotFlashAction::TransferRemaining {
-            from_opacity,
-            remaining_s,
-        } => {
-            window.clear_motion_property(bar_node, PropertyKind::Opacity);
-            window.animate_scalar(
-                Some(bar_node),
-                PropertyKind::Opacity,
-                from_opacity,
-                DEPTH_BAR_REST_OPACITY,
-                TransitionCurve::Timed {
-                    duration_s: remaining_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-        }
-        SlotFlashAction::EnsureRest => {
-            window.set_motion_scalar(bar_node, PropertyKind::Opacity, DEPTH_BAR_REST_OPACITY);
-        }
-    }
-}
-
-fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
-    if !slot.active && !slot.width_initialized {
-        return;
-    }
-    slot.active = false;
-    slot.bound_price = None;
-    slot.last_amount = None;
-    slot.last_total = None;
-    slot.last_price_text = SmolStr::new_static("");
-    slot.last_amount_text = SmolStr::new_static("");
-    slot.a11y_dirty = false;
-    slot.width_initialized = false;
-    slot.target_w = 0.0;
-    slot.last_translate_y = 0.0;
-    let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
-    window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
-    window.set_a11y_hidden(slot.row_node, true);
-    window.set_text_paint_only(slot.price_node, "");
-    window.set_text_paint_only(slot.amount_node, "");
-    window.set_text_paint_only(slot.total_node, "");
-    window.set_motion_scalar(slot.bar_node, PropertyKind::RectW, 0.0);
-    window.set_motion_scalar(slot.bar_node, PropertyKind::Opacity, 0.0);
-}
-
-fn clear_side_pool(window: &mut Window, pool: &mut SidePool) {
-    pool.visible_count = 0;
-    pool.keyed.clear();
-    for slot in &mut pool.rows {
-        deactivate_row_slot(window, slot);
-    }
-    hide_hover_overlay(window, &mut pool.hover);
-    pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
-}
-
-fn restyle_side_pool(window: &mut Window, theme: &Theme, pool: &mut SidePool, row_h: f32) {
-    pool.row_h_cell.set(effective_row_height(window, theme));
-    pool.scrollbar.sync_theme(window, theme);
-    let side_col = theme.market_color(matches!(pool.side, BookSide::Bid));
-    let bar_vis = depth_bar_visual(side_col);
-    let _ = window.set_visual_style(
-        pool.hover.edge_line,
-        VisualStyle::default().with_background(side_col.with_opacity(HOVER_EDGE_LINE_OPACITY)),
-    );
-    let lay = data_row_layout(row_h);
-    for slot in &mut pool.rows {
-        let _ = window.set_visual_style(slot.bar_node, bar_vis.clone());
-        let _ = window.set_layout_style(slot.row_node, lay.clone());
-    }
-}
-
-fn sync_side_hover_overlay(
-    window: &mut Window,
-    pool: &mut SidePool,
-    target: Option<HoverTarget>,
-    total_levels: usize,
-    scroll_offset: usize,
-    eff_row_h: f32,
-    hairline: f32,
-) {
-    let Some(target) = target else {
-        hide_hover_overlay(window, &mut pool.hover);
-        return;
-    };
-    if !pool.shown || total_levels == 0 || pool.visible_count == 0 {
-        hide_hover_overlay(window, &mut pool.hover);
-        return;
-    }
-    let rect = window.node_screen_rect(pool.slot);
-    if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-        hide_hover_overlay(window, &mut pool.hover);
-        return;
-    }
-
-    let max_rank = target.rank.min(total_levels - 1);
-    if max_rank < scroll_offset {
-        hide_hover_overlay(window, &mut pool.hover);
-        return;
-    }
-
-    let vis_end_slot = (max_rank - scroll_offset).min(pool.visible_count - 1);
-    let (first_y, first_h) = row_node_vertical_span(
-        window,
-        pool.rows.first().map(|s| s.row_node),
-        pool.side,
-        rect,
-        eff_row_h,
-        0,
-    );
-    let (end_y, end_h) = row_node_vertical_span(
-        window,
-        pool.rows.get(vis_end_slot).map(|s| s.row_node),
-        pool.side,
-        rect,
-        eff_row_h,
-        vis_end_slot,
-    );
-    let (range_y, range_h) = match pool.side {
-        BookSide::Ask => (end_y, (first_y + first_h - end_y).max(0.0)),
-        BookSide::Bid => (first_y, (end_y + end_h - first_y).max(0.0)),
-    };
-
-    set_motion_rect(
-        window,
-        pool.hover.range_veil,
-        rect.origin.x.value(),
-        range_y,
-        rect.size.width.value(),
-        range_h,
-    );
-    window.set_motion_scalar(pool.hover.range_veil, PropertyKind::Opacity, 1.0);
-    pool.hover.range_visible = true;
-
-    if max_rank < scroll_offset + pool.visible_count {
-        let edge_slot = max_rank - scroll_offset;
-        let (edge_y, edge_h) = row_node_vertical_span(
-            window,
-            pool.rows.get(edge_slot).map(|s| s.row_node),
-            pool.side,
-            rect,
-            eff_row_h,
-            edge_slot,
-        );
-        let edge_opacity = if pool.side == target.side { 1.0 } else { 0.72 };
-        set_motion_rect(
-            window,
-            pool.hover.edge_row,
-            rect.origin.x.value(),
-            edge_y,
-            rect.size.width.value(),
-            edge_h,
-        );
-        window.set_motion_scalar(pool.hover.edge_row, PropertyKind::Opacity, edge_opacity);
-
-        let line_y = match pool.side {
-            BookSide::Ask => edge_y,
-            BookSide::Bid => edge_y + edge_h - hairline,
-        };
-        set_motion_rect(
-            window,
-            pool.hover.edge_line,
-            rect.origin.x.value(),
-            line_y,
-            rect.size.width.value(),
-            hairline,
-        );
-        window.set_motion_scalar(pool.hover.edge_line, PropertyKind::Opacity, 1.0);
-        pool.hover.edge_visible = true;
-    } else if pool.hover.edge_visible {
-        pool.hover.edge_visible = false;
-        window.set_motion_scalar(pool.hover.edge_row, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(pool.hover.edge_row, PropertyKind::RectW, 0.0);
-        window.set_motion_scalar(pool.hover.edge_line, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(pool.hover.edge_line, PropertyKind::RectW, 0.0);
-    }
-}
-
-fn hide_hover_overlay(window: &mut Window, hover: &mut HoverOverlayDom) {
-    if hover.range_visible {
-        hover.range_visible = false;
-        window.set_motion_scalar(hover.range_veil, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(hover.range_veil, PropertyKind::RectW, 0.0);
-    }
-    if hover.edge_visible {
-        hover.edge_visible = false;
-        window.set_motion_scalar(hover.edge_row, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(hover.edge_row, PropertyKind::RectW, 0.0);
-        window.set_motion_scalar(hover.edge_line, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(hover.edge_line, PropertyKind::RectW, 0.0);
-    }
-}
-
-fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h: f32) {
-    window.set_motion_scalar(node, PropertyKind::RectX, x);
-    window.set_motion_scalar(node, PropertyKind::RectY, y);
-    window.set_motion_scalar(node, PropertyKind::RectW, w);
-    window.set_motion_scalar(node, PropertyKind::RectH, h);
 }
 
 const fn mode_index(mode: OrderBookDisplayMode) -> usize {
@@ -2211,16 +1830,6 @@ fn mount_mode_segmented(
     (handle, glyphs)
 }
 
-fn side_row_y(side: BookSide, slot_rect: LogicalRect, eff_row_h: f32, slot_idx: usize) -> f32 {
-    match side {
-        BookSide::Ask => {
-            slot_rect.origin.y.value() + slot_rect.size.height.value()
-                - (slot_idx + 1) as f32 * eff_row_h
-        }
-        BookSide::Bid => slot_rect.origin.y.value() + slot_idx as f32 * eff_row_h,
-    }
-}
-
 fn logical_row_height(theme: &Theme) -> f32 {
     theme.chrome.compact_row_height.value().max(16.0)
 }
@@ -2234,59 +1843,6 @@ pub fn effective_row_height(window: &Window, theme: &Theme) -> f32 {
 fn row_inset_logical(window: &Window) -> f32 {
     let dpr = window.scale().value().max(1.0);
     snap_hairline_px(1.0, dpr) / dpr
-}
-
-fn row_node_vertical_span(
-    window: &Window,
-    row_node: Option<NodeId>,
-    side: BookSide,
-    slot_rect: LogicalRect,
-    eff_row_h: f32,
-    slot_idx: usize,
-) -> (f32, f32) {
-    if let Some(node) = row_node {
-        let r = window.node_screen_rect(node);
-        if r.size.height.value() > 1.0 {
-            return (r.origin.y.value(), r.size.height.value());
-        }
-    }
-    (side_row_y(side, slot_rect, eff_row_h, slot_idx), eff_row_h)
-}
-
-fn side_bar_alignment_stale(window: &Window, pool: &SidePool, inset: f32) -> bool {
-    if !pool.shown || pool.visible_count == 0 {
-        return false;
-    }
-    let check = |vis_idx: usize| {
-        let Some(binding) = pool.keyed.bindings().get(vis_idx) else {
-            return false;
-        };
-        let Some(slot) = pool.rows.get(binding.slot) else {
-            return false;
-        };
-        if !slot.width_initialized {
-            return false;
-        }
-        let Some(layout_row) = pool.rows.get(vis_idx) else {
-            return false;
-        };
-        let r = window.node_screen_rect(layout_row.row_node);
-        if r.size.height.value() <= 1.0 {
-            return false;
-        }
-        let expected_y = r.origin.y.value() + inset;
-        let expected_h = (r.size.height.value() - inset * 2.0).max(2.0);
-        (slot.last_y - expected_y).abs() > 0.05 || (slot.last_h - expected_h).abs() > 0.05
-    };
-    check(0) || check(pool.visible_count - 1)
-}
-
-fn depth_bar_visual(side_col: Color) -> VisualStyle {
-    VisualStyle::default().with_gradient(GradientStyle {
-        kind: GradientKind::Horizontal,
-        start: side_col.with_opacity(0.06),
-        end: side_col.with_opacity(0.34),
-    })
 }
 
 fn divider_layout(shown: bool) -> LayoutStyle {
@@ -2321,12 +1877,10 @@ fn header_row_layout() -> LayoutStyle {
         .overflow_hidden()
 }
 
-fn data_row_layout(row_h: f32) -> LayoutStyle {
+fn data_row_content_layout() -> LayoutStyle {
     LayoutStyle::default()
         .row()
-        .width_percent(1.0)
-        .height(px(row_h))
-        .flex_shrink(0.0)
+        .fill()
         .padding(LogicalEdges::xy(px(8.0), px(0.0)))
         .align_center()
         .gap(px(4.0), px(0.0))
@@ -2365,15 +1919,6 @@ fn header_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle
     ts
 }
 
-fn numeric_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Numeric, color);
-    ts.align = align;
-    ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
-    ts
-}
-
 fn mid_price_style(theme: &Theme, color: Color) -> TextStyle {
     let mut ts = theme.text_style(TextRole::Numeric, color).with_weight(600);
     ts.align = TextAlign::Start;
@@ -2399,26 +1944,6 @@ fn imbalance_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextSt
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
-}
-
-fn trailing_zero_spans(text: &str, dim_color: Color) -> Vec<TextSpan> {
-    let Some(dot) = text.find('.') else {
-        return Vec::new();
-    };
-    let frac = &text[dot + 1..];
-    let trimmed = frac.trim_end_matches('0').len();
-    if trimmed < frac.len() {
-        vec![TextSpan {
-            start: dot + 1 + trimmed,
-            end: text.len(),
-            color: Some(dim_color),
-            font_weight: None,
-            font_slant: None,
-            underline: None,
-        }]
-    } else {
-        Vec::new()
-    }
 }
 
 fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {

@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
 use bitflags::bitflags;
@@ -14,10 +14,10 @@ use time::UtcOffset;
 use ui::{
     controls::{
         feedback::{AlertTone, ToastItem, ToastTone},
+        icon::IconName,
         menu::{ContextMenu, MenuEntry, MenuItem},
         tabs::TabBarHandle,
     },
-    kit::icon::IconName,
     math::LogicalPoint,
     tree::NodeId,
 };
@@ -142,7 +142,7 @@ pub struct HyperliquidWalletWidget {
     overview_sort_mode: u8,
     overview_rows_cache: Vec<OverviewWalletRow>,
     single_top_positions_cache: Vec<PerpPositionRow>,
-    activity_cache: Vec<ActivityEvent>,
+    activity_cache: VecDeque<ActivityEvent>,
     pending_live_feed_events: Vec<ActivityEvent>,
     live_feed_incremental_valid: bool,
     analytics_cache: PortfolioAnalyticsOutput,
@@ -434,17 +434,16 @@ impl HyperliquidWalletWidget {
                     self.last_ingested_activity_seq = new_events[0].seq;
                     self.evaluate_activity_alerts(ctx, &new_events, now_ms);
                     let keep_old = ACTIVITY_RING_CAP.saturating_sub(new_events.len());
-                    let old_cache = std::mem::take(&mut self.activity_cache);
-                    let mut next_cache =
-                        Vec::with_capacity((new_events.len() + keep_old).min(ACTIVITY_RING_CAP));
-                    next_cache.extend(new_events.iter().cloned());
-                    if keep_old > 0 {
-                        next_cache.extend(old_cache.into_iter().take(keep_old));
+                    if self.activity_cache.capacity() < ACTIVITY_RING_CAP {
+                        let extra = ACTIVITY_RING_CAP.saturating_sub(self.activity_cache.len());
+                        self.activity_cache.reserve(extra);
                     }
-                    if next_cache.len() > ACTIVITY_RING_CAP {
-                        next_cache.truncate(ACTIVITY_RING_CAP);
+                    self.activity_cache.truncate(keep_old);
+                    for ev in new_events.iter().rev() {
+                        if self.activity_cache.len() < ACTIVITY_RING_CAP {
+                            self.activity_cache.push_front(ev.clone());
+                        }
                     }
-                    self.activity_cache = next_cache;
                     if self.config.active_tab == DomainTab::Activity
                         && self.config.activity_subtab == ActivitySubTab::LiveFeed
                     {
@@ -480,6 +479,7 @@ impl HyperliquidWalletWidget {
         let tr = ctx.host.language.translate();
         let wall_ms = SystemWalletClock.now_ms();
         let mut max_seq = self.last_seen_activity_seq;
+        let mut last_wallet: Option<(EvmAddress, SmolStr, bool)> = None;
         for ev in events.iter().rev() {
             if ev.seq <= self.last_seen_activity_seq {
                 continue;
@@ -487,10 +487,17 @@ impl HyperliquidWalletWidget {
             if ev.seq > max_seq {
                 max_seq = ev.seq;
             }
-            let (label, wallet_alerts) = book.document.wallet(ev.wallet).map_or_else(
-                || (format_short_address(ev.wallet), true),
-                |w| (w.display_name(), w.alerts_enabled),
-            );
+            let (label, wallet_alerts) = match &last_wallet {
+                Some((addr, lbl, alerts)) if *addr == ev.wallet => (lbl.clone(), *alerts),
+                _ => {
+                    let resolved = book.document.wallet(ev.wallet).map_or_else(
+                        || (format_short_address(ev.wallet), true),
+                        |w| (w.display_name(), w.alerts_enabled),
+                    );
+                    last_wallet = Some((ev.wallet, resolved.0.clone(), resolved.1));
+                    resolved
+                }
+            };
             if let Some(em) = self.alert_engine.evaluate_activity(
                 ev,
                 label.as_str(),
@@ -950,13 +957,8 @@ impl HyperliquidWalletWidget {
                     ctx,
                 );
             }
-            ViewAction::OverviewScrollDelta(delta) => {
-                self.overview.scroll_by(delta);
-                self.warm.overview_scroll_y = self.overview.scroll_y();
-                self.dirty |= DirtyFlags::OVERVIEW_POOL;
-            }
             ViewAction::OverviewScrollTo(off) => {
-                self.overview.set_scroll_y(off);
+                self.overview.set_scroll_y(ctx.ui.window, off);
                 self.warm.overview_scroll_y = self.overview.scroll_y();
                 self.dirty |= DirtyFlags::OVERVIEW_POOL;
             }
@@ -1003,22 +1005,13 @@ impl HyperliquidWalletWidget {
                     self.dirty |= DirtyFlags::TABLE_LAYOUT | DirtyFlags::TABLE_VIEWPORT;
                 }
             }
-            ViewAction::TableScrollDelta {
-                delta_x,
-                delta_y,
-                shift,
-            } => {
-                self.table.scroll_by(delta_x, delta_y, shift);
-                self.warm.table_scroll_y = self.table.scroll_y();
-                self.dirty |= DirtyFlags::TABLE_VIEWPORT;
-            }
             ViewAction::TableScrollYTo(off) => {
-                self.table.set_scroll_y(off);
+                self.table.set_scroll_y(ctx.ui.window, off);
                 self.warm.table_scroll_y = self.table.scroll_y();
                 self.dirty |= DirtyFlags::TABLE_VIEWPORT;
             }
             ViewAction::TableScrollXTo(off) => {
-                self.table.set_scroll_x(off);
+                self.table.set_scroll_x(ctx.ui.window, off);
                 self.dirty |= DirtyFlags::TABLE_VIEWPORT;
             }
             ViewAction::TableViewportResized { width, height } => {
@@ -2140,6 +2133,7 @@ impl HyperliquidWalletWidget {
                         self.config.activity_subtab,
                     )
                     .unwrap_or(TableKind::Perps);
+                    let activity_slice = self.activity_cache.make_contiguous();
                     let (rows, staking, empty_key) = build_table_rows(
                         self.config.active_tab,
                         self.config.positions_subtab,
@@ -2148,7 +2142,7 @@ impl HyperliquidWalletWidget {
                         &self.config.scope,
                         book,
                         &self.engine,
-                        &self.activity_cache,
+                        activity_slice,
                         self.warm.dex_filter.as_deref(),
                         self.config.dust_filter,
                         self.warm.feed_category_filter,
@@ -2428,6 +2422,7 @@ impl HyperliquidWalletWidget {
                             if needs_hist {
                                 self.sync_pending_wallet_history();
                             }
+                            let activity_slice = self.activity_cache.make_contiguous();
                             let (rows, staking, ekey) = build_table_rows(
                                 self.config.active_tab,
                                 self.config.positions_subtab,
@@ -2436,7 +2431,7 @@ impl HyperliquidWalletWidget {
                                 &self.config.scope,
                                 book,
                                 &self.engine,
-                                &self.activity_cache,
+                                activity_slice,
                                 self.warm.dex_filter.as_deref(),
                                 self.config.dust_filter,
                                 self.warm.feed_category_filter,
@@ -2465,6 +2460,7 @@ impl HyperliquidWalletWidget {
                                     !self.config.scope.is_single_wallet(),
                                 );
                                 self.table.set_data_and_project(
+                                    ctx.ui.window,
                                     kind,
                                     cols,
                                     rows,
@@ -2487,8 +2483,7 @@ impl HyperliquidWalletWidget {
                         }
                         if need_layout || full_proj {
                             self.table.sync_layout_and_header(
-                                ctx.ui.window,
-                                &ctx.ui.theme,
+                                &mut ctx.ui,
                                 self.viewport.width_tier,
                                 &ctx.host.language,
                             );
@@ -2701,7 +2696,7 @@ impl Widget for HyperliquidWalletWidget {
             Rc::clone(&actions),
             dispatcher.clone(),
         );
-        overview.set_scroll_y(warm.overview_scroll_y);
+        overview.set_scroll_y(ctx.ui.window, warm.overview_scroll_y);
 
         let mut table = TableView::mount(
             shell.table_host(),
@@ -2710,7 +2705,7 @@ impl Widget for HyperliquidWalletWidget {
             Rc::clone(&actions),
             dispatcher.clone(),
         );
-        table.set_scroll_y(warm.table_scroll_y);
+        table.set_scroll_y(ctx.ui.window, warm.table_scroll_y);
 
         let analytics = AnalyticsView::mount(
             shell.analytics_host(),
@@ -2758,7 +2753,7 @@ impl Widget for HyperliquidWalletWidget {
             overview_sort_mode: 0,
             overview_rows_cache: Vec::new(),
             single_top_positions_cache: Vec::new(),
-            activity_cache: Vec::new(),
+            activity_cache: VecDeque::new(),
             pending_live_feed_events: Vec::new(),
             live_feed_incremental_valid: false,
             analytics_cache: PortfolioAnalyticsOutput::default(),
@@ -2868,7 +2863,7 @@ impl Widget for HyperliquidWalletWidget {
         self.shell
             .on_theme_or_locale(&mut ctx.ui, &ctx.host.language, &self.config);
         self.overview
-            .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+            .on_theme_or_locale(&mut ctx.ui, &ctx.host.language);
         self.table
             .on_theme_or_locale(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
         self.analytics

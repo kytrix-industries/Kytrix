@@ -21,8 +21,10 @@ use market_model::{
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    controls::feedback::{ToastItem, ToastTone},
-    kit::icon::IconName,
+    controls::{
+        feedback::{ToastItem, ToastTone},
+        icon::IconName,
+    },
     math::{LogicalPoint, clamp_f32, clamp_f64, px},
     style::{LayoutStyle, VisualStyle},
     tree::NodeId,
@@ -64,9 +66,9 @@ use crate::{
         TranslationRequestOutcome,
     },
     store::{
-        DEFAULT_BOOK_WINDOW_ROWS, GroupedBookSnapshot, PredictionBookEngine, PredictionMarketWarm,
-        ScannerStore, SeriesStore, TradeTapeRing, TranslationCache, VenueScannerStatus,
-        primary_leg_of_market,
+        DEFAULT_BOOK_WINDOW_ROWS, GroupedBookSnapshot, MAX_BOOK_WINDOW_ROWS, PredictionBookEngine,
+        PredictionMarketWarm, ScannerStore, SeriesStore, TradeTapeRing, TranslationCache,
+        VenueScannerStatus, primary_leg_of_market,
     },
     view::{
         actions::{
@@ -84,7 +86,6 @@ use crate::{
         rules::RulesOverlayState,
         scanner::ScannerView,
         subpanel::SubPanelContainer,
-        text_sync::MAX_VIRTUAL_POOL_SLOTS,
     },
     viewport::{
         BreakpointTier, ChartViewport, DetailHostMode, DetailInlineDock, DetailInlinePrefs,
@@ -910,7 +911,7 @@ impl PredictionMarketBody {
             .map_or(DEFAULT_BOOK_WINDOW_ROWS, |b| b.required_window_rows(window));
         required
             .saturating_add(4)
-            .clamp(DEFAULT_BOOK_WINDOW_ROWS, MAX_VIRTUAL_POOL_SLOTS)
+            .clamp(DEFAULT_BOOK_WINDOW_ROWS, MAX_BOOK_WINDOW_ROWS)
     }
 
     fn mark_scanner_venues_loading(&mut self, venues: Vec<VenueId>, manual: bool) {
@@ -2367,12 +2368,6 @@ impl PredictionMarketBody {
                 ViewAction::ScannerOverflowDismissed(pid) => {
                     self.chrome.on_scanner_overflow_dismissed(pid);
                 }
-                ViewAction::ScannerScrollBy(dy) => {
-                    if let Some(sv) = &mut self.scanner_view {
-                        sv.scroll_by(dy, self.scanner.visible_len(), ctx.ui.window);
-                        self.dirty.insert(DirtyFlags::SCANNER);
-                    }
-                }
                 ViewAction::ScannerSetScroll(off) => {
                     if let Some(sv) = &mut self.scanner_view {
                         sv.set_scroll_y(off, self.scanner.visible_len(), ctx.ui.window);
@@ -3106,21 +3101,11 @@ impl PredictionMarketBody {
                         }
                     }
                 }
-                ViewAction::OutcomesScrollBy(dy) => {
-                    let count = self.event_detail.as_ref().map_or(0, |d| d.markets.len());
-                    if let Some(sub) = &mut self.subpanel
-                        && let Some(ov) = sub.outcomes_mut()
-                    {
-                        ov.scroll_by(dy, count, ctx.ui.window);
-                        self.dirty.insert(DirtyFlags::OUTCOMES);
-                    }
-                }
                 ViewAction::OutcomesSetScroll(off) => {
-                    let count = self.event_detail.as_ref().map_or(0, |d| d.markets.len());
                     if let Some(sub) = &mut self.subpanel
                         && let Some(ov) = sub.outcomes_mut()
                     {
-                        ov.set_scroll_y(off, count, ctx.ui.window);
+                        ov.set_scroll_y(off, ctx.ui.window);
                         self.dirty.insert(DirtyFlags::OUTCOMES);
                     }
                 }
@@ -3142,32 +3127,6 @@ impl PredictionMarketBody {
                             .group_into(norm, win_rows, fallback, &mut self.book_snapshot);
                         self.dirty.insert(DirtyFlags::BOOK | DirtyFlags::DEPTH);
                         ctx.mark_config_dirty();
-                    }
-                }
-                ViewAction::BookScrollBy { is_ask, delta_y } => {
-                    let total = if is_ask {
-                        self.book_snapshot.asks.len()
-                    } else {
-                        self.book_snapshot.bids.len()
-                    };
-                    if let Some(sub) = &mut self.subpanel
-                        && let Some(bv) = sub.book_mut()
-                    {
-                        bv.scroll_side_by(is_ask, delta_y, total, ctx.ui.window);
-                        self.dirty.insert(DirtyFlags::BOOK);
-                    }
-                }
-                ViewAction::BookSetScroll { is_ask, row } => {
-                    let total = if is_ask {
-                        self.book_snapshot.asks.len()
-                    } else {
-                        self.book_snapshot.bids.len()
-                    };
-                    if let Some(sub) = &mut self.subpanel
-                        && let Some(bv) = sub.book_mut()
-                    {
-                        bv.set_side_scroll(is_ask, row, total, ctx.ui.window);
-                        self.dirty.insert(DirtyFlags::BOOK);
                     }
                 }
                 ViewAction::BookHover { is_ask, position } => {
@@ -3240,14 +3199,6 @@ impl PredictionMarketBody {
                     tab.config.whale_sound_enabled = !tab.config.whale_sound_enabled;
                     self.dirty.insert(DirtyFlags::TRADES | DirtyFlags::STREAMS);
                     ctx.mark_config_dirty();
-                }
-                ViewAction::TradesScrollBy(dy) => {
-                    if let Some(sub) = &mut self.subpanel
-                        && let Some(tv) = sub.trades_mut()
-                    {
-                        tv.scroll_by(dy, self.trades.filtered_indices().len(), ctx.ui.window);
-                        self.dirty.insert(DirtyFlags::TRADES);
-                    }
                 }
                 ViewAction::TradesSetScroll(off) => {
                     if let Some(sub) = &mut self.subpanel

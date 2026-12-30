@@ -12,7 +12,7 @@ use market_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::ChartLayer, finance::plot_frame::PlotRect, reactive::ReactiveRuntime, theme::Theme,
+    canvas::CanvasLayer, controls::plot::scale::PlotRect, reactive::ReactiveRuntime, theme::Theme,
 };
 use widget::services::LanguageState;
 
@@ -170,7 +170,7 @@ fn base_scene_and_hover_eval_render_candles_volume_guides_dimming_and_ruler() {
         .content
         .layers
         .iter()
-        .filter(|l| matches!(l, ChartLayer::Bars(_)))
+        .filter(|l| matches!(l, CanvasLayer::Bars(_)))
         .count();
     assert_eq!(bar_layers, 2);
 
@@ -314,12 +314,12 @@ fn make_buffer(leg: &PredictionLegRef, pairs: &[(i64, i64)]) -> SeriesBuffer {
     buf
 }
 
-fn hover_disc_count(content: &ui::chart::ChartContent) -> usize {
+fn hover_disc_count(content: &ui::canvas::CanvasContent) -> usize {
     content
         .layers
         .iter()
         .map(|layer| match layer {
-            ChartLayer::Discs(discs) => discs.len(),
+            CanvasLayer::Discs(discs) => discs.len(),
             _ => 0,
         })
         .sum()

@@ -142,7 +142,6 @@ pub enum ViewAction {
     RetryWallet(EvmAddress),
     RetryAllFailed,
     InspectWallet(EvmAddress),
-    OverviewScrollDelta(f32),
     OverviewScrollTo(f32),
     OverviewViewportResized {
         width: f32,
@@ -156,11 +155,6 @@ pub enum ViewAction {
     OverviewCurveLeave,
     OverviewTopPosClick(ListingKey),
     TableSortColumn(u8),
-    TableScrollDelta {
-        delta_x: f32,
-        delta_y: f32,
-        shift: bool,
-    },
     TableScrollYTo(f32),
     TableScrollXTo(f32),
     TableViewportResized {

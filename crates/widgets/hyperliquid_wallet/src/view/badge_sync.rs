@@ -3,13 +3,16 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     color::Color,
-    controls::feedback::{Badge, BadgeTone},
+    context::UiContext,
+    controls::{
+        feedback::{Badge, BadgeTone},
+        text::{RetainedTextHandle, RetainedTextMode},
+    },
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::context::UiContext,
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{TextRole, Theme},
     tree::NodeId,
 };
@@ -17,7 +20,6 @@ use ui::{
 use crate::{
     format::format_relative_age,
     model::{EffectiveStreamKind, StreamHealth, WalletStreamStatus},
-    view::text_sync::FixedBoxText,
 };
 
 const STREAM_BADGE_H_PX: f32 = 20.0;
@@ -72,7 +74,7 @@ fn badge_label_style(theme: &Theme, fg: Color) -> TextStyle {
 
 pub struct StreamBadge {
     root: NodeId,
-    label: FixedBoxText,
+    label: RetainedTextHandle,
     compact_fixed: bool,
     last_label: SmolStr,
     last_tone: BadgeTone,
@@ -103,9 +105,15 @@ impl StreamBadge {
         ctx.set_layout_style(label_node, LayoutStyle::default().width_percent(1.0));
         ctx.window.set_pointer_transparent(label_node, true);
         let ts = badge_label_style(theme, fg);
-        let mut label = FixedBoxText::new(label_node, initial_label.clone(), &ts);
+        let mut label = RetainedTextHandle::adopt(
+            label_node,
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
+            initial_label.clone(),
+            ts.clone(),
+        );
         label.invalidate_style();
-        label.sync_styled(ctx.window, initial_label.clone(), ts);
+        label.set_text_content(ctx.window, TextContent::styled(initial_label.clone(), ts));
 
         ctx.set_cursor(root, Cursor::Default);
         for phase in [EventPhase::Target, EventPhase::Bubble] {
@@ -192,12 +200,11 @@ impl StreamBadge {
                 );
             }
             let ts = badge_label_style(theme, fg);
-            if is_compact {
-                self.label.sync_styled(window, label.clone(), ts);
-            } else {
+            if !is_compact {
                 self.label.invalidate_style();
-                self.label.sync_styled(window, label.clone(), ts);
             }
+            self.label
+                .set_text_content(window, TextContent::styled(label.clone(), ts));
             self.last_label = label;
             self.last_tone = tone;
         }
@@ -220,7 +227,8 @@ impl StreamBadge {
         );
         let ts = badge_label_style(theme, fg);
         self.label.invalidate_style();
-        self.label.sync_styled(window, self.last_label.clone(), ts);
+        self.label
+            .set_text_content(window, TextContent::styled(self.last_label.clone(), ts));
     }
 }
 

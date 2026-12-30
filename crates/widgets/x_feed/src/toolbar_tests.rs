@@ -5,8 +5,9 @@ use i18n::{locale::Locale, translate::Translate};
 use smol_str::SmolStr;
 use ui::{
     app::App,
+    context::UiContext,
+    controls::icon::IconName,
     headless::dump_dom_nodes,
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
     theme::{Theme, ThemeConfig},

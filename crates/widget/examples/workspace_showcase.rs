@@ -13,15 +13,16 @@ use market_model::{
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
-    chart::{BarInstance, ChartContent, ChartLayer},
-    controls::feedback::{Badge, BadgeTone},
-    finance::{
-        depth_bar::{DepthRow, DepthSide},
-        metric::{FeedStatus, FeedStatusPill},
-        numeric::NumericText,
+    canvas::{BarInstance, CanvasContent, CanvasLayer},
+    context::{UiContext, WindowBackdropRoot},
+    controls::{
+        feedback::{Badge, BadgeTone},
+        icon::IconName,
+        plot::frame::{PlotFrame, PlotFrameConfig},
+        row_fill::{RowFill, RowFillAnchor},
     },
+    format::format_percent,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, format::format_percent, icon::IconName, surface::CanvasRoot},
     math::{LogicalEdges, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -95,7 +96,7 @@ fn sym(symbol: &'static str) -> InstrumentSelection {
     ))
 }
 
-fn sample_candle_chart(seed: f32, base: f32, ctx: &UiContext<'_>) -> ChartContent {
+fn sample_candle_chart(seed: f32, base: f32, ctx: &UiContext<'_>) -> CanvasContent {
     let deltas = [
         1.2f32, 1.8, -0.9, 1.5, 2.3, -1.1, 0.8, 2.7, -0.6, 1.7, -1.9, -0.7, 1.4, 2.1, 0.9, -1.3,
         2.2, 2.9, -1.0, 0.9, 1.9, -0.8, 1.5, 2.1, -1.5, 1.2, 2.0, 1.3, -0.7, 1.8, 2.4, -0.9, 1.4,
@@ -132,8 +133,8 @@ fn sample_candle_chart(seed: f32, base: f32, ctx: &UiContext<'_>) -> ChartConten
             color,
         ));
     }
-    ChartContent {
-        layers: vec![ChartLayer::Bars(bars)],
+    CanvasContent {
+        layers: vec![CanvasLayer::Bars(bars)],
         version: 1,
     }
 }
@@ -204,25 +205,42 @@ impl InstrumentTabBehavior for ShowcaseCandlestickBody {
             ctx.ui.theme.palette.text_primary,
             LayoutStyle::default(),
         );
-        NumericText::raw(price_str)
-            .role(TextRole::DisplayKpi)
-            .color(ctx.ui.theme.palette.text_primary)
-            .mount(&mut ctx.ui, left, LayoutStyle::default());
-        NumericText::raw(format_percent(delta, 2, true))
-            .color(ctx.ui.theme.market_color(delta >= 0.0))
-            .mount(&mut ctx.ui, left, LayoutStyle::default());
-        FeedStatusPill::new(FeedStatus::Connected {
-            latency_ms: 8,
-            hz: 144,
-        })
-        .mount(&mut ctx.ui, top);
+        ctx.ui.mount_text(
+            left,
+            price_str,
+            TextRole::DisplayKpi,
+            ctx.ui.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+        ctx.ui.mount_text(
+            left,
+            format_percent(delta, 2, true),
+            TextRole::Numeric,
+            ctx.ui.theme.market_color(delta >= 0.0),
+            LayoutStyle::default(),
+        );
+        Badge::new("WS 8ms · 144Hz")
+            .tone(BadgeTone::Success)
+            .live_dot(true)
+            .mount(&mut ctx.ui, top);
 
         let chart = sample_candle_chart(seed, base, &ctx.ui);
-        ctx.ui.mount_chart(
+        let chart_host = ctx.ui.mount_box(
             root,
-            chart,
             LayoutStyle::default().size(px(856.0), px(406.0)),
+            VisualStyle::default(),
         );
+        let mut chart_frame = PlotFrame::mount(
+            &mut ctx.ui,
+            chart_host,
+            PlotFrameConfig::new("Showcase Candlestick")
+                .left_axis_width(None)
+                .right_axis_width(None)
+                .x_axis_height(0.0)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false),
+        );
+        chart_frame.set_base_canvas(ctx.ui.window, chart);
     }
 
     fn deactivate_tab(
@@ -311,6 +329,52 @@ impl InstrumentTabBehavior for ShowcaseOrderBookBody {
                 .gap(px(0.0), px(2.0)),
             VisualStyle::default(),
         );
+        let mount_depth_row = |ui: &mut UiContext<'_>,
+                               parent: NodeId,
+                               p: &str,
+                               q: &str,
+                               t: &str,
+                               f: f32,
+                               bid: bool| {
+            let pal = ui.theme.palette;
+            let (fg, bg) = if bid {
+                (pal.market_up, pal.market_up_soft)
+            } else {
+                (pal.market_down, pal.market_down_soft)
+            };
+            let row = ui.mount_box(
+                parent,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(px(22.0))
+                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                    .align_center()
+                    .justify_between()
+                    .relative()
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+            let mut fill = RowFill::new(bg)
+                .anchor(RowFillAnchor::Trailing)
+                .mount(ui, row);
+            fill.sync_geometry(ui.window, [0.0, 0.0, 260.0, 22.0], f, false);
+            ui.mount_text(row, p, TextRole::NumericCompact, fg, LayoutStyle::default());
+            ui.mount_text(
+                row,
+                q,
+                TextRole::NumericCompact,
+                pal.text_primary,
+                LayoutStyle::default(),
+            );
+            ui.mount_text(
+                row,
+                t,
+                TextRole::NumericCompact,
+                pal.text_muted,
+                LayoutStyle::default(),
+            );
+        };
         let asks = [
             ("215.12", "1,420.5", "8,940", 0.86),
             ("215.08", "980.2", "7,519", 0.72),
@@ -320,7 +384,7 @@ impl InstrumentTabBehavior for ShowcaseOrderBookBody {
             ("214.90", "185.0", "5,171", 0.19),
         ];
         for (p, q, t, f) in asks {
-            DepthRow::new(p, q, t, f, DepthSide::Ask).mount(&mut ctx.ui, col);
+            mount_depth_row(&mut ctx.ui, col, p, q, t, f, false);
         }
         let spread = ctx.ui.mount_box(
             col,
@@ -335,10 +399,13 @@ impl InstrumentTabBehavior for ShowcaseOrderBookBody {
                 .with_background(ctx.ui.theme.palette.section_card)
                 .with_radius(ctx.ui.theme.radius.base),
         );
-        NumericText::raw("214.86")
-            .role(TextRole::DisplayKpi)
-            .color(ctx.ui.theme.palette.market_up)
-            .mount(&mut ctx.ui, spread, LayoutStyle::default());
+        ctx.ui.mount_text(
+            spread,
+            "214.86",
+            TextRole::DisplayKpi,
+            ctx.ui.theme.palette.market_up,
+            LayoutStyle::default(),
+        );
         ctx.ui.mount_text(
             spread,
             SmolStr::new_static("Spread 0.04 (0.02%)"),
@@ -355,7 +422,7 @@ impl InstrumentTabBehavior for ShowcaseOrderBookBody {
             ("214.60", "1,640.2", "5,351", 0.94),
         ];
         for (p, q, t, f) in bids {
-            DepthRow::new(p, q, t, f, DepthSide::Bid).mount(&mut ctx.ui, col);
+            mount_depth_row(&mut ctx.ui, col, p, q, t, f, true);
         }
     }
 
@@ -511,13 +578,20 @@ impl ShowcaseWatchlist {
                 },
                 LayoutStyle::default().width(px(112.0)),
             );
-            NumericText::raw(price)
-                .role(TextRole::Numeric)
-                .color(ctx.ui.theme.palette.text_primary)
-                .mount(&mut ctx.ui, row, LayoutStyle::default());
-            NumericText::raw(format_percent(chg, 2, true))
-                .color(ctx.ui.theme.market_color(chg >= 0.0))
-                .mount(&mut ctx.ui, row, LayoutStyle::default());
+            ctx.ui.mount_text(
+                row,
+                price,
+                TextRole::Numeric,
+                ctx.ui.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+            ctx.ui.mount_text(
+                row,
+                format_percent(chg, 2, true),
+                TextRole::Numeric,
+                ctx.ui.theme.market_color(chg >= 0.0),
+                LayoutStyle::default(),
+            );
             ctx.ui.mount_text(
                 row,
                 SmolStr::new_static(vol),
@@ -656,7 +730,7 @@ fn render_workspace(out_path: &str) {
     let stage_host = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        let canvas = CanvasRoot::mount(
+        let canvas = WindowBackdropRoot::mount(
             &mut ui,
             LayoutStyle::default()
                 .column()

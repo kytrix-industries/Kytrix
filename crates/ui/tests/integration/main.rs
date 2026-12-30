@@ -1,7 +1,7 @@
 mod controls_inputs;
 mod controls_overlays;
 mod controls_scrollbars;
-mod finance_charts;
+mod controls_viz;
 mod headless_visual_a11y;
 mod layout_scene_damage;
 #[cfg(target_os = "macos")]

@@ -40,7 +40,7 @@ use parking_lot::Mutex;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::ChartLayer,
+    canvas::CanvasLayer,
     event::Modifiers,
     headless::HeadlessBackend,
     math::{CornerRadii, LogicalRect, LogicalSize, ScaleFactor, px},
@@ -450,19 +450,13 @@ fn click_node_center(harness: &mut WidgetHarness, node: ui::tree::NodeId) {
     );
 }
 
-fn drag_mt_scrollbar(
-    harness: &mut WidgetHarness,
-    sb: &ui::controls::scrollbar::OverlayScrollbarHandle,
-    dy: f32,
-) {
-    let dpr = harness.window().scale().value().max(1.0);
-    let hit_ov = harness
-        .window()
-        .node_motion(sb.hit_target())
-        .rect_override()
-        .expect("hit target rect");
-    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
-    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+fn drag_lane_scrollbar(harness: &mut WidgetHarness, viewport_node: ui::tree::NodeId, dy: f32) {
+    let vp_rect = harness.rect_of(viewport_node);
+    let cx = vp_rect.origin.x.value() + vp_rect.size.width.value()
+        - ui::controls::scroll_area::ScrollbarMetrics::HIT_TARGET_THICKNESS_PX * 0.5;
+    let cy = vp_rect.origin.y.value()
+        + ui::controls::scroll_area::ScrollbarMetrics::EDGE_INSET_PX
+        + 10.0;
     let start = ui::math::LogicalPoint::new(px(cx), px(cy));
     let end = ui::math::LogicalPoint::new(px(cx), px(cy + dy));
     harness.headless.inject_input(
@@ -975,9 +969,9 @@ fn display_modes_split_responsive_time_and_side_filters() {
             buys_r.size.height.0,
         ])
     );
-    let ChartLayer::Bars(buys_bars) = &wide
+    let CanvasLayer::Bars(buys_bars) = &wide
         .window()
-        .chart_content(buys_glyph)
+        .canvas_content(buys_glyph)
         .expect("buys glyph chart")
         .layers[0]
     else {
@@ -988,9 +982,9 @@ fn display_modes_split_responsive_time_and_side_filters() {
         buys_bars[0].body_color,
         theme.market_color(true).with_opacity(1.0)
     );
-    let ChartLayer::Bars(sells_bars_inactive) = &wide
+    let CanvasLayer::Bars(sells_bars_inactive) = &wide
         .window()
-        .chart_content(sells_glyph)
+        .canvas_content(sells_glyph)
         .expect("sells glyph chart")
         .layers[0]
     else {
@@ -1391,7 +1385,7 @@ fn scroll_pause_anchoring_jump_pill_single_and_independent_split() {
         .window()
         .visual_style(jump_pill)
         .expect("jump pill vis");
-    assert_eq!(jump_vis.border.width, px(0.0));
+    assert_eq!(jump_vis.border.width, px(1.0));
     assert_eq!(
         jump_vis.corner_radius,
         CornerRadii::all(jump_theme.radius.base)
@@ -1548,7 +1542,7 @@ fn hover_detail_card_displays_exact_trade_fields_whale_and_fills() {
         let row0 = host
             .lane_row_node(StreamLane::SplitBuy, 0)
             .expect("buy row 0");
-        harness.rect_of(row0)
+        harness.visual_rect_of(row0)
     };
     harness.hover(
         buy_row0_rect.origin.x.value() + buy_row0_rect.size.width.value() * 0.5,
@@ -1704,9 +1698,9 @@ fn buy_sell_coloring_market_scheme_pressure_timezone_and_locale_switching() {
         .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
         .expect("host")
         .mode_glyph_node(MarketTradesDisplayMode::Unified);
-    let ChartLayer::Bars(unified_asia_bars) = &harness
+    let CanvasLayer::Bars(unified_asia_bars) = &harness
         .window()
-        .chart_content(unified_glyph)
+        .canvas_content(unified_glyph)
         .expect("unified asia glyph")
         .layers[0]
     else {
@@ -2252,24 +2246,23 @@ fn floating_scrollbar_drag_split_hiding_and_jump_pill_coexistence() {
     });
     harness.pump_until_idle(60);
 
-    let (primary_sb, split_buy_sb, split_sell_sb, split_btn) = {
+    let (primary_vp, split_buy_vp, split_btn) = {
         let w = harness
             .manager
             .stage()
             .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
             .expect("mt");
+        assert!(w.is_lane_scrollbar_visible(StreamLane::Primary));
+        assert!(!w.is_lane_scrollbar_visible(StreamLane::SplitBuy));
+        assert!(!w.is_lane_scrollbar_visible(StreamLane::SplitSell));
         (
-            w.lane_scrollbar(StreamLane::Primary).clone(),
-            w.lane_scrollbar(StreamLane::SplitBuy).clone(),
-            w.lane_scrollbar(StreamLane::SplitSell).clone(),
+            w.lane_viewport_node(StreamLane::Primary),
+            w.lane_viewport_node(StreamLane::SplitBuy),
             w.mode_button_node(MarketTradesDisplayMode::Split),
         )
     };
-    assert!(primary_sb.is_visible());
-    assert!(!split_buy_sb.is_visible());
-    assert!(!split_sell_sb.is_visible());
 
-    drag_mt_scrollbar(&mut harness, &primary_sb, 500.0);
+    drag_lane_scrollbar(&mut harness, primary_vp, 500.0);
     {
         let w = harness
             .manager
@@ -2299,11 +2292,18 @@ fn floating_scrollbar_drag_split_hiding_and_jump_pill_coexistence() {
 
     harness.click_node(split_btn);
     harness.pump_until_idle(60);
-    assert!(!primary_sb.is_visible());
-    assert!(split_buy_sb.is_visible());
-    assert!(split_sell_sb.is_visible());
+    {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
+            .expect("mt");
+        assert!(!w.is_lane_scrollbar_visible(StreamLane::Primary));
+        assert!(w.is_lane_scrollbar_visible(StreamLane::SplitBuy));
+        assert!(w.is_lane_scrollbar_visible(StreamLane::SplitSell));
+    }
 
-    drag_mt_scrollbar(&mut harness, &split_buy_sb, 500.0);
+    drag_lane_scrollbar(&mut harness, split_buy_vp, 500.0);
     {
         let w = harness
             .manager

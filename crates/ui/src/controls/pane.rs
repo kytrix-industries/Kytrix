@@ -2,11 +2,9 @@ use smol_str::SmolStr;
 
 use crate::{
     app::LocalLayer,
-    kit::{
-        context::{UiContext, ls, row_c},
-        icon::IconName,
-        surface::Separator,
-    },
+    context::UiContext,
+    controls::{icon::IconName, surface::Separator},
+    internal::layout_helpers::{ls, row_c},
     math::{LogicalEdges, LogicalPx, px},
     theme::{IconSize, OverlaySurfaceRole, TextRole},
     tree::NodeId,

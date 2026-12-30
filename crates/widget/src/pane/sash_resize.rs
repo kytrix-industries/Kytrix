@@ -3,8 +3,8 @@ use smol_str::SmolStr;
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{LocalLayer, Window},
+    context::UiContext,
     controls::forms::{Kbd, KbdHandle},
-    kit::context::UiContext,
     math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     style::{InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextWrap},

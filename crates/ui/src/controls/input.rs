@@ -5,16 +5,17 @@ use smol_str::SmolStr;
 use crate::{
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors},
         feedback::Spinner,
+        icon::IconName,
     },
     event::{KeyCode, Modifiers, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::{UiContext, ls, row_bar, row_c},
-        icon::IconName,
+    internal::{
         interactive::attach_input_motion,
+        layout_helpers::{ls, row_bar, row_c},
     },
     math::{LogicalPx, px},
     style::{
@@ -25,7 +26,7 @@ use crate::{
         edit::TextEditor,
         shaper::{TextAlign, TextWrap},
     },
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, ControlSurfaceRole, IconSize, SurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -131,10 +132,10 @@ fn input_visual(
     disabled: bool,
 ) -> (VisualStyle, Color) {
     let p = theme.palette;
-    let role = if chrome_well {
-        SurfaceRole::ChromeWell
+    let base_vis = if chrome_well {
+        theme.surface_visual(SurfaceRole::ChromeWell)
     } else {
-        SurfaceRole::InputWell
+        theme.control_surface_visual(ControlSurfaceRole::InputWell)
     };
     let rest_b = if invalid {
         p.danger
@@ -143,7 +144,7 @@ fn input_visual(
     } else {
         Color::TRANSPARENT
     };
-    let mut vis = theme.surface_visual(role).with_border(px(1.0), rest_b);
+    let mut vis = base_vis.with_border(px(1.0), rest_b);
     if disabled {
         vis = vis.with_opacity(0.45);
     }

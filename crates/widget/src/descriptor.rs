@@ -4,7 +4,7 @@ use market_model::{
     venue::{CapabilityId, VenueId},
 };
 use ui::{
-    kit::icon::IconName,
+    controls::icon::IconName,
     math::{LogicalSize, px},
 };
 

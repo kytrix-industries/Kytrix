@@ -1,15 +1,18 @@
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    chart::{BarInstance, ChartContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
+    canvas::{BarInstance, CanvasContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
-    finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale, push_horizontal_grid},
-    math::{LogicalPoint, px},
+    controls::plot::{
+        scale::{AxisScale, NiceScale, PlotRect, compute_nice_scale},
+        series::push_horizontal_grid,
+    },
+    math::{LogicalPoint, clamp_f32, px},
 };
 
 use super::common::{
-    AxisTick, BaseSceneInput, BuiltBaseScene, HoverEvalInput, HoverFrameData, HudSnapshot,
-    HudToken, MetricAux, SceneScratch, YAxisGeometry, compute_x_ticks, push_horizontal_line,
-    push_price_overlay_layer, scale_ticks, value_to_y_band, y_to_value_band,
+    AxisTick, BaseSceneInput, BuiltBaseScene, HoverCursor, HoverEvalInput, HoverFrameData,
+    HudSnapshot, HudToken, MetricAux, SceneScratch, YAxisGeometry, compute_x_ticks,
+    push_horizontal_line, push_price_overlay_layer, scale_ticks, value_to_y_band, y_to_value_band,
 };
 use crate::{
     config::RatioViewMode,
@@ -19,6 +22,28 @@ use crate::{
     },
     viewport::{StatsXProjection, VisibleRange},
 };
+
+#[derive(Clone, Copy, Debug)]
+pub struct RatioHoverCtx {
+    pub mode: RatioViewMode,
+    pub visible_mean: Option<f64>,
+    pub visible_high: Option<f64>,
+    pub visible_low: Option<f64>,
+}
+
+struct RatioHudCtx<'a> {
+    metric: crate::model::MetricKind,
+    mode: RatioViewMode,
+    idx: usize,
+    visible_mean: Option<f64>,
+    visible_high: Option<f64>,
+    visible_low: Option<f64>,
+    effective_show_price: bool,
+    prices: Option<&'a crate::model::AlignedPriceSeries>,
+    price_tick: Option<data_core::decimal::Decimal>,
+    time_zone: time::UtcOffset,
+    has_time: bool,
+}
 
 pub fn build_equilibrium_split_mesh(
     points: &[LogicalPoint],
@@ -161,7 +186,7 @@ pub fn build_scene(
     let visible_low = (valid_count > 0).then_some(min_r);
     let visible_mean = ls.visible_mean(start, end);
 
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
     let (right_axis, latest_right_badge) = match mode {
         RatioViewMode::Ratio => {
             let (raw_min, raw_max) = if valid_count == 0 {
@@ -173,7 +198,7 @@ pub fn build_scene(
                 let pad = if span < 1e-6 { 0.1 } else { span * 0.08 };
                 ((lo - pad).max(0.0), hi + pad)
             };
-            let right_scale = compute_nice_scale(raw_min, raw_max, 5);
+            let right_scale = compute_nice_scale(raw_min, raw_max, 5, AxisScale::Linear);
 
             for &tick_val in &right_scale.ticks {
                 scratch.grid_ys.push(value_to_y_band(
@@ -186,6 +211,7 @@ pub fn build_scene(
             }
             push_horizontal_grid(
                 &mut content,
+                &mut scratch.layer_pool,
                 plot,
                 &scratch.grid_ys,
                 theme.palette.grid_line,
@@ -234,6 +260,7 @@ pub fn build_scene(
 
             push_horizontal_line(
                 &mut content,
+                &mut scratch.layer_pool,
                 plot.x,
                 plot.x + plot.width,
                 eq_y,
@@ -246,6 +273,7 @@ pub fn build_scene(
                     value_to_y_band(mean, right_scale.min, right_scale.max, plot.y, plot_bottom);
                 push_horizontal_line(
                     &mut content,
+                    &mut scratch.layer_pool,
                     plot.x,
                     plot.x + plot.width,
                     mean_y,
@@ -294,6 +322,7 @@ pub fn build_scene(
                 min: 0.0,
                 max: 1.0,
                 step: 0.25,
+                scale: AxisScale::Linear,
                 ticks: vec![0.0, 0.25, 0.5, 0.75, 1.0],
             };
             const SHARE_TICKS: [(f64, &str); 5] = [
@@ -310,13 +339,14 @@ pub fn build_scene(
             }
             push_horizontal_grid(
                 &mut content,
+                &mut scratch.layer_pool,
                 plot,
                 &scratch.grid_ys,
                 theme.palette.grid_line,
                 true,
             );
 
-            let bar_w = (proj.step_px as f32 * 0.62).clamp(1.0, 22.0);
+            let bar_w = clamp_f32(proj.step_px as f32 * 0.62, 1.0, 22.0);
             let gap = if plot.height > 40.0 { 1.0 } else { 0.0 };
             for (i, &ls_val) in (start..end).zip(&ls.long_share_f64[start..end]) {
                 if !ls_val.is_finite() {
@@ -348,6 +378,7 @@ pub fn build_scene(
             let eq_y = value_to_y_band(0.5, 0.0, 1.0, plot.y, plot_bottom);
             push_horizontal_line(
                 &mut content,
+                &mut scratch.layer_pool,
                 plot.x,
                 plot.x + plot.width,
                 eq_y,
@@ -405,18 +436,20 @@ pub fn build_scene(
 
     let rest_idx = end.saturating_sub(1);
     let rest_hud = build_hud(
-        input.metric,
         ls,
-        mode,
-        rest_idx,
-        visible_mean,
-        visible_high,
-        visible_low,
-        effective_show_price,
-        input.prices,
-        price_tick,
-        input.time_zone,
-        false,
+        RatioHudCtx {
+            metric: input.metric,
+            mode,
+            idx: rest_idx,
+            visible_mean,
+            visible_high,
+            visible_low,
+            effective_show_price,
+            prices: input.prices,
+            price_tick,
+            time_zone: input.time_zone,
+            has_time: false,
+        },
         theme,
         input.lang,
     );
@@ -442,25 +475,30 @@ pub fn build_scene(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_hover(
     ls: &LongShortRatioStore,
-    mode: RatioViewMode,
-    visible_mean: Option<f64>,
-    visible_high: Option<f64>,
-    visible_low: Option<f64>,
-    hovered_index: usize,
-    snapped_x: f32,
-    crosshair_y: f32,
+    ctx: RatioHoverCtx,
+    cursor: HoverCursor,
     input: &HoverEvalInput<'_>,
 ) -> HoverFrameData {
+    let RatioHoverCtx {
+        mode,
+        visible_mean,
+        visible_high,
+        visible_low,
+    } = ctx;
+    let HoverCursor {
+        hovered_index,
+        snapped_x,
+        crosshair_y,
+    } = cursor;
     let base = input.base;
     let theme = input.theme;
     let glow = theme.palette.glow;
     let plot_bottom = base.plot.y + base.plot.height;
     let price_tick = input.meta.map(|m| m.price_tick);
 
-    let mut hover_content = ChartContent::new();
+    let mut hover_content = CanvasContent::new();
     let mut beacons = Vec::with_capacity(2);
 
     match mode {
@@ -563,18 +601,20 @@ pub fn evaluate_hover(
         format_axis_time(ls.timestamps[hovered_index], input.time_zone),
     );
     let hud = build_hud(
-        input.metric,
         ls,
-        mode,
-        hovered_index,
-        visible_mean,
-        visible_high,
-        visible_low,
-        base.effective_show_price,
-        input.prices,
-        price_tick,
-        input.time_zone,
-        true,
+        RatioHudCtx {
+            metric: input.metric,
+            mode,
+            idx: hovered_index,
+            visible_mean,
+            visible_high,
+            visible_low,
+            effective_show_price: base.effective_show_price,
+            prices: input.prices,
+            price_tick,
+            time_zone: input.time_zone,
+            has_time: true,
+        },
         theme,
         input.lang,
     );
@@ -591,23 +631,25 @@ pub fn evaluate_hover(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_hud(
-    metric: crate::model::MetricKind,
     ls: &LongShortRatioStore,
-    mode: RatioViewMode,
-    idx: usize,
-    visible_mean: Option<f64>,
-    visible_high: Option<f64>,
-    visible_low: Option<f64>,
-    effective_show_price: bool,
-    prices: Option<&crate::model::AlignedPriceSeries>,
-    price_tick: Option<data_core::decimal::Decimal>,
-    time_zone: time::UtcOffset,
-    has_time: bool,
+    ctx: RatioHudCtx<'_>,
     theme: &ui::theme::Theme,
     lang: &widget::services::LanguageState,
 ) -> HudSnapshot {
+    let RatioHudCtx {
+        metric,
+        mode,
+        idx,
+        visible_mean,
+        visible_high,
+        visible_low,
+        effective_show_price,
+        prices,
+        price_tick,
+        time_zone,
+        has_time,
+    } = ctx;
     let mut hud = HudSnapshot {
         has_time,
         time_label: if has_time {

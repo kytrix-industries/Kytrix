@@ -1,7 +1,7 @@
 use market_model::market::{Adjustment, TimeFrame};
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
-use ui::kit::icon::IconName;
+use ui::controls::icon::IconName;
 use widget::{
     persistence::{WidgetConfig, WidgetConfigSchemaVersion},
     services::LanguageState,

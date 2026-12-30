@@ -20,7 +20,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     event::{InputKind, Modifiers, PointerButton},
     headless::HeadlessBackend,
-    math::{LogicalPoint, LogicalSize, px},
+    math::{LogicalPoint, LogicalSize, px, scale_logical_length},
     tree::NodeId,
 };
 use widget::{
@@ -745,4 +745,18 @@ pub fn right_click(h: &mut WidgetHarness, x: f32, y: f32) {
 
 pub fn assert_no_overlap(h: &WidgetHarness) {
     assertions::assert_no_visible_text_overlap(h.window());
+}
+
+pub fn snapped_height(logical_h: f32, dpr: f32) -> f32 {
+    let scale = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let h = if logical_h.is_finite() && logical_h > 0.0 {
+        logical_h
+    } else {
+        1.0
+    };
+    scale_logical_length(h, scale).max(1.0) / scale
 }

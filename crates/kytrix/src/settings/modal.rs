@@ -15,26 +15,25 @@ use kytrix_model::session::{AuthSessionState, SessionEntitlements};
 use smol_str::SmolStr;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
+        card::ActionCard,
         feedback::Badge,
-        input::{SearchInput, TextInput},
-        navigation::ScrollArea,
-        overlay::{ModalHandle, ModalPreset, ModalShell},
-    },
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
         icon::{Icon, IconName},
-        interactive::wire_click_handler,
+        input::{SearchInput, TextInput},
+        list_item::{ListItem, ListItemHandle},
+        overlay::{ModalHandle, ModalPreset, ModalShell},
+        scroll_area::ScrollArea,
         surface::Separator,
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, clamp_f32, px},
     reactive::{ReactiveRuntime, ScopeId, Signal},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, MarketColorScheme, SurfaceRole, TextRole, Theme},
-    tree::{FocusPolicy, NodeId},
+    theme::{ControlSize, IconSize, MarketColorScheme, TextRole, Theme},
+    tree::NodeId,
 };
 use widget::registry::WidgetRegistry;
 use zeroize::Zeroizing;
@@ -301,9 +300,7 @@ enum ActivePageView {
 struct NavRowHandle {
     page: SettingsPageId,
     section: SettingsSection,
-    row: NodeId,
-    icon_node: NodeId,
-    label_node: NodeId,
+    item: RefCell<ListItemHandle>,
 }
 
 struct SidebarShellNodes {
@@ -840,33 +837,9 @@ impl SettingsModal {
             let active = *rt.read(active_page_sig).expect("active_page");
             for item in nav_rows_act.iter() {
                 let is_active = item.page == active;
-                let vis = if is_active {
-                    VisualStyle::default()
-                        .with_background(theme_page.palette.accent_soft)
-                        .with_radius(theme_page.radius.base)
-                } else {
-                    VisualStyle::default().with_radius(theme_page.radius.base)
-                };
-                let _ = win.set_visual_style(item.row, vis);
-                let ic_col = if is_active {
-                    theme_page.palette.accent
-                } else {
-                    theme_page.palette.text_muted
-                };
-                Icon::new(nav_icon_for(item.page))
-                    .size(px(13.0))
-                    .color(ic_col)
-                    .update_node(win, item.icon_node, ic_col);
-                let fg = if is_active {
-                    theme_page.palette.accent
-                } else {
-                    theme_page.palette.text_primary
-                };
-                if let Some(mut c) = win.text_content(item.label_node).cloned() {
-                    c.style_override = Some(theme_page.text_style(TextRole::ControlLabel, fg));
-                    c.version = c.version.wrapping_add(1);
-                    win.set_text_content(item.label_node, c);
-                }
+                item.item
+                    .borrow_mut()
+                    .set_selected(win, is_active, &theme_page);
             }
         });
 
@@ -915,9 +888,12 @@ impl SettingsModal {
                     .height(px(28.0))
                     .padding(LogicalEdges::xy(sp.sm, px(0.0)))
                     .align_center()
-                    .gap(sp.sm, px(0.0));
-                let _ = win
-                    .set_layout_style(item.row, if vis { row_lay } else { row_lay.display_none() });
+                    .gap(sp.sm, px(0.0))
+                    .flex_shrink(0.0)
+                    .overflow_hidden();
+                let root = item.item.borrow().root();
+                let _ =
+                    win.set_layout_style(root, if vis { row_lay } else { row_lay.display_none() });
             }
         });
 
@@ -1526,60 +1502,25 @@ impl SettingsModal {
             );
             for item in items {
                 let is_active = self.active_page == item.id;
-                let item_vis = if is_active {
-                    VisualStyle::default()
-                        .with_background(ui.theme.palette.accent_soft)
-                        .with_radius(ui.theme.radius.base)
-                } else {
-                    VisualStyle::default().with_radius(ui.theme.radius.base)
-                };
-                let row = ui.mount_box(
-                    group,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .height(px(28.0))
-                        .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-                        .align_center()
-                        .gap(sp.sm, px(0.0)),
-                    item_vis,
-                );
                 let label = search::page_label(item.id, tr);
-                ui.set_a11y(row, accesskit::Role::Tab, label.clone(), None);
-                ui.set_focusable(row, FocusPolicy::TabStop);
-                ui.set_cursor(row, Cursor::Pointer);
-
                 let page_id = item.id;
                 let nav_actions = Rc::clone(&self.actions);
-                wire_click_handler(ui, row, false, move || {
-                    push_action(&nav_actions, SettingsAction::SelectPage(page_id));
-                });
-
-                let icon_node = Icon::new(nav_icon_for(item.id))
-                    .size(px(13.0))
-                    .color(if is_active {
-                        ui.theme.palette.accent
-                    } else {
-                        ui.theme.palette.text_muted
-                    })
-                    .mount(ui, row);
-                let label_node = ui.mount_text(
-                    row,
-                    label,
-                    TextRole::ControlLabel,
-                    if is_active {
-                        ui.theme.palette.accent
-                    } else {
-                        ui.theme.palette.text_primary
-                    },
-                    LayoutStyle::default().flex_grow(1.0),
-                );
+                let list_item = ListItem::new(label)
+                    .leading_icon(nav_icon_for(item.id))
+                    .icon_size(IconSize::Xs)
+                    .height(px(28.0))
+                    .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                    .gap(sp.sm)
+                    .label_role(TextRole::ControlLabel)
+                    .selected(is_active)
+                    .a11y_role(accesskit::Role::Tab)
+                    .mount_with(ui, group, move || {
+                        push_action(&nav_actions, SettingsAction::SelectPage(page_id));
+                    });
                 nav_rows.push(NavRowHandle {
                     page: item.id,
                     section,
-                    row,
-                    icon_node,
-                    label_node,
+                    item: RefCell::new(list_item),
                 });
             }
         }
@@ -1622,38 +1563,24 @@ impl SettingsModal {
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
-        let card_vis = if is_selected {
-            VisualStyle::default()
-                .with_background(ui.theme.palette.accent_soft)
-                .with_radius(ui.theme.radius.base)
-        } else {
-            ui.theme.surface_visual(SurfaceRole::SectionCard)
-        };
-        let card = ui.mount_box(
-            wrap,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .padding(LogicalEdges::xy(sp.sm, sp.sm))
-                .align_center()
-                .gap(sp.sm, px(0.0)),
-            card_vis,
-        );
-        ui.set_a11y(
-            card,
-            accesskit::Role::Button,
-            tr.text("shell.settings.account_title"),
-            None,
-        );
-        ui.set_focusable(card, FocusPolicy::TabStop);
-        ui.set_cursor(card, Cursor::Pointer);
         let card_actions = Rc::clone(&self.actions);
-        wire_click_handler(ui, card, false, move || {
-            push_action(
-                &card_actions,
-                SettingsAction::SelectPage(SettingsPageId::Account),
-            );
-        });
+        let card = ActionCard::new(tr.text("shell.settings.account_title"))
+            .selected(is_selected)
+            .layout(
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .padding(LogicalEdges::xy(sp.sm, sp.sm))
+                    .align_center()
+                    .gap(sp.sm, px(0.0)),
+            )
+            .mount_with(ui, wrap, move || {
+                push_action(
+                    &card_actions,
+                    SettingsAction::SelectPage(SettingsPageId::Account),
+                );
+            })
+            .root();
 
         match ctx.auth_state {
             AuthSessionState::SignedIn(identity) => {
@@ -1703,7 +1630,10 @@ impl SettingsModal {
                         .with_background(ui.theme.palette.control)
                         .with_radius(ui.theme.radius.pill),
                 );
-                account::mount_user_silhouette(ui, icon_box, 15.0);
+                Icon::new(IconName::User)
+                    .size(px(15.0))
+                    .color(ui.theme.palette.text_secondary)
+                    .mount(ui, icon_box);
                 let col = ui.mount_box(
                     card,
                     LayoutStyle::default()

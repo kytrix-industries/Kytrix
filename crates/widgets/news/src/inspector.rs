@@ -9,16 +9,18 @@ use kytrix_model::domains::NewsKind;
 use smol_str::SmolStr;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
+        card::SectionCard,
         feedback::{
             AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, Spinner,
         },
-        forms::SectionCard,
-        navigation::{ScrollArea, ScrollAreaHandle},
+        icon::IconName,
         overlay::{ModalHandle, ModalPreset, ModalShell},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
+        surface::Separator,
     },
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextWrap},

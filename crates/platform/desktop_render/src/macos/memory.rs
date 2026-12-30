@@ -19,7 +19,7 @@ use objc2_metal::{
 use crate::{
     capacity::surface_err,
     error::RenderError,
-    packet::{EffectQuad, GpuBrandLoader, GpuChartGlow, GpuChartVertex, GpuClipEntry, TexQuad},
+    packet::{EffectQuad, GpuBrandLoader, GpuCanvasGlow, GpuCanvasVertex, GpuClipEntry, TexQuad},
 };
 
 pub(crate) const MAX_IN_FLIGHT_FRAMES: usize = 3;
@@ -554,10 +554,12 @@ pub(crate) struct SceneGpuBuffers {
     pub clips: SceneBuffer,
     pub quads: SceneBuffer,
     pub tex_quads: SceneBuffer,
-    pub chart_vb: SceneBuffer,
-    pub chart_ib: SceneBuffer,
-    pub chart_metas: SceneBuffer,
-    pub chart_glows: SceneBuffer,
+    pub standalone_canvas_vb: SceneBuffer,
+    pub standalone_canvas_ib: SceneBuffer,
+    pub micro_canvas_vb: SceneBuffer,
+    pub micro_canvas_ib: SceneBuffer,
+    pub canvas_metas: SceneBuffer,
+    pub canvas_glows: SceneBuffer,
     pub brand_loaders: SceneBuffer,
 }
 
@@ -571,10 +573,12 @@ impl SceneGpuBuffers {
             64 * size_of::<GpuClipEntry>() as u64,
             256 * size_of::<EffectQuad>() as u64,
             1024 * size_of::<TexQuad>() as u64,
-            256 * size_of::<GpuChartVertex>() as u64,
+            256 * size_of::<GpuCanvasVertex>() as u64,
+            512 * 4,
+            256 * size_of::<GpuCanvasVertex>() as u64,
             512 * 4,
             16 * 16,
-            16 * size_of::<GpuChartGlow>() as u64,
+            16 * size_of::<GpuCanvasGlow>() as u64,
             16 * size_of::<GpuBrandLoader>() as u64,
         ];
         let mut bufs = Vec::with_capacity(specs.len());
@@ -592,10 +596,12 @@ impl SceneGpuBuffers {
             clips: next(),
             quads: next(),
             tex_quads: next(),
-            chart_vb: next(),
-            chart_ib: next(),
-            chart_metas: next(),
-            chart_glows: next(),
+            standalone_canvas_vb: next(),
+            standalone_canvas_ib: next(),
+            micro_canvas_vb: next(),
+            micro_canvas_ib: next(),
+            canvas_metas: next(),
+            canvas_glows: next(),
             brand_loaders: next(),
         })
     }

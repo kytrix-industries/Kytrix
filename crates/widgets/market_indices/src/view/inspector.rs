@@ -5,24 +5,29 @@ use kytrix_model::domains::MarketIndexAssetClass;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    app::{LocalLayer, Window},
-    chart::ChartContent,
+    app::Window,
+    canvas::CanvasContent,
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle},
+        card::SectionCard,
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
-        forms::SectionCard,
-        navigation::{ScrollArea, ScrollAreaHandle},
+        icon::IconName,
         overlay::{ModalHandle, ModalPreset, ModalShell},
+        plot::{
+            frame::{PlotAxisTick, PlotFrame, PlotFrameConfig, PlotFrameHandle, PlotFrameSync},
+            scale::PlotRect,
+        },
+        scroll_area::{ScrollArea, ScrollAreaHandle},
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
     },
     event::KeyCode,
-    finance::plot_frame::PlotRect,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
@@ -38,10 +43,7 @@ use crate::{
     },
     model::{MoveDirection, QuotaStatus, TopicIdx, session_badge_tone},
     scene::{InspectorPlotData, build_inspector_base_into, build_inspector_hover},
-    view::{
-        actions::{ActionSink, ViewAction, push_action},
-        text_sync::{set_text_content_shape_aware, set_text_shape_aware},
-    },
+    view::actions::{ActionSink, ViewAction, push_action},
 };
 
 pub const DOCK_BREAKPOINT_PX: f32 = 800.0;
@@ -65,10 +67,9 @@ struct InspectorChartSig {
     theme: ThemeConfig,
 }
 
-#[derive(Clone, Copy)]
 struct MetricCellDom {
     lbl: NodeId,
-    val: NodeId,
+    val: RetainedTextHandle,
 }
 
 pub struct InspectorBodyDom {
@@ -81,41 +82,34 @@ pub struct InspectorBodyDom {
     copy_btn: ButtonHandle,
     close_btn: Option<ButtonHandle>,
     session_badge: BadgeHandle,
-    countdown_lbl: NodeId,
+    countdown_lbl: RetainedTextHandle,
     override_slot: NodeId,
     override_badge: BadgeHandle,
     override_reason_lbl: NodeId,
     unsub_slot: NodeId,
     unsub_banner: AlertBannerHandle,
-    price_lbl: NodeId,
-    delta_lbl: NodeId,
-    pct_lbl: NodeId,
-    updated_lbl: NodeId,
+    price_lbl: RetainedTextHandle,
+    delta_lbl: RetainedTextHandle,
+    pct_lbl: RetainedTextHandle,
+    updated_lbl: RetainedTextHandle,
     prev_session_slot: NodeId,
     prev_session_badge: BadgeHandle,
     chart_title_lbl: NodeId,
     hover_readout_lbl: NodeId,
-    plot_box: NodeId,
-    base_chart_node: NodeId,
-    overlay_chart_node: NodeId,
+    plot_frame: PlotFrameHandle,
     no_intraday_lbl: NodeId,
-    y_axis_div: NodeId,
-    y_ticks: [NodeId; Y_TICK_POOL],
-    x_axis_div: NodeId,
-    x_ticks: [NodeId; X_TICK_POOL],
     metrics: [MetricCellDom; 10],
     bound_topic: Rc<Cell<Option<TopicIdx>>>,
     plot_data: InspectorPlotData,
     has_plot_data: bool,
-    base_chart_content: ChartContent,
-    hover_chart_content: ChartContent,
+    base_chart_content: CanvasContent,
+    hover_chart_content: CanvasContent,
     base_chart_version: u64,
     hover_chart_version: u64,
     last_chart_sig: Option<InspectorChartSig>,
     base_build_count: u64,
     last_hover_x: Option<f32>,
     last_readout_txt: SmolStr,
-    last_countdown_txt: SmolStr,
     last_countdown_visible: bool,
     no_intraday_visible: bool,
     positive_for_hover: bool,
@@ -136,18 +130,8 @@ pub struct InspectorBodyDom {
     last_unsub_txt: SmolStr,
     last_prev_session_vis: Option<bool>,
     last_prev_session_txt: SmolStr,
-    last_price_txt: SmolStr,
     last_price_col: Option<Color>,
-    last_pct_txt: SmolStr,
-    last_delta_txt: SmolStr,
     last_delta_col: Option<Color>,
-    last_updated_txt: SmolStr,
-    last_metric_vals: [SmolStr; 10],
-    last_y_tick_pos: [Option<i32>; Y_TICK_POOL],
-    last_y_tick_txt: [SmolStr; Y_TICK_POOL],
-    last_x_tick_pos: [Option<i32>; X_TICK_POOL],
-    last_x_tick_txt: [SmolStr; X_TICK_POOL],
-    last_tick_theme: Option<ThemeConfig>,
 }
 
 impl InspectorBodyDom {
@@ -315,17 +299,18 @@ impl InspectorBodyDom {
             .tone(BadgeTone::Neutral)
             .tabular(true)
             .mount(ctx, session_row);
-        let countdown_lbl = ctx.mount_text_styled(
-            session_row,
-            SmolStr::new_static(""),
-            single_line_style(
-                &ctx.theme,
-                TextRole::NumericCompact,
-                p.text_secondary,
-                TextAlign::End,
-            ),
-            LayoutStyle::default().display_none(),
-        );
+        let countdown_lbl = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::NumericCompact,
+            p.text_secondary,
+        )
+        .tabular(true)
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().display_none())
+        .mount(ctx, session_row, "");
 
         let override_slot = ctx.mount_box(
             content,
@@ -369,20 +354,23 @@ impl InspectorBodyDom {
                 .gap(sp.sm, px(0.0)),
             VisualStyle::default(),
         );
-        let price_lbl = ctx.mount_text_styled(
-            price_row,
-            SmolStr::new_static("--"),
-            single_line_style(
-                &ctx.theme,
-                TextRole::DisplayKpi,
-                p.text_primary,
-                TextAlign::Start,
-            ),
+        let price_lbl = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::DisplayKpi,
+            p.text_primary,
+        )
+        .tabular(true)
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .layout(
             LayoutStyle::default()
                 .flex_grow(1.0)
                 .flex_basis(px(0.0))
                 .min_width(px(0.0)),
-        );
+        )
+        .mount(ctx, price_row, "--");
         let delta_col = ctx.mount_box(
             price_row,
             LayoutStyle::default()
@@ -392,23 +380,30 @@ impl InspectorBodyDom {
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
-        let pct_lbl = ctx.mount_text_styled(
-            delta_col,
-            SmolStr::new_static("--"),
-            single_line_style(&ctx.theme, TextRole::Numeric, p.text_muted, TextAlign::End),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
-        let delta_lbl = ctx.mount_text_styled(
-            delta_col,
-            SmolStr::new_static("--"),
-            single_line_style(
-                &ctx.theme,
-                TextRole::NumericCompact,
-                p.text_muted,
-                TextAlign::End,
-            ),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
+        let pct_lbl = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::Numeric,
+            p.text_muted,
+        )
+        .tabular(true)
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ctx, delta_col, "--");
+        let delta_lbl = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::NumericCompact,
+            p.text_muted,
+        )
+        .tabular(true)
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ctx, delta_col, "--");
 
         let updated_row = ctx.mount_box(
             quote_card,
@@ -420,17 +415,18 @@ impl InspectorBodyDom {
                 .gap(sp.xs, px(0.0)),
             VisualStyle::default(),
         );
-        let updated_lbl = ctx.mount_text_styled(
-            updated_row,
-            SmolStr::new_static("--:--:--"),
-            single_line_style(
-                &ctx.theme,
-                TextRole::NumericCompact,
-                p.text_muted,
-                TextAlign::Start,
-            ),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
+        let updated_lbl = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::NumericCompact,
+            p.text_muted,
+        )
+        .tabular(true)
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ctx, updated_row, "--:--:--");
         let prev_session_slot = ctx.mount_box(
             updated_row,
             LayoutStyle::default().display_none(),
@@ -481,42 +477,43 @@ impl InspectorBodyDom {
                 .min_width(px(0.0)),
         );
 
-        let plot_row = ctx.mount_box(
+        let plot_wrap = ctx.mount_box(
             chart_card,
             LayoutStyle::default()
-                .row()
+                .column()
                 .width_percent(1.0)
-                .height(px(CHART_HEIGHT_PX))
+                .height(px(CHART_HEIGHT_PX + 1.0 + X_AXIS_H_PX))
+                .flex_shrink(0.0)
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        let plot_box = ctx.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_width(px(0.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
+
+        let a_hov_mv = Rc::clone(actions);
+        let d_hov_mv = dispatcher.clone();
+        let a_hov_lv = Rc::clone(actions);
+        let d_hov_lv = dispatcher.clone();
+        let plot_frame = PlotFrame::mount(
+            ctx,
+            plot_wrap,
+            PlotFrameConfig::new("Intraday chart")
+                .left_axis_width(None)
+                .right_axis_width(Some(Y_AXIS_W_PX))
+                .x_axis_height(X_AXIS_H_PX)
+                .max_y_ticks(Y_TICK_POOL)
+                .max_x_ticks(X_TICK_POOL)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false)
+                .on_pointer_move(move |local, _rect, _mods| {
+                    push_action(&a_hov_mv, &d_hov_mv, ViewAction::InspectorHover(local));
+                })
+                .on_pointer_leave(move || {
+                    push_action(&a_hov_lv, &d_hov_lv, ViewAction::InspectorHoverLeave);
+                }),
         );
-        ctx.set_cursor(plot_box, Cursor::Crosshair);
 
-        let base_chart_node =
-            ctx.mount_chart(plot_box, ChartContent::new(), LayoutStyle::default().fill());
-        ctx.set_local_layer(base_chart_node, LocalLayer::Base);
-        ctx.window.set_pointer_transparent(base_chart_node, true);
-
-        let overlay_chart_node = ctx.mount_chart(
-            plot_box,
-            ChartContent::new(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)),
-        );
-        ctx.set_local_layer(overlay_chart_node, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(overlay_chart_node, true);
-
+        let plot_host = plot_frame.plot_host();
         let no_intraday_lbl = ctx.mount_text_styled(
-            plot_box,
+            plot_host,
             lang.text("widget.market_indices.inspector.no_intraday"),
             single_line_style(&ctx.theme, TextRole::Meta, p.text_muted, TextAlign::Center),
             LayoutStyle::default()
@@ -527,97 +524,10 @@ impl InspectorBodyDom {
         );
         ctx.window.set_pointer_transparent(no_intraday_lbl, true);
 
-        let y_axis_div = ctx.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .width(px(1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(p.divider),
-        );
-        let y_axis_col = ctx.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .column()
-                .width(px(Y_AXIS_W_PX))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let y_ticks = std::array::from_fn(|_| {
-            let n = ctx.mount_text_styled(
-                y_axis_col,
-                SmolStr::new_static(""),
-                single_line_style(
-                    &ctx.theme,
-                    TextRole::NumericCompact,
-                    p.text_muted,
-                    TextAlign::Start,
-                ),
-                LayoutStyle::default().display_none(),
-            );
-            ctx.window.set_pointer_transparent(n, true);
-            n
-        });
-
-        let x_axis_div = ctx.mount_box(
-            chart_card,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(p.divider),
-        );
-        let x_axis_box = ctx.mount_box(
-            chart_card,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(X_AXIS_H_PX))
-                .relative()
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let x_ticks = std::array::from_fn(|_| {
-            let n = ctx.mount_text_styled(
-                x_axis_box,
-                SmolStr::new_static(""),
-                single_line_style(
-                    &ctx.theme,
-                    TextRole::NumericCompact,
-                    p.text_muted,
-                    TextAlign::Start,
-                ),
-                LayoutStyle::default().display_none(),
-            );
-            ctx.window.set_pointer_transparent(n, true);
-            n
-        });
-
-        let a_hov = Rc::clone(actions);
-        let d_hov = dispatcher.clone();
-        ctx.window
-            .on_event(plot_box, EventPhase::Target, move |ev, _| {
-                match ev.event {
-                    RoutedEvent::PointerMove { position, .. }
-                    | RoutedEvent::PointerEnter { position } => {
-                        push_action(&a_hov, &d_hov, ViewAction::InspectorHover(position));
-                    }
-                    RoutedEvent::PointerLeave => {
-                        push_action(&a_hov, &d_hov, ViewAction::InspectorHoverLeave);
-                    }
-                    _ => {}
-                }
-                Propagation::Continue
-            });
-
         let last_sz = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
         let a_sz = Rc::clone(actions);
         let d_sz = dispatcher.clone();
-        ctx.window.on_layout_change(plot_box, move |geom, _| {
+        ctx.window.on_layout_change(plot_host, move |geom, _| {
             let w = geom.world_rect.size.width.0;
             let h = geom.world_rect.size.height.0;
             if w.is_finite() && h.is_finite() && w > 4.0 && h > 4.0 {
@@ -663,17 +573,18 @@ impl InspectorBodyDom {
                     single_line_style(&ctx.theme, TextRole::Meta, p.text_muted, TextAlign::Start),
                     LayoutStyle::default().width_percent(1.0),
                 );
-                let val = ctx.mount_text_styled(
-                    cell,
-                    SmolStr::new_static("--"),
-                    single_line_style(
-                        &ctx.theme,
-                        TextRole::NumericCompact,
-                        p.text_primary,
-                        TextAlign::Start,
-                    ),
-                    LayoutStyle::default().width_percent(1.0),
-                );
+                let val = RetainedText::new(
+                    RetainedTextMode::IntrinsicTabularSans,
+                    TextRole::NumericCompact,
+                    p.text_primary,
+                )
+                .tabular(true)
+                .align(TextAlign::Start)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .layout(LayoutStyle::default().width_percent(1.0))
+                .mount(ctx, cell, "--");
                 metrics_vec.push(MetricCellDom { lbl, val });
             }
         }
@@ -705,27 +616,20 @@ impl InspectorBodyDom {
             prev_session_badge,
             chart_title_lbl,
             hover_readout_lbl,
-            plot_box,
-            base_chart_node,
-            overlay_chart_node,
+            plot_frame,
             no_intraday_lbl,
-            y_axis_div,
-            y_ticks,
-            x_axis_div,
-            x_ticks,
             metrics,
             bound_topic,
             plot_data: InspectorPlotData::default(),
             has_plot_data: false,
-            base_chart_content: ChartContent::new(),
-            hover_chart_content: ChartContent::new(),
+            base_chart_content: CanvasContent::new(),
+            hover_chart_content: CanvasContent::new(),
             base_chart_version: 0,
             hover_chart_version: 0,
             last_chart_sig: None,
             base_build_count: 0,
             last_hover_x: None,
             last_readout_txt: SmolStr::new_static(""),
-            last_countdown_txt: SmolStr::new_static(""),
             last_countdown_visible: false,
             no_intraday_visible: true,
             positive_for_hover: true,
@@ -746,31 +650,21 @@ impl InspectorBodyDom {
             last_unsub_txt: SmolStr::new_static(""),
             last_prev_session_vis: None,
             last_prev_session_txt: SmolStr::new_static(""),
-            last_price_txt: SmolStr::new_static(""),
             last_price_col: None,
-            last_pct_txt: SmolStr::new_static(""),
-            last_delta_txt: SmolStr::new_static(""),
             last_delta_col: None,
-            last_updated_txt: SmolStr::new_static(""),
-            last_metric_vals: std::array::from_fn(|_| SmolStr::new_static("")),
-            last_y_tick_pos: [None; Y_TICK_POOL],
-            last_y_tick_txt: std::array::from_fn(|_| SmolStr::new_static("")),
-            last_x_tick_pos: [None; X_TICK_POOL],
-            last_x_tick_txt: std::array::from_fn(|_| SmolStr::new_static("")),
-            last_tick_theme: None,
         }
     }
 
     pub const fn plot_box_node(&self) -> NodeId {
-        self.plot_box
+        self.plot_frame.plot_host()
     }
 
     pub const fn base_chart_node(&self) -> NodeId {
-        self.base_chart_node
+        self.plot_frame.base_canvas_node()
     }
 
     pub const fn overlay_chart_node(&self) -> NodeId {
-        self.overlay_chart_node
+        self.plot_frame.hover_canvas_node()
     }
 
     pub const fn base_build_count(&self) -> u64 {
@@ -969,38 +863,20 @@ impl InspectorBodyDom {
         self.positive_for_hover = positive;
 
         let price_col_changed = theme_changed || self.last_price_col != Some(price_col);
-        self.last_price_col = Some(price_col);
-        set_text_content_shape_aware(
-            window,
-            self.price_lbl,
-            &mut self.last_price_txt,
-            price_txt.clone(),
-            single_line_style(theme, TextRole::DisplayKpi, price_col, TextAlign::Start),
-            price_col_changed,
-        );
+        if price_col_changed {
+            self.last_price_col = Some(price_col);
+            let _ = self.price_lbl.set_color(window, price_col);
+        }
+        let _ = self.price_lbl.set_text(window, price_txt.as_str());
+
         let delta_col_changed = theme_changed || self.last_delta_col != Some(delta_col);
-        set_text_content_shape_aware(
-            window,
-            self.pct_lbl,
-            &mut self.last_pct_txt,
-            pct_txt.clone(),
-            single_line_style(theme, TextRole::Numeric, delta_col, TextAlign::End),
-            delta_col_changed,
-        );
-        set_text_content_shape_aware(
-            window,
-            self.delta_lbl,
-            &mut self.last_delta_txt,
-            delta_txt.clone(),
-            single_line_style(theme, TextRole::NumericCompact, delta_col, TextAlign::End),
-            delta_col_changed,
-        );
-        set_text_shape_aware(
-            window,
-            self.updated_lbl,
-            &mut self.last_updated_txt,
-            updated_txt,
-        );
+        if delta_col_changed {
+            let _ = self.pct_lbl.set_color(window, delta_col);
+            let _ = self.delta_lbl.set_color(window, delta_col);
+        }
+        let _ = self.pct_lbl.set_text(window, pct_txt.as_str());
+        let _ = self.delta_lbl.set_text(window, delta_txt.as_str());
+        let _ = self.updated_lbl.set_text(window, updated_txt.as_str());
 
         let show_prev = rec.intraday.is_previous_session;
         if self.last_prev_session_vis != Some(show_prev) {
@@ -1040,16 +916,16 @@ impl InspectorBodyDom {
             std::array::from_fn(|_| SmolStr::new_static("--"))
         };
 
-        for (idx, (cell, val_txt)) in self.metrics.iter().zip(metric_values).enumerate() {
-            set_text_shape_aware(window, cell.val, &mut self.last_metric_vals[idx], val_txt);
+        for (cell, val_txt) in self.metrics.iter_mut().zip(metric_values) {
+            let _ = cell.val.set_text(window, val_txt.as_str());
         }
         if delta_col_changed {
             self.last_delta_col = Some(delta_col);
-            window.set_text_color(self.metrics[1].val, delta_col);
-            window.set_text_color(self.metrics[2].val, delta_col);
+            let _ = self.metrics[1].val.set_color(window, delta_col);
+            let _ = self.metrics[2].val.set_color(window, delta_col);
         }
 
-        let plot_rect_screen = window.node_screen_rect(self.plot_box);
+        let plot_rect_screen = window.node_screen_rect(self.plot_frame.plot_host());
         let plot_w =
             if plot_rect_screen.size.width.0.is_finite() && plot_rect_screen.size.width.0 > 4.0 {
                 plot_rect_screen.size.width.0
@@ -1136,12 +1012,35 @@ impl InspectorBodyDom {
                 self.base_chart_version = self.base_chart_version.wrapping_add(1).max(1);
                 let mut content = std::mem::take(&mut self.base_chart_content);
                 content.version = self.base_chart_version;
-                window.set_chart(self.base_chart_node, content);
-                self.sync_chart_ticks(window, theme, plot_w, plot_h);
+                let mut right_ticks = Vec::with_capacity(Y_TICK_POOL);
+                let mut x_ticks = Vec::with_capacity(X_TICK_POOL);
+                collect_filtered_y_ticks(
+                    &self.plot_data.y_labels,
+                    plot_h,
+                    Y_TICK_POOL,
+                    &mut right_ticks,
+                );
+                collect_filtered_x_ticks(
+                    &self.plot_data.x_labels,
+                    plot_w,
+                    X_TICK_POOL,
+                    &mut x_ticks,
+                );
+                self.plot_frame.sync_data(
+                    window,
+                    PlotFrameSync {
+                        base_canvas: Some(content),
+                        hover_canvas: None,
+                        left_ticks: &[],
+                        right_ticks: &right_ticks,
+                        x_ticks: &x_ticks,
+                        show_back_to_latest: false,
+                    },
+                );
             } else {
                 self.has_plot_data = false;
-                window.set_chart(self.base_chart_node, ChartContent::new());
-                self.hide_chart_ticks(window);
+                self.plot_frame.clear_base_canvas(window);
+                self.plot_frame.sync_data(window, PlotFrameSync::default());
             }
             if same_topic_rebuild && let Some(lx) = self.last_hover_x {
                 self.apply_hover_at_local_x(window, theme, engine, offset, lx);
@@ -1171,31 +1070,21 @@ impl InspectorBodyDom {
                 if !self.last_countdown_visible {
                     self.last_countdown_visible = true;
                     let _ = window.set_layout_style(
-                        self.countdown_lbl,
+                        self.countdown_lbl.node(),
                         LayoutStyle::default().flex_shrink(0.0),
                     );
                 }
-                set_text_shape_aware(
-                    window,
-                    self.countdown_lbl,
-                    &mut self.last_countdown_txt,
-                    txt,
-                );
+                let _ = self.countdown_lbl.set_text(window, txt.as_str());
             }
             None => {
                 if self.last_countdown_visible {
                     self.last_countdown_visible = false;
                     let _ = window.set_layout_style(
-                        self.countdown_lbl,
+                        self.countdown_lbl.node(),
                         LayoutStyle::default().display_none(),
                     );
                 }
-                set_text_shape_aware(
-                    window,
-                    self.countdown_lbl,
-                    &mut self.last_countdown_txt,
-                    SmolStr::new_static(""),
-                );
+                let _ = self.countdown_lbl.set_text(window, "");
             }
         }
     }
@@ -1206,17 +1095,17 @@ impl InspectorBodyDom {
         theme: &Theme,
         engine: &MarketIndicesEngine,
         offset: UtcOffset,
-        screen_pos: LogicalPoint,
+        local_pos: LogicalPoint,
     ) {
         if !self.has_plot_data {
             self.clear_hover(window);
             return;
         }
-        if !(screen_pos.x.0.is_finite() && screen_pos.y.0.is_finite()) {
+        if !(local_pos.x.0.is_finite() && local_pos.y.0.is_finite()) {
             self.clear_hover(window);
             return;
         }
-        let rect = window.node_screen_rect(self.plot_box);
+        let rect = window.node_screen_rect(self.plot_frame.plot_host());
         if !(rect.size.width.0.is_finite()
             && rect.size.height.0.is_finite()
             && rect.size.width.0 > 4.0
@@ -1224,8 +1113,8 @@ impl InspectorBodyDom {
         {
             return;
         }
-        let lx = screen_pos.x.0 - rect.origin.x.0;
-        let ly = screen_pos.y.0 - rect.origin.y.0;
+        let lx = local_pos.x.0;
+        let ly = local_pos.y.0;
         if lx < 0.0 || lx > rect.size.width.0 || ly < 0.0 || ly > rect.size.height.0 {
             self.clear_hover(window);
             return;
@@ -1263,7 +1152,7 @@ impl InspectorBodyDom {
             self.hover_chart_version = self.hover_chart_version.wrapping_add(1).max(1);
             let mut content = std::mem::take(&mut self.hover_chart_content);
             content.version = self.hover_chart_version;
-            window.set_chart(self.overlay_chart_node, content);
+            self.plot_frame.set_hover_canvas(window, content);
             let (dec, ac) = self.bound_topic.get().and_then(|t| engine.topic(t)).map_or(
                 (2, kytrix_model::domains::MarketIndexAssetClass::EquityIndex),
                 |r| (r.clamped_decimals(), r.asset_class),
@@ -1284,7 +1173,7 @@ impl InspectorBodyDom {
 
     pub fn clear_hover(&mut self, window: &mut Window) {
         if self.last_hover_x.take().is_some() {
-            window.set_chart(self.overlay_chart_node, ChartContent::new());
+            self.plot_frame.clear_hover_canvas(window);
         }
         if !self.last_readout_txt.is_empty() {
             self.last_readout_txt = SmolStr::new_static("");
@@ -1304,14 +1193,7 @@ impl InspectorBodyDom {
             close_btn.set_label(window, close_tip.clone());
             window.set_tooltip(close_btn.root(), Some(close_tip));
         }
-        let _ = window.set_visual_style(
-            self.y_axis_div,
-            VisualStyle::default().with_background(p.divider),
-        );
-        let _ = window.set_visual_style(
-            self.x_axis_div,
-            VisualStyle::default().with_background(p.divider),
-        );
+        self.plot_frame.sync_theme(window, theme);
         let _ = window.set_text(
             self.chart_title_lbl,
             lang.text("widget.market_indices.inspector.intraday_chart"),
@@ -1322,22 +1204,25 @@ impl InspectorBodyDom {
         );
         window.set_text_color(self.title_lbl, p.text_primary);
         window.set_text_color(self.code_lbl, p.text_secondary);
-        window.set_text_color(self.countdown_lbl, p.text_secondary);
+        self.countdown_lbl
+            .sync_theme(window, theme, p.text_secondary);
         window.set_text_color(self.override_reason_lbl, p.text_muted);
-        window.set_text_color(self.updated_lbl, p.text_muted);
+        self.price_lbl.sync_theme(window, theme, p.text_primary);
+        self.pct_lbl.sync_theme(window, theme, p.text_muted);
+        self.delta_lbl.sync_theme(window, theme, p.text_muted);
+        self.updated_lbl.sync_theme(window, theme, p.text_muted);
         window.set_text_color(self.chart_title_lbl, p.text_secondary);
         window.set_text_color(self.hover_readout_lbl, p.text_secondary);
         window.set_text_color(self.no_intraday_lbl, p.text_muted);
 
-        for (cell, key) in self.metrics.iter().zip(metric_label_keys()) {
+        for (cell, key) in self.metrics.iter_mut().zip(metric_label_keys()) {
             let _ = window.set_text(cell.lbl, lang.text(key));
             window.set_text_color(cell.lbl, p.text_muted);
-            window.set_text_color(cell.val, p.text_primary);
+            cell.val.sync_theme(window, theme, p.text_primary);
         }
         self.last_chart_sig = None;
         self.last_locale = None;
         self.last_theme = None;
-        self.last_tick_theme = None;
         self.last_price_col = None;
         self.last_delta_col = None;
         self.last_asset_txt = SmolStr::new_static("");
@@ -1346,135 +1231,6 @@ impl InspectorBodyDom {
         self.last_override_reason_txt = SmolStr::new_static("");
         self.last_unsub_txt = SmolStr::new_static("");
         self.last_prev_session_txt = SmolStr::new_static("");
-    }
-
-    fn sync_chart_ticks(&mut self, window: &mut Window, theme: &Theme, plot_w: f32, plot_h: f32) {
-        let p = theme.palette;
-        let theme_changed = self.last_tick_theme != Some(theme.config);
-        self.last_tick_theme = Some(theme.config);
-
-        let max_top = (plot_h - 14.0).max(0.0);
-        let mut prev_y: Option<f32> = None;
-        for (idx, &node) in self.y_ticks.iter().enumerate() {
-            if let Some(&(y, ref lbl)) = self.plot_data.y_labels.get(idx)
-                && y.is_finite()
-            {
-                let top = clamp_f32(y - 7.0, 0.0, max_top);
-                if prev_y.is_some_and(|p_top| (top - p_top).abs() < 14.0) {
-                    if self.last_y_tick_pos[idx].is_some() {
-                        self.last_y_tick_pos[idx] = None;
-                        self.last_y_tick_txt[idx] = SmolStr::new_static("");
-                        let _ =
-                            window.set_layout_style(node, LayoutStyle::default().display_none());
-                        window.set_text_paint_only(node, "");
-                    }
-                    continue;
-                }
-                prev_y = Some(top);
-                let top_q = (top * 2.0).round() as i32;
-                if self.last_y_tick_pos[idx] != Some(top_q) {
-                    self.last_y_tick_pos[idx] = Some(top_q);
-                    let _ = window.set_layout_style(
-                        node,
-                        LayoutStyle::default()
-                            .absolute()
-                            .inset_xy(px(4.0), px(top))
-                            .width(px(Y_AXIS_W_PX - 6.0)),
-                    );
-                }
-                if theme_changed || self.last_y_tick_txt[idx] != *lbl {
-                    self.last_y_tick_txt[idx] = lbl.clone();
-                    window.set_text_content_paint_only(
-                        node,
-                        TextContent::styled(
-                            lbl.clone(),
-                            single_line_style(
-                                theme,
-                                TextRole::NumericCompact,
-                                p.text_muted,
-                                TextAlign::Start,
-                            ),
-                        ),
-                    );
-                }
-            } else if self.last_y_tick_pos[idx].is_some() {
-                self.last_y_tick_pos[idx] = None;
-                self.last_y_tick_txt[idx] = SmolStr::new_static("");
-                let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-                window.set_text_paint_only(node, "");
-            }
-        }
-
-        let max_left = (plot_w - 44.0).max(0.0);
-        let mut prev_x: Option<f32> = None;
-        for (idx, &node) in self.x_ticks.iter().enumerate() {
-            if let Some(&(x, ref lbl)) = self.plot_data.x_labels.get(idx)
-                && x.is_finite()
-            {
-                let left = clamp_f32(x, 0.0, max_left);
-                if prev_x.is_some_and(|p_left| (left - p_left).abs() < 46.0) {
-                    if self.last_x_tick_pos[idx].is_some() {
-                        self.last_x_tick_pos[idx] = None;
-                        self.last_x_tick_txt[idx] = SmolStr::new_static("");
-                        let _ =
-                            window.set_layout_style(node, LayoutStyle::default().display_none());
-                        window.set_text_paint_only(node, "");
-                    }
-                    continue;
-                }
-                prev_x = Some(left);
-                let left_q = (left * 2.0).round() as i32;
-                if self.last_x_tick_pos[idx] != Some(left_q) {
-                    self.last_x_tick_pos[idx] = Some(left_q);
-                    let _ = window.set_layout_style(
-                        node,
-                        LayoutStyle::default()
-                            .absolute()
-                            .inset_xy(px(left), px(2.0))
-                            .width(px(44.0)),
-                    );
-                }
-                if theme_changed || self.last_x_tick_txt[idx] != *lbl {
-                    self.last_x_tick_txt[idx] = lbl.clone();
-                    window.set_text_content_paint_only(
-                        node,
-                        TextContent::styled(
-                            lbl.clone(),
-                            single_line_style(
-                                theme,
-                                TextRole::NumericCompact,
-                                p.text_muted,
-                                TextAlign::Start,
-                            ),
-                        ),
-                    );
-                }
-            } else if self.last_x_tick_pos[idx].is_some() {
-                self.last_x_tick_pos[idx] = None;
-                self.last_x_tick_txt[idx] = SmolStr::new_static("");
-                let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-                window.set_text_paint_only(node, "");
-            }
-        }
-    }
-
-    fn hide_chart_ticks(&mut self, window: &mut Window) {
-        for (idx, &node) in self.y_ticks.iter().enumerate() {
-            if self.last_y_tick_pos[idx].is_some() {
-                self.last_y_tick_pos[idx] = None;
-                self.last_y_tick_txt[idx] = SmolStr::new_static("");
-                let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-                window.set_text_paint_only(node, "");
-            }
-        }
-        for (idx, &node) in self.x_ticks.iter().enumerate() {
-            if self.last_x_tick_pos[idx].is_some() {
-                self.last_x_tick_pos[idx] = None;
-                self.last_x_tick_txt[idx] = SmolStr::new_static("");
-                let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-                window.set_text_paint_only(node, "");
-            }
-        }
     }
 }
 
@@ -1842,6 +1598,91 @@ fn metric_label_keys() -> [&'static str; 10] {
         "widget.market_indices.inspector.cell_amplitude",
         "widget.market_indices.inspector.cell_range_pos",
     ]
+}
+
+fn collect_filtered_y_ticks<'a>(
+    labels: &'a [(f32, SmolStr)],
+    plot_h: f32,
+    max_ticks: usize,
+    out: &mut Vec<PlotAxisTick<'a>>,
+) {
+    out.clear();
+    let hi = (plot_h - 15.0).max(0.0);
+    let mut prev_top: Option<f32> = None;
+    for &(y, ref lbl) in labels {
+        if out.len() >= max_ticks || !y.is_finite() {
+            break;
+        }
+        let top = clamp_f32(y - 7.5, 0.0, hi);
+        if prev_top.is_some_and(|pt| (top - pt).abs() < 16.0) {
+            continue;
+        }
+        prev_top = Some(top);
+        out.push(PlotAxisTick {
+            pos_px: y,
+            label: lbl.as_str(),
+        });
+    }
+}
+
+fn collect_filtered_x_ticks<'a>(
+    labels: &'a [(f32, SmolStr)],
+    plot_w: f32,
+    max_ticks: usize,
+    out: &mut Vec<PlotAxisTick<'a>>,
+) {
+    out.clear();
+    if !(plot_w.is_finite() && plot_w >= 76.0) || labels.is_empty() || max_ticks == 0 {
+        return;
+    }
+    if labels.len() == 3 {
+        let (first, mid, last) = (&labels[0], &labels[1], &labels[2]);
+        if plot_w >= 234.0 && max_ticks >= 3 {
+            out.push(PlotAxisTick {
+                pos_px: 0.0,
+                label: first.1.as_str(),
+            });
+            out.push(PlotAxisTick {
+                pos_px: plot_w * 0.5,
+                label: mid.1.as_str(),
+            });
+            out.push(PlotAxisTick {
+                pos_px: plot_w,
+                label: last.1.as_str(),
+            });
+        } else if plot_w >= 156.0 && max_ticks >= 2 {
+            out.push(PlotAxisTick {
+                pos_px: 0.0,
+                label: first.1.as_str(),
+            });
+            out.push(PlotAxisTick {
+                pos_px: plot_w,
+                label: last.1.as_str(),
+            });
+        } else {
+            out.push(PlotAxisTick {
+                pos_px: 0.0,
+                label: first.1.as_str(),
+            });
+        }
+        return;
+    }
+    let hi = (plot_w - 76.0).max(0.0);
+    let mut prev_left: Option<f32> = None;
+    for &(x, ref lbl) in labels {
+        if out.len() >= max_ticks || !x.is_finite() {
+            break;
+        }
+        let left = clamp_f32(x - 38.0, 0.0, hi);
+        if prev_left.is_some_and(|pl| (left - pl).abs() < 78.0) {
+            continue;
+        }
+        prev_left = Some(left);
+        out.push(PlotAxisTick {
+            pos_px: x,
+            label: lbl.as_str(),
+        });
+    }
 }
 
 fn single_line_style(theme: &Theme, role: TextRole, color: Color, align: TextAlign) -> TextStyle {

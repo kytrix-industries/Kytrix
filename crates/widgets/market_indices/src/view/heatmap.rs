@@ -9,12 +9,16 @@ use kytrix_model::domains::MarketIndexAssetClass;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
-    finance::treemap::{
-        TreemapCallbacks, TreemapClickCallback, TreemapColor, TreemapContextMenuCallback,
-        TreemapFitMode, TreemapGroup, TreemapHoverCallback, TreemapItem, TreemapPool,
+    context::UiContext,
+    controls::{
+        icon::IconName,
+        surface::EmptyState,
+        treemap::{
+            TreemapCallbacks, TreemapClickCallback, TreemapColorValue, TreemapContextMenuCallback,
+            TreemapFitMode, TreemapGroup, TreemapHoverCallback, TreemapItem, TreemapPool,
+        },
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f64, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -534,9 +538,9 @@ impl HeatmapViewDom {
                         format_smolstr!("{}", end - start)
                     };
                     let color = if move_count > 0 {
-                        TreemapColor::market_delta(avg_move, 4.0)
+                        TreemapColorValue::diverging(avg_move, 4.0)
                     } else {
-                        TreemapColor::Neutral
+                        TreemapColorValue::Neutral
                     };
                     self.treemap_groups.push(TreemapGroup {
                         id: cat_rec.code.clone(),
@@ -573,7 +577,7 @@ impl HeatmapViewDom {
                         id: SmolStr::new_static("other"),
                         title: lang.text("widget.market_indices.asset_classes.other"),
                         meta: format_smolstr!("{}", end - start),
-                        color: TreemapColor::Neutral,
+                        color: TreemapColorValue::Neutral,
                         weight: group_weight.max(WEIGHT_FLOOR),
                         items_range: start..end,
                     });
@@ -685,13 +689,13 @@ fn build_treemap_item(
         (
             format_compare_value(q.normalized_move, rec.asset_class),
             format_price(q.last_price, rec.clamped_decimals(), rec.asset_class),
-            TreemapColor::market_delta(q.normalized_move, clamp_scale),
+            TreemapColorValue::diverging(q.normalized_move, clamp_scale),
         )
     } else {
         (
             SmolStr::new_static("--"),
             SmolStr::new(rec.localized_name(is_zh)),
-            TreemapColor::Neutral,
+            TreemapColorValue::Neutral,
         )
     };
     Some(TreemapItem {

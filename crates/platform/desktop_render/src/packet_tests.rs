@@ -282,3 +282,305 @@ fn batch_plan_static_to_translated_quad_flushes_and_adjacent_same_source_tex_mer
     assert_eq!(stats.solid_quads, 3);
     assert_eq!(stats.glyph_quads, 5);
 }
+
+fn make_micro_canvas(
+    rect: [f32; 4],
+    clip_id: u32,
+    motion_id: u32,
+) -> crate::packet::CanvasDrawItem {
+    use std::sync::Arc;
+
+    use crate::packet::{
+        CanvasDrawItem, GpuCanvasVertex, TessellatedCanvas, compute_vertex_bounds,
+    };
+
+    let vertices = vec![
+        GpuCanvasVertex {
+            pos: [rect[0], rect[1]],
+            color: [0.2, 0.8, 0.4, 1.0],
+            aa_coord: 0.0,
+            aa_feather: 1.0,
+            meta_idx: 0,
+        },
+        GpuCanvasVertex {
+            pos: [rect[0] + rect[2], rect[1]],
+            color: [0.2, 0.8, 0.4, 1.0],
+            aa_coord: 0.0,
+            aa_feather: 1.0,
+            meta_idx: 0,
+        },
+        GpuCanvasVertex {
+            pos: [rect[0] + rect[2], rect[1] + rect[3]],
+            color: [0.2, 0.8, 0.4, 1.0],
+            aa_coord: 0.0,
+            aa_feather: 1.0,
+            meta_idx: 0,
+        },
+    ];
+    let bounds = compute_vertex_bounds(&vertices);
+    CanvasDrawItem {
+        clip_id,
+        motion_id,
+        bounds,
+        tess: Arc::new(TessellatedCanvas {
+            vertices,
+            indices: vec![0, 1, 2],
+            glows: Vec::new(),
+            bounds,
+        }),
+    }
+}
+
+fn make_standalone_canvas(
+    rect: [f32; 4],
+    clip_id: u32,
+    motion_id: u32,
+) -> crate::packet::CanvasDrawItem {
+    use std::sync::Arc;
+
+    use crate::packet::{
+        CanvasDrawItem, GpuCanvasVertex, MICRO_CANVAS_MAX_INDICES, MICRO_CANVAS_MAX_VERTS,
+        TessellatedCanvas, compute_vertex_bounds,
+    };
+
+    let n = MICRO_CANVAS_MAX_VERTS + 4;
+    let mut vertices = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / n as f32;
+        vertices.push(GpuCanvasVertex {
+            pos: [rect[0] + rect[2] * t, rect[1] + rect[3] * t],
+            color: [0.9, 0.4, 0.1, 1.0],
+            aa_coord: 0.0,
+            aa_feather: 1.0,
+            meta_idx: 0,
+        });
+    }
+    let indices: Vec<u32> = (0..(MICRO_CANVAS_MAX_INDICES as u32 + 3))
+        .map(|i| i % (n as u32))
+        .collect();
+    let bounds = compute_vertex_bounds(&vertices);
+    CanvasDrawItem {
+        clip_id,
+        motion_id,
+        bounds,
+        tess: Arc::new(TessellatedCanvas {
+            vertices,
+            indices,
+            glows: Vec::new(),
+            bounds,
+        }),
+    }
+}
+
+#[test]
+fn batch_plan_coalesces_30_non_overlapping_micro_canvases_and_splits_on_overlap_and_standalone() {
+    let mut motion_slots = vec![GpuMotionSlot::IDENTITY];
+    let mut motion_affine_animated = vec![false];
+    let mut motion_affine_groups = vec![0u32];
+
+    let mut quads = Vec::new();
+    let mut tex_quads = Vec::new();
+    let mut canvases = Vec::new();
+    let mut items = Vec::new();
+
+    for row in 0..30u32 {
+        let mid = row + 1;
+        let mut slot = GpuMotionSlot::IDENTITY;
+        slot.affine_row1[2] = (row as f32) * 28.0;
+        motion_slots.push(slot);
+        motion_affine_animated.push(true);
+        motion_affine_groups.push(mid);
+
+        let q_idx = quads.len() as u32;
+        quads.push(EffectQuad::solid(
+            [0.0, 0.0, 400.0, 24.0],
+            [4.0; 4],
+            [0.15, 0.15, 0.2, 1.0],
+            row,
+            mid,
+        ));
+        items.push(RenderBatch::Quads {
+            start: q_idx,
+            count: 1,
+        });
+
+        let t_idx = tex_quads.len() as u32;
+        tex_quads.push(TexQuad::glyph(
+            [8.0, 4.0],
+            [0, 0, 120, 16],
+            64.0,
+            [1.0; 4],
+            row,
+            mid,
+            false,
+        ));
+        items.push(RenderBatch::TexQuads {
+            start: t_idx,
+            count: 1,
+            source: TexSource::Atlas(0),
+        });
+
+        let c_idx = canvases.len() as u32;
+        canvases.push(make_micro_canvas([260.0, 4.0, 120.0, 16.0], row, mid));
+        items.push(RenderBatch::Canvas(c_idx));
+    }
+
+    let packet = FramePacket {
+        viewport_px: [512, 900],
+        quads: &quads,
+        tex_quads: &tex_quads,
+        canvases: &canvases,
+        items: &items,
+        motion_slots: &motion_slots,
+        motion_affine_animated: &motion_affine_animated,
+        motion_affine_groups: &motion_affine_groups,
+        ..FramePacket::default()
+    };
+
+    let mut plan = BatchPlan::default();
+    plan.rebuild(&packet);
+    assert_eq!(plan.draw_call_count, 3);
+    assert_eq!(plan.canvas_batches_coalesced, 29);
+    assert_eq!(plan.canvas_order.len(), 30);
+    assert_eq!(
+        plan.batches,
+        vec![
+            RenderBatch::Quads {
+                start: 0,
+                count: 30,
+            },
+            RenderBatch::TexQuads {
+                start: 0,
+                count: 30,
+                source: TexSource::Atlas(0),
+            },
+            RenderBatch::CanvasBatch {
+                order_start: 0,
+                order_count: 30,
+            },
+        ]
+    );
+
+    let overlap_tex_idx = tex_quads.len() as u32;
+    tex_quads.push(TexQuad::glyph(
+        [280.0, 4.0],
+        [0, 0, 60, 16],
+        64.0,
+        [1.0; 4],
+        0,
+        1,
+        false,
+    ));
+    let standalone_idx = canvases.len() as u32;
+    canvases.push(make_standalone_canvas([0.0, 0.0, 500.0, 300.0], 0, 0));
+
+    let mut split_items = items.clone();
+    split_items.insert(
+        3,
+        RenderBatch::TexQuads {
+            start: overlap_tex_idx,
+            count: 1,
+            source: TexSource::Atlas(0),
+        },
+    );
+    split_items.push(RenderBatch::Canvas(standalone_idx));
+
+    let split_packet = FramePacket {
+        viewport_px: [512, 900],
+        quads: &quads,
+        tex_quads: &tex_quads,
+        canvases: &canvases,
+        items: &split_items,
+        motion_slots: &motion_slots,
+        motion_affine_animated: &motion_affine_animated,
+        motion_affine_groups: &motion_affine_groups,
+        ..FramePacket::default()
+    };
+    plan.rebuild(&split_packet);
+    assert_eq!(
+        plan.batches,
+        vec![
+            RenderBatch::Quads { start: 0, count: 1 },
+            RenderBatch::TexQuads {
+                start: 0,
+                count: 1,
+                source: TexSource::Atlas(0),
+            },
+            RenderBatch::CanvasBatch {
+                order_start: 0,
+                order_count: 1,
+            },
+            RenderBatch::Quads {
+                start: 1,
+                count: 29,
+            },
+            RenderBatch::TexQuads {
+                start: 1,
+                count: 30,
+                source: TexSource::Atlas(0),
+            },
+            RenderBatch::CanvasBatch {
+                order_start: 1,
+                order_count: 29,
+            },
+            RenderBatch::Canvas(standalone_idx),
+        ]
+    );
+    assert_eq!(plan.canvas_order.len(), 30);
+
+    let overlap_quad_idx = quads.len() as u32;
+    quads.push(EffectQuad::solid(
+        [270.0, 2.0, 80.0, 20.0],
+        [0.0; 4],
+        [1.0, 0.0, 0.0, 1.0],
+        0,
+        1,
+    ));
+    let mut quad_overlap_items = vec![
+        RenderBatch::Canvas(0),
+        RenderBatch::Quads {
+            start: overlap_quad_idx,
+            count: 1,
+        },
+        RenderBatch::Canvas(1),
+    ];
+    let q_packet = FramePacket {
+        viewport_px: [512, 900],
+        quads: &quads,
+        canvases: &canvases,
+        items: &quad_overlap_items,
+        motion_slots: &motion_slots,
+        motion_affine_animated: &motion_affine_animated,
+        motion_affine_groups: &motion_affine_groups,
+        ..FramePacket::default()
+    };
+    plan.rebuild(&q_packet);
+    assert_eq!(
+        plan.batches,
+        vec![
+            RenderBatch::CanvasBatch {
+                order_start: 0,
+                order_count: 1,
+            },
+            RenderBatch::Quads { start: 0, count: 1 },
+            RenderBatch::CanvasBatch {
+                order_start: 1,
+                order_count: 1,
+            },
+        ]
+    );
+
+    quad_overlap_items.push(RenderBatch::Canvas(999));
+    let oob_packet = FramePacket {
+        viewport_px: [512, 900],
+        quads: &quads,
+        canvases: &canvases,
+        items: &quad_overlap_items,
+        motion_slots: &motion_slots,
+        motion_affine_animated: &motion_affine_animated,
+        motion_affine_groups: &motion_affine_groups,
+        ..FramePacket::default()
+    };
+    plan.rebuild(&oob_packet);
+    assert_eq!(plan.batches.last(), Some(&RenderBatch::Canvas(999)));
+}

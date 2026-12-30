@@ -1,4 +1,3 @@
-use ahash::AHashMap;
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
     FiniteF64, LocalizedLabel, MarketIndexAssetClass, MarketIndexIntradayPoint,
@@ -7,20 +6,22 @@ use kytrix_model::domains::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::{ChartContent, ChartLayer},
-    finance::plot_frame::PlotRect,
-    math::{LogicalPoint, LogicalSize, px},
-    theme::{MarketColorScheme, Theme},
+    canvas::{CanvasContent, CanvasLayer},
+    controls::{
+        plot::scale::{AxisScale, PlotRect},
+        sparkline::build_sparkline_canvas_into,
+    },
+    theme::Theme,
 };
 
 use crate::{
     config::CompareAxis,
     model::{ComputedQuote, IntradayBuffer, QuotaStatus, ResolvedSession, TopicIdx, TopicRecord},
     scene::{
-        ComparePlotData, CompareSeriesInput, CompareYAxisMode, InspectorPlotData, SparklineCache,
-        SparklineSlot, UnitSparkSnapshot, batch_from_unit_snapshots, build_compare_base,
-        build_compare_base_into, build_compare_hover, build_inspector_base,
-        build_inspector_base_into, build_inspector_hover, solve_compare_y_axes,
+        ComparePlotData, CompareSeriesInput, CompareYAxisMode, InspectorPlotData,
+        build_compare_base, build_compare_base_into, build_compare_hover, build_inspector_base,
+        build_inspector_base_into, build_inspector_hover, resolve_topic_sparkline,
+        solve_compare_y_axes,
     },
 };
 
@@ -39,8 +40,42 @@ fn make_points(start_ms: i64, prices: &[f64]) -> Vec<MarketIndexIntradayPoint> {
         .collect()
 }
 
+fn make_topic(
+    code: &'static str,
+    asset_class: MarketIndexAssetClass,
+    quote: Option<MarketIndexQuote>,
+    intraday: IntradayBuffer,
+) -> TopicRecord {
+    let computed = quote
+        .as_ref()
+        .and_then(|q| ComputedQuote::from_quote(q, asset_class, 1));
+    TopicRecord {
+        idx: TopicIdx(0),
+        code: SmolStr::new_static(code),
+        category_code: SmolStr::new_static("us"),
+        category_idx: None,
+        name: LocalizedLabel {
+            en: SmolStr::new_static(code),
+            zh: SmolStr::new_static(code),
+        },
+        asset_class,
+        price_decimals: 2,
+        market_id: None,
+        currency: None,
+        featured: true,
+        selected: true,
+        pinned: false,
+        in_compare: false,
+        quota: QuotaStatus::Active,
+        quote: computed,
+        raw_quote: quote,
+        intraday,
+        session: ResolvedSession::default(),
+    }
+}
+
 #[test]
-fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
+fn resolve_topic_sparkline_supports_intraday_quote_fallback_and_negative_yield() {
     let theme = Theme::dark();
     let pts = make_points(1_700_000_000_000, &[100.0, 101.0, 100.5, 102.0]);
     let mut intraday = IntradayBuffer::default();
@@ -61,130 +96,68 @@ fn sparkline_cache_reuses_geometry_on_scroll_delta_y() {
         is_trading: true,
         timestamp_ms: UnixMillis::new(1_700_000_180_000).expect("ts"),
     };
-    let topics = vec![TopicRecord {
-        idx: TopicIdx(0),
-        code: SmolStr::new_static("SPX"),
-        category_code: SmolStr::new_static("us"),
-        category_idx: None,
-        name: LocalizedLabel {
-            en: SmolStr::new_static("S&P 500"),
-            zh: SmolStr::new_static("标普500"),
-        },
-        asset_class: MarketIndexAssetClass::EquityIndex,
-        price_decimals: 2,
-        market_id: None,
-        currency: None,
-        featured: true,
-        selected: true,
-        pinned: false,
-        in_compare: false,
-        quota: QuotaStatus::Active,
-        quote: ComputedQuote::from_quote(&q, MarketIndexAssetClass::EquityIndex, 1),
-        raw_quote: Some(q),
-        intraday,
-        session: ResolvedSession::default(),
-    }];
+    let rec = make_topic("SPX", MarketIndexAssetClass::EquityIndex, Some(q), intraday);
 
-    let mut cache = SparklineCache::new();
-    let mut content = ChartContent::new();
-    let slot_a = [SparklineSlot {
-        topic: TopicIdx(0),
-        chart_origin: LogicalPoint::new(px(10.0), px(20.0)),
-        chart_size: LogicalSize::new(px(120.0), px(32.0)),
-    }];
-    cache.build_viewport_batch_into(
-        &topics,
-        &slot_a,
-        &theme.palette,
-        MarketColorScheme::International,
-        &mut content,
-    );
-    assert_eq!(cache.resamples_total(), 1);
-    assert_eq!(cache.cache_hits_total(), 0);
-    assert!(!content.layers.is_empty());
-
-    let slot_b = [SparklineSlot {
-        topic: TopicIdx(0),
-        chart_origin: LogicalPoint::new(px(10.0), px(64.0)),
-        chart_size: LogicalSize::new(px(120.0), px(32.0)),
-    }];
-    cache.build_viewport_batch_into(
-        &topics,
-        &slot_b,
-        &theme.palette,
-        MarketColorScheme::International,
-        &mut content,
-    );
-    assert_eq!(cache.resamples_total(), 1);
-    assert_eq!(cache.cache_hits_total(), 1);
-
-    let slot_wide_resize = [SparklineSlot {
-        topic: TopicIdx(0),
-        chart_origin: LogicalPoint::new(px(12.0), px(70.0)),
-        chart_size: LogicalSize::new(px(220.0), px(40.0)),
-    }];
-    cache.build_viewport_batch_into(
-        &topics,
-        &slot_wide_resize,
-        &theme.palette,
-        MarketColorScheme::International,
-        &mut content,
-    );
-    assert_eq!(cache.resamples_total(), 1);
-    assert_eq!(cache.cache_hits_total(), 2);
-
-    let mut snaps: AHashMap<TopicIdx, UnitSparkSnapshot> = AHashMap::new();
-    cache.sync_unit_snapshots(&[TopicIdx(0)], &mut snaps);
-    let snap = snaps.get(&TopicIdx(0)).expect("unit snapshot");
-    assert_eq!(snap.unit_pts.len(), 4);
-    assert!(snap.positive);
-    let ptr_before = snap.unit_pts.as_ptr();
-    cache.sync_unit_snapshots(&[TopicIdx(0)], &mut snaps);
-    assert_eq!(
-        snaps
-            .get(&TopicIdx(0))
-            .expect("unchanged")
-            .unit_pts
-            .as_ptr(),
-        ptr_before
-    );
-    let snap = snaps.get(&TopicIdx(0)).expect("unit snapshot");
-
-    let mut relayout_chart = ChartContent::new();
-    let relayout_slots = [(
-        LogicalPoint::new(px(20.0), px(30.0)),
-        LogicalSize::new(px(180.0), px(28.0)),
-        snap,
-    )];
-    batch_from_unit_snapshots(&relayout_slots, &theme.palette, &mut relayout_chart);
-    let polyline = relayout_chart
+    let sp = resolve_topic_sparkline(&rec, &theme.palette);
+    assert!(!sp.is_empty());
+    assert_eq!(sp.values().len(), 4);
+    assert_eq!(sp.reference, Some(100.0));
+    let mut content = CanvasContent::new();
+    build_sparkline_canvas_into(140.0, 28.0, sp.data(), sp.style, &mut content);
+    let poly = content
         .layers
         .iter()
-        .find_map(|layer| match layer {
-            ChartLayer::Polyline(line) => Some(line),
+        .find_map(|l| match l {
+            CanvasLayer::Polyline(line) => Some(line),
             _ => None,
         })
-        .expect("polyline layer");
-    assert_eq!(polyline.points.len(), 4);
-    assert!((polyline.points[0].x.0 - 20.0).abs() < 1e-4);
-    assert!((polyline.points[3].x.0 - 200.0).abs() < 1e-4);
-    for pt in &polyline.points {
-        assert!(pt.y.0 >= 32.0 - 1e-4 && pt.y.0 <= 56.0 + 1e-4);
+        .expect("sparkline polyline");
+    assert_eq!(poly.points.len(), 4);
+    assert!((poly.points[0].x.0 - 0.0).abs() < 1e-4);
+    assert!((poly.points[3].x.0 - 140.0).abs() < 1e-4);
+    for pt in &poly.points {
+        assert!(pt.y.0 >= 2.0 - 1e-4 && pt.y.0 <= 26.0 + 1e-4);
     }
 
-    let slot_compact = [SparklineSlot {
-        topic: TopicIdx(0),
-        chart_origin: LogicalPoint::new(px(10.0), px(64.0)),
-        chart_size: LogicalSize::new(px(80.0), px(28.0)),
-    }];
-    cache.build_viewport_batch_into(
-        &topics,
-        &slot_compact,
-        &theme.palette,
-        MarketColorScheme::International,
-        &mut content,
+    let neg_q = MarketIndexQuote {
+        code: SmolStr::new_static("DE10Y"),
+        last_price: fin(-0.150),
+        open_price: fin(-0.200),
+        high_price: fin(-0.100),
+        low_price: fin(-0.250),
+        prev_close_price: fin(-0.200),
+        change_pct: fin(25.0),
+        is_trading: true,
+        timestamp_ms: UnixMillis::new(1_700_000_180_000).expect("ts"),
+    };
+    let fallback_rec = make_topic(
+        "DE10Y",
+        MarketIndexAssetClass::BondYield,
+        Some(neg_q),
+        IntradayBuffer::default(),
     );
-    assert_eq!(cache.resamples_total(), 2);
+    let fb = resolve_topic_sparkline(&fallback_rec, &theme.palette);
+    assert!(!fb.is_empty());
+    assert_eq!(fb.values(), &[-0.200, -0.150]);
+    assert_eq!(fb.reference, Some(-0.200));
+    build_sparkline_canvas_into(60.0, 22.0, fb.data(), fb.style, &mut content);
+    let fb_poly = content
+        .layers
+        .iter()
+        .find_map(|l| match l {
+            CanvasLayer::Polyline(line) => Some(line),
+            _ => None,
+        })
+        .expect("fallback polyline");
+    assert_eq!(fb_poly.points.len(), 2);
+
+    let empty_rec = make_topic(
+        "EMPTY",
+        MarketIndexAssetClass::EquityIndex,
+        None,
+        IntradayBuffer::default(),
+    );
+    assert!(resolve_topic_sparkline(&empty_rec, &theme.palette).is_empty());
 }
 
 #[test]
@@ -222,14 +195,14 @@ fn dual_y_compare_solver_aligns_zero_line_for_asymmetric_inputs() {
             right_bps,
             ..
         } => {
-            let y_pct = plot.value_to_y(0.0, left_pct.min, left_pct.max);
-            let y_bps = plot.value_to_y(0.0, right_bps.min, right_bps.max);
+            let y_pct = plot.value_to_y(0.0, left_pct.min, left_pct.max, AxisScale::Linear);
+            let y_bps = plot.value_to_y(0.0, right_bps.min, right_bps.max, AxisScale::Linear);
             assert!((y_pct - y_bps).abs() <= 0.01);
         }
         other => panic!("expected dual y mode, got {other:?}"),
     }
 
-    let mut base = ChartContent::new();
+    let mut base = CanvasContent::new();
     let data = build_compare_base(
         &inputs,
         CompareAxis::Clock,
@@ -242,7 +215,7 @@ fn dual_y_compare_solver_aligns_zero_line_for_asymmetric_inputs() {
     assert!(!data.left_y_labels.is_empty());
     assert!(!data.right_y_labels.is_empty());
 
-    let mut hover = ChartContent::new();
+    let mut hover = CanvasContent::new();
     let snap = build_compare_hover(&data, 200.0, UtcOffset::UTC, &theme.palette, &mut hover)
         .expect("hover snap");
     assert_eq!(snap.items.len(), 2);
@@ -256,7 +229,7 @@ fn inspector_chart_clamps_right_edge_x_labels_and_builds_hover() {
     let theme = Theme::dark();
     let pts = make_points(1_700_000_000_000, &[5000.0, 5020.0, 5010.0, 5040.0]);
     let plot = PlotRect::new(36.0, 8.0, 260.0, 120.0);
-    let mut base = ChartContent::new();
+    let mut base = CanvasContent::new();
     let data = build_inspector_base(
         &pts,
         5000.0,
@@ -273,7 +246,7 @@ fn inspector_chart_clamps_right_edge_x_labels_and_builds_hover() {
     let last_x = data.x_labels[2].0;
     assert!(last_x <= plot.x + plot.width - 40.0 + 1e-4);
 
-    let mut hover = ChartContent::new();
+    let mut hover = CanvasContent::new();
     let pt = build_inspector_hover(&data, 150.0, true, &theme.palette, &mut hover).expect("hover");
     assert!(pt.price >= 5000.0);
     let pt2 =
@@ -297,7 +270,7 @@ fn compare_and_inspector_into_reuse_buffers_and_support_negative_yield() {
     }];
 
     let mut cmp_data = ComparePlotData::default();
-    let mut cmp_chart = ChartContent::new();
+    let mut cmp_chart = CanvasContent::new();
     build_compare_base_into(
         &inputs,
         CompareAxis::Clock,
@@ -323,7 +296,7 @@ fn compare_and_inspector_into_reuse_buffers_and_support_negative_yield() {
     assert_eq!(cmp_data.series[0].screen_pts.len(), 3);
 
     let mut insp_data = InspectorPlotData::default();
-    let mut insp_chart = ChartContent::new();
+    let mut insp_chart = CanvasContent::new();
     build_inspector_base_into(
         &neg_pts,
         -0.200,

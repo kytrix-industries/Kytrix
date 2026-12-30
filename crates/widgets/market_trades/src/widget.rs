@@ -9,10 +9,7 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui::{
-    controls::scrollbar::OverlayScrollbarHandle, kit::icon::IconName, math::LogicalPoint,
-    tree::NodeId,
-};
+use ui::{controls::icon::IconName, math::LogicalPoint, tree::NodeId};
 use widget::{
     async_bridge::{StreamScope, WidgetChannel},
     contract::{DetachMode, DetachProbe, DetachedItem, Widget, WidgetContext, WidgetInit},
@@ -87,10 +84,13 @@ struct MarketTradesBody {
     primary_scroll: StreamScrollState,
     split_buy_scroll: StreamScrollState,
     split_sell_scroll: StreamScrollState,
+    primary_scroll_override: Option<f32>,
+    split_buy_scroll_override: Option<f32>,
+    split_sell_scroll_override: Option<f32>,
     last_primary_cap: usize,
     last_split_buy_cap: usize,
     last_split_sell_cap: usize,
-    pointer_hover: Option<(StreamLane, LogicalPoint)>,
+    hovered_row: Option<(StreamLane, usize)>,
     active_hover: Option<HoverTarget>,
     last_hover_rendered: Option<(
         HoverTarget,
@@ -237,12 +237,16 @@ impl MarketTradesWidget {
         self.body.view.lane_slot(lane)
     }
 
-    pub fn lane_jump_pill_node(&self, lane: StreamLane) -> NodeId {
-        self.body.view.lane_jump_pill(lane)
+    pub fn lane_viewport_node(&self, lane: StreamLane) -> NodeId {
+        self.body.view.lane_viewport_node(lane)
     }
 
-    pub fn lane_scrollbar(&self, lane: StreamLane) -> &OverlayScrollbarHandle {
-        self.body.view.lane_scrollbar(lane)
+    pub fn is_lane_scrollbar_visible(&self, lane: StreamLane) -> bool {
+        self.body.view.is_lane_scrollbar_visible(lane)
+    }
+
+    pub fn lane_jump_pill_node(&self, lane: StreamLane) -> NodeId {
+        self.body.view.lane_jump_pill(lane)
     }
 
     pub fn lane_row_cells(
@@ -417,10 +421,13 @@ impl MarketTradesBody {
             primary_scroll: StreamScrollState::default(),
             split_buy_scroll: StreamScrollState::default(),
             split_sell_scroll: StreamScrollState::default(),
+            primary_scroll_override: None,
+            split_buy_scroll_override: None,
+            split_sell_scroll_override: None,
             last_primary_cap: 0,
             last_split_buy_cap: 0,
             last_split_sell_cap: 0,
-            pointer_hover: None,
+            hovered_row: None,
             active_hover: None,
             last_hover_rendered: None,
             host_catalog_generation: ctx.host.catalog.generation(),
@@ -495,12 +502,11 @@ impl MarketTradesBody {
         self.streams.stop_all();
         let _ = self.channel.advance_epoch();
         self.view.clear_actions();
-        self.pointer_hover = None;
+        self.hovered_row = None;
         self.active_hover = None;
         self.last_hover_rendered = None;
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
-        self.view
-            .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+        self.view.clear_hover(ctx.ui.window);
         self.host_catalog_generation = ctx.host.catalog.generation();
         self.reader_catalog_generation = current_reader_generation(ctx);
         self.venue_tracker_generation = ctx.host.venue_tracker_generation();
@@ -513,6 +519,9 @@ impl MarketTradesBody {
             self.primary_scroll.reset();
             self.split_buy_scroll.reset();
             self.split_sell_scroll.reset();
+            self.primary_scroll_override = Some(0.0);
+            self.split_buy_scroll_override = Some(0.0);
+            self.split_sell_scroll_override = Some(0.0);
             self.loaded_once = false;
             self.live_synced = false;
             self.warm_fallback = None;
@@ -553,6 +562,10 @@ impl MarketTradesBody {
             self.primary_scroll = warm.primary_scroll;
             self.split_buy_scroll = warm.split_buy_scroll;
             self.split_sell_scroll = warm.split_sell_scroll;
+            let row_h = effective_row_height(ctx.ui.window, &ctx.ui.theme);
+            self.primary_scroll_override = Some(self.primary_scroll.offset as f32 * row_h);
+            self.split_buy_scroll_override = Some(self.split_buy_scroll.offset as f32 * row_h);
+            self.split_sell_scroll_override = Some(self.split_sell_scroll.offset as f32 * row_h);
             self.loaded_once = warm.loaded_once;
             self.warm_fallback = Some(warm);
         }
@@ -663,6 +676,8 @@ impl MarketTradesBody {
                 .clamp_to(self.engine.buy_rows(), buy_cap);
             self.split_sell_scroll
                 .clamp_to(self.engine.sell_rows(), sell_cap);
+            let buy_override = self.split_buy_scroll_override.take();
+            let sell_override = self.split_sell_scroll_override.take();
             self.view.sync_lane(
                 &mut ctx.ui,
                 &ctx.host.language,
@@ -670,8 +685,8 @@ impl MarketTradesBody {
                 SyncLaneParams {
                     lane: StreamLane::SplitBuy,
                     scroll_offset: self.split_buy_scroll.offset,
+                    scroll_y_override: buy_override,
                     missed_live_count: self.split_buy_scroll.missed_live_count,
-                    cap: buy_cap,
                     precision,
                     tz_offset: tz,
                     scale,
@@ -688,8 +703,8 @@ impl MarketTradesBody {
                 SyncLaneParams {
                     lane: StreamLane::SplitSell,
                     scroll_offset: self.split_sell_scroll.offset,
+                    scroll_y_override: sell_override,
                     missed_live_count: self.split_sell_scroll.missed_live_count,
-                    cap: sell_cap,
                     precision,
                     tz_offset: tz,
                     scale,
@@ -706,6 +721,7 @@ impl MarketTradesBody {
                 .engine
                 .rows_for_filter(tab.config.display_mode.side_filter());
             self.primary_scroll.clamp_to(rows, cap);
+            let primary_override = self.primary_scroll_override.take();
             self.view.sync_lane(
                 &mut ctx.ui,
                 &ctx.host.language,
@@ -713,8 +729,8 @@ impl MarketTradesBody {
                 SyncLaneParams {
                     lane: StreamLane::Primary,
                     scroll_offset: self.primary_scroll.offset,
+                    scroll_y_override: primary_override,
                     missed_live_count: self.primary_scroll.missed_live_count,
-                    cap,
                     precision,
                     tz_offset: tz,
                     scale,
@@ -747,64 +763,53 @@ impl MarketTradesBody {
         if !tab.has_content || self.engine.is_raw_empty() {
             self.active_hover = None;
             self.last_hover_rendered = None;
-            self.view
-                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.view.clear_hover(ctx.ui.window);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         }
 
-        let hit = self.pointer_hover.and_then(|(lane, pos)| {
-            let (rows, scroll_offset) = match lane {
-                StreamLane::Primary => (
-                    self.engine
-                        .rows_for_filter(tab.config.display_mode.side_filter()),
-                    self.primary_scroll.offset,
-                ),
-                StreamLane::SplitBuy => (self.engine.buy_rows(), self.split_buy_scroll.offset),
-                StreamLane::SplitSell => (self.engine.sell_rows(), self.split_sell_scroll.offset),
-            };
-            self.view
-                .hit_test_hover(ctx.ui.window, &ctx.ui.theme, lane, pos, scroll_offset, rows)
-        });
-
-        let Some((target, _row_rect)) = hit else {
+        let Some((lane, index)) = self.hovered_row else {
             self.active_hover = None;
             self.last_hover_rendered = None;
-            self.view
-                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         };
 
-        let row = match target.lane {
-            StreamLane::Primary => self
-                .engine
-                .rows_for_filter(tab.config.display_mode.side_filter())
-                .get(target.index)
-                .copied(),
-            StreamLane::SplitBuy => self.engine.buy_rows().get(target.index).copied(),
-            StreamLane::SplitSell => self.engine.sell_rows().get(target.index).copied(),
+        let visible_range = self.view.lane_visible_range(lane);
+        let row = if visible_range.contains(&index) {
+            match lane {
+                StreamLane::Primary => self
+                    .engine
+                    .rows_for_filter(tab.config.display_mode.side_filter())
+                    .get(index)
+                    .copied(),
+                StreamLane::SplitBuy => self.engine.buy_rows().get(index).copied(),
+                StreamLane::SplitSell => self.engine.sell_rows().get(index).copied(),
+            }
+        } else {
+            None
         };
         let Some(row) = row else {
             self.active_hover = None;
             self.last_hover_rendered = None;
-            self.view
-                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         };
 
-        let target_changed = self.active_hover != Some(target);
+        let visible_slot = index.saturating_sub(visible_range.start);
+        let target = HoverTarget {
+            lane,
+            index,
+            visible_slot,
+            row_key: row.key,
+        };
         self.active_hover = Some(target);
-        if force_reposition || target_changed {
-            self.view
-                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, Some((target, row.side)));
-        }
 
         let is_whale = self.engine.scale_metrics().is_whale(row.qty_f64);
         let anchor = self
             .view
-            .lane_row_node(target.lane, target.visible_slot)
+            .lane_row_node_for_key(target.lane, target.row_key)
+            .or_else(|| self.view.lane_row_node(target.lane, target.visible_slot))
             .unwrap_or(self.view.body_root());
         let hover_sig = (
             target,
@@ -902,12 +907,11 @@ impl InstrumentTabBehavior for MarketTradesBody {
         self.streams.stop_all();
         let _ = self.channel.advance_epoch();
         self.view.clear_actions();
-        self.pointer_hover = None;
+        self.hovered_row = None;
         self.active_hover = None;
         self.last_hover_rendered = None;
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
-        self.view
-            .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+        self.view.clear_hover(ctx.ui.window);
 
         if let Some(selection) = self.active_selection.take()
             && tab.selection.as_ref() == Some(&selection)
@@ -949,6 +953,9 @@ impl InstrumentTabBehavior for MarketTradesBody {
         self.primary_scroll.reset();
         self.split_buy_scroll.reset();
         self.split_sell_scroll.reset();
+        self.primary_scroll_override = Some(0.0);
+        self.split_buy_scroll_override = Some(0.0);
+        self.split_sell_scroll_override = Some(0.0);
         self.view
             .clear_content(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
     }
@@ -977,11 +984,10 @@ impl InstrumentTabBehavior for MarketTradesBody {
                     if !matches!(self.phase, ActivePhase::MarketUnloaded(_)) {
                         self.streams.stop_all();
                         let _ = self.channel.advance_epoch();
-                        self.pointer_hover = None;
+                        self.hovered_row = None;
                         self.active_hover = None;
                         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
-                        self.view
-                            .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+                        self.view.clear_hover(ctx.ui.window);
                         self.phase = ActivePhase::MarketUnloaded(sel.listing.route.venue);
                     }
                     self.sync_tab_status(active_tab, ctx);
@@ -1011,7 +1017,7 @@ impl InstrumentTabBehavior for MarketTradesBody {
         self.actions_scratch.clear();
         self.view.drain_actions(&mut self.actions_scratch);
         let actions = std::mem::take(&mut self.actions_scratch);
-        let row_h = effective_row_height(ctx.ui.window, &ctx.ui.theme);
+        let fallback_row_h = effective_row_height(ctx.ui.window, &ctx.ui.theme);
 
         for action in &actions {
             match *action {
@@ -1022,9 +1028,13 @@ impl InstrumentTabBehavior for MarketTradesBody {
                         self.primary_scroll.reset();
                         self.split_buy_scroll.reset();
                         self.split_sell_scroll.reset();
+                        self.primary_scroll_override = Some(0.0);
+                        self.split_buy_scroll_override = Some(0.0);
+                        self.split_sell_scroll_override = Some(0.0);
                         self.flash.clear_gates();
-                        self.pointer_hover = None;
+                        self.hovered_row = None;
                         self.active_hover = None;
+                        self.view.clear_hover(ctx.ui.window);
                         mode_dirty = true;
                         hover_dirty = true;
                     }
@@ -1040,6 +1050,9 @@ impl InstrumentTabBehavior for MarketTradesBody {
                     self.primary_scroll.reset();
                     self.split_buy_scroll.reset();
                     self.split_sell_scroll.reset();
+                    self.primary_scroll_override = Some(0.0);
+                    self.split_buy_scroll_override = Some(0.0);
+                    self.split_sell_scroll_override = Some(0.0);
                     self.flash.clear_gates();
                     projection_dirty = true;
                     toolbar_dirty = true;
@@ -1058,90 +1071,69 @@ impl InstrumentTabBehavior for MarketTradesBody {
                         self.primary_scroll.reset();
                         self.split_buy_scroll.reset();
                         self.split_sell_scroll.reset();
+                        self.primary_scroll_override = Some(0.0);
+                        self.split_buy_scroll_override = Some(0.0);
+                        self.split_sell_scroll_override = Some(0.0);
                         self.flash.clear_gates();
                         projection_dirty = true;
                         hover_dirty = true;
                     }
                     toolbar_dirty = true;
                 }
-                ViewAction::Scroll(lane, delta_y) => {
+                ViewAction::SetScrollPx(lane, scroll_y) => {
                     if active_tab.has_content && !self.engine.is_raw_empty() {
-                        let step = ((delta_y.abs() / row_h).round() as isize).max(1);
-                        let signed_step = if delta_y > 0.0 { step } else { -step };
-                        let cap = self.lane_capacity(active_tab, ctx, lane);
-                        let changed = match lane {
-                            StreamLane::Primary => {
-                                let rows = self
-                                    .engine
-                                    .rows_for_filter(active_tab.config.display_mode.side_filter());
-                                self.primary_scroll.scroll_by(rows, cap, signed_step)
-                            }
-                            StreamLane::SplitBuy => self.split_buy_scroll.scroll_by(
-                                self.engine.buy_rows(),
-                                cap,
-                                signed_step,
-                            ),
-                            StreamLane::SplitSell => self.split_sell_scroll.scroll_by(
-                                self.engine.sell_rows(),
-                                cap,
-                                signed_step,
-                            ),
+                        let lane_row_h = self.view.lane_eff_row_height(lane);
+                        let row_h = if lane_row_h.is_finite() && lane_row_h > 0.5 {
+                            lane_row_h
+                        } else {
+                            fallback_row_h
                         };
-                        if changed {
-                            scroll_dirty = true;
-                            hover_dirty = true;
-                        }
-                    }
-                }
-                ViewAction::SetScroll(lane, next_off) => {
-                    if active_tab.has_content && !self.engine.is_raw_empty() {
                         let cap = self.lane_capacity(active_tab, ctx, lane);
-                        let changed = match lane {
-                            StreamLane::Primary => {
-                                let rows = self
-                                    .engine
-                                    .rows_for_filter(active_tab.config.display_mode.side_filter());
-                                let prev = self.primary_scroll.offset;
-                                self.primary_scroll.offset = next_off;
-                                self.primary_scroll.clamp_to(rows, cap);
-                                self.primary_scroll.offset != prev
-                            }
+                        let next_off = if scroll_y.is_finite() && scroll_y > 0.5 {
+                            ((scroll_y / row_h).floor().max(1.0)) as usize
+                        } else {
+                            0
+                        };
+                        let (scroll_state, rows) = match lane {
+                            StreamLane::Primary => (
+                                &mut self.primary_scroll,
+                                self.engine
+                                    .rows_for_filter(active_tab.config.display_mode.side_filter()),
+                            ),
                             StreamLane::SplitBuy => {
-                                let rows = self.engine.buy_rows();
-                                let prev = self.split_buy_scroll.offset;
-                                self.split_buy_scroll.offset = next_off;
-                                self.split_buy_scroll.clamp_to(rows, cap);
-                                self.split_buy_scroll.offset != prev
+                                (&mut self.split_buy_scroll, self.engine.buy_rows())
                             }
                             StreamLane::SplitSell => {
-                                let rows = self.engine.sell_rows();
-                                let prev = self.split_sell_scroll.offset;
-                                self.split_sell_scroll.offset = next_off;
-                                self.split_sell_scroll.clamp_to(rows, cap);
-                                self.split_sell_scroll.offset != prev
+                                (&mut self.split_sell_scroll, self.engine.sell_rows())
                             }
                         };
-                        if changed {
-                            scroll_dirty = true;
-                            hover_dirty = true;
-                        }
+                        scroll_state.offset = next_off;
+                        scroll_state.clamp_to(rows, cap);
+                        scroll_dirty = true;
+                        hover_dirty = true;
                     }
                 }
                 ViewAction::JumpToLatest(lane) => {
                     let was_paused = match lane {
                         StreamLane::Primary => {
-                            let p = self.primary_scroll.is_paused();
+                            let p = self.primary_scroll.is_paused()
+                                || self.view.lane_scroll_y(lane) > 0.5;
                             self.primary_scroll.reset();
+                            self.primary_scroll_override = Some(0.0);
                             p
                         }
                         StreamLane::SplitBuy => {
-                            let p = self.split_buy_scroll.is_paused();
+                            let p = self.split_buy_scroll.is_paused()
+                                || self.view.lane_scroll_y(lane) > 0.5;
                             self.split_buy_scroll.reset();
+                            self.split_buy_scroll_override = Some(0.0);
                             p
                         }
                         StreamLane::SplitSell => {
-                            let p = self.split_sell_scroll.is_paused();
+                            let p = self.split_sell_scroll.is_paused()
+                                || self.view.lane_scroll_y(lane) > 0.5;
                             self.split_sell_scroll.reset();
+                            self.split_sell_scroll_override = Some(0.0);
                             p
                         }
                     };
@@ -1150,23 +1142,20 @@ impl InstrumentTabBehavior for MarketTradesBody {
                         hover_dirty = true;
                     }
                 }
-                ViewAction::HoverMove(lane, pos) => {
-                    let changed = self.pointer_hover.is_none_or(|(prev_l, prev_p)| {
-                        prev_l != lane
-                            || (prev_p.x.value() - pos.x.value()).abs() > 0.25
-                            || (prev_p.y.value() - pos.y.value()).abs() > 0.25
-                    });
-                    if changed {
-                        self.pointer_hover = Some((lane, pos));
-                        hover_dirty = true;
+                ViewAction::HoverRow(lane, target) => match target {
+                    Some((idx, _key)) => {
+                        if self.hovered_row != Some((lane, idx)) {
+                            self.hovered_row = Some((lane, idx));
+                            hover_dirty = true;
+                        }
                     }
-                }
-                ViewAction::HoverLeave(lane) => {
-                    if self.pointer_hover.is_some_and(|(l, _)| l == lane) {
-                        self.pointer_hover = None;
-                        hover_dirty = true;
+                    None => {
+                        if self.hovered_row.is_some_and(|(l, _)| l == lane) {
+                            self.hovered_row = None;
+                            hover_dirty = true;
+                        }
                     }
-                }
+                },
             }
         }
         self.actions_scratch = actions;
@@ -1184,7 +1173,7 @@ impl InstrumentTabBehavior for MarketTradesBody {
             self.last_time_zone = current_tz;
             if !self.engine.is_raw_empty() {
                 tz_dirty = true;
-                if self.pointer_hover.is_some() {
+                if self.hovered_row.is_some() {
                     hover_dirty = true;
                 }
             }
@@ -1219,6 +1208,9 @@ impl InstrumentTabBehavior for MarketTradesBody {
                         self.primary_scroll.reset();
                         self.split_buy_scroll.reset();
                         self.split_sell_scroll.reset();
+                        self.primary_scroll_override = Some(0.0);
+                        self.split_buy_scroll_override = Some(0.0);
+                        self.split_sell_scroll_override = Some(0.0);
                         fresh_history = true;
                         if self.engine.is_raw_empty() {
                             self.phase = ActivePhase::Empty;
@@ -1268,6 +1260,8 @@ impl InstrumentTabBehavior for MarketTradesBody {
                     if active_tab.config.display_mode.is_split() {
                         let buy_cap = self.lane_capacity(active_tab, ctx, StreamLane::SplitBuy);
                         let sell_cap = self.lane_capacity(active_tab, ctx, StreamLane::SplitSell);
+                        let prev_buy = self.split_buy_scroll.offset;
+                        let prev_sell = self.split_sell_scroll.offset;
                         self.split_buy_scroll.reconcile_after_batch(
                             self.engine.buy_rows(),
                             buy_cap,
@@ -1278,14 +1272,39 @@ impl InstrumentTabBehavior for MarketTradesBody {
                             sell_cap,
                             outcome.sells,
                         );
+                        if self.split_buy_scroll.offset != prev_buy {
+                            let row_h = self.view.lane_eff_row_height(StreamLane::SplitBuy);
+                            let delta = self.split_buy_scroll.offset as f32 - prev_buy as f32;
+                            self.split_buy_scroll_override = Some(
+                                (self.view.lane_scroll_y(StreamLane::SplitBuy) + delta * row_h)
+                                    .max(0.0),
+                            );
+                        }
+                        if self.split_sell_scroll.offset != prev_sell {
+                            let row_h = self.view.lane_eff_row_height(StreamLane::SplitSell);
+                            let delta = self.split_sell_scroll.offset as f32 - prev_sell as f32;
+                            self.split_sell_scroll_override = Some(
+                                (self.view.lane_scroll_y(StreamLane::SplitSell) + delta * row_h)
+                                    .max(0.0),
+                            );
+                        }
                     } else {
                         let cap = self.lane_capacity(active_tab, ctx, StreamLane::Primary);
+                        let prev = self.primary_scroll.offset;
                         let (rows, delta) = match active_tab.config.display_mode.side_filter() {
                             None => (self.engine.unified_rows(), outcome.unified),
                             Some(TradeSide::Buy) => (self.engine.buy_rows(), outcome.buys),
                             Some(TradeSide::Sell) => (self.engine.sell_rows(), outcome.sells),
                         };
                         self.primary_scroll.reconcile_after_batch(rows, cap, delta);
+                        if self.primary_scroll.offset != prev {
+                            let row_h = self.view.lane_eff_row_height(StreamLane::Primary);
+                            let row_delta = self.primary_scroll.offset as f32 - prev as f32;
+                            self.primary_scroll_override = Some(
+                                (self.view.lane_scroll_y(StreamLane::Primary) + row_delta * row_h)
+                                    .max(0.0),
+                            );
+                        }
                     }
                 }
             }
@@ -1325,7 +1344,7 @@ impl InstrumentTabBehavior for MarketTradesBody {
                 snap_pressure,
                 split_time_changed,
             );
-            if self.pointer_hover.is_some() {
+            if self.hovered_row.is_some() {
                 hover_dirty = true;
             }
         }

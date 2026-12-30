@@ -265,14 +265,14 @@ pub_enum! {
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CanvasBackdropMode {
+pub enum WindowBackdropMode {
     #[default]
     Opaque = 0,
     RawBlur = 1,
     PreTintedMaterial = 2,
 }
 
-impl CanvasBackdropMode {
+impl WindowBackdropMode {
     pub const fn to_u8(self) -> u8 {
         self as u8
     }
@@ -381,7 +381,7 @@ pub enum WindowEvent {
         focused: bool,
     },
     AppearanceChanged(Appearance),
-    CanvasBackdropModeChanged(CanvasBackdropMode),
+    WindowBackdropModeChanged(WindowBackdropMode),
     CloseRequested,
 }
 
@@ -410,7 +410,7 @@ pub struct MacOsSurfaceHandle {
     pub display_link_attached: Arc<AtomicBool>,
     pub take_drawable: RawDrawableTakeFn,
     pub frosted_backdrop: bool,
-    pub initial_backdrop_mode: CanvasBackdropMode,
+    pub initial_backdrop_mode: WindowBackdropMode,
 }
 
 #[derive(Clone, Copy, Debug)]

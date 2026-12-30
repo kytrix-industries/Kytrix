@@ -20,10 +20,7 @@ use kytrix_model::{
 use platform_audio::api::{AudioOutputBackend, MemoryAudioBackend};
 use smol_str::SmolStr;
 use ui::{
-    controls::scrollbar::{
-        HIT_TARGET_THICKNESS_PX, HOVER_ZONE_PX, THUMB_EXPANDED_THICKNESS_PX,
-        THUMB_REST_THICKNESS_PX,
-    },
+    controls::scroll_area::ScrollbarMetrics,
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalSize, px},
@@ -279,14 +276,8 @@ fn setup_seeded_hub(count: usize) -> Arc<InMemoryKytrixHub> {
 }
 
 fn all_row_nodes(h: &WidgetHarness) -> Vec<NodeId> {
-    let w = widget_ref(h);
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while let Some(n) = w.view().row_node(idx) {
-        out.push(n);
-        idx += 1;
-    }
-    out
+    let rows_layer = widget_ref(h).view().rows_layer_node();
+    h.window().children(rows_layer).to_vec()
 }
 
 #[test]
@@ -347,7 +338,7 @@ fn inv_01_to_06_zero_churn_pool_scroll_responsive_and_theme_locale() {
             h.win,
             InputKind::Scroll {
                 position: mid,
-                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(-140.0))),
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(140.0))),
                 phase: ScrollPhase::Update,
                 modifiers: Modifiers::empty(),
             },
@@ -415,8 +406,8 @@ fn inv_07_to_12_hover_card_dialog_popups_scrollbar_and_jump_pill() {
 
     let baseline_dom = h.dom_nodes().len();
 
-    let r0 = h.rect_of(widget_ref(&h).view().row_node(0).expect("row0"));
-    let r1 = h.rect_of(widget_ref(&h).view().row_node(1).expect("row1"));
+    let r0 = h.visual_rect_of(widget_ref(&h).view().row_node(0).expect("row0"));
+    let r1 = h.visual_rect_of(widget_ref(&h).view().row_node(1).expect("row1"));
     h.headless.inject_input(
         h.win,
         InputKind::PointerMove {
@@ -451,7 +442,7 @@ fn inv_07_to_12_hover_card_dialog_popups_scrollbar_and_jump_pill() {
     h.click_node(manage_btn);
     h.pump_until_idle(40);
     assert!(widget_ref(&h).dialog().is_open());
-    assert_eq!(widget_ref(&h).dialog().row_nodes().len(), 7);
+    assert_eq!(widget_ref(&h).dialog().row_nodes().len(), 2);
     h.key_tap(KeyCode::Escape, Modifiers::empty());
     h.pump_until_idle(40);
     assert!(!widget_ref(&h).dialog().is_open());
@@ -485,17 +476,15 @@ fn inv_07_to_12_hover_card_dialog_popups_scrollbar_and_jump_pill() {
     assert!(!widget_ref(&h).view().is_context_menu_open());
     assert_eq!(h.dom_nodes().len(), baseline_dom);
 
-    assert!((THUMB_REST_THICKNESS_PX - 3.0).abs() < f32::EPSILON);
-    assert!((THUMB_EXPANDED_THICKNESS_PX - 6.0).abs() < f32::EPSILON);
-    assert!((HIT_TARGET_THICKNESS_PX - 10.0).abs() < f32::EPSILON);
-    assert!((HOVER_ZONE_PX - 12.0).abs() < f32::EPSILON);
-    let thumb_node = widget_ref(&h).view().scrollbar().thumb();
-    let hit_node = widget_ref(&h).view().scrollbar().hit_target();
-    assert!(h.window().is_alive(thumb_node));
-    assert!(h.window().is_alive(hit_node));
+    assert!((ScrollbarMetrics::THUMB_REST_THICKNESS_PX - 3.0).abs() < f32::EPSILON);
+    assert!((ScrollbarMetrics::THUMB_EXPANDED_THICKNESS_PX - 6.0).abs() < f32::EPSILON);
+    assert!((ScrollbarMetrics::HIT_TARGET_THICKNESS_PX - 10.0).abs() < f32::EPSILON);
+    assert!((ScrollbarMetrics::HOVER_ZONE_PX - 12.0).abs() < f32::EPSILON);
+    assert!(widget_ref(&h).view().is_scrollbar_visible());
 
     let slot_rect = h.rect_of(widget_ref(&h).view().stream_slot_node());
-    let hit_x = slot_rect.origin.x.value() + slot_rect.size.width.value() - 5.0;
+    let hit_x = slot_rect.origin.x.value() + slot_rect.size.width.value()
+        - ScrollbarMetrics::HIT_TARGET_THICKNESS_PX * 0.5;
     let hit_y = slot_rect.origin.y.value() + 12.0;
     h.headless.inject_input(
         h.win,
@@ -505,7 +494,6 @@ fn inv_07_to_12_hover_card_dialog_popups_scrollbar_and_jump_pill() {
         },
     );
     h.pump_until_idle(40);
-    assert!(widget_ref(&h).view().scrollbar().is_expanded());
 
     h.drag((hit_x, hit_y), (hit_x, hit_y + 100.0), 8);
     h.pump_until_idle(40);
@@ -525,7 +513,7 @@ fn inv_07_to_12_hover_card_dialog_popups_scrollbar_and_jump_pill() {
         h.win,
         InputKind::Scroll {
             position: mid,
-            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(-120.0))),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(120.0))),
             phase: ScrollPhase::Update,
             modifiers: Modifiers::empty(),
         },

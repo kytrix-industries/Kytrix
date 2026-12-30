@@ -4,21 +4,20 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
-        input::{SearchInput, SearchInputHandle},
-        navigation::ScrollArea,
-    },
-    kit::{
-        context::UiContext,
+        card::ActionCard,
+        chip::{Chip, ChipHandle},
         icon::{Icon, IconName},
-        interactive::wire_click_handler,
+        input::{SearchInput, SearchInputHandle},
+        scroll_area::ScrollArea,
         surface::EmptyState,
     },
     math::{LogicalEdges, LogicalPoint, px},
-    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
+    style::{LayoutStyle, VisualStyle},
+    theme::{ControlSize, IconSize, TextRole, Theme},
+    tree::{NodeId, ScrollAxes},
 };
 
 use crate::{
@@ -60,8 +59,7 @@ pub(crate) fn category_accent(theme: &Theme, category: WidgetCategory) -> (Color
 }
 
 struct FilterPillSlot {
-    pill: NodeId,
-    label: NodeId,
+    chip: ChipHandle,
     target_category: Option<WidgetCategory>,
     active: bool,
 }
@@ -264,24 +262,13 @@ impl GalleryView {
         ctx: &mut UiContext<'_>,
         category_filter: Option<WidgetCategory>,
     ) {
-        let p = ctx.theme.palette;
         for slot in &mut self.filter_pills {
             let next_active = slot.target_category == category_filter;
             if slot.active == next_active {
                 continue;
             }
             slot.active = next_active;
-            ctx.set_visual_style(slot.pill, filter_pill_visual(&ctx.theme, next_active));
-            ctx.window
-                .set_state_style(slot.pill, filter_pill_state_style(&ctx.theme, next_active));
-            ctx.window.set_text_color(
-                slot.label,
-                if next_active {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                },
-            );
+            slot.chip.set_active(ctx.window, next_active, &ctx.theme);
         }
     }
 
@@ -904,44 +891,6 @@ struct WidgetCardSpec<'a> {
     accent_soft: Color,
 }
 
-fn filter_pill_visual(theme: &Theme, active: bool) -> VisualStyle {
-    if active {
-        VisualStyle::default()
-            .with_background(theme.palette.accent_soft)
-            .with_radius(theme.radius.base)
-    } else {
-        VisualStyle::default().with_radius(theme.radius.base)
-    }
-}
-
-fn filter_pill_state_style(theme: &Theme, active: bool) -> NodeStateStyle {
-    let p = theme.palette;
-    let (rest, hover, pressed) = if active {
-        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
-    } else {
-        (Color::TRANSPARENT, p.hover_veil, p.active_veil)
-    };
-    NodeStateStyle::default()
-        .with_rest(StateStyleTarget::default().with_fill(rest))
-        .with_hover(StateStyleTarget::default().with_fill(hover))
-        .with_pressed(StateStyleTarget::default().with_fill(pressed))
-        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s)
-}
-
-fn card_state_style(theme: &Theme, is_current: bool) -> NodeStateStyle {
-    let p = theme.palette;
-    let (rest, hover, pressed) = if is_current {
-        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
-    } else {
-        (p.section_card, p.control, p.control_press)
-    };
-    NodeStateStyle::default()
-        .with_rest(StateStyleTarget::default().with_fill(rest))
-        .with_hover(StateStyleTarget::default().with_fill(hover))
-        .with_pressed(StateStyleTarget::default().with_fill(pressed))
-        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s)
-}
-
 fn section_divider_layout() -> LayoutStyle {
     LayoutStyle::default()
         .width_percent(1.0)
@@ -985,50 +934,12 @@ fn mount_filter_pill(
     spec: FilterPillSpec,
     actions: GalleryActionQueue,
 ) -> FilterPillSlot {
-    let p = ctx.theme.palette;
-    let pill = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .flex_shrink(0.0)
-            .height(ControlSize::Xs.height())
-            .padding(LogicalEdges::xy(px(10.0), px(0.0)))
-            .align_center()
-            .gap(px(6.0), px(0.0)),
-        filter_pill_visual(&ctx.theme, spec.active),
-    );
-    ctx.set_cursor(pill, Cursor::Pointer);
-    ctx.set_focusable(pill, FocusPolicy::TabStop);
-    ctx.set_a11y(pill, accesskit::Role::Button, spec.label.clone(), None);
-    ctx.window
-        .set_state_style(pill, filter_pill_state_style(&ctx.theme, spec.active));
-
-    if let Some(color) = spec.dot_color {
-        ctx.mount_box(
-            pill,
-            LayoutStyle::default()
-                .size(px(6.0), px(6.0))
-                .flex_shrink(0.0),
-            VisualStyle::default()
-                .with_background(color)
-                .with_radius(ctx.theme.radius.pill),
-        );
-    }
-
-    let label = ctx.mount_text(
-        pill,
-        spec.label,
-        TextRole::Meta,
-        if spec.active {
-            p.text_primary
-        } else {
-            p.text_secondary
-        },
-        LayoutStyle::default().flex_shrink(0.0),
-    );
-
     let target = spec.target_category;
-    wire_click_handler(ctx, pill, false, move || {
+    let mut chip = Chip::new(spec.label).active(spec.active);
+    if let Some(color) = spec.dot_color {
+        chip = chip.color_dot(color);
+    }
+    let chip = chip.mount_with(ctx, parent, move || {
         let action = match target {
             Some(cat) => GalleryAction::ToggleCategory(cat),
             None => GalleryAction::SelectCategory(None),
@@ -1037,8 +948,7 @@ fn mount_filter_pill(
     });
 
     FilterPillSlot {
-        pill,
-        label,
+        chip,
         target_category: target,
         active: spec.active,
     }
@@ -1056,42 +966,36 @@ fn mount_widget_card(
     let accent = spec.accent;
     let accent_soft = spec.accent_soft;
     let p = ctx.theme.palette;
-    let base_visual = if is_current {
-        VisualStyle::default()
-            .with_background(p.accent_soft)
-            .with_radius(ctx.theme.radius.base)
-    } else {
-        ctx.theme.surface_visual(SurfaceRole::SectionCard)
-    };
 
-    let card = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .flex_grow(1.0)
-            .flex_basis(px(0.0))
-            .min_size(px(0.0), px(74.0))
-            .padding(LogicalEdges::all(px(12.0)))
-            .gap(px(12.0), px(0.0))
-            .overflow_hidden(),
-        base_visual,
-    );
     let name = lang.text(desc.display_name_key);
     let description = desc
         .description_key
         .map(|k| lang.text(k))
         .unwrap_or_default();
 
-    ctx.set_cursor(card, Cursor::Pointer);
-    ctx.set_focusable(card, FocusPolicy::TabStop);
-    ctx.set_a11y(
-        card,
-        accesskit::Role::Button,
-        name.clone(),
-        (!description.is_empty()).then_some(description.clone()),
-    );
-    ctx.window
-        .set_state_style(card, card_state_style(&ctx.theme, is_current));
+    let wid = desc.id.clone();
+    let card_handle = ActionCard::new(name.clone())
+        .layout(
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(74.0))
+                .padding(LogicalEdges::all(px(12.0)))
+                .gap(px(12.0), px(0.0))
+                .overflow_hidden(),
+        )
+        .selected(is_current)
+        .a11y_role(accesskit::Role::Button)
+        .mount_with(ctx, parent, move || {
+            actions
+                .borrow_mut()
+                .push(GalleryAction::PickWidget(wid.clone()));
+        });
+    let card = card_handle.root();
+    if !description.is_empty() {
+        ctx.window.set_a11y_value(card, Some(description.clone()));
+    }
 
     let icon_well = ctx.mount_box(
         card,
@@ -1210,12 +1114,6 @@ fn mount_widget_card(
         );
     }
 
-    let wid = desc.id.clone();
-    wire_click_handler(ctx, card, false, move || {
-        actions
-            .borrow_mut()
-            .push(GalleryAction::PickWidget(wid.clone()));
-    });
     card
 }
 

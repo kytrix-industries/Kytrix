@@ -2,17 +2,17 @@ use accesskit::{Action, ActionData, ActionRequest, NodeId as AkNodeId, TreeId};
 use ui::{
     app::App,
     color::Color,
-    controls::{overlay::ModalShell, tooltip::Tooltip},
+    context::{UiContext, WindowBackdropRoot},
+    controls::{
+        card::SectionCard,
+        icon::{Icon, IconName},
+        overlay::ModalShell,
+        surface::{EmptyState, GlassPanel, Separator, StatusBeacon},
+        tooltip::Tooltip,
+    },
     event::{ImeClause, ImeClauseKind, InputKind, Modifiers},
     headless::{HeadlessApp, HeadlessBackend, dump_dom_nodes},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{
-            CanvasRoot, ContentBox, EmptyState, GlassPanel, Separator, StatusBeacon, VectorGlyph,
-        },
-    },
-    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{LogicalSize, ScaleFactor, px},
     style::{LayoutStyle, VisualStyle},
     theme::Theme,
     tooltip::{TOOLTIP_SHOW_DELAY_S, TooltipContent},
@@ -40,24 +40,15 @@ fn headless_roi_clock_ime_a11y_modal_gate_and_surfaces() {
         let (w, _rt) = headless.window_and_reactive_mut(wid).expect("win+rt");
         let theme = Theme::dark();
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(6.0)),
         );
         let gp = GlassPanel::new().mount(&mut ctx, root);
-        let cb = ContentBox::new().mount(&mut ctx, gp);
+        let cb = SectionCard::new().mount(&mut ctx, gp);
         Separator::vertical().mount(&mut ctx, cb);
         let beacon = StatusBeacon::new(Color::hex(0x2EA043)).mount(&mut ctx, cb);
         StatusBeacon::new(Color::hex(0xF85149)).update_node(ctx.window, &ctx.theme, beacon);
-        VectorGlyph::new(px(16.0), px(16.0), px(1.5), Color::WHITE)
-            .stroke(
-                vec![
-                    LogicalPoint::new(px(2.0), px(2.0)),
-                    LogicalPoint::new(px(14.0), px(14.0)),
-                ],
-                false,
-            )
-            .mount(&mut ctx, cb);
         EmptyState::new("Empty")
             .description("Nothing yet")
             .icon(Some(IconName::Settings))

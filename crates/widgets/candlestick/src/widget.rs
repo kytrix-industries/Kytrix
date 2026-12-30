@@ -22,15 +22,16 @@ use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::LocalLayer,
+    canvas::CanvasCapability,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
+        icon::IconName,
         pane::{PaneFooter, PaneToolbar},
         select::{Select, SelectOption},
     },
     event::PointerButton,
-    finance::metric::FeedStatus,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextWrap,
@@ -72,6 +73,7 @@ use crate::{
         MainBaseCache, MultiPaneSceneOutput, SceneScratch, SubBaseCache, build_chart_panes_scene,
         evaluate_crosshair, try_build_main_live_fast_path, try_build_sub_live_fast_path,
     },
+    status::FeedStatus,
     store::{CandleStore, CandlestickWarm, INITIAL_HISTORY_LIMIT, MAX_CANDLES, MIN_STEP_PX},
     time_axis::{
         TIME_ZONE_PRESETS, close_countdown_remaining_secs, format_countdown_secs,
@@ -444,7 +446,7 @@ impl CandlestickWidget {
     }
 }
 
-impl Widget for CandlestickWidget {
+impl Widget<CanvasCapability> for CandlestickWidget {
     type Config = InstrumentTabsConfig<CandlestickTabConfig>;
     type Warm = InstrumentTabsWarm<CandlestickWarm>;
 
@@ -460,8 +462,11 @@ impl Widget for CandlestickWidget {
         CapabilityId::Candlesticks,
     )));
 
-    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
-        let mut body = CandlestickBody::mount_view(init.body_slot, ctx);
+    fn mount(
+        init: WidgetInit<Self::Config, Self::Warm, CanvasCapability>,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Self {
+        let mut body = CandlestickBody::mount_view(init.body_slot, init.cap, ctx);
         let options = InstrumentTabsOptions {
             widget_id: Self::DESCRIPTOR.id,
             capability: InstrumentCapabilitySpec::new(CapabilityId::Candlesticks),
@@ -1837,7 +1842,11 @@ impl InstrumentTabBehavior for CandlestickBody {
 }
 
 impl CandlestickBody {
-    fn mount_view(body_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
+    fn mount_view(
+        body_slot: NodeId,
+        canvas_cap: CanvasCapability,
+        ctx: &mut WidgetContext<'_>,
+    ) -> Self {
         let actions: Rc<RefCell<Vec<UiAction>>> = Rc::new(RefCell::new(Vec::new()));
         let modal_actions: Rc<RefCell<Vec<IndicatorModalAction>>> =
             Rc::new(RefCell::new(Vec::new()));
@@ -1987,6 +1996,7 @@ impl CandlestickBody {
             &ctx.host.language,
             Rc::clone(&splitter_events),
             Rc::clone(&pane_events),
+            canvas_cap,
         );
 
         let has_candles = Rc::new(Cell::new(false));
@@ -3175,7 +3185,7 @@ impl CandlestickBody {
                 VisualStyle::default()
                     .with_background(blend_over(
                         p.danger_soft,
-                        blend_over(p.glass_floating, p.canvas),
+                        blend_over(p.glass_floating, p.window_backdrop),
                     ))
                     .with_radius(ctx.ui.theme.radius.base),
             );

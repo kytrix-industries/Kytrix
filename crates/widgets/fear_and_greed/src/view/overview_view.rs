@@ -6,24 +6,24 @@ use time::UtcOffset;
 use ui::{
     app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle},
+        card::{ActionCard, ActionCardHandle, SectionCard},
         feedback::{Badge, BadgeHandle, BadgeTone},
-        forms::SectionCard,
-        navigation::{ScrollArea, ScrollAreaHandle},
+        gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState, GaugeBand},
+        icon::IconName,
         overlay::{HoverCard, PersistentHoverCardHandle},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
         tooltip::Tooltip,
     },
-    event::{KeyCode, PointerButton},
-    finance::gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState},
-    interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, interactive::attach_row_motion},
+    interaction::{PopupAlign, PopupSide},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, TextRole, Theme},
     tooltip::TooltipContent,
-    tree::{FocusPolicy, NodeId, ScrollAxes},
+    tree::{NodeId, ScrollAxes},
 };
 use widget::services::LanguageState;
 
@@ -46,6 +46,7 @@ const HOVER_CARD_WIDTH_PX: f32 = 256.0;
 const HOVER_ROW_HEIGHT_PX: f32 = 16.0;
 
 pub struct KpiCardUi {
+    pub card: ActionCardHandle,
     pub root: NodeId,
     pub label: NodeId,
     pub date: NodeId,
@@ -89,6 +90,7 @@ pub struct OverviewView {
     pub gauge_card: NodeId,
     pub methodology_btn: ButtonHandle,
     pub gauge: ArcGaugeHandle,
+    gauge_thresholds: [u8; 4],
     pub delta_label: NodeId,
     pub delta_badge: BadgeHandle,
     pub updated_at_node: NodeId,
@@ -179,8 +181,10 @@ impl OverviewView {
             });
 
         let (gw, gh) = gauge_dims(wide_top);
-        let gauge = ArcGauge::new(50.0, MISSING_VALUE, gw, gh)
-            .band_thresholds(market.thresholds())
+        let gauge_thresholds = market.thresholds();
+        let gauge = ArcGauge::new(50.0, MISSING_VALUE)
+            .size(gw, gh)
+            .bands(sentiment_gauge_bands(gauge_thresholds, &ctx.theme))
             .mount(ctx, gauge_card);
 
         let delta_row = ctx.mount_box(
@@ -329,6 +333,7 @@ impl OverviewView {
             gauge_card,
             methodology_btn,
             gauge,
+            gauge_thresholds,
             delta_label,
             delta_badge,
             updated_at_node,
@@ -391,7 +396,7 @@ impl OverviewView {
             let _ = window.set_layout_style(card.root, kpi_card_layout(wide_top, theme));
         }
         let (gw, gh) = gauge_dims(wide_top);
-        let _ = self.gauge.set_size(window, gw, gh, theme);
+        let _ = self.gauge.resize(window, gw, gh, theme);
         true
     }
 
@@ -412,29 +417,7 @@ impl OverviewView {
             theme.surface_visual(ui::theme::SurfaceRole::SectionCard),
         );
         for card in &self.kpi_cards {
-            let _ = window.set_visual_style(
-                card.root,
-                theme.surface_visual(ui::theme::SurfaceRole::SectionCard),
-            );
-            let m = theme.motion;
-            window.set_state_style(
-                card.root,
-                ui::style::NodeStateStyle::default()
-                    .with_rest(ui::style::StateStyleTarget {
-                        fill: Some(p.section_card),
-                        ..Default::default()
-                    })
-                    .with_hover(ui::style::StateStyleTarget {
-                        fill: Some(p.hover_veil),
-                        ..Default::default()
-                    })
-                    .with_pressed(ui::style::StateStyleTarget {
-                        fill: Some(p.active_veil),
-                        ..Default::default()
-                    })
-                    .with_focus_ring(theme.focus_ring())
-                    .with_durations(m.hover_duration_s, m.press_duration_s),
-            );
+            card.card.sync_theme(window, theme);
             window.set_text_color(card.label, p.text_muted);
             window.set_text_color(card.date, p.text_dim);
             window.set_text_color(card.level_node, p.text_secondary);
@@ -467,6 +450,11 @@ impl OverviewView {
         window.set_text_color(self.percentile_label, p.text_secondary);
         window.set_text_color(self.mean_label, p.text_secondary);
 
+        let _ = self.gauge.set_bands(
+            window,
+            sentiment_gauge_bands(self.gauge_thresholds, theme),
+            theme,
+        );
         self.chart
             .apply_theme_or_locale(window, theme, lang, locale_changed);
         self.hover_card.handle.apply_theme(window, theme);
@@ -494,9 +482,11 @@ impl OverviewView {
             .reference
             .yesterday
             .map(|r| score_bps_to_f32(r.score_bps));
+        let thresholds = store.market.thresholds();
+        self.gauge_thresholds = thresholds;
         let gauge_state = ArcGaugeState::new(score_f, level.localized_label(lang))
-            .yesterday_score(yesterday_f)
-            .band_thresholds(store.market.thresholds());
+            .reference_value(yesterday_f)
+            .bands(sentiment_gauge_bands(thresholds, theme));
         let gauge_changed = self.gauge.set_state(window, gauge_state, theme);
 
         window.set_text(
@@ -984,28 +974,17 @@ fn mount_kpi_card(
 ) -> KpiCardUi {
     let sp = ctx.theme.spacing;
     let p = ctx.theme.palette;
-    let root = SectionCard::new()
-        .padding(LogicalEdges::all(sp.sm))
-        .gap(sp.xs)
-        .mount(ctx, spec.kpi_grid);
-    ctx.set_layout_style(root, kpi_card_layout(spec.wide_top, &ctx.theme));
-    ctx.set_a11y(root, accesskit::Role::Button, lang.text(spec.key), None);
-    ctx.set_focusable(root, FocusPolicy::TabStop);
-    ctx.set_cursor(root, Cursor::Pointer);
-    attach_row_motion(ctx, root, p.section_card, false);
-
     let indices = Rc::clone(spec.kpi_indices);
     let slot_idx = spec.slot_idx;
     let sink = Rc::clone(on_action);
-    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
-        if is_routed_activate(&ev.event)
-            && let Some(hist_idx) = indices.borrow()[slot_idx]
-        {
-            emit_action(&sink, ViewAction::LocateHistoryIdx(hist_idx));
-            return Propagation::Stop;
-        }
-        Propagation::Continue
-    });
+    let card = ActionCard::new(lang.text(spec.key))
+        .layout(kpi_card_layout(spec.wide_top, &ctx.theme))
+        .mount_with(ctx, spec.kpi_grid, move || {
+            if let Some(hist_idx) = indices.borrow()[slot_idx] {
+                emit_action(&sink, ViewAction::LocateHistoryIdx(hist_idx));
+            }
+        });
+    let root = card.root();
 
     let top_row = ctx.mount_box(
         root,
@@ -1096,6 +1075,7 @@ fn mount_kpi_card(
     ctx.window.set_pointer_transparent(delta_node, true);
 
     KpiCardUi {
+        card,
         root,
         label,
         date,
@@ -1103,19 +1083,6 @@ fn mount_kpi_card(
         level_node,
         delta_node,
     }
-}
-
-fn is_routed_activate(ev: &RoutedEvent) -> bool {
-    matches!(
-        ev,
-        RoutedEvent::PointerUp {
-            button: PointerButton::Primary,
-            ..
-        } | RoutedEvent::KeyDown {
-            key: KeyCode::Enter | KeyCode::Space,
-            ..
-        }
-    )
 }
 
 fn build_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> OverviewHoverCardUi {
@@ -1453,6 +1420,17 @@ fn kpi_card_layout(wide_top: bool, theme: &Theme) -> LayoutStyle {
     } else {
         base.width_percent(0.47).min_width(px(90.0))
     }
+}
+
+fn sentiment_gauge_bands(thresholds: [u8; 4], theme: &Theme) -> Vec<GaugeBand> {
+    let scale = theme.palette.sentiment_scale;
+    vec![
+        GaugeBand::new(f32::from(thresholds[0]), scale[0]),
+        GaugeBand::new(f32::from(thresholds[1]), scale[1]),
+        GaugeBand::new(f32::from(thresholds[2]), scale[2]),
+        GaugeBand::new(f32::from(thresholds[3]), scale[3]),
+        GaugeBand::new(100.0, scale[4]),
+    ]
 }
 
 fn gauge_dims(wide_top: bool) -> (LogicalPx, LogicalPx) {

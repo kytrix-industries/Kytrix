@@ -14,7 +14,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
-use ui::kit::format::{format_percent, format_price};
+use ui::format::{format_percent, format_price};
 
 use crate::viewport::StatsViewport;
 

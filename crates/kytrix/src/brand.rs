@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use ahash::AHashMap;
 use ui::{
     color::Color,
-    kit::context::UiContext,
+    context::UiContext,
     math::{LogicalPx, ScaleFactor, px},
     resources::{DecodedImage, ImageContent, ImageFit, ParsedSvg, ResourceId},
     style::LayoutStyle,

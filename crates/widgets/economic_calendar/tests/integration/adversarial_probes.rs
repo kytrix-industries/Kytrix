@@ -7,9 +7,9 @@ use kytrix_model::domains::{
 };
 use smol_str::SmolStr;
 use ui::{
+    context::UiContext,
     controls::overlay::{ModalPreset, ModalShell},
     event::{InputKind, KeyCode, Modifiers, PointerButton},
-    kit::context::UiContext,
     math::{LogicalPoint, px},
     theme::Theme,
     tree::NodeId,
@@ -66,7 +66,7 @@ fn find_modal_chart_and_plot(h: &WidgetHarness, modal_panel: NodeId) -> (NodeId,
     let chart_node = h
         .dom_nodes()
         .into_iter()
-        .find(|n| n.visible && n.kind == "Chart" && is_descendant(h.window(), n.id, modal_panel))
+        .find(|n| n.visible && n.kind == "Canvas" && is_descendant(h.window(), n.id, modal_panel))
         .expect("modal chart node")
         .id;
     let plot_box = h.window().parent(chart_node).expect("modal plot_box");
@@ -284,7 +284,7 @@ fn probe_modal_hover_card_scrolling_edge_clamp_and_nested_modal_z_demotion() {
         assert_eq!(h.window().node_motion(card_id).opacity.unwrap_or(1.0), 0.0);
         assert!(
             h.window()
-                .chart_content(modal_crosshair)
+                .canvas_content(modal_crosshair)
                 .expect("cleared modal crosshair")
                 .layers
                 .is_empty()
@@ -407,10 +407,11 @@ fn probe_sticky_boundaries_zero_push_mid_and_full_pushup() {
     h.pump_until_idle(80);
     assert!((widget_ref(&h).scroll_y()).abs() <= 0.05);
 
-    let (sticky_root, _) = widget_ref(&h).view().sticky_header_nodes();
-    let clip_host = widget_ref(&h).view().rows_clip_host_node();
+    let (sticky_root, _) = widget_ref(&h)
+        .view()
+        .sticky_header_nodes(h.window())
+        .expect("sticky header");
     assert!((h.window().node_motion(sticky_root).translate.y).abs() <= 0.05);
-    assert!((h.window().node_motion(clip_host).translate.y - 28.0).abs() <= 0.05);
 
     let next_hdr_y = widget_ref(&h)
         .engine()
@@ -448,7 +449,6 @@ fn probe_sticky_boundaries_zero_push_mid_and_full_pushup() {
     let out_14 = h.pump_frame(16.6);
     assert!(!out_14.did_layout && !out_14.did_paint && out_14.motion_only_update);
     assert!((h.window().node_motion(sticky_root).translate.y + 14.0).abs() <= 0.15);
-    assert!((h.window().node_motion(clip_host).translate.y - 14.0).abs() <= 0.15);
 
     let cur2 = widget_ref(&h).scroll_y();
     let target_just_before_28 = next_hdr_y - 0.1;
@@ -466,7 +466,6 @@ fn probe_sticky_boundaries_zero_push_mid_and_full_pushup() {
     );
     let _ = h.pump_frame(16.6);
     assert!((h.window().node_motion(sticky_root).translate.y + 27.9).abs() <= 0.25);
-    assert!((h.window().node_motion(clip_host).translate.y - 0.1).abs() <= 0.25);
 
     let cur3 = widget_ref(&h).scroll_y();
     h.headless.inject_input(
@@ -483,7 +482,6 @@ fn probe_sticky_boundaries_zero_push_mid_and_full_pushup() {
     );
     h.pump_until_idle(60);
     assert!((h.window().node_motion(sticky_root).translate.y).abs() <= 0.1);
-    assert!((h.window().node_motion(clip_host).translate.y - 28.0).abs() <= 0.1);
 }
 
 fn find_open_listbox_panel(h: &WidgetHarness) -> NodeId {
@@ -2045,7 +2043,10 @@ fn probe_chart_hover_burst_cross_point_nan_oob_docked_and_modal() {
                 .is_some(),
             "cross-point jump idx={idx} hid card"
         );
-        let ch = h.window().chart_content(crosshair_node).expect("crosshair");
+        let ch = h
+            .window()
+            .canvas_content(crosshair_node)
+            .expect("crosshair");
         assert!(!ch.layers.is_empty());
         let vr = h.visual_rect_of(card_root);
         assert!((vr.origin.y.value() - cy).abs() <= 1.0);
@@ -2093,7 +2094,7 @@ fn probe_chart_hover_burst_cross_point_nan_oob_docked_and_modal() {
         );
         assert!(
             h.window()
-                .chart_content(crosshair_node)
+                .canvas_content(crosshair_node)
                 .expect("crosshair")
                 .layers
                 .is_empty(),
@@ -2150,7 +2151,7 @@ fn probe_chart_hover_burst_cross_point_nan_oob_docked_and_modal() {
     assert!(find_modal_chart_hover_card(&h, modal_panel).is_none());
     assert!(
         h.window()
-            .chart_content(modal_crosshair)
+            .canvas_content(modal_crosshair)
             .expect("modal crosshair")
             .layers
             .is_empty()
@@ -2240,7 +2241,7 @@ fn probe_inspector_scroll_drag_set_offset_wheel_and_modal_reopen_no_leak() {
     );
     assert!(
         h.window()
-            .chart_content(crosshair_node)
+            .canvas_content(crosshair_node)
             .expect("dock crosshair after wheel")
             .layers
             .is_empty()
@@ -2304,7 +2305,7 @@ fn probe_inspector_scroll_drag_set_offset_wheel_and_modal_reopen_no_leak() {
     );
     assert!(
         h.window()
-            .chart_content(crosshair_node)
+            .canvas_content(crosshair_node)
             .expect("dock crosshair after drag")
             .layers
             .is_empty()
@@ -2339,7 +2340,7 @@ fn probe_inspector_scroll_drag_set_offset_wheel_and_modal_reopen_no_leak() {
     );
     assert!(
         h.window()
-            .chart_content(crosshair_node)
+            .canvas_content(crosshair_node)
             .expect("dock crosshair after set_scroll_offset")
             .layers
             .is_empty()
@@ -2488,7 +2489,7 @@ fn probe_inspector_scroll_drag_set_offset_wheel_and_modal_reopen_no_leak() {
         );
         assert!(
             h.window()
-                .chart_content(modal_crosshair)
+                .canvas_content(modal_crosshair)
                 .expect("modal crosshair")
                 .layers
                 .is_empty(),

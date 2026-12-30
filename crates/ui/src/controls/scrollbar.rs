@@ -4,34 +4,35 @@ use crate::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::context::{UiContext, ls},
+    internal::layout_helpers::ls,
     math::{LogicalPoint, LogicalPx, LogicalRect, fin_f32, px},
     style::{Cursor, VisualStyle},
     theme::Theme,
     tree::NodeId,
 };
 
-pub const THUMB_REST_THICKNESS_PX: f32 = 3.0;
-pub const THUMB_EXPANDED_THICKNESS_PX: f32 = 6.0;
-pub const EDGE_INSET_PX: f32 = 2.0;
-pub const HOVER_ZONE_PX: f32 = 12.0;
-pub const HIT_TARGET_THICKNESS_PX: f32 = 10.0;
-pub const REST_MIN_LEN_PX: f32 = 20.0;
-pub const EXPANDED_MIN_LEN_PX: f32 = 32.0;
-pub const EXPAND_LEN_EACH_END_PX: f32 = 6.0;
-pub const CORNER_CLEARANCE_PX: f32 = 6.0;
-pub const REST_OPACITY: f32 = 0.45;
-pub const WHEEL_PULSE_OPACITY: f32 = 0.78;
-pub const HOVER_OPACITY: f32 = 0.90;
-pub const DRAG_OPACITY: f32 = 1.0;
-pub const EXPAND_DURATION_S: f64 = 0.14;
-pub const WHEEL_HOLD_DELAY_S: f64 = 0.50;
-pub const WHEEL_DECAY_DURATION_S: f64 = 0.25;
+pub(crate) const THUMB_REST_THICKNESS_PX: f32 = 3.0;
+pub(crate) const THUMB_EXPANDED_THICKNESS_PX: f32 = 6.0;
+pub(crate) const EDGE_INSET_PX: f32 = 2.0;
+pub(crate) const HOVER_ZONE_PX: f32 = 12.0;
+pub(crate) const HIT_TARGET_THICKNESS_PX: f32 = 10.0;
+pub(crate) const REST_MIN_LEN_PX: f32 = 20.0;
+pub(crate) const EXPANDED_MIN_LEN_PX: f32 = 32.0;
+pub(crate) const EXPAND_LEN_EACH_END_PX: f32 = 6.0;
+pub(crate) const CORNER_CLEARANCE_PX: f32 = 6.0;
+pub(crate) const REST_OPACITY: f32 = 0.45;
+pub(crate) const WHEEL_PULSE_OPACITY: f32 = 0.78;
+pub(crate) const HOVER_OPACITY: f32 = 0.90;
+pub(crate) const DRAG_OPACITY: f32 = 1.0;
+pub(crate) const EXPAND_DURATION_S: f64 = 0.14;
+pub(crate) const WHEEL_HOLD_DELAY_S: f64 = 0.50;
+pub(crate) const WHEEL_DECAY_DURATION_S: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollbarAxis {
+pub(crate) enum ScrollbarAxis {
     Vertical,
     Horizontal,
 }
@@ -396,7 +397,7 @@ impl ScrollbarRuntime {
     }
 }
 
-pub struct OverlayScrollbar {
+pub(crate) struct OverlayScrollbar {
     axis: ScrollbarAxis,
     reversed: bool,
     corner_clearance: f32,
@@ -421,11 +422,6 @@ impl OverlayScrollbar {
 
     pub const fn reversed(mut self, reversed: bool) -> Self {
         self.reversed = reversed;
-        self
-    }
-
-    pub const fn corner_clearance(mut self, clearance: f32) -> Self {
-        self.corner_clearance = clearance;
         self
     }
 
@@ -608,6 +604,7 @@ impl OverlayScrollbar {
                         rt.apply_interaction(win, true);
                         Propagation::Stop
                     }
+                    RoutedEvent::Click { .. } => Propagation::Stop,
                     _ => Propagation::Continue,
                 }
             });
@@ -634,7 +631,7 @@ impl OverlayScrollbar {
 }
 
 #[derive(Clone)]
-pub struct OverlayScrollbarHandle {
+pub(crate) struct OverlayScrollbarHandle {
     rt: Rc<RefCell<ScrollbarRuntime>>,
 }
 
@@ -673,10 +670,12 @@ impl OverlayScrollbarHandle {
         );
     }
 
+    #[cfg(test)]
     pub fn thumb(&self) -> NodeId {
         self.rt.borrow().thumb
     }
 
+    #[cfg(test)]
     pub fn hit_target(&self) -> NodeId {
         self.rt.borrow().hit_target
     }
@@ -685,10 +684,12 @@ impl OverlayScrollbarHandle {
         self.rt.borrow().visible
     }
 
+    #[cfg(test)]
     pub fn is_expanded(&self) -> bool {
         self.rt.borrow().expanded
     }
 
+    #[cfg(test)]
     pub fn is_dragging(&self) -> bool {
         self.rt.borrow().dragging
     }

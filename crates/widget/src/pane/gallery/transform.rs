@@ -4,9 +4,9 @@ use smol_str::SmolStr;
 use ui::{
     animation::{AnimationHandle, Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{LocalLayer, Window},
+    context::UiContext,
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::context::UiContext,
     math::{CornerRadii, LogicalPoint, LogicalRect, LogicalSize, clamp_f32, px},
     style::{Clip, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     theme::{SurfaceRole, Theme},

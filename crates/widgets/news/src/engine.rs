@@ -194,6 +194,23 @@ impl IndexedNewsItem {
     }
 }
 
+const ROW_KEY_ITEM_FLAG: u64 = 1u64 << 63;
+
+#[inline(always)]
+pub const fn day_header_row_key(date: LocalDate) -> u64 {
+    (((date.0 as u32) as u64) << 16) | ((date.1 as u64) << 8) | (date.2 as u64)
+}
+
+#[inline(always)]
+pub const fn item_row_key(seq: u64) -> u64 {
+    ROW_KEY_ITEM_FLAG | (seq & !ROW_KEY_ITEM_FLAG)
+}
+
+#[inline(always)]
+pub const fn is_item_row_key(key: u64) -> bool {
+    (key & ROW_KEY_ITEM_FLAG) != 0
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RowSlotKey {
     DayHeader(LocalDate),
@@ -246,6 +263,8 @@ pub struct NewsEngine {
     wire_to_cluster: AHashMap<SmolStr, u64>,
     next_cluster_id: u64,
     pub rows: Vec<DisplayRow>,
+    pub row_keys: Vec<u64>,
+    rows_rev: u64,
     pub row_offsets: Vec<f32>,
     pub row_heights: Vec<f32>,
     pub row_shapes: Vec<RowShapeKey>,
@@ -279,6 +298,8 @@ impl NewsEngine {
             wire_to_cluster: AHashMap::new(),
             next_cluster_id: 1,
             rows: Vec::new(),
+            row_keys: Vec::new(),
+            rows_rev: 0,
             row_offsets: Vec::new(),
             row_heights: Vec::new(),
             row_shapes: Vec::new(),
@@ -305,6 +326,8 @@ impl NewsEngine {
         self.wire_to_cluster.clear();
         self.next_cluster_id = 1;
         self.rows.clear();
+        self.row_keys.clear();
+        self.rows_rev = self.rows_rev.wrapping_add(1);
         self.row_offsets.clear();
         self.row_heights.clear();
         self.row_shapes.clear();
@@ -318,6 +341,15 @@ impl NewsEngine {
         self.scratch_visible.clear();
         self.scratch_matched_cluster_heads.clear();
         self.scratch_emitted_clusters.clear();
+    }
+
+    pub fn row_key_for_wire_id(&self, wire_id: &str) -> Option<u64> {
+        self.get_by_id(wire_id).map(|it| item_row_key(it.seq))
+    }
+
+    #[inline(always)]
+    pub const fn rows_rev(&self) -> u64 {
+        self.rows_rev
     }
 
     #[inline(always)]
@@ -519,6 +551,8 @@ impl NewsEngine {
         locale: Locale,
     ) -> Option<f32> {
         self.rows.clear();
+        self.row_keys.clear();
+        self.rows_rev = self.rows_rev.wrapping_add(1);
         self.row_offsets.clear();
         self.row_heights.clear();
         self.row_shapes.clear();
@@ -619,6 +653,7 @@ impl NewsEngine {
                 date,
                 count: group_count,
             });
+            self.row_keys.push(day_header_row_key(date));
             self.row_offsets.push(cursor_y);
             self.row_heights.push(header_metrics.total_h);
             self.row_shapes.push(header_metrics.shape);
@@ -701,9 +736,11 @@ impl NewsEngine {
                         }
                     }
                 };
+                let seq = item.seq;
                 self.rows.push(DisplayRow::Item {
                     wire_id: item.wire_id.clone(),
                 });
+                self.row_keys.push(item_row_key(seq));
                 self.row_offsets.push(cursor_y);
                 self.row_heights.push(metrics.total_h);
                 self.row_shapes.push(metrics.shape);

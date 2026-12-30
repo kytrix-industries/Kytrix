@@ -11,13 +11,13 @@ use widget_market_indices::{
     clock::ManualMarketIndicesClock,
     config::{MarketIndicesConfig, MarketIndicesView, SortColumn},
     engine::ProjectedRow,
-    view::{table::TableViewDom, text_sync::effective_height},
+    view::table::TableViewDom,
 };
 
 use crate::fixtures::{
     DEFAULT_NOW_MS, build_custom_calendar_state, entitled_session, make_harness, sample_catalog,
-    seed_sample_quotes, selection_from_catalog, switch_view, wait_catalog_ready, wait_quote_ready,
-    widget_ref,
+    seed_sample_quotes, selection_from_catalog, snapped_height, switch_view, wait_catalog_ready,
+    wait_quote_ready, widget_ref,
 };
 
 fn table_row_screen_y(
@@ -29,8 +29,8 @@ fn table_row_screen_y(
     let slot_r = h.rect_of(w.root_view().table().table_slot());
     let scroll_px = w.root_view().table_scroll_px();
     let dpr = h.window().scale().value().max(1.0);
-    let eff_cat_h = effective_height(TableViewDom::CAT_HEADER_H_PX, dpr);
-    let eff_row_h = effective_height(TableViewDom::ROW_H_PX, dpr);
+    let eff_cat_h = snapped_height(TableViewDom::CAT_HEADER_H_PX, dpr);
+    let eff_row_h = snapped_height(TableViewDom::ROW_H_PX, dpr);
     let mut y = 0.0_f32;
     for prow in &w.engine().projection().rows {
         match *prow {

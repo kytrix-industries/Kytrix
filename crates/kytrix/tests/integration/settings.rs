@@ -40,8 +40,8 @@ use semver::Version;
 use smol_str::{SmolStr, format_smolstr};
 use transport::proxy::router::{ProxyRule, RouteKey};
 use ui::{
+    controls::icon::IconName,
     event::{KeyCode, Modifiers},
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme as KitMarketColorScheme,
     tree::{FocusPolicy, NodeId},

@@ -46,7 +46,7 @@ use crate::{
             bench_metal_warm_binary_archive_init_us,
         },
         pipeline::{
-            P_BD_COMP, P_CHART, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell, SendObj,
+            P_BD_COMP, P_CANVAS, P_QUAD, PSO_COUNT, PsoBank, PsoSlotCell, SendObj,
             build_pipeline_descriptor, compile_indices_parallel_with, compile_library,
             compile_pso_from_descriptor, compile_tier_psos_with, compute_pso_cache_digest,
             create_all_pipelines_with, create_pso_bank_with_cache, create_pso_bank_with_ops,
@@ -62,9 +62,9 @@ use crate::{
         renderer::{MetalRenderer, backdrop_world_rect, expand_rect_over_backdrops},
     },
     packet::{
-        AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, ChartDrawItem,
-        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuChartGlow, GpuChartVertex,
-        GpuClipEntry, GpuMotionSlot, RenderBatch, RenderDamage, ResourceId, TessellatedChart,
+        AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, CanvasDrawItem,
+        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuCanvasGlow, GpuCanvasVertex,
+        GpuClipEntry, GpuMotionSlot, RenderBatch, RenderDamage, ResourceId, TessellatedCanvas,
         TexQuad, TexSource,
     },
 };
@@ -341,8 +341,8 @@ struct TestScene {
     clips: Vec<GpuClipEntry>,
     quads: Vec<EffectQuad>,
     tex_quads: Vec<TexQuad>,
-    charts: Vec<ChartDrawItem>,
-    chart_glows: Vec<GpuChartGlow>,
+    canvases: Vec<CanvasDrawItem>,
+    canvas_glows: Vec<GpuCanvasGlow>,
     images: Vec<(ResourceId, Arc<DecodedImage>)>,
     backdrop_blurs: Vec<BackdropBlurItem>,
     brand_loaders: Vec<GpuBrandLoader>,
@@ -359,8 +359,8 @@ impl TestScene {
         self.clips.clear();
         self.quads.clear();
         self.tex_quads.clear();
-        self.charts.clear();
-        self.chart_glows.clear();
+        self.canvases.clear();
+        self.canvas_glows.clear();
         self.images.clear();
         self.backdrop_blurs.clear();
         self.brand_loaders.clear();
@@ -440,23 +440,23 @@ impl TestScene {
         }
     }
 
-    fn emit_chart(&mut self, c: ChartDrawItem) {
+    fn emit_canvas(&mut self, c: CanvasDrawItem) {
         if !c.tess.is_empty() {
             self.items
-                .push(RenderBatch::Chart(self.charts.len() as u32));
-            self.charts.push(c);
+                .push(RenderBatch::Canvas(self.canvases.len() as u32));
+            self.canvases.push(c);
         }
     }
 
-    fn emit_chart_glow(&mut self, g: GpuChartGlow) {
-        let idx = self.chart_glows.len() as u32;
-        self.chart_glows.push(g);
-        if let Some(RenderBatch::ChartGlows { start, count }) = self.items.last_mut()
+    fn emit_canvas_glow(&mut self, g: GpuCanvasGlow) {
+        let idx = self.canvas_glows.len() as u32;
+        self.canvas_glows.push(g);
+        if let Some(RenderBatch::CanvasGlows { start, count }) = self.items.last_mut()
             && *start + *count == idx
         {
             *count += 1;
         } else {
-            self.items.push(RenderBatch::ChartGlows {
+            self.items.push(RenderBatch::CanvasGlows {
                 start: idx,
                 count: 1,
             });
@@ -505,8 +505,8 @@ impl TestScene {
             clips: &self.clips,
             quads: &self.quads,
             tex_quads: &self.tex_quads,
-            charts: &self.charts,
-            chart_glows: &self.chart_glows,
+            canvases: &self.canvases,
+            canvas_glows: &self.canvas_glows,
             images: &self.images,
             backdrop_blurs: &self.backdrop_blurs,
             brand_loaders: &self.brand_loaders,
@@ -1088,7 +1088,7 @@ fn metal_pipeline_cache_binary_archive_and_compile_errors() {
     let cold_bank =
         create_pso_bank_with_cache(&ctx.device, Some(cache_file.clone())).expect("cold");
     assert!(!cold_bank.cache_hit());
-    assert!(cold_bank.try_get(P_CHART).is_ok());
+    assert!(cold_bank.try_get(P_CANVAS).is_ok());
     cold_bank.wait_all_ready().expect("cold ready");
     for idx in 0..PSO_COUNT {
         assert!(cold_bank.is_ready(idx));
@@ -1127,7 +1127,7 @@ fn metal_pipeline_cache_binary_archive_and_compile_errors() {
     .expect("vs only msl");
     assert!(build_pipeline_descriptor(0, &vs_only_msl, None, None).is_err());
     let bad_pso_desc =
-        build_pipeline_descriptor(P_CHART, &lib_a, Some(&lib_b), None).expect("chart desc");
+        build_pipeline_descriptor(P_CANVAS, &lib_a, Some(&lib_b), None).expect("chart desc");
     bad_pso_desc.setVertexDescriptor(None);
     assert!(compile_pso_from_descriptor(&ctx.device, &bad_pso_desc).is_err());
     fn fail_create_pso(
@@ -1144,7 +1144,7 @@ fn metal_pipeline_cache_binary_archive_and_compile_errors() {
     ) -> Result<(), RenderError> {
         Ok(())
     }
-    assert!(compile_tier_psos_with(&[P_CHART], &lib_a, None, None, &fail_create_pso).is_err());
+    assert!(compile_tier_psos_with(&[P_CANVAS], &lib_a, None, None, &fail_create_pso).is_err());
     assert!(
         compile_tier_psos_with(&[P_QUAD], &lib_a, None, Some(&arch), &fail_create_pso).is_err()
     );
@@ -1652,35 +1652,39 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         motion_id: 0,
         variant: 0,
     });
-    let mut tess = TessellatedChart::default();
+    let mut tess = TessellatedCanvas::default();
     tess.vertices.extend_from_slice(&[
-        GpuChartVertex {
+        GpuCanvasVertex {
             pos: [10.0, 50.0],
             color: hex_linear(0x38BDF8),
             aa_coord: 0.0,
             aa_feather: 0.25,
+            meta_idx: 0,
         },
-        GpuChartVertex {
+        GpuCanvasVertex {
             pos: [40.0, 50.0],
             color: hex_linear(0x38BDF8),
             aa_coord: 0.0,
             aa_feather: 0.25,
+            meta_idx: 0,
         },
-        GpuChartVertex {
+        GpuCanvasVertex {
             pos: [25.0, 80.0],
             color: hex_linear(0x38BDF8),
             aa_coord: 0.0,
             aa_feather: 0.25,
+            meta_idx: 0,
         },
     ]);
     tess.indices.extend_from_slice(&[0, 1, 2]);
-    dl.emit_chart(ChartDrawItem {
+    dl.emit_canvas(CanvasDrawItem {
         tess: Arc::new(tess),
         clip_id: 1,
         motion_id: 0,
+        bounds: [10.0, 50.0, 30.0, 30.0],
     });
     for kind in 0..4u32 {
-        dl.emit_chart_glow(GpuChartGlow {
+        dl.emit_canvas_glow(GpuCanvasGlow {
             bounds: [
                 50.0 + kind as f32 * 16.0,
                 50.0,
@@ -1947,14 +1951,15 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
         ResourceId(70_013),
         Arc::new(DecodedImage::from_srgb_rgba8(2, 2, vec![200; 16])),
     ));
-    let empty_tess = TessellatedChart::default();
-    let empty_chart_idx = dl_semi.charts.len() as u32;
-    dl_semi.charts.push(ChartDrawItem {
+    let empty_tess = TessellatedCanvas::default();
+    let empty_chart_idx = dl_semi.canvases.len() as u32;
+    dl_semi.canvases.push(CanvasDrawItem {
         tess: Arc::new(empty_tess),
         clip_id: 0,
         motion_id: 0,
+        bounds: [0.0; 4],
     });
-    dl_semi.items.push(RenderBatch::Chart(empty_chart_idx));
+    dl_semi.items.push(RenderBatch::Canvas(empty_chart_idx));
     dl_semi.emit_tex_quad(
         TexQuad {
             rect: [0.0, 0.0, 4.0, 4.0],
@@ -2261,25 +2266,27 @@ fn metal_renderer_build_capacity_layers_backdrops_and_eviction() {
             });
         }
         for _ in 0..20 {
-            let mut t = TessellatedChart::default();
+            let mut t = TessellatedCanvas::default();
             t.vertices.resize(
                 16,
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [1.0, 1.0],
                     color: [1.0; 4],
                     aa_coord: 0.0,
                     aa_feather: 0.25,
+                    meta_idx: 0,
                 },
             );
             t.indices.resize(30, 0);
-            dl_f.emit_chart(ChartDrawItem {
+            dl_f.emit_canvas(CanvasDrawItem {
                 tess: Arc::new(t),
                 clip_id: 0,
                 motion_id: 0,
+                bounds: [0.0; 4],
             });
         }
         for _ in 0..20 {
-            dl_f.emit_chart_glow(GpuChartGlow::default());
+            dl_f.emit_canvas_glow(GpuCanvasGlow::default());
         }
         dl_f.images
             .push((ResourceId(70_001), Arc::clone(&dl.images[0].1)));
@@ -2958,35 +2965,40 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
         },
         TexSource::Atlas(0),
     );
-    dl.emit_chart(ChartDrawItem {
+    dl.emit_canvas(CanvasDrawItem {
         clip_id: 0,
         motion_id: m_affine,
-        tess: Arc::new(TessellatedChart {
+        bounds: [24.0, 32.0, 32.0, 32.0],
+        tess: Arc::new(TessellatedCanvas {
             vertices: vec![
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [24.0, 64.0],
                     color: [1.0, 0.2, 0.2, 1.0],
                     aa_coord: 0.0,
                     aa_feather: 1.0,
+                    meta_idx: 0,
                 },
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [56.0, 64.0],
                     color: [0.2, 1.0, 0.2, 1.0],
                     aa_coord: 0.5,
                     aa_feather: 1.0,
+                    meta_idx: 0,
                 },
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [40.0, 32.0],
                     color: [0.2, 0.2, 1.0, 1.0],
                     aa_coord: 1.0,
                     aa_feather: 1.0,
+                    meta_idx: 0,
                 },
             ],
             indices: vec![0, 1, 2],
             glows: Vec::new(),
+            bounds: [24.0, 32.0, 32.0, 32.0],
         }),
     });
-    dl.emit_chart_glow(GpuChartGlow {
+    dl.emit_canvas_glow(GpuCanvasGlow {
         bounds: [24.0, 32.0, 56.0, 64.0],
         color: [0.2, 0.9, 0.4, 0.8],
         geom_a: [24.0, 64.0, 56.0, 64.0],
@@ -2998,7 +3010,7 @@ fn metal_telemetry_partial_damage_world_aabb_and_trim() {
         motion_id: m_affine,
         max_r: 4.0,
     });
-    dl.emit_chart_glow(GpuChartGlow {
+    dl.emit_canvas_glow(GpuCanvasGlow {
         bounds: [10.0, 10.0, 10.0, 10.0],
         color: [0.0; 4],
         geom_a: [0.0; 4],
@@ -3147,7 +3159,7 @@ fn metal_pso_bank_concurrent_try_get_waits_for_split_bg() {
     let ctx = acquire_shared_context(BackendMode::Auto).expect("metal ctx");
     let lib_a = compile_library(&ctx.device, &tier_a_source()).expect("lib_a");
     let lib_b = compile_library(&ctx.device, &tier_b_source()).expect("lib_b");
-    let desc = build_pipeline_descriptor(P_CHART, &lib_a, Some(&lib_b), None).expect("desc");
+    let desc = build_pipeline_descriptor(P_CANVAS, &lib_a, Some(&lib_b), None).expect("desc");
     let pso = compile_pso_from_descriptor(&ctx.device, &desc).expect("pso");
     let send_pso = SendObj(pso);
 
@@ -3158,7 +3170,7 @@ fn metal_pso_bank_concurrent_try_get_waits_for_split_bg() {
     let bg_handle = std::thread::spawn(move || {
         let _ = rx.recv();
         let p = send_pso;
-        bg_slots[P_CHART].set(p.0);
+        bg_slots[P_CANVAS].set(p.0);
         Ok(())
     });
     let bank = PsoBank::from_split(slots, bg_handle, false);
@@ -3168,7 +3180,7 @@ fn metal_pso_bank_concurrent_try_get_waits_for_split_bg() {
         for _ in 0..4 {
             workers.push(scope.spawn(|| {
                 entered.fetch_add(1, Ordering::Release);
-                bank.try_get(P_CHART).map(|_| ())
+                bank.try_get(P_CANVAS).map(|_| ())
             }));
         }
         while entered.load(Ordering::Acquire) < 4 {
@@ -3195,7 +3207,7 @@ fn metal_pso_bank_concurrent_try_get_waits_for_split_bg() {
         for _ in 0..4 {
             workers.push(scope.spawn(|| {
                 err_entered.fetch_add(1, Ordering::Release);
-                err_bank.try_get(P_CHART).map(|_| ())
+                err_bank.try_get(P_CANVAS).map(|_| ())
             }));
         }
         while err_entered.load(Ordering::Acquire) < 4 {

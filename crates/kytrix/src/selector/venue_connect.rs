@@ -8,22 +8,20 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
+        card::SectionCard,
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
-        forms::SectionCard,
-    },
-    kit::{
-        context::UiContext,
         icon::{Icon, IconName},
-        interactive::wire_click_handler,
+        list_item::ListItem,
         surface::StatusBeacon,
     },
     math::{LogicalEdges, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
-    tree::{FocusPolicy, NodeId},
+    theme::{ControlSize, IconSize, TextRole, Theme},
+    tree::NodeId,
 };
 use widget::pane::chrome::venue_brand_icon;
 
@@ -179,79 +177,71 @@ pub fn mount_left_venue_row(
 ) -> NodeId {
     let palette = ctx.theme.palette;
     let sp = ctx.theme.spacing;
-    let row_vis = if is_active {
-        VisualStyle::default()
-            .with_background(palette.accent_soft)
-            .with_radius(ctx.theme.radius.base)
-    } else {
-        ctx.theme.surface_visual(SurfaceRole::FlatRow)
-    };
-
-    let row = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .height(px(row_height))
-            .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-            .align_center()
-            .gap(sp.xs, px(0.0))
-            .overflow_hidden(),
-        row_vis,
-    );
-    ctx.set_cursor(row, Cursor::Pointer);
-    ctx.set_focusable(row, FocusPolicy::TabStop);
-    wire_click_handler(ctx, row, false, on_click);
-
-    Icon::new(venue_brand_icon(venue))
-        .icon_size(IconSize::Xs)
-        .color(if is_active {
-            palette.accent
-        } else {
-            palette.text_secondary
-        })
-        .mount(ctx, row);
-
-    let mut label_style = ctx.theme.text_style(
-        TextRole::Body,
-        if is_active {
-            palette.accent
-        } else {
-            palette.text_primary
-        },
-    );
-    label_style.wrap = TextWrap::NoWrap;
-    label_style.overflow = TextOverflow::Ellipsis;
-    label_style.max_lines = Some(1);
-    ctx.mount_text_styled(
-        row,
-        venue_display_name(venue, tr),
-        label_style,
-        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-    );
-
+    let venue_label = venue_display_name(venue, tr);
     let show_lock = !matches!(state, VenueLoadState::Loaded | VenueLoadState::Loading)
         && (needs_credentials
             || matches!(
                 state,
                 VenueLoadState::Failed(MarketError::CredentialsRequired(_))
             ));
-    if show_lock {
-        Icon::new(IconName::Lock)
-            .icon_size(IconSize::Xs)
-            .color(palette.warning)
-            .mount(ctx, row);
-    }
-
     let (dot_color, glow) = venue_status_beacon(state, needs_credentials, &ctx.theme);
-    StatusBeacon::new(dot_color)
-        .diameter(px(8.0))
-        .radius(2.5)
-        .glow_scale(if glow { 0.65 } else { 0.0 })
-        .mount(ctx, row);
 
-    row
+    let (handle, ()) = ListItem::new(venue_label.clone())
+        .height(px(row_height))
+        .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+        .gap(sp.xs)
+        .selected(is_active)
+        .mount_custom_with(
+            ctx,
+            parent,
+            |c, row| {
+                let ic = Icon::new(venue_brand_icon(venue))
+                    .icon_size(IconSize::Xs)
+                    .color(if is_active {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    })
+                    .mount(c, row);
+                c.window.set_pointer_transparent(ic, true);
+
+                let mut label_style = c.theme.text_style(
+                    TextRole::Body,
+                    if is_active {
+                        palette.accent
+                    } else {
+                        palette.text_primary
+                    },
+                );
+                label_style.wrap = TextWrap::NoWrap;
+                label_style.overflow = TextOverflow::Ellipsis;
+                label_style.max_lines = Some(1);
+                let lbl = c.mount_text_styled(
+                    row,
+                    venue_label,
+                    label_style,
+                    LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+                );
+                c.window.set_pointer_transparent(lbl, true);
+
+                if show_lock {
+                    let lock_ic = Icon::new(IconName::Lock)
+                        .icon_size(IconSize::Xs)
+                        .color(palette.warning)
+                        .mount(c, row);
+                    c.window.set_pointer_transparent(lock_ic, true);
+                }
+
+                let beacon = StatusBeacon::new(dot_color)
+                    .diameter(px(8.0))
+                    .radius(2.5)
+                    .glow_scale(if glow { 0.65 } else { 0.0 })
+                    .mount(c, row);
+                c.window.set_pointer_transparent(beacon, true);
+            },
+            on_click,
+        );
+    handle.root()
 }
 
 pub fn mount_venue_connect_panel(

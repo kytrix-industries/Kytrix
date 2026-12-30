@@ -10,7 +10,7 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::mpsc;
 use ui::{
-    kit::icon::IconName,
+    controls::icon::IconName,
     math::{LogicalPoint, LogicalSize, clamp_f32},
     style::Cursor,
     tree::NodeId,

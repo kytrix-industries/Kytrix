@@ -6,21 +6,20 @@ use ui::{
     },
     app::App,
     color::{Color, srgb_f32_to_linear},
-    controls::{markdown::MarkdownView, virtual_list::VirtualListModel},
-    event::{ImeEvent, Modifiers},
-    finance::{
-        data_grid::DataGridModel,
-        plot_frame::{PlotRect, compute_nice_scale},
+    context::{UiContext, WindowBackdropRoot},
+    controls::{
+        markdown::MarkdownView,
+        plot::scale::{AxisScale, PlotRect, compute_nice_scale, logit_to_prob, prob_to_logit},
+        table::spec::resolve_horizontal_window,
         treemap::{
-            TREEMAP_GUTTER, TreemapColor, TreemapItem, compute_treemap_layout, fit_treemap_top_k,
+            TREEMAP_GUTTER, TreemapColorValue, TreemapItem, compute_treemap_layout,
+            fit_treemap_top_k,
         },
+        virtual_list::{RowExtent, StackDirection, VirtualListCore},
     },
+    event::{ImeEvent, Modifiers},
+    format::{format_compact_volume, format_percent, format_price, format_signed_delta},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{
-        context::UiContext,
-        format::{format_compact_volume, format_percent, format_price, format_signed_delta},
-        surface::CanvasRoot,
-    },
     math::{
         Affine2D, CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor,
         Vec2, normalize_corner_radii, px, scale_logical_length, sd_rounded_rect, snap_hairline_px,
@@ -125,7 +124,7 @@ fn markdown_adversarial_nesting_and_theme_contrast_floors() {
     {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let nested =
             "> > > > - item 1\n> > > >   - item 2\n> > > >     1. item 3\n\n**bold** `code`";
         MarkdownView::new(nested).mount(&mut ctx, root);
@@ -137,7 +136,7 @@ fn markdown_adversarial_nesting_and_theme_contrast_floors() {
             market_scheme: scheme,
             reduce_motion: false,
         });
-        let bg = blend_over(t.palette.glass_panel, t.palette.canvas);
+        let bg = blend_over(t.palette.glass_panel, t.palette.window_backdrop);
         assert!(wcag_contrast_ratio(t.palette.text_primary, bg) >= 10.0);
     }
 }
@@ -224,12 +223,12 @@ proptest! {
     ) {
         let lo = a.min(b);
         let hi = a.max(b);
-        let s = compute_nice_scale(lo, hi, ticks);
+        let s = compute_nice_scale(lo, hi, ticks, AxisScale::Linear);
         prop_assert!(s.min.is_finite() && s.max.is_finite());
         prop_assert!(s.min <= lo + 1e-6);
         prop_assert!(s.max >= hi - 1e-6);
         let pr = PlotRect::new(0.0, 0.0, 500.0, 300.0);
-        let y = pr.value_to_y(lo, s.min, s.max);
+        let y = pr.value_to_y_linear(lo, s.min, s.max);
         prop_assert!(y.is_finite());
     }
 
@@ -255,7 +254,7 @@ proptest! {
                 subtitle: "+0.1%".into(),
                 detail: "".into(),
                 weight: *w,
-                color: TreemapColor::up(1.0),
+                color: TreemapColorValue::positive(1.0),
                 highlighted: false,
                 dimmed: false,
             })
@@ -281,13 +280,11 @@ proptest! {
             prop_assert!(!s.contains("-0.00"));
         }
 
-        let mut vm = VirtualListModel::uniform(row_count, px(24.0), px(200.0));
-        vm.scroll_by(scroll);
-        prop_assert!(vm.scroll_y.0.is_finite());
-
-        let mut gm = DataGridModel::uniform(row_count, px(24.0), px(200.0));
-        gm.scroll_to(px(scroll));
-        prop_assert!(gm.scroll_y.0.is_finite());
+        let mut vc = VirtualListCore::new(StackDirection::TopDown, RowExtent::Uniform(24.0), 2);
+        vc.set_viewport_height(200.0);
+        vc.set_uniform(row_count, 24.0, 1.0);
+        vc.scroll_by(scroll);
+        prop_assert!(vc.scroll_y().is_finite());
     }
 
     #[test]
@@ -317,5 +314,98 @@ proptest! {
         let (hit, _) = shaped.hit_test(LogicalPoint::new(px(15.0), px(4.0)));
         prop_assert!(s.is_char_boundary(hit));
         let _ = Modifiers::empty();
+    }
+
+    #[test]
+    fn prop_virtual_list_variable_prefix_sum_binary_search(
+        heights in prop::collection::vec(
+            prop_oneof![
+                8 => 12.0f32..160.0f32,
+                1 => Just(f32::NAN),
+                1 => -50.0f32..0.0f32,
+            ],
+            1..120,
+        ),
+        scroll_y in -200.0f32..12_000.0f32,
+        vp_h in 40.0f32..600.0f32,
+        scale in prop::sample::select(vec![1.0f32, 1.25, 1.5, 2.0]),
+        probe_frac in 0.0f32..0.999,
+    ) {
+        let mut core = VirtualListCore::new(StackDirection::TopDown, RowExtent::Variable, 2);
+        core.set_viewport_height(vp_h);
+        core.set_variable(&heights, scale);
+        core.set_scroll_y(scroll_y);
+
+        prop_assert!(core.total_height().is_finite() && core.total_height() >= 0.0);
+        prop_assert!(core.scroll_y().is_finite() && core.scroll_y() >= 0.0);
+        prop_assert!(core.scroll_y() <= core.max_scroll() + 0.01);
+
+        let mut prev_end = 0.0f32;
+        for i in 0..heights.len() {
+            let (top, h) = core.row_span(i).expect("row span");
+            prop_assert!(top.is_finite() && h.is_finite() && h >= 1.0);
+            prop_assert!((top - prev_end).abs() <= 0.01);
+            prev_end = top + h;
+        }
+        prop_assert!((prev_end - core.total_height()).abs() <= 0.1);
+
+        let vis = core.visible_range();
+        prop_assert!(vis.start <= vis.end && vis.end <= heights.len());
+
+        let local_y = (probe_frac * vp_h).min((core.total_height() - core.scroll_y() - 0.5).max(0.0));
+        if let Some(found) = core.index_at_viewport_y(local_y) {
+            let (top, h) = core.row_span(found).expect("found span");
+            let content_y = core.scroll_y() + local_y;
+            prop_assert!(content_y + 0.05 >= top && content_y <= top + h + 0.05);
+            prop_assert!(vis.contains(&found));
+        }
+    }
+
+    #[test]
+    fn prop_axis_scale_linear_logit_log_extreme_and_nonfinite_safe(
+        a in prop::num::f64::ANY,
+        b in prop::num::f64::ANY,
+        probe in prop::num::f64::ANY,
+        y_px in prop::num::f32::ANY,
+        scale in prop::sample::select(vec![AxisScale::Linear, AxisScale::Logit, AxisScale::Log]),
+    ) {
+        let s = compute_nice_scale(a, b, 6, scale);
+        prop_assert!(s.min.is_finite() && s.max.is_finite());
+        prop_assert!(s.min <= s.max);
+        for &t in &s.ticks {
+            prop_assert!(t.is_finite());
+        }
+
+        let rect = PlotRect::new(10.0, 20.0, 400.0, 240.0);
+        let mapped_y = rect.value_to_y(probe, s.min, s.max, scale);
+        prop_assert!(mapped_y.is_finite());
+        let round_v = rect.y_to_value(y_px, s.min, s.max, scale);
+        prop_assert!(round_v.is_finite());
+
+        let logit = prob_to_logit(probe);
+        prop_assert!(logit.is_finite());
+        let prob = logit_to_prob(probe);
+        prop_assert!(prob.is_finite() && (0.0..=1.0).contains(&prob));
+    }
+
+    #[test]
+    fn prop_frozen_horizontal_window_clamping_safe(
+        col_widths in prop::collection::vec(
+            prop_oneof![
+                8 => 24.0f32..240.0f32,
+                1 => Just(0.0f32),
+                1 => Just(f32::NAN),
+            ],
+            0..48,
+        ),
+        scroll_x in prop::num::f32::ANY,
+        vp_w in prop::num::f32::ANY,
+        overscan in 0usize..6,
+    ) {
+        let (vis, total_w) = resolve_horizontal_window(&col_widths, scroll_x, vp_w, overscan);
+        prop_assert!(total_w.is_finite() && total_w >= 0.0);
+        prop_assert!(vis.sub_x.is_finite() && vis.sub_x >= 0.0);
+        prop_assert!(vis.start <= col_widths.len());
+        prop_assert!(vis.start.saturating_add(vis.count) <= col_widths.len());
     }
 }

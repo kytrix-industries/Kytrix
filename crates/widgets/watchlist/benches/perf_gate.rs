@@ -632,7 +632,7 @@ fn main() {
             .expect("wl");
         (
             harness.rect_of(wl.table_slot_node()),
-            harness.rect_of(wl.row_node(0).expect("row 0")),
+            harness.visual_rect_of(wl.row_node(0).expect("row 0")),
         )
     };
     let click_pt = LogicalPoint::new(

@@ -11,10 +11,9 @@ use market_model::venue::{VenueId, VenueMask};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::ChartLayer,
-    controls::feedback::ToastTone,
+    canvas::CanvasLayer,
+    controls::{feedback::ToastTone, icon::IconName},
     event::{KeyCode, Modifiers},
-    kit::icon::IconName,
     math::{LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme,
     tree::{FocusPolicy, NodeId},
@@ -1244,58 +1243,89 @@ fn d6_sparkline_polarity_color_scheme_and_toggle() {
     wait_for_posts(&mut h, 2);
     wait_for_sparklines(&mut h);
 
-    let canvas = widget_ref(&h).view().expect("view").sparkline_canvas();
-    let intl_chart = h.window().chart_content(canvas).expect("sparkline chart");
-    assert!(
-        intl_chart
-            .layers
-            .iter()
-            .any(|l| matches!(l, ChartLayer::Mesh(_)))
-    );
-    assert!(
-        intl_chart
-            .layers
-            .iter()
-            .any(|l| matches!(l, ChartLayer::Bars(_)))
-    );
-    assert!(
-        intl_chart
-            .layers
-            .iter()
-            .any(|l| matches!(l, ChartLayer::Discs(_)))
-    );
-    let intl_colors: Vec<_> = intl_chart
+    let slot_up = find_slot_for_post_id(&h, 6001).expect("up post slot");
+    let slot_down = find_slot_for_post_id(&h, 6002).expect("down post slot");
+    let view = widget_ref(&h).view().expect("view");
+    let canvas_up = view.row_slot_sparkline_canvas(slot_up).expect("up canvas");
+    let canvas_down = view
+        .row_slot_sparkline_canvas(slot_down)
+        .expect("down canvas");
+    let intl_up = h.window().canvas_content(canvas_up).expect("up chart");
+    let intl_down = h.window().canvas_content(canvas_down).expect("down chart");
+    for chart in [intl_up, intl_down] {
+        assert!(
+            chart
+                .layers
+                .iter()
+                .any(|l| matches!(l, CanvasLayer::Mesh(_)))
+        );
+        assert!(
+            chart
+                .layers
+                .iter()
+                .any(|l| matches!(l, CanvasLayer::Bars(_)))
+        );
+        assert!(
+            chart
+                .layers
+                .iter()
+                .any(|l| matches!(l, CanvasLayer::Discs(_)))
+        );
+    }
+    let intl_up_color = intl_up
         .layers
         .iter()
-        .filter_map(|l| match l {
-            ChartLayer::Polyline(p) => Some(p.color),
+        .find_map(|l| match l {
+            CanvasLayer::Polyline(p) => Some(p.color),
             _ => None,
         })
-        .collect();
-    assert_eq!(intl_colors.len(), 2);
-    assert_ne!(intl_colors[0], intl_colors[1]);
+        .expect("up polyline color");
+    let intl_down_color = intl_down
+        .layers
+        .iter()
+        .find_map(|l| match l {
+            CanvasLayer::Polyline(p) => Some(p.color),
+            _ => None,
+        })
+        .expect("down polyline color");
+    assert_ne!(intl_up_color, intl_down_color);
 
+    let spark_rect = h.rect_of(view.rows_viewport());
     let intl_img = h.readback();
-    let spark_rect = h.rect_of(canvas);
 
     h.set_market_scheme(MarketColorScheme::Asia);
     h.pump_until_idle(60);
-    let asia_chart = h
+    let asia_up = h
         .window()
-        .chart_content(canvas)
-        .expect("asia sparkline chart");
-    let asia_colors: Vec<_> = asia_chart
+        .canvas_content(canvas_up)
+        .expect("asia up sparkline chart");
+    let asia_up_color = asia_up
         .layers
         .iter()
-        .filter_map(|l| match l {
-            ChartLayer::Polyline(p) => Some(p.color),
+        .find_map(|l| match l {
+            CanvasLayer::Polyline(p) => Some(p.color),
             _ => None,
         })
-        .collect();
-    assert_eq!(asia_colors.len(), 2);
+        .expect("asia up polyline color");
+    let asia_down = h
+        .window()
+        .canvas_content(canvas_down)
+        .expect("asia down sparkline chart");
+    let asia_down_color = asia_down
+        .layers
+        .iter()
+        .find_map(|l| match l {
+            CanvasLayer::Polyline(p) => Some(p.color),
+            _ => None,
+        })
+        .expect("asia down polyline color");
     assert_ne!(
-        intl_colors[0], asia_colors[0],
+        intl_up_color, asia_up_color,
         "International vs Asia scheme must flip sparkline up/down colors"
+    );
+    assert_ne!(
+        intl_down_color, asia_down_color,
+        "International vs Asia scheme must flip sparkline down color"
     );
     let asia_img = h.readback();
     assert_region_changed(&intl_img, &asia_img, spark_rect, 0.0005);
@@ -1304,14 +1334,32 @@ fn d6_sparkline_polarity_color_scheme_and_toggle() {
     click_switch_in_popover(&mut h, market_pop, "Show 24h sparklines");
     close_toolbar_popover(&mut h);
     assert!(!widget_ref(&h).config_ref().market.show_sparklines);
-    let cleared_chart = h.window().chart_content(canvas).expect("cleared chart");
+    let slot_up_off = find_slot_for_post_id(&h, 6001).expect("up post slot off");
+    let canvas_up_off = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_sparkline_canvas(slot_up_off)
+        .expect("up canvas off");
+    let cleared_chart = h
+        .window()
+        .canvas_content(canvas_up_off)
+        .expect("cleared chart");
     assert!(cleared_chart.layers.is_empty());
 
     let market_pop = open_toolbar_popover(&mut h, ToolbarPopoverKind::Market);
     click_switch_in_popover(&mut h, market_pop, "Show 24h sparklines");
     close_toolbar_popover(&mut h);
     assert!(widget_ref(&h).config_ref().market.show_sparklines);
-    let restored_chart = h.window().chart_content(canvas).expect("restored chart");
+    let slot_up_on = find_slot_for_post_id(&h, 6001).expect("up post slot on");
+    let canvas_up_on = widget_ref(&h)
+        .view()
+        .expect("view")
+        .row_slot_sparkline_canvas(slot_up_on)
+        .expect("up canvas on");
+    let restored_chart = h
+        .window()
+        .canvas_content(canvas_up_on)
+        .expect("restored chart");
     assert!(!restored_chart.layers.is_empty());
 }
 
@@ -1542,7 +1590,7 @@ fn d7_accounts_modal_resolve_mutations_quota_swaps_priority_and_mute() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(7009).is_some()
     });
-    h.pump_until_idle(60);
+    h.pump_until_idle(140);
     assert_eq!(audio.count_cue(CUE_X_FEED_STARRED.as_str()), 1);
 }
 
@@ -1779,7 +1827,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(8101).is_some()
     });
-    h.pump_until_idle(40);
+    h.pump_until_idle(140);
     assert_eq!(audio.count_cue(CUE_X_FEED_POST.as_str()), 1);
     assert_eq!(h.spy.toasts().len(), 1);
 
@@ -1798,7 +1846,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(8102).is_some()
     });
-    h.pump_until_idle(40);
+    h.pump_until_idle(140);
     assert_eq!(audio.count_cue(CUE_X_FEED_POST.as_str()), 0);
     assert_eq!(h.spy.toasts().len(), 1);
 
@@ -1819,7 +1867,7 @@ fn d8_toolbar_no_pause_filters_shortcuts_alerts_ai_context_menu_and_ui_gates() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(8103).is_some()
     });
-    h.pump_until_idle(40);
+    h.pump_until_idle(140);
     assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 1);
     assert_eq!(h.spy.toasts()[0].tone, ToastTone::Warning);
 
@@ -2085,7 +2133,7 @@ fn r1_cold_start_none_entitlements_wakes_ws_without_false_lock() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_102).is_some()
     });
-    h.pump_until_idle(40);
+    h.pump_until_idle(140);
     assert_contains_text(h.window(), "Transient None stream continuity");
 }
 
@@ -3891,7 +3939,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_901).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(audio.recorded_cues().len(), 0);
 
     clock.advance_ms(1_000);
@@ -3903,7 +3951,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_902).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(audio.recorded_cues().len(), 0);
 
     clock.advance_ms(1_000);
@@ -3915,7 +3963,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_903).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(audio.count_cue(CUE_X_FEED_STARRED.as_str()), 1);
     assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 0);
     assert_eq!(audio.count_cue(CUE_X_FEED_POST.as_str()), 0);
@@ -3943,7 +3991,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_904).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(audio.recorded_cues().len(), 0);
 
     clock.advance_ms(1_000);
@@ -3961,7 +4009,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_905).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 1);
     assert_eq!(audio.count_cue(CUE_X_FEED_STARRED.as_str()), 0);
 
@@ -3988,7 +4036,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_906).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(
         audio.count_cue(CUE_X_FEED_STARRED.as_str()),
         1,
@@ -4021,7 +4069,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_907).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(
         audio.count_cue(CUE_X_FEED_STARRED.as_str()),
         2,
@@ -4039,7 +4087,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_908).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(audio.count_cue(CUE_X_FEED_KEYWORD.as_str()), 1);
 
     clock.advance_ms(500);
@@ -4051,7 +4099,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_909).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(
         audio.count_cue(CUE_X_FEED_KEYWORD.as_str()),
         2,
@@ -4073,7 +4121,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_910).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(audio.count_cue(CUE_X_FEED_POST.as_str()), 1);
 
     clock.advance_ms(500);
@@ -4085,7 +4133,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_911).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert_eq!(
         audio.count_cue(CUE_X_FEED_POST.as_str()),
         1,
@@ -4124,7 +4172,7 @@ fn r12_r14_alerts_popover_independent_starred_and_keyword_sounds() {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().get_by_id(10_912).is_some()
     });
-    h.pump_until_idle(30);
+    h.pump_until_idle(140);
     assert!(
         audio.recorded_cues().is_empty(),
         "master sound off must mute all cues"

@@ -9,17 +9,21 @@ use smol_str::SmolStr;
 use crate::{
     app::Window,
     color::Color,
-    controls::forms::Kbd,
+    context::UiContext,
+    controls::{
+        forms::Kbd,
+        icon::IconName,
+        overlay::{OverlayDirection, OverlayTransition},
+        surface::Separator,
+    },
     event::{KeyCode, PointerButton},
     interaction::{
         EventPhase, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation,
         RoutedEvent,
     },
-    kit::{
-        context::{UiContext, ls, row_bar},
-        icon::IconName,
-        interactive::{OverlayDirection, OverlayTransition, attach_row_motion, is_activate},
-        surface::Separator,
+    internal::{
+        interactive::{attach_row_motion, is_activate},
+        layout_helpers::{ls, row_bar},
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, px},
     style::{Cursor, VisualStyle},

@@ -429,7 +429,6 @@ fn main() {
         let list_top = list_r.origin.y.value();
         let min_y = list_top + 32.0;
         let max_y = (list_top + list_r.size.height.value() - 4.0).max(min_y);
-        let offset_y = w.view().list_motion_offset_y(h.window());
         let slot_idx = (0..w.view().row_slot_count())
             .find(|&idx| {
                 if w.view().row_slot_event_id(idx).is_none() {
@@ -438,9 +437,8 @@ fn main() {
                 let Some(root) = w.view().row_slot_root(idx) else {
                     return false;
                 };
-                let ty = h.window().node_motion(root).translate.y + offset_y;
-                let r = h.rect_of(root);
-                let cy = r.origin.y.value() + ty + r.size.height.value() * 0.5;
+                let r = h.visual_rect_of(root);
+                let cy = r.origin.y.value() + r.size.height.value() * 0.5;
                 cy >= min_y && cy <= max_y
             })
             .or_else(|| {
@@ -449,11 +447,10 @@ fn main() {
             })
             .expect("visible event slot");
         let root = w.view().row_slot_root(slot_idx).expect("slot root");
-        let ty = h.window().node_motion(root).translate.y + offset_y;
-        let r = h.rect_of(root);
+        let r = h.visual_rect_of(root);
         LogicalPoint::new(
             px(r.origin.x.value() + r.size.width.value() * 0.5),
-            px(r.origin.y.value() + ty + r.size.height.value() * 0.5),
+            px(r.origin.y.value() + r.size.height.value() * 0.5),
         )
     };
     let mut wide_step = 0usize;
@@ -566,13 +563,11 @@ fn main() {
         let list_top = list_r.origin.y.value();
         let min_y = list_top + 32.0;
         let max_y = (list_top + list_r.size.height.value() - 4.0).max(min_y);
-        let offset_y = w.view().list_motion_offset_y(harness.window());
         let visible_slots: Vec<usize> = (0..w.view().row_slot_count())
             .filter(|&idx| {
                 w.view().row_slot_root(idx).is_some_and(|root| {
-                    let ty = harness.window().node_motion(root).translate.y + offset_y;
-                    let r = harness.rect_of(root);
-                    let cy = r.origin.y.value() + ty + r.size.height.value() * 0.5;
+                    let r = harness.visual_rect_of(root);
+                    let cy = r.origin.y.value() + r.size.height.value() * 0.5;
                     cy >= min_y && cy <= max_y
                 })
             })
@@ -582,10 +577,7 @@ fn main() {
         } else {
             let target_slot = visible_slots[h_step % visible_slots.len()];
             let r = w.view().row_slot_root(target_slot).expect("slot root");
-            harness.rect_of(r).origin.y.value()
-                + harness.window().node_motion(r).translate.y
-                + offset_y
-                + 14.0
+            harness.visual_rect_of(r).origin.y.value() + 14.0
         };
         harness.headless.inject_input(
             harness.win,
@@ -669,12 +661,10 @@ fn main() {
                 if first_pos.is_none()
                     && let Some(root) = w.view().row_slot_root(idx)
                 {
-                    let ty = harness.window().node_motion(root).translate.y
-                        + w.view().list_motion_offset_y(harness.window());
-                    let r = harness.rect_of(root);
+                    let r = harness.visual_rect_of(root);
                     first_pos = Some((
                         r.origin.x.value() + r.size.width.value() * 0.5,
-                        r.origin.y.value() + ty + r.size.height.value() * 0.5,
+                        r.origin.y.value() + r.size.height.value() * 0.5,
                     ));
                 }
             }
@@ -903,7 +893,7 @@ fn main() {
         h.dom_nodes()
             .into_iter()
             .find(|n| {
-                n.visible && n.kind == "Chart" && {
+                n.visible && n.kind == "Canvas" && {
                     let mut cur = Some(n.id);
                     let mut inside = false;
                     while let Some(c) = cur {
@@ -1038,12 +1028,10 @@ fn main() {
                 .find(|&idx| w.view().row_slot_event_id(idx) == Some(eid))
                 .expect("wrap slot");
             let root = w.view().row_slot_root(slot_idx).expect("slot root");
-            let ty = h.window().node_motion(root).translate.y
-                + w.view().list_motion_offset_y(h.window());
-            let r = h.rect_of(root);
+            let r = h.visual_rect_of(root);
             LogicalPoint::new(
                 px(r.origin.x.value() + r.size.width.value() * 0.5),
-                px(r.origin.y.value() + ty + r.size.height.value() * 0.5),
+                px(r.origin.y.value() + r.size.height.value() * 0.5),
             )
         };
         let pos_short = slot_pos_for(&wrap_harness, "ev_wrap_short");

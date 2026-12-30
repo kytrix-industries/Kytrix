@@ -13,9 +13,10 @@ use smol_str::SmolStr;
 use ui::{
     app::{FrameOutcome, LocalLayer},
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
+    controls::icon::IconName,
     event::{InputKind, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend, dump_dom_nodes},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
@@ -470,7 +471,7 @@ impl DragHarness {
         let canvas = {
             let th = host.current_theme(headless.reactive());
             let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-            CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+            WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
         };
         let doc = WorkspacesDocument {
             schema_version: WORKSPACES_SCHEMA_VERSION,
@@ -662,7 +663,7 @@ impl LifecycleHarness {
         let canvas = {
             let th = host.current_theme(headless.reactive());
             let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-            CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+            WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
         };
         let doc = WorkspacesDocument {
             schema_version: WORKSPACES_SCHEMA_VERSION,

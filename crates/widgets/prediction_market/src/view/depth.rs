@@ -4,21 +4,20 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
     app::{LocalLayer, Window},
-    chart::ChartContent,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
         feedback::BrandLoader,
+        icon::IconName,
+        plot::frame::{PlotFrame, PlotFrameConfig, PlotFrameHandle},
+        surface::{EmptyState, Separator},
+        text::{RetainedTextHandle, RetainedTextMode},
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        surface::{EmptyState, Separator},
-    },
     math::{LogicalEdges, clamp_f32, clamp_f64, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId},
 };
@@ -30,10 +29,7 @@ use crate::{
     math::{format_compact_usd, format_odds},
     scene::{DepthScene, PredictionSceneScratch, build_depth_scene},
     store::GroupedBookSnapshot,
-    view::{
-        actions::{ActionSink, ViewAction, push_action},
-        text_sync::FixedBoxText,
-    },
+    view::actions::{ActionSink, ViewAction, push_action},
     viewport::compute_safe_plot_rect,
 };
 
@@ -51,22 +47,21 @@ pub struct DepthView {
     kpi_bar_root: NodeId,
     y_axis_col: NodeId,
     x_axis_row: NodeId,
-    bid_2pp_label: FixedBoxText,
-    bid_2pp_val: FixedBoxText,
-    ask_2pp_label: FixedBoxText,
-    ask_2pp_val: FixedBoxText,
-    plot_host: NodeId,
-    chart_node: NodeId,
+    bid_2pp_label: RetainedTextHandle,
+    bid_2pp_val: RetainedTextHandle,
+    ask_2pp_label: RetainedTextHandle,
+    ask_2pp_val: RetainedTextHandle,
+    plot_frame: PlotFrameHandle,
     empty_slot: NodeId,
     rendered_overlay: Option<BookOverlayState>,
     chrome_shown: bool,
-    y_tick_slots: [FixedBoxText; MAX_DEPTH_Y_TICKS],
+    y_tick_slots: [RetainedTextHandle; MAX_DEPTH_Y_TICKS],
     y_tick_shown: [bool; MAX_DEPTH_Y_TICKS],
-    x_tick_slots: [FixedBoxText; MAX_DEPTH_X_TICKS],
+    x_tick_slots: [RetainedTextHandle; MAX_DEPTH_X_TICKS],
     x_tick_shown: [bool; MAX_DEPTH_X_TICKS],
     hover_line: NodeId,
     hover_pill: NodeId,
-    hover_pill_text: FixedBoxText,
+    hover_pill_text: RetainedTextHandle,
     hover_shown: bool,
     actions: ActionSink,
     dispatcher: Dispatcher,
@@ -182,8 +177,18 @@ impl DepthView {
             VisualStyle::default(),
         );
 
-        let plot_host = ui.mount_box(
+        let plot_frame = PlotFrame::mount(
+            ui,
             body_row,
+            PlotFrameConfig::new(lang.text("widget.prediction_market.tab_depth"))
+                .left_axis_width(None)
+                .right_axis_width(None)
+                .x_axis_height(0.0)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false),
+        );
+        ui.set_layout_style(
+            plot_frame.root(),
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
@@ -191,18 +196,10 @@ impl DepthView {
                 .min_size(px(0.0), px(0.0))
                 .relative()
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
+        let plot_host = plot_frame.plot_host();
         ui.set_cursor(plot_host, Cursor::Default);
         ui.set_focusable(plot_host, FocusPolicy::None);
-
-        let chart_node = ui.mount_chart(
-            plot_host,
-            ChartContent::default(),
-            LayoutStyle::default().fill(),
-        );
-        ui.set_local_layer(chart_node, LocalLayer::Base);
-        ui.window.set_pointer_transparent(chart_node, true);
 
         let hover_line = ui.mount_box(
             plot_host,
@@ -219,7 +216,7 @@ impl DepthView {
             .set_motion_scalar(hover_line, PropertyKind::Opacity, 0.0);
 
         let pill_vis = VisualStyle::default()
-            .with_background(blend_over(p.glass_floating, p.canvas))
+            .with_background(blend_over(p.glass_floating, p.window_backdrop))
             .with_radius(theme.radius.base);
         let hover_pill = ui.mount_box(
             plot_host,
@@ -271,7 +268,13 @@ impl DepthView {
             );
             ui.window.set_pointer_transparent(n, true);
             ui.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
-            FixedBoxText::new(n, SmolStr::new_static(""), &y_tick_ts)
+            RetainedTextHandle::adopt(
+                n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                y_tick_ts.clone(),
+            )
         });
 
         let x_axis_row = ui.mount_box(root, depth_x_axis_layout(false), VisualStyle::default());
@@ -289,7 +292,13 @@ impl DepthView {
             );
             ui.window.set_pointer_transparent(n, true);
             ui.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
-            FixedBoxText::new(n, SmolStr::new_static(""), &x_tick_ts)
+            RetainedTextHandle::adopt(
+                n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                x_tick_ts.clone(),
+            )
         });
 
         let prev_size = Rc::new(Cell::new((0.0f32, 0.0f32)));
@@ -337,16 +346,35 @@ impl DepthView {
             kpi_bar_root,
             y_axis_col,
             x_axis_row,
-            bid_2pp_label: FixedBoxText::new(bid_lbl_node, bid_lbl_txt, &lbl_ts),
-            bid_2pp_val: FixedBoxText::new(bid_val_node, SmolStr::new_static("--"), &bid_val_ts),
-            ask_2pp_label: FixedBoxText::new(
-                ask_lbl_node,
-                ask_lbl_txt,
-                &depth_label_style(&theme, p.text_muted, TextAlign::End),
+            bid_2pp_label: RetainedTextHandle::adopt(
+                bid_lbl_node,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                bid_lbl_txt,
+                lbl_ts,
             ),
-            ask_2pp_val: FixedBoxText::new(ask_val_node, SmolStr::new_static("--"), &ask_val_ts),
-            plot_host,
-            chart_node,
+            bid_2pp_val: RetainedTextHandle::adopt(
+                bid_val_node,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static("--"),
+                bid_val_ts,
+            ),
+            ask_2pp_label: RetainedTextHandle::adopt(
+                ask_lbl_node,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                ask_lbl_txt,
+                depth_label_style(&theme, p.text_muted, TextAlign::End),
+            ),
+            ask_2pp_val: RetainedTextHandle::adopt(
+                ask_val_node,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static("--"),
+                ask_val_ts,
+            ),
+            plot_frame,
             empty_slot,
             rendered_overlay: None,
             chrome_shown: false,
@@ -356,10 +384,12 @@ impl DepthView {
             x_tick_shown: [false; MAX_DEPTH_X_TICKS],
             hover_line,
             hover_pill,
-            hover_pill_text: FixedBoxText::new(
+            hover_pill_text: RetainedTextHandle::adopt(
                 hover_pill_text_node,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
                 SmolStr::new_static(""),
-                &pill_ts,
+                pill_ts,
             ),
             hover_shown: false,
             actions,
@@ -391,7 +421,7 @@ impl DepthView {
 
     pub fn rect_changed(&self, window: &Window) -> bool {
         let (pw, ph) = window
-            .node_geometry(self.plot_host)
+            .node_geometry(self.plot_frame.plot_host())
             .map_or((0.0, 0.0), |g| {
                 (
                     g.local_rect.size.width.0.max(0.0),
@@ -402,30 +432,35 @@ impl DepthView {
     }
 
     pub const fn chart_node(&self) -> NodeId {
-        self.chart_node
+        self.plot_frame.base_canvas_node()
     }
 
     pub const fn plot_host(&self) -> NodeId {
-        self.plot_host
+        self.plot_frame.plot_host()
     }
 
     pub fn apply_theme_or_locale(&mut self, ui: &mut UiContext<'_>, lang: &LanguageState) {
         let theme = ui.theme.clone();
         let p = theme.palette;
+        self.plot_frame.sync_theme(ui.window, &theme);
         self.bid_2pp_label.invalidate_style();
         self.bid_2pp_val.invalidate_style();
         self.ask_2pp_label.invalidate_style();
         self.ask_2pp_val.invalidate_style();
         self.hover_pill_text.invalidate_style();
-        self.bid_2pp_label.sync_styled(
+        self.bid_2pp_label.set_text_content(
             ui.window,
-            lang.text("widget.prediction_market.depth.bid_2pp"),
-            depth_label_style(&theme, p.text_muted, TextAlign::Start),
+            TextContent::styled(
+                lang.text("widget.prediction_market.depth.bid_2pp"),
+                depth_label_style(&theme, p.text_muted, TextAlign::Start),
+            ),
         );
-        self.ask_2pp_label.sync_styled(
+        self.ask_2pp_label.set_text_content(
             ui.window,
-            lang.text("widget.prediction_market.depth.ask_2pp"),
-            depth_label_style(&theme, p.text_muted, TextAlign::End),
+            TextContent::styled(
+                lang.text("widget.prediction_market.depth.ask_2pp"),
+                depth_label_style(&theme, p.text_muted, TextAlign::End),
+            ),
         );
         let _ = ui.window.set_visual_style(
             self.hover_line,
@@ -434,7 +469,7 @@ impl DepthView {
         let _ = ui.window.set_visual_style(
             self.hover_pill,
             VisualStyle::default()
-                .with_background(blend_over(p.glass_floating, p.canvas))
+                .with_background(blend_over(p.glass_floating, p.window_backdrop))
                 .with_radius(theme.radius.base),
         );
         if let Some(cur_ov) = self.rendered_overlay.take() {
@@ -534,7 +569,7 @@ impl DepthView {
             return;
         }
         let (pw, ph) = window
-            .node_geometry(self.plot_host)
+            .node_geometry(self.plot_frame.plot_host())
             .map_or((0.0, 0.0), |g| {
                 (
                     g.local_rect.size.width.0.max(0.0),
@@ -552,15 +587,19 @@ impl DepthView {
         } else {
             format_compact_usd(book.slippage.ask_depth_2pp_usd)
         };
-        self.bid_2pp_val.sync_styled(
+        self.bid_2pp_val.set_text_content(
             window,
-            bid_2pp,
-            depth_value_style(theme, theme.palette.market_up, TextAlign::Start),
+            TextContent::styled(
+                bid_2pp,
+                depth_value_style(theme, theme.palette.market_up, TextAlign::Start),
+            ),
         );
-        self.ask_2pp_val.sync_styled(
+        self.ask_2pp_val.set_text_content(
             window,
-            ask_2pp,
-            depth_value_style(theme, theme.palette.market_down, TextAlign::End),
+            TextContent::styled(
+                ask_2pp,
+                depth_value_style(theme, theme.palette.market_down, TextAlign::End),
+            ),
         );
 
         if !(pw.is_finite() && pw > 4.0 && ph.is_finite() && ph > 4.0) {
@@ -589,7 +628,7 @@ impl DepthView {
             return;
         }
 
-        window.set_chart(self.chart_node, scene.content);
+        self.plot_frame.set_base_canvas(window, scene.content);
 
         let mut min_px = f64::INFINITY;
         let mut max_px = f64::NEG_INFINITY;
@@ -616,7 +655,10 @@ impl DepthView {
         for i in 0..MAX_DEPTH_Y_TICKS {
             if let Some(tick) = scene.y_ticks.get(i) {
                 let ty = clamp_f32(tick.y - DEPTH_Y_TICK_H_PX * 0.5, 0.0, max_y).round();
-                self.y_tick_slots[i].sync_styled(window, tick.label.clone(), y_ts.clone());
+                self.y_tick_slots[i].set_text_content(
+                    window,
+                    TextContent::styled(tick.label.clone(), y_ts.clone()),
+                );
                 window.set_motion_scalar(self.y_tick_slots[i].node(), PropertyKind::TranslateY, ty);
                 if !self.y_tick_shown[i] {
                     self.y_tick_shown[i] = true;
@@ -645,7 +687,10 @@ impl DepthView {
                 continue;
             }
             last_right = tx + DEPTH_X_TICK_W_PX;
-            self.x_tick_slots[used].sync_styled(window, tick.label.clone(), x_ts.clone());
+            self.x_tick_slots[used].set_text_content(
+                window,
+                TextContent::styled(tick.label.clone(), x_ts.clone()),
+            );
             window.set_motion_scalar(self.x_tick_slots[used].node(), PropertyKind::TranslateX, tx);
             if !self.x_tick_shown[used] {
                 self.x_tick_shown[used] = true;
@@ -693,10 +738,12 @@ impl DepthView {
             format_odds(px_val, unit),
             format_compact_usd(depth_usd)
         );
-        self.hover_pill_text.sync_styled(
+        self.hover_pill_text.set_text_content(
             window,
-            label,
-            depth_value_style(theme, theme.palette.text_primary, TextAlign::Center),
+            TextContent::styled(
+                label,
+                depth_value_style(theme, theme.palette.text_primary, TextAlign::Center),
+            ),
         );
 
         let pill_x = clamp_f32(
@@ -728,7 +775,7 @@ impl DepthView {
     }
 
     fn clear_plot_for_overlay(&mut self, window: &mut Window) {
-        window.set_chart(self.chart_node, ChartContent::default());
+        self.plot_frame.clear_base_canvas(window);
         self.hide_ticks(window);
         self.clear_hover(window);
     }
@@ -745,7 +792,7 @@ impl DepthView {
         let _ = window.set_layout_style(self.y_axis_col, depth_y_axis_layout(visible));
         let _ = window.set_layout_style(self.x_axis_row, depth_x_axis_layout(visible));
         let _ = window.merge_inherited_patch(
-            self.plot_host,
+            self.plot_frame.plot_host(),
             ui::style::InheritedPatch {
                 cursor: ui::style::InheritValue::Value(if visible {
                     Cursor::Crosshair

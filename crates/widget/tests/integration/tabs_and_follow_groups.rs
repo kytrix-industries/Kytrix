@@ -16,8 +16,9 @@ use market_model::{
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
+    context::{UiContext, WindowBackdropRoot},
+    controls::icon::IconName,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::LayoutStyle,
@@ -533,7 +534,7 @@ impl Widget for MockNews {
 #[test]
 fn follow_group_contrast_gate_all_nine_groups() {
     let theme = Theme::from_config(ThemeConfig::default());
-    let panel_bg = blend_over(theme.palette.glass_panel, theme.palette.canvas);
+    let panel_bg = blend_over(theme.palette.glass_panel, theme.palette.window_backdrop);
     for group in FollowGroup::ALL {
         let colors = follow_group_colors(&theme, group);
         let pill_bg = blend_over(colors.background, panel_bg);
@@ -613,7 +614,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
     let mut manager = WorkspaceManager::mount(
@@ -965,7 +966,7 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
     let mut manager = WorkspaceManager::mount(
@@ -1105,7 +1106,7 @@ fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() 
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let layout = WorkspaceLayout::Split {
         orientation: SplitOrientation::Horizontal,
@@ -1443,7 +1444,7 @@ fn tab_strip_brand_icons_tinting_active_coins_button_max_width_and_catalog_sync(
         );
         let cur_theme = h.current_theme(reactive);
         let mut ctx = UiContext::new(window, cur_theme);
-        let canvas = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let canvas = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         (h, canvas)
     };
 
@@ -1955,7 +1956,7 @@ fn instrument_tab_context_menu_and_in_strip_reorder_and_escape_cancel() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let p_id = PaneId::new_static("p-ctx");
     let t1 = TabId::new_static("t-1");
@@ -2512,7 +2513,7 @@ fn plain_header_widgets_render_zero_default_title_and_schema_v2_quarantines_v1()
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let p_empty_hdr = PaneId::new_static("p-empty-hdr");
     let p_btn_hdr = PaneId::new_static("p-btn-hdr");
@@ -2655,7 +2656,7 @@ fn tab_strip_single_tab_staged_compression_and_ultra_narrow_clipping() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let p_id = PaneId::new_static("p-single");
     let t_id = TabId::new_static("t-single");
@@ -2936,7 +2937,7 @@ fn tab_strip_multi_tab_compression_then_scroll_pinned_add_and_reorder_bounds() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let p_id = PaneId::new_static("p-multi");
     let t1 = TabId::new_static("t-1");
@@ -3215,7 +3216,7 @@ fn tab_strip_short_closable_tabs_right_align_close_button_and_center_click_activ
     let (header_row, mut strip) = {
         let window = headless.window_mut(win).expect("win");
         let mut ctx = UiContext::new(window, theme.clone());
-        let canvas = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let canvas = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let header_row = ctx.mount_box(
             canvas,
             LayoutStyle::default()
@@ -3386,7 +3387,7 @@ fn preload_and_postload_tab_labels_match_for_all_five_normalized_kinds() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let expected_symbols = [
@@ -3539,7 +3540,7 @@ fn single_tab_strip_resize_avoids_double_taffy_pass_and_preview_dot_uses_pill_bo
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let p_id = PaneId::new_static("p-single-perf");
     let t_id = TabId::new_static("t-preview");
@@ -3600,7 +3601,7 @@ fn single_tab_strip_resize_avoids_double_taffy_pass_and_preview_dot_uses_pill_bo
         let mut found_dot_box = false;
         while let Some(node) = stack.pop() {
             assert!(
-                w.chart_content(node).is_none(),
+                w.canvas_content(node).is_none(),
                 "preview dot must not mount a heavyweight Chart node"
             );
             if let Some(geom) = w.node_geometry(node)
@@ -3773,7 +3774,7 @@ fn widget_context_follow_group_reflects_initial_and_updated_pane_group() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let pane_a = PaneId::new_static("pane-follow-a");

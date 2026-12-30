@@ -291,7 +291,7 @@ fn build_single_node(
             NodeKind::Box => Role::GenericContainer,
             NodeKind::Text(_) => Role::Label,
             NodeKind::Image(_) => Role::Image,
-            NodeKind::Chart(_) => Role::Canvas,
+            NodeKind::Canvas(_) => Role::Canvas,
             NodeKind::BrandLoader => Role::ProgressIndicator,
         })
     };

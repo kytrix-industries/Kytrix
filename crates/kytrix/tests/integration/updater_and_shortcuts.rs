@@ -18,7 +18,7 @@ use kytrix::{
 use semver::Version;
 use smol_str::SmolStr;
 use ui::{
-    controls::scrollbar::{EDGE_INSET_PX, THUMB_REST_THICKNESS_PX},
+    controls::scroll_area::ScrollbarMetrics,
     event::{KeyCode, Modifiers},
     math::{LogicalPoint, px},
 };
@@ -492,13 +492,14 @@ fn updater_dialog_overlay_scrollbar_and_symmetric_gutter() {
             .rect_override()
             .expect("updater scrollbar thumb rect");
         assert!(
-            (thumb_r[2] - THUMB_REST_THICKNESS_PX).abs() < 0.1,
-            "updater rest thumb width must be {THUMB_REST_THICKNESS_PX}, got {}",
+            (thumb_r[2] - ScrollbarMetrics::THUMB_REST_THICKNESS_PX).abs() < 0.1,
+            "updater rest thumb width must be {}, got {}",
+            ScrollbarMetrics::THUMB_REST_THICKNESS_PX,
             thumb_r[2]
         );
         assert!(
             ((thumb_r[0] + thumb_r[2])
-                - (outer_r.origin.x.0 + outer_r.size.width.0 - EDGE_INSET_PX))
+                - (outer_r.origin.x.0 + outer_r.size.width.0 - ScrollbarMetrics::EDGE_INSET_PX))
                 .abs()
                 < 0.5
         );

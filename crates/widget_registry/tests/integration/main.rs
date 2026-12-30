@@ -15,7 +15,7 @@ use market_model::venue::VenueId;
 use smol_str::SmolStr;
 use ui::{
     event::{KeyCode, Modifiers},
-    headless::HeadlessBackend,
+    headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalRect, LogicalSize, px},
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
@@ -59,7 +59,10 @@ use widget_liquidations::sound::{
     CUE_LONG_LIQ, CUE_LONG_WHALE, CUE_SHORT_LIQ, CUE_SHORT_WHALE, LIQUIDATIONS_SOUND_CUES,
 };
 use widget_news::sound::{CUE_NEWS_ALERT, NEWS_SOUND_CUES};
-use widget_registry::{catalogue::build_registry, host_services::WidgetHostRuntimeHandles};
+use widget_registry::{
+    catalogue::{all_descriptors, build_registry},
+    host_services::WidgetHostRuntimeHandles,
+};
 use widget_x_feed::sound::{
     CUE_X_FEED_KEYWORD, CUE_X_FEED_POST, CUE_X_FEED_STARRED, X_FEED_SOUND_CUES,
 };
@@ -74,8 +77,10 @@ const PERPETUAL_METRICS_IDS: [&str; 5] = [
 
 #[test]
 fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
-    let registry = build_registry().expect("catalogue builds cleanly");
+    let headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let registry = build_registry(headless.canvas_capability()).expect("catalogue builds cleanly");
     assert_eq!(registry.len(), 20);
+    assert_eq!(all_descriptors().len(), 20);
     assert!(
         registry
             .get(&WidgetId::new_static("kytrix.empty"))
@@ -179,18 +184,16 @@ fn catalogue_registers_all_20_active_widgets_and_matches_crates_on_disk() {
 
 #[test]
 fn default_config_codec_round_trips_for_all_20_registered_widgets() {
-    let ids: Vec<WidgetId> = build_registry()
-        .expect("catalogue")
-        .iter()
-        .map(|reg| reg.descriptor().id.clone())
-        .collect();
-    assert_eq!(ids.len(), 20);
+    let descriptors = all_descriptors();
+    assert_eq!(descriptors.len(), 20);
 
-    for id in ids {
-        let registry = build_registry().expect("catalogue");
-        let reg = registry.get(&id).expect("registered");
-        let expected_schema = reg.descriptor().config_schema_version;
-        let default_content = reg.default_content();
+    for desc in descriptors {
+        let id = desc.id.clone();
+        let expected_schema = desc.config_schema_version;
+        let default_content = PaneContentSpec::Widget {
+            widget_id: SmolStr::new(id.as_str()),
+            config: None,
+        };
         let default_json = serde_json::to_string(&default_content).expect("serialize default");
         let default_decoded: PaneContentSpec =
             serde_json::from_str(&default_json).expect("deserialize default");
@@ -215,9 +218,9 @@ fn default_config_codec_round_trips_for_all_20_registered_widgets() {
             widget_defaults: Default::default(),
         };
 
-        let mut harness = WidgetHarness::for_workspace(
+        let mut harness = WidgetHarness::for_workspace_with_registry(
             i18n_locales::catalog::embedded(),
-            registry,
+            build_registry,
             doc,
             LogicalSize::new(px(960.0), px(600.0)),
             HeadlessBackend::Auto,
@@ -252,7 +255,7 @@ fn every_registered_widget_translates_in_all_embedded_languages() {
     let i18n = i18n_locales::catalog::embedded();
     let languages = [Locale::En, Locale::ZhCn];
 
-    let registry = build_registry().expect("catalogue");
+    let descriptors = all_descriptors();
     for cat in WidgetCategory::ALL {
         for key in [cat.label_key(), cat.description_key()] {
             for lang in languages {
@@ -264,8 +267,7 @@ fn every_registered_widget_translates_in_all_embedded_languages() {
             }
         }
     }
-    for reg in registry.iter() {
-        let desc = reg.descriptor();
+    for desc in &descriptors {
         for key in std::iter::once(desc.display_name_key).chain(desc.description_key) {
             for lang in languages {
                 let translated = i18n.try_text(lang, key);
@@ -281,20 +283,17 @@ fn every_registered_widget_translates_in_all_embedded_languages() {
 
 #[test]
 fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessly() {
-    let ids: Vec<WidgetId> = build_registry()
-        .expect("catalogue")
-        .iter()
-        .map(|reg| reg.descriptor().id.clone())
-        .collect();
+    let ids: Vec<WidgetId> = all_descriptors().into_iter().map(|d| d.id).collect();
     assert_eq!(ids.len(), 20);
 
     for id in ids {
-        let registry = build_registry().expect("catalogue");
-        let reg = registry.get(&id).expect("registered");
         let pane_id = PaneId::generate();
         let pane = PaneSpec {
             id: pane_id.clone(),
-            content: reg.default_content(),
+            content: PaneContentSpec::Widget {
+                widget_id: SmolStr::new(id.as_str()),
+                config: None,
+            },
             follow_group: None,
         };
         let ws_id = WorkspaceId::generate();
@@ -309,9 +308,9 @@ fn all_20_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
             widget_defaults: Default::default(),
         };
 
-        let mut harness = WidgetHarness::for_workspace(
+        let mut harness = WidgetHarness::for_workspace_with_registry(
             i18n_locales::catalog::embedded(),
-            registry,
+            build_registry,
             doc,
             LogicalSize::new(px(960.0), px(600.0)),
             HeadlessBackend::Auto,
@@ -364,14 +363,11 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
         "kytrix.market_heatmap",
         "kytrix.hyperliquid_wallet",
     ];
-    let registry = build_registry().expect("catalogue");
-    let plain_entries: Vec<(WidgetId, &'static str)> = registry
+    let descriptors = all_descriptors();
+    let plain_entries: Vec<(WidgetId, &'static str)> = descriptors
         .iter()
-        .filter(|reg| matches!(reg.descriptor().instrument_role, InstrumentRole::None))
-        .map(|reg| {
-            let desc = reg.descriptor();
-            (desc.id.clone(), desc.display_name_key)
-        })
+        .filter(|desc| matches!(desc.instrument_role, InstrumentRole::None))
+        .map(|desc| (desc.id.clone(), desc.display_name_key))
         .collect();
     assert_eq!(plain_entries.len(), 7);
 
@@ -381,8 +377,7 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
         "kytrix.x_feed",
         "kytrix.hyperliquid_wallet",
     ] {
-        if let Some(reg) = registry.get_by_str(extra_id) {
-            let desc = reg.descriptor();
+        if let Some(desc) = descriptors.iter().find(|d| d.id.as_str() == extra_id) {
             checked_entries.push((desc.id.clone(), desc.display_name_key));
         }
     }
@@ -402,12 +397,13 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
     };
 
     for (id, name_key) in checked_entries {
-        let registry = build_registry().expect("catalogue");
-        let reg = registry.get(&id).expect("registered");
         let pane_id = PaneId::generate();
         let pane = PaneSpec {
             id: pane_id.clone(),
-            content: reg.default_content(),
+            content: PaneContentSpec::Widget {
+                widget_id: SmolStr::new(id.as_str()),
+                config: None,
+            },
             follow_group: None,
         };
         let ws_id = WorkspaceId::generate();
@@ -421,9 +417,9 @@ fn plain_widgets_omit_default_chrome_title_and_split_headers_preserve_left_right
             }],
             widget_defaults: Default::default(),
         };
-        let mut harness = WidgetHarness::for_workspace(
+        let mut harness = WidgetHarness::for_workspace_with_registry(
             i18n_locales::catalog::embedded(),
-            registry,
+            build_registry,
             doc,
             LogicalSize::new(px(960.0), px(600.0)),
             HeadlessBackend::Auto,
@@ -474,14 +470,13 @@ fn quad_real_workspace() -> (WorkspacesDocument, PaneId, PaneId) {
     let bl = PaneId::generate();
     let br = PaneId::generate();
     let ws = WorkspaceId::generate();
-    let registry = build_registry().expect("registry");
 
     let mk = |pane_id: PaneId, wid: &str| PaneSpec {
         id: pane_id,
-        content: registry
-            .get_by_str(wid)
-            .expect("registered")
-            .default_content(),
+        content: PaneContentSpec::Widget {
+            widget_id: SmolStr::new(wid),
+            config: None,
+        },
         follow_group: None,
     };
 
@@ -529,9 +524,9 @@ fn quad_real_workspace() -> (WorkspacesDocument, PaneId, PaneId) {
 #[test]
 fn all_20_real_widgets_gallery_transform_sections_two_column_geometry_and_commit() {
     let (doc, tl, br) = quad_real_workspace();
-    let mut h = WidgetHarness::for_workspace(
+    let mut h = WidgetHarness::for_workspace_with_registry(
         i18n_locales::catalog::embedded(),
-        build_registry().expect("registry"),
+        build_registry,
         doc,
         LogicalSize::new(px(1360.0), px(860.0)),
         HeadlessBackend::Auto,
@@ -690,23 +685,23 @@ fn all_20_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
 
 #[test]
 fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translations() {
-    let registry = build_registry().expect("catalogue builds cleanly");
+    let descriptors = all_descriptors();
+    let desc_by_id = |id: &str| {
+        descriptors
+            .iter()
+            .find(|d| d.id.as_str() == id)
+            .unwrap_or_else(|| panic!("{id} widget registered"))
+    };
     let i18n = i18n_locales::catalog::embedded();
 
-    let news_desc = registry
-        .get_by_str("kytrix.news")
-        .expect("news widget registered")
-        .descriptor();
+    let news_desc = desc_by_id("kytrix.news");
     assert_eq!(news_desc.sound_cues, NEWS_SOUND_CUES);
     assert_eq!(news_desc.sound_cues.len(), 1);
     assert_eq!(news_desc.sound_cues[0].cue_id, CUE_NEWS_ALERT);
     assert_eq!(news_desc.sound_cues[0].default_preset, DEFAULT_PRESET);
     assert_eq!(news_desc.sound_cues[0].priority, AudioPriority::Normal);
 
-    let liq_desc = registry
-        .get_by_str("kytrix.liquidations")
-        .expect("liquidations widget registered")
-        .descriptor();
+    let liq_desc = desc_by_id("kytrix.liquidations");
     assert_eq!(liq_desc.sound_cues, LIQUIDATIONS_SOUND_CUES);
     assert_eq!(liq_desc.sound_cues.len(), 4);
     assert_eq!(liq_desc.sound_cues[0].cue_id, CUE_SHORT_LIQ);
@@ -718,10 +713,7 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(liq_desc.sound_cues[3].cue_id, CUE_LONG_WHALE);
     assert_eq!(liq_desc.sound_cues[3].default_preset, DEFAULT_PRESET);
 
-    let cal_desc = registry
-        .get_by_str("kytrix.economic_calendar")
-        .expect("economic_calendar widget registered")
-        .descriptor();
+    let cal_desc = desc_by_id("kytrix.economic_calendar");
     assert_eq!(cal_desc.sound_cues, ECONOMIC_CALENDAR_SOUND_CUES);
     assert_eq!(cal_desc.sound_cues.len(), 2);
     assert_eq!(cal_desc.sound_cues[0].cue_id, CUE_CALENDAR_PRE_RELEASE);
@@ -731,10 +723,7 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(cal_desc.sound_cues[1].default_preset, DEFAULT_PRESET);
     assert_eq!(cal_desc.sound_cues[1].priority, AudioPriority::High);
 
-    let hl_desc = registry
-        .get_by_str("kytrix.hyperliquid_wallet")
-        .expect("hyperliquid_wallet widget registered")
-        .descriptor();
+    let hl_desc = desc_by_id("kytrix.hyperliquid_wallet");
     assert_eq!(hl_desc.sound_cues, HYPERLIQUID_WALLET_SOUND_CUES);
     assert_eq!(hl_desc.sound_cues.len(), 3);
     assert_eq!(hl_desc.sound_cues[0].cue_id, CUE_WALLET_LARGE_FILL);
@@ -747,10 +736,7 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(hl_desc.sound_cues[2].default_preset, PRESET_CLEARING_GONG);
     assert_eq!(hl_desc.sound_cues[2].priority, AudioPriority::Normal);
 
-    let x_feed_desc = registry
-        .get_by_str("kytrix.x_feed")
-        .expect("x_feed widget registered")
-        .descriptor();
+    let x_feed_desc = desc_by_id("kytrix.x_feed");
     assert_eq!(x_feed_desc.sound_cues, X_FEED_SOUND_CUES);
     assert_eq!(x_feed_desc.sound_cues.len(), 3);
     assert_eq!(x_feed_desc.sound_cues[0].cue_id, CUE_X_FEED_POST);
@@ -763,10 +749,7 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(x_feed_desc.sound_cues[2].default_preset, DEFAULT_PRESET);
     assert_eq!(x_feed_desc.sound_cues[2].priority, AudioPriority::High);
 
-    let cw_desc = registry
-        .get_by_str("kytrix.crypto_wallets")
-        .expect("crypto_wallets widget registered")
-        .descriptor();
+    let cw_desc = desc_by_id("kytrix.crypto_wallets");
     assert_eq!(cw_desc.sound_cues, CRYPTO_WALLETS_SOUND_CUES);
     assert_eq!(cw_desc.sound_cues.len(), 4);
     assert_eq!(cw_desc.sound_cues[0].cue_id, CUE_WALLET_IN);
@@ -783,8 +766,7 @@ fn alerting_widgets_expose_expected_sound_cues_with_valid_presets_and_translatio
     assert_eq!(cw_desc.sound_cues[3].priority, AudioPriority::High);
 
     let mut cue_count = 0usize;
-    for reg in registry.iter() {
-        let desc = reg.descriptor();
+    for desc in &descriptors {
         for cue in desc.sound_cues {
             cue_count += 1;
             assert!(

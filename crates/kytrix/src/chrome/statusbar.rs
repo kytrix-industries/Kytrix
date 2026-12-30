@@ -38,17 +38,17 @@ use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
     color::Color,
-    kit::{
-        context::UiContext,
+    context::UiContext,
+    controls::{
+        button::{Button, ButtonHandle, ButtonTone},
         icon::{Icon, IconName},
-        interactive::{attach_button_motion, wire_click_handler},
     },
     math::{LogicalEdges, px},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::TextWrap,
     theme::{IconSize, TextRole, Theme, ThemeConfig},
-    tree::{FocusPolicy, NodeId},
+    tree::NodeId,
 };
 
 use crate::chrome::{
@@ -151,8 +151,10 @@ pub struct StatusBarSources {
 
 pub struct StatusBar {
     root: NodeId,
-    left_slot: NodeId,
-    right_slot: NodeId,
+    left_slot: ButtonHandle,
+    right_slot: ButtonHandle,
+    last_left_slot_theme: ThemeConfig,
+    last_right_slot_theme: ThemeConfig,
     root_width_px: Rc<Cell<f32>>,
     left_width_px: Rc<Cell<f32>>,
     last_viewport_w: f32,
@@ -243,62 +245,40 @@ impl StatusBar {
                 .gap(theme.spacing.sm, px(0.0)),
             VisualStyle::default(),
         );
-        let left_slot = ctx.mount_box(
-            row,
-            LayoutStyle::default()
-                .row()
-                .height(px(18.0))
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .align_center()
-                .gap(theme.spacing.xs, px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(theme.radius.base),
-        );
-        ctx.set_cursor(left_slot, Cursor::Pointer);
-        ctx.set_focusable(left_slot, FocusPolicy::TabStop);
-        ctx.set_a11y(
-            left_slot,
-            accesskit::Role::Button,
-            SmolStr::new_static("Global Markets"),
-            None,
-        );
-        attach_button_motion(&mut ctx, left_slot, Color::TRANSPARENT, None, false);
         let sess_toggle_ref = Rc::clone(&active_popover);
-        wire_click_handler(&mut ctx, left_slot, false, move || {
-            let next = match sess_toggle_ref.get() {
-                ActivePopover::Sessions => ActivePopover::None,
-                _ => ActivePopover::Sessions,
-            };
-            sess_toggle_ref.set(next);
-        });
-        let right_slot = ctx.mount_box(
-            row,
-            LayoutStyle::default()
-                .row()
-                .height(px(18.0))
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .align_center()
-                .gap(theme.spacing.xs, px(0.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_radius(theme.radius.base),
-        );
-        ctx.set_cursor(right_slot, Cursor::Pointer);
-        ctx.set_focusable(right_slot, FocusPolicy::TabStop);
-        ctx.set_a11y(
-            right_slot,
-            accesskit::Role::Button,
-            SmolStr::new_static("Connections"),
-            None,
-        );
-        attach_button_motion(&mut ctx, right_slot, Color::TRANSPARENT, None, false);
+        let (left_slot, ()) = Button::new("Global Markets")
+            .tone(ButtonTone::Ghost)
+            .height_px(18.0)
+            .padding_x_px(6.0)
+            .mount_custom_with(
+                &mut ctx,
+                row,
+                |_, _| {},
+                move |_| {
+                    let next = match sess_toggle_ref.get() {
+                        ActivePopover::Sessions => ActivePopover::None,
+                        _ => ActivePopover::Sessions,
+                    };
+                    sess_toggle_ref.set(next);
+                },
+            );
         let conn_toggle_ref = Rc::clone(&active_popover);
-        wire_click_handler(&mut ctx, right_slot, false, move || {
-            let next = match conn_toggle_ref.get() {
-                ActivePopover::Connections => ActivePopover::None,
-                _ => ActivePopover::Connections,
-            };
-            conn_toggle_ref.set(next);
-        });
+        let (right_slot, ()) = Button::new("Connections")
+            .tone(ButtonTone::Ghost)
+            .height_px(18.0)
+            .padding_x_px(6.0)
+            .mount_custom_with(
+                &mut ctx,
+                row,
+                |_, _| {},
+                move |_| {
+                    let next = match conn_toggle_ref.get() {
+                        ActivePopover::Connections => ActivePopover::None,
+                        _ => ActivePopover::Connections,
+                    };
+                    conn_toggle_ref.set(next);
+                },
+            );
 
         let root_width_px = Rc::new(Cell::new(0.0_f32));
         let left_width_px = Rc::new(Cell::new(0.0_f32));
@@ -313,13 +293,14 @@ impl StatusBar {
         });
         let lw = Rc::clone(&left_width_px);
         let lw_disp = dispatcher.clone();
-        ctx.window.on_layout_change(left_slot, move |geom, _| {
-            let w = geom.world_rect.size.width.0;
-            if (lw.get() - w).abs() > 0.1 {
-                lw.set(w);
-                lw_disp.wake();
-            }
-        });
+        ctx.window
+            .on_layout_change(left_slot.root(), move |geom, _| {
+                let w = geom.world_rect.size.width.0;
+                if (lw.get() - w).abs() > 0.1 {
+                    lw.set(w);
+                    lw_disp.wake();
+                }
+            });
 
         let cancel = CancellationToken::new();
         let sessions_popover_flag = Arc::new(AtomicBool::new(false));
@@ -565,6 +546,8 @@ impl StatusBar {
             root,
             left_slot,
             right_slot,
+            last_left_slot_theme: theme.config,
+            last_right_slot_theme: theme.config,
             root_width_px,
             left_width_px,
             last_viewport_w,
@@ -768,11 +751,10 @@ impl StatusBar {
 
         if can_patch_same_items {
             let mut mutated = false;
-            let left_slot = self.left_slot;
             let nodes = self.left_nodes.as_mut().expect("alive left slot nodes");
 
             if open != nodes.last_open {
-                apply_slot_button_visual(window, left_slot, theme, open);
+                self.left_slot.set_active(window, open, theme);
                 if let Some(icon_node) = nodes.collapsed_icon {
                     let ic_color = if open {
                         theme.palette.text_primary
@@ -811,10 +793,10 @@ impl StatusBar {
             });
 
         if can_patch_pinned_delta {
-            let left_slot = self.left_slot;
+            let left_slot = self.left_slot.root();
             let nodes = self.left_nodes.as_mut().expect("alive left slot nodes");
             if open != nodes.last_open {
-                apply_slot_button_visual(window, left_slot, theme, open);
+                self.left_slot.set_active(window, open, theme);
                 nodes.last_open = open;
             }
             while nodes.items.len() > self.pinned_scratch.len() {
@@ -859,10 +841,15 @@ impl StatusBar {
             return true;
         }
 
-        apply_slot_button_visual(window, self.left_slot, theme, open);
+        self.left_slot.set_active(window, open, theme);
+        if self.last_left_slot_theme != theme.config {
+            self.left_slot.sync_theme(window, theme);
+            self.last_left_slot_theme = theme.config;
+        }
+        let left_slot_root = self.left_slot.root();
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         ctx.set_visual_style(self.root, VisualStyle::default());
-        ctx.clear_children(self.left_slot);
+        ctx.clear_children(left_slot_root);
 
         let mut collapsed_icon = None;
         let mut items = SmallVec::new();
@@ -870,11 +857,11 @@ impl StatusBar {
 
         if self.pinned_scratch.is_empty() {
             ctx.window.set_a11y_label(
-                self.left_slot,
+                left_slot_root,
                 tr.text("shell.market_hours.collapsed_trigger_a11y"),
             );
             ctx.window
-                .set_tooltip(self.left_slot, Some(tr.text("shell.market_hours.title")));
+                .set_tooltip(left_slot_root, Some(tr.text("shell.market_hours.title")));
             let ic_color = if open {
                 theme.palette.text_primary
             } else {
@@ -883,17 +870,17 @@ impl StatusBar {
             let icon_node = Icon::new(IconName::Calendar)
                 .size(IconSize::Xs.px())
                 .color(ic_color)
-                .mount(&mut ctx, self.left_slot);
+                .mount(&mut ctx, left_slot_root);
             ctx.window.set_pointer_transparent(icon_node, true);
             collapsed_icon = Some(icon_node);
         } else {
             ctx.window
-                .set_a11y_label(self.left_slot, tr.text("shell.market_hours.title"));
-            ctx.window.set_tooltip(self.left_slot, None);
+                .set_a11y_label(left_slot_root, tr.text("shell.market_hours.title"));
+            ctx.window.set_tooltip(left_slot_root, None);
             for (idx, eval) in self.pinned_scratch.iter().enumerate() {
                 if idx > 0 {
                     let div = ctx.mount_box(
-                        self.left_slot,
+                        left_slot_root,
                         LayoutStyle::default()
                             .width(px(1.0))
                             .height(px(10.0))
@@ -905,7 +892,7 @@ impl StatusBar {
                 }
                 items.push(mount_pinned_market_item(
                     &mut ctx,
-                    self.left_slot,
+                    left_slot_root,
                     theme,
                     eval,
                     tr,
@@ -1005,7 +992,7 @@ impl StatusBar {
 
         if can_patch_in_place {
             let mut mutated = false;
-            let right_slot = self.right_slot;
+            let right_slot_root = self.right_slot.root();
             let nodes = self.right_nodes.as_mut().expect("alive right slot nodes");
 
             for chip in &mut nodes.chips {
@@ -1031,13 +1018,17 @@ impl StatusBar {
             }
 
             if sig.open != nodes.last_open || theme.config != nodes.last_theme {
-                apply_slot_button_visual(window, right_slot, theme, sig.open);
+                self.right_slot.set_active(window, sig.open, theme);
+                if theme.config != nodes.last_theme {
+                    self.right_slot.sync_theme(window, theme);
+                    self.last_right_slot_theme = theme.config;
+                }
                 nodes.last_open = sig.open;
                 nodes.last_theme = theme.config;
                 mutated = true;
             }
             if sig.locale != nodes.last_locale {
-                window.set_a11y_label(right_slot, tr.text("shell.connection_center.title"));
+                window.set_a11y_label(right_slot_root, tr.text("shell.connection_center.title"));
                 nodes.last_locale = sig.locale;
                 mutated = true;
             }
@@ -1066,22 +1057,27 @@ impl StatusBar {
             return mutated;
         }
 
-        apply_slot_button_visual(window, self.right_slot, theme, sig.open);
+        self.right_slot.set_active(window, sig.open, theme);
+        if self.last_right_slot_theme != theme.config {
+            self.right_slot.sync_theme(window, theme);
+            self.last_right_slot_theme = theme.config;
+        }
+        let right_slot_root = self.right_slot.root();
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         ctx.window
-            .set_a11y_label(self.right_slot, tr.text("shell.connection_center.title"));
-        ctx.clear_children(self.right_slot);
+            .set_a11y_label(right_slot_root, tr.text("shell.connection_center.title"));
+        ctx.clear_children(right_slot_root);
 
         let mut chips = SmallVec::new();
         let mut divider_node = None;
         if show_expanded_chips {
             for venue in active_ws_mask.iter() {
                 let summary = &sig.venues[venue as usize];
-                let chip_nodes = mount_venue_ws_chip(&mut ctx, self.right_slot, venue, summary);
+                let chip_nodes = mount_venue_ws_chip(&mut ctx, right_slot_root, venue, summary);
                 chips.push(chip_nodes);
             }
             let div = ctx.mount_box(
-                self.right_slot,
+                right_slot_root,
                 LayoutStyle::default()
                     .width(px(1.0))
                     .height(px(10.0))
@@ -1093,7 +1089,7 @@ impl StatusBar {
         }
 
         let summary_group = ctx.mount_box(
-            self.right_slot,
+            right_slot_root,
             LayoutStyle::default()
                 .row()
                 .align_center()
@@ -1156,11 +1152,11 @@ impl StatusBar {
     }
 
     pub const fn left_slot_node(&self) -> NodeId {
-        self.left_slot
+        self.left_slot.root()
     }
 
     pub const fn right_slot_node(&self) -> NodeId {
-        self.right_slot
+        self.right_slot.root()
     }
 
     pub fn active_card_node(&self) -> Option<NodeId> {
@@ -1368,7 +1364,7 @@ impl StatusBar {
                     window,
                     theme,
                     true,
-                    self.left_slot,
+                    self.left_slot.root(),
                     input,
                     move || {
                         if active_ref.get() == ActivePopover::Sessions {
@@ -1402,7 +1398,7 @@ impl StatusBar {
                     window,
                     theme,
                     true,
-                    self.right_slot,
+                    self.right_slot.root(),
                     input,
                     move || {
                         if active_ref.get() == ActivePopover::Connections {
@@ -1422,24 +1418,6 @@ impl Drop for StatusBar {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
-}
-
-fn apply_slot_button_visual(window: &mut Window, slot_btn: NodeId, theme: &Arc<Theme>, open: bool) {
-    let rest_bg = if open {
-        theme.palette.accent_soft
-    } else {
-        Color::TRANSPARENT
-    };
-    let vis = if open {
-        VisualStyle::default()
-            .with_background(rest_bg)
-            .with_radius(theme.radius.base)
-    } else {
-        VisualStyle::default().with_radius(theme.radius.base)
-    };
-    let mut ctx = UiContext::new(window, Arc::clone(theme));
-    ctx.set_visual_style(slot_btn, vis);
-    attach_button_motion(&mut ctx, slot_btn, rest_bg, None, false);
 }
 
 fn format_chip_rtt(max_rtt_ms: Option<u32>) -> SmolStr {

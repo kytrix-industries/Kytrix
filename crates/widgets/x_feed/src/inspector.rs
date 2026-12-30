@@ -11,22 +11,20 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
+        card::SectionCard,
         feedback::{
             AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, Spinner,
         },
-        forms::SectionCard,
-        navigation::{ScrollArea, ScrollAreaHandle},
+        icon::{Icon, IconName},
         overlay::{ModalHandle, ModalPreset, ModalShell},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
+        surface::Separator,
     },
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::Separator,
-    },
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     resources::{ImageContent, ImageFit, ResourceId},
     style::{

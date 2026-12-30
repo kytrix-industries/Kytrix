@@ -11,6 +11,7 @@ use i18n::{locale::Locale, translate::Translate};
 use smol_str::SmolStr;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
         feedback::{AlertBanner, AlertBannerHandle, AlertTone},
@@ -18,7 +19,6 @@ use ui::{
         input::{SecretInput, SecretInputHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
-    kit::context::UiContext,
     math::px,
     runtime::types::Dispatcher,
     style::LayoutStyle,

@@ -16,11 +16,9 @@ use time::UtcOffset;
 use ui::{
     controls::{
         button::ButtonTone,
-        scrollbar::OverlayScrollbarHandle,
+        icon::IconName,
         select::{MultiSelectHandle, SelectHandle},
     },
-    kit::icon::IconName,
-    math::LogicalPoint,
     tree::NodeId,
 };
 use widget::{
@@ -91,14 +89,16 @@ pub struct LiquidationsWidget {
     primary_scroll: StreamScrollState,
     split_short_scroll: StreamScrollState,
     split_long_scroll: StreamScrollState,
+    primary_scroll_override: Option<f32>,
+    split_short_scroll_override: Option<f32>,
+    split_long_scroll_override: Option<f32>,
     last_primary_cap: usize,
     last_split_short_cap: usize,
     last_split_long_cap: usize,
     context_menu_target: Option<(StreamLane, u64)>,
     last_any_popup_open: bool,
-    pointer_hover: Option<(StreamLane, LogicalPoint)>,
+    hovered_row: Option<(StreamLane, usize)>,
     active_hover: Option<HoverTarget>,
-    last_hover_overlay_sig: Option<(HoverTarget, PositionSide)>,
     last_hover_rendered: Option<(HoverTarget, NodeId, u64, LiquidationTier, UtcOffset)>,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
@@ -302,12 +302,16 @@ impl LiquidationsWidget {
         self.view.lane_slot(lane)
     }
 
-    pub fn lane_jump_pill_node(&self, lane: StreamLane) -> NodeId {
-        self.view.lane_jump_pill(lane)
+    pub fn lane_viewport_node(&self, lane: StreamLane) -> NodeId {
+        self.view.lane_viewport_node(lane)
     }
 
-    pub fn lane_scrollbar(&self, lane: StreamLane) -> &OverlayScrollbarHandle {
-        self.view.lane_scrollbar(lane)
+    pub fn is_lane_scrollbar_visible(&self, lane: StreamLane) -> bool {
+        self.view.is_lane_scrollbar_visible(lane)
+    }
+
+    pub fn lane_jump_pill_node(&self, lane: StreamLane) -> NodeId {
+        self.view.lane_jump_pill(lane)
     }
 
     pub fn lane_row_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
@@ -701,6 +705,8 @@ impl LiquidationsWidget {
                 .clamp_to(self.engine.short_rows(), short_cap);
             self.split_long_scroll
                 .clamp_to(self.engine.long_rows(), long_cap);
+            let short_override = self.split_short_scroll_override.take();
+            let long_override = self.split_long_scroll_override.take();
             self.view.sync_lane(
                 &mut ctx.ui,
                 &ctx.host.language,
@@ -708,8 +714,8 @@ impl LiquidationsWidget {
                 SyncLaneParams {
                     lane: StreamLane::SplitShort,
                     scroll_offset: self.split_short_scroll.offset,
+                    scroll_y_override: short_override,
                     missed_live_count: self.split_short_scroll.missed_live_count,
-                    cap: short_cap,
                     tz_offset: tz,
                     scale,
                     allow_flash,
@@ -725,8 +731,8 @@ impl LiquidationsWidget {
                 SyncLaneParams {
                     lane: StreamLane::SplitLong,
                     scroll_offset: self.split_long_scroll.offset,
+                    scroll_y_override: long_override,
                     missed_live_count: self.split_long_scroll.missed_live_count,
-                    cap: long_cap,
                     tz_offset: tz,
                     scale,
                     allow_flash,
@@ -742,6 +748,7 @@ impl LiquidationsWidget {
                 .engine
                 .rows_for_filter(self.config.display_mode.side_filter());
             self.primary_scroll.clamp_to(rows, cap);
+            let primary_override = self.primary_scroll_override.take();
             self.view.sync_lane(
                 &mut ctx.ui,
                 &ctx.host.language,
@@ -749,8 +756,8 @@ impl LiquidationsWidget {
                 SyncLaneParams {
                     lane: StreamLane::Primary,
                     scroll_offset: self.primary_scroll.offset,
+                    scroll_y_override: primary_override,
                     missed_live_count: self.primary_scroll.missed_live_count,
-                    cap,
                     tz_offset: tz,
                     scale,
                     allow_flash,
@@ -785,23 +792,20 @@ impl LiquidationsWidget {
         let has_content = self.last_status.as_ref().is_none_or(|(_, c)| *c);
         if !has_content {
             self.active_hover = None;
-            self.last_hover_overlay_sig = None;
             self.last_hover_rendered = None;
             self.context_menu_target = None;
-            self.view
-                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.view.clear_hover(ctx.ui.window);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         }
         if self.view.is_context_menu_popup_open() && self.context_menu_target.is_some() {
             self.active_hover = None;
-            self.last_hover_overlay_sig = None;
             self.last_hover_rendered = None;
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             self.view.sync_context_menu_highlight(
                 ctx.ui.window,
-                &ctx.ui.theme,
                 self.context_menu_target,
+                &self.engine,
             );
             return;
         }
@@ -811,66 +815,48 @@ impl LiquidationsWidget {
             || self.symbol_picker.is_some()
         {
             self.active_hover = None;
-            self.last_hover_overlay_sig = None;
             self.last_hover_rendered = None;
-            self.view
-                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.view.clear_hover(ctx.ui.window);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         }
 
-        let hit = self.pointer_hover.and_then(|(lane, pos)| {
-            let (rows, scroll_offset) = match lane {
-                StreamLane::Primary => (
-                    self.engine
-                        .rows_for_filter(self.config.display_mode.side_filter()),
-                    self.primary_scroll.offset,
-                ),
-                StreamLane::SplitShort => {
-                    (self.engine.short_rows(), self.split_short_scroll.offset)
-                }
-                StreamLane::SplitLong => (self.engine.long_rows(), self.split_long_scroll.offset),
-            };
-            self.view
-                .hit_test_row(ctx.ui.window, &ctx.ui.theme, lane, pos, scroll_offset, rows)
-        });
-
-        let Some((target, _row_rect)) = hit else {
+        let Some((lane, index)) = self.hovered_row else {
             self.active_hover = None;
-            self.last_hover_overlay_sig = None;
             self.last_hover_rendered = None;
-            self.view
-                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.view.clear_hover(ctx.ui.window);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         };
 
-        let row = self.row_at(target.lane, target.index);
+        let visible_range = self.view.lane_visible_range(lane);
+        let row = if visible_range.contains(&index) {
+            self.row_at(lane, index)
+        } else {
+            None
+        };
         let Some(row) = row else {
             self.active_hover = None;
-            self.last_hover_overlay_sig = None;
             self.last_hover_rendered = None;
-            self.view
-                .sync_hover_overlays(ctx.ui.window, &ctx.ui.theme, None);
+            self.view.clear_hover(ctx.ui.window);
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         };
 
-        let overlay_sig = (target, row.position_side);
+        let visible_slot = index.saturating_sub(visible_range.start);
+        let target = HoverTarget {
+            lane,
+            index,
+            visible_slot,
+            order_id: row.id,
+        };
         self.active_hover = Some(target);
-        if force_reposition || self.last_hover_overlay_sig != Some(overlay_sig) {
-            self.last_hover_overlay_sig = Some(overlay_sig);
-            self.view.sync_hover_overlays(
-                ctx.ui.window,
-                &ctx.ui.theme,
-                Some((target, row.position_side)),
-            );
-        }
 
         let tier = self.engine.scale_metrics().tier_for(row.notional_f64);
         let anchor = self
             .view
-            .lane_row_node(target.lane, target.visible_slot)
+            .lane_row_node_for_key(target.lane, target.order_id)
+            .or_else(|| self.view.lane_row_node(target.lane, target.visible_slot))
             .unwrap_or_else(|| self.view.lane_slot(target.lane));
         let hover_sig = (target, anchor, row.id, tier, self.last_time_zone);
         if !force_reposition
@@ -1010,6 +996,9 @@ impl LiquidationsWidget {
             let p_cap = self.last_primary_cap.max(1);
             let s_cap = self.last_split_short_cap.max(1);
             let l_cap = self.last_split_long_cap.max(1);
+            let prev_p = self.primary_scroll.offset;
+            let prev_s = self.split_short_scroll.offset;
+            let prev_l = self.split_long_scroll.offset;
             let primary_delta = match self.config.display_mode.side_filter() {
                 None => outcome.unified,
                 Some(PositionSide::Short) => outcome.shorts,
@@ -1031,6 +1020,25 @@ impl LiquidationsWidget {
                 l_cap,
                 outcome.longs,
             );
+            if self.primary_scroll.offset != prev_p {
+                let row_h = self.view.lane_eff_row_height(StreamLane::Primary);
+                let delta = self.primary_scroll.offset as f32 - prev_p as f32;
+                self.primary_scroll_override =
+                    Some((self.view.lane_scroll_y(StreamLane::Primary) + delta * row_h).max(0.0));
+            }
+            if self.split_short_scroll.offset != prev_s {
+                let row_h = self.view.lane_eff_row_height(StreamLane::SplitShort);
+                let delta = self.split_short_scroll.offset as f32 - prev_s as f32;
+                self.split_short_scroll_override = Some(
+                    (self.view.lane_scroll_y(StreamLane::SplitShort) + delta * row_h).max(0.0),
+                );
+            }
+            if self.split_long_scroll.offset != prev_l {
+                let row_h = self.view.lane_eff_row_height(StreamLane::SplitLong);
+                let delta = self.split_long_scroll.offset as f32 - prev_l as f32;
+                self.split_long_scroll_override =
+                    Some((self.view.lane_scroll_y(StreamLane::SplitLong) + delta * row_h).max(0.0));
+            }
         }
 
         (status_dirty, outcome.changed, outcome.stats_changed)
@@ -1040,6 +1048,9 @@ impl LiquidationsWidget {
         self.primary_scroll.reset();
         self.split_short_scroll.reset();
         self.split_long_scroll.reset();
+        self.primary_scroll_override = Some(0.0);
+        self.split_short_scroll_override = Some(0.0);
+        self.split_long_scroll_override = Some(0.0);
     }
 }
 
@@ -1102,6 +1113,14 @@ impl Widget for LiquidationsWidget {
         );
         let hover_card = LiquidationsHoverCard::mount(&mut ctx.ui, &ctx.host.language);
 
+        let init_row_h = effective_row_height(ctx.ui.window, &ctx.ui.theme);
+        let primary_scroll_override =
+            (primary_scroll.offset > 0).then_some(primary_scroll.offset as f32 * init_row_h);
+        let split_short_scroll_override = (split_short_scroll.offset > 0)
+            .then_some(split_short_scroll.offset as f32 * init_row_h);
+        let split_long_scroll_override =
+            (split_long_scroll.offset > 0).then_some(split_long_scroll.offset as f32 * init_row_h);
+
         let mut widget = Self {
             body_slot: init.body_slot,
             header_slot,
@@ -1123,14 +1142,16 @@ impl Widget for LiquidationsWidget {
             primary_scroll,
             split_short_scroll,
             split_long_scroll,
+            primary_scroll_override,
+            split_short_scroll_override,
+            split_long_scroll_override,
             last_primary_cap: 0,
             last_split_short_cap: 0,
             last_split_long_cap: 0,
             context_menu_target: None,
             last_any_popup_open: false,
-            pointer_hover: None,
+            hovered_row: None,
             active_hover: None,
-            last_hover_overlay_sig: None,
             last_hover_rendered: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
             last_catalog_gen: None,
@@ -1211,7 +1232,7 @@ impl Widget for LiquidationsWidget {
         if stream_rows_changed {
             body_dirty = true;
             allow_flash = true;
-            hover_dirty = self.pointer_hover.is_some();
+            hover_dirty = self.hovered_row.is_some();
         } else if stream_stats_changed {
             summary_only_dirty = true;
         }
@@ -1269,7 +1290,7 @@ impl Widget for LiquidationsWidget {
         self.actions_scratch.clear();
         self.view.drain_actions(&mut self.actions_scratch);
         let actions = std::mem::take(&mut self.actions_scratch);
-        let row_h = effective_row_height(ctx.ui.window, &ctx.ui.theme);
+        let fallback_row_h = effective_row_height(ctx.ui.window, &ctx.ui.theme);
 
         for action in actions {
             match action {
@@ -1281,8 +1302,9 @@ impl Widget for LiquidationsWidget {
                         self.reset_all_scrolls();
                         self.flash.clear_gates();
                         self.context_menu_target = None;
-                        self.pointer_hover = None;
+                        self.hovered_row = None;
                         self.active_hover = None;
+                        self.view.clear_hover(ctx.ui.window);
                         body_dirty = true;
                         force_styles = true;
                         hover_dirty = true;
@@ -1490,110 +1512,78 @@ impl Widget for LiquidationsWidget {
                     }
                     hover_dirty = true;
                 }
-                ViewAction::Scroll(lane, delta_y) => {
-                    let delta_rows = scroll_delta_to_rows(delta_y, row_h);
-                    if delta_rows != 0 {
-                        let cap = self.lane_capacity(ctx, lane);
-                        let moved = match lane {
-                            StreamLane::Primary => {
-                                let rows = self
-                                    .engine
-                                    .rows_for_filter(self.config.display_mode.side_filter());
-                                self.primary_scroll.scroll_by(rows, cap, delta_rows)
-                            }
-                            StreamLane::SplitShort => self.split_short_scroll.scroll_by(
-                                self.engine.short_rows(),
-                                cap,
-                                delta_rows,
-                            ),
-                            StreamLane::SplitLong => self.split_long_scroll.scroll_by(
-                                self.engine.long_rows(),
-                                cap,
-                                delta_rows,
-                            ),
-                        };
-                        if moved {
-                            body_dirty = true;
+                ViewAction::SetScrollPx(lane, scroll_y) => {
+                    let lane_row_h = self.view.lane_eff_row_height(lane);
+                    let row_h = if lane_row_h.is_finite() && lane_row_h > 0.5 {
+                        lane_row_h
+                    } else {
+                        fallback_row_h
+                    };
+                    let cap = self.lane_capacity(ctx, lane);
+                    let next_off = if scroll_y.is_finite() && scroll_y > 0.5 {
+                        ((scroll_y / row_h).floor().max(1.0)) as usize
+                    } else {
+                        0
+                    };
+                    let (scroll_state, rows) = match lane {
+                        StreamLane::Primary => (
+                            &mut self.primary_scroll,
+                            self.engine
+                                .rows_for_filter(self.config.display_mode.side_filter()),
+                        ),
+                        StreamLane::SplitShort => {
+                            (&mut self.split_short_scroll, self.engine.short_rows())
+                        }
+                        StreamLane::SplitLong => {
+                            (&mut self.split_long_scroll, self.engine.long_rows())
+                        }
+                    };
+                    scroll_state.offset = next_off;
+                    scroll_state.clamp_to(rows, cap);
+                    body_dirty = true;
+                    hover_dirty = true;
+                }
+                ViewAction::JumpToLatest(lane) => {
+                    let (scroll, ov) = match lane {
+                        StreamLane::Primary => {
+                            (&mut self.primary_scroll, &mut self.primary_scroll_override)
+                        }
+                        StreamLane::SplitShort => (
+                            &mut self.split_short_scroll,
+                            &mut self.split_short_scroll_override,
+                        ),
+                        StreamLane::SplitLong => (
+                            &mut self.split_long_scroll,
+                            &mut self.split_long_scroll_override,
+                        ),
+                    };
+                    if scroll.is_paused()
+                        || scroll.missed_live_count > 0
+                        || self.view.lane_scroll_y(lane) > 0.5
+                    {
+                        scroll.reset();
+                        *ov = Some(0.0);
+                        body_dirty = true;
+                        hover_dirty = true;
+                    }
+                }
+                ViewAction::HoverRow(lane, target) => match target {
+                    Some((idx, _id)) => {
+                        if self.hovered_row != Some((lane, idx)) {
+                            self.hovered_row = Some((lane, idx));
                             hover_dirty = true;
                         }
                     }
-                }
-                ViewAction::SetScroll(lane, next_off) => {
-                    let cap = self.lane_capacity(ctx, lane);
-                    let moved = match lane {
-                        StreamLane::Primary => {
-                            let rows = self
-                                .engine
-                                .rows_for_filter(self.config.display_mode.side_filter());
-                            let prev = self.primary_scroll.offset;
-                            self.primary_scroll.offset = next_off;
-                            self.primary_scroll.clamp_to(rows, cap);
-                            self.primary_scroll.offset != prev
+                    None => {
+                        if self.hovered_row.is_some_and(|(l, _)| l == lane) {
+                            self.hovered_row = None;
+                            hover_dirty = true;
                         }
-                        StreamLane::SplitShort => {
-                            let rows = self.engine.short_rows();
-                            let prev = self.split_short_scroll.offset;
-                            self.split_short_scroll.offset = next_off;
-                            self.split_short_scroll.clamp_to(rows, cap);
-                            self.split_short_scroll.offset != prev
-                        }
-                        StreamLane::SplitLong => {
-                            let rows = self.engine.long_rows();
-                            let prev = self.split_long_scroll.offset;
-                            self.split_long_scroll.offset = next_off;
-                            self.split_long_scroll.clamp_to(rows, cap);
-                            self.split_long_scroll.offset != prev
-                        }
-                    };
-                    if moved {
-                        body_dirty = true;
-                        hover_dirty = true;
                     }
-                }
-                ViewAction::JumpToLatest(lane) => {
-                    let scroll = match lane {
-                        StreamLane::Primary => &mut self.primary_scroll,
-                        StreamLane::SplitShort => &mut self.split_short_scroll,
-                        StreamLane::SplitLong => &mut self.split_long_scroll,
-                    };
-                    if scroll.is_paused() || scroll.missed_live_count > 0 {
-                        scroll.reset();
-                        body_dirty = true;
-                        hover_dirty = true;
-                    }
-                }
-                ViewAction::HoverMove(lane, pos) => {
-                    self.pointer_hover = Some((lane, pos));
-                    hover_dirty = true;
-                }
-                ViewAction::HoverLeave(lane) => {
-                    if self.pointer_hover.is_some_and(|(l, _)| l == lane) {
-                        self.pointer_hover = None;
-                        hover_dirty = true;
-                    }
-                }
-                ViewAction::OpenRowContextMenu(lane, pos) => {
-                    let (rows, scroll_offset) = match lane {
-                        StreamLane::Primary => (
-                            self.engine
-                                .rows_for_filter(self.config.display_mode.side_filter()),
-                            self.primary_scroll.offset,
-                        ),
-                        StreamLane::SplitShort => {
-                            (self.engine.short_rows(), self.split_short_scroll.offset)
-                        }
-                        StreamLane::SplitLong => {
-                            (self.engine.long_rows(), self.split_long_scroll.offset)
-                        }
-                    };
-                    if let Some((target, _)) = self.view.hit_test_row(
-                        ctx.ui.window,
-                        &ctx.ui.theme,
-                        lane,
-                        pos,
-                        scroll_offset,
-                        rows,
-                    ) && let Some(row) = self.row_at(lane, target.index)
+                },
+                ViewAction::OpenRowContextMenu(lane, idx, order_id, pos) => {
+                    if let Some(row) = self.row_at(lane, idx)
+                        && row.id == order_id
                     {
                         self.context_menu_target = Some((lane, row.id));
                         let unified_symbol = match self.engine.listing(row.listing_id) {
@@ -1807,7 +1797,6 @@ impl Widget for LiquidationsWidget {
             .apply_theme_and_locale(ctx.ui.window, &theme, &ctx.host.language);
         self.last_status = None;
         self.render_body(ctx, false, true, true);
-        self.last_hover_overlay_sig = None;
         self.last_hover_rendered = None;
         self.sync_hover(ctx, true);
     }
@@ -1901,19 +1890,5 @@ fn build_audio_filter(
         venue_mask: effective_filter_mask(&config.selected_venues),
         selected_symbols,
         listing_meta,
-    }
-}
-
-fn scroll_delta_to_rows(delta_y: f32, row_h: f32) -> isize {
-    if !delta_y.is_finite() || delta_y.abs() < 1e-3 {
-        return 0;
-    }
-    let step = (delta_y / row_h.max(1.0)).round() as isize;
-    if step != 0 {
-        step
-    } else if delta_y > 0.0 {
-        1
-    } else {
-        -1
     }
 }

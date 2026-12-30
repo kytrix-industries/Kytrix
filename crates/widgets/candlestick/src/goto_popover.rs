@@ -7,13 +7,14 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
+        icon::IconName,
         input::TextInput,
         overlay::{Popover, PopoverHandle},
     },
     interaction::{PopupAlign, PopupSide},
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::TextWrap,

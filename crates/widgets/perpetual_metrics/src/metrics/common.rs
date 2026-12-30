@@ -2,10 +2,13 @@ use data_core::decimal::Decimal;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::{BarInstance, ChartContent, ColoredVertex, DiscInstance, PolylineLayer},
+    canvas::{BarInstance, CanvasContent, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
-    finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale},
-    math::{LogicalPoint, clamp_f32, px},
+    controls::plot::{
+        scale::{AxisScale, NiceScale, PlotRect, compute_nice_scale},
+        series::LayerPool,
+    },
+    math::{LogicalPoint, clamp_f32, clamp_f64, px},
     theme::Theme,
 };
 use widget::services::LanguageState;
@@ -32,6 +35,13 @@ pub enum MetricMode {
     TakerVolume(TakerVolumeViewMode),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HoverCursor {
+    pub hovered_index: usize,
+    pub snapped_x: f32,
+    pub crosshair_y: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SceneScratch {
     pub points_a: Vec<LogicalPoint>,
@@ -42,6 +52,7 @@ pub struct SceneScratch {
     pub vertices: Vec<ColoredVertex>,
     pub indices: Vec<u32>,
     pub grid_ys: Vec<f32>,
+    pub layer_pool: LayerPool,
 }
 
 impl SceneScratch {
@@ -149,7 +160,7 @@ pub enum MetricAux {
 
 #[derive(Clone, Debug)]
 pub struct BuiltBaseScene {
-    pub content: ChartContent,
+    pub content: CanvasContent,
     pub left_axis: Option<YAxisGeometry>,
     pub right_axis: YAxisGeometry,
     pub x_ticks: Vec<XTick>,
@@ -167,7 +178,7 @@ pub struct HoverFrameData {
     pub hovered_index: usize,
     pub snapped_x: f32,
     pub crosshair_y: f32,
-    pub hover_content: ChartContent,
+    pub hover_content: CanvasContent,
     pub left_pill: Option<(f32, SmolStr, Color)>,
     pub right_pill: (f32, SmolStr, Color),
     pub x_pill: (f32, SmolStr),
@@ -215,14 +226,14 @@ pub fn value_to_y_band(value: f64, min: f64, max: f64, top: f32, bottom: f32) ->
         return bottom;
     }
     let (lo, hi) = (min.min(max), min.max(max));
-    let norm = ((value - lo) / (hi - lo).max(1e-12)).clamp(0.0, 1.0) as f32;
+    let norm = clamp_f64((value - lo) / (hi - lo).max(1e-12), 0.0, 1.0) as f32;
     top + (1.0 - norm) * height
 }
 
 pub fn y_to_value_band(y: f32, min: f64, max: f64, top: f32, bottom: f32) -> f64 {
     let height = f64::from((bottom - top).max(1.0));
     let (lo, hi) = (min.min(max), min.max(max));
-    let norm = (1.0 - (f64::from(y - top) / height)).clamp(0.0, 1.0);
+    let norm = clamp_f64(1.0 - (f64::from(y - top) / height), 0.0, 1.0);
     lo + norm * (hi - lo)
 }
 
@@ -233,7 +244,7 @@ pub fn compute_padded_scale(
     max_ticks: usize,
 ) -> NiceScale {
     if !min_v.is_finite() || !max_v.is_finite() {
-        return compute_nice_scale(0.0, 1.0, max_ticks);
+        return compute_nice_scale(0.0, 1.0, max_ticks, AxisScale::Linear);
     }
     let lo_raw = min_v.min(max_v);
     let hi_raw = min_v.max(max_v);
@@ -253,7 +264,7 @@ pub fn compute_padded_scale(
         lo_raw - pad
     };
     let hi = hi_raw + pad;
-    compute_nice_scale(lo, hi, max_ticks)
+    compute_nice_scale(lo, hi, max_ticks, AxisScale::Linear)
 }
 
 pub fn scale_ticks(
@@ -275,21 +286,18 @@ pub fn scale_ticks(
 }
 
 pub fn push_horizontal_line(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
+    pool: &mut LayerPool,
     left_x: f32,
     right_x: f32,
     y: f32,
     color: Color,
     dash: Option<(f32, f32)>,
 ) {
-    let mut line = PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(left_x), px(y)),
-            LogicalPoint::new(px(right_x), px(y)),
-        ],
-        px(1.0),
-        color,
-    );
+    let mut pts = pool.take_points(2);
+    pts.push(LogicalPoint::new(px(left_x), px(y)));
+    pts.push(LogicalPoint::new(px(right_x), px(y)));
+    let mut line = PolylineLayer::new(pts, px(1.0), color);
     if let Some((d, g)) = dash {
         line = line.with_dash(d, g);
     }
@@ -408,7 +416,7 @@ pub fn compute_x_ticks(
 }
 
 pub fn push_price_overlay_layer(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     prices: &AlignedPriceSeries,
     proj: &StatsXProjection,
     visible: VisibleRange,
@@ -444,7 +452,7 @@ pub fn push_price_overlay_layer(
     } else {
         span * 0.06
     };
-    let scale = compute_nice_scale((min_p - pad).max(0.0), max_p + pad, 5);
+    let scale = compute_nice_scale((min_p - pad).max(0.0), max_p + pad, 5, AxisScale::Linear);
     let col_price = theme.palette.chart_series[1];
 
     scratch.price_points.clear();
@@ -469,7 +477,7 @@ pub fn push_price_overlay_layer(
     })
 }
 
-fn flush_price_segment(content: &mut ChartContent, pts: &mut Vec<LogicalPoint>, col_price: Color) {
+fn flush_price_segment(content: &mut CanvasContent, pts: &mut Vec<LogicalPoint>, col_price: Color) {
     if pts.len() >= 2 {
         content.push_polyline(PolylineLayer::new(pts.clone(), px(1.75), col_price));
     } else if pts.len() == 1 {
@@ -523,6 +531,11 @@ pub fn evaluate_hover(
         draw_top
     };
     let crosshair_y = clamp_f32(input.local_y, draw_top, draw_bottom);
+    let cursor = HoverCursor {
+        hovered_index,
+        snapped_x,
+        crosshair_y,
+    };
 
     match (input.store, input.mode, input.base.aux) {
         (
@@ -535,12 +548,12 @@ pub fn evaluate_hover(
             },
         ) => Some(super::open_interest::evaluate_hover(
             oi,
-            unit,
-            delta_max_abs,
-            range_change_pct,
-            hovered_index,
-            snapped_x,
-            crosshair_y,
+            super::open_interest::OpenInterestHoverCtx {
+                unit,
+                delta_max_abs,
+                range_change_pct,
+            },
+            cursor,
             &input,
         )),
         (
@@ -554,13 +567,13 @@ pub fn evaluate_hover(
             },
         ) => Some(super::long_short_ratio::evaluate_hover(
             ls,
-            mode,
-            visible_mean,
-            visible_high,
-            visible_low,
-            hovered_index,
-            snapped_x,
-            crosshair_y,
+            super::long_short_ratio::RatioHoverCtx {
+                mode,
+                visible_mean,
+                visible_high,
+                visible_low,
+            },
+            cursor,
             &input,
         )),
         (
@@ -568,12 +581,7 @@ pub fn evaluate_hover(
             MetricMode::TakerVolume(_),
             MetricAux::TakerVolume { mode, .. },
         ) => Some(super::taker_volume::evaluate_hover(
-            tv,
-            mode,
-            hovered_index,
-            snapped_x,
-            crosshair_y,
-            &input,
+            tv, mode, cursor, &input,
         )),
         _ => None,
     }
@@ -748,10 +756,10 @@ fn empty_base_scene(
     theme: &Theme,
 ) -> BuiltBaseScene {
     BuiltBaseScene {
-        content: ChartContent::new(),
+        content: CanvasContent::new(),
         left_axis: None,
         right_axis: YAxisGeometry {
-            scale: compute_nice_scale(0.0, 1.0, 5),
+            scale: compute_nice_scale(0.0, 1.0, 5, AxisScale::Linear),
             ticks: Vec::new(),
             accent_color: theme.palette.text_secondary,
         },

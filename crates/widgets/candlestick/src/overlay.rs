@@ -4,18 +4,16 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{LocalLayer, Window},
-    chart::ChartContent,
+    canvas::{CanvasCapability, CanvasContent},
     color::Color,
-    controls::button::{
-        Button, ButtonHandle, ButtonStyle, ButtonTintColors, button_tint_state_style,
-    },
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        format::{format_compact_volume, format_percent, format_price},
+    context::UiContext,
+    controls::{
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors, button_tint_state_style},
         icon::IconName,
     },
+    event::PointerButton,
+    format::{format_compact_volume, format_percent, format_price},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextStyle, TextWrap},
@@ -163,6 +161,7 @@ struct SplitterDomSlot {
 }
 
 pub struct PersistentChartOverlay {
+    canvas_cap: CanvasCapability,
     panes: [PaneDomSlot; MAX_PANES],
     splitters: [SplitterDomSlot; MAX_SPLITTERS],
     splitter_dragging: Option<usize>,
@@ -189,6 +188,7 @@ impl PersistentChartOverlay {
         lang: &LanguageState,
         splitter_events: Rc<RefCell<Vec<SplitterEvent>>>,
         pane_events: Rc<RefCell<Vec<PaneOverlayEvent>>>,
+        canvas_cap: CanvasCapability,
     ) -> Self {
         let p = ctx.theme.palette;
         let crosshair_col = p.text_muted.with_opacity(0.45);
@@ -266,17 +266,19 @@ impl PersistentChartOverlay {
                 None,
             );
 
-            let chart_node = ctx.mount_chart(
+            let chart_node = ctx.mount_canvas(
                 plot_box,
-                ChartContent::default(),
+                CanvasContent::default(),
                 LayoutStyle::default().fill(),
+                canvas_cap,
             );
             ctx.window.set_pointer_transparent(chart_node, true);
 
-            let live_chart_node = ctx.mount_chart(
+            let live_chart_node = ctx.mount_canvas(
                 plot_box,
-                ChartContent::default(),
+                CanvasContent::default(),
                 LayoutStyle::default().absolute().inset_all(px(0.0)),
+                canvas_cap,
             );
             ctx.window.set_pointer_transparent(live_chart_node, true);
 
@@ -431,7 +433,7 @@ impl PersistentChartOverlay {
             ctx.window.set_pointer_transparent(action_bar, true);
 
             let group_vis = VisualStyle::default()
-                .with_background(blend_over(p.glass_floating, p.canvas))
+                .with_background(blend_over(p.glass_floating, p.window_backdrop))
                 .with_radius(ctx.theme.radius.base)
                 .with_shadow(p.shadow_tooltip);
 
@@ -861,6 +863,7 @@ impl PersistentChartOverlay {
         ctx.window.set_pointer_transparent(hover_x_text, true);
 
         Self {
+            canvas_cap,
             panes,
             splitters,
             splitter_dragging: None,
@@ -1026,7 +1029,7 @@ impl PersistentChartOverlay {
             .with_background(p.control)
             .with_radius(ctx.theme.radius.base);
         let group_vis = VisualStyle::default()
-            .with_background(blend_over(p.glass_floating, p.canvas))
+            .with_background(blend_over(p.glass_floating, p.window_backdrop))
             .with_radius(ctx.theme.radius.base)
             .with_shadow(p.shadow_tooltip);
         let neutral_tint = ButtonTintColors::neutral(&ctx.theme);
@@ -1162,8 +1165,12 @@ impl PersistentChartOverlay {
         }
 
         for (slot, pane) in self.panes.iter_mut().enumerate() {
-            window.set_chart(pane.chart_node, ChartContent::default());
-            window.set_chart(pane.live_chart_node, ChartContent::default());
+            window.set_canvas(pane.chart_node, CanvasContent::default(), self.canvas_cap);
+            window.set_canvas(
+                pane.live_chart_node,
+                CanvasContent::default(),
+                self.canvas_cap,
+            );
             window.set_motion_scalar(pane.crosshair_v, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(pane.crosshair_h, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(pane.hover_y_pill, PropertyKind::Opacity, 0.0);
@@ -1346,8 +1353,16 @@ impl PersistentChartOverlay {
                 pane_dom.is_last = false;
                 pane_dom.height = f32::NAN;
                 pane_dom.pane_id = None;
-                window.set_chart(pane_dom.chart_node, ChartContent::default());
-                window.set_chart(pane_dom.live_chart_node, ChartContent::default());
+                window.set_canvas(
+                    pane_dom.chart_node,
+                    CanvasContent::default(),
+                    self.canvas_cap,
+                );
+                window.set_canvas(
+                    pane_dom.live_chart_node,
+                    CanvasContent::default(),
+                    self.canvas_cap,
+                );
                 window.set_motion_scalar(pane_dom.crosshair_v, PropertyKind::Opacity, 0.0);
                 window.set_motion_scalar(pane_dom.crosshair_h, PropertyKind::Opacity, 0.0);
                 window.set_motion_scalar(pane_dom.hover_y_pill, PropertyKind::Opacity, 0.0);
@@ -1430,13 +1445,13 @@ impl PersistentChartOverlay {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        live_content: ChartContent,
+        live_content: CanvasContent,
         last_price_marker: Option<&LastPriceMarker>,
         pane_h: f32,
         countdown: Option<&str>,
     ) {
         let pane_dom = &mut self.panes[0];
-        window.set_chart(pane_dom.live_chart_node, live_content);
+        window.set_canvas(pane_dom.live_chart_node, live_content, self.canvas_cap);
         let occ_span = sync_main_last_price_badge(
             window,
             theme,
@@ -1465,12 +1480,12 @@ impl PersistentChartOverlay {
         window: &mut Window,
         theme: &Theme,
         slot: usize,
-        live_content: ChartContent,
+        live_content: CanvasContent,
         sub_value_badges: &[PaneValueBadge],
         pane_h: f32,
     ) {
         let pane_dom = &mut self.panes[slot];
-        window.set_chart(pane_dom.live_chart_node, live_content);
+        window.set_canvas(pane_dom.live_chart_node, live_content, self.canvas_cap);
         let mut occupied_spans = [(0.0f32, 0.0f32); MAX_INDICATOR_LINES];
         let occupied_count = sync_sub_badges(
             window,
@@ -1499,10 +1514,11 @@ impl PersistentChartOverlay {
         countdown: Option<&str>,
     ) {
         let pane_dom = &mut self.panes[slot];
-        window.set_chart(pane_dom.chart_node, scene.content);
-        window.set_chart(
+        window.set_canvas(pane_dom.chart_node, scene.content, self.canvas_cap);
+        window.set_canvas(
             pane_dom.live_chart_node,
             scene.live_content.unwrap_or_default(),
+            self.canvas_cap,
         );
 
         let mut occupied_spans: [(f32, f32); MAX_INDICATOR_LINES] =

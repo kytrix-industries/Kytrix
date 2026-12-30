@@ -33,6 +33,7 @@ pub const MAX_VISIBLE_SERIES: usize = 6;
 pub const DEFAULT_TOP_SERIES: usize = 4;
 pub const MAX_BOOK_LEVELS_PER_SIDE: usize = 5_000;
 pub const DEFAULT_BOOK_WINDOW_ROWS: usize = 24;
+pub const MAX_BOOK_WINDOW_ROWS: usize = 256;
 pub const TRADE_TAPE_CAPACITY: usize = 500;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1889,11 +1890,16 @@ impl TradeTapeRing {
 pub struct TranslationCache {
     locale: Option<Locale>,
     entries: AHashMap<SmolStr, SmolStr>,
+    version: u64,
 }
 
 impl TranslationCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub const fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn get(&self, locale: Locale, key: &str) -> Option<&str> {
@@ -1911,11 +1917,13 @@ impl TranslationCache {
         for (k, v) in items {
             self.entries.insert(k, v);
         }
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
         self.locale = None;
         self.entries.clear();
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn len(&self) -> usize {

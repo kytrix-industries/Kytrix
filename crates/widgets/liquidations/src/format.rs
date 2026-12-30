@@ -6,9 +6,9 @@ use market_model::venue::{CapabilityId, VenueId, VenueRoute, venues_supporting_m
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui::kit::{
+use ui::{
+    controls::icon::IconName,
     format::{format_compact_volume, format_percent, format_price},
-    icon::IconName,
 };
 use widget::{
     services::LanguageState,

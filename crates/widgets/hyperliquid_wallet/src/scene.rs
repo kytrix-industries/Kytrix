@@ -1,11 +1,14 @@
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::{BarInstance, ChartContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
+    canvas::{BarInstance, CanvasContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
-    finance::{
-        plot_frame::{PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair},
-        treemap::{TreemapColor, TreemapItem},
+    controls::{
+        plot::{
+            scale::{AxisScale, PlotRect, compute_nice_scale},
+            series::{LayerPool, push_horizontal_grid, push_vertical_crosshair},
+        },
+        treemap::{TreemapColorValue, TreemapItem},
     },
     math::{LogicalPoint, clamp_f32, px},
     theme::TerminalPalette,
@@ -37,7 +40,7 @@ pub struct ChartAxisLabels {
 
 #[derive(Clone, Debug)]
 pub struct ChartBuildOutput {
-    pub content: ChartContent,
+    pub content: CanvasContent,
     pub plot: PlotRect,
     pub axes: ChartAxisLabels,
     pub y_min: f64,
@@ -49,7 +52,7 @@ pub struct ChartBuildOutput {
 impl Default for ChartBuildOutput {
     fn default() -> Self {
         Self {
-            content: ChartContent::new(),
+            content: CanvasContent::new(),
             plot: PlotRect::new(0.0, 0.0, 0.0, 0.0),
             axes: ChartAxisLabels::default(),
             y_min: 0.0,
@@ -87,6 +90,7 @@ pub struct SceneScratch {
     pub grid_ys: Vec<f32>,
     pub y_ticks: Vec<AxisTick>,
     pub x_ticks: Vec<AxisTick>,
+    pub layer_pool: LayerPool,
 }
 
 impl SceneScratch {
@@ -114,14 +118,14 @@ fn cold_zero() -> f64 {
 }
 
 fn push_zero_baseline(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     plot: PlotRect,
     y_min: f64,
     y_max: f64,
     color: Color,
 ) {
     if y_min < 0.0 && y_max > 0.0 {
-        let zy = plot.value_to_y(0.0, y_min, y_max);
+        let zy = plot.value_to_y_linear(0.0, y_min, y_max);
         content.push_polyline(PolylineLayer::new(
             vec![
                 LogicalPoint::new(px(plot.x), px(zy)),
@@ -239,11 +243,11 @@ pub fn build_equity_pnl_chart(
         raw_max = raw_max.max(0.0);
     }
 
-    let scale = compute_nice_scale(raw_min, raw_max, 5);
-    let mut content = ChartContent::new();
+    let scale = compute_nice_scale(raw_min, raw_max, 5, AxisScale::Linear);
+    let mut content = CanvasContent::new();
 
     for &tick in &scale.ticks {
-        let y = plot.value_to_y(tick, scale.min, scale.max);
+        let y = plot.value_to_y_linear(tick, scale.min, scale.max);
         scratch.grid_ys.push(y);
         scratch.y_ticks.push(AxisTick {
             coord: y,
@@ -253,6 +257,7 @@ pub fn build_equity_pnl_chart(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         palette.grid_line,
@@ -263,7 +268,7 @@ pub fn build_equity_pnl_chart(
     scratch.points_buf.reserve(points.len());
     for &(ts, val) in points {
         let x = timestamp_to_plot_x(plot, ts, ts_min, ts_max);
-        let y = plot.value_to_y(finite_or_zero(val), scale.min, scale.max);
+        let y = plot.value_to_y_linear(finite_or_zero(val), scale.min, scale.max);
         scratch.points_buf.push(LogicalPoint::new(px(x), px(y)));
     }
 
@@ -282,7 +287,7 @@ pub fn build_equity_pnl_chart(
     };
 
     let base_y = if is_pnl_mode && scale.min < 0.0 && scale.max > 0.0 {
-        plot.value_to_y(0.0, scale.min, scale.max)
+        plot.value_to_y_linear(0.0, scale.min, scale.max)
     } else {
         plot.y + plot.height
     };
@@ -356,11 +361,11 @@ pub fn build_drawdown_chart(
         }
     }
     let raw_min = if min_dd > -1.0 { -1.0 } else { min_dd };
-    let scale = compute_nice_scale(raw_min, 0.0, 3);
-    let mut content = ChartContent::new();
+    let scale = compute_nice_scale(raw_min, 0.0, 3, AxisScale::Linear);
+    let mut content = CanvasContent::new();
 
     for &tick in &scale.ticks {
-        let y = plot.value_to_y(tick, scale.min, scale.max);
+        let y = plot.value_to_y_linear(tick, scale.min, scale.max);
         scratch.grid_ys.push(y);
         scratch.y_ticks.push(AxisTick {
             coord: y,
@@ -372,10 +377,10 @@ pub fn build_drawdown_chart(
     scratch.points_buf.reserve(points.len());
     for pt in points {
         let x = timestamp_to_plot_x(plot, pt.timestamp_ms, ts_min, ts_max);
-        let y = plot.value_to_y(finite_or_zero(pt.drawdown_pct), scale.min, scale.max);
+        let y = plot.value_to_y_linear(finite_or_zero(pt.drawdown_pct), scale.min, scale.max);
         scratch.points_buf.push(LogicalPoint::new(px(x), px(y)));
     }
-    let zero_y = plot.value_to_y(0.0, scale.min, scale.max);
+    let zero_y = plot.value_to_y_linear(0.0, scale.min, scale.max);
     if scratch.points_buf.len() >= 2 {
         let mesh = build_area_mesh_from_scratch(
             &scratch.points_buf,
@@ -394,6 +399,7 @@ pub fn build_drawdown_chart(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         palette.grid_line,
@@ -428,7 +434,7 @@ pub fn build_exposure_chart_data(
             subtitle: format_signed_pct(tile.roe_pct),
             detail: format_compact_usd(tile.notional_usd, privacy),
             weight: tile.notional_usd.max(0.0),
-            color: TreemapColor::market_delta(tile.roe_pct, 25.0),
+            color: TreemapColorValue::diverging(tile.roe_pct, 25.0),
             highlighted: false,
             dimmed: false,
         })
@@ -474,11 +480,11 @@ pub fn build_daily_net_pnl_chart(
             raw_max = v;
         }
     }
-    let scale = compute_nice_scale(raw_min, raw_max, 5);
-    let mut content = ChartContent::new();
+    let scale = compute_nice_scale(raw_min, raw_max, 5, AxisScale::Linear);
+    let mut content = CanvasContent::new();
 
     for &tick in &scale.ticks {
-        let y = plot.value_to_y(tick, scale.min, scale.max);
+        let y = plot.value_to_y_linear(tick, scale.min, scale.max);
         scratch.grid_ys.push(y);
         scratch.y_ticks.push(AxisTick {
             coord: y,
@@ -488,12 +494,13 @@ pub fn build_daily_net_pnl_chart(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         palette.grid_line,
         true,
     );
-    let zero_y = plot.value_to_y(0.0, scale.min, scale.max);
+    let zero_y = plot.value_to_y_linear(0.0, scale.min, scale.max);
     push_zero_baseline(&mut content, plot, scale.min, scale.max, palette.divider);
 
     let count = buckets.len();
@@ -504,7 +511,7 @@ pub fn build_daily_net_pnl_chart(
     for (idx, bucket) in buckets.iter().enumerate() {
         let val = finite_or_zero(bucket.net_pnl);
         let xc = plot.index_to_x(idx, count);
-        let top_y = plot.value_to_y(val, scale.min, scale.max);
+        let top_y = plot.value_to_y_linear(val, scale.min, scale.max);
         let color = if val >= 0.0 {
             palette.market_up
         } else {
@@ -578,11 +585,11 @@ pub fn build_coin_net_pnl_chart(
             raw_max = v;
         }
     }
-    let scale = compute_nice_scale(raw_min, raw_max, 5);
-    let mut content = ChartContent::new();
+    let scale = compute_nice_scale(raw_min, raw_max, 5, AxisScale::Linear);
+    let mut content = CanvasContent::new();
 
     for &tick in &scale.ticks {
-        let y = plot.value_to_y(tick, scale.min, scale.max);
+        let y = plot.value_to_y_linear(tick, scale.min, scale.max);
         scratch.grid_ys.push(y);
         scratch.y_ticks.push(AxisTick {
             coord: y,
@@ -592,12 +599,13 @@ pub fn build_coin_net_pnl_chart(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         palette.grid_line,
         true,
     );
-    let zero_y = plot.value_to_y(0.0, scale.min, scale.max);
+    let zero_y = plot.value_to_y_linear(0.0, scale.min, scale.max);
     push_zero_baseline(&mut content, plot, scale.min, scale.max, palette.divider);
 
     let step_w = plot.width / (slice_len as f32);
@@ -608,7 +616,7 @@ pub fn build_coin_net_pnl_chart(
     for (idx, item) in slice.iter().enumerate() {
         let val = finite_or_zero(item.net_pnl);
         let xc = plot.index_to_x(idx, slice_len);
-        let top_y = plot.value_to_y(val, scale.min, scale.max);
+        let top_y = plot.value_to_y_linear(val, scale.min, scale.max);
         let color = if val >= 0.0 {
             palette.market_up
         } else {
@@ -666,14 +674,15 @@ pub fn build_hover_overlay(
     y: f32,
     accent: Color,
     crosshair_color: Color,
-) -> ChartContent {
-    let mut content = ChartContent::new();
+) -> CanvasContent {
+    let mut content = CanvasContent::new();
     if !(x.is_finite() && y.is_finite() && plot.width > 0.0 && plot.height > 0.0) {
         return content;
     }
     let cx = clamp_f32(x, plot.x, (plot.x + plot.width).max(plot.x));
     let cy = clamp_f32(y, plot.y, (plot.y + plot.height).max(plot.y));
-    push_vertical_crosshair(&mut content, plot, cx, crosshair_color);
+    let mut pool = LayerPool::new();
+    push_vertical_crosshair(&mut content, &mut pool, plot, cx, crosshair_color);
     content.push_discs(vec![
         DiscInstance::new(LogicalPoint::new(px(cx), px(cy)), 3.5, accent).with_glow(4.0, 0.35),
     ]);
@@ -697,7 +706,7 @@ pub fn snap_hover_timestamp(
     }
     if points.len() == 1 {
         let x = plot.x + plot.width * 0.5;
-        let y = plot.value_to_y(finite_or_zero(points[0].1), y_min, y_max);
+        let y = plot.value_to_y_linear(finite_or_zero(points[0].1), y_min, y_max);
         return Some((0, x, y));
     }
     let ts_min = points[0].0;
@@ -706,7 +715,7 @@ pub fn snap_hover_timestamp(
     if span <= 0 {
         let idx = plot.x_to_index(local_x, points.len())?;
         let x = plot.index_to_x(idx, points.len());
-        let y = plot.value_to_y(finite_or_zero(points[idx].1), y_min, y_max);
+        let y = plot.value_to_y_linear(finite_or_zero(points[idx].1), y_min, y_max);
         return Some((idx, x, y));
     }
     let norm = clamp_f32((local_x - plot.x) / plot.width, 0.0, 1.0);
@@ -726,7 +735,7 @@ pub fn snap_hover_timestamp(
         }
     };
     let x = timestamp_to_plot_x(plot, points[idx].0, ts_min, ts_max);
-    let y = plot.value_to_y(finite_or_zero(points[idx].1), y_min, y_max);
+    let y = plot.value_to_y_linear(finite_or_zero(points[idx].1), y_min, y_max);
     Some((idx, x, y))
 }
 

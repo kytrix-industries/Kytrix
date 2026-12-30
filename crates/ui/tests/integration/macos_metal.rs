@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use ui::{
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
     controls::feedback::BrandLoader,
-    event::CanvasBackdropMode,
+    event::WindowBackdropMode,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, surface::CanvasRoot},
     math::{LogicalSize, ScaleFactor, px},
     resources::{DecodedImage, ImageContent, ResourceId},
     style::{LayoutStyle, VisualStyle},
@@ -44,7 +44,7 @@ fn metal_hardware_vs_software_parity_psos_ring_and_resize_trim() {
         let anim = {
             let w = app.window_mut(wid).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let card = ctx.mount_box(
                 root,
                 LayoutStyle::default().size(px(120.0), px(80.0)),
@@ -140,10 +140,10 @@ fn metal_backdrop_tbdr_layer_scissors_and_dimension_thrash() {
             .expect("odd dim win");
         {
             let w = app.window_mut(wid).expect("w");
-            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+            w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
             let theme = Theme::dark();
             let mut ctx = UiContext::new(w, theme);
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             for i in 0..10 {
                 ctx.mount_box(
                     root,
@@ -190,10 +190,10 @@ fn metal_backdrop_tbdr_layer_scissors_and_dimension_thrash() {
         .expect("sw amb");
     for (app, wid) in [(&mut hw, hw_w), (&mut sw, sw_w)] {
         let w = app.window_mut(wid).expect("w");
-        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
         let theme = Theme::dark();
         let mut ctx = UiContext::new(w, theme);
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         ctx.mount_box(
             root,
             LayoutStyle::default().size(px(80.0), px(80.0)),

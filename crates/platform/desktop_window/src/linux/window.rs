@@ -27,9 +27,9 @@ use crate::{
     error::WindowError,
     scroll::normalize_wayland_axis,
     types::{
-        A11ySyncCallbacks, CanvasBackdropMode, ChromeLayout, CursorKind, Dispatcher,
-        EditorImeSnapshot, KeyCode, KeyState, Modifiers, PointF, PointerButton, ScrollPhase, SizeF,
-        WaylandSurfaceHandle, WindowConfig, WindowEvent, normalize_scale,
+        A11ySyncCallbacks, ChromeLayout, CursorKind, Dispatcher, EditorImeSnapshot, KeyCode,
+        KeyState, Modifiers, PointF, PointerButton, ScrollPhase, SizeF, WaylandSurfaceHandle,
+        WindowBackdropMode, WindowConfig, WindowEvent, normalize_scale,
     },
 };
 
@@ -245,11 +245,11 @@ impl WaylandState {
         }
     }
 
-    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+    pub fn window_backdrop_mode(&self) -> WindowBackdropMode {
         if self.frosted_backdrop && self.bg_effect_mgr.is_some() && self.blur_supported {
-            CanvasBackdropMode::RawBlur
+            WindowBackdropMode::RawBlur
         } else {
-            CanvasBackdropMode::Opaque
+            WindowBackdropMode::Opaque
         }
     }
 
@@ -269,7 +269,7 @@ impl WaylandState {
     }
 
     pub(crate) fn apply_blur_region(&self, qh: &QueueHandle<Self>) {
-        if !self.canvas_backdrop_mode().is_translucent() {
+        if !self.window_backdrop_mode().is_translucent() {
             return;
         }
         let (Some(comp), Some(surf), Some(bg_surf)) = (
@@ -307,9 +307,9 @@ impl WaylandState {
         blur_supported: bool,
         qh: &QueueHandle<Self>,
     ) {
-        let prev = self.canvas_backdrop_mode();
+        let prev = self.window_backdrop_mode();
         self.blur_supported = blur_supported;
-        let next = self.canvas_backdrop_mode();
+        let next = self.window_backdrop_mode();
         if prev == next {
             return;
         }
@@ -326,7 +326,7 @@ impl WaylandState {
         }
         if self.frosted_events_armed {
             self.pending_inputs
-                .push(WindowEvent::CanvasBackdropModeChanged(next));
+                .push(WindowEvent::WindowBackdropModeChanged(next));
         }
     }
 
@@ -918,7 +918,7 @@ impl WaylandHost {
             }
             surface.commit();
             let _ = queue.roundtrip(&mut state);
-            if state.canvas_backdrop_mode().is_translucent()
+            if state.window_backdrop_mode().is_translucent()
                 && state.bg_effect_surface.is_none()
                 && let Some(mgr) = state.bg_effect_mgr.as_ref()
             {
@@ -942,8 +942,8 @@ impl WaylandHost {
         &self.xdg_surface
     }
 
-    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        self.state.canvas_backdrop_mode()
+    pub fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        self.state.window_backdrop_mode()
     }
 
     pub fn surface_handle(&self) -> Result<WaylandSurfaceHandle, WindowError> {

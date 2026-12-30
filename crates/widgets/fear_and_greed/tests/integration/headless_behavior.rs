@@ -45,7 +45,7 @@ use rust_decimal::Decimal;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::sync::{Notify, watch};
-use ui::{chart::ChartLayer, color::Color, math::px, theme::Theme};
+use ui::{canvas::CanvasLayer, color::Color, math::px, theme::Theme};
 use widget::{
     contract::Widget,
     descriptor::{InstrumentRole, WidgetCategory},
@@ -788,11 +788,11 @@ fn responsive_tiers_ui_gates_and_warm_rehydration() {
 }
 
 fn count_hover_discs(h: &WidgetHarness, node: ui::tree::NodeId) -> usize {
-    h.window().chart_content(node).map_or(0, |c| {
+    h.window().canvas_content(node).map_or(0, |c| {
         c.layers
             .iter()
             .map(|l| match l {
-                ChartLayer::Discs(d) => d.len(),
+                CanvasLayer::Discs(d) => d.len(),
                 _ => 0,
             })
             .sum()
@@ -1611,13 +1611,13 @@ fn assert_gauge_five_layer_centering(h: &WidgetHarness) {
     let ov = widget_ref(h).overview_view().expect("ov");
     let card_r = h.rect_of(ov.gauge_card);
     let card_cx = card_r.origin.x.0 + card_r.size.width.0 * 0.5;
-    let readout_node = h.window().parent(ov.gauge.score_node()).expect("readout");
+    let readout_node = h.window().parent(ov.gauge.value_node()).expect("readout");
     let layers = [
         ("gauge.root", ov.gauge.root()),
         ("gauge.arc_node", ov.gauge.arc_node()),
         ("gauge.needle_node", ov.gauge.needle_node()),
         ("gauge.readout_node", readout_node),
-        ("gauge.score_node", ov.gauge.score_node()),
+        ("gauge.value_node", ov.gauge.value_node()),
         ("gauge.label_node", ov.gauge.label_node()),
     ];
     for (name, node) in layers {

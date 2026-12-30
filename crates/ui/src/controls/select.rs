@@ -12,23 +12,28 @@ use crate::{
     animation::PropertyKind,
     app::Window,
     color::Color,
-    controls::{input::SearchInput, navigation::ScrollArea},
+    context::UiContext,
+    controls::{
+        icon::{Icon, IconName},
+        input::SearchInput,
+        overlay::{OverlayDirection, OverlayTransition},
+        scroll_area::ScrollArea,
+        surface::EmptyState,
+    },
     event::KeyCode,
     interaction::{
         DispatchedEvent, EventPhase, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide,
         Propagation, RoutedEvent,
     },
-    kit::{
-        context::{UiContext, bg_vis, ls, row_bar},
-        icon::{Icon, IconName},
-        interactive::{OverlayDirection, OverlayTransition, is_activate, st_bg},
-        surface::EmptyState,
+    internal::{
+        interactive::{is_activate, st_bg},
+        layout_helpers::{bg_vis, ls, row_bar},
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
     resources::{ImageContent, ImageFit},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, IconSize, OverlaySurfaceRole, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, ControlSurfaceRole, IconSize, OverlaySurfaceRole, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -232,7 +237,7 @@ fn apply_trigger_style(
     } else if ghost {
         bg_vis(Color::TRANSPARENT, theme.radius.base)
     } else {
-        theme.surface_visual(SurfaceRole::Control)
+        theme.control_surface_visual(ControlSurfaceRole::Control)
     };
     if disabled {
         vis = vis.with_opacity(0.45);

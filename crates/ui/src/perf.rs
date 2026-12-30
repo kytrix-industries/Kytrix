@@ -411,3 +411,156 @@ pub fn bench_vulkan_warm_pipeline_cache_init_us(iters: usize) -> f64 {
 pub fn bench_vulkan_first_frame_with_readback_us(iters: usize) -> f64 {
     platform_desktop_render::linux::perf::bench_vulkan_first_frame_with_readback_us(iters)
 }
+
+pub fn bench_scrollbar_sync_noop_us(iters: usize) -> f64 {
+    use std::sync::Arc;
+
+    use crate::{
+        context::{UiContext, WindowBackdropRoot},
+        controls::scrollbar::OverlayScrollbar,
+        headless::{HeadlessApp, HeadlessBackend},
+        math::{LogicalSize, ScaleFactor, px},
+        style::{LayoutStyle, VisualStyle},
+        theme::Theme,
+    };
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let swin = headless
+        .create_window(
+            "perf-scrollbar-noop",
+            LogicalSize::new(px(400.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("sb noop win");
+    let theme = Theme::dark();
+    let manual_sb = {
+        let w = headless.window_mut(swin).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row());
+        let host = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .size(px(240.0), px(200.0))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        OverlayScrollbar::vertical().mount(&mut ctx, host, |_| {})
+    };
+    let _ = headless.step_window(swin, 16.0).expect("sb init");
+    {
+        let w = headless.window_mut(swin).expect("w");
+        manual_sb.sync(w, 200.0, 1000.0, 0.0);
+    }
+    let _ = headless.step_window(swin, 16.0).expect("sb prime");
+    PerfSuite::measure_batched_once_us(10, iters.max(1), cfg!(debug_assertions), &mut || {
+        let w = headless.window_mut(swin).expect("w");
+        manual_sb.sync(w, 200.0, 1000.0, 0.0);
+    })
+}
+
+pub fn bench_scrollbar_sync_scroll_us(iters: usize) -> f64 {
+    use std::sync::Arc;
+
+    use crate::{
+        context::{UiContext, WindowBackdropRoot},
+        controls::scrollbar::OverlayScrollbar,
+        headless::{HeadlessApp, HeadlessBackend},
+        math::{LogicalSize, ScaleFactor, px},
+        style::{LayoutStyle, VisualStyle},
+        theme::Theme,
+    };
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let swin = headless
+        .create_window(
+            "perf-scrollbar-scroll",
+            LogicalSize::new(px(400.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("sb scroll win");
+    let theme = Theme::dark();
+    let manual_sb = {
+        let w = headless.window_mut(swin).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row());
+        let host = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .size(px(240.0), px(200.0))
+                .relative()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        OverlayScrollbar::vertical().mount(&mut ctx, host, |_| {})
+    };
+    let _ = headless.step_window(swin, 16.0).expect("sb init");
+    {
+        let w = headless.window_mut(swin).expect("w");
+        manual_sb.sync(w, 200.0, 1000.0, 0.0);
+    }
+    let _ = headless.step_window(swin, 16.0).expect("sb prime");
+    let mut seq = 0u64;
+    PerfSuite::measure_batched_once_us(10, iters.max(1), cfg!(debug_assertions), &mut || {
+        seq += 1;
+        let off = ((seq * 13) % 800) as f32;
+        let w = headless.window_mut(swin).expect("w");
+        manual_sb.sync(w, 200.0, 1000.0, off);
+    })
+}
+
+pub fn bench_theme_backdrop_resolve_1000_us(iters: usize) -> f64 {
+    use crate::{
+        event::WindowBackdropMode,
+        theme::{ControlSurfaceRole, SurfaceRole, Theme},
+    };
+
+    let resolve_theme = Theme::dark();
+    let modes = [
+        WindowBackdropMode::Opaque,
+        WindowBackdropMode::RawBlur,
+        WindowBackdropMode::PreTintedMaterial,
+    ];
+    let public_roles = [
+        SurfaceRole::WindowBackdrop,
+        SurfaceRole::GlassPanel,
+        SurfaceRole::SectionCard,
+        SurfaceRole::ChromeWell,
+    ];
+    let ctrl_roles = [
+        ControlSurfaceRole::InputWell,
+        ControlSurfaceRole::Control,
+        ControlSurfaceRole::FlatRow,
+    ];
+    PerfSuite::measure_batched_once_us(5, iters.max(1), cfg!(debug_assertions), &mut || {
+        let mut acc = 0.0_f32;
+        let mut mode_idx = 0usize;
+        for _ in 0..142usize {
+            for &r in &public_roles {
+                let c = resolve_theme.resolved_window_backdrop_color(modes[mode_idx]);
+                mode_idx = if mode_idx == 2 { 0 } else { mode_idx + 1 };
+                let v = resolve_theme.surface_visual(r);
+                acc += c.alpha() + v.background.alpha() + v.border.width.0;
+            }
+            for &r in &ctrl_roles {
+                let c = resolve_theme.resolved_window_backdrop_color(modes[mode_idx]);
+                mode_idx = if mode_idx == 2 { 0 } else { mode_idx + 1 };
+                let v = resolve_theme.control_surface_visual(r);
+                acc += c.alpha() + v.background.alpha() + v.border.width.0;
+            }
+        }
+        for &r in &public_roles {
+            let c = resolve_theme.resolved_window_backdrop_color(modes[mode_idx]);
+            mode_idx = if mode_idx == 2 { 0 } else { mode_idx + 1 };
+            let v = resolve_theme.surface_visual(r);
+            acc += c.alpha() + v.background.alpha() + v.border.width.0;
+        }
+        for &r in &ctrl_roles[..2] {
+            let c = resolve_theme.resolved_window_backdrop_color(modes[mode_idx]);
+            mode_idx = if mode_idx == 2 { 0 } else { mode_idx + 1 };
+            let v = resolve_theme.control_surface_visual(r);
+            acc += c.alpha() + v.background.alpha() + v.border.width.0;
+        }
+        black_box(acc);
+    })
+}

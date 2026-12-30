@@ -14,12 +14,12 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use sha2::{Digest, Sha256};
 
-use crate::{capacity::device_init_err, error::RenderError, packet::GpuChartVertex};
+use crate::{capacity::device_init_err, error::RenderError, packet::GpuCanvasVertex};
 
 pub(crate) const P_QUAD: usize = 0;
 pub(crate) const P_TEX: usize = 1;
-pub(crate) const P_CHART: usize = 2;
-pub(crate) const P_CHART_GLOW: usize = 3;
+pub(crate) const P_CANVAS: usize = 2;
+pub(crate) const P_CANVAS_GLOW: usize = 3;
 pub(crate) const P_LAYER: usize = 4;
 pub(crate) const P_KAWASE_DOWN: usize = 5;
 pub(crate) const P_BD_COMP: usize = 6;
@@ -27,20 +27,20 @@ pub(crate) const P_BRAND_LOADER: usize = 7;
 
 pub(crate) const PSO_COUNT: usize = 8;
 pub(crate) const TIER_A_PSOS: [usize; 4] = [P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
-pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CHART, P_CHART_GLOW, P_LAYER, P_BRAND_LOADER];
+pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CANVAS, P_CANVAS_GLOW, P_LAYER, P_BRAND_LOADER];
 
 const PSO_CACHE_MAGIC: &[u8; 8] = b"KXVKPSO1";
-const PSO_CACHE_VERSION: u32 = 2;
+const PSO_CACHE_VERSION: u32 = 3;
 const PSO_CACHE_HEADER_LEN: usize = 8 + 32;
 
 const VS_QUAD: &[u8] = include_bytes!("shaders/vs_quad.spv");
 const FS_QUAD: &[u8] = include_bytes!("shaders/fs_quad.spv");
 const VS_TEX: &[u8] = include_bytes!("shaders/vs_tex.spv");
 const FS_TEX: &[u8] = include_bytes!("shaders/fs_tex.spv");
-const VS_CHART: &[u8] = include_bytes!("shaders/vs_chart.spv");
-const FS_CHART: &[u8] = include_bytes!("shaders/fs_chart.spv");
-const VS_CHART_GLOW: &[u8] = include_bytes!("shaders/vs_chart_glow.spv");
-const FS_CHART_GLOW: &[u8] = include_bytes!("shaders/fs_chart_glow.spv");
+const VS_CANVAS: &[u8] = include_bytes!("shaders/vs_canvas.spv");
+const FS_CANVAS: &[u8] = include_bytes!("shaders/fs_canvas.spv");
+const VS_CANVAS_GLOW: &[u8] = include_bytes!("shaders/vs_canvas_glow.spv");
+const FS_CANVAS_GLOW: &[u8] = include_bytes!("shaders/fs_canvas_glow.spv");
 const VS_FULLSCREEN: &[u8] = include_bytes!("shaders/vs_fullscreen.spv");
 const FS_LAYER: &[u8] = include_bytes!("shaders/fs_layer.spv");
 const FS_KAWASE_DOWN: &[u8] = include_bytes!("shaders/fs_kawase_down.spv");
@@ -80,15 +80,15 @@ const PSO_SPECS: [(LayoutKind, &[u8], &[u8], bool, BlendKind); PSO_COUNT] = [
     ),
     (
         LayoutKind::Data,
-        VS_CHART,
-        FS_CHART,
+        VS_CANVAS,
+        FS_CANVAS,
         true,
         BlendKind::PremulOver,
     ),
     (
         LayoutKind::Data,
-        VS_CHART_GLOW,
-        FS_CHART_GLOW,
+        VS_CANVAS_GLOW,
+        FS_CANVAS_GLOW,
         false,
         BlendKind::PremulOver,
     ),
@@ -127,10 +127,10 @@ const ALL_SPVS: [&[u8]; 15] = [
     FS_QUAD,
     VS_TEX,
     FS_TEX,
-    VS_CHART,
-    FS_CHART,
-    VS_CHART_GLOW,
-    FS_CHART_GLOW,
+    VS_CANVAS,
+    FS_CANVAS,
+    VS_CANVAS_GLOW,
+    FS_CANVAS_GLOW,
     VS_FULLSCREEN,
     FS_LAYER,
     FS_KAWASE_DOWN,
@@ -462,11 +462,12 @@ pub(crate) fn compile_graphics_pipeline(
             .module(fs_mod)
             .name(entry_name),
     ];
-    let chart_bindings = [vk::VertexInputBindingDescription::default()
+    const _: () = assert!(size_of::<GpuCanvasVertex>() == 36);
+    let canvas_bindings = [vk::VertexInputBindingDescription::default()
         .binding(0)
-        .stride(size_of::<GpuChartVertex>() as u32)
+        .stride(size_of::<GpuCanvasVertex>() as u32)
         .input_rate(vk::VertexInputRate::VERTEX)];
-    let chart_attrs = [
+    let canvas_attrs = [
         vk::VertexInputAttributeDescription::default()
             .location(0)
             .binding(0)
@@ -487,11 +488,16 @@ pub(crate) fn compile_graphics_pipeline(
             .binding(0)
             .format(vk::Format::R32_SFLOAT)
             .offset(28),
+        vk::VertexInputAttributeDescription::default()
+            .location(4)
+            .binding(0)
+            .format(vk::Format::R32_UINT)
+            .offset(32),
     ];
     let vertex_input = if has_vb {
         vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&chart_bindings)
-            .vertex_attribute_descriptions(&chart_attrs)
+            .vertex_binding_descriptions(&canvas_bindings)
+            .vertex_attribute_descriptions(&canvas_attrs)
     } else {
         vk::PipelineVertexInputStateCreateInfo::default()
     };

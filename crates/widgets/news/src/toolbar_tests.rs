@@ -1,6 +1,6 @@
 use data_core::translation::LocalTranslationStatus;
 use smol_str::SmolStr;
-use ui::kit::icon::IconName;
+use ui::controls::icon::IconName;
 
 use crate::{
     config::{CategoryMask, NewsAlertConfig, NewsViewMode},

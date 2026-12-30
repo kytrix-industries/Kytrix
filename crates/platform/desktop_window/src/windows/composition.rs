@@ -60,7 +60,7 @@ use windows::{
 };
 
 use super::window::to_wide;
-use crate::types::CanvasBackdropMode;
+use crate::types::WindowBackdropMode;
 
 pub const FROSTED_BLUR_STD_DEV: f32 = 20.0;
 pub const FROSTED_SATURATION_SDR: f32 = 2.00;
@@ -89,11 +89,11 @@ pub const fn resolve_win32_backdrop_mode(
     requested: bool,
     composition_active: bool,
     transparency_enabled: bool,
-) -> CanvasBackdropMode {
+) -> WindowBackdropMode {
     if requested && composition_active && transparency_enabled {
-        CanvasBackdropMode::PreTintedMaterial
+        WindowBackdropMode::PreTintedMaterial
     } else {
-        CanvasBackdropMode::Opaque
+        WindowBackdropMode::Opaque
     }
 }
 

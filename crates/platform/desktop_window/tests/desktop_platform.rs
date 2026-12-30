@@ -108,8 +108,8 @@ fn main() {
     use platform_desktop_window::{
         macos::{event_loop::MacOsEventLoop, stealth::MacOsStealthGuard, window::MacOsHost},
         types::{
-            A11ySyncCallbacks, CanvasBackdropMode, ChromeLayout, CursorBitmap, CursorKind,
-            CursorRasterizer, Dispatcher, EditorImeSnapshot, PointF, RectF, SizeF, WindowConfig,
+            A11ySyncCallbacks, ChromeLayout, CursorBitmap, CursorKind, CursorRasterizer,
+            Dispatcher, EditorImeSnapshot, PointF, RectF, SizeF, WindowBackdropMode, WindowConfig,
         },
     };
 
@@ -688,12 +688,12 @@ fn main() {
     let expected_avail =
         !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
     let expected_mode = if expected_avail {
-        CanvasBackdropMode::PreTintedMaterial
+        WindowBackdropMode::PreTintedMaterial
     } else {
-        CanvasBackdropMode::Opaque
+        WindowBackdropMode::Opaque
     };
     assert_eq!(frosted_handle.initial_backdrop_mode, expected_mode);
-    assert_eq!(frosted_host.canvas_backdrop_mode(), expected_mode);
+    assert_eq!(frosted_host.window_backdrop_mode(), expected_mode);
     let frosted_win = frosted_host.window();
     let frosted_ns_win = frosted_win.ns_window();
     let content_view = frosted_ns_win.contentView().expect("container contentView");
@@ -749,7 +749,7 @@ fn main() {
             None,
         );
     }
-    assert_eq!(frosted_host.canvas_backdrop_mode(), expected_mode);
+    assert_eq!(frosted_host.window_backdrop_mode(), expected_mode);
     drop(frosted_host);
     unsafe {
         ws_center.postNotificationName_object(

@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
     app::LocalLayer,
+    context::{UiContext, WindowBackdropRoot},
+    controls::icon::IconName,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle},
@@ -375,7 +376,7 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let doc = WorkspacesDocument::single_default("Desk 1");
@@ -496,7 +497,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let p1 = PaneSpec::empty();
@@ -646,7 +647,7 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let doc = WorkspacesDocument::single_default("Tabs");
     let mut manager = {
@@ -795,7 +796,7 @@ fn cross_pane_merge_supports_exact_insert_center_append_single_tab_to_empty_and_
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let p_a = PaneId::new_static("p-a");
     let p_b = PaneId::new_static("p-b");
@@ -1128,7 +1129,7 @@ fn sash_visual_states_and_drag_cursor_stay_locked_for_both_orientations() {
     let theme = host.current_theme(headless.reactive());
     let canvas = {
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), Arc::clone(&theme));
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let ws_id = WorkspaceId::new_static("ws-sash");
@@ -1383,7 +1384,7 @@ impl SashTestFixture {
         let canvas = {
             let th = host.current_theme(headless.reactive());
             let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-            CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+            WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
         };
         let ws_id = WorkspaceId::new_static("ws-sash-e2e");
         let doc = WorkspacesDocument {
@@ -2612,7 +2613,7 @@ fn maximized_workspace_and_open_gallery_pause_parked_poll_async_and_resume_on_re
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let pane_a = PaneId::new_static("vis-a");
     let pane_b = PaneId::new_static("vis-b");

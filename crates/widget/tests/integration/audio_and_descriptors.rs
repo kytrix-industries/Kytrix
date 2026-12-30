@@ -8,8 +8,8 @@ use audio::{
 use i18n::{locale::Locale, translate::Translate};
 use platform_audio::api::{MemoryAudioBackend, NullAudioBackend};
 use ui::{
+    controls::icon::IconName,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::icon::IconName,
     runtime::types::Dispatcher,
     theme::{ThemeConfig, ThemeSignal},
 };

@@ -18,13 +18,14 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     color::Color,
+    context::UiContext,
+    controls::{icon::IconName, scroll_area::ScrollbarMetrics},
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{
         DomDumpNode, HeadlessBackend, RenderedTextSample, effective_opacity,
         node_effective_screen_rect, node_text_style,
     },
-    kit::{context::UiContext, icon::IconName},
-    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, clamp_f32, px},
     theme::{MarketColorScheme, Theme},
     tree::NodeId,
 };
@@ -34,7 +35,7 @@ use widget::{
     headless::{
         assertions::{
             BarAnchor, ColAlign, assert_column_headers_aligned, assert_column_right_ink_aligned,
-            assert_contains_text, assert_edge_anchored_bar, assert_no_zero_size_charts,
+            assert_contains_text, assert_edge_anchored_bar, assert_no_zero_size_canvases,
             assert_not_blank, assert_not_contains_text, find_node_by_a11y,
         },
         harness::WidgetHarness,
@@ -260,29 +261,39 @@ fn scanner_default_7_sorts_filters_and_scroll() {
     );
     h.assert_rendered_text_integrity();
 
-    let thumb_node = pm_widget(&h, &h.primary_pane)
-        .scanner_view()
-        .expect("scanner view")
-        .scrollbar()
-        .hit_target();
-    let thumb_r = node_effective_screen_rect(h.window(), thumb_node).expect("scrollbar hit rect");
-    assert!(
-        thumb_r.size.width.0 > 1.0 && thumb_r.size.height.0 > 1.0,
-        "scrollbar hit_target rect must be non-empty, got {thumb_r:?}"
-    );
-    h.drag(
-        (
-            thumb_r.origin.x.0 + thumb_r.size.width.0 * 0.5,
-            thumb_r.origin.y.0 + thumb_r.size.height.0 * 0.5,
-        ),
-        (
-            thumb_r.origin.x.0 + thumb_r.size.width.0 * 0.5,
-            thumb_r.origin.y.0 + thumb_r.size.height.0 * 0.5 + 80.0,
-        ),
-        6,
-    );
+    let (sb_x, sb_y, scroll_before_drag) = {
+        let sv = pm_widget(&h, &h.primary_pane)
+            .scanner_view()
+            .expect("scanner view");
+        assert!(sv.is_scrollbar_visible());
+        let vp_r = h.rect_of(sv.list_slot());
+        let vp_h = vp_r.size.height.0;
+        let total_h = sv.total_height();
+        let scroll_y = sv.scroll_y();
+        let track = (vp_h - ScrollbarMetrics::EDGE_INSET_PX * 2.0).max(1.0);
+        let min_len = 20.0f32.min(track);
+        let rest_len = clamp_f32((vp_h / total_h.max(vp_h)) * track, min_len, track);
+        let max_off = (total_h - vp_h).max(1.0);
+        let frac = clamp_f32(scroll_y / max_off, 0.0, 1.0);
+        let thumb_cy = vp_r.origin.y.0
+            + ScrollbarMetrics::EDGE_INSET_PX
+            + frac * (track - rest_len).max(0.0)
+            + rest_len * 0.5;
+        let thumb_cx =
+            vp_r.origin.x.0 + vp_r.size.width.0 - ScrollbarMetrics::HIT_TARGET_THICKNESS_PX * 0.5;
+        (thumb_cx, thumb_cy, scroll_y)
+    };
+    h.drag((sb_x, sb_y), (sb_x, sb_y + 80.0), 6);
     h.hover(4.0, 4.0);
     h.pump_until_idle(60);
+    assert!(
+        pm_widget(&h, &h.primary_pane)
+            .scanner_view()
+            .expect("scanner view")
+            .scroll_y()
+            > scroll_before_drag,
+        "dragging scanner scrollbar thumb must advance scroll_y"
+    );
     h.assert_rendered_text_integrity();
 
     let search_box = find_node_by_a11y(h.window(), accesskit::Role::TextInput, "")
@@ -882,7 +893,7 @@ fn responsive_breakpoints_320_640_1200_and_175x_dpr() {
                 let img = h.readback();
                 assert_not_blank(&img);
                 h.assert_rendered_text_integrity();
-                assert_no_zero_size_charts(h.window());
+                assert_no_zero_size_canvases(h.window());
 
                 if w <= 325.0 && ht <= 265.0 {
                     let host = pm_widget(&h, &h.primary_pane)
@@ -1562,7 +1573,7 @@ fn chart_range_isolation_scales_units_ohlcv_ruler_dimming_and_distribution() {
     assert_contains_text(hd.window(), "P25");
     assert_contains_text(hd.window(), "P75");
     hd.assert_rendered_text_integrity();
-    assert_no_zero_size_charts(hd.window());
+    assert_no_zero_size_canvases(hd.window());
 }
 
 #[test]
@@ -1755,7 +1766,7 @@ fn vertical_book_depth_trades_rules_and_collapsed_keepalive() {
     h.pump_until_idle(20);
     assert_contains_text(h.window(), "Bid -2pp");
     assert_contains_text(h.window(), "Ask +2pp");
-    assert_no_zero_size_charts(h.window());
+    assert_no_zero_size_canvases(h.window());
     let depth_r = h.rect_of(
         pm_widget(&h, &h.primary_pane)
             .subpanel()
@@ -9097,7 +9108,7 @@ fn r3_d6_charts_range_guard_frame1_zero_size_distribution_and_dual_leg_gating() 
     });
     h_dist.pump_until_idle(25);
     assert_not_blank(&h_dist.readback());
-    assert_no_zero_size_charts(h_dist.window());
+    assert_no_zero_size_canvases(h_dist.window());
 
     let tx_dist_refetch = hub_dist.gate_event_detail_response();
     {
@@ -9155,7 +9166,7 @@ fn r3_d6_charts_range_guard_frame1_zero_size_distribution_and_dual_leg_gating() 
         all_visible_brand_loaders(harness.window()).is_empty()
     });
     h_dist.pump_until_idle(20);
-    assert_no_zero_size_charts(h_dist.window());
+    assert_no_zero_size_canvases(h_dist.window());
 }
 
 #[test]

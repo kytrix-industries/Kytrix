@@ -2,9 +2,9 @@ use i18n::locale::Locale;
 use market_model::venue::CapabilityId;
 use smol_str::SmolStr;
 use ui::{
+    controls::icon::IconName,
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
-    kit::icon::IconName,
     math::{LogicalSize, px},
     style::LayoutStyle,
     theme::TextRole,

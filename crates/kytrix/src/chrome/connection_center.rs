@@ -18,18 +18,16 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonStyle, ButtonTone},
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
-        navigation::{ScrollArea, ScrollAreaHandle},
-        overlay::{Popover, PopoverHandle},
-    },
-    interaction::{PopupAlign, PopupPlacement, PopupSide},
-    kit::{
-        context::UiContext,
         icon::{Icon, IconName},
+        overlay::{Popover, PopoverHandle},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
         surface::Separator,
     },
+    interaction::{PopupAlign, PopupPlacement, PopupSide},
     math::{LogicalEdges, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},

@@ -9,6 +9,7 @@ use market_model::{instrument::ListingKey, venue::VenueId};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
@@ -16,26 +17,23 @@ use ui::{
         },
         feedback::{Badge, BadgeHandle, BadgeTone, RatioBar, RatioBarHandle},
         forms::SettingRow,
+        icon::{Icon, IconName},
         input::{SearchInput, SearchInputHandle},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{Popover, PopoverHandle},
         pane::{PaneFooter, PaneToolbar},
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
+        surface::{EmptyState, Separator},
         tabs::{TabBar, TabBarHandle, TabItem},
         toggle::{Switch, SwitchHandle},
-    },
-    finance::treemap::{
-        TreemapCallbacks, TreemapClickCallback, TreemapColorScale, TreemapContextMenuCallback,
-        TreemapFitMode, TreemapGroup, TreemapGroupClickCallback, TreemapHoverCallback, TreemapItem,
-        TreemapPool, treemap_legend_stops,
+        treemap::{
+            TreemapCallbacks, TreemapClickCallback, TreemapContextMenuCallback, TreemapFitMode,
+            TreemapGroup, TreemapGroupClickCallback, TreemapHoverCallback, TreemapItem,
+            TreemapPool, treemap_legend_stops,
+        },
     },
     interaction::{
         EventPhase, PopupAlign, PopupDismissHandler, PopupSide, Propagation, RoutedEvent,
-    },
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{EmptyState, Separator},
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     runtime::types::Dispatcher,
@@ -53,8 +51,8 @@ use crate::{
     },
     detail_card::HeatmapDetailCard,
     model::{
-        HeatmapSceneData, HeatmapTile, TilePayload, matches_search_query, venue_brand_icon,
-        venue_display_name,
+        HeatmapColorScale, HeatmapSceneData, HeatmapTile, TilePayload, matches_search_query,
+        venue_brand_icon, venue_display_name,
     },
     us_universe::{UsGroupId, UsUniverseKind},
 };
@@ -201,7 +199,7 @@ pub struct BodyHandles {
     pub last_down_txt: SmolStr,
     pub last_legend_min: SmolStr,
     pub last_legend_max: SmolStr,
-    pub last_legend_scale: Option<TreemapColorScale>,
+    pub last_legend_scale: Option<HeatmapColorScale>,
     pub last_legend_visible: bool,
     pub last_session_visible: bool,
     pub last_session_kind: Option<MarketSessionKind>,
@@ -1024,7 +1022,10 @@ pub fn mount_body(
             .flex_shrink(0.0),
         VisualStyle::default(),
     );
-    let ratio_bar = RatioBar::new(0.5).height(px(4.0)).mount(ctx, ratio_wrap);
+    let ratio_bar = RatioBar::new(0.5)
+        .height(px(4.0))
+        .colors(p.market_up, p.market_down)
+        .mount(ctx, ratio_wrap);
 
     let legend_wrap = ctx.mount_box(
         footer_right,
@@ -1046,14 +1047,19 @@ pub fn mount_body(
             .overflow_hidden(),
         VisualStyle::default().with_radius(ctx.theme.radius.base),
     );
-    let initial_stops = treemap_legend_stops(&ctx.theme, TreemapColorScale::MarketDelta);
+    let initial_resolver = HeatmapColorScale::MarketDelta.color_resolver(&ctx.theme);
+    treemap_pool.set_resolver(Some(initial_resolver));
+    let initial_stops = treemap_legend_stops(
+        &initial_resolver,
+        HeatmapColorScale::MarketDelta.scale_kind(),
+    );
     let legend_swatches = std::array::from_fn(|i| {
         let swatch = ctx.mount_box(
             legend_bar,
             LayoutStyle::default()
                 .size(px(LEGEND_SWATCH_W_PX), px(LEGEND_SWATCH_H_PX))
                 .flex_shrink(0.0),
-            VisualStyle::default().with_background(initial_stops[i]),
+            VisualStyle::default().with_background(initial_stops[i].1),
         );
         ctx.window.set_pointer_transparent(swatch, true);
         ctx.set_a11y_hidden(swatch, true);
@@ -1136,7 +1142,7 @@ pub fn mount_body(
         last_down_txt: SmolStr::new_static("0"),
         last_legend_min: SmolStr::new_static("-10%"),
         last_legend_max: SmolStr::new_static("+10%"),
-        last_legend_scale: Some(TreemapColorScale::MarketDelta),
+        last_legend_scale: Some(HeatmapColorScale::MarketDelta),
         last_legend_visible: true,
         last_session_visible: false,
         last_session_kind: None,
@@ -1813,16 +1819,9 @@ pub fn refresh_body_theme_or_locale(
         theme,
     );
 
-    let ratio_children = ctx.window.children(handles.ratio_bar.root());
-    if let (Some(&up_bar), Some(&down_bar)) = (ratio_children.first(), ratio_children.get(1)) {
-        let _ = ctx
-            .window
-            .set_visual_style(up_bar, VisualStyle::default().with_background(p.market_up));
-        let _ = ctx.window.set_visual_style(
-            down_bar,
-            VisualStyle::default().with_background(p.market_down),
-        );
-    }
+    handles
+        .ratio_bar
+        .set_colors(ctx.window, p.market_up, p.market_down);
 
     Icon::new(IconName::ArrowUp)
         .icon_size(IconSize::Xs)
@@ -1876,6 +1875,9 @@ pub fn refresh_body_theme_or_locale(
     handles.last_session_kind = None;
     handles.last_active_sector = None;
     handles.cached_scene_version = 0;
+    handles
+        .treemap_pool
+        .set_resolver(Some(state.scene.color_scale.color_resolver(theme)));
 
     let title = match handles.empty_kind {
         EmptyStateKind::SelectMarkets | EmptyStateKind::Hidden => state
@@ -2142,6 +2144,9 @@ pub fn sync_body(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &Bod
 
     sync_footer(ctx, handles, state);
 
+    let resolver = state.scene.color_scale.color_resolver(&ctx.theme);
+    handles.treemap_pool.set_resolver(Some(resolver));
+
     if show_treemap {
         let Some(stage_size) = state
             .stage_size
@@ -2246,11 +2251,12 @@ fn sync_footer(ctx: &mut UiContext<'_>, handles: &mut BodyHandles, state: &BodyS
 
     if handles.last_legend_scale != Some(state.scene.color_scale) {
         handles.last_legend_scale = Some(state.scene.color_scale);
-        let stops = treemap_legend_stops(&ctx.theme, state.scene.color_scale);
+        let resolver = state.scene.color_scale.color_resolver(&ctx.theme);
+        let stops = treemap_legend_stops(&resolver, state.scene.color_scale.scale_kind());
         for (idx, &node) in handles.legend_swatches.iter().enumerate() {
             let _ = ctx
                 .window
-                .set_visual_style(node, VisualStyle::default().with_background(stops[idx]));
+                .set_visual_style(node, VisualStyle::default().with_background(stops[idx].1));
         }
     }
     if handles.last_legend_min != state.scene.legend_min_label {

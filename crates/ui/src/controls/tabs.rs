@@ -9,11 +9,12 @@ use crate::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
     color::Color,
-    kit::{
-        context::{UiContext, bg_vis, ls, row_c},
+    context::UiContext,
+    internal::{
         interactive::{
             attach_button_motion, build_button_state_style, is_activate, wire_roving_keys,
         },
+        layout_helpers::{bg_vis, ls, row_c},
     },
     math::{LogicalEdges, px},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},

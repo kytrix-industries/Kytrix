@@ -7,12 +7,11 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::LocalLayer,
     color::Color,
-    controls::feedback::ToastTone,
+    controls::{feedback::ToastTone, icon::IconName},
     event::{InputKind, KeyCode, Modifiers},
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::Cursor,
-    theme::{Theme, blend_over},
+    theme::Theme,
 };
 use widget::{
     contract::Widget,
@@ -2012,7 +2011,7 @@ fn sticky_day_header_matches_economic_calendar_visual_and_push() {
     assert!((sticky_rect.size.height.value() - DAY_HEADER_HEIGHT_PX).abs() < 0.5);
 
     let dark = Theme::dark();
-    let expected_bg = blend_over(dark.palette.glass_panel, dark.palette.canvas);
+    let expected_bg = dark.palette.glass_panel;
     let sticky_vis = h.window().visual_style(sticky_node).expect("sticky vis");
     assert_eq!(sticky_vis.background, expected_bg);
     assert!((sticky_vis.opacity - 1.0).abs() < 0.01);
@@ -2922,8 +2921,9 @@ fn gate2_probe_degenerate_inputs_long_unspaced_tokens_and_unmount_leaks() {
             .build(),
         );
     }
+    wait_for_items(&mut h, 33);
     h.resize(900.0, 620.0);
-    h.pump_until_idle(60);
+    h.pump_until_idle(140);
     assert_eq!(widget_ref(&h).presentation(), InspectorPresentation::Docked);
     assert_no_painted_text_overflow_or_overlap(&h);
 

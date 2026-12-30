@@ -3,22 +3,21 @@ use std::sync::Arc;
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         button::{SegmentedControl, SegmentedOption},
+        card::SectionCard,
         feedback::{BrandLoader, Spinner},
-        forms::{FormField, SectionCard, SettingRow},
+        forms::{FormField, SettingRow},
+        icon::{Icon, IconName},
         input::SearchInput,
         pane::{PaneFooter, PaneHeader, PaneToolbar},
+        surface::{EmptyState, GlassPanel, Separator},
         toggle::Switch,
     },
     error::NodeError,
-    event::CanvasBackdropMode,
+    event::WindowBackdropMode,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{CanvasRoot, ContentBox, EmptyState, GlassPanel, Separator},
-    },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     resources::{DecodedImage, ResourceManager},
     style::{Clip, LayoutStyle, ShadowStyle, VisualStyle},
@@ -62,7 +61,7 @@ fn multi_dpi_row_parity_hairline_and_backdrop_glass() {
         let items = {
             let w = app.window_mut(wid).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let row = ctx.mount_box(
                 root,
                 LayoutStyle::default()
@@ -109,11 +108,11 @@ fn multi_dpi_row_parity_hairline_and_backdrop_glass() {
         .expect("bd win");
     let glass = {
         let w = bd_app.window_mut(wid).expect("w");
-        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
         let theme = Theme::dark();
         let mut ctx = UiContext::new(w, theme);
         assert_eq!(ctx.window.clear_color(), Color::TRANSPARENT);
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         for y in 0..18 {
             ctx.mount_box(
                 root,
@@ -150,23 +149,23 @@ fn multi_dpi_row_parity_hairline_and_backdrop_glass() {
     bd_app
         .window_mut(wid)
         .expect("w")
-        .set_canvas_backdrop_mode(CanvasBackdropMode::RawBlur);
+        .set_window_backdrop_mode(WindowBackdropMode::RawBlur);
     let out_raw = bd_app.step_window(wid, 16.0).expect("bd raw blur");
     assert!(!out_raw.did_layout);
     assert_eq!(
         bd_app.window(wid).expect("w").clear_color(),
-        Theme::dark().palette.canvas_raw_blur
+        Theme::dark().palette.window_backdrop_raw_blur
     );
 
     bd_app
         .window_mut(wid)
         .expect("w")
-        .set_canvas_backdrop_mode(CanvasBackdropMode::Opaque);
+        .set_window_backdrop_mode(WindowBackdropMode::Opaque);
     let out = bd_app.step_window(wid, 16.0).expect("bd update");
     assert!(!out.did_layout);
     assert_eq!(
         bd_app.window(wid).expect("w").clear_color(),
-        Theme::dark().palette.canvas
+        Theme::dark().palette.window_backdrop
     );
     let _ = bd_app
         .window_mut(wid)
@@ -196,7 +195,7 @@ fn retained_isolation_damage_paint_only_and_clip_safety() {
     let (label, sw, seg, loader, deep_leaf, singular) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -301,14 +300,13 @@ fn resource_manager_icons_lru_budget_and_kit_surfaces() {
     {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         PaneHeader::new().title("Market").mount(&mut ctx, root);
         PaneToolbar::new().mount(&mut ctx, root);
         let glass = GlassPanel::new().mount(&mut ctx, root);
-        let box_c = ContentBox::new().mount(&mut ctx, glass);
         let card_body = SectionCard::new()
             .title("Preferences")
-            .mount(&mut ctx, box_c);
+            .mount(&mut ctx, glass);
         let (_srow, slot) = SettingRow::new("Theme")
             .description("Dark Titanium")
             .mount(&mut ctx, card_body);

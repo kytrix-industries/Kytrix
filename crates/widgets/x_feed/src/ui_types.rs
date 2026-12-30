@@ -329,7 +329,6 @@ pub enum XFeedUiAction {
     OpenPostOnX(u64),
     JumpToNew,
     ScrollTo(f32),
-    ScrollDelta(f32),
     KeyArrowUp,
     KeyArrowDown,
     KeyEnter,

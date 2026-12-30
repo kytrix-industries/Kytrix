@@ -45,15 +45,15 @@ use windows::{
             },
             Dxgi::Common::{
                 DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-                DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-                DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+                DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT,
+                DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
             },
         },
     },
     core::{Interface, PCWSTR, s},
 };
 
-use crate::{error::RenderError, packet::GpuChartVertex};
+use crate::{error::RenderError, packet::GpuCanvasVertex};
 
 pub(crate) fn pipeline_err(e: windows::core::Error) -> RenderError {
     RenderError::DeviceInit(e.to_string().into())
@@ -61,8 +61,8 @@ pub(crate) fn pipeline_err(e: windows::core::Error) -> RenderError {
 
 pub(crate) const P_QUAD: usize = 0;
 pub(crate) const P_TEX: usize = 1;
-pub(crate) const P_CHART: usize = 2;
-pub(crate) const P_CHART_GLOW: usize = 3;
+pub(crate) const P_CANVAS: usize = 2;
+pub(crate) const P_CANVAS_GLOW: usize = 3;
 pub(crate) const P_LAYER: usize = 4;
 pub(crate) const P_KAWASE_DOWN: usize = 5;
 pub(crate) const P_BD_COMP: usize = 6;
@@ -77,19 +77,19 @@ pub(crate) const TIER_A_PSOS: [usize; 5] = [
     P_BD_COMP,
     P_SRGB_PREMUL_RESOLVE,
 ];
-pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CHART, P_CHART_GLOW, P_LAYER, P_BRAND_LOADER];
+pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CANVAS, P_CANVAS_GLOW, P_LAYER, P_BRAND_LOADER];
 
 pub(crate) const ROOT_CONSTANT_DWORDS: u32 = 12;
 
 const PSO_CACHE_MAGIC: &[u8; 8] = b"KXPSOLIB";
-const PSO_CACHE_VERSION: u32 = 3;
+const PSO_CACHE_VERSION: u32 = 4;
 const PSO_CACHE_HEADER_LEN: usize = 8 + 32;
 
 const PSO_NAMES: [&str; PSO_COUNT] = [
     "quad",
     "tex",
-    "chart",
-    "chart_glow",
+    "canvas",
+    "canvas_glow",
     "layer",
     "kawase_down",
     "bd_comp",
@@ -101,10 +101,10 @@ const VS_QUAD: &[u8] = include_bytes!("shaders/vs_quad.dxil");
 const FS_QUAD: &[u8] = include_bytes!("shaders/fs_quad.dxil");
 const VS_TEX: &[u8] = include_bytes!("shaders/vs_tex.dxil");
 const FS_TEX: &[u8] = include_bytes!("shaders/fs_tex.dxil");
-const VS_CHART: &[u8] = include_bytes!("shaders/vs_chart.dxil");
-const FS_CHART: &[u8] = include_bytes!("shaders/fs_chart.dxil");
-const VS_CHART_GLOW: &[u8] = include_bytes!("shaders/vs_chart_glow.dxil");
-const FS_CHART_GLOW: &[u8] = include_bytes!("shaders/fs_chart_glow.dxil");
+const VS_CANVAS: &[u8] = include_bytes!("shaders/vs_canvas.dxil");
+const FS_CANVAS: &[u8] = include_bytes!("shaders/fs_canvas.dxil");
+const VS_CANVAS_GLOW: &[u8] = include_bytes!("shaders/vs_canvas_glow.dxil");
+const FS_CANVAS_GLOW: &[u8] = include_bytes!("shaders/fs_canvas_glow.dxil");
 const VS_FULLSCREEN: &[u8] = include_bytes!("shaders/vs_fullscreen.dxil");
 const FS_LAYER: &[u8] = include_bytes!("shaders/fs_layer.dxil");
 const FS_KAWASE_DOWN: &[u8] = include_bytes!("shaders/fs_kawase_down.dxil");
@@ -137,15 +137,15 @@ const PSO_SPECS: [(&[u8], &[u8], bool, BlendKind, DXGI_FORMAT); PSO_COUNT] = [
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     ),
     (
-        VS_CHART,
-        FS_CHART,
+        VS_CANVAS,
+        FS_CANVAS,
         true,
         BlendKind::PremulOver,
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     ),
     (
-        VS_CHART_GLOW,
-        FS_CHART_GLOW,
+        VS_CANVAS_GLOW,
+        FS_CANVAS_GLOW,
         false,
         BlendKind::PremulOver,
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
@@ -407,8 +407,8 @@ fn rt_blend(blend: BlendKind) -> D3D12_RENDER_TARGET_BLEND_DESC {
     }
 }
 
-fn chart_input_elements() -> [D3D12_INPUT_ELEMENT_DESC; 4] {
-    const _: () = assert!(size_of::<GpuChartVertex>() == 32);
+fn canvas_input_elements() -> [D3D12_INPUT_ELEMENT_DESC; 5] {
+    const _: () = assert!(size_of::<GpuCanvasVertex>() == 36);
     [
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: s!("POSITION"),
@@ -446,6 +446,15 @@ fn chart_input_elements() -> [D3D12_INPUT_ELEMENT_DESC; 4] {
             InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
             InstanceDataStepRate: 0,
         },
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: s!("TEXCOORD"),
+            SemanticIndex: 2,
+            Format: DXGI_FORMAT_R32_UINT,
+            InputSlot: 0,
+            AlignedByteOffset: 32,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
     ]
 }
 
@@ -454,7 +463,7 @@ fn with_pso_desc<R>(
     root_sig: &ID3D12RootSignature,
     f: impl FnOnce(&D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> R,
 ) -> R {
-    let chart_elems = chart_input_elements();
+    let canvas_elems = canvas_input_elements();
     let (vs, ps, has_vb, blend, rtv_format) = PSO_SPECS[idx];
     let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
     rtv_formats[0] = rtv_format;
@@ -483,8 +492,8 @@ fn with_pso_desc<R>(
         },
         InputLayout: if has_vb {
             D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: chart_elems.as_ptr(),
-                NumElements: chart_elems.len() as u32,
+                pInputElementDescs: canvas_elems.as_ptr(),
+                NumElements: canvas_elems.len() as u32,
             }
         } else {
             D3D12_INPUT_LAYOUT_DESC::default()

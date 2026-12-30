@@ -61,10 +61,10 @@ use crate::{
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
     packet::{
-        AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, ChartDrawItem,
-        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuChartGlow, GpuChartVertex,
+        AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, CanvasDrawItem,
+        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuCanvasGlow, GpuCanvasVertex,
         GpuClipEntry, GpuMotionSlot, GpuTelemetry, RenderBatch, RenderDamage, ResourceId,
-        TessellatedChart, TexQuad, TexSource,
+        TessellatedCanvas, TexQuad, TexSource,
     },
     windows::{
         bootstrap::{
@@ -92,7 +92,7 @@ use crate::{
             bench_win32_srgb_premul_resolve_partial_scissor_us,
         },
         pipeline::{
-            P_BD_COMP, P_CHART, P_QUAD, P_SRGB_PREMUL_RESOLVE, PSO_COUNT, PsoBank, PsoSlotCell,
+            P_BD_COMP, P_CANVAS, P_QUAD, P_SRGB_PREMUL_RESOLVE, PSO_COUNT, PsoBank, PsoSlotCell,
             compile_indices_parallel_with, compute_pso_cache_digest, create_all_pipelines_with,
             create_pso_bank_with_cache, create_pso_bank_with_ops, create_universal_root_signature,
             create_universal_root_signature_with, decode_pso_cache_file, default_pso_cache_path,
@@ -437,8 +437,8 @@ struct TestScene {
     clips: Vec<GpuClipEntry>,
     quads: Vec<EffectQuad>,
     tex_quads: Vec<TexQuad>,
-    charts: Vec<ChartDrawItem>,
-    chart_glows: Vec<GpuChartGlow>,
+    canvases: Vec<CanvasDrawItem>,
+    canvas_glows: Vec<GpuCanvasGlow>,
     images: Vec<(ResourceId, Arc<DecodedImage>)>,
     backdrop_blurs: Vec<BackdropBlurItem>,
     brand_loaders: Vec<GpuBrandLoader>,
@@ -455,8 +455,8 @@ impl TestScene {
         self.clips.clear();
         self.quads.clear();
         self.tex_quads.clear();
-        self.charts.clear();
-        self.chart_glows.clear();
+        self.canvases.clear();
+        self.canvas_glows.clear();
         self.images.clear();
         self.backdrop_blurs.clear();
         self.brand_loaders.clear();
@@ -524,23 +524,23 @@ impl TestScene {
         }
     }
 
-    fn emit_chart(&mut self, c: ChartDrawItem) {
+    fn emit_canvas(&mut self, c: CanvasDrawItem) {
         if !c.tess.is_empty() {
             self.items
-                .push(RenderBatch::Chart(self.charts.len() as u32));
-            self.charts.push(c);
+                .push(RenderBatch::Canvas(self.canvases.len() as u32));
+            self.canvases.push(c);
         }
     }
 
-    fn emit_chart_glow(&mut self, g: GpuChartGlow) {
-        let idx = self.chart_glows.len() as u32;
-        self.chart_glows.push(g);
-        if let Some(RenderBatch::ChartGlows { start, count }) = self.items.last_mut()
+    fn emit_canvas_glow(&mut self, g: GpuCanvasGlow) {
+        let idx = self.canvas_glows.len() as u32;
+        self.canvas_glows.push(g);
+        if let Some(RenderBatch::CanvasGlows { start, count }) = self.items.last_mut()
             && *start + *count == idx
         {
             *count += 1;
         } else {
-            self.items.push(RenderBatch::ChartGlows {
+            self.items.push(RenderBatch::CanvasGlows {
                 start: idx,
                 count: 1,
             });
@@ -589,8 +589,8 @@ impl TestScene {
             clips: &self.clips,
             quads: &self.quads,
             tex_quads: &self.tex_quads,
-            charts: &self.charts,
-            chart_glows: &self.chart_glows,
+            canvases: &self.canvases,
+            canvas_glows: &self.canvas_glows,
             images: &self.images,
             backdrop_blurs: &self.backdrop_blurs,
             brand_loaders: &self.brand_loaders,
@@ -1879,35 +1879,39 @@ fn d3d12_visual_rendering_partial_damage_lru_and_blending() {
             TexSource::Atlas(99),
         );
 
-        let mut tess = TessellatedChart::default();
+        let mut tess = TessellatedCanvas::default();
         tess.vertices.extend_from_slice(&[
-            GpuChartVertex {
+            GpuCanvasVertex {
                 pos: [10.0, 76.0],
                 color: hex_linear(0x38BDF8),
                 aa_coord: 0.0,
                 aa_feather: 0.25,
+                meta_idx: 0,
             },
-            GpuChartVertex {
+            GpuCanvasVertex {
                 pos: [40.0, 76.0],
                 color: hex_linear(0x38BDF8),
                 aa_coord: 0.0,
                 aa_feather: 0.25,
+                meta_idx: 0,
             },
-            GpuChartVertex {
+            GpuCanvasVertex {
                 pos: [25.0, 100.0],
                 color: hex_linear(0x38BDF8),
                 aa_coord: 0.0,
                 aa_feather: 0.25,
+                meta_idx: 0,
             },
         ]);
         tess.indices.extend_from_slice(&[0, 1, 2]);
-        dl.emit_chart(ChartDrawItem {
+        dl.emit_canvas(CanvasDrawItem {
             tess: Arc::new(tess),
             clip_id: 1,
             motion_id: 0,
+            bounds: [10.0, 76.0, 30.0, 24.0],
         });
         for kind in 0..4u32 {
-            dl.emit_chart_glow(GpuChartGlow {
+            dl.emit_canvas_glow(GpuCanvasGlow {
                 bounds: [
                     50.0 + kind as f32 * 16.0,
                     76.0,
@@ -1992,7 +1996,7 @@ fn d3d12_visual_rendering_partial_damage_lru_and_blending() {
         });
 
         let st = hr.render_frame(&dl.packet(), &atlas).expect("render 1");
-        assert!(!st.skipped && st.draw_calls >= 5 && st.chart_triangles >= 1);
+        assert!(!st.skipped && st.draw_calls >= 5 && st.canvas_triangles >= 1);
         assert!(hr.backdrop_copy_count() >= 2 && hr.kawase_pass_count() >= 3);
         assert!(hr.backdrop_capacity().is_some() && hr.aux_alloc_generation() >= 2);
 
@@ -2295,12 +2299,13 @@ fn d3d12_headless_telemetry_motion_backdrops_and_skip_recovery() {
         motion_id: 0,
         pad: 0,
     });
-    dl_edge.charts.push(ChartDrawItem {
-        tess: Arc::new(TessellatedChart::default()),
+    dl_edge.canvases.push(CanvasDrawItem {
+        tess: Arc::new(TessellatedCanvas::default()),
         clip_id: 0,
         motion_id: 0,
+        bounds: [0.0; 4],
     });
-    dl_edge.items.push(RenderBatch::Chart(0));
+    dl_edge.items.push(RenderBatch::Canvas(0));
     dl_edge.items.push(RenderBatch::BackdropBlur(999));
     dl_edge.items.push(RenderBatch::PopLayer);
     hr.render_frame(&dl_edge.packet(), &atlas).unwrap();
@@ -3082,21 +3087,23 @@ fn d3d12_renderer_oom_descriptor_exhaustion_and_readback_faults() {
 
     let mut dl_full = TestScene::default();
     dl_full.reset([64, 64], hex_linear(CANVAS_BG_HEX));
-    let mut big_tess = TessellatedChart::default();
+    let mut big_tess = TessellatedCanvas::default();
     big_tess.vertices.resize(
         3,
-        GpuChartVertex {
+        GpuCanvasVertex {
             pos: [0.0, 0.0],
             color: [1.0; 4],
             aa_coord: 0.0,
             aa_feather: 1.0,
+            meta_idx: 0,
         },
     );
     big_tess.indices.extend_from_slice(&[0, 1, 2]);
-    dl_full.emit_chart(ChartDrawItem {
+    dl_full.emit_canvas(CanvasDrawItem {
         tess: Arc::new(big_tess),
         clip_id: 0,
         motion_id: 0,
+        bounds: [0.0; 4],
     });
     dl_full.images.push((
         ResourceId(888),
@@ -3274,7 +3281,7 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
     assert!(cold_bank.is_ready(P_QUAD));
     assert!(cold_bank.is_ready(P_BD_COMP));
     assert!(cold_bank.is_ready(P_SRGB_PREMUL_RESOLVE));
-    assert!(cold_bank.try_get(P_CHART).is_ok());
+    assert!(cold_bank.try_get(P_CANVAS).is_ok());
     cold_bank.wait_all_ready().expect("bg wait");
     assert!(device_supports_pipeline_library(&ctx_hw.device));
     assert!(cache_file.is_file());
@@ -3286,7 +3293,7 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
     )
     .expect("warm bank");
     assert!(warm_bank.cache_hit());
-    assert!(warm_bank.is_ready(P_CHART));
+    assert!(warm_bank.is_ready(P_CANVAS));
 
     let pso_refs: [&ID3D12PipelineState; PSO_COUNT] =
         std::array::from_fn(|i| warm_bank.try_get(i).expect("pso"));
@@ -3411,11 +3418,11 @@ fn d3d12_startup_pso_library_cache_bootstrap_and_image_atlas_eviction() {
         err_slots,
         std::thread::spawn(|| Err(RenderError::DeviceInit("injected bg fail".into()))),
     );
-    assert!(err_bank.try_get(P_CHART).is_err());
+    assert!(err_bank.try_get(P_CANVAS).is_err());
     assert!(err_bank.wait_all_ready().is_err());
     let empty_slots = Arc::new(std::array::from_fn(|_| PsoSlotCell::new()));
     let empty_bank = PsoBank::from_split(empty_slots, std::thread::spawn(|| Ok(())));
-    assert!(empty_bank.try_get(P_CHART).is_err());
+    assert!(empty_bank.try_get(P_CANVAS).is_err());
     assert!(write_pso_cache_atomic(&cache_file, b"ok").is_ok());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
@@ -3754,7 +3761,7 @@ fn d3d12_pso_bank_concurrent_try_get_waits_for_split_bg() {
     .expect("all 9");
     struct TestSend<T>(T);
     unsafe impl<T> Send for TestSend<T> {}
-    let send_pso = TestSend(all_psos[P_CHART].clone());
+    let send_pso = TestSend(all_psos[P_CANVAS].clone());
 
     let slots: Arc<[PsoSlotCell; PSO_COUNT]> =
         Arc::new(std::array::from_fn(|_| PsoSlotCell::new()));
@@ -3763,7 +3770,7 @@ fn d3d12_pso_bank_concurrent_try_get_waits_for_split_bg() {
     let bg_handle = std::thread::spawn(move || {
         let _ = rx.recv();
         let pso = send_pso;
-        bg_slots[P_CHART].set(pso.0);
+        bg_slots[P_CANVAS].set(pso.0);
         Ok(())
     });
     let bank = PsoBank::from_split(slots, bg_handle);
@@ -3773,7 +3780,7 @@ fn d3d12_pso_bank_concurrent_try_get_waits_for_split_bg() {
         for _ in 0..4 {
             workers.push(scope.spawn(|| {
                 entered.fetch_add(1, Ordering::Release);
-                bank.try_get(P_CHART).map(|_| ())
+                bank.try_get(P_CANVAS).map(|_| ())
             }));
         }
         while entered.load(Ordering::Acquire) < 4 {
@@ -3800,7 +3807,7 @@ fn d3d12_pso_bank_concurrent_try_get_waits_for_split_bg() {
         for _ in 0..4 {
             workers.push(scope.spawn(|| {
                 err_entered.fetch_add(1, Ordering::Release);
-                err_bank.try_get(P_CHART).map(|_| ())
+                err_bank.try_get(P_CANVAS).map(|_| ())
             }));
         }
         while err_entered.load(Ordering::Acquire) < 4 {
@@ -4754,31 +4761,35 @@ fn d3d12_backdrop_subrect_kawase_blur_cache_eviction_and_lookahead() {
     let mut dl_lookahead = TestScene::default();
     dl_lookahead.reset([256, 256], hex_linear(CANVAS_BG_HEX));
     dl_lookahead.generation = 50;
-    let mut tess = TessellatedChart::default();
+    let mut tess = TessellatedCanvas::default();
     tess.vertices.extend_from_slice(&[
-        GpuChartVertex {
+        GpuCanvasVertex {
             pos: [4.0, 4.0],
             color: hex_linear(0x22C55E),
             aa_coord: 0.0,
             aa_feather: 0.25,
+            meta_idx: 0,
         },
-        GpuChartVertex {
+        GpuCanvasVertex {
             pos: [24.0, 4.0],
             color: hex_linear(0x22C55E),
             aa_coord: 0.0,
             aa_feather: 0.25,
+            meta_idx: 0,
         },
-        GpuChartVertex {
+        GpuCanvasVertex {
             pos: [14.0, 24.0],
             color: hex_linear(0x22C55E),
             aa_coord: 0.0,
             aa_feather: 0.25,
+            meta_idx: 0,
         },
     ]);
     tess.indices.extend_from_slice(&[0, 1, 2]);
-    dl_lookahead.emit_chart(ChartDrawItem {
+    dl_lookahead.emit_canvas(CanvasDrawItem {
         clip_id: 0,
         motion_id: 0,
+        bounds: [4.0, 4.0, 20.0, 20.0],
         tess: Arc::new(tess),
     });
     let inv_slot = dl_lookahead.push_motion(
@@ -4850,33 +4861,37 @@ fn d3d12_chart_upload_guard_and_batched_atlas_barriers() {
     let mut r = D3d12Renderer::new_headless(128, 128, BackendMode::Software).expect("sw");
     let mut atlas = TestAtlas::new(64, 4);
     let make_tri = |col: [f32; 4]| {
-        let mut tess = TessellatedChart::default();
+        let mut tess = TessellatedCanvas::default();
         tess.vertices.extend_from_slice(&[
-            GpuChartVertex {
+            GpuCanvasVertex {
                 pos: [10.0, 10.0],
                 color: col,
                 aa_coord: 0.0,
                 aa_feather: 0.25,
+                meta_idx: 0,
             },
-            GpuChartVertex {
+            GpuCanvasVertex {
                 pos: [50.0, 10.0],
                 color: col,
                 aa_coord: 0.0,
                 aa_feather: 0.25,
+                meta_idx: 0,
             },
-            GpuChartVertex {
+            GpuCanvasVertex {
                 pos: [30.0, 50.0],
                 color: col,
                 aa_coord: 0.0,
                 aa_feather: 0.25,
+                meta_idx: 0,
             },
         ]);
         tess.indices.extend_from_slice(&[0, 1, 2]);
+        tess.bounds = [10.0, 10.0, 40.0, 40.0];
         tess
     };
 
     let arc_a = Arc::new(make_tri(hex_linear(0xEF4444)));
-    let glow_a = GpuChartGlow {
+    let glow_a = GpuCanvasGlow {
         bounds: [10.0, 68.0, 40.0, 98.0],
         color: hex_linear(0x22C55E),
         geom_a: [14.0, 72.0, 36.0, 94.0],
@@ -4898,15 +4913,16 @@ fn d3d12_chart_upload_guard_and_batched_atlas_barriers() {
         },
         false,
     );
-    dl.emit_chart(ChartDrawItem {
+    dl.emit_canvas(CanvasDrawItem {
         clip_id: 0,
         motion_id: 0,
+        bounds: [10.0, 10.0, 40.0, 40.0],
         tess: Arc::clone(&arc_a),
     });
-    dl.emit_chart_glow(glow_a);
+    dl.emit_canvas_glow(glow_a);
 
     r.render_frame(&dl.packet(), &atlas).expect("chart 1");
-    assert_eq!(r.chart_upload_count(), 1);
+    assert_eq!(r.canvas_upload_count(), 1);
     assert!(r.readback().expect("rb chart 1").pixel_at(30, 24)[0] > 180);
 
     dl.generation += 1;
@@ -4919,23 +4935,23 @@ fn d3d12_chart_upload_guard_and_batched_atlas_barriers() {
     ));
     r.render_frame(&dl.packet(), &atlas)
         .expect("unchanged chart skips upload");
-    assert_eq!(r.chart_upload_count(), 1);
+    assert_eq!(r.canvas_upload_count(), 1);
     assert!(r.readback().expect("rb chart 2").pixel_at(30, 24)[0] > 180);
 
     dl.generation += 1;
-    dl.charts[0].motion_id = shift_slot;
+    dl.canvases[0].motion_id = shift_slot;
     r.render_frame(&dl.packet(), &atlas)
         .expect("meta-only chart upload");
-    assert_eq!(r.chart_upload_count(), 2);
+    assert_eq!(r.canvas_upload_count(), 2);
     assert!(r.readback().expect("rb chart 3").pixel_at(78, 24)[0] > 180);
 
     dl.generation += 1;
-    dl.chart_glows[0].color = hex_linear(0x38BDF8);
+    dl.canvas_glows[0].color = hex_linear(0x38BDF8);
     r.render_frame(&dl.packet(), &atlas)
         .expect("glow-only chart upload");
-    assert_eq!(r.chart_upload_count(), 3);
+    assert_eq!(r.canvas_upload_count(), 3);
 
-    dl.charts.clear();
+    dl.canvases.clear();
     dl.items.clear();
     let mut unwrapped = Arc::try_unwrap(arc_a).expect("Weak guard allows try_unwrap");
     for v in &mut unwrapped.vertices {
@@ -4943,14 +4959,15 @@ fn d3d12_chart_upload_guard_and_batched_atlas_barriers() {
     }
     let arc_b = Arc::new(unwrapped);
     dl.generation += 1;
-    dl.emit_chart(ChartDrawItem {
+    dl.emit_canvas(CanvasDrawItem {
         clip_id: 0,
         motion_id: 0,
+        bounds: [10.0, 10.0, 40.0, 40.0],
         tess: arc_b,
     });
     r.render_frame(&dl.packet(), &atlas)
         .expect("rebuilt arc triggers upload");
-    assert_eq!(r.chart_upload_count(), 4);
+    assert_eq!(r.canvas_upload_count(), 4);
     let px_green = r.readback().expect("rb chart 5").pixel_at(30, 24);
     assert!(px_green[1] > 160 && px_green[0] < 80);
 
@@ -5100,4 +5117,194 @@ fn d3d12_gpu_timestamp_query_measures_real_frame_and_readback_preserves_it() {
         .last_gpu_time_us_opt()
         .expect("readback drain must harvest prior render timestamp");
     assert!(after_rb_us.is_finite() && after_rb_us > 0.0);
+}
+
+#[test]
+fn d3d12_segmented_micro_batch_and_standalone_dual_pool_render_readback() {
+    use crate::packet::{MICRO_CANVAS_MAX_INDICES, MICRO_CANVAS_MAX_VERTS, compute_vertex_bounds};
+
+    let mut r = D3d12Renderer::new_headless(256, 256, BackendMode::Software).expect("sw");
+    let atlas = TestAtlas::new(64, 1);
+
+    let make_micro_quad = |x: f32, y: f32, w: f32, h: f32, col: [f32; 4]| {
+        let vertices = vec![
+            GpuCanvasVertex {
+                pos: [x, y],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            },
+            GpuCanvasVertex {
+                pos: [x + w, y],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            },
+            GpuCanvasVertex {
+                pos: [x + w, y + h],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            },
+            GpuCanvasVertex {
+                pos: [x, y + h],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            },
+        ];
+        let bounds = compute_vertex_bounds(&vertices);
+        Arc::new(TessellatedCanvas {
+            vertices,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            glows: Vec::new(),
+            bounds,
+        })
+    };
+
+    let make_standalone_quad = |x: f32, y: f32, w: f32, h: f32, col: [f32; 4]| {
+        let mut vertices = Vec::with_capacity(MICRO_CANVAS_MAX_VERTS + 4);
+        vertices.extend_from_slice(&[
+            GpuCanvasVertex {
+                pos: [x, y],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            },
+            GpuCanvasVertex {
+                pos: [x + w, y],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            },
+            GpuCanvasVertex {
+                pos: [x + w, y + h],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            },
+            GpuCanvasVertex {
+                pos: [x, y + h],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            },
+        ]);
+        while vertices.len() <= MICRO_CANVAS_MAX_VERTS {
+            vertices.push(GpuCanvasVertex {
+                pos: [x, y],
+                color: col,
+                aa_coord: 0.0,
+                aa_feather: 0.0,
+                meta_idx: 0,
+            });
+        }
+        let mut indices = vec![0u32, 1, 2, 0, 2, 3];
+        while indices.len() <= MICRO_CANVAS_MAX_INDICES {
+            indices.extend_from_slice(&[0, 1, 2]);
+        }
+        let bounds = compute_vertex_bounds(&vertices);
+        Arc::new(TessellatedCanvas {
+            vertices,
+            indices,
+            glows: Vec::new(),
+            bounds,
+        })
+    };
+
+    let mut dl = TestScene::default();
+    dl.reset([256, 256], hex_linear(CANVAS_BG_HEX));
+    let m0 = dl.push_motion(GpuMotionSlot::IDENTITY, false);
+    let m1 = dl.push_motion(
+        GpuMotionSlot {
+            affine_row1: [0.0, 1.0, 40.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        true,
+    );
+    let m2 = dl.push_motion(
+        GpuMotionSlot {
+            affine_row1: [0.0, 1.0, 80.0, 0.0],
+            ..GpuMotionSlot::IDENTITY
+        },
+        true,
+    );
+
+    let micro_red = make_micro_quad(10.0, 10.0, 30.0, 20.0, hex_linear(0xEF4444));
+    let micro_green = make_micro_quad(10.0, 10.0, 30.0, 20.0, hex_linear(0x22C55E));
+    let micro_blue = make_micro_quad(10.0, 10.0, 30.0, 20.0, hex_linear(0x3B82F6));
+    let large_amber = make_standalone_quad(140.0, 20.0, 60.0, 40.0, hex_linear(0xF59E0B));
+
+    dl.emit_canvas(CanvasDrawItem {
+        clip_id: 0,
+        motion_id: m0,
+        bounds: micro_red.bounds,
+        tess: Arc::clone(&micro_red),
+    });
+    dl.emit_canvas(CanvasDrawItem {
+        clip_id: 0,
+        motion_id: m1,
+        bounds: micro_green.bounds,
+        tess: Arc::clone(&micro_green),
+    });
+    dl.emit_canvas(CanvasDrawItem {
+        clip_id: 0,
+        motion_id: m2,
+        bounds: micro_blue.bounds,
+        tess: Arc::clone(&micro_blue),
+    });
+    dl.emit_canvas(CanvasDrawItem {
+        clip_id: 0,
+        motion_id: 0,
+        bounds: large_amber.bounds,
+        tess: Arc::clone(&large_amber),
+    });
+
+    let stats = r.render_frame(&dl.packet(), &atlas).expect("dual pool 1");
+    assert_eq!(stats.draw_calls, 2);
+    let t1 = r.gpu_telemetry();
+    assert_eq!(t1.canvas_geom_uploads, 2);
+    assert_eq!(t1.canvas_batches_coalesced, 2);
+
+    let img = r.readback().expect("rb dual pool 1");
+    let px_red = img.pixel_at(25, 20);
+    let px_green = img.pixel_at(25, 60);
+    let px_blue = img.pixel_at(25, 100);
+    let px_amber = img.pixel_at(170, 40);
+    assert!(px_red[0] > 180 && px_red[1] < 100);
+    assert!(px_green[1] > 160 && px_green[0] < 80);
+    assert!(px_blue[2] > 180 && px_blue[0] < 100);
+    assert!(px_amber[0] > 180 && px_amber[1] > 120 && px_amber[2] < 60);
+
+    dl.generation += 1;
+    let micro_cyan = make_micro_quad(10.0, 10.0, 30.0, 20.0, hex_linear(0x06B6D4));
+    dl.canvases[1].tess = Arc::clone(&micro_cyan);
+    r.render_frame(&dl.packet(), &atlas)
+        .expect("micro-only update");
+    let t2 = r.gpu_telemetry();
+    assert_eq!(t2.canvas_geom_uploads, t1.canvas_geom_uploads + 1);
+    let img2 = r.readback().expect("rb micro-only");
+    let px_cyan = img2.pixel_at(25, 60);
+    assert!(px_cyan[1] > 140 && px_cyan[2] > 170 && px_cyan[0] < 60);
+    let px_amber2 = img2.pixel_at(170, 40);
+    assert!(px_amber2[0] > 180 && px_amber2[1] > 120 && px_amber2[2] < 60);
+
+    dl.motion_slots[m2 as usize].affine_row1[2] = 120.0;
+    let mut motion_pkt = dl.packet();
+    motion_pkt.motion_generation = 1;
+    r.render_motion_only(&motion_pkt, &atlas)
+        .expect("motion-only micro canvas");
+    let t3 = r.gpu_telemetry();
+    assert_eq!(t3.canvas_geom_uploads, t2.canvas_geom_uploads);
+    let img3 = r.readback().expect("rb motion-only");
+    let px_blue_moved = img3.pixel_at(25, 140);
+    assert!(px_blue_moved[2] > 180 && px_blue_moved[0] < 100);
 }

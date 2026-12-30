@@ -17,18 +17,21 @@ use smol_str::{SmolStr, format_smolstr};
 use tokio::runtime::Handle;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
+        card::SectionCard,
         feedback::{
             AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, ProgressBar,
             ProgressBarHandle,
         },
-        forms::{SectionCard, SettingRow},
+        forms::SettingRow,
+        icon::IconName,
         input::{TextInput, TextInputHandle},
         select::{Select, SelectHandle, SelectOption},
+        surface::Separator,
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, clamp_f32, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},

@@ -17,12 +17,12 @@ use smol_str::SmolStr;
 use tokio::runtime::Handle;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
         feedback::{BrandLoader, ToastItem, ToastTone},
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
-    kit::context::UiContext,
     math::px,
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},

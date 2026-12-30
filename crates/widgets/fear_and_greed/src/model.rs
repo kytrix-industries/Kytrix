@@ -13,7 +13,7 @@ use kytrix_model::{
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use ui::{controls::feedback::BadgeTone, kit::icon::IconName};
+use ui::controls::{feedback::BadgeTone, icon::IconName};
 use widget::{
     services::LanguageState,
     status::{FailureSpec, LocalizedText, NoticeSpec},

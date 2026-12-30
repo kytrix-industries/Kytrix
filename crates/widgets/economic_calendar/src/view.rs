@@ -5,42 +5,46 @@ use std::{
 };
 
 use data_core::time::UnixMillis;
-use i18n::t;
+use i18n::{locale::Locale, t};
 use kytrix_model::domains::{CalendarCategory, CalendarDate, CalendarImportance};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
+    animation::PropertyKind,
     app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors, ButtonTone},
         forms::{FormField, SettingRow},
+        icon::{Icon, IconName},
         input::{SearchInput, SearchInputHandle, TextInput},
+        list_item::{ListItem, ListItemHandle},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
         pane::{PaneFooter, PaneToolbar},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
+        scroll_area::ScrollbarMetrics,
         select::{
             MultiCombobox, MultiComboboxHandle, MultiSelect, MultiSelectHandle, Select,
             SelectHandle, SelectOption,
         },
+        surface::Separator,
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
         toggle::{Switch, SwitchHandle},
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowClickKind, RowExtent, RowSlot, RowSlotHost,
+            StackDirection, StickyGroupSpan, VirtualList, VirtualListConfig, VirtualListHandle,
+        },
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::{attach_row_motion, wire_click_handler},
-        surface::Separator,
-    },
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
-    tree::NodeId,
+    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
 
@@ -57,9 +61,10 @@ use crate::{
     },
     countries::{COUNTRIES, RegionPreset},
     engine::{
-        BeatOutcome, CalendarEngine, DisplayRow, IndexedEvent, NextUpKind, NextUpMatch, RowHeights,
+        BeatOutcome, CalendarEngine, DayHeaderMeta, DisplayRow, IndexedEvent, NextUpKind,
+        NextUpMatch, RowHeights,
     },
-    flash::{CalendarFlashTracker, CalendarSlotFlashAction},
+    flash::CalendarFlashTracker,
     format::{
         format_countdown_or_elapsed, format_custom_date_range, format_day_header, format_hhmm,
         format_local_datetime, format_revised_from, format_revision_diff, format_timezone_label,
@@ -390,12 +395,11 @@ pub enum ViewAction {
     JumpToNow,
     JumpToNextUp(SmolStr),
     BackToThisWeek,
-    ScrollDelta(f32),
+    ScrollBy(f32),
     ScrollToY(f32),
     HoverMove(LogicalPoint),
     HoverLeave,
     ClickRow(usize),
-    TogglePinRow(usize),
     OpenRowContextMenu(LogicalPoint),
     ContextPin(SmolStr),
     ContextInspect(SmolStr),
@@ -409,6 +413,37 @@ pub enum ViewAction {
     PopupDismissed(PopupId),
 }
 
+const LIST_OVERSCAN_ROWS: usize = 2;
+const KEY_TAG_RESERVE: u64 = 0;
+const KEY_TAG_DAY_HEADER: u64 = 1 << 62;
+const KEY_TAG_NOW_DIVIDER: u64 = 2 << 62;
+const KEY_TAG_EVENT: u64 = 3 << 62;
+const KEY_TAG_SHIFT: u32 = 62;
+const KEY_PAYLOAD_MASK: u64 = (1u64 << 62) - 1;
+
+fn key_for_reserve(i: usize) -> u64 {
+    KEY_TAG_RESERVE | ((i as u64) & KEY_PAYLOAD_MASK)
+}
+
+fn key_for_day_header(date: CalendarDate) -> u64 {
+    KEY_TAG_DAY_HEADER
+        | (((date.year as u16) as u64) << 16)
+        | ((date.month as u64) << 8)
+        | (date.day as u64)
+}
+
+const fn key_for_now_divider() -> u64 {
+    KEY_TAG_NOW_DIVIDER
+}
+
+const fn key_for_event_hash(hash: u64) -> u64 {
+    KEY_TAG_EVENT | (hash & KEY_PAYLOAD_MASK)
+}
+
+const fn is_event_key(key: u64) -> bool {
+    (key >> KEY_TAG_SHIFT) == 3
+}
+
 struct SlotCellSync<'a> {
     ev: &'a IndexedEvent,
     time_text: &'a SmolStr,
@@ -419,13 +454,6 @@ struct SlotCellSync<'a> {
     show_cat: bool,
     force: bool,
     layout_force: bool,
-}
-
-struct StickySyncInput<'a> {
-    tr: &'a i18n::translate::Translate,
-    sticky: Option<crate::engine::StickyHeaderState>,
-    today: CalendarDate,
-    force_styles: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -461,53 +489,70 @@ struct SlotVisualCache {
     now_text: SmolStr,
 }
 
-struct RowSlotDom {
-    root: NodeId,
-    flash_bg: NodeId,
-    imp_edge: NodeId,
-    day_box: NodeId,
-    day_text: NodeId,
-    now_pill: NodeId,
-    now_text: NodeId,
-    now_line: NodeId,
-    s_pin_btn: NodeId,
-    s_pin_icon: NodeId,
-    s_time_text: NodeId,
-    s_imminent_badge: NodeId,
-    s_imminent_text: NodeId,
-    s_country_text: NodeId,
-    s_imp_bars: [NodeId; 3],
-    s_name_text: NodeId,
-    s_cat_badge: NodeId,
-    s_cat_text: NodeId,
-    s_actual_text: NodeId,
-    s_surprise_text: NodeId,
-    s_forecast_text: NodeId,
-    s_prev_box: NodeId,
-    s_rev_dot: NodeId,
-    s_prev_text: NodeId,
-    n_time_text: NodeId,
-    n_imminent_badge: NodeId,
-    n_imminent_text: NodeId,
-    n_country_text: NodeId,
-    n_name_text: NodeId,
-    n_pin_btn: NodeId,
-    n_pin_icon: NodeId,
-    n_actual_text: NodeId,
-    n_forecast_text: NodeId,
-    n_prev_text: NodeId,
-    last_height: f32,
-    flash_active: bool,
-    last_flash_outcome: Option<BeatOutcome>,
-    cache: SlotVisualCache,
+enum CalRowItem<'a> {
+    Reserve,
+    DayHeader { date: CalendarDate, count: u32 },
+    NowDivider,
+    Event(&'a IndexedEvent),
 }
 
-struct StickyHeaderDom {
+struct CalBindCtx<'a> {
+    lang: &'a LanguageState,
+    tr: &'a i18n::translate::Translate,
+    engine: &'a CalendarEngine,
+    config: &'a EconomicCalendarConfig,
+    flash: &'a CalendarFlashTracker,
+    actions: &'a Rc<RefCell<Vec<ViewAction>>>,
+    selected_event_id: Option<&'a str>,
+    today: CalendarDate,
+    now_i64: i64,
+    now_s: f64,
+    reduce_motion: bool,
+    list_tier: ListWidthTier,
+    has_pins: bool,
+    use_pin_cache: bool,
+    force_styles: bool,
+}
+
+struct CalRowSlot {
     root: NodeId,
-    text: NodeId,
-    visible: bool,
-    last_text: SmolStr,
-    last_push_y: f32,
+    flash: RowFlashHandle,
+    flash_seq: u64,
+    flash_event_id: Option<SmolStr>,
+    flash_outcome: Option<BeatOutcome>,
+    pin_sink: Rc<RefCell<Option<Rc<RefCell<Vec<ViewAction>>>>>>,
+    bound_event_id: Rc<RefCell<Option<SmolStr>>>,
+    imp_edge: NodeId,
+    day_box: NodeId,
+    day_text: RetainedTextHandle,
+    now_pill: NodeId,
+    now_text: RetainedTextHandle,
+    now_line: NodeId,
+    s_pin_btn: ButtonHandle,
+    s_time_text: RetainedTextHandle,
+    s_imminent_badge: NodeId,
+    s_imminent_text: RetainedTextHandle,
+    s_country_text: RetainedTextHandle,
+    s_imp_bars: [NodeId; 3],
+    s_name_text: RetainedTextHandle,
+    s_cat_badge: NodeId,
+    s_cat_text: RetainedTextHandle,
+    s_actual_text: RetainedTextHandle,
+    s_surprise_text: RetainedTextHandle,
+    s_forecast_text: RetainedTextHandle,
+    s_prev_box: NodeId,
+    s_rev_dot: NodeId,
+    s_prev_text: RetainedTextHandle,
+    n_time_text: RetainedTextHandle,
+    n_imminent_badge: NodeId,
+    n_imminent_text: RetainedTextHandle,
+    n_country_text: RetainedTextHandle,
+    n_name_text: RetainedTextHandle,
+    n_pin_btn: ButtonHandle,
+    n_actual_text: RetainedTextHandle,
+    n_forecast_text: RetainedTextHandle,
+    n_prev_text: RetainedTextHandle,
+    cache: SlotVisualCache,
 }
 
 struct RowHoverCardDom {
@@ -1127,11 +1172,11 @@ pub struct EconomicCalendarView {
     filter_btn: ButtonHandle,
     search_input: SearchInputHandle,
     alert_btn: ButtonHandle,
-    next_up_strip: NodeId,
+    next_up_item: ListItemHandle,
     next_up_divider: NodeId,
-    next_up_prefix: NodeId,
-    next_up_name: NodeId,
-    next_up_countdown: NodeId,
+    next_up_prefix: RetainedTextHandle,
+    next_up_name: RetainedTextHandle,
+    next_up_countdown: RetainedTextHandle,
     header_row: NodeId,
     hdr_time: NodeId,
     hdr_country: NodeId,
@@ -1142,9 +1187,8 @@ pub struct EconomicCalendarView {
     hdr_forecast: NodeId,
     hdr_previous: NodeId,
     list_stage: NodeId,
-    rows_clip_host: NodeId,
-    rows_layer: NodeId,
-    sticky_header: StickyHeaderDom,
+    list: VirtualListHandle<u64, CalRowSlot>,
+    sticky_bottom_px: Rc<Cell<f32>>,
     jump_pill_wrap: NodeId,
     jump_pill_btn: NodeId,
     jump_pill_icon: NodeId,
@@ -1152,17 +1196,19 @@ pub struct EconomicCalendarView {
     jump_pill_now_above: bool,
     empty_notice_wrap: NodeId,
     empty_notice_text: NodeId,
-    scrollbar: OverlayScrollbarHandle,
     dock_divider: NodeId,
     dock_inspector_col: NodeId,
     dock_inspector: InspectorBodyDom,
     footer_left_text: NodeId,
     footer_right_text: NodeId,
     footer_back_btn: ButtonHandle,
-    row_slots: Vec<RowSlotDom>,
-    prev_slot_ids_scratch: Vec<Option<SmolStr>>,
-    visible_ids_scratch: Vec<Option<SmolStr>>,
-    flash_actions_scratch: Vec<CalendarSlotFlashAction>,
+    keys_scratch: Vec<u64>,
+    sticky_groups_scratch: Vec<StickyGroupSpan>,
+    cached_day_headers: Vec<DayHeaderMeta>,
+    cached_sticky_sig: Option<(CalendarDate, Locale)>,
+    cached_list_sig: Option<(u64, CalendarDate, Locale)>,
+    reserve_keys_scratch: Vec<u64>,
+    reserve_heights_scratch: Vec<f32>,
     row_hover: RowHoverCardDom,
     active_popup: Option<ActivePopupDom>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
@@ -1171,7 +1217,6 @@ pub struct EconomicCalendarView {
     list_tier: ListWidthTier,
     docked_open: bool,
     last_dock_w: f32,
-    any_slot_flash_active: bool,
     next_up_visible: bool,
     next_up_target_id: Rc<RefCell<Option<SmolStr>>>,
     last_next_up_kind: Option<NextUpKind>,
@@ -1185,10 +1230,6 @@ pub struct EconomicCalendarView {
     last_footer_back_vis: bool,
     last_filter_count: usize,
     last_date_btn_label: SmolStr,
-    last_scrollbar_state: (f32, f32, f32),
-    last_list_rect: LogicalRect,
-    last_rows_clip_y: f32,
-    last_rows_translate_y: f32,
     pending_header_row_deduct: bool,
 }
 
@@ -1327,51 +1368,66 @@ impl EconomicCalendarView {
             });
 
         let next_up_target_id: Rc<RefCell<Option<SmolStr>>> = Rc::new(RefCell::new(None));
-        let next_up_strip = ui.mount_box(body_root, ls().display_none(), VisualStyle::default());
-        ui.set_cursor(next_up_strip, Cursor::Pointer);
-        ui.set_a11y(
-            next_up_strip,
-            accesskit::Role::Button,
-            lang.text("widget.economic_calendar.next_up_major"),
-            None,
-        );
-        attach_row_motion(ui, next_up_strip, Color::TRANSPARENT, false);
         let target_ref = Rc::clone(&next_up_target_id);
         let q_next_up = Rc::clone(&actions);
-        wire_click_handler(ui, next_up_strip, false, move || {
-            if let Some(eid) = target_ref.borrow().clone() {
-                q_next_up.borrow_mut().push(ViewAction::JumpToNextUp(eid));
-            }
-        });
-        let next_up_prefix = ui.mount_text_styled(
-            next_up_strip,
-            SmolStr::new_static(""),
-            single_line_ts(
-                &theme,
-                TextRole::CompactLabel,
-                p.text_secondary,
-                TextAlign::Start,
-            ),
-            ls().flex_shrink(0.0),
-        );
-        ui.window.set_pointer_transparent(next_up_prefix, true);
-        let mut next_up_cd_ts =
-            single_line_ts(&theme, TextRole::NumericCompact, p.accent, TextAlign::Start);
-        next_up_cd_ts.tabular_nums = true;
-        let next_up_countdown = ui.mount_text_styled(
-            next_up_strip,
-            SmolStr::new_static(""),
-            next_up_cd_ts,
-            ls().flex_shrink(0.0),
-        );
-        ui.window.set_pointer_transparent(next_up_countdown, true);
-        let next_up_name = mount_ellipsis(
-            ui,
-            next_up_strip,
-            SmolStr::new_static(""),
-            TextRole::CompactLabel,
-            p.text_primary,
-        );
+        let (next_up_item, (next_up_prefix, next_up_countdown, next_up_name)) =
+            ListItem::new(lang.text("widget.economic_calendar.next_up_major"))
+                .height(px(NEXT_UP_HEIGHT_PX))
+                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                .gap(sp.sm)
+                .a11y_role(accesskit::Role::Button)
+                .mount_custom_with(
+                    ui,
+                    body_root,
+                    |c, strip| {
+                        let prefix = RetainedText::new(
+                            RetainedTextMode::IntrinsicTabularSans,
+                            TextRole::CompactLabel,
+                            p.text_secondary,
+                        )
+                        .align(TextAlign::Start)
+                        .wrap(TextWrap::NoWrap)
+                        .overflow(TextOverflow::Ellipsis)
+                        .max_lines(Some(1))
+                        .pointer_transparent(true)
+                        .layout(ls().flex_shrink(0.0))
+                        .mount(c, strip, "");
+                        let countdown = RetainedText::new(
+                            RetainedTextMode::IntrinsicMono,
+                            TextRole::NumericCompact,
+                            p.accent,
+                        )
+                        .align(TextAlign::Start)
+                        .wrap(TextWrap::NoWrap)
+                        .overflow(TextOverflow::Ellipsis)
+                        .max_lines(Some(1))
+                        .tabular(true)
+                        .pointer_transparent(true)
+                        .layout(ls().flex_shrink(0.0))
+                        .mount(c, strip, "");
+                        let name = RetainedText::new(
+                            RetainedTextMode::FixedBox,
+                            TextRole::CompactLabel,
+                            p.text_primary,
+                        )
+                        .align(TextAlign::Start)
+                        .wrap(TextWrap::NoWrap)
+                        .overflow(TextOverflow::Ellipsis)
+                        .max_lines(Some(1))
+                        .pointer_transparent(true)
+                        .layout(ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0)))
+                        .mount(c, strip, "");
+                        (prefix, countdown, name)
+                    },
+                    move || {
+                        if let Some(eid) = target_ref.borrow().clone() {
+                            q_next_up.borrow_mut().push(ViewAction::JumpToNextUp(eid));
+                        }
+                    },
+                );
+        let _ = ui
+            .window
+            .set_layout_style(next_up_item.root(), ls().display_none());
         let next_up_divider = Separator::horizontal().mount(ui, body_root);
         let _ = ui
             .window
@@ -1455,69 +1511,40 @@ impl EconomicCalendarView {
                 .relative()
                 .overflow_hidden(),
         );
-        ui.set_focusable(list_stage, ui::tree::FocusPolicy::TabStop);
-        ui.set_a11y(
-            list_stage,
-            accesskit::Role::List,
-            lang.text("widget.names.economic_calendar"),
-            None,
-        );
+        ui.set_focusable(list_stage, FocusPolicy::TabStop);
 
-        let rows_clip_host = mount_box_plain(
+        let sticky_bottom_px = Rc::new(Cell::new(0.0f32));
+        let q_scroll_to = Rc::clone(&actions);
+        let q_click_row = Rc::clone(&actions);
+        let q_ctx_menu = Rc::clone(&actions);
+        let list = VirtualList::<u64, CalRowSlot>::mount(
             ui,
             list_stage,
-            ls().absolute().inset_all(px(0.0)).overflow_hidden(),
+            VirtualListConfig::<u64>::new(lang.text("widget.names.economic_calendar"))
+                .direction(StackDirection::TopDown)
+                .extent(RowExtent::Variable)
+                .overscan(LIST_OVERSCAN_ROWS)
+                .hover_overlay(HoverOverlay::None)
+                .sticky_header_height(STICKY_HEADER_HEIGHT_PX)
+                .on_scroll(move |next_y| {
+                    q_scroll_to.borrow_mut().push(ViewAction::ScrollToY(next_y));
+                })
+                .on_click(move |key, row_idx, kind| {
+                    if is_event_key(*key)
+                        && matches!(kind, RowClickKind::Primary | RowClickKind::DoubleClick)
+                    {
+                        q_click_row.borrow_mut().push(ViewAction::ClickRow(row_idx));
+                    }
+                })
+                .on_context_menu(move |key, _row_idx, pos| {
+                    if is_event_key(*key) {
+                        q_ctx_menu
+                            .borrow_mut()
+                            .push(ViewAction::OpenRowContextMenu(pos));
+                    }
+                }),
         );
-        ui.window.set_pointer_transparent(rows_clip_host, true);
-        ui.window
-            .set_motion_scalar(rows_clip_host, PropertyKind::TranslateY, 0.0);
-
-        let rows_layer = mount_box_plain(
-            ui,
-            rows_clip_host,
-            ls().column().width_percent(1.0).flex_shrink(0.0),
-        );
-        ui.window.set_pointer_transparent(rows_layer, true);
-        ui.window
-            .set_motion_scalar(rows_layer, PropertyKind::TranslateY, 0.0);
-
-        let sticky_root = ui.mount_box(
-            list_stage,
-            row_c(0.0)
-                .absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height(px(STICKY_HEADER_HEIGHT_PX))
-                .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
-            VisualStyle::default().with_background(p.section_card),
-        );
-        ui.set_local_layer(sticky_root, LocalLayer::Raised);
-        ui.window.set_pointer_transparent(sticky_root, true);
-        ui.window.set_motion_scalar(
-            sticky_root,
-            PropertyKind::TranslateY,
-            -STICKY_HEADER_HEIGHT_PX,
-        );
-        let sticky_text = ui.mount_text_styled(
-            sticky_root,
-            SmolStr::new_static(""),
-            single_line_ts(
-                &theme,
-                TextRole::CompactLabel,
-                p.text_primary,
-                TextAlign::Start,
-            ),
-            ls().width_percent(1.0).min_width(px(0.0)),
-        );
-        ui.window.set_pointer_transparent(sticky_text, true);
-
-        let sticky_header = StickyHeaderDom {
-            root: sticky_root,
-            text: sticky_text,
-            visible: false,
-            last_text: SmolStr::new_static(""),
-            last_push_y: -STICKY_HEADER_HEIGHT_PX,
-        };
+        ui.set_focusable(list.root(), FocusPolicy::None);
         bump_sticky_header_rebuild();
 
         let jump_pill_wrap = mount_box_plain(
@@ -1531,29 +1558,46 @@ impl EconomicCalendarView {
         );
         ui.set_local_layer(jump_pill_wrap, LocalLayer::Hud);
         ui.window.set_pointer_transparent(jump_pill_wrap, true);
-        let jump_pill_btn = ui.mount_box(
-            jump_pill_wrap,
-            row_c(sp.xs.0)
-                .height(px(22.0))
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .justify_center()
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-            VisualStyle::default().with_opacity(0.0),
-        );
-        ui.set_cursor(jump_pill_btn, Cursor::Pointer);
-        ui.window.set_pointer_transparent(jump_pill_btn, true);
         let jump_lbl_str = lang.text("widget.economic_calendar.jump_to_now");
-        ui.set_a11y(
-            jump_pill_btn,
-            accesskit::Role::Button,
-            jump_lbl_str.clone(),
-            None,
-        );
         let q_jump = Rc::clone(&actions);
-        wire_click_handler(ui, jump_pill_btn, false, move || {
-            q_jump.borrow_mut().push(ViewAction::JumpToNow);
-        });
+        let (jump_pill_handle, (jump_pill_icon, jump_pill_label)) =
+            Button::new(jump_lbl_str.clone())
+                .style(ButtonStyle::TintOnly)
+                .height_px(22.0)
+                .padding_x_px(8.0)
+                .mount_custom_with(
+                    ui,
+                    jump_pill_wrap,
+                    |c, slot| {
+                        let icon = Icon::new(IconName::ArrowLineUp)
+                            .size(px(11.0))
+                            .color(p.accent)
+                            .mount(c, slot.root());
+                        c.window.set_pointer_transparent(icon, true);
+                        let label = c.mount_text_styled(
+                            slot.root(),
+                            jump_lbl_str,
+                            single_line_ts(
+                                &c.theme,
+                                TextRole::Meta,
+                                p.text_primary,
+                                TextAlign::Center,
+                            ),
+                            ls().flex_shrink(0.0),
+                        );
+                        c.window.set_pointer_transparent(label, true);
+                        (icon, label)
+                    },
+                    move |_| {
+                        q_jump.borrow_mut().push(ViewAction::JumpToNow);
+                    },
+                );
+        let jump_pill_btn = jump_pill_handle.root();
+        let _ = ui
+            .window
+            .set_visual_style(jump_pill_btn, VisualStyle::default().with_opacity(0.0));
+        ui.window.set_pointer_transparent(jump_pill_btn, true);
+        ui.set_focusable(jump_pill_btn, FocusPolicy::None);
         let q_jump_hover = Rc::clone(&actions);
         ui.window
             .on_event(jump_pill_btn, EventPhase::Target, move |ev, _| {
@@ -1562,21 +1606,17 @@ impl EconomicCalendarView {
                         q_jump_hover.borrow_mut().push(ViewAction::HoverLeave);
                         Propagation::Stop
                     }
+                    RoutedEvent::Scroll {
+                        delta_y, modifiers, ..
+                    } if !modifiers.contains(ui::event::Modifiers::SHIFT) => {
+                        q_jump_hover
+                            .borrow_mut()
+                            .push(ViewAction::ScrollBy(delta_y));
+                        Propagation::Stop
+                    }
                     _ => Propagation::Continue,
                 }
             });
-        let jump_pill_icon = Icon::new(IconName::ArrowLineUp)
-            .size(px(11.0))
-            .color(p.accent)
-            .mount(ui, jump_pill_btn);
-        ui.window.set_pointer_transparent(jump_pill_icon, true);
-        let jump_pill_label = ui.mount_text_styled(
-            jump_pill_btn,
-            jump_lbl_str,
-            single_line_ts(&theme, TextRole::Meta, p.text_primary, TextAlign::Center),
-            ls().flex_shrink(0.0),
-        );
-        ui.window.set_pointer_transparent(jump_pill_label, true);
 
         let empty_notice_wrap = mount_box_plain(
             ui,
@@ -1589,6 +1629,7 @@ impl EconomicCalendarView {
                 .padding(LogicalEdges::all(sp.lg))
                 .display_none(),
         );
+        ui.set_local_layer(empty_notice_wrap, LocalLayer::Overlay);
         ui.window.set_pointer_transparent(empty_notice_wrap, true);
         let mut empty_ts = theme.text_style(TextRole::Body, p.text_muted);
         empty_ts.align = TextAlign::Center;
@@ -1601,24 +1642,44 @@ impl EconomicCalendarView {
         );
         ui.window.set_pointer_transparent(empty_notice_text, true);
 
-        let q_scroll_to = Rc::clone(&actions);
-        let scrollbar = OverlayScrollbar::vertical().mount(ui, list_stage, move |next_y| {
-            q_scroll_to.borrow_mut().push(ViewAction::ScrollToY(next_y));
-        });
+        let sb_cap = Rc::clone(&sticky_bottom_px);
+        let q_cap_leave = Rc::clone(&actions);
+        ui.window
+            .on_event(list_stage, EventPhase::Capture, move |ev, _| {
+                let pos = match ev.event {
+                    RoutedEvent::PointerMove { position, .. }
+                    | RoutedEvent::PointerDown { position, .. }
+                    | RoutedEvent::Click { position, .. } => Some(position),
+                    _ => None,
+                };
+                if let Some(position) = pos {
+                    let local_x = position.x.0 - ev.current_rect.origin.x.0;
+                    let local_y = position.y.0 - ev.current_rect.origin.y.0;
+                    let in_scrollbar =
+                        local_x >= ev.current_rect.size.width.0 - ScrollbarMetrics::HOVER_ZONE_PX;
+                    if !in_scrollbar && local_y >= 0.0 && local_y < sb_cap.get() {
+                        return match ev.event {
+                            RoutedEvent::PointerMove { .. } => {
+                                q_cap_leave.borrow_mut().push(ViewAction::HoverLeave);
+                                Propagation::Stop
+                            }
+                            RoutedEvent::Click { .. }
+                            | RoutedEvent::PointerDown {
+                                button: PointerButton::Primary | PointerButton::Secondary,
+                                ..
+                            } => Propagation::Stop,
+                            _ => Propagation::Continue,
+                        };
+                    }
+                }
+                Propagation::Continue
+            });
 
         for phase in [EventPhase::Target, EventPhase::Bubble] {
-            let q_wheel = Rc::clone(&actions);
             let q_move = Rc::clone(&actions);
             let q_leave = Rc::clone(&actions);
-            let q_ctx = Rc::clone(&actions);
             ui.window
                 .on_event(list_stage, phase, move |ev, _| match ev.event {
-                    RoutedEvent::Scroll { delta_y, .. } => {
-                        if delta_y.is_finite() && delta_y.abs() > 0.01 {
-                            q_wheel.borrow_mut().push(ViewAction::ScrollDelta(delta_y));
-                        }
-                        Propagation::Stop
-                    }
                     RoutedEvent::PointerMove { position, .. } => {
                         q_move.borrow_mut().push(ViewAction::HoverMove(position));
                         Propagation::Continue
@@ -1626,16 +1687,6 @@ impl EconomicCalendarView {
                     RoutedEvent::PointerLeave => {
                         q_leave.borrow_mut().push(ViewAction::HoverLeave);
                         Propagation::Continue
-                    }
-                    RoutedEvent::PointerDown {
-                        position,
-                        button: PointerButton::Secondary,
-                        ..
-                    } => {
-                        q_ctx
-                            .borrow_mut()
-                            .push(ViewAction::OpenRowContextMenu(position));
-                        Propagation::Stop
                     }
                     _ => Propagation::Continue,
                 });
@@ -1726,7 +1777,7 @@ impl EconomicCalendarView {
             filter_btn,
             search_input,
             alert_btn,
-            next_up_strip,
+            next_up_item,
             next_up_divider,
             next_up_prefix,
             next_up_name,
@@ -1741,9 +1792,8 @@ impl EconomicCalendarView {
             hdr_forecast,
             hdr_previous,
             list_stage,
-            rows_clip_host,
-            rows_layer,
-            sticky_header,
+            list,
+            sticky_bottom_px,
             jump_pill_wrap,
             jump_pill_btn,
             jump_pill_icon,
@@ -1751,17 +1801,19 @@ impl EconomicCalendarView {
             jump_pill_now_above: true,
             empty_notice_wrap,
             empty_notice_text,
-            scrollbar,
             dock_divider,
             dock_inspector_col,
             dock_inspector,
             footer_left_text,
             footer_right_text,
             footer_back_btn,
-            row_slots: Vec::with_capacity(32),
-            prev_slot_ids_scratch: Vec::with_capacity(32),
-            visible_ids_scratch: Vec::with_capacity(32),
-            flash_actions_scratch: Vec::with_capacity(32),
+            keys_scratch: Vec::with_capacity(64),
+            sticky_groups_scratch: Vec::with_capacity(16),
+            cached_day_headers: Vec::with_capacity(16),
+            cached_sticky_sig: None,
+            cached_list_sig: None,
+            reserve_keys_scratch: Vec::new(),
+            reserve_heights_scratch: Vec::new(),
             row_hover,
             active_popup: None,
             actions,
@@ -1770,7 +1822,6 @@ impl EconomicCalendarView {
             list_tier,
             docked_open: false,
             last_dock_w: 0.0,
-            any_slot_flash_active: false,
             next_up_visible: false,
             next_up_target_id,
             last_next_up_kind: None,
@@ -1784,10 +1835,6 @@ impl EconomicCalendarView {
             last_footer_back_vis: false,
             last_filter_count: init_filter_count,
             last_date_btn_label: date_btn_lbl,
-            last_scrollbar_state: (-1.0, -1.0, -1.0),
-            last_list_rect: LogicalRect::ZERO,
-            last_rows_clip_y: 0.0,
-            last_rows_translate_y: 0.0,
             pending_header_row_deduct: false,
         }
     }
@@ -1845,7 +1892,7 @@ impl EconomicCalendarView {
     }
 
     pub const fn next_up_strip_node(&self) -> NodeId {
-        self.next_up_strip
+        self.next_up_item.root()
     }
 
     pub const fn next_up_divider_node(&self) -> NodeId {
@@ -1854,9 +1901,9 @@ impl EconomicCalendarView {
 
     pub const fn next_up_child_nodes(&self) -> (NodeId, NodeId, NodeId) {
         (
-            self.next_up_prefix,
-            self.next_up_countdown,
-            self.next_up_name,
+            self.next_up_prefix.node(),
+            self.next_up_countdown.node(),
+            self.next_up_name.node(),
         )
     }
 
@@ -1872,25 +1919,33 @@ impl EconomicCalendarView {
         self.jump_pill_icon
     }
 
-    pub fn scrollbar(&self) -> &OverlayScrollbarHandle {
-        &self.scrollbar
+    pub fn is_scrollbar_visible(&self) -> bool {
+        self.list.is_scrollbar_visible()
     }
 
-    pub const fn sticky_header_nodes(&self) -> (NodeId, NodeId) {
-        (self.sticky_header.root, self.sticky_header.text)
+    pub fn sticky_header_nodes(&self, window: &Window) -> Option<(NodeId, NodeId)> {
+        let host = self.list.sticky_header_node();
+        if host == self.list.root() {
+            return None;
+        }
+        let label = *window.children(host).first()?;
+        Some((host, label))
     }
 
-    pub const fn rows_clip_host_node(&self) -> NodeId {
-        self.rows_clip_host
+    pub fn list_motion_offset_y(&self, _window: &Window) -> f32 {
+        0.0
     }
 
-    pub const fn rows_layer_node(&self) -> NodeId {
-        self.rows_layer
+    pub fn list_scroll_y(&self) -> f32 {
+        self.list.scroll_y()
     }
 
-    pub fn list_motion_offset_y(&self, window: &Window) -> f32 {
-        window.node_motion(self.rows_clip_host).translate.y
-            + window.node_motion(self.rows_layer).translate.y
+    pub fn max_scroll_y(&self, engine: &CalendarEngine, vp_h: f32) -> f32 {
+        if self.list.row_count() == engine.rows.len() && self.list.row_count() > 0 {
+            self.list.max_scroll()
+        } else {
+            (engine.total_height - vp_h).max(0.0)
+        }
     }
 
     pub const fn list_stage_node(&self) -> NodeId {
@@ -1915,33 +1970,37 @@ impl EconomicCalendarView {
     }
 
     pub fn row_slot_count(&self) -> usize {
-        self.row_slots.len()
+        self.list.visible_range().len()
     }
 
-    pub fn row_slot_root(&self, slot_idx: usize) -> Option<NodeId> {
-        self.row_slots.get(slot_idx).map(|s| s.root)
+    pub fn allocated_slot_count(&self) -> usize {
+        self.list.stats().slot_mounts as usize
     }
 
-    pub fn row_slot_flash_node(&self, slot_idx: usize) -> Option<NodeId> {
-        self.row_slots.get(slot_idx).map(|s| s.flash_bg)
+    pub fn row_slot_root(&self, vis_idx: usize) -> Option<NodeId> {
+        self.list.row_node_for_visible(vis_idx)
     }
 
-    pub fn row_slot_pin_btn(&self, slot_idx: usize) -> Option<NodeId> {
-        self.row_slots.get(slot_idx).map(|s| {
+    pub fn row_slot_flash_node(&self, vis_idx: usize) -> Option<NodeId> {
+        self.list.slot_for_visible(vis_idx).map(|s| s.flash.node())
+    }
+
+    pub fn row_slot_pin_btn(&self, vis_idx: usize) -> Option<NodeId> {
+        self.list.slot_for_visible(vis_idx).map(|s| {
             if self.list_tier == ListWidthTier::Narrow {
-                s.n_pin_btn
+                s.n_pin_btn.root()
             } else {
-                s.s_pin_btn
+                s.s_pin_btn.root()
             }
         })
     }
 
-    pub fn row_slot_wide_cells(&self, slot_idx: usize) -> Option<(NodeId, NodeId, NodeId, NodeId)> {
-        self.row_slots.get(slot_idx).map(|s| {
+    pub fn row_slot_wide_cells(&self, vis_idx: usize) -> Option<(NodeId, NodeId, NodeId, NodeId)> {
+        self.list.slot_for_visible(vis_idx).map(|s| {
             (
-                s.s_actual_text,
-                s.s_surprise_text,
-                s.s_forecast_text,
+                s.s_actual_text.node(),
+                s.s_surprise_text.node(),
+                s.s_forecast_text.node(),
                 s.s_prev_box,
             )
         })
@@ -1949,21 +2008,21 @@ impl EconomicCalendarView {
 
     pub fn row_slot_narrow_nodes(
         &self,
-        slot_idx: usize,
+        vis_idx: usize,
     ) -> Option<(NodeId, NodeId, NodeId, NodeId)> {
-        self.row_slots.get(slot_idx).map(|s| {
+        self.list.slot_for_visible(vis_idx).map(|s| {
             (
-                s.n_name_text,
-                s.n_actual_text,
-                s.n_forecast_text,
-                s.n_prev_text,
+                s.n_name_text.node(),
+                s.n_actual_text.node(),
+                s.n_forecast_text.node(),
+                s.n_prev_text.node(),
             )
         })
     }
 
-    pub fn row_slot_event_id(&self, slot_idx: usize) -> Option<&str> {
-        self.row_slots
-            .get(slot_idx)
+    pub fn row_slot_event_id(&self, vis_idx: usize) -> Option<&str> {
+        self.list
+            .slot_for_visible(vis_idx)
             .and_then(|s| s.cache.event_id.as_deref())
     }
 
@@ -2269,7 +2328,7 @@ impl EconomicCalendarView {
             if self.next_up_visible {
                 self.next_up_visible = false;
                 *self.next_up_target_id.borrow_mut() = None;
-                let _ = window.set_layout_style(self.next_up_strip, ls().display_none());
+                let _ = window.set_layout_style(self.next_up_item.root(), ls().display_none());
                 let _ = window.set_layout_style(self.next_up_divider, ls().display_none());
             }
             return;
@@ -2291,7 +2350,7 @@ impl EconomicCalendarView {
             self.next_up_visible = true;
             let sp = theme.spacing;
             let _ = window.set_layout_style(
-                self.next_up_strip,
+                self.next_up_item.root(),
                 row_c(sp.sm.0)
                     .width_percent(1.0)
                     .height(px(NEXT_UP_HEIGHT_PX))
@@ -2312,17 +2371,17 @@ impl EconomicCalendarView {
                 NextUpKind::Major => "widget.economic_calendar.next_up_major",
             };
             let prefix = lang.text(kind_key);
-            let _ = window.set_text(self.next_up_prefix, prefix.clone());
-            window.set_a11y_label(self.next_up_strip, prefix);
+            self.next_up_prefix.set_text(window, prefix.as_str());
+            window.set_a11y_label(self.next_up_item.root(), prefix);
         }
 
         if name_str != self.last_next_up_name {
             self.last_next_up_name = name_str.clone();
-            window.set_text_paint_only(self.next_up_name, name_str);
+            self.next_up_name.set_text(window, name_str.as_str());
         }
         if cd_str != self.last_next_up_cd {
             self.last_next_up_cd = cd_str.clone();
-            window.set_text_paint_only(self.next_up_countdown, cd_str);
+            self.next_up_countdown.set_text(window, cd_str.as_str());
         }
     }
 
@@ -2355,293 +2414,179 @@ impl EconomicCalendarView {
                 self.pending_header_row_deduct = false;
             }
         }
-        let (_vp_w, vp_h, list_rect) = self.measure_list_viewport(ui.window);
-        let list_rect_changed = !rects_close(list_rect, self.last_list_rect);
-        self.last_list_rect = list_rect;
-
-        let vis_range = engine.visible_window(scroll_y, vp_h, 2);
-        let event_h = self.list_tier.row_heights().event.max(1.0);
-        let tier_slots = if vp_h.is_finite() && vp_h > 0.0 {
-            (vp_h / event_h).ceil() as usize + 6
-        } else {
-            16
-        };
-        let max_slots_needed = vis_range.len().max(tier_slots).max(16);
-        self.ensure_slot_capacity(ui, max_slots_needed);
-
-        let sticky = engine.sticky_day_header_at(scroll_y);
-        let sticky_bottom = sticky.map_or(0.0, |s| {
-            (STICKY_HEADER_HEIGHT_PX + s.push_up_offset_y).max(0.0)
-        });
-        if force_styles || (self.last_rows_clip_y - sticky_bottom).abs() > 0.05 {
-            self.last_rows_clip_y = sticky_bottom;
-            ui.window.set_motion_scalar(
-                self.rows_clip_host,
-                PropertyKind::TranslateY,
-                sticky_bottom,
-            );
-        }
-
-        let vis_len = vis_range.len().min(self.row_slots.len());
-        let first_row = vis_range.start;
-        let frac = if vis_len > 0 && first_row < engine.row_offsets.len() {
-            scroll_y - engine.row_offsets[first_row]
-        } else {
-            0.0
-        };
-        let next_ty = -frac - sticky_bottom;
-        if force_styles || (self.last_rows_translate_y - next_ty).abs() > 0.05 {
-            self.last_rows_translate_y = next_ty;
-            ui.window
-                .set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, next_ty);
-        }
-
-        let need_flash_reconcile = !flash.is_empty() || self.any_slot_flash_active;
-        if need_flash_reconcile {
-            self.prev_slot_ids_scratch.clear();
-            for slot in self.row_slots.iter().take(vis_len) {
-                self.prev_slot_ids_scratch.push(slot.cache.event_id.clone());
-            }
-
-            self.visible_ids_scratch.clear();
-            for row_idx in vis_range.clone().take(vis_len) {
-                let eid = match engine.rows[row_idx] {
-                    DisplayRow::Event(ev_idx) => engine
-                        .active_dataset()
-                        .and_then(|ds| ds.events.get(ev_idx))
-                        .map(|ev| ev.raw.event_id.clone()),
-                    _ => None,
-                };
-                self.visible_ids_scratch.push(eid);
-            }
-
-            let now_s = ui.window.clock_s();
-            let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
-            flash.reconcile_slots(
-                &self.visible_ids_scratch,
-                &self.prev_slot_ids_scratch,
-                now_s,
-                reduce_motion,
-                &mut self.flash_actions_scratch,
-            );
-        }
-
+        let (_vp_w, vp_h, _list_rect) = self.measure_list_viewport(ui.window);
         let today = local_today(now_ms, zone);
         let now_i64 = now_ms.as_i64();
-        let is_narrow = self.list_tier == ListWidthTier::Narrow;
-        let show_surprise = self.list_tier.shows_surprise();
-        let show_cat = self.list_tier.shows_category_chip();
-        let has_pins = !config.pinned_series.is_empty() || !config.pinned_events.is_empty();
-        let use_pin_cache = has_pins && engine.pin_index_matches(config);
-        let mut any_flash_active = false;
+        let now_s = ui.window.clock_s();
+        let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
+        if reduce_motion && !flash.is_empty() {
+            flash.clear();
+        }
 
-        for (slot_idx, row_idx) in vis_range.take(vis_len).enumerate() {
-            let row_h = engine.row_heights[row_idx];
-            let row_kind = engine.rows[row_idx];
-            let flash_action = if need_flash_reconcile {
-                self.flash_actions_scratch
-                    .get(slot_idx)
-                    .copied()
-                    .unwrap_or(CalendarSlotFlashAction::EnsureOff)
+        if engine.rows.is_empty() {
+            self.keys_scratch.clear();
+            self.sticky_groups_scratch.clear();
+            self.cached_day_headers.clear();
+            self.cached_sticky_sig = None;
+            self.cached_list_sig = None;
+            self.sticky_bottom_px.set(0.0);
+            self.list.clear_content(ui.window);
+        } else {
+            let list_sig = (engine.view_rebuild_count(), today, lang.current());
+            if self.cached_list_sig != Some(list_sig)
+                || self.keys_scratch.len() != engine.rows.len()
+            {
+                self.cached_list_sig = Some(list_sig);
+                self.keys_scratch.clear();
+                self.keys_scratch.reserve(engine.rows.len());
+                let ds = engine.active_dataset();
+                for (row_idx, row_kind) in engine.rows.iter().enumerate() {
+                    let key = match *row_kind {
+                        DisplayRow::DayHeader { date, .. } => key_for_day_header(date),
+                        DisplayRow::NowDivider { .. } => key_for_now_divider(),
+                        DisplayRow::Event(ev_idx) => ds
+                            .and_then(|d| d.event_id_hashes.get(ev_idx))
+                            .copied()
+                            .map_or_else(|| key_for_reserve(row_idx), key_for_event_hash),
+                    };
+                    self.keys_scratch.push(key);
+                }
+                let sticky_sig = (today, lang.current());
+                if self.cached_sticky_sig != Some(sticky_sig)
+                    || self.cached_day_headers != engine.day_headers
+                {
+                    self.cached_sticky_sig = Some(sticky_sig);
+                    self.cached_day_headers.clear();
+                    self.cached_day_headers
+                        .extend_from_slice(&engine.day_headers);
+                    self.sticky_groups_scratch.clear();
+                    self.sticky_groups_scratch.reserve(engine.day_headers.len());
+                    for dh in &engine.day_headers {
+                        self.sticky_groups_scratch.push(StickyGroupSpan {
+                            start_row: dh.row_index,
+                            label: format_day_header(dh.date, today, dh.count, tr),
+                        });
+                    }
+                }
+            }
+
+            let prev_mounts = self.list.stats().slot_mounts;
+            let has_pins = !config.pinned_series.is_empty() || !config.pinned_events.is_empty();
+            let use_pin_cache = has_pins && engine.pin_index_matches(config);
+
+            let min_eff_h = 28.0;
+            let needed_steady = if vp_h.is_finite() && vp_h > 1.0 {
+                ((vp_h / min_eff_h).ceil() as usize + 2 + LIST_OVERSCAN_ROWS * 2)
+                    .min(engine.rows.len())
             } else {
-                CalendarSlotFlashAction::EnsureOff
+                0
             };
-            let slot = &mut self.row_slots[slot_idx];
-
-            let desired_mode = match row_kind {
-                DisplayRow::DayHeader { .. } => SlotMode::DayHeader,
-                DisplayRow::NowDivider { .. } => SlotMode::NowDivider,
-                DisplayRow::Event(_) if is_narrow => SlotMode::EventNarrow,
-                DisplayRow::Event(_) => SlotMode::EventWide,
-            };
-
-            let mode_changed = slot.cache.mode != Some(desired_mode);
-            if mode_changed {
-                apply_slot_mode_visibility(ui.window, &theme, slot, desired_mode);
-                slot.cache.mode = Some(desired_mode);
-                bump_slot_update();
-            }
-
-            if (slot.last_height - row_h).abs() > 0.25 {
-                let _ = ui.window.set_layout_style(
-                    slot.root,
-                    ls().width_percent(1.0)
-                        .height(px(row_h))
-                        .flex_shrink(0.0)
-                        .relative(),
+            if prev_mounts == 0
+                && needed_steady > 0
+                && vp_h.is_finite()
+                && vp_h >= (needed_steady as f32).max(8.0)
+            {
+                self.reserve_keys_scratch.clear();
+                self.reserve_heights_scratch.clear();
+                self.reserve_keys_scratch
+                    .extend((0..needed_steady).map(key_for_reserve));
+                self.reserve_heights_scratch.resize(needed_steady, 1.0);
+                let mut pre_ctx = CalBindCtx {
+                    lang,
+                    tr,
+                    engine,
+                    config,
+                    flash,
+                    actions: &self.actions,
+                    selected_event_id,
+                    today,
+                    now_i64,
+                    now_s,
+                    reduce_motion,
+                    list_tier: self.list_tier,
+                    has_pins,
+                    use_pin_cache,
+                    force_styles: false,
+                };
+                self.list.sync_variable(
+                    ui,
+                    &self.reserve_keys_scratch,
+                    &self.reserve_heights_scratch,
+                    &[],
+                    |_| CalRowItem::Reserve,
+                    &mut pre_ctx,
                 );
-                slot.last_height = row_h;
             }
 
-            match row_kind {
-                DisplayRow::DayHeader { date, count } => {
-                    let text = format_day_header(date, today, count, tr);
-                    if force_styles || slot.cache.day_header_text != text {
-                        slot.cache.day_header_text = text.clone();
-                        ui.window.set_text_paint_only(slot.day_text, text);
-                        bump_slot_update();
-                    }
-                    slot.cache.event_id = None;
-                    if slot.flash_active {
-                        apply_slot_flash_action(
-                            ui.window,
-                            &theme,
-                            slot,
-                            CalendarSlotFlashAction::EnsureOff,
-                            force_styles,
-                        );
-                    }
-                }
-                DisplayRow::NowDivider { .. } => {
-                    let now_lbl = lang.text("widget.economic_calendar.now");
-                    if force_styles || slot.cache.now_text != now_lbl {
-                        slot.cache.now_text = now_lbl.clone();
-                        ui.window.set_text_paint_only(slot.now_text, now_lbl);
-                        let _ = ui.window.set_visual_style(
-                            slot.now_pill,
-                            bg_vis(p.accent_soft, theme.radius.base),
-                        );
-                        let _ = ui.window.set_visual_style(
-                            slot.now_line,
-                            VisualStyle::default().with_background(p.accent.with_opacity(0.45)),
-                        );
-                        ui.window.set_text_color(slot.now_text, p.accent);
-                        bump_slot_update();
-                    }
-                    slot.cache.event_id = None;
-                    if slot.flash_active {
-                        apply_slot_flash_action(
-                            ui.window,
-                            &theme,
-                            slot,
-                            CalendarSlotFlashAction::EnsureOff,
-                            force_styles,
-                        );
-                    }
-                }
-                DisplayRow::Event(ev_idx) => {
-                    let Some(ev) = engine.active_dataset().and_then(|ds| ds.events.get(ev_idx))
-                    else {
-                        continue;
-                    };
-                    let selected =
-                        selected_event_id.is_some_and(|sel| sel == ev.raw.event_id.as_str());
-                    let pinned = if !has_pins {
-                        false
-                    } else if use_pin_cache {
-                        engine.is_pinned_fast(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
-                    } else {
-                        config.is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
-                    };
-                    let past = ev.is_past_at(now_i64, today);
-                    let remaining_ms = ev.at_ms.map(|at| at - now_i64);
-                    let imminent = remaining_ms
-                        .filter(|&r| r > 0 && r < IMMINENT_WINDOW_MS)
-                        .and_then(format_imminent_badge)
-                        .unwrap_or_default();
-                    let time_text = format_hhmm(ev.local_hhmm, tr);
-
-                    let tier_changed = slot.cache.tier != Some(self.list_tier);
-                    let id_changed =
-                        slot.cache.event_id.as_deref() != Some(ev.raw.event_id.as_str());
-
-                    if force_styles || mode_changed || slot.cache.selected != selected {
-                        if slot.cache.selected != selected && !mode_changed {
-                            ui.window.cancel_node_animations(slot.root);
-                        }
-                        slot.cache.selected = selected;
-                        let (vis, rest_bg) = if selected {
-                            (bg_vis(p.accent_soft, theme.radius.base), p.accent_soft)
-                        } else {
-                            (
-                                theme.surface_visual(SurfaceRole::FlatRow),
-                                Color::TRANSPARENT,
-                            )
-                        };
-                        let _ = ui.window.set_visual_style(slot.root, vis);
-                        ui.window
-                            .set_state_style(slot.root, build_row_state_style(&theme, rest_bg));
-                    }
-
-                    if force_styles
-                        || id_changed
-                        || slot.cache.importance != Some(ev.raw.importance)
-                    {
-                        let edge_vis = if ev.raw.importance == CalendarImportance::High {
-                            VisualStyle::default().with_background(p.danger)
-                        } else {
-                            VisualStyle::default()
-                        };
-                        let _ = ui.window.set_visual_style(slot.imp_edge, edge_vis);
-                    }
-
-                    let layout_force = force_styles || tier_changed || mode_changed;
-                    let cell_sync = SlotCellSync {
-                        ev,
-                        time_text: &time_text,
-                        imminent_text: &imminent,
-                        pinned,
-                        past,
-                        show_surprise,
-                        show_cat,
-                        force: layout_force || id_changed,
-                        layout_force,
-                    };
-                    if is_narrow {
-                        sync_narrow_slot_cells(ui.window, &theme, slot, &cell_sync);
-                    } else {
-                        sync_wide_slot_cells(ui.window, &theme, tr, slot, &cell_sync);
-                    }
-
-                    slot.cache.importance = Some(ev.raw.importance);
-                    if id_changed {
-                        slot.cache.event_id = Some(ev.raw.event_id.clone());
-                    }
-                    slot.cache.tier = Some(self.list_tier);
-                    if need_flash_reconcile || slot.flash_active {
-                        apply_slot_flash_action(
-                            ui.window,
-                            &theme,
-                            slot,
-                            flash_action,
-                            force_styles,
-                        );
-                    }
-                    any_flash_active |= slot.flash_active;
-                }
+            if (self.list.scroll_y() - scroll_y).abs() > 0.01
+                && scroll_y <= self.list.max_scroll() + 0.01
+            {
+                self.list.set_scroll_y(ui.window, scroll_y);
             }
-        }
 
-        for slot in self.row_slots.iter_mut().skip(vis_len) {
-            if slot.cache.mode != Some(SlotMode::Inactive) {
-                apply_slot_mode_visibility(ui.window, &theme, slot, SlotMode::Inactive);
-                slot.cache.mode = Some(SlotMode::Inactive);
-                slot.cache.event_id = None;
-                slot.cache.selected = false;
-                slot.cache.importance = None;
-                if slot.flash_active {
-                    apply_slot_flash_action(
-                        ui.window,
-                        &theme,
-                        slot,
-                        CalendarSlotFlashAction::EnsureOff,
-                        false,
-                    );
-                }
-            }
-            any_flash_active |= slot.flash_active;
-        }
-        self.any_slot_flash_active = any_flash_active;
-
-        self.sync_sticky_header(
-            ui.window,
-            StickySyncInput {
+            let mut bind_ctx = CalBindCtx {
+                lang,
                 tr,
-                sticky,
+                engine,
+                config,
+                flash,
+                actions: &self.actions,
+                selected_event_id,
                 today,
+                now_i64,
+                now_s,
+                reduce_motion,
+                list_tier: self.list_tier,
+                has_pins,
+                use_pin_cache,
                 force_styles,
-            },
-        );
+            };
+            let ds = engine.active_dataset();
+            self.list.sync_variable(
+                ui,
+                &self.keys_scratch,
+                &engine.row_heights,
+                &self.sticky_groups_scratch,
+                |row_idx| match engine.rows[row_idx] {
+                    DisplayRow::DayHeader { date, count } => CalRowItem::DayHeader { date, count },
+                    DisplayRow::NowDivider { .. } => CalRowItem::NowDivider,
+                    DisplayRow::Event(ev_idx) => ds
+                        .and_then(|d| d.events.get(ev_idx))
+                        .map_or(CalRowItem::Reserve, CalRowItem::Event),
+                },
+                &mut bind_ctx,
+            );
+
+            let clamped_target = clamp_f32(scroll_y, 0.0, self.list.max_scroll());
+            if (self.list.scroll_y() - clamped_target).abs() > 0.05 {
+                self.list.set_scroll_y(ui.window, clamped_target);
+                let _ = self.list.sync_scroll(
+                    ui,
+                    &self.sticky_groups_scratch,
+                    |row_idx| match engine.rows[row_idx] {
+                        DisplayRow::DayHeader { date, count } => {
+                            CalRowItem::DayHeader { date, count }
+                        }
+                        DisplayRow::NowDivider { .. } => CalRowItem::NowDivider,
+                        DisplayRow::Event(ev_idx) => ds
+                            .and_then(|d| d.events.get(ev_idx))
+                            .map_or(CalRowItem::Reserve, CalRowItem::Event),
+                    },
+                    &mut bind_ctx,
+                );
+            }
+
+            if self.list.stats().slot_mounts > prev_mounts {
+                bump_slot_pool_rebuild();
+            }
+
+            let sticky = engine.sticky_day_header_at(self.list.scroll_y());
+            let sticky_bottom = sticky.map_or(0.0, |s| {
+                (STICKY_HEADER_HEIGHT_PX + s.push_up_offset_y).max(0.0)
+            });
+            self.sticky_bottom_px.set(sticky_bottom);
+            flash.prune(now_s);
+        }
 
         let was_jump_vis = self.jump_pill_visible;
         if show_jump_now != was_jump_vis {
@@ -2650,7 +2595,7 @@ impl EconomicCalendarView {
                 self.jump_pill_btn,
                 if show_jump_now {
                     VisualStyle::default()
-                        .with_background(blend_over(p.glass_floating, p.canvas))
+                        .with_background(blend_over(p.glass_floating, p.window_backdrop))
                         .with_radius(theme.radius.base)
                         .with_shadow(p.shadow_floating)
                 } else {
@@ -2659,6 +2604,14 @@ impl EconomicCalendarView {
             );
             ui.window
                 .set_pointer_transparent(self.jump_pill_btn, !show_jump_now);
+            ui.window.set_focus_policy(
+                self.jump_pill_btn,
+                if show_jump_now {
+                    FocusPolicy::TabStop
+                } else {
+                    FocusPolicy::None
+                },
+            );
         }
         if show_jump_now && (now_above != self.jump_pill_now_above || !was_jump_vis) {
             self.jump_pill_now_above = now_above;
@@ -2673,61 +2626,63 @@ impl EconomicCalendarView {
                 p.accent,
             );
         }
-
-        let sb_state = (vp_h, engine.total_height, scroll_y);
-        if force_styles
-            || list_rect_changed
-            || (sb_state.0 - self.last_scrollbar_state.0).abs() > 0.25
-            || (sb_state.1 - self.last_scrollbar_state.1).abs() > 0.25
-            || (sb_state.2 - self.last_scrollbar_state.2).abs() > 0.25
-        {
-            self.last_scrollbar_state = sb_state;
-            self.scrollbar
-                .sync(ui.window, vp_h, engine.total_height, scroll_y);
-        }
     }
 
-    fn sync_sticky_header(&mut self, window: &mut Window, input: StickySyncInput<'_>) {
-        let StickySyncInput {
-            tr,
-            sticky,
-            today,
-            force_styles,
-        } = input;
-        let Some(state) = sticky else {
-            if self.sticky_header.visible || force_styles {
-                self.sticky_header.visible = false;
-                if (self.sticky_header.last_push_y + STICKY_HEADER_HEIGHT_PX).abs() > 0.05
-                    || force_styles
-                {
-                    self.sticky_header.last_push_y = -STICKY_HEADER_HEIGHT_PX;
-                    window.set_motion_scalar(
-                        self.sticky_header.root,
-                        PropertyKind::TranslateY,
-                        -STICKY_HEADER_HEIGHT_PX,
-                    );
-                }
-                if !self.sticky_header.last_text.is_empty() {
-                    self.sticky_header.last_text = SmolStr::new_static("");
-                    window.set_text_paint_only(self.sticky_header.text, SmolStr::new_static(""));
-                }
-            }
+    pub fn rebind_visible_list(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &CalendarEngine,
+        config: &EconomicCalendarConfig,
+        flash: &mut CalendarFlashTracker,
+        selected_event_id: Option<&str>,
+        zone: UtcOffset,
+        now_ms: UnixMillis,
+    ) {
+        if engine.rows.is_empty() {
             return;
+        }
+        let theme = ui.theme.clone();
+        let tr = lang.translate();
+        let today = local_today(now_ms, zone);
+        let now_i64 = now_ms.as_i64();
+        let now_s = ui.window.clock_s();
+        let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
+        if reduce_motion && !flash.is_empty() {
+            flash.clear();
+        }
+        let has_pins = !config.pinned_series.is_empty() || !config.pinned_events.is_empty();
+        let use_pin_cache = has_pins && engine.pin_index_matches(config);
+        let mut bind_ctx = CalBindCtx {
+            lang,
+            tr,
+            engine,
+            config,
+            flash,
+            actions: &self.actions,
+            selected_event_id,
+            today,
+            now_i64,
+            now_s,
+            reduce_motion,
+            list_tier: self.list_tier,
+            has_pins,
+            use_pin_cache,
+            force_styles: false,
         };
-
-        self.sticky_header.visible = true;
-
-        let text = format_day_header(state.date, today, state.count, tr);
-        if force_styles || self.sticky_header.last_text != text {
-            self.sticky_header.last_text = text.clone();
-            window.set_text_paint_only(self.sticky_header.text, text);
-        }
-
-        let push = state.push_up_offset_y;
-        if force_styles || (push - self.sticky_header.last_push_y).abs() > 0.05 {
-            self.sticky_header.last_push_y = push;
-            window.set_motion_scalar(self.sticky_header.root, PropertyKind::TranslateY, push);
-        }
+        let ds = engine.active_dataset();
+        self.list.rebind_visible(
+            ui,
+            |row_idx| match engine.rows[row_idx] {
+                DisplayRow::DayHeader { date, count } => CalRowItem::DayHeader { date, count },
+                DisplayRow::NowDivider { .. } => CalRowItem::NowDivider,
+                DisplayRow::Event(ev_idx) => ds
+                    .and_then(|d| d.events.get(ev_idx))
+                    .map_or(CalRowItem::Reserve, CalRowItem::Event),
+            },
+            &mut bind_ctx,
+        );
+        flash.prune(now_s);
     }
 
     pub fn sync_1hz_countdowns(
@@ -2745,7 +2700,17 @@ impl EconomicCalendarView {
         let is_narrow = self.list_tier == ListWidthTier::Narrow;
         let p = theme.palette;
 
-        for slot in &mut self.row_slots {
+        let vis_range = self.list.visible_range();
+        for row_idx in vis_range {
+            let Some(&key) = self.keys_scratch.get(row_idx) else {
+                continue;
+            };
+            if !is_event_key(key) {
+                continue;
+            }
+            let Some(slot) = self.list.slot_for_key_mut(&key) else {
+                continue;
+            };
             if !matches!(
                 slot.cache.mode,
                 Some(SlotMode::EventWide | SlotMode::EventNarrow)
@@ -2779,12 +2744,14 @@ impl EconomicCalendarView {
                     if was_vis != now_vis {
                         let _ = window.set_visual_style(slot.n_imminent_badge, vis);
                     }
-                    window.set_text_paint_only(slot.n_imminent_text, next_imminent);
+                    slot.n_imminent_text
+                        .set_text(window, next_imminent.as_str());
                 } else {
                     if was_vis != now_vis {
                         let _ = window.set_visual_style(slot.s_imminent_badge, vis);
                     }
-                    window.set_text_paint_only(slot.s_imminent_text, next_imminent);
+                    slot.s_imminent_text
+                        .set_text(window, next_imminent.as_str());
                 }
             }
 
@@ -2801,11 +2768,11 @@ impl EconomicCalendarView {
                     p.text_secondary
                 };
                 if is_narrow {
-                    window.set_text_color(slot.n_name_text, title_col);
-                    window.set_text_color(slot.n_time_text, time_col);
+                    slot.n_name_text.set_color(window, title_col);
+                    slot.n_time_text.set_color(window, time_col);
                 } else {
-                    window.set_text_color(slot.s_name_text, title_col);
-                    window.set_text_color(slot.s_time_text, time_col);
+                    slot.s_name_text.set_color(window, title_col);
+                    slot.s_time_text.set_color(window, time_col);
                 }
             }
         }
@@ -2842,7 +2809,11 @@ impl EconomicCalendarView {
         }
 
         if let Some(ds) = engine.active_dataset() {
-            for slot in &self.row_slots {
+            let vis_len = self.list.visible_range().len();
+            for vi in 0..vis_len {
+                let Some(slot) = self.list.slot_for_visible(vi) else {
+                    continue;
+                };
                 if !matches!(
                     slot.cache.mode,
                     Some(SlotMode::EventWide | SlotMode::EventNarrow)
@@ -2982,9 +2953,8 @@ impl EconomicCalendarView {
             return None;
         }
         let local_y = screen_pos.y.value() - rect.origin.y.value();
-        if self.sticky_header.visible
-            && local_y < STICKY_HEADER_HEIGHT_PX + self.sticky_header.last_push_y
-        {
+        let sb = self.sticky_bottom_px.get();
+        if sb > 0.0 && local_y < sb {
             return None;
         }
         let content_y = scroll_y + local_y;
@@ -3899,7 +3869,8 @@ impl EconomicCalendarView {
         let theme = ctx.theme.clone();
         let p = theme.palette;
 
-        self.scrollbar.sync_theme(ctx.window, &theme);
+        self.list.sync_theme(ctx.window, &theme);
+        self.cached_list_sig = None;
         self.row_hover
             .apply_theme_and_locale(ctx.window, &theme, lang);
         self.dock_inspector
@@ -3913,17 +3884,13 @@ impl EconomicCalendarView {
             self.next_up_divider,
             VisualStyle::default().with_background(p.divider),
         );
-        let _ = ctx.window.set_visual_style(
-            self.sticky_header.root,
-            VisualStyle::default().with_background(p.section_card),
-        );
-        ctx.window
-            .set_text_color(self.sticky_header.text, p.text_primary);
-        ctx.window
-            .set_text_color(self.next_up_prefix, p.text_secondary);
-        ctx.window.set_text_color(self.next_up_name, p.text_primary);
-        ctx.window.set_text_color(self.next_up_countdown, p.accent);
-        attach_row_motion(ctx, self.next_up_strip, Color::TRANSPARENT, false);
+        self.next_up_item.sync_theme(ctx.window, &theme);
+        self.next_up_prefix
+            .sync_theme(ctx.window, &theme, p.text_secondary);
+        self.next_up_name
+            .sync_theme(ctx.window, &theme, p.text_primary);
+        self.next_up_countdown
+            .sync_theme(ctx.window, &theme, p.accent);
         self.last_next_up_kind = None;
 
         let _ = self.search_input.set_placeholder(
@@ -3942,7 +3909,7 @@ impl EconomicCalendarView {
             .set_a11y_label(self.body_root, widget_name.clone());
         ctx.window
             .set_a11y_label(self.toolbar_row, widget_name.clone());
-        ctx.window.set_a11y_label(self.list_stage, widget_name);
+        ctx.window.set_a11y_label(self.list.root(), widget_name);
 
         let _ = ctx.window.set_text(
             self.hdr_actual,
@@ -3987,7 +3954,7 @@ impl EconomicCalendarView {
             self.jump_pill_btn,
             if self.jump_pill_visible {
                 VisualStyle::default()
-                    .with_background(blend_over(p.glass_floating, p.canvas))
+                    .with_background(blend_over(p.glass_floating, p.window_backdrop))
                     .with_radius(theme.radius.base)
                     .with_shadow(p.shadow_floating)
             } else {
@@ -4012,537 +3979,791 @@ impl EconomicCalendarView {
             .set_text_color(self.footer_right_text, p.text_muted);
         ctx.window
             .set_text_color(self.empty_notice_text, p.text_muted);
-
-        for slot in &mut self.row_slots {
-            slot.cache.mode = None;
-            slot.cache.day_header_text = SmolStr::new_static("");
-            slot.cache.now_text = SmolStr::new_static("");
-            slot.cache.cat_text = SmolStr::new_static("");
-            slot.cache.importance = None;
-            slot.last_flash_outcome = None;
-            if !slot.flash_active {
-                let _ = ctx
-                    .window
-                    .set_visual_style(slot.flash_bg, VisualStyle::default());
-            }
-        }
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
         self.close_popup_immediately(window);
         self.row_hover.unmount(window);
         self.dock_inspector.unmount(window);
-        for slot in &self.row_slots {
-            window.cancel_node_animations(slot.flash_bg);
-        }
+        self.list.clear_content(window);
     }
+}
 
-    fn ensure_slot_capacity(&mut self, ui: &mut UiContext<'_>, needed: usize) {
-        if self.row_slots.len() < needed {
-            bump_slot_pool_rebuild();
-            while self.row_slots.len() < needed {
-                let slot_idx = self.row_slots.len();
-                let slot = mount_row_slot(ui, self.rows_layer, slot_idx, Rc::clone(&self.actions));
-                self.row_slots.push(slot);
-            }
+fn pin_tint_colors(theme: &Theme, pinned: bool) -> ButtonTintColors {
+    let p = theme.palette;
+    if pinned {
+        ButtonTintColors::accent(theme)
+    } else {
+        ButtonTintColors {
+            rest: p.text_dim,
+            hover: p.text_primary,
+            pressed: p.text_primary.with_opacity(0.72),
         }
     }
 }
 
-fn mount_row_slot(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    slot_idx: usize,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> RowSlotDom {
-    let theme = ui.theme.clone();
-    let p = theme.palette;
+impl RowSlot for CalRowSlot {
+    type Item<'a> = CalRowItem<'a>;
+    type Context<'a> = CalBindCtx<'a>;
 
-    let root = ui.mount_box(
-        parent,
-        ls().width_percent(1.0)
-            .height(px(28.0))
-            .flex_shrink(0.0)
-            .relative(),
-        VisualStyle::default(),
-    );
-    ui.set_cursor(root, Cursor::Pointer);
-    ui.window.set_pointer_transparent(root, true);
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let theme = ctx.theme.clone();
+        let p = theme.palette;
+        let root = host.row_node;
+        ctx.set_cursor(root, Cursor::Pointer);
 
-    let flash_bg = ui.mount_box(
-        root,
-        ls().absolute().inset_all(px(0.0)),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(flash_bg, true);
-    ui.window
-        .set_motion_scalar(flash_bg, PropertyKind::Opacity, 0.0);
+        let flash = RowFlashHandle::mount_overlay(ctx, host.backdrop_slot.flash_host, p.accent);
+        let pin_sink: Rc<RefCell<Option<Rc<RefCell<Vec<ViewAction>>>>>> =
+            Rc::new(RefCell::new(None));
+        let bound_event_id: Rc<RefCell<Option<SmolStr>>> = Rc::new(RefCell::new(None));
 
-    let imp_edge = ui.mount_box(
-        root,
-        ls().absolute()
-            .inset_xy(px(0.0), px(2.0))
-            .width(px(2.0))
-            .height_percent(0.85),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(imp_edge, true);
-
-    let day_box = ui.mount_box(
-        root,
-        row_c(0.0)
-            .absolute()
-            .inset_all(px(0.0))
-            .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(day_box, true);
-    let day_text = ui.mount_text_styled(
-        day_box,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
-            TextRole::CompactLabel,
-            p.text_primary,
-            TextAlign::Start,
-        ),
-        ls().width_percent(1.0).min_width(px(0.0)),
-    );
-    ui.window.set_pointer_transparent(day_text, true);
-
-    let now_box = mount_box_plain(
-        ui,
-        root,
-        row_c(6.0)
-            .absolute()
-            .inset_all(px(0.0))
-            .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
-    );
-    ui.window.set_pointer_transparent(now_box, true);
-    let now_pill = ui.mount_box(
-        now_box,
-        row_c(0.0)
-            .height(px(18.0))
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-            .flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(now_pill, true);
-    let now_text = ui.mount_text_styled(
-        now_pill,
-        SmolStr::new_static(""),
-        single_line_ts(&theme, TextRole::CompactLabel, p.accent, TextAlign::Center),
-        ls().min_width(px(34.0)),
-    );
-    ui.window.set_pointer_transparent(now_text, true);
-    let now_line = ui.mount_box(
-        now_box,
-        ls().flex_grow(1.0).height(px(1.0)),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(now_line, true);
-
-    let single_box = mount_box_plain(
-        ui,
-        root,
-        row_c(COL_GAP_PX)
-            .absolute()
-            .inset_all(px(0.0))
-            .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
-    );
-    ui.window.set_pointer_transparent(single_box, true);
-
-    let s_pin_btn = ui.mount_box(
-        single_box,
-        row_c(0.0)
-            .width(px(PIN_COL_W))
-            .height(px(22.0))
-            .justify_center()
-            .flex_shrink(0.0),
-        VisualStyle::default().with_radius(theme.radius.base),
-    );
-    ui.set_cursor(s_pin_btn, Cursor::Pointer);
-    ui.window.set_pointer_transparent(s_pin_btn, true);
-    let s_pin_icon = Icon::new(IconName::Star)
-        .size(IconSize::Xs.px())
-        .color(p.text_dim)
-        .mount(ui, s_pin_btn);
-    ui.window.set_pointer_transparent(s_pin_icon, true);
-    let _ = ui
-        .window
-        .set_visual_style(s_pin_icon, VisualStyle::default().with_opacity(0.0));
-
-    let s_time_box = mount_box_plain(
-        ui,
-        single_box,
-        row_c(3.0).width(px(TIME_COL_W)).flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_time_box, true);
-    let s_time_text = ui.mount_text_styled(
-        s_time_box,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
-            TextRole::NumericCompact,
-            p.text_secondary,
-            TextAlign::Start,
-        ),
-        ls().width(px(40.0)).flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_time_text, true);
-    let s_imminent_badge = mount_box_plain(
-        ui,
-        s_time_box,
-        row_c(0.0)
-            .width(px(32.0))
-            .height(px(16.0))
-            .justify_center()
-            .flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_imminent_badge, true);
-    let s_imminent_text = ui.mount_text_styled(
-        s_imminent_badge,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
-            TextRole::NumericCompact,
-            p.warning,
-            TextAlign::Center,
-        ),
-        ls().width_percent(1.0),
-    );
-    ui.window.set_pointer_transparent(s_imminent_text, true);
-
-    let s_country_text = ui.mount_text_styled(
-        single_box,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
-            TextRole::CompactLabel,
-            p.text_secondary,
-            TextAlign::Start,
-        ),
-        ls().width(px(COUNTRY_COL_W)).flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_country_text, true);
-
-    let s_imp_wrap = mount_box_plain(
-        ui,
-        single_box,
-        row_c(2.0)
-            .width(px(IMP_COL_W))
-            .justify_center()
-            .flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_imp_wrap, true);
-    let s_imp_bars = std::array::from_fn(|i| {
-        let h = match i {
-            0 => 5.0,
-            1 => 8.0,
-            _ => 11.0,
-        };
-        let b = box_bg(
-            ui,
-            s_imp_wrap,
-            ls().size(px(2.5), px(h)).flex_shrink(0.0),
-            p.text_dim,
-            theme.radius.none,
+        let imp_edge = ctx.mount_box(
+            root,
+            ls().absolute()
+                .inset_xy(px(0.0), px(2.0))
+                .width(px(2.0))
+                .height_percent(0.85),
+            VisualStyle::default(),
         );
-        ui.window.set_pointer_transparent(b, true);
-        let _ = ui
-            .window
-            .set_visual_style(b, VisualStyle::default().with_opacity(0.0));
-        b
-    });
+        ctx.window.set_pointer_transparent(imp_edge, true);
 
-    let s_name_box = mount_box_plain(
-        ui,
-        single_box,
-        row_c(4.0)
-            .flex_grow(1.0)
-            .flex_basis(px(0.0))
-            .min_width(px(80.0)),
-    );
-    ui.window.set_pointer_transparent(s_name_box, true);
-    let s_name_text = mount_ellipsis(
-        ui,
-        s_name_box,
-        SmolStr::new_static(""),
-        TextRole::Body,
-        p.text_primary,
-    );
-    let s_cat_badge = mount_box_plain(
-        ui,
-        s_name_box,
-        row_c(0.0)
-            .width(px(68.0))
-            .height(px(16.0))
-            .padding(LogicalEdges::xy(px(4.0), px(0.0)))
-            .justify_center()
-            .flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_cat_badge, true);
-    let s_cat_text = ui.mount_text_styled(
-        s_cat_badge,
-        SmolStr::new_static(""),
-        single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Center),
-        ls().width_percent(1.0),
-    );
-    ui.window.set_pointer_transparent(s_cat_text, true);
-
-    let s_actual_text = ui.mount_text_styled(
-        single_box,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
-            TextRole::NumericCompact,
+        let day_box = ctx.mount_box(
+            root,
+            row_c(0.0)
+                .absolute()
+                .inset_all(px(0.0))
+                .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(day_box, true);
+        let day_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
             p.text_primary,
-            TextAlign::End,
-        ),
-        ls().width(px(ACTUAL_COL_W)).flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_actual_text, true);
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width_percent(1.0).min_width(px(0.0)))
+        .mount(ctx, day_box, "");
 
-    let s_surprise_text = ui.mount_text_styled(
-        single_box,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
+        let now_box = mount_box_plain(
+            ctx,
+            root,
+            row_c(6.0)
+                .absolute()
+                .inset_all(px(0.0))
+                .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
+        );
+        ctx.window.set_pointer_transparent(now_box, true);
+        let now_pill = ctx.mount_box(
+            now_box,
+            row_c(0.0)
+                .height(px(18.0))
+                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(now_pill, true);
+        let now_text = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::CompactLabel,
+            p.accent,
+        )
+        .align(TextAlign::Center)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().min_width(px(34.0)))
+        .mount(ctx, now_pill, "");
+        let now_line = ctx.mount_box(
+            now_box,
+            ls().flex_grow(1.0).height(px(1.0)),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(now_line, true);
+
+        let single_box = mount_box_plain(
+            ctx,
+            root,
+            row_c(COL_GAP_PX)
+                .absolute()
+                .inset_all(px(0.0))
+                .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
+        );
+        ctx.window.set_pointer_transparent(single_box, true);
+
+        let s_sink = Rc::clone(&pin_sink);
+        let s_eid = Rc::clone(&bound_event_id);
+        let s_pin_btn = Button::icon(IconName::Star, "Pin")
+            .style(ButtonStyle::TintOnly)
+            .size(ControlSize::Xs)
+            .icon_size(IconSize::Xs.px())
+            .tint_colors(pin_tint_colors(&theme, false))
+            .width_px(PIN_COL_W)
+            .height_px(22.0)
+            .mount_with(ctx, single_box, move || {
+                if let (Some(sink), Some(eid)) = (s_sink.borrow().as_ref(), s_eid.borrow().clone())
+                {
+                    sink.borrow_mut().push(ViewAction::ContextPin(eid));
+                }
+            });
+        ctx.window
+            .set_focus_policy(s_pin_btn.root(), FocusPolicy::None);
+        ctx.window.set_pointer_transparent(s_pin_btn.root(), true);
+        let _ = ctx
+            .window
+            .set_node_opacity_paint_only(s_pin_btn.root(), 0.0);
+
+        let s_time_box = mount_box_plain(
+            ctx,
+            single_box,
+            row_c(3.0).width(px(TIME_COL_W)).flex_shrink(0.0),
+        );
+        ctx.window.set_pointer_transparent(s_time_box, true);
+        let s_time_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
             TextRole::NumericCompact,
             p.text_secondary,
-            TextAlign::End,
-        ),
-        surprise_col_layout(true),
-    );
-    ui.window.set_pointer_transparent(s_surprise_text, true);
-
-    let s_forecast_text = ui.mount_text_styled(
-        single_box,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
-            TextRole::NumericCompact,
-            p.text_secondary,
-            TextAlign::End,
-        ),
-        ls().width(px(FORECAST_COL_W)).flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_forecast_text, true);
-
-    let s_prev_box = mount_box_plain(
-        ui,
-        single_box,
-        row_c(3.0)
-            .width(px(PREVIOUS_COL_W))
-            .justify_end()
-            .flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(s_prev_box, true);
-    let s_rev_dot = ui.mount_box(
-        s_prev_box,
-        ls().size(px(4.0), px(4.0)).flex_shrink(0.0),
-        bg_vis(p.warning, theme.radius.pill).with_opacity(0.0),
-    );
-    ui.window.set_pointer_transparent(s_rev_dot, true);
-    let s_prev_text = ui.mount_text_styled(
-        s_prev_box,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
-            TextRole::NumericCompact,
-            p.text_muted,
-            TextAlign::End,
-        ),
-        ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)),
-    );
-    ui.window.set_pointer_transparent(s_prev_text, true);
-
-    let narrow_box = mount_box_plain(
-        ui,
-        root,
-        col_w(2.0)
-            .absolute()
-            .inset_all(px(0.0))
-            .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(2.0))),
-    );
-    ui.window.set_pointer_transparent(narrow_box, true);
-    let n_line1 = mount_box_plain(
-        ui,
-        narrow_box,
-        row_c(4.0).width_percent(1.0).height(px(20.0)),
-    );
-    ui.window.set_pointer_transparent(n_line1, true);
-    let n_time_text = ui.mount_text_styled(
-        n_line1,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
-            TextRole::NumericCompact,
-            p.text_secondary,
-            TextAlign::Start,
-        ),
-        ls().width(px(38.0)).flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(n_time_text, true);
-    let n_imminent_badge = mount_box_plain(
-        ui,
-        n_line1,
-        row_c(0.0)
-            .width(px(30.0))
-            .height(px(16.0))
-            .justify_center()
-            .flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(n_imminent_badge, true);
-    let n_imminent_text = ui.mount_text_styled(
-        n_imminent_badge,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width(px(40.0)).flex_shrink(0.0))
+        .mount(ctx, s_time_box, "");
+        let s_imminent_badge = mount_box_plain(
+            ctx,
+            s_time_box,
+            row_c(0.0)
+                .width(px(32.0))
+                .height(px(16.0))
+                .justify_center()
+                .flex_shrink(0.0),
+        );
+        ctx.window.set_pointer_transparent(s_imminent_badge, true);
+        let s_imminent_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
             TextRole::NumericCompact,
             p.warning,
-            TextAlign::Center,
-        ),
-        ls().width_percent(1.0),
-    );
-    ui.window.set_pointer_transparent(n_imminent_text, true);
-    let n_country_text = ui.mount_text_styled(
-        n_line1,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
+        )
+        .align(TextAlign::Center)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width_percent(1.0))
+        .mount(ctx, s_imminent_badge, "");
+
+        let s_country_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
             TextRole::CompactLabel,
             p.text_secondary,
-            TextAlign::Start,
-        ),
-        ls().width(px(24.0)).flex_shrink(0.0),
-    );
-    ui.window.set_pointer_transparent(n_country_text, true);
-    let n_name_text = ui.mount_text_styled(
-        n_line1,
-        SmolStr::new_static(""),
-        single_line_ts(&theme, TextRole::Body, p.text_primary, TextAlign::Start),
-        ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(120.0)),
-    );
-    ui.window.set_pointer_transparent(n_name_text, true);
-    let n_pin_btn = ui.mount_box(
-        n_line1,
-        row_c(0.0)
-            .size(px(20.0), px(20.0))
-            .justify_center()
-            .flex_shrink(0.0),
-        VisualStyle::default().with_radius(theme.radius.base),
-    );
-    ui.set_cursor(n_pin_btn, Cursor::Pointer);
-    ui.window.set_pointer_transparent(n_pin_btn, true);
-    let n_pin_icon = Icon::new(IconName::Star)
-        .size(IconSize::Xs.px())
-        .color(p.text_dim)
-        .mount(ui, n_pin_btn);
-    ui.window.set_pointer_transparent(n_pin_icon, true);
-    let _ = ui
-        .window
-        .set_visual_style(n_pin_icon, VisualStyle::default().with_opacity(0.0));
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width(px(COUNTRY_COL_W)).flex_shrink(0.0))
+        .mount(ctx, single_box, "");
 
-    let n_line2 = mount_box_plain(
-        ui,
-        narrow_box,
-        row_c(6.0).width_percent(1.0).height(px(20.0)),
-    );
-    ui.window.set_pointer_transparent(n_line2, true);
-    let n_actual_text = ui.mount_text_styled(
-        n_line2,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
+        let s_imp_wrap = mount_box_plain(
+            ctx,
+            single_box,
+            row_c(2.0)
+                .width(px(IMP_COL_W))
+                .justify_center()
+                .flex_shrink(0.0),
+        );
+        ctx.window.set_pointer_transparent(s_imp_wrap, true);
+        let s_imp_bars = std::array::from_fn(|i| {
+            let h = match i {
+                0 => 5.0,
+                1 => 8.0,
+                _ => 11.0,
+            };
+            let b = box_bg(
+                ctx,
+                s_imp_wrap,
+                ls().size(px(2.5), px(h)).flex_shrink(0.0),
+                p.text_dim,
+                theme.radius.none,
+            );
+            ctx.window.set_pointer_transparent(b, true);
+            let _ = ctx
+                .window
+                .set_visual_style(b, VisualStyle::default().with_opacity(0.0));
+            b
+        });
+
+        let s_name_box = mount_box_plain(
+            ctx,
+            single_box,
+            row_c(4.0)
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .min_width(px(80.0)),
+        );
+        ctx.window.set_pointer_transparent(s_name_box, true);
+        let s_name_text =
+            RetainedText::new(RetainedTextMode::FixedBox, TextRole::Body, p.text_primary)
+                .align(TextAlign::Start)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(0.0)))
+                .mount(ctx, s_name_box, "");
+        let s_cat_badge = mount_box_plain(
+            ctx,
+            s_name_box,
+            row_c(0.0)
+                .width(px(68.0))
+                .height(px(16.0))
+                .padding(LogicalEdges::xy(px(4.0), px(0.0)))
+                .justify_center()
+                .flex_shrink(0.0),
+        );
+        ctx.window.set_pointer_transparent(s_cat_badge, true);
+        let s_cat_text =
+            RetainedText::new(RetainedTextMode::FixedBox, TextRole::Meta, p.text_muted)
+                .align(TextAlign::Center)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(ls().width_percent(1.0))
+                .mount(ctx, s_cat_badge, "");
+
+        let s_actual_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
             TextRole::NumericCompact,
             p.text_primary,
-            TextAlign::Start,
-        ),
-        ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)),
-    );
-    ui.window.set_pointer_transparent(n_actual_text, true);
-    let n_forecast_text = ui.mount_text_styled(
-        n_line2,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
+        )
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width(px(ACTUAL_COL_W)).flex_shrink(0.0))
+        .mount(ctx, single_box, "");
+
+        let s_surprise_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
             TextRole::NumericCompact,
             p.text_secondary,
-            TextAlign::Center,
-        ),
-        ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)),
-    );
-    ui.window.set_pointer_transparent(n_forecast_text, true);
-    let n_prev_text = ui.mount_text_styled(
-        n_line2,
-        SmolStr::new_static(""),
-        single_line_ts(
-            &theme,
+        )
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(surprise_col_layout(true))
+        .mount(ctx, single_box, "");
+
+        let s_forecast_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.text_secondary,
+        )
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width(px(FORECAST_COL_W)).flex_shrink(0.0))
+        .mount(ctx, single_box, "");
+
+        let s_prev_box = mount_box_plain(
+            ctx,
+            single_box,
+            row_c(3.0)
+                .width(px(PREVIOUS_COL_W))
+                .justify_end()
+                .flex_shrink(0.0),
+        );
+        ctx.window.set_pointer_transparent(s_prev_box, true);
+        let s_rev_dot = ctx.mount_box(
+            s_prev_box,
+            ls().size(px(4.0), px(4.0)).flex_shrink(0.0),
+            bg_vis(p.warning, theme.radius.pill).with_opacity(0.0),
+        );
+        ctx.window.set_pointer_transparent(s_rev_dot, true);
+        let s_prev_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
             TextRole::NumericCompact,
             p.text_muted,
-            TextAlign::End,
-        ),
-        ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)),
-    );
-    ui.window.set_pointer_transparent(n_prev_text, true);
+        )
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)))
+        .mount(ctx, s_prev_box, "");
 
-    let q_pin_s = Rc::clone(&actions);
-    wire_click_handler(ui, s_pin_btn, false, move || {
-        q_pin_s
-            .borrow_mut()
-            .push(ViewAction::TogglePinRow(slot_idx));
-    });
-    let q_pin_n = Rc::clone(&actions);
-    wire_click_handler(ui, n_pin_btn, false, move || {
-        q_pin_n
-            .borrow_mut()
-            .push(ViewAction::TogglePinRow(slot_idx));
-    });
-    let q_click = Rc::clone(&actions);
-    wire_click_handler(ui, root, false, move || {
-        q_click.borrow_mut().push(ViewAction::ClickRow(slot_idx));
-    });
+        let narrow_box = mount_box_plain(
+            ctx,
+            root,
+            col_w(2.0)
+                .absolute()
+                .inset_all(px(0.0))
+                .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(2.0))),
+        );
+        ctx.window.set_pointer_transparent(narrow_box, true);
+        let n_line1 = mount_box_plain(
+            ctx,
+            narrow_box,
+            row_c(4.0).width_percent(1.0).height(px(20.0)),
+        );
+        ctx.window.set_pointer_transparent(n_line1, true);
+        let n_time_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.text_secondary,
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width(px(38.0)).flex_shrink(0.0))
+        .mount(ctx, n_line1, "");
+        let n_imminent_badge = mount_box_plain(
+            ctx,
+            n_line1,
+            row_c(0.0)
+                .width(px(30.0))
+                .height(px(16.0))
+                .justify_center()
+                .flex_shrink(0.0),
+        );
+        ctx.window.set_pointer_transparent(n_imminent_badge, true);
+        let n_imminent_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.warning,
+        )
+        .align(TextAlign::Center)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width_percent(1.0))
+        .mount(ctx, n_imminent_badge, "");
+        let n_country_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
+            p.text_secondary,
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().width(px(24.0)).flex_shrink(0.0))
+        .mount(ctx, n_line1, "");
+        let n_name_text =
+            RetainedText::new(RetainedTextMode::FixedBox, TextRole::Body, p.text_primary)
+                .align(TextAlign::Start)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(ls().flex_grow(1.0).flex_shrink(1.0).min_width(px(120.0)))
+                .mount(ctx, n_line1, "");
 
-    RowSlotDom {
-        root,
-        flash_bg,
-        imp_edge,
-        day_box,
-        day_text,
-        now_pill,
-        now_text,
-        now_line,
-        s_pin_btn,
-        s_pin_icon,
-        s_time_text,
-        s_imminent_badge,
-        s_imminent_text,
-        s_country_text,
-        s_imp_bars,
-        s_name_text,
-        s_cat_badge,
-        s_cat_text,
-        s_actual_text,
-        s_surprise_text,
-        s_forecast_text,
-        s_prev_box,
-        s_rev_dot,
-        s_prev_text,
-        n_time_text,
-        n_imminent_badge,
-        n_imminent_text,
-        n_country_text,
-        n_name_text,
-        n_pin_btn,
-        n_pin_icon,
-        n_actual_text,
-        n_forecast_text,
-        n_prev_text,
-        last_height: 28.0,
-        flash_active: false,
-        last_flash_outcome: None,
-        cache: SlotVisualCache::default(),
+        let n_sink = Rc::clone(&pin_sink);
+        let n_eid = Rc::clone(&bound_event_id);
+        let n_pin_btn = Button::icon(IconName::Star, "Pin")
+            .style(ButtonStyle::TintOnly)
+            .size(ControlSize::Xs)
+            .icon_size(IconSize::Xs.px())
+            .tint_colors(pin_tint_colors(&theme, false))
+            .width_px(20.0)
+            .height_px(20.0)
+            .mount_with(ctx, n_line1, move || {
+                if let (Some(sink), Some(eid)) = (n_sink.borrow().as_ref(), n_eid.borrow().clone())
+                {
+                    sink.borrow_mut().push(ViewAction::ContextPin(eid));
+                }
+            });
+        ctx.window
+            .set_focus_policy(n_pin_btn.root(), FocusPolicy::None);
+        ctx.window.set_pointer_transparent(n_pin_btn.root(), true);
+        let _ = ctx
+            .window
+            .set_node_opacity_paint_only(n_pin_btn.root(), 0.0);
+
+        let n_line2 = mount_box_plain(
+            ctx,
+            narrow_box,
+            row_c(6.0).width_percent(1.0).height(px(20.0)),
+        );
+        ctx.window.set_pointer_transparent(n_line2, true);
+        let n_actual_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.text_primary,
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)))
+        .mount(ctx, n_line2, "");
+        let n_forecast_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.text_secondary,
+        )
+        .align(TextAlign::Center)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)))
+        .mount(ctx, n_line2, "");
+        let n_prev_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.text_muted,
+        )
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(ls().flex_grow(1.0).flex_basis(px(0.0)).min_width(px(0.0)))
+        .mount(ctx, n_line2, "");
+
+        Self {
+            root,
+            flash,
+            flash_seq: 0,
+            flash_event_id: None,
+            flash_outcome: None,
+            pin_sink,
+            bound_event_id,
+            imp_edge,
+            day_box,
+            day_text,
+            now_pill,
+            now_text,
+            now_line,
+            s_pin_btn,
+            s_time_text,
+            s_imminent_badge,
+            s_imminent_text,
+            s_country_text,
+            s_imp_bars,
+            s_name_text,
+            s_cat_badge,
+            s_cat_text,
+            s_actual_text,
+            s_surprise_text,
+            s_forecast_text,
+            s_prev_box,
+            s_rev_dot,
+            s_prev_text,
+            n_time_text,
+            n_imminent_badge,
+            n_imminent_text,
+            n_country_text,
+            n_name_text,
+            n_pin_btn,
+            n_actual_text,
+            n_forecast_text,
+            n_prev_text,
+            cache: SlotVisualCache::default(),
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        item: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if self.pin_sink.borrow().is_none() {
+            *self.pin_sink.borrow_mut() = Some(Rc::clone(user.actions));
+        }
+        let theme = ctx.theme.clone();
+        let p = theme.palette;
+        let is_narrow = user.list_tier == ListWidthTier::Narrow;
+
+        let desired_mode = match item {
+            CalRowItem::Reserve => SlotMode::Inactive,
+            CalRowItem::DayHeader { .. } => SlotMode::DayHeader,
+            CalRowItem::NowDivider => SlotMode::NowDivider,
+            CalRowItem::Event(_) if is_narrow => SlotMode::EventNarrow,
+            CalRowItem::Event(_) => SlotMode::EventWide,
+        };
+
+        let mode_changed = self.cache.mode != Some(desired_mode);
+        if mode_changed {
+            apply_slot_mode_visibility(ctx.window, &theme, self, desired_mode);
+            self.cache.mode = Some(desired_mode);
+            if desired_mode != SlotMode::Inactive {
+                bump_slot_update();
+            }
+        } else {
+            let want_transparent =
+                !matches!(desired_mode, SlotMode::EventWide | SlotMode::EventNarrow);
+            if ctx.window.is_pointer_transparent(self.root) != want_transparent {
+                ctx.window
+                    .set_pointer_transparent(self.root, want_transparent);
+            }
+        }
+
+        match item {
+            CalRowItem::Reserve => {
+                *self.bound_event_id.borrow_mut() = None;
+                self.cache.event_id = None;
+                self.clear_flash(ctx.window);
+            }
+            CalRowItem::DayHeader { date, count } => {
+                let text = format_day_header(date, user.today, count, user.tr);
+                if user.force_styles || self.cache.day_header_text != text {
+                    self.cache.day_header_text = text.clone();
+                    self.day_text.set_text(ctx.window, text.as_str());
+                    bump_slot_update();
+                }
+                *self.bound_event_id.borrow_mut() = None;
+                self.cache.event_id = None;
+                self.clear_flash(ctx.window);
+            }
+            CalRowItem::NowDivider => {
+                let now_lbl = user.lang.text("widget.economic_calendar.now");
+                if user.force_styles || self.cache.now_text != now_lbl {
+                    self.cache.now_text = now_lbl.clone();
+                    self.now_text.set_text(ctx.window, now_lbl.as_str());
+                    let _ = ctx
+                        .window
+                        .set_visual_style(self.now_pill, bg_vis(p.accent_soft, theme.radius.base));
+                    let _ = ctx.window.set_visual_style(
+                        self.now_line,
+                        VisualStyle::default().with_background(p.accent.with_opacity(0.45)),
+                    );
+                    self.now_text.set_color(ctx.window, p.accent);
+                    bump_slot_update();
+                }
+                *self.bound_event_id.borrow_mut() = None;
+                self.cache.event_id = None;
+                self.clear_flash(ctx.window);
+            }
+            CalRowItem::Event(ev) => {
+                let selected = user
+                    .selected_event_id
+                    .is_some_and(|sel| sel == ev.raw.event_id.as_str());
+                let pinned = if !user.has_pins {
+                    false
+                } else if user.use_pin_cache {
+                    user.engine
+                        .is_pinned_fast(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
+                } else {
+                    user.config
+                        .is_pinned(ev.raw.event_id.as_str(), ev.raw.series_id.as_deref())
+                };
+                let past = ev.is_past_at(user.now_i64, user.today);
+                let remaining_ms = ev.at_ms.map(|at| at - user.now_i64);
+                let imminent = remaining_ms
+                    .filter(|&r| r > 0 && r < IMMINENT_WINDOW_MS)
+                    .and_then(format_imminent_badge)
+                    .unwrap_or_default();
+
+                let tier_changed = self.cache.tier != Some(user.list_tier);
+                let id_changed = self.cache.event_id.as_deref() != Some(ev.raw.event_id.as_str());
+                let layout_force = user.force_styles || tier_changed || mode_changed;
+                let force_cells = layout_force || id_changed;
+                let time_text = if force_cells {
+                    format_hhmm(ev.local_hhmm, user.tr)
+                } else {
+                    SmolStr::new_static("")
+                };
+
+                if user.force_styles || mode_changed || self.cache.selected != selected {
+                    if self.cache.selected != selected && !mode_changed {
+                        ctx.window
+                            .clear_motion_property(self.root, PropertyKind::Fill);
+                    }
+                    self.cache.selected = selected;
+                    let (vis, rest_bg) = if selected {
+                        (bg_vis(p.accent_soft, theme.radius.base), p.accent_soft)
+                    } else {
+                        (
+                            VisualStyle::default().with_radius(theme.radius.base),
+                            Color::TRANSPARENT,
+                        )
+                    };
+                    let _ = ctx.window.set_visual_style(self.root, vis);
+                    ctx.window
+                        .set_state_style(self.root, build_row_state_style(&theme, rest_bg));
+                }
+
+                if user.force_styles
+                    || id_changed
+                    || self.cache.importance != Some(ev.raw.importance)
+                {
+                    let edge_vis = if ev.raw.importance == CalendarImportance::High {
+                        VisualStyle::default().with_background(p.danger)
+                    } else {
+                        VisualStyle::default()
+                    };
+                    let _ = ctx.window.set_visual_style(self.imp_edge, edge_vis);
+                }
+
+                let cell_sync = SlotCellSync {
+                    ev,
+                    time_text: &time_text,
+                    imminent_text: &imminent,
+                    pinned,
+                    past,
+                    show_surprise: user.list_tier.shows_surprise(),
+                    show_cat: user.list_tier.shows_category_chip(),
+                    force: force_cells,
+                    layout_force,
+                };
+                if is_narrow {
+                    sync_narrow_slot_cells(ctx.window, &theme, self, &cell_sync);
+                } else {
+                    sync_wide_slot_cells(ctx.window, &theme, user.tr, self, &cell_sync);
+                }
+
+                self.cache.importance = Some(ev.raw.importance);
+                if id_changed {
+                    self.cache.event_id = Some(ev.raw.event_id.clone());
+                    *self.bound_event_id.borrow_mut() = Some(ev.raw.event_id.clone());
+                }
+                self.cache.tier = Some(user.list_tier);
+
+                self.reconcile_flash(ctx.window, &theme, ev.raw.event_id.as_str(), meta, user);
+            }
+        }
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        *self.bound_event_id.borrow_mut() = None;
+        self.clear_flash(window);
+        window.clear_motion_property(self.root, PropertyKind::Fill);
+        window.set_state_style(self.root, NodeStateStyle::default());
+        let _ = window.set_visual_style(self.root, VisualStyle::default());
+        let _ = window.set_visual_style(self.imp_edge, VisualStyle::default());
+        let _ = window.set_visual_style(self.day_box, VisualStyle::default());
+        self.day_text.set_text(window, "");
+        self.cache.day_header_text = SmolStr::new_static("");
+        let _ = window.set_visual_style(self.now_pill, VisualStyle::default());
+        let _ = window.set_visual_style(self.now_line, VisualStyle::default());
+        self.now_text.set_text(window, "");
+        self.cache.now_text = SmolStr::new_static("");
+        clear_wide_slot_leaves(window, self);
+        clear_narrow_slot_leaves(window, self);
+        window.set_pointer_transparent(self.s_pin_btn.root(), true);
+        let _ = window.set_node_opacity_paint_only(self.s_pin_btn.root(), 0.0);
+        window.set_pointer_transparent(self.n_pin_btn.root(), true);
+        let _ = window.set_node_opacity_paint_only(self.n_pin_btn.root(), 0.0);
+        self.cache.mode = None;
+        self.cache.event_id = None;
+        self.cache.selected = false;
+        self.cache.importance = None;
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let p = theme.palette;
+        self.day_text.sync_theme(window, theme, p.text_primary);
+        self.now_text.sync_theme(window, theme, p.accent);
+        self.s_pin_btn.sync_theme(window, theme);
+        window.set_focus_policy(self.s_pin_btn.root(), FocusPolicy::None);
+        self.n_pin_btn.sync_theme(window, theme);
+        window.set_focus_policy(self.n_pin_btn.root(), FocusPolicy::None);
+        self.s_time_text.sync_theme(window, theme, p.text_secondary);
+        self.s_imminent_text.sync_theme(window, theme, p.warning);
+        self.s_country_text
+            .sync_theme(window, theme, p.text_secondary);
+        self.s_name_text.sync_theme(window, theme, p.text_primary);
+        self.s_cat_text.sync_theme(window, theme, p.text_muted);
+        self.s_actual_text.sync_theme(window, theme, p.text_primary);
+        self.s_surprise_text
+            .sync_theme(window, theme, p.text_secondary);
+        self.s_forecast_text
+            .sync_theme(window, theme, p.text_secondary);
+        self.s_prev_text.sync_theme(window, theme, p.text_muted);
+        self.n_time_text.sync_theme(window, theme, p.text_secondary);
+        self.n_imminent_text.sync_theme(window, theme, p.warning);
+        self.n_country_text
+            .sync_theme(window, theme, p.text_secondary);
+        self.n_name_text.sync_theme(window, theme, p.text_primary);
+        self.n_actual_text.sync_theme(window, theme, p.text_primary);
+        self.n_forecast_text
+            .sync_theme(window, theme, p.text_secondary);
+        self.n_prev_text.sync_theme(window, theme, p.text_muted);
+        self.cache.mode = None;
+        self.cache.day_header_text = SmolStr::new_static("");
+        self.cache.now_text = SmolStr::new_static("");
+        self.cache.cat_text = SmolStr::new_static("");
+        self.cache.importance = None;
+        self.flash_outcome = None;
+    }
+}
+
+impl CalRowSlot {
+    fn clear_flash(&mut self, window: &mut Window) {
+        if self.flash_seq != 0 || self.flash_event_id.is_some() {
+            self.flash.reset(window, 0.0);
+            window.cancel_node_animations(self.flash.node());
+            self.flash_seq = 0;
+            self.flash_event_id = None;
+            self.flash_outcome = None;
+        }
+    }
+
+    fn reconcile_flash(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        event_id: &str,
+        meta: &RowBindMeta,
+        user: &CalBindCtx<'_>,
+    ) {
+        let Some(gate) = user
+            .flash
+            .active_gate(event_id, user.now_s, user.reduce_motion)
+        else {
+            self.clear_flash(window);
+            return;
+        };
+        let same_running = meta.slot_reused
+            && self.flash_seq == gate.trigger_seq
+            && self.flash_event_id.as_deref() == Some(event_id)
+            && !user.force_styles
+            && self.flash_outcome == Some(gate.outcome);
+        if same_running {
+            return;
+        }
+        if gate.opacity > 0.004 && gate.remaining_s > 0.01 {
+            let col = outcome_color(gate.outcome, theme, theme.palette.accent);
+            self.flash.trigger(
+                window,
+                Some(col),
+                RowFlashSpec {
+                    peak_opacity: gate.opacity,
+                    rest_opacity: 0.0,
+                    duration_s: gate.remaining_s,
+                },
+            );
+            self.flash_seq = gate.trigger_seq;
+            self.flash_event_id = Some(SmolStr::new(event_id));
+            self.flash_outcome = Some(gate.outcome);
+        } else {
+            self.clear_flash(window);
+        }
     }
 }
 
@@ -4574,7 +4795,7 @@ fn build_row_state_style(theme: &Theme, rest_bg: Color) -> NodeStateStyle {
 fn apply_slot_mode_visibility(
     window: &mut Window,
     theme: &Theme,
-    slot: &mut RowSlotDom,
+    slot: &mut CalRowSlot,
     mode: SlotMode,
 ) {
     let p = theme.palette;
@@ -4584,24 +4805,27 @@ fn apply_slot_mode_visibility(
         mode,
         SlotMode::Inactive | SlotMode::DayHeader | SlotMode::NowDivider
     ) {
-        window.cancel_node_animations(slot.root);
+        window.clear_motion_property(slot.root, PropertyKind::Fill);
         window.set_state_style(slot.root, NodeStateStyle::default());
         let _ = window.set_visual_style(slot.root, VisualStyle::default());
         let _ = window.set_visual_style(slot.imp_edge, VisualStyle::default());
         slot.cache.selected = false;
     } else if !matches!(prev_mode, Some(SlotMode::EventWide | SlotMode::EventNarrow)) {
-        let _ = window.set_visual_style(slot.root, theme.surface_visual(SurfaceRole::FlatRow));
+        let _ = window.set_visual_style(
+            slot.root,
+            VisualStyle::default().with_radius(theme.radius.base),
+        );
         window.set_state_style(slot.root, build_row_state_style(theme, Color::TRANSPARENT));
     }
 
     if mode == SlotMode::DayHeader {
         let _ = window.set_visual_style(
             slot.day_box,
-            VisualStyle::default().with_background(p.section_card),
+            VisualStyle::default().with_background(p.glass_panel),
         );
     } else if prev_mode == Some(SlotMode::DayHeader) || prev_mode.is_none() {
         let _ = window.set_visual_style(slot.day_box, VisualStyle::default());
-        window.set_text_paint_only(slot.day_text, SmolStr::new_static(""));
+        slot.day_text.set_text(window, "");
         slot.cache.day_header_text = SmolStr::new_static("");
     }
 
@@ -4614,46 +4838,42 @@ fn apply_slot_mode_visibility(
     } else if prev_mode == Some(SlotMode::NowDivider) || prev_mode.is_none() {
         let _ = window.set_visual_style(slot.now_pill, VisualStyle::default());
         let _ = window.set_visual_style(slot.now_line, VisualStyle::default());
-        window.set_text_paint_only(slot.now_text, SmolStr::new_static(""));
+        slot.now_text.set_text(window, "");
         slot.cache.now_text = SmolStr::new_static("");
     }
 
     if mode == SlotMode::EventWide {
-        let _ = window.set_visual_style(slot.s_pin_icon, VisualStyle::default());
+        let _ = window.set_node_opacity_paint_only(slot.s_pin_btn.root(), 1.0);
     } else if matches!(prev_mode, None | Some(SlotMode::EventWide)) {
         clear_wide_slot_leaves(window, slot);
     }
 
     if mode == SlotMode::EventNarrow {
-        let _ = window.set_visual_style(slot.n_pin_icon, VisualStyle::default());
+        let _ = window.set_node_opacity_paint_only(slot.n_pin_btn.root(), 1.0);
     } else if matches!(prev_mode, None | Some(SlotMode::EventNarrow)) {
         clear_narrow_slot_leaves(window, slot);
     }
 
     let is_event = matches!(mode, SlotMode::EventWide | SlotMode::EventNarrow);
     window.set_pointer_transparent(slot.root, !is_event);
-    window.set_pointer_transparent(slot.s_pin_btn, mode != SlotMode::EventWide);
-    window.set_pointer_transparent(slot.n_pin_btn, mode != SlotMode::EventNarrow);
+    window.set_pointer_transparent(slot.s_pin_btn.root(), mode != SlotMode::EventWide);
+    window.set_pointer_transparent(slot.n_pin_btn.root(), mode != SlotMode::EventNarrow);
 }
 
-fn clear_wide_slot_leaves(window: &mut Window, slot: &mut RowSlotDom) {
+fn clear_wide_slot_leaves(window: &mut Window, slot: &mut CalRowSlot) {
     let empty = SmolStr::new_static("");
-    for leaf in [
-        slot.s_time_text,
-        slot.s_imminent_text,
-        slot.s_country_text,
-        slot.s_name_text,
-        slot.s_cat_text,
-        slot.s_actual_text,
-        slot.s_surprise_text,
-        slot.s_forecast_text,
-        slot.s_prev_text,
-    ] {
-        window.set_text_paint_only(leaf, empty.clone());
-    }
+    slot.s_time_text.set_text(window, "");
+    slot.s_imminent_text.set_text(window, "");
+    slot.s_country_text.set_text(window, "");
+    slot.s_name_text.set_text(window, "");
+    slot.s_cat_text.set_text(window, "");
+    slot.s_actual_text.set_text(window, "");
+    slot.s_surprise_text.set_text(window, "");
+    slot.s_forecast_text.set_text(window, "");
+    slot.s_prev_text.set_text(window, "");
     let _ = window.set_visual_style(slot.s_imminent_badge, VisualStyle::default());
     let _ = window.set_visual_style(slot.s_cat_badge, VisualStyle::default());
-    let _ = window.set_visual_style(slot.s_pin_icon, VisualStyle::default().with_opacity(0.0));
+    let _ = window.set_node_opacity_paint_only(slot.s_pin_btn.root(), 0.0);
     let _ = window.set_visual_style(slot.s_rev_dot, VisualStyle::default().with_opacity(0.0));
     for b in slot.s_imp_bars {
         let _ = window.set_visual_style(b, VisualStyle::default().with_opacity(0.0));
@@ -4671,21 +4891,17 @@ fn clear_wide_slot_leaves(window: &mut Window, slot: &mut RowSlotDom) {
     slot.cache.has_revision = false;
 }
 
-fn clear_narrow_slot_leaves(window: &mut Window, slot: &mut RowSlotDom) {
+fn clear_narrow_slot_leaves(window: &mut Window, slot: &mut CalRowSlot) {
     let empty = SmolStr::new_static("");
-    for leaf in [
-        slot.n_time_text,
-        slot.n_imminent_text,
-        slot.n_country_text,
-        slot.n_name_text,
-        slot.n_actual_text,
-        slot.n_forecast_text,
-        slot.n_prev_text,
-    ] {
-        window.set_text_paint_only(leaf, empty.clone());
-    }
+    slot.n_time_text.set_text(window, "");
+    slot.n_imminent_text.set_text(window, "");
+    slot.n_country_text.set_text(window, "");
+    slot.n_name_text.set_text(window, "");
+    slot.n_actual_text.set_text(window, "");
+    slot.n_forecast_text.set_text(window, "");
+    slot.n_prev_text.set_text(window, "");
     let _ = window.set_visual_style(slot.n_imminent_badge, VisualStyle::default());
-    let _ = window.set_visual_style(slot.n_pin_icon, VisualStyle::default().with_opacity(0.0));
+    let _ = window.set_node_opacity_paint_only(slot.n_pin_btn.root(), 0.0);
     slot.cache.time_text = empty.clone();
     slot.cache.imminent_text = empty.clone();
     slot.cache.country_text = empty.clone();
@@ -4699,7 +4915,7 @@ fn sync_wide_slot_cells(
     window: &mut Window,
     theme: &Theme,
     tr: &i18n::translate::Translate,
-    slot: &mut RowSlotDom,
+    slot: &mut CalRowSlot,
     sync: &SlotCellSync<'_>,
 ) {
     let SlotCellSync {
@@ -4717,21 +4933,25 @@ fn sync_wide_slot_cells(
 
     if force || slot.cache.pinned != pinned {
         slot.cache.pinned = pinned;
-        let col = if pinned { p.accent } else { p.text_dim };
-        Icon::new(if pinned {
+        let icon = if pinned {
             IconName::StarFill
         } else {
             IconName::Star
-        })
-        .size(IconSize::Xs.px())
-        .color(col)
-        .update_node(window, slot.s_pin_icon, col);
+        };
+        let _ = slot.s_pin_btn.set_icon(window, icon, theme);
+        let _ = slot
+            .s_pin_btn
+            .set_tint_colors(window, Some(pin_tint_colors(theme, pinned)), theme);
+        window.set_focus_policy(slot.s_pin_btn.root(), FocusPolicy::None);
         bump_slot_update();
     }
 
-    if force || slot.cache.time_text != *time_text {
+    if force && slot.cache.time_text != *time_text {
         slot.cache.time_text = time_text.clone();
-        window.set_text_paint_only(slot.s_time_text, time_text.clone());
+        slot.s_time_text.set_text(window, time_text.as_str());
+        bump_slot_update();
+    } else if force {
+        slot.s_time_text.set_text(window, time_text.as_str());
         bump_slot_update();
     }
 
@@ -4749,18 +4969,22 @@ fn sync_wide_slot_cells(
                 },
             );
         }
-        window.set_text_paint_only(slot.s_imminent_text, imminent_text.clone());
+        slot.s_imminent_text
+            .set_text(window, imminent_text.as_str());
     }
 
-    let cc_text = match ev.currency_upper.as_deref() {
-        Some(cur) if cur != ev.country_upper.as_str() => {
-            format_smolstr!("{}·{}", ev.country_upper, cur)
+    if force {
+        let cc_text = match ev.currency_upper.as_deref() {
+            Some(cur) if cur != ev.country_upper.as_str() => {
+                format_smolstr!("{}·{}", ev.country_upper, cur)
+            }
+            _ => ev.country_upper.clone(),
+        };
+        if slot.cache.country_text != cc_text {
+            slot.cache.country_text = cc_text;
         }
-        _ => ev.country_upper.clone(),
-    };
-    if force || slot.cache.country_text != cc_text {
-        slot.cache.country_text = cc_text.clone();
-        window.set_text_paint_only(slot.s_country_text, cc_text);
+        slot.s_country_text
+            .set_text(window, slot.cache.country_text.as_str());
     }
 
     if force || slot.cache.importance != Some(ev.raw.importance) {
@@ -4786,13 +5010,16 @@ fn sync_wide_slot_cells(
         }
     }
 
-    let title = match &ev.raw.reference {
-        Some(r) if !r.trim().is_empty() => format_smolstr!("{} ({})", ev.raw.name, r.trim()),
-        _ => ev.raw.name.clone(),
-    };
-    if force || slot.cache.name_text != title {
-        slot.cache.name_text = title.clone();
-        window.set_text_paint_only(slot.s_name_text, title);
+    if force {
+        let title = match &ev.raw.reference {
+            Some(r) if !r.trim().is_empty() => format_smolstr!("{} ({})", ev.raw.name, r.trim()),
+            _ => ev.raw.name.clone(),
+        };
+        if slot.cache.name_text != title {
+            slot.cache.name_text = title;
+        }
+        slot.s_name_text
+            .set_text(window, slot.cache.name_text.as_str());
     }
 
     if layout_force {
@@ -4810,70 +5037,84 @@ fn sync_wide_slot_cells(
             },
         );
     }
-    let cat_text = if show_cat && ev.raw.category != CalendarCategory::Unspecified {
-        localized_category(ev.raw.category, tr)
-    } else {
-        SmolStr::new_static("")
-    };
-    if force || slot.cache.cat_text != cat_text {
-        let was_vis = !slot.cache.cat_text.is_empty();
+    if force {
+        let cat_text = if show_cat && ev.raw.category != CalendarCategory::Unspecified {
+            localized_category(ev.raw.category, tr)
+        } else {
+            SmolStr::new_static("")
+        };
         let now_vis = !cat_text.is_empty();
-        slot.cache.cat_text = cat_text.clone();
-        if force || was_vis != now_vis {
-            let _ = window.set_visual_style(
-                slot.s_cat_badge,
-                if now_vis {
-                    bg_vis(p.control, theme.radius.base)
-                } else {
-                    VisualStyle::default()
-                },
-            );
-        }
-        window.set_text_paint_only(slot.s_cat_text, cat_text);
+        slot.cache.cat_text = cat_text;
+        let _ = window.set_visual_style(
+            slot.s_cat_badge,
+            if now_vis {
+                bg_vis(p.control, theme.radius.base)
+            } else {
+                VisualStyle::default()
+            },
+        );
+        slot.s_cat_text
+            .set_text(window, slot.cache.cat_text.as_str());
     }
 
-    let act_text = ev
-        .raw
-        .actual()
-        .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
-    if force || slot.cache.actual_text != act_text || slot.cache.beat_outcome != ev.beat_outcome {
-        slot.cache.actual_text = act_text.clone();
-        window.set_text_paint_only(slot.s_actual_text, act_text);
+    let act_str = ev.raw.actual().map_or("--", |v| v.display.as_str());
+    if force
+        || slot.cache.actual_text.as_str() != act_str
+        || slot.cache.beat_outcome != ev.beat_outcome
+    {
+        if slot.cache.actual_text.as_str() != act_str {
+            slot.cache.actual_text = ev
+                .raw
+                .actual()
+                .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
+        }
         let col = outcome_color(ev.beat_outcome, theme, p.text_primary);
-        window.set_text_color(slot.s_actual_text, col);
+        slot.s_actual_text.set_text_and_color(window, act_str, col);
     }
 
     if layout_force {
-        let _ = window.set_layout_style(slot.s_surprise_text, surprise_col_layout(show_surprise));
+        let _ = window.set_layout_style(
+            slot.s_surprise_text.node(),
+            surprise_col_layout(show_surprise),
+        );
     }
-    let sup_text = ev
-        .surprise_display
-        .clone()
-        .unwrap_or_else(|| SmolStr::new_static("--"));
-    if force || slot.cache.surprise_text != sup_text || slot.cache.beat_outcome != ev.beat_outcome {
-        slot.cache.surprise_text = sup_text.clone();
-        window.set_text_paint_only(slot.s_surprise_text, sup_text);
+    let sup_str = ev.surprise_display.as_deref().unwrap_or("--");
+    if force
+        || slot.cache.surprise_text.as_str() != sup_str
+        || slot.cache.beat_outcome != ev.beat_outcome
+    {
+        if slot.cache.surprise_text.as_str() != sup_str {
+            slot.cache.surprise_text = ev
+                .surprise_display
+                .clone()
+                .unwrap_or_else(|| SmolStr::new_static("--"));
+        }
         let col = outcome_color(ev.beat_outcome, theme, p.text_muted);
-        window.set_text_color(slot.s_surprise_text, col);
+        slot.s_surprise_text
+            .set_text_and_color(window, sup_str, col);
     }
     slot.cache.beat_outcome = ev.beat_outcome;
 
-    let fc_text = ev
-        .raw
-        .forecast()
-        .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
-    if force || slot.cache.forecast_text != fc_text {
-        slot.cache.forecast_text = fc_text.clone();
-        window.set_text_paint_only(slot.s_forecast_text, fc_text);
+    let fc_str = ev.raw.forecast().map_or("--", |v| v.display.as_str());
+    if force || slot.cache.forecast_text.as_str() != fc_str {
+        if slot.cache.forecast_text.as_str() != fc_str {
+            slot.cache.forecast_text = ev
+                .raw
+                .forecast()
+                .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
+        }
+        slot.s_forecast_text.set_text(window, fc_str);
     }
 
-    let prev_text = ev
-        .raw
-        .previous()
-        .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
-    if force || slot.cache.previous_text != prev_text {
-        slot.cache.previous_text = prev_text.clone();
-        window.set_text_paint_only(slot.s_prev_text, prev_text);
+    let prev_str = ev.raw.previous().map_or("--", |v| v.display.as_str());
+    if force || slot.cache.previous_text.as_str() != prev_str {
+        if slot.cache.previous_text.as_str() != prev_str {
+            slot.cache.previous_text = ev
+                .raw
+                .previous()
+                .map_or_else(|| SmolStr::new_static("--"), |v| v.display.clone());
+        }
+        slot.s_prev_text.set_text(window, prev_str);
     }
 
     if force || slot.cache.has_revision != ev.has_revision {
@@ -4890,21 +5131,17 @@ fn sync_wide_slot_cells(
 
     if force || slot.cache.past != past {
         slot.cache.past = past;
-        window.set_text_color(
-            slot.s_name_text,
-            if past { p.text_muted } else { p.text_primary },
-        );
-        window.set_text_color(
-            slot.s_time_text,
-            if past { p.text_dim } else { p.text_secondary },
-        );
+        slot.s_name_text
+            .set_color(window, if past { p.text_muted } else { p.text_primary });
+        slot.s_time_text
+            .set_color(window, if past { p.text_dim } else { p.text_secondary });
     }
 }
 
 fn sync_narrow_slot_cells(
     window: &mut Window,
     theme: &Theme,
-    slot: &mut RowSlotDom,
+    slot: &mut CalRowSlot,
     sync: &SlotCellSync<'_>,
 ) {
     let SlotCellSync {
@@ -4918,9 +5155,11 @@ fn sync_narrow_slot_cells(
     } = *sync;
     let p = theme.palette;
 
-    if force || slot.cache.time_text != *time_text {
-        slot.cache.time_text = time_text.clone();
-        window.set_text_paint_only(slot.n_time_text, time_text.clone());
+    if force {
+        if slot.cache.time_text != *time_text {
+            slot.cache.time_text = time_text.clone();
+        }
+        slot.n_time_text.set_text(window, time_text.as_str());
     }
     if force || slot.cache.imminent_text != *imminent_text {
         let was_vis = !slot.cache.imminent_text.is_empty();
@@ -4936,31 +5175,37 @@ fn sync_narrow_slot_cells(
                 },
             );
         }
-        window.set_text_paint_only(slot.n_imminent_text, imminent_text.clone());
+        slot.n_imminent_text
+            .set_text(window, imminent_text.as_str());
     }
-    if force || slot.cache.country_text != ev.country_upper {
-        slot.cache.country_text = ev.country_upper.clone();
-        window.set_text_paint_only(slot.n_country_text, ev.country_upper.clone());
-    }
-    let title = match &ev.raw.reference {
-        Some(r) if !r.trim().is_empty() => format_smolstr!("{} ({})", ev.raw.name, r.trim()),
-        _ => ev.raw.name.clone(),
-    };
-    if force || slot.cache.name_text != title {
-        slot.cache.name_text = title.clone();
-        window.set_text_paint_only(slot.n_name_text, title);
+    if force {
+        if slot.cache.country_text != ev.country_upper {
+            slot.cache.country_text = ev.country_upper.clone();
+        }
+        slot.n_country_text
+            .set_text(window, ev.country_upper.as_str());
+        let title = match &ev.raw.reference {
+            Some(r) if !r.trim().is_empty() => format_smolstr!("{} ({})", ev.raw.name, r.trim()),
+            _ => ev.raw.name.clone(),
+        };
+        if slot.cache.name_text != title {
+            slot.cache.name_text = title;
+        }
+        slot.n_name_text
+            .set_text(window, slot.cache.name_text.as_str());
     }
     if force || slot.cache.pinned != pinned {
         slot.cache.pinned = pinned;
-        let col = if pinned { p.accent } else { p.text_dim };
-        Icon::new(if pinned {
+        let icon = if pinned {
             IconName::StarFill
         } else {
             IconName::Star
-        })
-        .size(IconSize::Xs.px())
-        .color(col)
-        .update_node(window, slot.n_pin_icon, col);
+        };
+        let _ = slot.n_pin_btn.set_icon(window, icon, theme);
+        let _ = slot
+            .n_pin_btn
+            .set_tint_colors(window, Some(pin_tint_colors(theme, pinned)), theme);
+        window.set_focus_policy(slot.n_pin_btn.root(), FocusPolicy::None);
     }
 
     let act_text = ev.raw.actual().map_or_else(
@@ -4969,9 +5214,9 @@ fn sync_narrow_slot_cells(
     );
     if force || slot.cache.actual_text != act_text || slot.cache.beat_outcome != ev.beat_outcome {
         slot.cache.actual_text = act_text.clone();
-        window.set_text_paint_only(slot.n_actual_text, act_text);
         let col = outcome_color(ev.beat_outcome, theme, p.text_primary);
-        window.set_text_color(slot.n_actual_text, col);
+        slot.n_actual_text
+            .set_text_and_color(window, act_text.as_str(), col);
     }
     slot.cache.beat_outcome = ev.beat_outcome;
 
@@ -4981,7 +5226,7 @@ fn sync_narrow_slot_cells(
     );
     if force || slot.cache.forecast_text != fc_text {
         slot.cache.forecast_text = fc_text.clone();
-        window.set_text_paint_only(slot.n_forecast_text, fc_text);
+        slot.n_forecast_text.set_text(window, fc_text.as_str());
     }
 
     let prev_text = ev.raw.previous().map_or_else(
@@ -4990,103 +5235,15 @@ fn sync_narrow_slot_cells(
     );
     if force || slot.cache.previous_text != prev_text {
         slot.cache.previous_text = prev_text.clone();
-        window.set_text_paint_only(slot.n_prev_text, prev_text);
+        slot.n_prev_text.set_text(window, prev_text.as_str());
     }
 
     if force || slot.cache.past != past {
         slot.cache.past = past;
-        window.set_text_color(
-            slot.n_name_text,
-            if past { p.text_muted } else { p.text_primary },
-        );
-        window.set_text_color(
-            slot.n_time_text,
-            if past { p.text_dim } else { p.text_secondary },
-        );
-    }
-}
-
-fn apply_slot_flash_action(
-    window: &mut Window,
-    theme: &Theme,
-    slot: &mut RowSlotDom,
-    action: CalendarSlotFlashAction,
-    force_styles: bool,
-) {
-    let p = theme.palette;
-    match action {
-        CalendarSlotFlashAction::TriggerFresh {
-            outcome,
-            peak_opacity,
-            duration_s,
-        } => {
-            if force_styles || slot.last_flash_outcome != Some(outcome) {
-                slot.last_flash_outcome = Some(outcome);
-                let col = outcome_color(outcome, theme, p.accent);
-                let _ = window
-                    .set_visual_style(slot.flash_bg, VisualStyle::default().with_background(col));
-            }
-            window.cancel_node_animations(slot.flash_bg);
-            window.animate_scalar(
-                Some(slot.flash_bg),
-                PropertyKind::Opacity,
-                peak_opacity,
-                0.0,
-                TransitionCurve::Timed {
-                    duration_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-            slot.flash_active = true;
-        }
-        CalendarSlotFlashAction::KeepRunning => {}
-        CalendarSlotFlashAction::TransferRemaining {
-            outcome,
-            from_opacity,
-            remaining_s,
-        } => {
-            if from_opacity > 0.004 && remaining_s > 0.01 {
-                if force_styles || slot.last_flash_outcome != Some(outcome) {
-                    slot.last_flash_outcome = Some(outcome);
-                    let col = outcome_color(outcome, theme, p.accent);
-                    let _ = window.set_visual_style(
-                        slot.flash_bg,
-                        VisualStyle::default().with_background(col),
-                    );
-                }
-                window.cancel_node_animations(slot.flash_bg);
-                window.animate_scalar(
-                    Some(slot.flash_bg),
-                    PropertyKind::Opacity,
-                    from_opacity,
-                    0.0,
-                    TransitionCurve::Timed {
-                        duration_s: remaining_s,
-                        easing: Easing::EaseOut,
-                        repeat: RepeatMode::Once,
-                    },
-                    0.0,
-                );
-                slot.flash_active = true;
-            } else if slot.flash_active {
-                window.cancel_node_animations(slot.flash_bg);
-                window.set_motion_scalar(slot.flash_bg, PropertyKind::Opacity, 0.0);
-                slot.last_flash_outcome = None;
-                let _ = window.set_visual_style(slot.flash_bg, VisualStyle::default());
-                slot.flash_active = false;
-            }
-        }
-        CalendarSlotFlashAction::EnsureOff => {
-            if slot.flash_active {
-                window.cancel_node_animations(slot.flash_bg);
-                window.set_motion_scalar(slot.flash_bg, PropertyKind::Opacity, 0.0);
-                slot.last_flash_outcome = None;
-                let _ = window.set_visual_style(slot.flash_bg, VisualStyle::default());
-                slot.flash_active = false;
-            }
-        }
+        slot.n_name_text
+            .set_color(window, if past { p.text_muted } else { p.text_primary });
+        slot.n_time_text
+            .set_color(window, if past { p.text_dim } else { p.text_secondary });
     }
 }
 
@@ -5133,11 +5290,4 @@ fn format_filter_btn_label(lang: &LanguageState, count: usize) -> SmolStr {
     } else {
         lang.text("widget.economic_calendar.filters")
     }
-}
-
-fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
-    (a.origin.x.value() - b.origin.x.value()).abs() <= 0.1
-        && (a.origin.y.value() - b.origin.y.value()).abs() <= 0.1
-        && (a.size.width.value() - b.size.width.value()).abs() <= 0.1
-        && (a.size.height.value() - b.size.height.value()).abs() <= 0.1
 }

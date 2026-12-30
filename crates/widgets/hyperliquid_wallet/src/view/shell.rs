@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use data_core::address::EvmAddress;
@@ -8,9 +9,9 @@ use i18n::locale::Locale;
 use market_model::hyperliquid::{HyperliquidUserAbstraction, HyperliquidUserRole};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    animation::PropertyKind,
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
@@ -18,30 +19,31 @@ use ui::{
         },
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
         forms::SettingRow,
+        icon::{Icon, IconName},
         input::{SearchInput, SearchInputHandle},
         overlay::{Popover, PopoverHandle},
         pane::PaneToolbar,
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
         select::{Combobox, ComboboxHandle, Select, SelectHandle, SelectOption},
+        surface::Separator,
         tabs::{
             TabBar, TabBarHandle, TabItem, underline_tab_indicator_visual,
             underline_tab_state_style, underline_tab_visual,
         },
+        text::{RetainedTextHandle, RetainedTextMode},
         toggle::{Switch, SwitchHandle},
+        virtual_list::{
+            RowBindMeta, RowClickKind, RowExtent, RowSlot, RowSlotHost, VirtualList,
+            VirtualListConfig, VirtualListHandle,
+        },
     },
-    event::PointerButton,
+    event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::Separator,
-    },
     math::{LogicalEdges, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, IconSize, TextRole, Theme},
-    tree::{FocusPolicy, NodeId},
+    tree::NodeId,
 };
 use widget::{header::mount_leading_header, services::LanguageState};
 
@@ -62,10 +64,6 @@ use crate::{
     view::{
         actions::{ActionSink, ViewAction, push_action},
         badge_sync::StreamBadge,
-        text_sync::{
-            FixedBoxText, compute_visible_pool_count, configure_interactive, effective_row_height,
-            is_activate, mount_box_plain, mount_icon_px, set_pointer_transparent,
-        },
     },
     viewport::{SIDEBAR_WIDTH_PX, ToolbarTier, ViewportLayout, WidthTier},
 };
@@ -73,7 +71,7 @@ use crate::{
 pub const SIDEBAR_ROW_H_PX: f32 = 42.0;
 const SIDEBAR_SECTION_H_PX: f32 = 22.0;
 const SIDEBAR_OVERSCAN: usize = 2;
-const SIDEBAR_MAX_POOL: usize = 32;
+const SIDEBAR_WARM_EXTENT_PX: f32 = 34.0;
 const SCOPE_COMBO_W_PX: f32 = 128.0;
 const SUBTAB_SELECT_W_PX: f32 = 108.0;
 const SEARCH_INPUT_W_PX: f32 = 108.0;
@@ -86,8 +84,20 @@ pub enum ScopeComboTarget {
     SubAccount { master: EvmAddress, sub: EvmAddress },
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum SidebarEntryKey {
+    BundlesHeader,
+    WalletsHeader,
+    Bundle(BundleId),
+    Wallet(EvmAddress),
+    SubAccount { master: EvmAddress, sub: EvmAddress },
+}
+
 #[derive(Clone, Debug)]
 enum SidebarEntryKind {
+    SectionHeader {
+        label: SmolStr,
+    },
     Bundle {
         id: BundleId,
         name: SmolStr,
@@ -110,8 +120,6 @@ enum SidebarEntryKind {
         stream: WalletStreamStatus,
     },
     SubAccount {
-        master: EvmAddress,
-        sub: EvmAddress,
         label: SmolStr,
         sub_meta: SmolStr,
         nav_usd: f64,
@@ -119,33 +127,32 @@ enum SidebarEntryKind {
     },
 }
 
-struct SidebarRowItem {
-    y: f32,
-    kind: SidebarEntryKind,
-}
-
-#[derive(Clone, Debug)]
-enum SidebarClickTarget {
-    Bundle(BundleId),
-    Wallet(EvmAddress),
-    SubAccount { master: EvmAddress, sub: EvmAddress },
+struct SidebarBindCtx<'a> {
+    actions: &'a ActionSink,
+    dispatcher: &'a Dispatcher,
+    mask: PrivacyMask,
+    now_ms: i64,
+    lang: &'a LanguageState,
+    deselect_hint: SmolStr,
 }
 
 struct SidebarRowSlot {
-    root: NodeId,
+    row_node: NodeId,
+    section_inner: NodeId,
+    section_text: RetainedTextHandle,
+    item_inner: NodeId,
     color_stripe: NodeId,
     chevron_btn: NodeId,
     chevron_icon: NodeId,
     pin_icon: NodeId,
-    label: FixedBoxText,
-    sub_meta: FixedBoxText,
-    nav: FixedBoxText,
+    label: RetainedTextHandle,
+    sub_meta: RetainedTextHandle,
+    nav: RetainedTextHandle,
     badge_wrap: NodeId,
     stream_badge: StreamBadge,
-    bound_target: Rc<RefCell<Option<SidebarClickTarget>>>,
     bound_chevron_wallet: Rc<Cell<Option<EvmAddress>>>,
-    visible: bool,
-    last_y: f32,
+    action_ctx: Rc<RefCell<Option<(ActionSink, Dispatcher)>>>,
+    last_is_header: Option<bool>,
     last_selected: Option<bool>,
     last_has_chevron: bool,
     last_subs_expanded: bool,
@@ -154,7 +161,366 @@ struct SidebarRowSlot {
     last_is_sub: bool,
     last_color: Option<Color>,
     last_tip: SmolStr,
-    last_item_idx: Option<usize>,
+    last_a11y_label: SmolStr,
+    last_row_index: Option<usize>,
+}
+
+impl RowSlot for SidebarRowSlot {
+    type Item<'a> = &'a SidebarEntryKind;
+    type Context<'a> = SidebarBindCtx<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        mount_sidebar_slot(ctx, host.row_node)
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        item: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if self.action_ctx.borrow().is_none() {
+            *self.action_ctx.borrow_mut() =
+                Some((Rc::clone(user.actions), user.dispatcher.clone()));
+        }
+        let theme_arc = Arc::clone(&ctx.theme);
+        let theme: &Theme = &theme_arc;
+        let p = theme.palette;
+        let tr = user.lang.translate();
+
+        if let SidebarEntryKind::SectionHeader { label } = item {
+            if self.last_is_header != Some(true) {
+                self.last_is_header = Some(true);
+                self.last_selected = None;
+                self.bound_chevron_wallet.set(None);
+                let _ = ctx.window.set_layout_style(
+                    self.section_inner,
+                    sidebar_section_inner_layout(theme.spacing.sm),
+                );
+                let _ = ctx
+                    .window
+                    .set_layout_style(self.item_inner, LayoutStyle::default().display_none());
+                let _ = ctx
+                    .window
+                    .set_visual_style(self.row_node, VisualStyle::default());
+                ctx.window
+                    .set_state_style(self.row_node, NodeStateStyle::default());
+                ctx.set_cursor(self.row_node, Cursor::Default);
+                ctx.window.set_a11y_selected(self.row_node, None);
+                if !self.last_tip.is_empty() {
+                    self.last_tip = SmolStr::default();
+                    ctx.window.clear_tooltip(self.row_node);
+                }
+            }
+            let sec_ts = single_line_ts(theme, TextRole::Meta, p.text_dim, TextAlign::Start);
+            self.section_text
+                .set_text_content(ctx.window, TextContent::styled(label.clone(), sec_ts));
+            if !meta.slot_reused
+                || self.last_row_index != Some(meta.row_index)
+                || self.last_a11y_label != *label
+            {
+                self.last_row_index = Some(meta.row_index);
+                self.last_a11y_label = label.clone();
+                ctx.window
+                    .set_a11y(self.row_node, accesskit::Role::Heading, label.clone(), None);
+            }
+            return;
+        }
+
+        if self.last_is_header != Some(false) {
+            self.last_is_header = Some(false);
+            self.last_selected = None;
+            let _ = ctx
+                .window
+                .set_layout_style(self.section_inner, LayoutStyle::default().display_none());
+            let _ = ctx
+                .window
+                .set_layout_style(self.item_inner, sidebar_item_inner_layout(self.last_is_sub));
+            ctx.set_cursor(self.row_node, Cursor::Pointer);
+        }
+        let window = &mut *ctx.window;
+
+        let (
+            chevron_wallet,
+            label_txt,
+            sub_meta_txt,
+            nav_txt,
+            stripe_color,
+            pinned,
+            has_subs,
+            subs_expanded,
+            is_sub,
+            selected,
+            stream_opt,
+        ) = match item {
+            SidebarEntryKind::SectionHeader { .. } => unreachable!(),
+            SidebarEntryKind::Bundle {
+                name,
+                sub_meta,
+                color_slot,
+                pinned,
+                nav_usd,
+                selected,
+                ..
+            } => (
+                None,
+                name.clone(),
+                sub_meta.clone(),
+                user.mask.compact_usd(*nav_usd),
+                Some(p.follow_groups[(*color_slot as usize) % p.follow_groups.len()].dot),
+                *pinned,
+                false,
+                false,
+                false,
+                *selected,
+                None,
+            ),
+            SidebarEntryKind::Wallet {
+                address,
+                label,
+                sub_meta,
+                color_slot,
+                pinned,
+                nav_usd,
+                has_subs,
+                subs_expanded,
+                selected,
+                stream,
+            } => (
+                has_subs.then_some(*address),
+                label.clone(),
+                sub_meta.clone(),
+                user.mask.compact_usd(*nav_usd),
+                Some(p.follow_groups[(*color_slot as usize) % p.follow_groups.len()].dot),
+                *pinned,
+                *has_subs,
+                *subs_expanded,
+                false,
+                *selected,
+                Some(stream),
+            ),
+            SidebarEntryKind::SubAccount {
+                label,
+                sub_meta,
+                nav_usd,
+                selected,
+            } => (
+                None,
+                format_smolstr!("↳ {label}"),
+                sub_meta.clone(),
+                user.mask.compact_usd(*nav_usd),
+                None,
+                false,
+                false,
+                false,
+                true,
+                *selected,
+                None,
+            ),
+        };
+
+        self.bound_chevron_wallet.set(chevron_wallet);
+
+        if self.last_selected != Some(selected) {
+            self.last_selected = Some(selected);
+            window.set_a11y_selected(self.row_node, Some(selected));
+            let bg = if selected {
+                p.accent_soft
+            } else {
+                Color::TRANSPARENT
+            };
+            let _ = window.set_visual_style(
+                self.row_node,
+                VisualStyle::default()
+                    .with_background(bg)
+                    .with_radius(theme.radius.base),
+            );
+            let hover = if selected {
+                p.accent_soft_hover
+            } else {
+                p.hover_veil
+            };
+            let press = if selected {
+                p.accent_soft_press
+            } else {
+                p.active_veil
+            };
+            window.set_state_style(
+                self.row_node,
+                NodeStateStyle::default()
+                    .with_rest(StateStyleTarget::default().with_fill(bg))
+                    .with_hover(StateStyleTarget::default().with_fill(hover))
+                    .with_pressed(StateStyleTarget::default().with_fill(press))
+                    .with_focus_ring(theme.focus_ring()),
+            );
+        }
+
+        let next_tip = if selected {
+            user.deselect_hint.clone()
+        } else {
+            SmolStr::default()
+        };
+        if self.last_tip != next_tip {
+            self.last_tip = next_tip.clone();
+            if next_tip.is_empty() {
+                window.clear_tooltip(self.row_node);
+            } else {
+                window.set_tooltip(self.row_node, Some(next_tip));
+            }
+        }
+
+        if self.last_is_sub != is_sub {
+            self.last_is_sub = is_sub;
+            let _ = window.set_layout_style(self.item_inner, sidebar_item_inner_layout(is_sub));
+            let _ = window.set_layout_style(
+                self.color_stripe,
+                if is_sub {
+                    LayoutStyle::default().display_none()
+                } else {
+                    sidebar_color_stripe_layout()
+                },
+            );
+        }
+        if let Some(col) = stripe_color
+            && self.last_color != Some(col)
+        {
+            self.last_color = Some(col);
+            let _ = window.set_visual_style(
+                self.color_stripe,
+                VisualStyle::default()
+                    .with_background(col)
+                    .with_radius(theme.radius.pill),
+            );
+        }
+        if self.last_has_chevron != has_subs {
+            self.last_has_chevron = has_subs;
+            let _ = window.set_layout_style(
+                self.chevron_btn,
+                if has_subs {
+                    sidebar_chevron_layout()
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+            window.set_pointer_transparent(self.chevron_btn, !has_subs);
+            if has_subs {
+                self.last_subs_expanded = subs_expanded;
+                let ic = if subs_expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                Icon::new(ic)
+                    .icon_size(IconSize::Xs)
+                    .color(p.text_muted)
+                    .update_node(window, self.chevron_icon, p.text_muted);
+            }
+        } else if has_subs && self.last_subs_expanded != subs_expanded {
+            self.last_subs_expanded = subs_expanded;
+            let ic = if subs_expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            Icon::new(ic)
+                .icon_size(IconSize::Xs)
+                .color(p.text_muted)
+                .update_node(window, self.chevron_icon, p.text_muted);
+        }
+        if self.last_has_pin != pinned {
+            self.last_has_pin = pinned;
+            let _ = window.set_layout_style(
+                self.pin_icon,
+                if pinned {
+                    LayoutStyle::default()
+                        .size(px(10.0), px(10.0))
+                        .flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+        }
+
+        let has_badge = stream_opt.is_some();
+        if self.last_has_badge != has_badge {
+            self.last_has_badge = has_badge;
+            let _ = window.set_layout_style(
+                self.badge_wrap,
+                if has_badge {
+                    LayoutStyle::default().row().align_center().flex_shrink(0.0)
+                } else {
+                    LayoutStyle::default().display_none()
+                },
+            );
+            window.set_pointer_transparent(self.badge_wrap, !has_badge);
+        }
+        if let Some(st) = stream_opt {
+            self.stream_badge.sync(window, theme, st, user.now_ms, tr);
+        }
+
+        let lbl_col = if selected {
+            p.accent
+        } else if is_sub {
+            p.text_secondary
+        } else {
+            p.text_primary
+        };
+        let lbl_ts = single_line_ts(theme, TextRole::CompactLabel, lbl_col, TextAlign::Start);
+        self.label
+            .set_text_content(window, TextContent::styled(label_txt.clone(), lbl_ts));
+        if !meta.slot_reused
+            || self.last_row_index != Some(meta.row_index)
+            || self.last_a11y_label != label_txt
+        {
+            self.last_row_index = Some(meta.row_index);
+            self.last_a11y_label = label_txt.clone();
+            window.set_a11y(self.row_node, accesskit::Role::ListItem, label_txt, None);
+            window.set_a11y_selected(self.row_node, Some(selected));
+        }
+
+        let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
+        self.sub_meta
+            .set_text_content(window, TextContent::styled(sub_meta_txt, meta_ts));
+
+        let nav_ts = single_line_ts(
+            theme,
+            TextRole::NumericCompact,
+            p.text_secondary,
+            TextAlign::End,
+        );
+        self.nav
+            .set_text_content(window, TextContent::styled(nav_txt, nav_ts));
+    }
+
+    fn deactivate_slot(&mut self, _window: &mut Window) {
+        self.bound_chevron_wallet.set(None);
+        self.last_row_index = None;
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let p = theme.palette;
+        self.stream_badge.sync_theme(window, theme);
+        self.section_text.invalidate_style();
+        self.label.invalidate_style();
+        self.sub_meta.invalidate_style();
+        self.nav.invalidate_style();
+        self.last_color = None;
+        self.last_selected = None;
+        Icon::new(IconName::PinFill)
+            .size(px(10.0))
+            .color(p.accent)
+            .update_node(window, self.pin_icon, p.accent);
+        let ch_icon = if self.last_subs_expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        Icon::new(ch_icon)
+            .icon_size(IconSize::Xs)
+            .color(p.text_muted)
+            .update_node(window, self.chevron_icon, p.text_muted);
+    }
 }
 
 struct OverflowPopoverDom {
@@ -198,20 +564,16 @@ pub struct ShellDom {
     sidebar_collapse_btn: ButtonHandle,
     sidebar_search_input: SearchInputHandle,
     sidebar_list_host: NodeId,
-    sidebar_bundles_hdr: NodeId,
-    sidebar_bundles_hdr_text: FixedBoxText,
-    sidebar_wallets_hdr: NodeId,
-    sidebar_wallets_hdr_text: FixedBoxText,
+    sidebar_list: VirtualListHandle<SidebarEntryKey, SidebarRowSlot>,
     sidebar_empty_search: NodeId,
-    sidebar_slots: Vec<SidebarRowSlot>,
-    sidebar_scrollbar: OverlayScrollbarHandle,
-    sidebar_quota_text: FixedBoxText,
+    sidebar_quota_text: RetainedTextHandle,
     sidebar_scroll_y: f32,
     sidebar_viewport_h: f32,
     sidebar_content_h: f32,
-    sidebar_items: Vec<SidebarRowItem>,
-    sidebar_bundles_hdr_y: Option<f32>,
-    sidebar_wallets_hdr_y: Option<f32>,
+    sidebar_warmed_h: f32,
+    sidebar_keys: Vec<SidebarEntryKey>,
+    sidebar_heights: Vec<f32>,
+    sidebar_entries: Vec<SidebarEntryKind>,
     toolbar_root: NodeId,
     toolbar_row: NodeId,
     collapsed_scope_slot: NodeId,
@@ -279,20 +641,20 @@ pub struct ShellDom {
     kpi_strip: NodeId,
     kpi_divider: NodeId,
     kpi_equity_card: NodeId,
-    kpi_equity_label: FixedBoxText,
-    kpi_equity_val: FixedBoxText,
+    kpi_equity_label: RetainedTextHandle,
+    kpi_equity_val: RetainedTextHandle,
     kpi_upnl_card: NodeId,
-    kpi_upnl_label: FixedBoxText,
-    kpi_upnl_val: FixedBoxText,
+    kpi_upnl_label: RetainedTextHandle,
+    kpi_upnl_val: RetainedTextHandle,
     kpi_margin_card: NodeId,
-    kpi_margin_label: FixedBoxText,
-    kpi_margin_val: FixedBoxText,
+    kpi_margin_label: RetainedTextHandle,
+    kpi_margin_val: RetainedTextHandle,
     kpi_lev_card: NodeId,
-    kpi_lev_label: FixedBoxText,
-    kpi_lev_val: FixedBoxText,
+    kpi_lev_label: RetainedTextHandle,
+    kpi_lev_val: RetainedTextHandle,
     kpi_carry_card: NodeId,
-    kpi_carry_label: FixedBoxText,
-    kpi_carry_val: FixedBoxText,
+    kpi_carry_label: RetainedTextHandle,
+    kpi_carry_val: RetainedTextHandle,
     kpi_stream_wrap: NodeId,
     kpi_stream_badge: StreamBadge,
     kpi_upgrade_ws_slot: NodeId,
@@ -314,8 +676,8 @@ pub struct ShellDom {
     banner_retry_btn_slot: NodeId,
     banner_retry_btn: ButtonHandle,
     empty_state_slot: NodeId,
-    empty_title: FixedBoxText,
-    empty_desc: FixedBoxText,
+    empty_title: RetainedTextHandle,
+    empty_desc: RetainedTextHandle,
     empty_add_btn: ButtonHandle,
     overview_host: NodeId,
     table_host: NodeId,
@@ -421,17 +783,16 @@ impl ShellDom {
             None,
         );
 
-        let sidebar_top_bar = mount_box_plain(
-            ctx,
+        let sidebar_top_bar = ctx.mount_box(
             sidebar_root,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .height(px(ch.pane_toolbar.0 + 1.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let sidebar_top_row = mount_box_plain(
-            ctx,
+        let sidebar_top_row = ctx.mount_box(
             sidebar_top_bar,
             LayoutStyle::default()
                 .row()
@@ -442,15 +803,16 @@ impl ShellDom {
                 .padding(LogicalEdges::xy(sp.xs, px(0.0)))
                 .gap(sp.xs, px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
-        let add_btn_wrap = mount_box_plain(
-            ctx,
+        let add_btn_wrap = ctx.mount_box(
             sidebar_top_row,
             LayoutStyle::default()
                 .row()
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .min_width(px(0.0)),
+            VisualStyle::default(),
         );
         let add_lbl = lang.text("widget.hyperliquid_wallet.sidebar.add_manage");
         let a_add = Rc::clone(&actions);
@@ -476,14 +838,14 @@ impl ShellDom {
             });
         Separator::horizontal().mount(ctx, sidebar_top_bar);
 
-        let sidebar_search_wrap = mount_box_plain(
-            ctx,
+        let sidebar_search_wrap = ctx.mount_box(
             sidebar_root,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
                 .padding(LogicalEdges::all(sp.xs))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let sb_search_ph = lang.text("widget.hyperliquid_wallet.sidebar.search_placeholder");
         let a_sq = Rc::clone(&actions);
@@ -501,8 +863,7 @@ impl ShellDom {
                 move |q| push_action(&a_sq2, &d_sq2, ViewAction::SidebarSearchChanged(q)),
             );
 
-        let sidebar_list_host = mount_box_plain(
-            ctx,
+        let sidebar_list_host = ctx.mount_box(
             sidebar_root,
             LayoutStyle::default()
                 .relative()
@@ -512,13 +873,16 @@ impl ShellDom {
                 .flex_shrink(1.0)
                 .min_height(px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
+        let last_sb_h = Cell::new(0.0_f32);
         let a_sl = Rc::clone(&actions);
         let d_sl = dispatcher.clone();
         ctx.window
             .on_layout_change(sidebar_list_host, move |geom, _| {
                 let h = geom.world_rect.size.height.0;
-                if h.is_finite() && h > 0.5 {
+                if h.is_finite() && h > 0.5 && (h - last_sb_h.get()).abs() > 0.5 {
+                    last_sb_h.set(h);
                     push_action(
                         &a_sl,
                         &d_sl,
@@ -526,30 +890,58 @@ impl ShellDom {
                     );
                 }
             });
-        for phase in [EventPhase::Target, EventPhase::Bubble] {
-            let a_sw = Rc::clone(&actions);
-            let d_sw = dispatcher.clone();
-            ctx.window.on_event(sidebar_list_host, phase, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y != 0.0
-                {
-                    push_action(&a_sw, &d_sw, ViewAction::SidebarScrollDelta(delta_y));
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-        }
 
-        let sec_ts = single_line_ts(&theme, TextRole::Meta, p.text_dim, TextAlign::Start);
-        let (sidebar_bundles_hdr, sidebar_bundles_hdr_text) = mount_sidebar_section_header(
-            ctx,
-            sidebar_list_host,
-            lang.text("widget.hyperliquid_wallet.sidebar.section_bundles"),
-            sec_ts.clone(),
-        );
-        let (sidebar_wallets_hdr, sidebar_wallets_hdr_text) =
-            mount_sidebar_section_header(ctx, sidebar_list_host, SmolStr::new_static(""), sec_ts);
+        let a_ssb = Rc::clone(&actions);
+        let d_ssb = dispatcher.clone();
+        let a_sc = Rc::clone(&actions);
+        let d_sc = dispatcher.clone();
+        let a_sa = Rc::clone(&actions);
+        let d_sa = dispatcher.clone();
+        let a_scm = Rc::clone(&actions);
+        let d_scm = dispatcher.clone();
+        let sb_cfg = VirtualListConfig::<SidebarEntryKey>::new(
+            lang.text("widget.hyperliquid_wallet.sidebar.section_wallets"),
+        )
+        .extent(RowExtent::Variable)
+        .overscan(SIDEBAR_OVERSCAN)
+        .on_scroll(move |off| {
+            push_action(&a_ssb, &d_ssb, ViewAction::SidebarScrollTo(off));
+        })
+        .on_click(move |key, _, kind| {
+            if matches!(kind, RowClickKind::Primary | RowClickKind::DoubleClick) {
+                dispatch_sidebar_activate(key, &a_sc, &d_sc);
+            }
+        })
+        .on_activate(move |key, _| {
+            dispatch_sidebar_activate(key, &a_sa, &d_sa);
+        })
+        .on_context_menu(move |key, _, pos| match key {
+            SidebarEntryKey::Wallet(address) => {
+                push_action(
+                    &a_scm,
+                    &d_scm,
+                    ViewAction::OpenSidebarWalletMenu {
+                        address: *address,
+                        pos,
+                    },
+                );
+            }
+            SidebarEntryKey::Bundle(bundle_id) => {
+                push_action(
+                    &a_scm,
+                    &d_scm,
+                    ViewAction::OpenSidebarBundleMenu {
+                        bundle_id: bundle_id.clone(),
+                        pos,
+                    },
+                );
+            }
+            SidebarEntryKey::BundlesHeader
+            | SidebarEntryKey::WalletsHeader
+            | SidebarEntryKey::SubAccount { .. } => {}
+        });
+        let sidebar_list =
+            VirtualList::<SidebarEntryKey, SidebarRowSlot>::mount(ctx, sidebar_list_host, sb_cfg);
 
         let sidebar_empty_search = ctx.mount_text(
             sidebar_list_host,
@@ -561,35 +953,17 @@ impl ShellDom {
                 .padding(LogicalEdges::all(sp.sm)),
         );
 
-        let a_ssb = Rc::clone(&actions);
-        let d_ssb = dispatcher.clone();
-        let sidebar_scrollbar =
-            OverlayScrollbar::vertical().mount(ctx, sidebar_list_host, move |off| {
-                push_action(&a_ssb, &d_ssb, ViewAction::SidebarScrollTo(off));
-            });
-
-        let mut sidebar_slots = Vec::with_capacity(16);
-        for _ in 0..16 {
-            sidebar_slots.push(mount_sidebar_slot(
-                ctx,
-                sidebar_list_host,
-                &actions,
-                &dispatcher,
-            ));
-        }
-
-        let sidebar_footer = mount_box_plain(
-            ctx,
+        let sidebar_footer = ctx.mount_box(
             sidebar_root,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .height(px(25.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         Separator::horizontal().mount(ctx, sidebar_footer);
-        let sidebar_footer_row = mount_box_plain(
-            ctx,
+        let sidebar_footer_row = ctx.mount_box(
             sidebar_footer,
             LayoutStyle::default()
                 .row()
@@ -598,6 +972,7 @@ impl ShellDom {
                 .align_center()
                 .padding(LogicalEdges::xy(sp.sm, px(0.0)))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
         let quota_ts = single_line_ts(
             &theme,
@@ -611,13 +986,17 @@ impl ShellDom {
             quota_ts.clone(),
             LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
         );
-        let sidebar_quota_text =
-            FixedBoxText::new(quota_node, SmolStr::new_static("WS 0/8"), &quota_ts);
+        let sidebar_quota_text = RetainedTextHandle::adopt(
+            quota_node,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static("WS 0/8"),
+            quota_ts,
+        );
 
         let sidebar_divider = Separator::vertical().mount(ctx, body_root);
 
-        let main_col = mount_box_plain(
-            ctx,
+        let main_col = ctx.mount_box(
             body_root,
             LayoutStyle::default()
                 .column()
@@ -626,6 +1005,7 @@ impl ShellDom {
                 .min_size(px(0.0), px(0.0))
                 .height_percent(1.0)
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
 
         let (toolbar_root, toolbar_row) = PaneToolbar::new()
@@ -638,8 +1018,7 @@ impl ShellDom {
             None,
         );
 
-        let toolbar_left = mount_box_plain(
-            ctx,
+        let toolbar_left = ctx.mount_box(
             toolbar_row,
             LayoutStyle::default()
                 .row()
@@ -649,10 +1028,10 @@ impl ShellDom {
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
 
-        let collapsed_scope_slot = mount_box_plain(
-            ctx,
+        let collapsed_scope_slot = ctx.mount_box(
             toolbar_left,
             LayoutStyle::default()
                 .display_none()
@@ -660,11 +1039,12 @@ impl ShellDom {
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let expand_btn_slot = mount_box_plain(
-            ctx,
+        let expand_btn_slot = ctx.mount_box(
             collapsed_scope_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let expand_lbl = lang.text("widget.hyperliquid_wallet.sidebar.expand");
         let a_exp = Rc::clone(&actions);
@@ -703,19 +1083,19 @@ impl ShellDom {
                 push_action(&a_tadd, &d_tadd, ViewAction::OpenManageModal);
             });
 
-        let overview_slot = mount_box_plain(
-            ctx,
+        let overview_slot = ctx.mount_box(
             toolbar_left,
             LayoutStyle::default()
                 .row()
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let overview_view_seg_slot = mount_box_plain(
-            ctx,
+        let overview_view_seg_slot = ctx.mount_box(
             overview_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_ovm = Rc::clone(&actions);
         let d_ovm = dispatcher.clone();
@@ -746,10 +1126,10 @@ impl ShellDom {
             push_action(&a_ovm, &d_ovm, ViewAction::SetOverviewViewMode(mode));
         });
 
-        let overview_tag_slot = mount_box_plain(
-            ctx,
+        let overview_tag_slot = ctx.mount_box(
             overview_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let overview_tag_values: Rc<RefCell<Vec<Option<SmolStr>>>> =
             Rc::new(RefCell::new(vec![None]));
@@ -771,10 +1151,10 @@ impl ShellDom {
             push_action(&a_tag, &d_tag, ViewAction::SetTagFilter(tag));
         });
 
-        let overview_sort_slot = mount_box_plain(
-            ctx,
+        let overview_sort_slot = ctx.mount_box(
             overview_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_osort = Rc::clone(&actions);
         let d_osort = dispatcher.clone();
@@ -786,8 +1166,7 @@ impl ShellDom {
                 push_action(&a_osort, &d_osort, ViewAction::SetOverviewSort(idx as u8));
             });
 
-        let positions_slot = mount_box_plain(
-            ctx,
+        let positions_slot = ctx.mount_box(
             toolbar_left,
             LayoutStyle::default()
                 .display_none()
@@ -795,11 +1174,12 @@ impl ShellDom {
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let positions_sub_seg_slot = mount_box_plain(
-            ctx,
+        let positions_sub_seg_slot = ctx.mount_box(
             positions_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_ps = Rc::clone(&actions);
         let d_ps = dispatcher.clone();
@@ -817,14 +1197,14 @@ impl ShellDom {
             }
         });
 
-        let positions_sub_sel_slot = mount_box_plain(
-            ctx,
+        let positions_sub_sel_slot = ctx.mount_box(
             positions_slot,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_psel = Rc::clone(&actions);
         let d_psel = dispatcher.clone();
@@ -843,14 +1223,14 @@ impl ShellDom {
             }
         });
 
-        let dex_sel_slot = mount_box_plain(
-            ctx,
+        let dex_sel_slot = ctx.mount_box(
             positions_slot,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let dex_values: Rc<RefCell<Vec<Option<SmolStr>>>> = Rc::new(RefCell::new(vec![None]));
         let dv_cb = Rc::clone(&dex_values);
@@ -871,14 +1251,14 @@ impl ShellDom {
             push_action(&a_dex, &d_dex, ViewAction::SetDexFilter(dex));
         });
 
-        let dust_sel_slot = mount_box_plain(
-            ctx,
+        let dust_sel_slot = ctx.mount_box(
             positions_slot,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_dust = Rc::clone(&actions);
         let d_dust = dispatcher.clone();
@@ -897,10 +1277,10 @@ impl ShellDom {
             }
         });
 
-        let positions_search_slot = mount_box_plain(
-            ctx,
+        let positions_search_slot = ctx.mount_box(
             positions_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let coin_ph = lang.text("widget.hyperliquid_wallet.toolbar.search_coin");
         let a_pcs = Rc::clone(&actions);
@@ -919,8 +1299,7 @@ impl ShellDom {
                 move |q| push_action(&a_pcs2, &d_pcs2, ViewAction::SetCoinSearch(q)),
             );
 
-        let orders_slot = mount_box_plain(
-            ctx,
+        let orders_slot = ctx.mount_box(
             toolbar_left,
             LayoutStyle::default()
                 .display_none()
@@ -928,11 +1307,12 @@ impl ShellDom {
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let orders_sub_seg_slot = mount_box_plain(
-            ctx,
+        let orders_sub_seg_slot = ctx.mount_box(
             orders_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_os = Rc::clone(&actions);
         let d_os = dispatcher.clone();
@@ -950,14 +1330,14 @@ impl ShellDom {
             }
         });
 
-        let orders_sub_sel_slot = mount_box_plain(
-            ctx,
+        let orders_sub_sel_slot = ctx.mount_box(
             orders_slot,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_osel = Rc::clone(&actions);
         let d_osel = dispatcher.clone();
@@ -976,10 +1356,10 @@ impl ShellDom {
             }
         });
 
-        let orders_search_slot = mount_box_plain(
-            ctx,
+        let orders_search_slot = ctx.mount_box(
             orders_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_ocs = Rc::clone(&actions);
         let d_ocs = dispatcher.clone();
@@ -997,8 +1377,7 @@ impl ShellDom {
                 move |q| push_action(&a_ocs2, &d_ocs2, ViewAction::SetCoinSearch(q)),
             );
 
-        let activity_slot = mount_box_plain(
-            ctx,
+        let activity_slot = ctx.mount_box(
             toolbar_left,
             LayoutStyle::default()
                 .display_none()
@@ -1006,11 +1385,12 @@ impl ShellDom {
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let activity_sub_seg_slot = mount_box_plain(
-            ctx,
+        let activity_sub_seg_slot = ctx.mount_box(
             activity_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_as = Rc::clone(&actions);
         let d_as = dispatcher.clone();
@@ -1028,14 +1408,14 @@ impl ShellDom {
             }
         });
 
-        let activity_sub_sel_slot = mount_box_plain(
-            ctx,
+        let activity_sub_sel_slot = ctx.mount_box(
             activity_slot,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_asel = Rc::clone(&actions);
         let d_asel = dispatcher.clone();
@@ -1054,14 +1434,14 @@ impl ShellDom {
             }
         });
 
-        let window_sel_slot = mount_box_plain(
-            ctx,
+        let window_sel_slot = ctx.mount_box(
             activity_slot,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_win = Rc::clone(&actions);
         let d_win = dispatcher.clone();
@@ -1080,10 +1460,10 @@ impl ShellDom {
             }
         });
 
-        let feed_cat_sel_slot = mount_box_plain(
-            ctx,
+        let feed_cat_sel_slot = ctx.mount_box(
             activity_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_fcat = Rc::clone(&actions);
         let d_fcat = dispatcher.clone();
@@ -1095,8 +1475,7 @@ impl ShellDom {
                 push_action(&a_fcat, &d_fcat, ViewAction::SetFeedCategory(idx as u8));
             });
 
-        let analytics_slot = mount_box_plain(
-            ctx,
+        let analytics_slot = ctx.mount_box(
             toolbar_left,
             LayoutStyle::default()
                 .display_none()
@@ -1104,11 +1483,12 @@ impl ShellDom {
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let analytics_range_seg_slot = mount_box_plain(
-            ctx,
+        let analytics_range_seg_slot = ctx.mount_box(
             analytics_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_ar = Rc::clone(&actions);
         let d_ar = dispatcher.clone();
@@ -1126,14 +1506,14 @@ impl ShellDom {
             }
         });
 
-        let analytics_range_sel_slot = mount_box_plain(
-            ctx,
+        let analytics_range_sel_slot = ctx.mount_box(
             analytics_slot,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_arsel = Rc::clone(&actions);
         let d_arsel = dispatcher.clone();
@@ -1152,10 +1532,10 @@ impl ShellDom {
             }
         });
 
-        let analytics_series_seg_slot = mount_box_plain(
-            ctx,
+        let analytics_series_seg_slot = ctx.mount_box(
             analytics_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_aser = Rc::clone(&actions);
         let d_aser = dispatcher.clone();
@@ -1173,10 +1553,10 @@ impl ShellDom {
             push_action(&a_aser, &d_aser, ViewAction::SetAnalyticsSeries(mode));
         });
 
-        let analytics_scope_seg_slot = mount_box_plain(
-            ctx,
+        let analytics_scope_seg_slot = ctx.mount_box(
             analytics_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_asc = Rc::clone(&actions);
         let d_asc = dispatcher.clone();
@@ -1194,10 +1574,10 @@ impl ShellDom {
             push_action(&a_asc, &d_asc, ViewAction::SetAnalyticsScope(mode));
         });
 
-        let analytics_dd_slot = mount_box_plain(
-            ctx,
+        let analytics_dd_slot = ctx.mount_box(
             analytics_slot,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let a_dd = Rc::clone(&actions);
         let d_dd = dispatcher.clone();
@@ -1210,20 +1590,20 @@ impl ShellDom {
                     push_action(&a_dd, &d_dd, ViewAction::ToggleAnalyticsDrawdown);
                 });
 
-        let toolbar_right = mount_box_plain(
-            ctx,
+        let toolbar_right = ctx.mount_box(
             toolbar_row,
             LayoutStyle::default()
                 .row()
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
 
-        let csv_btn_slot = mount_box_plain(
-            ctx,
+        let csv_btn_slot = ctx.mount_box(
             toolbar_right,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let csv_lbl = lang.text("widget.hyperliquid_wallet.toolbar.export_csv");
         let a_csv = Rc::clone(&actions);
@@ -1236,14 +1616,14 @@ impl ShellDom {
                 push_action(&a_csv, &d_csv, ViewAction::ExportCsv);
             });
 
-        let overflow_btn_slot = mount_box_plain(
-            ctx,
+        let overflow_btn_slot = ctx.mount_box(
             toolbar_right,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let more_lbl = lang.text("widget.hyperliquid_wallet.toolbar.more_actions");
         let a_ovf = Rc::clone(&actions);
@@ -1256,10 +1636,10 @@ impl ShellDom {
                 push_action(&a_ovf, &d_ovf, ViewAction::ToggleOverflowPopover);
             });
 
-        let alerts_btn_slot = mount_box_plain(
-            ctx,
+        let alerts_btn_slot = ctx.mount_box(
             toolbar_right,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let alerts_lbl = lang.text("widget.hyperliquid_wallet.toolbar.alerts");
         let a_al = Rc::clone(&actions);
@@ -1280,10 +1660,10 @@ impl ShellDom {
             push_action(&a_al, &d_al, ViewAction::ToggleAlertsPopover);
         });
 
-        let privacy_btn_slot = mount_box_plain(
-            ctx,
+        let privacy_btn_slot = ctx.mount_box(
             toolbar_right,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let priv_lbl = if config.privacy_mode {
             lang.text("widget.hyperliquid_wallet.toolbar.privacy_show")
@@ -1308,8 +1688,7 @@ impl ShellDom {
             push_action(&a_pr, &d_pr, ViewAction::TogglePrivacy);
         });
 
-        let kpi_strip = mount_box_plain(
-            ctx,
+        let kpi_strip = ctx.mount_box(
             main_col,
             LayoutStyle::default()
                 .row()
@@ -1320,9 +1699,9 @@ impl ShellDom {
                 .gap(sp.md, sp.xs)
                 .flex_shrink(0.0)
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
-        let kpi_metrics_row = mount_box_plain(
-            ctx,
+        let kpi_metrics_row = ctx.mount_box(
             kpi_strip,
             LayoutStyle::default()
                 .row()
@@ -1332,6 +1711,7 @@ impl ShellDom {
                 .flex_shrink(1.0)
                 .min_width(px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
         let (kpi_equity_card, kpi_equity_label, kpi_equity_val) = mount_kpi_metric(
             ctx,
@@ -1369,35 +1749,35 @@ impl ShellDom {
             px(84.0),
         );
 
-        let kpi_badges_row = mount_box_plain(
-            ctx,
+        let kpi_badges_row = ctx.mount_box(
             kpi_strip,
             LayoutStyle::default()
                 .row()
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let kpi_stream_wrap = mount_box_plain(
-            ctx,
+        let kpi_stream_wrap = ctx.mount_box(
             kpi_badges_row,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let kpi_stream_badge = StreamBadge::mount(ctx, kpi_stream_wrap);
 
         let bound_kpi_wallet: Rc<Cell<Option<EvmAddress>>> = Rc::new(Cell::new(None));
-        let kpi_upgrade_ws_slot = mount_box_plain(
-            ctx,
+        let kpi_upgrade_ws_slot = ctx.mount_box(
             kpi_badges_row,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let bw_up = Rc::clone(&bound_kpi_wallet);
         let a_up = Rc::clone(&actions);
@@ -1412,40 +1792,40 @@ impl ShellDom {
                     }
                 });
 
-        let kpi_mode_slot = mount_box_plain(
-            ctx,
+        let kpi_mode_slot = ctx.mount_box(
             kpi_badges_row,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let kpi_mode_badge = Badge::new(lang.text("widget.hyperliquid_wallet.kpi.mode_unified"))
             .tone(BadgeTone::Accent)
             .mount(ctx, kpi_mode_slot);
 
-        let kpi_role_slot = mount_box_plain(
-            ctx,
+        let kpi_role_slot = ctx.mount_box(
             kpi_badges_row,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let kpi_role_badge = Badge::new("")
             .tone(BadgeTone::Neutral)
             .mount(ctx, kpi_role_slot);
 
-        let kpi_merge_subs_slot = mount_box_plain(
-            ctx,
+        let kpi_merge_subs_slot = ctx.mount_box(
             kpi_badges_row,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let bw_ms = Rc::clone(&bound_kpi_wallet);
         let a_ms = Rc::clone(&actions);
@@ -1460,14 +1840,14 @@ impl ShellDom {
                     }
                 });
 
-        let kpi_trunc_slot = mount_box_plain(
-            ctx,
+        let kpi_trunc_slot = ctx.mount_box(
             kpi_badges_row,
             LayoutStyle::default()
                 .display_none()
                 .row()
                 .align_center()
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let kpi_trunc_badge =
             Badge::new(lang.text("widget.hyperliquid_wallet.activity.fills_truncated_10k"))
@@ -1476,8 +1856,7 @@ impl ShellDom {
 
         let kpi_divider = Separator::horizontal().mount(ctx, main_col);
 
-        let banner_slot = mount_box_plain(
-            ctx,
+        let banner_slot = ctx.mount_box(
             main_col,
             LayoutStyle::default()
                 .display_none()
@@ -1486,20 +1865,21 @@ impl ShellDom {
                 .padding(LogicalEdges::xy(sp.sm, sp.xs))
                 .gap(px(0.0), sp.xs)
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let fault_banner = AlertBanner::new("", AlertTone::Warning).mount(ctx, banner_slot);
-        let banner_actions_row = mount_box_plain(
-            ctx,
+        let banner_actions_row = ctx.mount_box(
             banner_slot,
             LayoutStyle::default()
                 .row()
                 .align_center()
                 .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
         );
-        let banner_connect_btn_slot = mount_box_plain(
-            ctx,
+        let banner_connect_btn_slot = ctx.mount_box(
             banner_actions_row,
             LayoutStyle::default().display_none().row().align_center(),
+            VisualStyle::default(),
         );
         let a_conn = Rc::clone(&actions);
         let d_conn = dispatcher.clone();
@@ -1511,10 +1891,10 @@ impl ShellDom {
                     push_action(&a_conn, &d_conn, ViewAction::ConnectHyperliquid);
                 });
 
-        let banner_conns_btn_slot = mount_box_plain(
-            ctx,
+        let banner_conns_btn_slot = ctx.mount_box(
             banner_actions_row,
             LayoutStyle::default().display_none().row().align_center(),
+            VisualStyle::default(),
         );
         let a_oc = Rc::clone(&actions);
         let d_oc = dispatcher.clone();
@@ -1526,10 +1906,10 @@ impl ShellDom {
                     push_action(&a_oc, &d_oc, ViewAction::OpenConnections);
                 });
 
-        let banner_retry_btn_slot = mount_box_plain(
-            ctx,
+        let banner_retry_btn_slot = ctx.mount_box(
             banner_actions_row,
             LayoutStyle::default().display_none().row().align_center(),
+            VisualStyle::default(),
         );
         let bw_ret = Rc::clone(&bound_kpi_wallet);
         let a_ret = Rc::clone(&actions);
@@ -1547,8 +1927,7 @@ impl ShellDom {
                     }
                 });
 
-        let content_host = mount_box_plain(
-            ctx,
+        let content_host = ctx.mount_box(
             main_col,
             LayoutStyle::default()
                 .column()
@@ -1557,10 +1936,10 @@ impl ShellDom {
                 .min_size(px(0.0), px(0.0))
                 .width_percent(1.0)
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
 
-        let empty_state_slot = mount_box_plain(
-            ctx,
+        let empty_state_slot = ctx.mount_box(
             content_host,
             LayoutStyle::default()
                 .column()
@@ -1569,15 +1948,13 @@ impl ShellDom {
                 .justify_center()
                 .padding(LogicalEdges::all(sp.lg))
                 .gap(px(0.0), sp.sm),
+            VisualStyle::default(),
         );
-        let empty_icon = mount_icon_px(
-            ctx,
-            empty_state_slot,
-            IconName::BrandHyperliquid,
-            IconSize::Lg.px().0,
-            p.text_muted,
-        );
-        set_pointer_transparent(ctx, empty_icon);
+        let empty_icon = Icon::new(IconName::BrandHyperliquid)
+            .size(IconSize::Lg.px())
+            .color(p.text_muted)
+            .mount(ctx, empty_state_slot);
+        ctx.window.set_pointer_transparent(empty_icon, true);
         let mut et_ts = theme.text_style(TextRole::SectionTitle, p.text_primary);
         et_ts.align = TextAlign::Center;
         let et_text = lang.text("widget.hyperliquid_wallet.empty.no_wallets_title");
@@ -1587,7 +1964,13 @@ impl ShellDom {
             et_ts.clone(),
             LayoutStyle::default(),
         );
-        let empty_title = FixedBoxText::new(et_node, et_text, &et_ts);
+        let empty_title = RetainedTextHandle::adopt(
+            et_node,
+            RetainedTextMode::FixedBox,
+            TextRole::SectionTitle,
+            et_text,
+            et_ts,
+        );
 
         let mut ed_ts = theme.text_style(TextRole::Body, p.text_muted);
         ed_ts.align = TextAlign::Center;
@@ -1599,7 +1982,13 @@ impl ShellDom {
             ed_ts.clone(),
             LayoutStyle::default().max_size(px(380.0), px(120.0)),
         );
-        let empty_desc = FixedBoxText::new(ed_node, ed_text, &ed_ts);
+        let empty_desc = RetainedTextHandle::adopt(
+            ed_node,
+            RetainedTextMode::FixedBox,
+            TextRole::Body,
+            ed_text,
+            ed_ts,
+        );
 
         let a_eadd = Rc::clone(&actions);
         let d_eadd = dispatcher.clone();
@@ -1612,8 +2001,7 @@ impl ShellDom {
                     push_action(&a_eadd, &d_eadd, ViewAction::OpenManageModal);
                 });
 
-        let overview_host = mount_box_plain(
-            ctx,
+        let overview_host = ctx.mount_box(
             content_host,
             LayoutStyle::default()
                 .display_none()
@@ -1621,9 +2009,9 @@ impl ShellDom {
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
-        let table_host = mount_box_plain(
-            ctx,
+        let table_host = ctx.mount_box(
             content_host,
             LayoutStyle::default()
                 .display_none()
@@ -1631,9 +2019,9 @@ impl ShellDom {
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
-        let analytics_host = mount_box_plain(
-            ctx,
+        let analytics_host = ctx.mount_box(
             content_host,
             LayoutStyle::default()
                 .display_none()
@@ -1641,6 +2029,7 @@ impl ShellDom {
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
 
         Self {
@@ -1655,20 +2044,16 @@ impl ShellDom {
             sidebar_collapse_btn,
             sidebar_search_input,
             sidebar_list_host,
-            sidebar_bundles_hdr,
-            sidebar_bundles_hdr_text,
-            sidebar_wallets_hdr,
-            sidebar_wallets_hdr_text,
+            sidebar_list,
             sidebar_empty_search,
-            sidebar_slots,
-            sidebar_scrollbar,
             sidebar_quota_text,
             sidebar_scroll_y: 0.0,
             sidebar_viewport_h: 0.0,
             sidebar_content_h: 0.0,
-            sidebar_items: Vec::new(),
-            sidebar_bundles_hdr_y: None,
-            sidebar_wallets_hdr_y: None,
+            sidebar_warmed_h: 0.0,
+            sidebar_keys: Vec::new(),
+            sidebar_heights: Vec::new(),
+            sidebar_entries: Vec::new(),
             toolbar_root,
             toolbar_row,
             collapsed_scope_slot,
@@ -2432,9 +2817,6 @@ impl ShellDom {
         if !input.viewport.sidebar_visible {
             return;
         }
-        let dpr = ctx.window.scale().value();
-        let row_h = effective_row_height(SIDEBAR_ROW_H_PX, dpr);
-        let sec_h = effective_row_height(SIDEBAR_SECTION_H_PX, dpr);
         let needle: Vec<u8> = input
             .sidebar_search
             .trim()
@@ -2442,10 +2824,9 @@ impl ShellDom {
             .map(|b| b.to_ascii_lowercase())
             .collect();
 
-        self.sidebar_items.clear();
-        self.sidebar_bundles_hdr_y = None;
-        self.sidebar_wallets_hdr_y = None;
-        let mut cursor_y = 0.0f32;
+        self.sidebar_keys.clear();
+        self.sidebar_heights.clear();
+        self.sidebar_entries.clear();
 
         let tr = input.lang.translate();
         let bundles = input.book.sorted_bundles_for_sidebar();
@@ -2454,8 +2835,13 @@ impl ShellDom {
             .filter(|b| needle.is_empty() || ascii_contains_ignore_case(b.name.as_str(), &needle))
             .collect();
         if !matching_bundles.is_empty() {
-            self.sidebar_bundles_hdr_y = Some(cursor_y);
-            cursor_y += sec_h;
+            let b_hdr_label = input
+                .lang
+                .text("widget.hyperliquid_wallet.sidebar.section_bundles");
+            self.sidebar_keys.push(SidebarEntryKey::BundlesHeader);
+            self.sidebar_heights.push(SIDEBAR_SECTION_H_PX);
+            self.sidebar_entries
+                .push(SidebarEntryKind::SectionHeader { label: b_hdr_label });
             for b in matching_bundles {
                 let nav_usd = input
                     .engine
@@ -2477,19 +2863,18 @@ impl ShellDom {
                         &[("count", &cnt)],
                     )
                 };
-                self.sidebar_items.push(SidebarRowItem {
-                    y: cursor_y,
-                    kind: SidebarEntryKind::Bundle {
-                        id: b.id.clone(),
-                        name: b.name.clone(),
-                        sub_meta,
-                        color_slot: b.color_slot,
-                        pinned: b.pinned,
-                        nav_usd,
-                        selected,
-                    },
+                self.sidebar_keys
+                    .push(SidebarEntryKey::Bundle(b.id.clone()));
+                self.sidebar_heights.push(SIDEBAR_ROW_H_PX);
+                self.sidebar_entries.push(SidebarEntryKind::Bundle {
+                    id: b.id.clone(),
+                    name: b.name.clone(),
+                    sub_meta,
+                    color_slot: b.color_slot,
+                    pinned: b.pinned,
+                    nav_usd,
+                    selected,
                 });
-                cursor_y += row_h;
             }
         }
 
@@ -2520,8 +2905,17 @@ impl ShellDom {
             }
         }
         if !matching_wallets.is_empty() {
-            self.sidebar_wallets_hdr_y = Some(cursor_y);
-            cursor_y += sec_h;
+            let w_hdr_label = tr.format(
+                "widget.hyperliquid_wallet.sidebar.section_wallets",
+                &[
+                    ("count", &input.book.wallets.len()),
+                    ("limit", &MAX_WALLETS),
+                ],
+            );
+            self.sidebar_keys.push(SidebarEntryKey::WalletsHeader);
+            self.sidebar_heights.push(SIDEBAR_SECTION_H_PX);
+            self.sidebar_entries
+                .push(SidebarEntryKind::SectionHeader { label: w_hdr_label });
             for (w, subs) in matching_wallets {
                 let nav_usd = input
                     .engine
@@ -2554,22 +2948,20 @@ impl ShellDom {
                     SmolStr::default()
                 };
                 let stream = (input.stream_lookup)(w.address);
-                self.sidebar_items.push(SidebarRowItem {
-                    y: cursor_y,
-                    kind: SidebarEntryKind::Wallet {
-                        address: w.address,
-                        label: w.display_name(),
-                        sub_meta,
-                        color_slot: w.color_slot,
-                        pinned: w.pinned,
-                        nav_usd,
-                        has_subs,
-                        subs_expanded,
-                        selected,
-                        stream,
-                    },
+                self.sidebar_keys.push(SidebarEntryKey::Wallet(w.address));
+                self.sidebar_heights.push(SIDEBAR_ROW_H_PX);
+                self.sidebar_entries.push(SidebarEntryKind::Wallet {
+                    address: w.address,
+                    label: w.display_name(),
+                    sub_meta,
+                    color_slot: w.color_slot,
+                    pinned: w.pinned,
+                    nav_usd,
+                    has_subs,
+                    subs_expanded,
+                    selected,
+                    stream,
                 });
-                cursor_y += row_h;
 
                 if subs_expanded {
                     for sub in subs {
@@ -2589,143 +2981,54 @@ impl ShellDom {
                                 ..
                             } if *address == w.address && *s == sub.sub_account_user
                         );
-                        self.sidebar_items.push(SidebarRowItem {
-                            y: cursor_y,
-                            kind: SidebarEntryKind::SubAccount {
-                                master: w.address,
-                                sub: sub.sub_account_user,
-                                label: sub_label,
-                                sub_meta: short_sub,
-                                nav_usd: sub_nav,
-                                selected: sub_sel,
-                            },
+                        self.sidebar_keys.push(SidebarEntryKey::SubAccount {
+                            master: w.address,
+                            sub: sub.sub_account_user,
                         });
-                        cursor_y += row_h;
+                        self.sidebar_heights.push(SIDEBAR_ROW_H_PX);
+                        self.sidebar_entries.push(SidebarEntryKind::SubAccount {
+                            label: sub_label,
+                            sub_meta: short_sub,
+                            nav_usd: sub_nav,
+                            selected: sub_sel,
+                        });
                     }
                 }
             }
         }
 
-        self.sidebar_content_h = cursor_y;
         let show_empty_search =
-            !input.book.wallets.is_empty() && !needle.is_empty() && self.sidebar_items.is_empty();
+            !input.book.wallets.is_empty() && !needle.is_empty() && self.sidebar_entries.is_empty();
         if self.last_sidebar_empty_search != show_empty_search {
             self.last_sidebar_empty_search = show_empty_search;
             ctx.set_layout_style(
                 self.sidebar_empty_search,
                 if show_empty_search {
-                    LayoutStyle::default().padding(LogicalEdges::all(ctx.theme.spacing.sm))
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(0.0))
+                        .padding(LogicalEdges::all(ctx.theme.spacing.sm))
                 } else {
                     LayoutStyle::default().display_none()
                 },
             );
         }
 
-        let w_hdr_label = input.lang.translate().format(
-            "widget.hyperliquid_wallet.sidebar.section_wallets",
-            &[
-                ("count", &input.book.wallets.len()),
-                ("limit", &MAX_WALLETS),
-            ],
-        );
-        let b_hdr_label = input
-            .lang
-            .text("widget.hyperliquid_wallet.sidebar.section_bundles");
-        self.sidebar_bundles_hdr_text
-            .sync_text(ctx.window, b_hdr_label);
-        self.sidebar_wallets_hdr_text
-            .sync_text(ctx.window, w_hdr_label);
-
-        let vp_h = if self.sidebar_viewport_h > 1.0 {
-            self.sidebar_viewport_h
-        } else {
-            ctx.window
-                .node_screen_rect(self.sidebar_list_host)
-                .size
-                .height
-                .0
-                .max(240.0)
-        };
-        let needed =
-            compute_visible_pool_count(vp_h, row_h, SIDEBAR_OVERSCAN, 16).min(SIDEBAR_MAX_POOL);
-        while self.sidebar_slots.len() < needed {
-            self.sidebar_slots.push(mount_sidebar_slot(
-                ctx,
-                self.sidebar_list_host,
-                &self.actions,
-                &self.dispatcher,
-            ));
-        }
-
-        self.sync_sidebar_values(ctx.window, &ctx.theme, input);
+        let theme = Arc::clone(&ctx.theme);
+        self.sync_sidebar_values(ctx.window, &theme, input);
     }
 
     pub fn sync_sidebar_values(
         &mut self,
         window: &mut Window,
-        theme: &Theme,
+        theme: &Arc<Theme>,
         input: &ShellSyncInput<'_>,
     ) {
         if !input.viewport.sidebar_visible {
             return;
         }
-        let vp_h = if self.sidebar_viewport_h > 1.0 {
-            self.sidebar_viewport_h
-        } else {
-            window
-                .node_screen_rect(self.sidebar_list_host)
-                .size
-                .height
-                .0
-                .max(240.0)
-        };
-        let max_scroll = (self.sidebar_content_h - vp_h).max(0.0);
-        self.sidebar_scroll_y = clamp_f32(self.sidebar_scroll_y, 0.0, max_scroll);
-        let sy = self.sidebar_scroll_y;
-        self.sidebar_scrollbar
-            .sync(window, vp_h, self.sidebar_content_h, sy);
-
-        position_sidebar_header(
-            window,
-            self.sidebar_bundles_hdr,
-            self.sidebar_bundles_hdr_y,
-            sy,
-            vp_h,
-        );
-        position_sidebar_header(
-            window,
-            self.sidebar_wallets_hdr,
-            self.sidebar_wallets_hdr_y,
-            sy,
-            vp_h,
-        );
-
-        let dpr = window.scale().value();
-        let row_h = effective_row_height(SIDEBAR_ROW_H_PX, dpr);
-        let p = theme.palette;
-        let mask = PrivacyMask::new(input.config.privacy_mode);
-        let tr = input.lang.translate();
-        let deselect_hint = tr.text("widget.hyperliquid_wallet.sidebar.click_again_all_hint");
-
-        let mut vis_indices: Vec<usize> = Vec::with_capacity(self.sidebar_slots.len());
-        for (idx, item) in self.sidebar_items.iter().enumerate() {
-            let draw_y = item.y - sy;
-            if draw_y + row_h >= -row_h && draw_y <= vp_h + row_h {
-                vis_indices.push(idx);
-                if vis_indices.len() >= self.sidebar_slots.len() {
-                    break;
-                }
-            }
-        }
-
-        for (slot_idx, slot) in self.sidebar_slots.iter_mut().enumerate() {
-            let Some(&item_idx) = vis_indices.get(slot_idx) else {
-                hide_sidebar_slot(window, slot);
-                continue;
-            };
-            let item = &mut self.sidebar_items[item_idx];
-            slot.last_item_idx = Some(item_idx);
-            match &mut item.kind {
+        for entry in &mut self.sidebar_entries {
+            match entry {
                 SidebarEntryKind::Wallet {
                     address,
                     nav_usd,
@@ -2744,270 +3047,60 @@ impl ShellDom {
                         .bundle_aggregate(id)
                         .map_or(0.0, |a| a.total_equity);
                 }
-                SidebarEntryKind::SubAccount { .. } => {}
+                SidebarEntryKind::SectionHeader { .. } | SidebarEntryKind::SubAccount { .. } => {}
             }
+        }
 
-            let draw_y = item.y - sy;
-            if !slot.visible || (slot.last_y - draw_y).abs() > 0.05 {
-                window.set_motion_scalar(slot.root, PropertyKind::TranslateY, draw_y);
-                slot.last_y = draw_y;
-            }
-            if !slot.visible {
-                window.set_motion_scalar(slot.root, PropertyKind::Opacity, 1.0);
-                window.set_pointer_transparent(slot.root, false);
-                window.set_a11y_hidden(slot.root, false);
-                window.set_focus_policy(slot.root, FocusPolicy::TabStop);
-                slot.visible = true;
-            }
+        let tr = input.lang.translate();
+        let mut bind_ctx = SidebarBindCtx {
+            actions: &self.actions,
+            dispatcher: &self.dispatcher,
+            mask: PrivacyMask::new(input.config.privacy_mode),
+            now_ms: input.now_ms,
+            lang: input.lang,
+            deselect_hint: tr.text("widget.hyperliquid_wallet.sidebar.click_again_all_hint"),
+        };
+        let mut ui_ctx = UiContext::new(window, Arc::clone(theme));
 
-            let (
-                target,
-                chevron_wallet,
-                label_txt,
-                sub_meta_txt,
-                nav_txt,
-                stripe_color,
-                pinned,
-                has_subs,
-                subs_expanded,
-                is_sub,
-                selected,
-                stream_opt,
-            ) = match &item.kind {
-                SidebarEntryKind::Bundle {
-                    id,
-                    name,
-                    sub_meta,
-                    color_slot,
-                    pinned,
-                    nav_usd,
-                    selected,
-                } => (
-                    SidebarClickTarget::Bundle(id.clone()),
-                    None,
-                    name.clone(),
-                    sub_meta.clone(),
-                    mask.compact_usd(*nav_usd),
-                    Some(p.follow_groups[(*color_slot as usize) % p.follow_groups.len()].dot),
-                    *pinned,
-                    false,
-                    false,
-                    false,
-                    *selected,
-                    None,
-                ),
-                SidebarEntryKind::Wallet {
-                    address,
-                    label,
-                    sub_meta,
-                    color_slot,
-                    pinned,
-                    nav_usd,
-                    has_subs,
-                    subs_expanded,
-                    selected,
-                    stream,
-                } => (
-                    SidebarClickTarget::Wallet(*address),
-                    has_subs.then_some(*address),
-                    label.clone(),
-                    sub_meta.clone(),
-                    mask.compact_usd(*nav_usd),
-                    Some(p.follow_groups[(*color_slot as usize) % p.follow_groups.len()].dot),
-                    *pinned,
-                    *has_subs,
-                    *subs_expanded,
-                    false,
-                    *selected,
-                    Some(stream),
-                ),
-                SidebarEntryKind::SubAccount {
-                    master,
-                    sub,
-                    label,
-                    sub_meta,
-                    nav_usd,
-                    selected,
-                } => (
-                    SidebarClickTarget::SubAccount {
-                        master: *master,
-                        sub: *sub,
-                    },
-                    None,
-                    format_smolstr!("↳ {label}"),
-                    sub_meta.clone(),
-                    mask.compact_usd(*nav_usd),
-                    None,
-                    false,
-                    false,
-                    false,
-                    true,
-                    *selected,
-                    None,
-                ),
-            };
-
-            *slot.bound_target.borrow_mut() = Some(target);
-            slot.bound_chevron_wallet.set(chevron_wallet);
-
-            if slot.last_selected != Some(selected) {
-                slot.last_selected = Some(selected);
-                window.set_a11y_selected(slot.root, Some(selected));
-                let bg = if selected {
-                    p.accent_soft
-                } else {
-                    Color::TRANSPARENT
-                };
-                let _ = window.set_visual_style(
-                    slot.root,
-                    VisualStyle::default()
-                        .with_background(bg)
-                        .with_radius(theme.radius.base),
-                );
-                let hover = if selected {
-                    p.accent_soft_hover
-                } else {
-                    p.hover_veil
-                };
-                let press = if selected {
-                    p.accent_soft_press
-                } else {
-                    p.active_veil
-                };
-                window.set_state_style(
-                    slot.root,
-                    NodeStateStyle::default()
-                        .with_rest(StateStyleTarget::default().with_fill(bg))
-                        .with_hover(StateStyleTarget::default().with_fill(hover))
-                        .with_pressed(StateStyleTarget::default().with_fill(press))
-                        .with_focus_ring(theme.focus_ring()),
-                );
-            }
-
-            let next_tip = if selected {
-                deselect_hint.clone()
-            } else {
-                SmolStr::default()
-            };
-            if slot.last_tip != next_tip {
-                slot.last_tip = next_tip.clone();
-                if next_tip.is_empty() {
-                    window.clear_tooltip(slot.root);
-                } else {
-                    window.set_tooltip(slot.root, Some(next_tip));
-                }
-            }
-
-            if slot.last_is_sub != is_sub {
-                slot.last_is_sub = is_sub;
-                let _ = window.set_layout_style(slot.root, sidebar_row_root_layout(is_sub));
-                let _ = window.set_layout_style(
-                    slot.color_stripe,
-                    if is_sub {
-                        LayoutStyle::default().display_none()
-                    } else {
-                        sidebar_color_stripe_layout()
-                    },
-                );
-            }
-            if let Some(col) = stripe_color
-                && slot.last_color != Some(col)
-            {
-                slot.last_color = Some(col);
-                let _ = window.set_visual_style(
-                    slot.color_stripe,
-                    VisualStyle::default()
-                        .with_background(col)
-                        .with_radius(theme.radius.pill),
-                );
-            }
-            if slot.last_has_chevron != has_subs {
-                slot.last_has_chevron = has_subs;
-                let _ = window.set_layout_style(
-                    slot.chevron_btn,
-                    if has_subs {
-                        sidebar_chevron_layout()
-                    } else {
-                        LayoutStyle::default().display_none()
-                    },
-                );
-                window.set_pointer_transparent(slot.chevron_btn, !has_subs);
-                if has_subs {
-                    slot.last_subs_expanded = subs_expanded;
-                    let ic = if subs_expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    };
-                    Icon::new(ic)
-                        .icon_size(IconSize::Xs)
-                        .color(p.text_muted)
-                        .update_node(window, slot.chevron_icon, p.text_muted);
-                }
-            } else if has_subs && slot.last_subs_expanded != subs_expanded {
-                slot.last_subs_expanded = subs_expanded;
-                let ic = if subs_expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                };
-                Icon::new(ic)
-                    .icon_size(IconSize::Xs)
-                    .color(p.text_muted)
-                    .update_node(window, slot.chevron_icon, p.text_muted);
-            }
-            if slot.last_has_pin != pinned {
-                slot.last_has_pin = pinned;
-                let _ = window.set_layout_style(
-                    slot.pin_icon,
-                    if pinned {
-                        LayoutStyle::default()
-                            .size(px(10.0), px(10.0))
-                            .flex_shrink(0.0)
-                    } else {
-                        LayoutStyle::default().display_none()
-                    },
-                );
-            }
-
-            let has_badge = stream_opt.is_some();
-            if slot.last_has_badge != has_badge {
-                slot.last_has_badge = has_badge;
-                let _ = window.set_layout_style(
-                    slot.badge_wrap,
-                    if has_badge {
-                        LayoutStyle::default().row().align_center().flex_shrink(0.0)
-                    } else {
-                        LayoutStyle::default().display_none()
-                    },
-                );
-                window.set_pointer_transparent(slot.badge_wrap, !has_badge);
-            }
-            if let Some(st) = stream_opt {
-                slot.stream_badge.sync(window, theme, st, input.now_ms, tr);
-            }
-
-            let lbl_col = if selected {
-                p.accent
-            } else if is_sub {
-                p.text_secondary
-            } else {
-                p.text_primary
-            };
-            let lbl_ts = single_line_ts(theme, TextRole::CompactLabel, lbl_col, TextAlign::Start);
-            slot.label.sync_styled(window, label_txt.clone(), lbl_ts);
-            window.set_a11y_label(slot.root, label_txt);
-
-            let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
-            slot.sub_meta.sync_styled(window, sub_meta_txt, meta_ts);
-
-            let nav_ts = single_line_ts(
-                theme,
-                TextRole::NumericCompact,
-                p.text_secondary,
-                TextAlign::End,
+        let measured_h = ui_ctx
+            .window
+            .node_screen_rect(self.sidebar_list.root())
+            .size
+            .height
+            .0;
+        let entries = &self.sidebar_entries;
+        if measured_h.is_finite()
+            && measured_h > 1.0
+            && measured_h > self.sidebar_warmed_h + 0.5
+            && !self.sidebar_keys.is_empty()
+        {
+            self.sidebar_warmed_h = measured_h;
+            self.sidebar_list
+                .set_row_extent(RowExtent::Uniform(SIDEBAR_WARM_EXTENT_PX));
+            self.sidebar_list.sync_uniform(
+                &mut ui_ctx,
+                &self.sidebar_keys,
+                |i| &entries[i],
+                &mut bind_ctx,
             );
-            slot.nav.sync_styled(window, nav_txt, nav_ts);
+        }
+
+        if (self.sidebar_list.scroll_y() - self.sidebar_scroll_y).abs() > 0.01 {
+            self.sidebar_list
+                .set_scroll_y(ui_ctx.window, self.sidebar_scroll_y);
+        }
+        self.sidebar_list.sync_variable(
+            &mut ui_ctx,
+            &self.sidebar_keys,
+            &self.sidebar_heights,
+            &[],
+            |i| &entries[i],
+            &mut bind_ctx,
+        );
+        self.sidebar_scroll_y = self.sidebar_list.scroll_y();
+        self.sidebar_content_h = self.sidebar_list.total_height();
+        if measured_h.is_finite() && measured_h > 1.0 {
+            self.sidebar_viewport_h = measured_h;
         }
 
         let used = input.slot_snapshot.active_ws_count;
@@ -3029,7 +3122,8 @@ impl ShellDom {
             )
         };
         let footer_txt = format_smolstr!("{ws_part} · {w_part}");
-        self.sidebar_quota_text.sync_text(window, footer_txt);
+        self.sidebar_quota_text
+            .set_text(ui_ctx.window, footer_txt.as_str());
     }
 
     pub fn sync_sidebar_privacy(
@@ -3042,17 +3136,16 @@ impl ShellDom {
             return;
         }
         let mask = PrivacyMask::new(privacy);
-        for slot in &mut self.sidebar_slots {
-            if !slot.visible {
-                continue;
-            }
-            if let Some(item) = slot.last_item_idx.and_then(|i| self.sidebar_items.get(i)) {
-                let nav_usd = match &item.kind {
-                    SidebarEntryKind::Bundle { nav_usd, .. }
-                    | SidebarEntryKind::Wallet { nav_usd, .. }
-                    | SidebarEntryKind::SubAccount { nav_usd, .. } => *nav_usd,
-                };
-                slot.nav.sync_text(window, mask.compact_usd(nav_usd));
+        for (key, entry) in self.sidebar_keys.iter().zip(self.sidebar_entries.iter()) {
+            let nav_usd = match entry {
+                SidebarEntryKind::Bundle { nav_usd, .. }
+                | SidebarEntryKind::Wallet { nav_usd, .. }
+                | SidebarEntryKind::SubAccount { nav_usd, .. } => *nav_usd,
+                SidebarEntryKind::SectionHeader { .. } => continue,
+            };
+            if let Some(slot) = self.sidebar_list.slot_for_key_mut(key) {
+                let nav_s = mask.compact_usd(nav_usd);
+                slot.nav.set_text(window, nav_s.as_str());
             }
         }
     }
@@ -3066,8 +3159,8 @@ impl ShellDom {
     ) {
         let tr = lang.translate();
         let mask = PrivacyMask::new(privacy);
-        self.kpi_equity_val
-            .sync_text(window, mask.compact_usd(agg.total_equity));
+        let eq_s = mask.compact_usd(agg.total_equity);
+        self.kpi_equity_val.set_text(window, eq_s.as_str());
         let eq_tip = format_smolstr!(
             "{}: {} · {}: {} · {}: {} · {}: {}",
             tr.text("widget.hyperliquid_wallet.kpi.perp_equity"),
@@ -3083,8 +3176,8 @@ impl ShellDom {
             self.last_equity_tip = eq_tip.clone();
             window.set_tooltip(self.kpi_equity_card, Some(eq_tip));
         }
-        self.kpi_upnl_val
-            .sync_text(window, mask.signed_compact_usd(agg.total_upnl));
+        let upnl_s = mask.signed_compact_usd(agg.total_upnl);
+        self.kpi_upnl_val.set_text(window, upnl_s.as_str());
         let upnl_tip = format_smolstr!(
             "{}: {} · {}: {}",
             tr.text("widget.hyperliquid_wallet.kpi.perp_upnl"),
@@ -3096,8 +3189,8 @@ impl ShellDom {
             self.last_upnl_tip = upnl_tip.clone();
             window.set_tooltip(self.kpi_upnl_card, Some(upnl_tip));
         }
-        self.kpi_carry_val
-            .sync_text(window, mask.signed_compact_usd(agg.carry_24h_usd));
+        let carry_s = mask.signed_compact_usd(agg.carry_24h_usd);
+        self.kpi_carry_val.set_text(window, carry_s.as_str());
     }
 
     pub fn sync_kpi_strip(
@@ -3125,10 +3218,9 @@ impl ShellDom {
 
         let val_ts = |col: Color| single_line_ts(theme, TextRole::Numeric, col, TextAlign::Start);
 
-        self.kpi_equity_val.sync_styled(
+        self.kpi_equity_val.set_text_content(
             window,
-            mask.compact_usd(agg.total_equity),
-            val_ts(p.text_primary),
+            TextContent::styled(mask.compact_usd(agg.total_equity), val_ts(p.text_primary)),
         );
         let eq_tip = format_smolstr!(
             "{}: {} · {}: {} · {}: {} · {}: {}",
@@ -3153,10 +3245,9 @@ impl ShellDom {
         } else {
             p.text_secondary
         };
-        self.kpi_upnl_val.sync_styled(
+        self.kpi_upnl_val.set_text_content(
             window,
-            mask.signed_compact_usd(agg.total_upnl),
-            val_ts(upnl_col),
+            TextContent::styled(mask.signed_compact_usd(agg.total_upnl), val_ts(upnl_col)),
         );
         let upnl_tip = format_smolstr!(
             "{}: {} · {}: {}",
@@ -3177,15 +3268,13 @@ impl ShellDom {
         } else {
             p.text_primary
         };
-        self.kpi_margin_val.sync_styled(
+        self.kpi_margin_val.set_text_content(
             window,
-            format_pct(agg.margin_usage_pct),
-            val_ts(margin_col),
+            TextContent::styled(format_pct(agg.margin_usage_pct), val_ts(margin_col)),
         );
-        self.kpi_lev_val.sync_styled(
+        self.kpi_lev_val.set_text_content(
             window,
-            format_leverage(agg.eff_leverage),
-            val_ts(p.text_primary),
+            TextContent::styled(format_leverage(agg.eff_leverage), val_ts(p.text_primary)),
         );
         let carry_col = if agg.carry_24h_usd > 0.0 {
             p.market_up
@@ -3194,10 +3283,12 @@ impl ShellDom {
         } else {
             p.text_secondary
         };
-        self.kpi_carry_val.sync_styled(
+        self.kpi_carry_val.set_text_content(
             window,
-            mask.signed_compact_usd(agg.carry_24h_usd),
-            val_ts(carry_col),
+            TextContent::styled(
+                mask.signed_compact_usd(agg.carry_24h_usd),
+                val_ts(carry_col),
+            ),
         );
 
         let focused_addr = input.config.scope.focused_wallet();
@@ -3712,7 +3803,7 @@ impl ShellDom {
             tr.text("widget.hyperliquid_wallet.sidebar.search_placeholder"),
             theme,
         );
-        self.sidebar_scrollbar.sync_theme(ctx.window, theme);
+        self.sidebar_list.sync_theme(ctx.window, &theme_arc);
         let _ = ctx.window.set_text(
             self.sidebar_empty_search,
             tr.text("widget.hyperliquid_wallet.sidebar.empty_search"),
@@ -3720,30 +3811,7 @@ impl ShellDom {
         ctx.window
             .set_text_color(self.sidebar_empty_search, p.text_muted);
 
-        for slot in &mut self.sidebar_slots {
-            slot.stream_badge.sync_theme(ctx.window, theme);
-            slot.label.invalidate_style();
-            slot.sub_meta.invalidate_style();
-            slot.nav.invalidate_style();
-            slot.last_color = None;
-            slot.last_selected = None;
-            Icon::new(IconName::PinFill)
-                .size(px(10.0))
-                .color(p.accent)
-                .update_node(ctx.window, slot.pin_icon, p.accent);
-            let ch_icon = if slot.last_subs_expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            };
-            Icon::new(ch_icon)
-                .icon_size(IconSize::Xs)
-                .color(p.text_muted)
-                .update_node(ctx.window, slot.chevron_icon, p.text_muted);
-        }
         self.sidebar_quota_text.invalidate_style();
-        self.sidebar_bundles_hdr_text.invalidate_style();
-        self.sidebar_wallets_hdr_text.invalidate_style();
 
         self.expand_btn.sync_theme(ctx.window, theme);
         self.scope_combobox.sync_theme(ctx.window, theme);
@@ -3860,30 +3928,40 @@ impl ShellDom {
         self.sync_privacy_button(ctx.window, config.privacy_mode, theme, lang);
 
         let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
-        self.kpi_equity_label.sync_styled(
+        self.kpi_equity_label.set_text_content(
             ctx.window,
-            tr.text("widget.hyperliquid_wallet.kpi.total_equity"),
-            meta_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.kpi.total_equity"),
+                meta_ts.clone(),
+            ),
         );
-        self.kpi_upnl_label.sync_styled(
+        self.kpi_upnl_label.set_text_content(
             ctx.window,
-            tr.text("widget.hyperliquid_wallet.kpi.total_upnl"),
-            meta_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.kpi.total_upnl"),
+                meta_ts.clone(),
+            ),
         );
-        self.kpi_margin_label.sync_styled(
+        self.kpi_margin_label.set_text_content(
             ctx.window,
-            tr.text("widget.hyperliquid_wallet.kpi.margin_usage"),
-            meta_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.kpi.margin_usage"),
+                meta_ts.clone(),
+            ),
         );
-        self.kpi_lev_label.sync_styled(
+        self.kpi_lev_label.set_text_content(
             ctx.window,
-            tr.text("widget.hyperliquid_wallet.kpi.eff_leverage"),
-            meta_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.kpi.eff_leverage"),
+                meta_ts.clone(),
+            ),
         );
-        self.kpi_carry_label.sync_styled(
+        self.kpi_carry_label.set_text_content(
             ctx.window,
-            tr.text("widget.hyperliquid_wallet.kpi.funding_carry_24h"),
-            meta_ts,
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.kpi.funding_carry_24h"),
+                meta_ts,
+            ),
         );
         self.kpi_equity_val.invalidate_style();
         self.kpi_upnl_val.invalidate_style();
@@ -3904,18 +3982,22 @@ impl ShellDom {
 
         let mut et_ts = theme.text_style(TextRole::SectionTitle, p.text_primary);
         et_ts.align = TextAlign::Center;
-        self.empty_title.sync_styled(
+        self.empty_title.set_text_content(
             ctx.window,
-            tr.text("widget.hyperliquid_wallet.empty.no_wallets_title"),
-            et_ts,
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.empty.no_wallets_title"),
+                et_ts,
+            ),
         );
         let mut ed_ts = theme.text_style(TextRole::Body, p.text_muted);
         ed_ts.align = TextAlign::Center;
         ed_ts.wrap = TextWrap::Word;
-        self.empty_desc.sync_styled(
+        self.empty_desc.set_text_content(
             ctx.window,
-            tr.text("widget.hyperliquid_wallet.empty.no_wallets_desc"),
-            ed_ts,
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.empty.no_wallets_desc"),
+                ed_ts,
+            ),
         );
         self.empty_add_btn.sync_theme(ctx.window, theme);
         self.empty_add_btn.set_label(
@@ -3975,67 +4057,47 @@ fn mount_header_tab_bar(
         })
 }
 
-fn mount_sidebar_section_header(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    label: SmolStr,
-    style: TextStyle,
-) -> (NodeId, FixedBoxText) {
-    let sp = ctx.theme.spacing;
-    let row = mount_box_plain(
-        ctx,
-        parent,
-        LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .row()
-            .width_percent(1.0)
-            .height(px(SIDEBAR_SECTION_H_PX))
-            .align_center()
-            .padding(LogicalEdges::xy(sp.sm, px(0.0)))
-            .overflow_hidden(),
-    );
-    set_pointer_transparent(ctx, row);
-    ctx.window
-        .set_motion_scalar(row, PropertyKind::TranslateY, -10_000.0);
-    ctx.window
-        .set_motion_scalar(row, PropertyKind::Opacity, 0.0);
-    let text_node = ctx.mount_text_styled(
-        row,
-        label.clone(),
-        style.clone(),
-        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-    );
-    (row, FixedBoxText::new(text_node, label, &style))
-}
-
-fn position_sidebar_header(
-    window: &mut Window,
-    node: NodeId,
-    y_opt: Option<f32>,
-    scroll_y: f32,
-    vp_h: f32,
-) {
-    if let Some(y) = y_opt {
-        let draw_y = y - scroll_y;
-        if draw_y + SIDEBAR_SECTION_H_PX >= 0.0 && draw_y <= vp_h {
-            window.set_motion_scalar(node, PropertyKind::TranslateY, draw_y);
-            window.set_motion_scalar(node, PropertyKind::Opacity, 1.0);
-            return;
+fn dispatch_sidebar_activate(key: &SidebarEntryKey, actions: &ActionSink, dispatcher: &Dispatcher) {
+    match key {
+        SidebarEntryKey::Bundle(id) => {
+            push_action(
+                actions,
+                dispatcher,
+                ViewAction::ClickSidebarBundle(id.clone()),
+            );
         }
+        SidebarEntryKey::Wallet(addr) => {
+            push_action(actions, dispatcher, ViewAction::ClickSidebarWallet(*addr));
+        }
+        SidebarEntryKey::SubAccount { master, sub } => {
+            push_action(
+                actions,
+                dispatcher,
+                ViewAction::ClickSidebarSubAccount {
+                    master: *master,
+                    sub: *sub,
+                },
+            );
+        }
+        SidebarEntryKey::BundlesHeader | SidebarEntryKey::WalletsHeader => {}
     }
-    window.set_motion_scalar(node, PropertyKind::TranslateY, -10_000.0);
-    window.set_motion_scalar(node, PropertyKind::Opacity, 0.0);
 }
 
-fn sidebar_row_root_layout(is_sub: bool) -> LayoutStyle {
+fn sidebar_section_inner_layout(pad_x: ui::math::LogicalPx) -> LayoutStyle {
+    LayoutStyle::default()
+        .row()
+        .fill()
+        .align_center()
+        .padding(LogicalEdges::xy(pad_x, px(0.0)))
+        .overflow_hidden()
+}
+
+fn sidebar_item_inner_layout(is_sub: bool) -> LayoutStyle {
     let left_pad = if is_sub { px(18.0) } else { px(8.0) };
     LayoutStyle::default()
-        .absolute()
-        .inset_xy(px(0.0), px(0.0))
         .column()
-        .width_percent(1.0)
-        .height(px(SIDEBAR_ROW_H_PX))
+        .fill()
+        .relative()
         .justify_between()
         .padding(LogicalEdges::new(left_pad, px(4.0), px(6.0), px(4.0)))
         .overflow_hidden()
@@ -4057,53 +4119,48 @@ fn sidebar_chevron_layout() -> LayoutStyle {
         .flex_shrink(0.0)
 }
 
-fn mount_sidebar_slot(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    actions: &ActionSink,
-    dispatcher: &Dispatcher,
-) -> SidebarRowSlot {
-    let theme_arc = std::sync::Arc::clone(&ctx.theme);
+fn mount_sidebar_slot(ctx: &mut UiContext<'_>, row_node: NodeId) -> SidebarRowSlot {
+    let theme_arc = Arc::clone(&ctx.theme);
     let theme: &Theme = &theme_arc;
     let (p, sp) = (theme.palette, theme.spacing);
 
-    let root = ctx.mount_box(
-        parent,
-        sidebar_row_root_layout(false),
-        VisualStyle::default().with_radius(theme.radius.base),
-    );
-    configure_interactive(
-        ctx,
-        root,
-        accesskit::Role::ListItem,
-        SmolStr::new_static(""),
-        None,
-        false,
-        Cursor::Pointer,
-    );
-    ctx.set_a11y_hidden(root, true);
-    set_pointer_transparent(ctx, root);
-    ctx.window
-        .set_motion_scalar(root, PropertyKind::TranslateY, -10_000.0);
-    ctx.window
-        .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
-
-    let bound_target: Rc<RefCell<Option<SidebarClickTarget>>> = Rc::new(RefCell::new(None));
     let bound_chevron_wallet: Rc<Cell<Option<EvmAddress>>> = Rc::new(Cell::new(None));
+    let action_ctx: Rc<RefCell<Option<(ActionSink, Dispatcher)>>> = Rc::new(RefCell::new(None));
+
+    let section_inner = ctx.mount_box(
+        row_node,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(section_inner, true);
+    let sec_ts = single_line_ts(theme, TextRole::Meta, p.text_dim, TextAlign::Start);
+    let sec_text_node = ctx.mount_text_styled(
+        section_inner,
+        SmolStr::new_static(""),
+        sec_ts.clone(),
+        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+    );
+    ctx.window.set_pointer_transparent(sec_text_node, true);
+
+    let item_inner = ctx.mount_box(
+        row_node,
+        sidebar_item_inner_layout(false),
+        VisualStyle::default(),
+    );
+    ctx.window.set_pointer_transparent(item_inner, true);
 
     let color_stripe = ctx.mount_box(
-        root,
+        item_inner,
         sidebar_color_stripe_layout(),
         VisualStyle::default()
             .with_background(p.follow_groups[0].dot)
             .with_radius(theme.radius.pill),
     );
-    set_pointer_transparent(ctx, color_stripe);
+    ctx.window.set_pointer_transparent(color_stripe, true);
     ctx.set_a11y_hidden(color_stripe, true);
 
-    let line1 = mount_box_plain(
-        ctx,
-        root,
+    let line1 = ctx.mount_box(
+        item_inner,
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
@@ -4111,8 +4168,9 @@ fn mount_sidebar_slot(
             .align_center()
             .gap(sp.xs, px(0.0))
             .overflow_hidden(),
+        VisualStyle::default(),
     );
-    set_pointer_transparent(ctx, line1);
+    ctx.window.set_pointer_transparent(line1, true);
 
     let chevron_btn = ctx.mount_box(
         line1,
@@ -4120,24 +4178,36 @@ fn mount_sidebar_slot(
         VisualStyle::default().with_radius(theme.radius.base),
     );
     ctx.set_cursor(chevron_btn, Cursor::Pointer);
-    set_pointer_transparent(ctx, chevron_btn);
-    let chevron_icon = mount_icon_px(
-        ctx,
-        chevron_btn,
-        IconName::ChevronRight,
-        IconSize::Xs.px().0,
-        p.text_muted,
-    );
-    set_pointer_transparent(ctx, chevron_icon);
+    ctx.window.set_pointer_transparent(chevron_btn, true);
+    let chevron_icon = Icon::new(IconName::ChevronRight)
+        .size(IconSize::Xs.px())
+        .color(p.text_muted)
+        .mount(ctx, chevron_btn);
+    ctx.window.set_pointer_transparent(chevron_icon, true);
 
     let bc_ev = Rc::clone(&bound_chevron_wallet);
-    let a_ch = Rc::clone(actions);
-    let d_ch = dispatcher.clone();
+    let act_ch = Rc::clone(&action_ctx);
     ctx.window
         .on_event(chevron_btn, EventPhase::Target, move |ev, _| {
-            if is_activate(&ev.event) {
-                if let Some(addr) = bc_ev.get() {
-                    push_action(&a_ch, &d_ch, ViewAction::ToggleSubAccountsExpand(addr));
+            if matches!(
+                ev.event,
+                RoutedEvent::Click {
+                    button: PointerButton::Primary,
+                    ..
+                } | RoutedEvent::KeyDown {
+                    key: KeyCode::Enter | KeyCode::Space,
+                    repeat: false,
+                    ..
+                }
+            ) {
+                if let Some(addr) = bc_ev.get()
+                    && let Some((actions, dispatcher)) = act_ch.borrow().as_ref()
+                {
+                    push_action(
+                        actions,
+                        dispatcher,
+                        ViewAction::ToggleSubAccountsExpand(addr),
+                    );
                 }
                 Propagation::Stop
             } else {
@@ -4160,22 +4230,40 @@ fn mount_sidebar_slot(
             .flex_shrink(1.0)
             .min_width(px(0.0)),
     );
-    set_pointer_transparent(ctx, lbl_node);
+    ctx.window.set_pointer_transparent(lbl_node, true);
 
-    let pin_icon = mount_icon_px(ctx, line1, IconName::PinFill, px(10.0).0, p.accent);
+    let pin_icon = Icon::new(IconName::PinFill)
+        .size(px(10.0))
+        .color(p.accent)
+        .mount(ctx, line1);
     ctx.set_layout_style(pin_icon, LayoutStyle::default().display_none());
-    set_pointer_transparent(ctx, pin_icon);
+    ctx.window.set_pointer_transparent(pin_icon, true);
 
-    let badge_wrap = mount_box_plain(
-        ctx,
+    let badge_wrap = ctx.mount_box(
         line1,
         LayoutStyle::default().row().align_center().flex_shrink(0.0),
+        VisualStyle::default(),
     );
+    for phase in [EventPhase::Target, EventPhase::Bubble] {
+        ctx.window.on_event(badge_wrap, phase, |ev, _| {
+            if matches!(
+                ev.event,
+                RoutedEvent::Click { .. }
+                    | RoutedEvent::PointerDown {
+                        button: PointerButton::Primary,
+                        ..
+                    }
+            ) {
+                Propagation::Stop
+            } else {
+                Propagation::Continue
+            }
+        });
+    }
     let stream_badge = StreamBadge::mount(ctx, badge_wrap);
 
-    let line2 = mount_box_plain(
-        ctx,
-        root,
+    let line2 = ctx.mount_box(
+        item_inner,
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
@@ -4183,8 +4271,9 @@ fn mount_sidebar_slot(
             .justify_between()
             .gap(sp.xs, px(0.0))
             .overflow_hidden(),
+        VisualStyle::default(),
     );
-    set_pointer_transparent(ctx, line2);
+    ctx.window.set_pointer_transparent(line2, true);
 
     let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
     let sub_meta_node = ctx.mount_text_styled(
@@ -4196,7 +4285,7 @@ fn mount_sidebar_slot(
             .flex_shrink(1.0)
             .min_width(px(0.0)),
     );
-    set_pointer_transparent(ctx, sub_meta_node);
+    ctx.window.set_pointer_transparent(sub_meta_node, true);
 
     let nav_ts = single_line_ts(
         theme,
@@ -4210,87 +4299,49 @@ fn mount_sidebar_slot(
         nav_ts.clone(),
         LayoutStyle::default().width(px(64.0)).flex_shrink(0.0),
     );
-    set_pointer_transparent(ctx, nav_node);
-
-    let bt_ev = Rc::clone(&bound_target);
-    let a_row = Rc::clone(actions);
-    let d_row = dispatcher.clone();
-    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
-        match ev.event {
-            RoutedEvent::PointerDown {
-                button: PointerButton::Secondary,
-                position,
-                ..
-            } => {
-                let target = bt_ev.borrow().clone();
-                match target {
-                    Some(SidebarClickTarget::Wallet(address)) => {
-                        push_action(
-                            &a_row,
-                            &d_row,
-                            ViewAction::OpenSidebarWalletMenu {
-                                address,
-                                pos: position,
-                            },
-                        );
-                        return Propagation::Stop;
-                    }
-                    Some(SidebarClickTarget::Bundle(bundle_id)) => {
-                        push_action(
-                            &a_row,
-                            &d_row,
-                            ViewAction::OpenSidebarBundleMenu {
-                                bundle_id,
-                                pos: position,
-                            },
-                        );
-                        return Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
-            _ if is_activate(&ev.event) => {
-                let target = bt_ev.borrow().clone();
-                match target {
-                    Some(SidebarClickTarget::Bundle(id)) => {
-                        push_action(&a_row, &d_row, ViewAction::ClickSidebarBundle(id));
-                        return Propagation::Stop;
-                    }
-                    Some(SidebarClickTarget::Wallet(addr)) => {
-                        push_action(&a_row, &d_row, ViewAction::ClickSidebarWallet(addr));
-                        return Propagation::Stop;
-                    }
-                    Some(SidebarClickTarget::SubAccount { master, sub }) => {
-                        push_action(
-                            &a_row,
-                            &d_row,
-                            ViewAction::ClickSidebarSubAccount { master, sub },
-                        );
-                        return Propagation::Stop;
-                    }
-                    None => {}
-                }
-            }
-            _ => {}
-        }
-        Propagation::Continue
-    });
+    ctx.window.set_pointer_transparent(nav_node, true);
 
     SidebarRowSlot {
-        root,
+        row_node,
+        section_inner,
+        section_text: RetainedTextHandle::adopt(
+            sec_text_node,
+            RetainedTextMode::FixedBox,
+            TextRole::Meta,
+            SmolStr::new_static(""),
+            sec_ts,
+        ),
+        item_inner,
         color_stripe,
         chevron_btn,
         chevron_icon,
         pin_icon,
-        label: FixedBoxText::new(lbl_node, SmolStr::new_static(""), &lbl_ts),
-        sub_meta: FixedBoxText::new(sub_meta_node, SmolStr::new_static(""), &meta_ts),
-        nav: FixedBoxText::new(nav_node, SmolStr::new_static(""), &nav_ts),
+        label: RetainedTextHandle::adopt(
+            lbl_node,
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
+            SmolStr::new_static(""),
+            lbl_ts,
+        ),
+        sub_meta: RetainedTextHandle::adopt(
+            sub_meta_node,
+            RetainedTextMode::FixedBox,
+            TextRole::Meta,
+            SmolStr::new_static(""),
+            meta_ts,
+        ),
+        nav: RetainedTextHandle::adopt(
+            nav_node,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            nav_ts,
+        ),
         badge_wrap,
         stream_badge,
-        bound_target,
         bound_chevron_wallet,
-        visible: false,
-        last_y: -10_000.0,
+        action_ctx,
+        last_is_header: None,
         last_selected: None,
         last_has_chevron: false,
         last_subs_expanded: false,
@@ -4299,24 +4350,9 @@ fn mount_sidebar_slot(
         last_is_sub: false,
         last_color: None,
         last_tip: SmolStr::default(),
-        last_item_idx: None,
+        last_a11y_label: SmolStr::default(),
+        last_row_index: None,
     }
-}
-
-fn hide_sidebar_slot(window: &mut Window, slot: &mut SidebarRowSlot) {
-    if !slot.visible {
-        return;
-    }
-    slot.visible = false;
-    slot.last_y = -10_000.0;
-    slot.last_item_idx = None;
-    *slot.bound_target.borrow_mut() = None;
-    slot.bound_chevron_wallet.set(None);
-    window.set_motion_scalar(slot.root, PropertyKind::TranslateY, -10_000.0);
-    window.set_motion_scalar(slot.root, PropertyKind::Opacity, 0.0);
-    window.set_pointer_transparent(slot.root, true);
-    window.set_a11y_hidden(slot.root, true);
-    window.set_focus_policy(slot.root, FocusPolicy::None);
 }
 
 fn mount_kpi_metric(
@@ -4325,18 +4361,18 @@ fn mount_kpi_metric(
     label: SmolStr,
     initial_val: SmolStr,
     min_w: ui::math::LogicalPx,
-) -> (NodeId, FixedBoxText, FixedBoxText) {
+) -> (NodeId, RetainedTextHandle, RetainedTextHandle) {
     let theme_arc = std::sync::Arc::clone(&ctx.theme);
     let theme: &Theme = &theme_arc;
     let p = theme.palette;
-    let card = mount_box_plain(
-        ctx,
+    let card = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .column()
             .min_width(min_w)
             .flex_shrink(0.0)
             .gap(px(0.0), px(1.0)),
+        VisualStyle::default(),
     );
     let lbl_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
     let lbl_node = ctx.mount_text_styled(
@@ -4354,8 +4390,20 @@ fn mount_kpi_metric(
     );
     (
         card,
-        FixedBoxText::new(lbl_node, label, &lbl_ts),
-        FixedBoxText::new(val_node, initial_val, &val_ts),
+        RetainedTextHandle::adopt(
+            lbl_node,
+            RetainedTextMode::FixedBox,
+            TextRole::Meta,
+            label,
+            lbl_ts,
+        ),
+        RetainedTextHandle::adopt(
+            val_node,
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            initial_val,
+            val_ts,
+        ),
     )
 }
 

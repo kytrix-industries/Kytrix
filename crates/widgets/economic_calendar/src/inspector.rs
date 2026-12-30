@@ -12,24 +12,26 @@ use kytrix_model::domains::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    app::{LocalLayer, Window},
-    chart::ChartContent,
+    app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
             SegmentedControlHandle, SegmentedOption,
         },
+        card::SectionCard,
         feedback::{Badge, BadgeHandle, BadgeTone},
-        forms::SectionCard,
-        navigation::{ScrollArea, ScrollAreaHandle},
+        icon::IconName,
         overlay::{HoverCard, ModalHandle, ModalPreset, ModalShell, PersistentHoverCardHandle},
+        plot::frame::{PlotAxisTick, PlotFrame, PlotFrameConfig, PlotFrameHandle, PlotFrameSync},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
+        surface::Separator,
     },
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, MarketColorScheme, TextRole, Theme},
     tree::{NodeId, ScrollAxes},
@@ -52,7 +54,8 @@ const Y_TICK_POOL_PER_SIDE: usize = 3;
 const X_TICK_POOL: usize = 5;
 const CHART_HEIGHT_PX: f32 = 184.0;
 const Y_AXIS_COL_WIDTH_PX: f32 = 46.0;
-const X_AXIS_HEIGHT_PX: f32 = 18.0;
+const X_AXIS_HEIGHT_PX: f32 = 20.0;
+const X_TICK_SLOT_WIDTH_PX: f32 = 76.0;
 const HOVER_CARD_WIDTH_PX: f32 = 216.0;
 const MODAL_WIDTH_PX: f32 = 600.0;
 
@@ -349,20 +352,7 @@ pub struct InspectorBodyDom {
     legend_actual_lbl: NodeId,
     legend_forecast_dashes: [NodeId; 2],
     legend_forecast_lbl: NodeId,
-    left_y_axis_col: NodeId,
-    left_y_divider: NodeId,
-    plot_box: NodeId,
-    right_y_divider: NodeId,
-    right_y_axis_col: NodeId,
-    x_axis_divider: NodeId,
-    base_chart_node: NodeId,
-    crosshair_chart_node: NodeId,
-    left_y_ticks: [NodeId; Y_TICK_POOL_PER_SIDE],
-    right_y_ticks: [NodeId; Y_TICK_POOL_PER_SIDE],
-    x_ticks: [NodeId; X_TICK_POOL],
-    last_left_y: [f32; Y_TICK_POOL_PER_SIDE],
-    last_right_y: [f32; Y_TICK_POOL_PER_SIDE],
-    last_x: [f32; X_TICK_POOL],
+    plot_frame: PlotFrameHandle,
     plot_width_hint: f32,
     detail_status_node: NodeId,
     chart_card: NodeId,
@@ -693,154 +683,28 @@ impl InspectorBodyDom {
             ls(),
         );
 
-        let plot_row = mount_box_plain(ui, chart_outer, row_w(0.0).height(px(CHART_HEIGHT_PX)));
-        let left_y_axis_col = mount_box_plain(
-            ui,
-            plot_row,
-            ls().column()
-                .width(px(Y_AXIS_COL_WIDTH_PX))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .relative()
-                .overflow_hidden(),
-        );
-        let left_y_ticks = std::array::from_fn(|_| {
-            let n = ui.mount_text_styled(
-                left_y_axis_col,
-                SmolStr::new_static(""),
-                compact_text_style(
-                    &theme,
-                    TextRole::NumericCompact,
-                    p.text_muted,
-                    TextAlign::End,
-                )
-                .tabular(),
-                ls().display_none(),
-            );
-            ui.window.set_pointer_transparent(n, true);
-            n
-        });
-        let left_y_divider = box_bg(
-            ui,
-            plot_row,
-            ls().width(px(1.0)).height_percent(1.0).flex_shrink(0.0),
-            p.divider,
-            theme.radius.none,
-        );
-
-        let plot_box = ui.mount_box(
-            plot_row,
-            ls().flex_grow(1.0)
-                .height_percent(1.0)
-                .min_width(px(0.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ui.set_cursor(plot_box, Cursor::Crosshair);
-
-        let base_chart_node = ui.mount_chart(plot_box, ChartContent::default(), ls().fill());
-        ui.set_local_layer(base_chart_node, LocalLayer::Base);
-        ui.window.set_pointer_transparent(base_chart_node, true);
-
-        let crosshair_chart_node = ui.mount_chart(
-            plot_box,
-            ChartContent::default(),
-            ls().absolute().inset_all(px(0.0)),
-        );
-        ui.set_local_layer(crosshair_chart_node, LocalLayer::Overlay);
-        ui.window
-            .set_pointer_transparent(crosshair_chart_node, true);
-
-        let right_y_divider = box_bg(
-            ui,
-            plot_row,
-            ls().width(px(1.0)).height_percent(1.0).flex_shrink(0.0),
-            p.divider,
-            theme.radius.none,
-        );
-        let right_y_axis_col = mount_box_plain(
-            ui,
-            plot_row,
-            ls().column()
-                .width(px(Y_AXIS_COL_WIDTH_PX))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .relative()
-                .overflow_hidden(),
-        );
-        let right_y_ticks = std::array::from_fn(|_| {
-            let n = ui.mount_text_styled(
-                right_y_axis_col,
-                SmolStr::new_static(""),
-                compact_text_style(
-                    &theme,
-                    TextRole::NumericCompact,
-                    p.text_muted,
-                    TextAlign::Start,
-                )
-                .tabular(),
-                ls().display_none(),
-            );
-            ui.window.set_pointer_transparent(n, true);
-            n
-        });
-
-        let x_axis_divider = box_bg(
+        let plot_frame_wrap = mount_box_plain(
             ui,
             chart_outer,
-            ls().width_percent(1.0).height(px(1.0)).flex_shrink(0.0),
-            p.divider,
-            theme.radius.none,
-        );
-        let x_axis_wrap = mount_box_plain(
-            ui,
-            chart_outer,
-            row_w(0.0)
-                .height(px(X_AXIS_HEIGHT_PX))
+            ls().column()
+                .width_percent(1.0)
+                .height(px(CHART_HEIGHT_PX + 1.0 + X_AXIS_HEIGHT_PX))
                 .flex_shrink(0.0)
                 .overflow_hidden(),
         );
-        let _left_x_spacer = mount_box_plain(
+        let plot_frame = PlotFrame::mount(
             ui,
-            x_axis_wrap,
-            ls().width(px(Y_AXIS_COL_WIDTH_PX + 1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
+            plot_frame_wrap,
+            PlotFrameConfig::new(lang.text("widget.economic_calendar.past_releases"))
+                .left_axis_width(Some(Y_AXIS_COL_WIDTH_PX))
+                .right_axis_width(Some(Y_AXIS_COL_WIDTH_PX))
+                .x_axis_height(X_AXIS_HEIGHT_PX)
+                .max_y_ticks(Y_TICK_POOL_PER_SIDE)
+                .max_x_ticks(X_TICK_POOL)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false),
         );
-        let x_axis_box = mount_box_plain(
-            ui,
-            x_axis_wrap,
-            ls().row()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_width(px(0.0))
-                .relative()
-                .overflow_hidden(),
-        );
-        let x_ticks = std::array::from_fn(|_| {
-            let n = ui.mount_text_styled(
-                x_axis_box,
-                SmolStr::new_static(""),
-                compact_text_style(
-                    &theme,
-                    TextRole::NumericCompact,
-                    p.text_muted,
-                    TextAlign::Center,
-                )
-                .tabular(),
-                ls().display_none(),
-            );
-            ui.window.set_pointer_transparent(n, true);
-            n
-        });
-        let _right_x_spacer = mount_box_plain(
-            ui,
-            x_axis_wrap,
-            ls().width(px(Y_AXIS_COL_WIDTH_PX + 1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-        );
+        let plot_box = plot_frame.plot_host();
 
         let last_reported_size = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
         let q_layout = Rc::clone(&actions);
@@ -1132,20 +996,7 @@ impl InspectorBodyDom {
             legend_actual_lbl,
             legend_forecast_dashes,
             legend_forecast_lbl,
-            left_y_axis_col,
-            left_y_divider,
-            plot_box,
-            right_y_divider,
-            right_y_axis_col,
-            x_axis_divider,
-            base_chart_node,
-            crosshair_chart_node,
-            left_y_ticks,
-            right_y_ticks,
-            x_ticks,
-            last_left_y: [f32::NAN; Y_TICK_POOL_PER_SIDE],
-            last_right_y: [f32::NAN; Y_TICK_POOL_PER_SIDE],
-            last_x: [f32::NAN; X_TICK_POOL],
+            plot_frame,
             plot_width_hint,
             detail_status_node,
             chart_card,
@@ -1350,7 +1201,7 @@ impl InspectorBodyDom {
                 );
             }
 
-            let measured_geom = window.node_geometry(self.plot_box);
+            let measured_geom = window.node_geometry(self.plot_frame.plot_host());
             let plot_w = measured_geom
                 .map(|g| g.world_rect.size.width.value())
                 .filter(|&w| w.is_finite() && w > 24.0)
@@ -1392,10 +1243,8 @@ impl InspectorBodyDom {
                 crate::view::bump_chart_base_rebuild();
                 self.hovered_point_idx = None;
                 self.last_hover_cursor = None;
-                window.set_chart(self.base_chart_node, self.chart_geom.take_base_content());
-                window.set_chart(self.crosshair_chart_node, ChartContent::default());
+                self.sync_plot_frame(window);
                 self.chart_hover.hide(window, theme);
-                self.sync_chart_ticks(window, theme);
             }
 
             let past_table_same = detail.is_some_and(|d| {
@@ -1423,8 +1272,9 @@ impl InspectorBodyDom {
                 self.last_past_table_arc = None;
                 self.last_past_table_polarity = None;
                 self.last_past_table_scheme = None;
-                window.set_chart(self.base_chart_node, ChartContent::default());
-                window.set_chart(self.crosshair_chart_node, ChartContent::default());
+                self.plot_frame.clear_base_canvas(window);
+                self.plot_frame.clear_hover_canvas(window);
+                self.plot_frame.sync_data(window, PlotFrameSync::default());
                 self.chart_hover.hide(window, theme);
             }
             match mode {
@@ -1556,7 +1406,7 @@ impl InspectorBodyDom {
             self.clear_chart_hover(window, theme);
             return;
         }
-        let r = window.node_screen_rect(self.plot_box);
+        let r = window.node_screen_rect(self.plot_frame.plot_host());
         let rw = r.size.width.value();
         let rh = r.size.height.value();
         if !(rw.is_finite() && rh.is_finite() && rw > 1.0 && rh > 1.0) {
@@ -1587,7 +1437,7 @@ impl InspectorBodyDom {
         self.hovered_point_idx = Some(idx);
         self.last_hover_cursor = Some(screen_pos);
         let overlay = self.chart_geom.build_crosshair_overlay(idx, theme);
-        window.set_chart(self.crosshair_chart_node, overlay);
+        self.plot_frame.set_hover_canvas(window, overlay);
         self.chart_hover
             .show_point(window, theme, point, screen_pos);
     }
@@ -1595,13 +1445,13 @@ impl InspectorBodyDom {
     pub fn clear_chart_hover(&mut self, window: &mut Window, theme: &Theme) {
         self.last_hover_cursor = None;
         if self.hovered_point_idx.take().is_some() {
-            window.set_chart(self.crosshair_chart_node, ChartContent::default());
+            self.plot_frame.clear_hover_canvas(window);
         }
         self.chart_hover.hide(window, theme);
     }
 
     pub fn plot_size_changed(&self, window: &Window) -> bool {
-        let Some(geom) = window.node_geometry(self.plot_box) else {
+        let Some(geom) = window.node_geometry(self.plot_frame.plot_host()) else {
             return false;
         };
         let w = geom.world_rect.size.width.value();
@@ -1620,7 +1470,11 @@ impl InspectorBodyDom {
     ) {
         let p = theme.palette;
         self.scroll_area.sync_theme(window, theme);
-        let _ = window.set_visual_style(self.plot_box, VisualStyle::default());
+        self.plot_frame.sync_theme(window, theme);
+        window.set_a11y_label(
+            self.plot_frame.plot_host(),
+            lang.text("widget.economic_calendar.past_releases"),
+        );
         let period_labels: Vec<SmolStr> = HistoryPeriod::ALL
             .iter()
             .map(|per| lang.text(per.label_key()))
@@ -1656,13 +1510,6 @@ impl InspectorBodyDom {
                 dash,
                 VisualStyle::default().with_background(p.text_muted.with_opacity(0.75)),
             );
-        }
-        for div in [
-            self.left_y_divider,
-            self.right_y_divider,
-            self.x_axis_divider,
-        ] {
-            let _ = window.set_visual_style(div, VisualStyle::default().with_background(p.divider));
         }
         window.set_text_color(self.title_node, p.text_primary);
         window.set_text_color(self.meta_text_node, p.text_secondary);
@@ -1755,15 +1602,6 @@ impl InspectorBodyDom {
             let _ = window.set_text(*node, lang.text(key));
             window.set_text_color(*node, p.text_muted);
         }
-        for &n in &self.left_y_ticks {
-            window.set_text_color(n, p.text_muted);
-        }
-        for &n in &self.right_y_ticks {
-            window.set_text_color(n, p.text_muted);
-        }
-        for &n in &self.x_ticks {
-            window.set_text_color(n, p.text_muted);
-        }
         self.chart_hover
             .refresh_theme_and_locale(window, theme, lang);
         self.chart_geom.invalidate();
@@ -1776,7 +1614,7 @@ impl InspectorBodyDom {
     }
 
     pub fn plot_box_node(&self) -> NodeId {
-        self.plot_box
+        self.plot_frame.plot_host()
     }
 
     pub fn chart_build_count(&self) -> u64 {
@@ -1784,11 +1622,11 @@ impl InspectorBodyDom {
     }
 
     pub fn base_chart_node(&self) -> NodeId {
-        self.base_chart_node
+        self.plot_frame.base_canvas_node()
     }
 
     pub fn crosshair_chart_node(&self) -> NodeId {
-        self.crosshair_chart_node
+        self.plot_frame.hover_canvas_node()
     }
 
     pub fn chart_hover_card_root(&self) -> Option<NodeId> {
@@ -1823,19 +1661,11 @@ impl InspectorBodyDom {
     }
 
     pub const fn left_y_axis_node(&self) -> NodeId {
-        self.left_y_axis_col
+        self.plot_frame.left_axis_node().expect("left axis")
     }
 
     pub const fn right_y_axis_node(&self) -> NodeId {
-        self.right_y_axis_col
-    }
-
-    pub const fn left_y_tick_nodes(&self) -> &[NodeId; Y_TICK_POOL_PER_SIDE] {
-        &self.left_y_ticks
-    }
-
-    pub const fn right_y_tick_nodes(&self) -> &[NodeId; Y_TICK_POOL_PER_SIDE] {
-        &self.right_y_ticks
+        self.plot_frame.right_axis_node().expect("right axis")
     }
 
     pub const fn chart_legend_row_node(&self) -> NodeId {
@@ -1882,114 +1712,88 @@ impl InspectorBodyDom {
         self.detail_status_node
     }
 
-    fn sync_chart_ticks(&mut self, window: &mut Window, _theme: &Theme) {
+    fn sync_plot_frame(&mut self, window: &mut Window) {
+        let base = self.chart_geom.take_base_content();
         let plot_w = if self.chart_geom.width.is_finite() && self.chart_geom.width > 24.0 {
             self.chart_geom.width
         } else {
             self.plot_width_hint
         };
-        let plot_h = if self.chart_geom.height.is_finite() && self.chart_geom.height > 24.0 {
-            self.chart_geom.height
-        } else {
-            CHART_HEIGHT_PX
-        };
-        let max_top = (plot_h - 14.0).max(0.0);
 
-        let mut left_idx = 0usize;
+        let mut left_buf = [PlotAxisTick {
+            pos_px: f32::NAN,
+            label: "",
+        }; Y_TICK_POOL_PER_SIDE];
+        let mut left_len = 0usize;
         for &(y, ref label) in &self.chart_geom.left_y_ticks {
-            if left_idx >= self.left_y_ticks.len() {
+            if left_len >= Y_TICK_POOL_PER_SIDE {
                 break;
             }
-            if !y.is_finite() {
-                continue;
+            if y.is_finite() {
+                left_buf[left_len] = PlotAxisTick {
+                    pos_px: y,
+                    label: label.as_str(),
+                };
+                left_len += 1;
             }
-            let top = clamp_f32(y - 7.0, 0.0, max_top);
-            let node = self.left_y_ticks[left_idx];
-            if !self.last_left_y[left_idx].is_finite()
-                || (self.last_left_y[left_idx] - top).abs() > 0.25
-            {
-                self.last_left_y[left_idx] = top;
-                let _ = window.set_layout_style(
-                    node,
-                    ls().absolute()
-                        .inset_xy(px(2.0), px(top))
-                        .width(px(Y_AXIS_COL_WIDTH_PX - 6.0)),
-                );
-            }
-            window.set_text_paint_only(node, label.clone());
-            left_idx += 1;
-        }
-        while left_idx < self.left_y_ticks.len() {
-            if self.last_left_y[left_idx].is_finite() {
-                self.last_left_y[left_idx] = f32::NAN;
-                let _ = window.set_layout_style(self.left_y_ticks[left_idx], ls().display_none());
-                window.set_text_paint_only(self.left_y_ticks[left_idx], SmolStr::new_static(""));
-            }
-            left_idx += 1;
         }
 
-        let mut right_idx = 0usize;
+        let mut right_buf = [PlotAxisTick {
+            pos_px: f32::NAN,
+            label: "",
+        }; Y_TICK_POOL_PER_SIDE];
+        let mut right_len = 0usize;
         for &(y, ref label) in &self.chart_geom.right_y_ticks {
-            if right_idx >= self.right_y_ticks.len() {
+            if right_len >= Y_TICK_POOL_PER_SIDE {
                 break;
             }
-            if !y.is_finite() {
-                continue;
+            if y.is_finite() {
+                right_buf[right_len] = PlotAxisTick {
+                    pos_px: y,
+                    label: label.as_str(),
+                };
+                right_len += 1;
             }
-            let top = clamp_f32(y - 7.0, 0.0, max_top);
-            let node = self.right_y_ticks[right_idx];
-            if !self.last_right_y[right_idx].is_finite()
-                || (self.last_right_y[right_idx] - top).abs() > 0.25
-            {
-                self.last_right_y[right_idx] = top;
-                let _ = window.set_layout_style(
-                    node,
-                    ls().absolute()
-                        .inset_xy(px(4.0), px(top))
-                        .width(px(Y_AXIS_COL_WIDTH_PX - 6.0)),
-                );
-            }
-            window.set_text_paint_only(node, label.clone());
-            right_idx += 1;
-        }
-        while right_idx < self.right_y_ticks.len() {
-            if self.last_right_y[right_idx].is_finite() {
-                self.last_right_y[right_idx] = f32::NAN;
-                let _ = window.set_layout_style(self.right_y_ticks[right_idx], ls().display_none());
-                window.set_text_paint_only(self.right_y_ticks[right_idx], SmolStr::new_static(""));
-            }
-            right_idx += 1;
         }
 
-        let max_left = (plot_w - 72.0).max(0.0);
-        let mut x_idx = 0usize;
+        let max_left = (plot_w - X_TICK_SLOT_WIDTH_PX).max(0.0);
+        let mut x_buf = [PlotAxisTick {
+            pos_px: f32::NAN,
+            label: "",
+        }; X_TICK_POOL];
+        let mut x_len = 0usize;
+        let mut last_right = f32::NEG_INFINITY;
         for &(x, ref label) in &self.chart_geom.x_ticks {
-            if x_idx >= self.x_ticks.len() {
+            if x_len >= X_TICK_POOL {
                 break;
             }
             if !x.is_finite() {
                 continue;
             }
-            let left = clamp_f32(x - 36.0, 0.0, max_left);
-            let node = self.x_ticks[x_idx];
-            if !self.last_x[x_idx].is_finite() || (self.last_x[x_idx] - left).abs() > 0.25 {
-                self.last_x[x_idx] = left;
-                let _ = window.set_layout_style(
-                    node,
-                    ls().absolute().inset_xy(px(left), px(2.0)).width(px(72.0)),
-                );
+            let left = clamp_f32(x - X_TICK_SLOT_WIDTH_PX * 0.5, 0.0, max_left);
+            if left < last_right + 2.0 {
+                continue;
             }
-            window.set_text_paint_only(node, label.clone());
-            x_idx += 1;
+            last_right = left + X_TICK_SLOT_WIDTH_PX;
+            x_buf[x_len] = PlotAxisTick {
+                pos_px: x,
+                label: label.as_str(),
+            };
+            x_len += 1;
         }
-        while x_idx < self.x_ticks.len() {
-            if self.last_x[x_idx].is_finite() {
-                self.last_x[x_idx] = f32::NAN;
-                let _ = window.set_layout_style(self.x_ticks[x_idx], ls().display_none());
-                window.set_text_paint_only(self.x_ticks[x_idx], SmolStr::new_static(""));
-            }
-            x_idx += 1;
-        }
+
+        self.plot_frame.sync_data(
+            window,
+            PlotFrameSync {
+                base_canvas: Some(base),
+                hover_canvas: None,
+                left_ticks: &left_buf[..left_len],
+                right_ticks: &right_buf[..right_len],
+                x_ticks: &x_buf[..x_len],
+                show_back_to_latest: false,
+            },
+        );
+        self.plot_frame.clear_hover_canvas(window);
     }
 
     fn sync_past_table(

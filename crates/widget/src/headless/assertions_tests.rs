@@ -1,18 +1,18 @@
 use ui::{
     animation::PropertyKind,
-    chart::{ChartContent, ChartLayer, PolylineLayer},
+    canvas::{CanvasContent, CanvasLayer, PolylineLayer},
     headless::{HeadlessApp, HeadlessBackend},
     interaction::OverlayLayer,
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     style::{Clip, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextStyle},
     theme::{TextRole, Theme},
-    tree::{ChartNodeId, NodeId, TextNodeId, WindowId},
+    tree::{CanvasNodeId, NodeId, TextNodeId, WindowId},
 };
 
 use crate::headless::assertions::{
     BarAnchor, ColAlign, assert_column_headers_aligned, assert_column_right_ink_aligned,
-    assert_edge_anchored_bar, assert_no_visible_text_overlap, assert_no_zero_size_charts,
+    assert_edge_anchored_bar, assert_no_visible_text_overlap, assert_no_zero_size_canvases,
     assert_rendered_text_integrity,
 };
 
@@ -49,7 +49,7 @@ fn rendered_text_integrity_passes_on_clean_layout_and_skips_hidden_or_separate_p
                     .column()
                     .gap(px(0.0), px(8.0))
                     .padding(LogicalEdges::all(px(12.0))),
-                VisualStyle::default().with_background(p.canvas),
+                VisualStyle::default().with_background(p.window_backdrop),
             )
             .expect("col");
         let pill = w
@@ -383,7 +383,7 @@ fn column_headers_aligned_and_right_ink_aligned_pass_on_valid_table() {
                     .width(px(360.0))
                     .padding(LogicalEdges::all(px(12.0)))
                     .gap(px(0.0), px(4.0)),
-                VisualStyle::default().with_background(theme.palette.canvas),
+                VisualStyle::default().with_background(theme.palette.window_backdrop),
             )
             .expect("tbl");
         let mut next_id = 1u32;
@@ -497,10 +497,11 @@ fn no_zero_size_charts_passes_filled_chart_and_skips_hidden_zero_chart() {
     let theme = Theme::dark();
     let (mut app, win) = new_window(400.0, 240.0);
     {
+        let cap = app.canvas_capability();
         let w = app.window_mut(win).expect("win");
         let root = w.root();
-        let mut chart = ChartContent::new();
-        chart.layers.push(ChartLayer::Polyline(PolylineLayer {
+        let mut chart = CanvasContent::new();
+        chart.layers.push(CanvasLayer::Polyline(PolylineLayer {
             points: vec![
                 LogicalPoint::new(px(0.0), px(10.0)),
                 LogicalPoint::new(px(100.0), px(40.0)),
@@ -519,27 +520,29 @@ fn no_zero_size_charts_passes_filled_chart_and_skips_hidden_zero_chart() {
             )
             .expect("host");
         let _filled = w
-            .create_chart(
+            .create_canvas(
                 host,
-                ChartNodeId(1),
+                CanvasNodeId(1),
                 LayoutStyle::default().fill(),
                 VisualStyle::default(),
                 chart.clone(),
+                cap,
             )
             .expect("filled");
         let hidden = w
-            .create_chart(
+            .create_canvas(
                 host,
-                ChartNodeId(2),
+                CanvasNodeId(2),
                 LayoutStyle::default().absolute().inset_xy(px(0.0), px(0.0)),
                 VisualStyle::default(),
                 chart,
+                cap,
             )
             .expect("hidden");
         w.set_motion_scalar(hidden, PropertyKind::Opacity, 0.0);
     }
     app.step_window(win, 16.6).expect("step");
-    assert_no_zero_size_charts(app.window(win).expect("win"));
+    assert_no_zero_size_canvases(app.window(win).expect("win"));
 }
 
 #[test]
@@ -547,21 +550,23 @@ fn no_zero_size_charts_passes_filled_chart_and_skips_hidden_zero_chart() {
 fn no_zero_size_charts_catches_visible_zero_size_chart() {
     let (mut app, win) = new_window(400.0, 240.0);
     {
+        let cap = app.canvas_capability();
         let w = app.window_mut(win).expect("win");
         let root = w.root();
         let _bad = w
-            .create_chart(
+            .create_canvas(
                 root,
-                ChartNodeId(1),
+                CanvasNodeId(1),
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
                     .clip(Clip::None),
                 VisualStyle::default(),
-                ChartContent::new(),
+                CanvasContent::new(),
+                cap,
             )
             .expect("bad");
     }
     app.step_window(win, 16.6).expect("step");
-    assert_no_zero_size_charts(app.window(win).expect("win"));
+    assert_no_zero_size_canvases(app.window(win).expect("win"));
 }

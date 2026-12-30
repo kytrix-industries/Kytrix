@@ -13,9 +13,13 @@ use tokio::runtime::Handle;
 use ui::{
     app::Window,
     color::Color,
-    controls::overlay::{HoverCard, PersistentHoverCardHandle},
+    context::UiContext,
+    controls::{
+        overlay::{HoverCard, PersistentHoverCardHandle},
+        surface::Separator,
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
+    },
     interaction::{PopupAlign, PopupSide},
-    kit::{context::UiContext, surface::Separator},
     math::{LogicalPoint, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -33,42 +37,33 @@ use crate::{
         format_range_pos, format_session_state,
     },
     model::{MoveDirection, TopicIdx, session_status_color},
-    view::text_sync::set_text_shape_aware,
 };
 
 const CARD_WIDTH_PX: f32 = 264.0;
 const DEBOUNCE_S: f64 = 0.180;
 const KV_COUNT: usize = 9;
 
-#[derive(Clone, Copy)]
 struct KvRowDom {
     root: NodeId,
     lbl: NodeId,
-    val: NodeId,
+    val: RetainedTextHandle,
 }
 
 pub struct PreviewCardDom {
     handle: PersistentHoverCardHandle,
-    name_lbl: NodeId,
-    code_lbl: NodeId,
-    price_lbl: NodeId,
-    pct_lbl: NodeId,
+    name_lbl: RetainedTextHandle,
+    code_lbl: RetainedTextHandle,
+    price_lbl: RetainedTextHandle,
+    pct_lbl: RetainedTextHandle,
     session_lbl: NodeId,
-    session_val: NodeId,
-    countdown_val: NodeId,
+    session_val: RetainedTextHandle,
+    countdown_val: RetainedTextHandle,
     kv_rows: [KvRowDom; KV_COUNT],
     pending_topic: Option<TopicIdx>,
     pending_anchor: Option<NodeId>,
     pending_point: Option<LogicalPoint>,
     hover_entered_at_s: Option<f64>,
     active_topic: Option<TopicIdx>,
-    last_name: SmolStr,
-    last_code: SmolStr,
-    last_price: SmolStr,
-    last_pct: SmolStr,
-    last_session_txt: SmolStr,
-    last_kv_vals: [SmolStr; KV_COUNT],
-    last_countdown_txt: SmolStr,
     last_countdown_vis: bool,
     last_currency_vis: Option<bool>,
     debounce_gen: Arc<AtomicU64>,
@@ -102,33 +97,37 @@ impl PreviewCardDom {
                     VisualStyle::default(),
                 );
                 c.window.set_pointer_transparent(hdr, true);
-                let name_lbl = c.mount_text_styled(
-                    hdr,
-                    SmolStr::new_static(""),
-                    single_line_style(
-                        &c.theme,
-                        TextRole::PanelTitle,
-                        p.text_primary,
-                        TextAlign::Start,
-                    ),
+                let name_lbl = RetainedText::new(
+                    RetainedTextMode::FixedBox,
+                    TextRole::PanelTitle,
+                    p.text_primary,
+                )
+                .tabular(true)
+                .align(TextAlign::Start)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(
                     LayoutStyle::default()
                         .flex_grow(1.0)
                         .flex_basis(px(0.0))
                         .min_width(px(0.0)),
-                );
-                c.window.set_pointer_transparent(name_lbl, true);
-                let code_lbl = c.mount_text_styled(
-                    hdr,
-                    SmolStr::new_static(""),
-                    single_line_style(
-                        &c.theme,
-                        TextRole::NumericCompact,
-                        p.text_muted,
-                        TextAlign::End,
-                    ),
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
-                c.window.set_pointer_transparent(code_lbl, true);
+                )
+                .mount(c, hdr, "");
+                let code_lbl = RetainedText::new(
+                    RetainedTextMode::IntrinsicTabularSans,
+                    TextRole::NumericCompact,
+                    p.text_muted,
+                )
+                .tabular(true)
+                .align(TextAlign::End)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(LayoutStyle::default().flex_shrink(0.0))
+                .mount(c, hdr, "");
 
                 let quote_row = c.mount_box(
                     root,
@@ -144,28 +143,37 @@ impl PreviewCardDom {
                     VisualStyle::default(),
                 );
                 c.window.set_pointer_transparent(quote_row, true);
-                let price_lbl = c.mount_text_styled(
-                    quote_row,
-                    SmolStr::new_static("--"),
-                    single_line_style(
-                        &c.theme,
-                        TextRole::Numeric,
-                        p.text_primary,
-                        TextAlign::Start,
-                    ),
+                let price_lbl = RetainedText::new(
+                    RetainedTextMode::IntrinsicTabularSans,
+                    TextRole::Numeric,
+                    p.text_primary,
+                )
+                .tabular(true)
+                .align(TextAlign::Start)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(
                     LayoutStyle::default()
                         .flex_grow(1.0)
                         .flex_basis(px(0.0))
                         .min_width(px(0.0)),
-                );
-                c.window.set_pointer_transparent(price_lbl, true);
-                let pct_lbl = c.mount_text_styled(
-                    quote_row,
-                    SmolStr::new_static("--"),
-                    single_line_style(&c.theme, TextRole::Numeric, p.text_muted, TextAlign::End),
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
-                c.window.set_pointer_transparent(pct_lbl, true);
+                )
+                .mount(c, quote_row, "--");
+                let pct_lbl = RetainedText::new(
+                    RetainedTextMode::IntrinsicTabularSans,
+                    TextRole::Numeric,
+                    p.text_muted,
+                )
+                .tabular(true)
+                .align(TextAlign::End)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(LayoutStyle::default().flex_shrink(0.0))
+                .mount(c, quote_row, "--");
 
                 let div = Separator::horizontal().mount(c, root);
                 c.window.set_pointer_transparent(div, true);
@@ -205,20 +213,32 @@ impl PreviewCardDom {
                     VisualStyle::default(),
                 );
                 c.window.set_pointer_transparent(sess_right, true);
-                let session_val = c.mount_text_styled(
-                    sess_right,
-                    SmolStr::new_static(""),
-                    single_line_style(&c.theme, TextRole::Meta, p.text_primary, TextAlign::End),
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
-                c.window.set_pointer_transparent(session_val, true);
-                let countdown_val = c.mount_text_styled(
-                    sess_right,
-                    SmolStr::new_static(""),
-                    single_line_style(&c.theme, TextRole::Meta, p.text_muted, TextAlign::End),
-                    LayoutStyle::default().display_none(),
-                );
-                c.window.set_pointer_transparent(countdown_val, true);
+                let session_val = RetainedText::new(
+                    RetainedTextMode::IntrinsicTabularSans,
+                    TextRole::Meta,
+                    p.text_primary,
+                )
+                .tabular(true)
+                .align(TextAlign::End)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(LayoutStyle::default().flex_shrink(0.0))
+                .mount(c, sess_right, "");
+                let countdown_val = RetainedText::new(
+                    RetainedTextMode::IntrinsicTabularSans,
+                    TextRole::Meta,
+                    p.text_muted,
+                )
+                .tabular(true)
+                .align(TextAlign::End)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .layout(LayoutStyle::default().display_none())
+                .mount(c, sess_right, "");
 
                 let keys = kv_label_keys();
                 let kv_rows = std::array::from_fn(|i| {
@@ -243,21 +263,24 @@ impl PreviewCardDom {
                         LayoutStyle::default().width(px(88.0)).flex_shrink(0.0),
                     );
                     c.window.set_pointer_transparent(lbl, true);
-                    let val = c.mount_text_styled(
-                        r,
-                        SmolStr::new_static("--"),
-                        single_line_style(
-                            &c.theme,
-                            TextRole::NumericCompact,
-                            p.text_secondary,
-                            TextAlign::End,
-                        ),
+                    let val = RetainedText::new(
+                        RetainedTextMode::IntrinsicTabularSans,
+                        TextRole::NumericCompact,
+                        p.text_secondary,
+                    )
+                    .tabular(true)
+                    .align(TextAlign::End)
+                    .wrap(TextWrap::NoWrap)
+                    .overflow(TextOverflow::Ellipsis)
+                    .max_lines(Some(1))
+                    .pointer_transparent(true)
+                    .layout(
                         LayoutStyle::default()
                             .flex_grow(1.0)
                             .flex_basis(px(0.0))
                             .min_width(px(0.0)),
-                    );
-                    c.window.set_pointer_transparent(val, true);
+                    )
+                    .mount(c, r, "--");
                     KvRowDom { root: r, lbl, val }
                 });
 
@@ -299,13 +322,6 @@ impl PreviewCardDom {
             pending_point: None,
             hover_entered_at_s: None,
             active_topic: None,
-            last_name: SmolStr::new_static(""),
-            last_code: SmolStr::new_static(""),
-            last_price: SmolStr::new_static(""),
-            last_pct: SmolStr::new_static(""),
-            last_session_txt: SmolStr::new_static(""),
-            last_kv_vals: std::array::from_fn(|_| SmolStr::new_static("")),
-            last_countdown_txt: SmolStr::new_static(""),
             last_countdown_vis: false,
             last_currency_vis: None,
             debounce_gen: Arc::new(AtomicU64::new(0)),
@@ -490,31 +506,21 @@ impl PreviewCardDom {
                 if !self.last_countdown_vis {
                     self.last_countdown_vis = true;
                     let _ = window.set_layout_style(
-                        self.countdown_val,
+                        self.countdown_val.node(),
                         LayoutStyle::default().flex_shrink(0.0),
                     );
                 }
-                set_text_shape_aware(
-                    window,
-                    self.countdown_val,
-                    &mut self.last_countdown_txt,
-                    txt,
-                );
+                let _ = self.countdown_val.set_text(window, txt.as_str());
             }
             None => {
                 if self.last_countdown_vis {
                     self.last_countdown_vis = false;
                     let _ = window.set_layout_style(
-                        self.countdown_val,
+                        self.countdown_val.node(),
                         LayoutStyle::default().display_none(),
                     );
                 }
-                set_text_shape_aware(
-                    window,
-                    self.countdown_val,
-                    &mut self.last_countdown_txt,
-                    SmolStr::new_static(""),
-                );
+                let _ = self.countdown_val.set_text(window, "");
             }
         }
     }
@@ -547,13 +553,16 @@ impl PreviewCardDom {
             lang.text("widget.market_indices.hover.session"),
         );
         window.set_text_color(self.session_lbl, p.text_muted);
-        window.set_text_color(self.name_lbl, p.text_primary);
-        window.set_text_color(self.code_lbl, p.text_muted);
-        window.set_text_color(self.countdown_val, p.text_muted);
-        for (row, key) in self.kv_rows.iter().zip(kv_label_keys()) {
+        self.name_lbl.sync_theme(window, theme, p.text_primary);
+        self.code_lbl.sync_theme(window, theme, p.text_muted);
+        self.price_lbl.sync_theme(window, theme, p.text_primary);
+        self.pct_lbl.sync_theme(window, theme, p.text_muted);
+        self.session_val.sync_theme(window, theme, p.text_primary);
+        self.countdown_val.sync_theme(window, theme, p.text_muted);
+        for (row, key) in self.kv_rows.iter_mut().zip(kv_label_keys()) {
             let _ = window.set_text(row.lbl, lang.text(key));
             window.set_text_color(row.lbl, p.text_muted);
-            window.set_text_color(row.val, p.text_secondary);
+            row.val.sync_theme(window, theme, p.text_secondary);
         }
         self.last_currency_vis = None;
         if self.handle.is_visible()
@@ -618,22 +627,14 @@ impl PreviewCardDom {
         let p = theme.palette;
         let is_zh = lang.current() == Locale::ZhCn;
 
-        set_text_shape_aware(
-            window,
-            self.name_lbl,
-            &mut self.last_name,
-            SmolStr::new(rec.localized_name(is_zh)),
-        );
-        set_text_shape_aware(window, self.code_lbl, &mut self.last_code, rec.code.clone());
+        let _ = self.name_lbl.set_text(window, rec.localized_name(is_zh));
+        let _ = self.code_lbl.set_text(window, rec.code.as_str());
 
         let sess_col = session_status_color(rec.session.status, &p);
-        set_text_shape_aware(
-            window,
-            self.session_val,
-            &mut self.last_session_txt,
-            format_session_state(lang, rec.session.status),
-        );
-        window.set_text_color(self.session_val, sess_col);
+        let sess_txt = format_session_state(lang, rec.session.status);
+        let _ = self
+            .session_val
+            .set_text_and_color(window, sess_txt.as_str(), sess_col);
         self.sync_countdown_inner(window, lang, engine, topic, now_sec);
 
         let dec = rec.clamped_decimals();
@@ -685,12 +686,14 @@ impl PreviewCardDom {
             )
         };
 
-        set_text_shape_aware(window, self.price_lbl, &mut self.last_price, price_txt);
-        window.set_text_color(self.price_lbl, price_col);
-        set_text_shape_aware(window, self.pct_lbl, &mut self.last_pct, pct_txt);
-        window.set_text_color(self.pct_lbl, delta_col);
+        let _ = self
+            .price_lbl
+            .set_text_and_color(window, price_txt.as_str(), price_col);
+        let _ = self
+            .pct_lbl
+            .set_text_and_color(window, pct_txt.as_str(), delta_col);
 
-        for (idx, (row, val_txt)) in self.kv_rows.iter().zip(vals).enumerate() {
+        for (idx, (row, val_txt)) in self.kv_rows.iter_mut().zip(vals).enumerate() {
             if idx == KV_COUNT - 1 {
                 let show_cur = !val_txt.is_empty();
                 if self.last_currency_vis != Some(show_cur) {
@@ -713,10 +716,10 @@ impl PreviewCardDom {
                     );
                 }
                 if show_cur {
-                    set_text_shape_aware(window, row.val, &mut self.last_kv_vals[idx], val_txt);
+                    let _ = row.val.set_text(window, val_txt.as_str());
                 }
             } else {
-                set_text_shape_aware(window, row.val, &mut self.last_kv_vals[idx], val_txt);
+                let _ = row.val.set_text(window, val_txt.as_str());
             }
         }
     }

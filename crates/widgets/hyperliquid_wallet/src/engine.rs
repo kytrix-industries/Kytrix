@@ -133,7 +133,7 @@ pub enum SortKey {
 }
 
 impl SortKey {
-    fn cmp_with(self, other: Self, dir: SortDirection) -> std::cmp::Ordering {
+    pub(crate) fn cmp_with(self, other: Self, dir: SortDirection) -> std::cmp::Ordering {
         let ord = match (self, other) {
             (Self::F64(a), Self::F64(b)) => a.total_cmp(&b),
             (Self::I64(a), Self::I64(b)) => a.cmp(&b),

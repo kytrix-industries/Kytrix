@@ -5,9 +5,9 @@ use i18n::{locale::Locale, translate::Translate};
 use market_model::venue::VenueId;
 use smol_str::SmolStr;
 use ui::{
+    context::{UiContext, WindowBackdropRoot},
     event::{InputKind, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, surface::CanvasRoot},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::LayoutStyle,
@@ -258,7 +258,7 @@ fn measure_search_dim_invariants() -> (u64, u64) {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
         let theme = theme_sig.get_untracked(reactive);
         let mut ui = UiContext::new(window, theme);
-        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        let root = WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column().fill());
         mount_body(
             &mut ui,
             root,
@@ -399,7 +399,7 @@ fn measure_countdown_tick_invariants() -> (u64, u64) {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
         let theme = theme_sig.get_untracked(reactive);
         let mut ui = UiContext::new(window, theme);
-        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        let root = WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column().fill());
         mount_body(
             &mut ui,
             root,

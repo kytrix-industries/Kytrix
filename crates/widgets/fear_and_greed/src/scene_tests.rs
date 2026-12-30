@@ -9,8 +9,8 @@ use market_model::{
 use rust_decimal::Decimal;
 use smol_str::SmolStr;
 use ui::{
-    chart::{ChartContent, ChartLayer},
-    finance::plot_frame::PlotRect,
+    canvas::{CanvasContent, CanvasLayer},
+    controls::plot::scale::PlotRect,
     reactive::ReactiveRuntime,
     theme::Theme,
 };
@@ -88,20 +88,20 @@ fn make_aligned_price(store: &MarketSeriesStore) -> AlignedPriceSeries {
     )
 }
 
-fn count_polylines(content: &ChartContent) -> usize {
+fn count_polylines(content: &CanvasContent) -> usize {
     content
         .layers
         .iter()
-        .filter(|l| matches!(l, ChartLayer::Polyline(_)))
+        .filter(|l| matches!(l, CanvasLayer::Polyline(_)))
         .count()
 }
 
-fn count_discs(content: &ChartContent) -> usize {
+fn count_discs(content: &CanvasContent) -> usize {
     content
         .layers
         .iter()
         .map(|l| match l {
-            ChartLayer::Discs(d) => d.len(),
+            CanvasLayer::Discs(d) => d.len(),
             _ => 0,
         })
         .sum()

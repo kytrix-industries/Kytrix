@@ -29,9 +29,8 @@ use market_model::{
 use parking_lot::Mutex;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    controls::scrollbar::{EDGE_INSET_PX, THUMB_EXPANDED_THICKNESS_PX, THUMB_REST_THICKNESS_PX},
+    controls::{icon::IconName, scroll_area::ScrollbarMetrics},
     event::{KeyCode, Modifiers},
-    kit::icon::IconName,
     math::{LogicalPoint, px},
     tree::NodeId,
 };
@@ -1382,6 +1381,12 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
         h.step_ms(16.0);
     }
 
+    let scrollbar_nodes = |win: &ui::app::Window, vl_root: NodeId| -> (NodeId, NodeId) {
+        let ch = win.children(vl_root);
+        assert!(ch.len() >= 2, "VirtualList root must host scrollbar nodes");
+        (ch[ch.len() - 2], ch[ch.len() - 1])
+    };
+
     let (
         list_host,
         list_thumb,
@@ -1398,42 +1403,44 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
             .selector_modal()
             .trading()
             .expect("trading selector");
-        let list_sb = trading.list_scrollbar().expect("list scrollbar");
-        let scope_sb = trading.scope_scrollbar().expect("scope scrollbar");
         assert!(
-            list_sb.is_visible(),
+            trading.is_list_scrollbar_visible(),
             "list scrollbar must be visible for 30 rows"
         );
         assert!(
-            scope_sb.is_visible(),
+            trading.is_scope_scrollbar_visible(),
             "scope scrollbar must be visible for 21 scopes"
         );
 
         let lh = trading.list_host().expect("list host");
+        let list_vp = trading.list_viewport().expect("list viewport");
+        let (l_thumb, l_hit) = scrollbar_nodes(win, list_vp);
         let lh_rect = win.node_screen_rect(lh);
         let l_rect = win
-            .node_motion(list_sb.thumb())
+            .node_motion(l_thumb)
             .rect_override()
             .expect("list thumb rect_override");
         assert!(
-            (l_rect[2] - THUMB_REST_THICKNESS_PX).abs() < 0.1,
-            "list rest thumb width must be {THUMB_REST_THICKNESS_PX}, got {}",
+            (l_rect[2] - ScrollbarMetrics::THUMB_REST_THICKNESS_PX).abs() < 0.1,
+            "list rest thumb width must be {}, got {}",
+            ScrollbarMetrics::THUMB_REST_THICKNESS_PX,
             l_rect[2]
         );
         assert!(
-            ((l_rect[0] + l_rect[2]) - (lh_rect.origin.x.0 + lh_rect.size.width.0 - EDGE_INSET_PX))
+            ((l_rect[0] + l_rect[2])
+                - (lh_rect.origin.x.0 + lh_rect.size.width.0 - ScrollbarMetrics::EDGE_INSET_PX))
                 .abs()
                 < 0.5,
-            "list thumb must hug right edge with {EDGE_INSET_PX}px inset"
+            "list thumb must hug right edge with {}px inset",
+            ScrollbarMetrics::EDGE_INSET_PX
         );
 
-        let list_children = win.children(lh);
-        let rows_slot = list_children[0];
+        let rows_slot = trading.list_rows_layer().expect("list rows layer");
         let rows_rect = win.node_screen_rect(rows_slot);
         assert!(
             (rows_rect.origin.x.0 - lh_rect.origin.x.0).abs() < 0.5
                 && (rows_rect.size.width.0 - lh_rect.size.width.0).abs() < 0.5,
-            "list_rows_slot must have zero asymmetric right gutter: rows={rows_rect:?}, host={lh_rect:?}"
+            "list rows layer must have zero asymmetric right gutter: rows={rows_rect:?}, host={lh_rect:?}"
         );
         let first_row = win.children(rows_slot)[0];
         let row_rect = win.node_screen_rect(first_row);
@@ -1444,34 +1451,28 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
         );
 
         let svp = trading.scope_vp().expect("scope vp");
+        let (s_thumb, s_hit) = scrollbar_nodes(win, svp);
         let svp_rect = win.node_screen_rect(svp);
         let s_rect = win
-            .node_motion(scope_sb.thumb())
+            .node_motion(s_thumb)
             .rect_override()
             .expect("scope thumb rect_override");
         assert!(
-            (s_rect[2] - THUMB_REST_THICKNESS_PX).abs() < 0.1,
-            "scope rest thumb width must be {THUMB_REST_THICKNESS_PX}, got {}",
+            (s_rect[2] - ScrollbarMetrics::THUMB_REST_THICKNESS_PX).abs() < 0.1,
+            "scope rest thumb width must be {}, got {}",
+            ScrollbarMetrics::THUMB_REST_THICKNESS_PX,
             s_rect[2]
         );
         assert!(
             ((s_rect[0] + s_rect[2])
-                - (svp_rect.origin.x.0 + svp_rect.size.width.0 - EDGE_INSET_PX))
+                - (svp_rect.origin.x.0 + svp_rect.size.width.0 - ScrollbarMetrics::EDGE_INSET_PX))
                 .abs()
                 < 0.5,
-            "scope thumb must hug right edge with {EDGE_INSET_PX}px inset"
+            "scope thumb must hug right edge with {}px inset",
+            ScrollbarMetrics::EDGE_INSET_PX
         );
 
-        (
-            lh,
-            list_sb.thumb(),
-            list_sb.hit_target(),
-            lh_rect,
-            svp,
-            scope_sb.thumb(),
-            scope_sb.hit_target(),
-            svp_rect,
-        )
+        (lh, l_thumb, l_hit, lh_rect, svp, s_thumb, s_hit, svp_rect)
     };
 
     let list_hit_center = {
@@ -1488,16 +1489,14 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
     }
     {
         let win = h.headless.window(h.win_id).expect("win");
-        let trading = h.shell.selector_modal().trading().expect("trading");
-        let list_sb = trading.list_scrollbar().expect("list sb");
-        assert!(list_sb.is_expanded());
         let exp_w = win
             .node_motion(list_thumb)
             .rect_override()
             .expect("expanded list thumb")[2];
         assert!(
-            (exp_w - THUMB_EXPANDED_THICKNESS_PX).abs() < 0.2,
-            "expanded list thumb width must reach {THUMB_EXPANDED_THICKNESS_PX}, got {exp_w}"
+            (exp_w - ScrollbarMetrics::THUMB_EXPANDED_THICKNESS_PX).abs() < 0.2,
+            "expanded list thumb width must reach {}, got {exp_w}",
+            ScrollbarMetrics::THUMB_EXPANDED_THICKNESS_PX
         );
     }
 
@@ -1513,11 +1512,6 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
     }
     {
         let trading = h.shell.selector_modal().trading().expect("trading");
-        let list_sb = trading.list_scrollbar().expect("list sb");
-        assert!(
-            list_sb.is_dragging(),
-            "list scrollbar drag must remain active across rows_slot refreshes"
-        );
         assert_eq!(
             trading.scroll_offset(),
             16,
@@ -1538,20 +1532,23 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
     for _ in 0..4 {
         h.step_ms(16.0);
     }
-    {
+    let offset_after_mid = {
         let trading = h.shell.selector_modal().trading().expect("trading");
-        assert!(trading.scroll_offset() > 0 && trading.scroll_offset() < 16);
-    }
+        let off = trading.scroll_offset();
+        assert!(off > 0 && off < 16);
+        off
+    };
     h.pointer_up(list_mid);
     h.step_ms(16.0);
-    assert!(
-        !h.shell
+    h.move_pointer(list_bottom);
+    h.step_ms(16.0);
+    assert_eq!(
+        h.shell
             .selector_modal()
             .trading()
             .expect("trading")
-            .list_scrollbar()
-            .expect("list sb")
-            .is_dragging()
+            .scroll_offset(),
+        offset_after_mid
     );
 
     let scope_hit_center = {
@@ -1575,8 +1572,6 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
     }
     {
         let trading = h.shell.selector_modal().trading().expect("trading");
-        let scope_sb = trading.scope_scrollbar().expect("scope sb");
-        assert!(scope_sb.is_dragging());
         assert!(trading.scope_scroll_offset() > 0);
         let texts = h.collect_subtree_texts(scope_vp);
         assert!(
@@ -1598,15 +1593,11 @@ fn trading_selector_overlay_scrollbars_drag_and_zero_gutter() {
     {
         let win = h.headless.window(h.win_id).expect("win");
         let trading = h.shell.selector_modal().trading().expect("trading");
-        let list_sb = trading.list_scrollbar().expect("list sb");
         assert!(
-            !list_sb.is_visible(),
+            !trading.is_list_scrollbar_visible(),
             "list scrollbar must hide when filtered scope fits"
         );
-        assert_eq!(
-            win.node_motion(list_sb.thumb()).rect_override(),
-            Some([0.0; 4])
-        );
+        assert_eq!(win.node_motion(list_thumb).rect_override(), Some([0.0; 4]));
     }
 }
 
@@ -1814,21 +1805,29 @@ fn trading_selector_split_picker_unloaded_venue_connect_proxy_route_enter_block_
     }
 
     let net_btn = {
-        let okx_row = {
+        let okx_center = {
             let win = h.headless.window(h.win_id).expect("win");
-            find_visible_button_by_text(win, modal_after, "OKX").or_else(|| {
-                dom_nodes(win)
-                    .into_iter()
-                    .find(|n| {
-                        n.visible
-                            && is_descendant(win, n.id, modal_after)
-                            && n.text.as_deref() == Some("OKX")
-                    })
-                    .and_then(|n| win.parent(n.id))
-            })
+            find_visible_button_by_text(win, modal_after, "OKX")
+                .or_else(|| {
+                    dom_nodes(win)
+                        .into_iter()
+                        .find(|n| {
+                            n.visible
+                                && is_descendant(win, n.id, modal_after)
+                                && n.text.as_deref() == Some("OKX")
+                        })
+                        .and_then(|n| win.parent(n.id))
+                })
+                .map(|row| {
+                    let r = win.node_visual_rect(row);
+                    LogicalPoint::new(
+                        px(r.origin.x.0 + r.size.width.0 * 0.5),
+                        px(r.origin.y.0 + r.size.height.0 * 0.5),
+                    )
+                })
         };
-        if let Some(row) = okx_row {
-            h.click_node(row);
+        if let Some(pt) = okx_center {
+            h.click_point(pt);
             for _ in 0..4 {
                 h.step_ms(16.0);
             }

@@ -6,8 +6,10 @@ use ui::{
     animation::{Easing, PropertyKind, RepeatMode},
     app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     controls::{
-        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors, button_tint_state_style},
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors},
+        icon::{Icon, IconName},
         tabs::{
             animate_underline_tab_indicator, underline_tab_container_layout,
             underline_tab_indicator_layout, underline_tab_indicator_visual,
@@ -16,11 +18,6 @@ use ui::{
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::wire_click_handler,
-    },
     math::{LogicalEdges, LogicalPoint, LogicalRect, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextWrap},
@@ -111,8 +108,7 @@ pub enum TabStripEvent {
 }
 
 struct InlineActionDom {
-    button: NodeId,
-    icon: NodeId,
+    button: ButtonHandle,
     visible: bool,
     icon_name: IconName,
     tooltip: SmolStr,
@@ -128,8 +124,7 @@ struct TabSlotDom {
     leading_icon_visible: bool,
     label: NodeId,
     inline_action: Option<InlineActionDom>,
-    close_btn: NodeId,
-    close_icon: NodeId,
+    close_btn: ButtonHandle,
     underline: NodeId,
     cached: PaneTabItem,
 }
@@ -351,7 +346,7 @@ impl PaneTabStrip {
         self.slots
             .iter()
             .find(|s| &s.id == tab_id && s.cached.closable)
-            .map(|s| s.close_btn)
+            .map(|s| s.close_btn.root())
     }
 
     pub fn tab_inline_action_button(&self, tab_id: &TabId) -> Option<NodeId> {
@@ -361,7 +356,7 @@ impl PaneTabStrip {
                     s.inline_action
                         .as_ref()
                         .filter(|a| a.visible)
-                        .map(|a| a.button)
+                        .map(|a| a.button.root())
                 })
                 .flatten()
         })
@@ -728,38 +723,26 @@ fn mount_tab_slot(
         .as_ref()
         .map(|act| mount_inline_action(ctx, row, &item.id, act, runtime));
 
-    let close_btn = ctx.mount_box(
-        row,
-        small_btn_layout(item.closable),
-        VisualStyle::default().with_radius(ctx.theme.radius.base),
-    );
-    ctx.set_cursor(close_btn, Cursor::Pointer);
     let close_colors = ButtonTintColors::muted(&ctx.theme);
-    let close_icon = Icon::new(IconName::Close)
-        .size(IconSize::Xs.px())
-        .color(close_colors.rest)
-        .mount(ctx, close_btn);
-    ctx.window.set_pointer_transparent(close_icon, true);
-    ctx.window.set_state_style(
-        close_icon,
-        button_tint_state_style(&ctx.theme, close_btn, close_colors),
-    );
-    ctx.window
-        .on_event(close_btn, EventPhase::Target, move |ev, _| {
-            if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
-                Propagation::Stop
-            } else {
-                Propagation::Continue
-            }
-        });
     let rt_close = Rc::clone(runtime);
     let tid_close = item.id.clone();
-    wire_click_handler(ctx, close_btn, false, move || {
-        let mut st = rt_close.borrow_mut();
-        if st.tab_meta(&tid_close).is_some_and(|m| m.closable) {
-            st.events.push(TabStripEvent::Close(tid_close.clone()));
-        }
-    });
+    let close_btn = Button::icon(IconName::Close, "")
+        .size(ControlSize::Xs)
+        .style(ButtonStyle::TintOnly)
+        .tint_colors(close_colors)
+        .width_px(14.0)
+        .height_px(14.0)
+        .stop_pointer_down_propagation(true)
+        .mount_with(ctx, row, move || {
+            let mut st = rt_close.borrow_mut();
+            if st.tab_meta(&tid_close).is_some_and(|m| m.closable) {
+                st.events.push(TabStripEvent::Close(tid_close.clone()));
+            }
+        });
+    ctx.set_focusable(close_btn.root(), FocusPolicy::None);
+    if !item.closable {
+        ctx.set_layout_style(close_btn.root(), small_btn_layout(false));
+    }
 
     let underline = ctx.mount_box(
         pill,
@@ -782,7 +765,6 @@ fn mount_tab_slot(
         label,
         inline_action,
         close_btn,
-        close_icon,
         underline,
         cached: item.clone(),
     }
@@ -795,45 +777,25 @@ fn mount_inline_action(
     action: &TabInlineAction,
     runtime: &Rc<RefCell<StripRuntimeState>>,
 ) -> InlineActionDom {
-    let button = ctx.mount_box(
-        row,
-        small_btn_layout(true),
-        VisualStyle::default().with_radius(ctx.theme.radius.base),
-    );
-    ctx.set_cursor(button, Cursor::Pointer);
-    ctx.set_a11y(
-        button,
-        accesskit::Role::Button,
-        action.tooltip.clone(),
-        None,
-    );
-    ctx.set_tooltip(button, action.tooltip.clone());
     let colors = ButtonTintColors::muted(&ctx.theme);
-    let icon = Icon::new(action.icon)
-        .size(IconSize::Xs.px())
-        .color(colors.rest)
-        .mount(ctx, button);
-    ctx.window.set_pointer_transparent(icon, true);
-    ctx.window
-        .set_state_style(icon, button_tint_state_style(&ctx.theme, button, colors));
-    ctx.window
-        .on_event(button, EventPhase::Target, move |ev, _| {
-            if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
-                Propagation::Stop
-            } else {
-                Propagation::Continue
-            }
-        });
     let rt = Rc::clone(runtime);
     let tid = tab_id.clone();
-    wire_click_handler(ctx, button, false, move || {
-        rt.borrow_mut()
-            .events
-            .push(TabStripEvent::InlineAction(tid.clone()));
-    });
+    let button = Button::icon(action.icon, action.tooltip.clone())
+        .size(ControlSize::Xs)
+        .style(ButtonStyle::TintOnly)
+        .tint_colors(colors)
+        .tooltip(action.tooltip.clone())
+        .width_px(14.0)
+        .height_px(14.0)
+        .stop_pointer_down_propagation(true)
+        .mount_with(ctx, row, move || {
+            rt.borrow_mut()
+                .events
+                .push(TabStripEvent::InlineAction(tid.clone()));
+        });
+    ctx.set_focusable(button.root(), FocusPolicy::None);
     InlineActionDom {
         button,
-        icon,
         visible: true,
         icon_name: action.icon,
         tooltip: action.tooltip.clone(),
@@ -853,10 +815,10 @@ fn reorder_row_children(window: &mut Window, slot: &TabSlotDom) {
     let _ = window.reorder_child(slot.row, slot.label, idx);
     idx += 1;
     if let Some(action) = &slot.inline_action {
-        let _ = window.reorder_child(slot.row, action.button, idx);
+        let _ = window.reorder_child(slot.row, action.button.root(), idx);
         idx += 1;
     }
-    let _ = window.reorder_child(slot.row, slot.close_btn, idx);
+    let _ = window.reorder_child(slot.row, slot.close_btn.root(), idx);
 }
 
 fn update_tab_slot_in_place(
@@ -983,31 +945,24 @@ fn update_tab_slot_in_place(
         Some(act) => {
             if let Some(dom) = slot.inline_action.as_mut() {
                 if !dom.visible {
-                    ctx.set_layout_style(dom.button, small_btn_layout(true));
+                    ctx.set_layout_style(dom.button.root(), small_btn_layout(true));
                     dom.visible = true;
                 }
-                if force_theme || dom.icon_name != act.icon {
+                if force_theme {
                     let colors = ButtonTintColors::muted(&ctx.theme);
-                    Icon::new(act.icon)
-                        .size(IconSize::Xs.px())
-                        .color(colors.rest)
-                        .update_node(ctx.window, dom.icon, colors.rest);
-                    ctx.window.set_state_style(
-                        dom.icon,
-                        button_tint_state_style(&ctx.theme, dom.button, colors),
-                    );
+                    dom.button
+                        .set_tint_colors(ctx.window, Some(colors), &ctx.theme);
+                    dom.button.sync_theme(ctx.window, &ctx.theme);
+                }
+                if dom.icon_name != act.icon {
+                    dom.button.set_icon(ctx.window, act.icon, &ctx.theme);
                     dom.icon_name = act.icon;
                 }
-                if force_theme {
-                    ctx.set_visual_style(
-                        dom.button,
-                        VisualStyle::default().with_radius(ctx.theme.radius.base),
-                    );
-                }
                 if dom.tooltip != act.tooltip {
-                    ctx.window.set_a11y_label(dom.button, act.tooltip.clone());
                     ctx.window
-                        .set_tooltip(dom.button, Some(act.tooltip.clone()));
+                        .set_a11y_label(dom.button.root(), act.tooltip.clone());
+                    ctx.window
+                        .set_tooltip(dom.button.root(), Some(act.tooltip.clone()));
                     dom.tooltip = act.tooltip.clone();
                 }
             } else {
@@ -1020,29 +975,20 @@ fn update_tab_slot_in_place(
             if let Some(dom) = slot.inline_action.as_mut()
                 && dom.visible
             {
-                ctx.set_layout_style(dom.button, small_btn_layout(false));
+                ctx.set_layout_style(dom.button.root(), small_btn_layout(false));
                 dom.visible = false;
             }
         }
     }
 
     if prev.closable != next.closable {
-        ctx.set_layout_style(slot.close_btn, small_btn_layout(next.closable));
+        ctx.set_layout_style(slot.close_btn.root(), small_btn_layout(next.closable));
     }
     if force_theme {
-        ctx.set_visual_style(
-            slot.close_btn,
-            VisualStyle::default().with_radius(ctx.theme.radius.base),
-        );
         let close_colors = ButtonTintColors::muted(&ctx.theme);
-        Icon::new(IconName::Close)
-            .size(IconSize::Xs.px())
-            .color(close_colors.rest)
-            .update_node(ctx.window, slot.close_icon, close_colors.rest);
-        ctx.window.set_state_style(
-            slot.close_icon,
-            button_tint_state_style(&ctx.theme, slot.close_btn, close_colors),
-        );
+        slot.close_btn
+            .set_tint_colors(ctx.window, Some(close_colors), &ctx.theme);
+        slot.close_btn.sync_theme(ctx.window, &ctx.theme);
     }
 
     if row_order_changed {

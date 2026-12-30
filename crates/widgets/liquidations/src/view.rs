@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
+    sync::Arc,
 };
 
 use data_core::{decimal::Decimal, time::UnixMillis};
@@ -10,38 +11,48 @@ use market_model::{market::PositionSide, venue::VenueId};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
+    animation::{PropertyKind, SpringConfig, TransitionCurve},
     app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
+        chip::{Chip, ChipHandle},
+        feedback::BadgeTone,
+        floating_notice::{FloatingNotice, FloatingNoticeAnchor, FloatingNoticeHandle},
+        icon::{Icon, IconName},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
         pane::{PaneFooter, PaneToolbar},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        row_fill::{RowFill, RowFillAnchor, RowFillHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
-        toggle::{Switch, SwitchHandle},
-        virtual_list::KeyedSlotPool,
-    },
-    event::{KeyCode, PointerButton},
-    finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
-    interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::{attach_button_motion, wire_click_handler},
         surface::Separator,
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
+        toggle::{Switch, SwitchHandle},
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowExtent, RowSlot, RowSlotHost, StackDirection,
+            VirtualList, VirtualListConfig, VirtualListHandle,
+        },
     },
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
-    style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
+    event::KeyCode,
+    interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
+    math::{
+        LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px, scale_logical_length,
+        snap_hairline_px,
+    },
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
-use widget::services::LanguageState;
+use widget::{
+    market_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
+    services::LanguageState,
+};
 
 use crate::{
     config::{
@@ -54,9 +65,9 @@ use crate::{
     },
     flash::{FlashCandidate, FlashReconcileFlags, LiquidationsFlashTracker, SlotFlashAction},
     format::{
-        find_trailing_zero_start, format_order_base_qty, format_order_price, format_ratio_percent,
-        format_time_ms, format_time_sec, format_usd_notional_compact, grid_a11y_label,
-        venue_brand_icon, venue_display_name,
+        format_order_base_qty, format_order_price, format_ratio_percent, format_time_ms,
+        format_time_sec, format_usd_notional_compact, grid_a11y_label, venue_brand_icon,
+        venue_display_name,
     },
 };
 
@@ -71,11 +82,11 @@ const FILTER_BAR_GAP_PX: f32 = 4.0;
 const BANNER_ALLOWANCE_PX: f32 = 44.0;
 const LARGE_ACCENT_WIDTH_PX: f32 = 2.0;
 const WHALE_ACCENT_WIDTH_PX: f32 = 3.0;
+const NORMAL_VOL_OPACITY_SCALE: f32 = 0.47;
+const LARGE_VOL_OPACITY_SCALE: f32 = 0.73;
 const DOMINANCE_BAR_HEIGHT_INNER_PX: f32 = 6.0;
 const DOMINANCE_GAP_PX: f32 = 1.5;
 const DOMINANCE_SPRING_STIFFNESS: f64 = 300.0;
-const HOVER_ROW_OPACITY: f32 = 0.036;
-const HOVER_EDGE_LINE_OPACITY: f32 = 0.45;
 const FILTER_POPOVER_WIDTH_PX: f32 = 320.0;
 const FILTER_LABEL_WIDTH_PX: f32 = 68.0;
 const FILTER_CONTROL_WIDTH_PX: f32 = 228.0;
@@ -142,20 +153,11 @@ pub struct RowContextMenuParams {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct StreamPoolInit {
-    lane: StreamLane,
-    split_mode: bool,
-    shown: bool,
-    width_tier: UnifiedWidthTier,
-    split_show_time: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
 pub struct SyncLaneParams {
     pub lane: StreamLane,
     pub scroll_offset: usize,
+    pub scroll_y_override: Option<f32>,
     pub missed_live_count: usize,
-    pub cap: usize,
     pub tz_offset: UtcOffset,
     pub scale: ScaleMetrics,
     pub allow_flash: bool,
@@ -175,12 +177,10 @@ pub enum ViewAction {
     ResetAllFilters,
     OpenSymbolPicker,
     SelectStatsWindow(StatsTimeWindow),
-    Scroll(StreamLane, f32),
-    SetScroll(StreamLane, usize),
+    SetScrollPx(StreamLane, f32),
     JumpToLatest(StreamLane),
-    HoverMove(StreamLane, LogicalPoint),
-    HoverLeave(StreamLane),
-    OpenRowContextMenu(StreamLane, LogicalPoint),
+    HoverRow(StreamLane, Option<(usize, u64)>),
+    OpenRowContextMenu(StreamLane, usize, u64, LogicalPoint),
     ContextFilterSymbol(SmolStr),
     ContextFilterVenue(VenueId),
     ContextCopySymbol(SmolStr),
@@ -197,43 +197,56 @@ pub struct HoverTarget {
     pub order_id: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct OverlayQuadPair {
-    row_veil: NodeId,
-    edge_line: NodeId,
-    visible: bool,
-    last_positive: Option<bool>,
+struct LiquidationRowContext<'a> {
+    theme: &'a Theme,
+    engine: &'a LiquidationsEngine,
+    tz_offset: UtcOffset,
+    scale: ScaleMetrics,
+    width_tier: UnifiedWidthTier,
+    split_show_time: bool,
+    badge_short: SmolStr,
+    badge_long: SmolStr,
+    force_styles: bool,
+    bar_inset: f32,
+    range_start: usize,
+    flash_actions: &'a [SlotFlashAction],
 }
 
-#[derive(Clone, Debug)]
-struct JumpPillDom {
-    button: NodeId,
-    icon: NodeId,
-    label: NodeId,
-    visible: bool,
-    last_text: SmolStr,
+fn slot_body_width<const SPLIT: bool>(window: &Window, row_node: NodeId) -> f32 {
+    let lane_w = window
+        .parent(row_node)
+        .and_then(|rows_layer| window.parent(rows_layer))
+        .map_or(0.0, |list_root| {
+            window.node_screen_rect(list_root).size.width.value()
+        });
+    if lane_w.is_finite() && lane_w > 1.0 {
+        if SPLIT { lane_w * 2.0 + 1.0 } else { lane_w }
+    } else {
+        window.viewport().width.value()
+    }
 }
 
-struct RowSlotDom {
-    volume_bar: NodeId,
-    flash_bar: NodeId,
-    tier_accent: NodeId,
+struct LiquidationRowSlot<const SPLIT: bool> {
+    volume_fill: RowFillHandle,
+    tier_accent: RowFillHandle,
+    flash: RowFlashHandle,
     row_node: NodeId,
     venue_icon: NodeId,
-    symbol_node: NodeId,
+    symbol: RetainedTextHandle,
     side_badge_box: NodeId,
-    side_badge_text: NodeId,
-    price_node: NodeId,
-    qty_node: NodeId,
-    notional_node: NodeId,
-    time_node: NodeId,
-    active: bool,
-    bound_id: Option<u64>,
+    side_badge_text: RetainedTextHandle,
+    price: RetainedTextHandle,
+    qty: RetainedTextHandle,
+    notional: RetainedTextHandle,
+    time: RetainedTextHandle,
+    width_tier: UnifiedWidthTier,
+    split_show_time: bool,
     last_listing_id: Option<ListingId>,
     last_venue_icon: Option<IconName>,
     last_symbol_text: SmolStr,
     last_side: Option<PositionSide>,
     last_tier: LiquidationTier,
+    last_notional_color: Option<Color>,
     last_price: Option<Decimal>,
     last_qty: Option<Decimal>,
     last_notional: Option<Decimal>,
@@ -242,60 +255,621 @@ struct RowSlotDom {
     last_ms_time: bool,
     last_bar_positive: Option<bool>,
     last_bar_tier: LiquidationTier,
-    last_flash_positive: Option<bool>,
+    accent_visible: bool,
     flash_active: bool,
-    accent_width: f32,
-    bar_initialized: bool,
-    last_y: f32,
-    last_h: f32,
-    last_bar_x: f32,
-    last_bar_w: f32,
-    last_flash_x: f32,
-    last_flash_w: f32,
-    last_translate_y: f32,
     last_a11y_index: Option<usize>,
 }
 
-struct StreamPool {
+impl<const SPLIT: bool> RowSlot for LiquidationRowSlot<SPLIT> {
+    type Item<'a> = RawOrder;
+    type Context<'a> = LiquidationRowContext<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let theme = Arc::clone(&ctx.theme);
+        let side_col = theme.market_color(true);
+        let bar_inset = row_inset_logical(ctx.window);
+
+        let volume_fill = RowFill::new(side_col.with_opacity(NORMAL_VOL_OPACITY_SCALE))
+            .anchor(RowFillAnchor::Trailing)
+            .inset_y(px(bar_inset))
+            .min_width(2.0)
+            .gradient(true)
+            .gradient_opacities(Some((0.14, 0.30)))
+            .mount(ctx, host.backdrop_slot.fill_host);
+
+        let tier_accent = RowFill::new(side_col)
+            .anchor(RowFillAnchor::Leading)
+            .inset_y(px(bar_inset))
+            .min_width(0.0)
+            .mount(ctx, host.backdrop_slot.fill_host);
+        ctx.window
+            .set_motion_scalar(tier_accent.node(), PropertyKind::Opacity, 0.0);
+
+        let flash = RowFlashHandle::mount_overlay(ctx, host.backdrop_slot.flash_host, side_col);
+
+        ctx.set_a11y(
+            host.row_node,
+            accesskit::Role::Row,
+            SmolStr::new_static(""),
+            None,
+        );
+
+        let (pad_x, gap_x) = if SPLIT { (4.0, 4.0) } else { (8.0, 6.0) };
+        let content_box = ctx.mount_box(
+            host.row_node,
+            LayoutStyle::default()
+                .row()
+                .fill()
+                .padding(LogicalEdges::xy(px(pad_x), px(0.0)))
+                .align_center()
+                .gap(px(gap_x), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(content_box, true);
+        ctx.set_a11y_hidden(content_box, true);
+
+        let body_w = slot_body_width::<SPLIT>(ctx.window, host.row_node);
+        let width_tier = UnifiedWidthTier::from_width(body_w);
+        let split_show_time = body_w >= SPLIT_TIME_BREAKPOINT_PX;
+
+        let (inst_lay, price_lay, qty_lay, notional_lay, time_lay) = if SPLIT {
+            (
+                split_instrument_col_layout(),
+                split_price_col_layout(),
+                LayoutStyle::default().display_none(),
+                split_notional_col_layout(),
+                split_time_col_layout(split_show_time),
+            )
+        } else {
+            (
+                unified_instrument_col_layout(),
+                unified_price_col_layout(width_tier),
+                unified_qty_col_layout(width_tier),
+                unified_notional_col_layout(width_tier),
+                unified_time_col_layout(width_tier),
+            )
+        };
+
+        let icon_px = if SPLIT { 11.0 } else { 12.0 };
+        let badge_lay = if SPLIT {
+            LayoutStyle::default().display_none()
+        } else {
+            side_badge_box_layout()
+        };
+
+        let instrument_cell = ctx.mount_box(
+            content_box,
+            inst_lay
+                .row()
+                .align_center()
+                .gap(px(if SPLIT { 3.0 } else { 4.0 }), px(0.0)),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(instrument_cell, true);
+        ctx.set_a11y_hidden(instrument_cell, true);
+
+        let venue_icon = Icon::new(IconName::BrandBinance)
+            .size(px(icon_px))
+            .color(theme.palette.text_secondary)
+            .mount(ctx, instrument_cell);
+        ctx.window.set_pointer_transparent(venue_icon, true);
+        ctx.set_a11y_hidden(venue_icon, true);
+
+        let symbol = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
+            theme.palette.text_primary,
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .a11y_hidden(true)
+        .layout(
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .min_width(px(0.0))
+                .overflow_hidden(),
+        )
+        .mount(ctx, instrument_cell, " ");
+
+        let side_badge_box =
+            ctx.mount_box(instrument_cell, badge_lay, side_badge_visual(&theme, true));
+        ctx.window.set_pointer_transparent(side_badge_box, true);
+        ctx.set_a11y_hidden(side_badge_box, true);
+
+        let side_badge_text =
+            RetainedText::new(RetainedTextMode::FixedBox, TextRole::Meta, side_col)
+                .align(TextAlign::Center)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Clip)
+                .pointer_transparent(true)
+                .a11y_hidden(true)
+                .layout(
+                    LayoutStyle::default()
+                        .width_percent(1.0)
+                        .min_width(px(0.0))
+                        .overflow_hidden(),
+                )
+                .mount(ctx, side_badge_box, " ");
+
+        let price = RetainedText::new(RetainedTextMode::FixedBox, TextRole::Numeric, side_col)
+            .align(TextAlign::End)
+            .tabular(true)
+            .wrap(TextWrap::NoWrap)
+            .overflow(TextOverflow::Clip)
+            .pointer_transparent(true)
+            .a11y_hidden(true)
+            .layout(price_lay)
+            .mount(ctx, content_box, " ");
+
+        let qty = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            theme.palette.text_secondary,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .pointer_transparent(true)
+        .a11y_hidden(true)
+        .layout(qty_lay)
+        .mount(ctx, content_box, " ");
+
+        let notional = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            theme.palette.text_primary,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .pointer_transparent(true)
+        .a11y_hidden(true)
+        .layout(notional_lay)
+        .mount(ctx, content_box, " ");
+
+        let time = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            theme.palette.text_muted,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .pointer_transparent(true)
+        .a11y_hidden(true)
+        .layout(time_lay)
+        .mount(ctx, content_box, " ");
+
+        Self {
+            volume_fill,
+            tier_accent,
+            flash,
+            row_node: host.row_node,
+            venue_icon,
+            symbol,
+            side_badge_box,
+            side_badge_text,
+            price,
+            qty,
+            notional,
+            time,
+            width_tier,
+            split_show_time,
+            last_listing_id: None,
+            last_venue_icon: None,
+            last_symbol_text: SmolStr::new_static(""),
+            last_side: None,
+            last_tier: LiquidationTier::Normal,
+            last_notional_color: None,
+            last_price: None,
+            last_qty: None,
+            last_notional: None,
+            last_ts: None,
+            last_tz_secs: i32::MIN,
+            last_ms_time: false,
+            last_bar_positive: None,
+            last_bar_tier: LiquidationTier::Normal,
+            accent_visible: false,
+            flash_active: false,
+            last_a11y_index: None,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        row: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if SPLIT {
+            if self.split_show_time != user.split_show_time {
+                let _ = ctx.window.set_layout_style(
+                    self.time.node(),
+                    split_time_col_layout(user.split_show_time),
+                );
+                self.split_show_time = user.split_show_time;
+                self.last_ts = None;
+            }
+        } else if self.width_tier != user.width_tier {
+            let t = user.width_tier;
+            let _ = ctx
+                .window
+                .set_layout_style(self.price.node(), unified_price_col_layout(t));
+            let _ = ctx
+                .window
+                .set_layout_style(self.qty.node(), unified_qty_col_layout(t));
+            let _ = ctx
+                .window
+                .set_layout_style(self.notional.node(), unified_notional_col_layout(t));
+            let _ = ctx
+                .window
+                .set_layout_style(self.time.node(), unified_time_col_layout(t));
+            self.width_tier = t;
+            self.last_qty = None;
+            self.last_ts = None;
+        }
+
+        let is_pos = row.is_positive_impact();
+        let side_col = user.theme.market_color(is_pos);
+        let tier = user.scale.tier_for(row.notional_f64);
+        let volume_ratio = user.scale.volume_ratio(row.notional_f64);
+        let listing = user.engine.listing(row.listing_id);
+        let icon_px = if SPLIT { 11.0 } else { 12.0 };
+        let show_qty = !SPLIT && self.width_tier.shows_qty();
+        let show_time = !SPLIT || self.split_show_time;
+        let ms_time = !SPLIT && self.width_tier.uses_ms_time();
+        let tz_secs = user.tz_offset.whole_seconds();
+
+        let venue_icon = listing
+            .map(|l| l.venue_icon)
+            .unwrap_or_else(|| venue_brand_icon(row.venue));
+        if user.force_styles || self.last_venue_icon != Some(venue_icon) {
+            self.last_venue_icon = Some(venue_icon);
+            Icon::new(venue_icon)
+                .size(px(icon_px))
+                .color(user.theme.palette.text_secondary)
+                .update_node(
+                    ctx.window,
+                    self.venue_icon,
+                    user.theme.palette.text_secondary,
+                );
+        }
+
+        let sym_str = match listing {
+            Some(l) => l.unified_symbol.as_str(),
+            None => "--",
+        };
+        if user.force_styles || self.last_symbol_text.as_str() != sym_str {
+            self.last_symbol_text = SmolStr::new(sym_str);
+            let _ = self.symbol.set_text(ctx.window, sym_str);
+        }
+
+        let side_dirty = user.force_styles || self.last_side != Some(row.position_side);
+        if !SPLIT && side_dirty {
+            let _ = ctx
+                .window
+                .set_visual_style(self.side_badge_box, side_badge_visual(user.theme, is_pos));
+            let badge_txt = if is_pos {
+                user.badge_short.as_str()
+            } else {
+                user.badge_long.as_str()
+            };
+            let _ = self.side_badge_text.set_color(ctx.window, side_col);
+            let _ = self.side_badge_text.set_text(ctx.window, badge_txt);
+        }
+
+        let price_decimals = listing.map(|l| l.price_decimals);
+        let qty_decimals = listing.map(|l| l.qty_decimals);
+        let price_dirty = user.force_styles
+            || self.last_price != Some(row.price)
+            || self.last_listing_id != Some(row.listing_id);
+        let qty_dirty = show_qty
+            && (user.force_styles
+                || self.last_qty != Some(row.base_quantity)
+                || self.last_listing_id != Some(row.listing_id));
+        let notional_col = match tier {
+            LiquidationTier::Normal => user.theme.palette.text_primary,
+            LiquidationTier::Large | LiquidationTier::Whale => side_col,
+        };
+        let notional_col_dirty =
+            user.force_styles || self.last_notional_color != Some(notional_col);
+        let notional_dirty = user.force_styles || self.last_notional != Some(row.notional);
+        let time_dirty = show_time
+            && (user.force_styles
+                || self.last_ts != Some(row.timestamp)
+                || self.last_tz_secs != tz_secs
+                || self.last_ms_time != ms_time);
+
+        if side_dirty {
+            let _ = self.price.set_color(ctx.window, side_col);
+        }
+        if price_dirty {
+            let text = format_order_price(row.price, price_decimals);
+            let _ = self.price.set_text(ctx.window, text.as_str());
+            self.last_price = Some(row.price);
+        }
+
+        if qty_dirty {
+            let text = format_order_base_qty(row.base_quantity, qty_decimals);
+            let _ = self.qty.set_dimmed_decimal(
+                ctx.window,
+                text.as_str(),
+                user.theme.palette.text_secondary,
+                user.theme.palette.text_dim,
+            );
+            self.last_qty = Some(row.base_quantity);
+        }
+
+        if notional_col_dirty {
+            let _ = self.notional.set_color(ctx.window, notional_col);
+            self.last_notional_color = Some(notional_col);
+        }
+        if notional_dirty {
+            let text = format_usd_notional_compact(row.notional_f64);
+            let _ = self.notional.set_text(ctx.window, text.as_str());
+            self.last_notional = Some(row.notional);
+        }
+
+        if time_dirty {
+            let text = if ms_time {
+                format_time_ms(row.timestamp, user.tz_offset)
+            } else {
+                format_time_sec(row.timestamp, user.tz_offset)
+            };
+            let _ = self.time.set_text(ctx.window, text.as_str());
+            self.last_ts = Some(row.timestamp);
+            self.last_tz_secs = tz_secs;
+            self.last_ms_time = ms_time;
+        }
+
+        if !meta.slot_reused || self.last_a11y_index != Some(meta.row_index) {
+            ctx.window
+                .set_a11y_label(self.row_node, format_smolstr!("row {}", meta.row_index));
+            self.last_a11y_index = Some(meta.row_index);
+        }
+
+        self.last_listing_id = Some(row.listing_id);
+        self.last_side = Some(row.position_side);
+        self.last_tier = tier;
+
+        let rw = meta.row_rect[2];
+        let rh = meta.row_rect[3];
+        if rw.is_finite() && rw > 1.0 && rh.is_finite() && rh > 1.0 {
+            if user.force_styles
+                || self.last_bar_positive != Some(is_pos)
+                || self.last_bar_tier != tier
+            {
+                let vol_scale = match tier {
+                    LiquidationTier::Normal => NORMAL_VOL_OPACITY_SCALE,
+                    LiquidationTier::Large => LARGE_VOL_OPACITY_SCALE,
+                    LiquidationTier::Whale => 1.0,
+                };
+                self.volume_fill
+                    .set_color(ctx.window, side_col.with_opacity(vol_scale));
+                self.last_bar_positive = Some(is_pos);
+                self.last_bar_tier = tier;
+            }
+
+            self.volume_fill.set_inset_y(user.bar_inset);
+            let clamped_ratio = if volume_ratio.is_finite() && volume_ratio > 0.002 {
+                clamp_f32(volume_ratio, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            if clamped_ratio > 0.002 {
+                self.volume_fill
+                    .sync_geometry(ctx.window, meta.row_rect, clamped_ratio, false);
+            } else {
+                self.volume_fill.hide(ctx.window);
+            }
+
+            let want_accent_w = match tier {
+                LiquidationTier::Normal => 0.0,
+                LiquidationTier::Large => LARGE_ACCENT_WIDTH_PX,
+                LiquidationTier::Whale => WHALE_ACCENT_WIDTH_PX,
+            };
+            if want_accent_w > 0.0 {
+                self.tier_accent.set_color(ctx.window, side_col);
+                self.tier_accent.set_inset_y(user.bar_inset);
+                let accent_ratio = clamp_f32(want_accent_w / rw, 0.0011, 1.0);
+                self.tier_accent
+                    .sync_geometry(ctx.window, meta.row_rect, accent_ratio, false);
+                if !self.accent_visible {
+                    ctx.window.set_motion_scalar(
+                        self.tier_accent.node(),
+                        PropertyKind::Opacity,
+                        1.0,
+                    );
+                    self.accent_visible = true;
+                }
+            } else {
+                self.tier_accent.hide(ctx.window);
+                if self.accent_visible {
+                    ctx.window.set_motion_scalar(
+                        self.tier_accent.node(),
+                        PropertyKind::Opacity,
+                        0.0,
+                    );
+                    self.accent_visible = false;
+                }
+            }
+
+            let flash_idx = meta.row_index.saturating_sub(user.range_start);
+            let flash_action = user
+                .flash_actions
+                .get(flash_idx)
+                .copied()
+                .unwrap_or(SlotFlashAction::EnsureOff);
+            match flash_action {
+                SlotFlashAction::TriggerFresh {
+                    is_positive_impact,
+                    peak_opacity,
+                    duration_s,
+                } => {
+                    let col = user.theme.market_color(is_positive_impact);
+                    self.flash.trigger(
+                        ctx.window,
+                        Some(col),
+                        RowFlashSpec {
+                            peak_opacity,
+                            rest_opacity: 0.0,
+                            duration_s,
+                        },
+                    );
+                    self.flash_active = true;
+                }
+                SlotFlashAction::KeepRunning => {
+                    self.flash_active = true;
+                }
+                SlotFlashAction::TransferRemaining {
+                    is_positive_impact,
+                    from_opacity,
+                    remaining_s,
+                } => {
+                    if from_opacity > 0.004 && remaining_s > 0.01 {
+                        let col = user.theme.market_color(is_positive_impact);
+                        self.flash.trigger(
+                            ctx.window,
+                            Some(col),
+                            RowFlashSpec {
+                                peak_opacity: from_opacity,
+                                rest_opacity: 0.0,
+                                duration_s: remaining_s,
+                            },
+                        );
+                        self.flash_active = true;
+                    } else if self.flash_active {
+                        self.flash.reset(ctx.window, 0.0);
+                        self.flash_active = false;
+                    }
+                }
+                SlotFlashAction::EnsureOff => {
+                    if self.flash_active {
+                        self.flash.reset(ctx.window, 0.0);
+                        self.flash_active = false;
+                    }
+                }
+            }
+        } else {
+            self.volume_fill.hide(ctx.window);
+            self.tier_accent.hide(ctx.window);
+            if self.accent_visible {
+                ctx.window
+                    .set_motion_scalar(self.tier_accent.node(), PropertyKind::Opacity, 0.0);
+                self.accent_visible = false;
+            }
+            if self.flash_active {
+                self.flash.reset(ctx.window, 0.0);
+                self.flash_active = false;
+            }
+        }
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        self.volume_fill.hide(window);
+        self.tier_accent.hide(window);
+        if self.accent_visible {
+            window.set_motion_scalar(self.tier_accent.node(), PropertyKind::Opacity, 0.0);
+            self.accent_visible = false;
+        }
+        if self.flash_active {
+            self.flash.reset(window, 0.0);
+            self.flash_active = false;
+        }
+        self.last_listing_id = None;
+        self.last_side = None;
+        self.last_price = None;
+        self.last_qty = None;
+        self.last_notional = None;
+        self.last_ts = None;
+        self.last_bar_positive = None;
+        self.last_notional_color = None;
+        self.last_a11y_index = None;
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let body_w = slot_body_width::<SPLIT>(window, self.row_node);
+        if SPLIT {
+            let next_show = body_w >= SPLIT_TIME_BREAKPOINT_PX;
+            if self.split_show_time != next_show {
+                let _ = window.set_layout_style(self.time.node(), split_time_col_layout(next_show));
+                self.split_show_time = next_show;
+                self.last_ts = None;
+            }
+        } else {
+            let next_tier = UnifiedWidthTier::from_width(body_w);
+            if self.width_tier != next_tier {
+                let _ =
+                    window.set_layout_style(self.price.node(), unified_price_col_layout(next_tier));
+                let _ = window.set_layout_style(self.qty.node(), unified_qty_col_layout(next_tier));
+                let _ = window
+                    .set_layout_style(self.notional.node(), unified_notional_col_layout(next_tier));
+                let _ =
+                    window.set_layout_style(self.time.node(), unified_time_col_layout(next_tier));
+                self.width_tier = next_tier;
+                self.last_qty = None;
+                self.last_ts = None;
+            }
+        }
+
+        let is_pos = !matches!(self.last_side, Some(PositionSide::Long));
+        let side_col = theme.market_color(is_pos);
+        self.symbol
+            .sync_theme(window, theme, theme.palette.text_primary);
+        if !SPLIT {
+            self.side_badge_text.sync_theme(window, theme, side_col);
+        }
+        self.price.sync_theme(window, theme, side_col);
+        if !SPLIT && self.width_tier.shows_qty() {
+            self.qty
+                .sync_theme(window, theme, theme.palette.text_secondary);
+        }
+        self.notional
+            .sync_theme(window, theme, theme.palette.text_primary);
+        if !SPLIT || self.split_show_time {
+            self.time
+                .sync_theme(window, theme, theme.palette.text_muted);
+        }
+        self.last_bar_positive = None;
+        self.last_notional_color = None;
+        self.last_side = None;
+        self.last_venue_icon = None;
+    }
+}
+
+struct LiquidationLane<const SPLIT: bool> {
     lane: StreamLane,
-    split_mode: bool,
     slot: NodeId,
-    bars_layer: NodeId,
-    hover: OverlayQuadPair,
-    hover_slot: Option<usize>,
-    rows_layer: NodeId,
-    jump_pill: JumpPillDom,
-    scrollbar: OverlayScrollbarHandle,
-    row_h_cell: Rc<Cell<f32>>,
-    rows: Vec<RowSlotDom>,
-    keyed: KeyedSlotPool<u64>,
-    visible_count: usize,
+    list: VirtualListHandle<u64, LiquidationRowSlot<SPLIT>>,
+    jump_pill: FloatingNoticeHandle,
     last_rect: LogicalRect,
     last_logical_row_h: f32,
     last_eff_row_h: f32,
-    width_tier: UnifiedWidthTier,
-    split_show_time: bool,
     shown: bool,
+    keys_scratch: Vec<u64>,
     prev_ids_scratch: Vec<Option<u64>>,
     visible_scratch: Vec<RawOrder>,
     flash_scratch: Vec<SlotFlashAction>,
 }
 
 struct SymbolChipSlot {
-    root: NodeId,
-    label: NodeId,
-    remove_btn: NodeId,
-    remove_icon: NodeId,
+    chip: ChipHandle,
     symbol: Rc<RefCell<Option<SmolStr>>>,
-    visible: bool,
     last_sym: SmolStr,
     last_offline: bool,
 }
 
 struct SymbolOverflowBadge {
-    root: NodeId,
-    label: NodeId,
-    visible: bool,
+    chip: ChipHandle,
     last_count: usize,
 }
 
@@ -360,11 +934,11 @@ pub struct LiquidationsView {
     split_long_header_notional: NodeId,
     split_long_header_time: NodeId,
     header_divider: NodeId,
-    primary: StreamPool,
+    primary: LiquidationLane<false>,
     split_container: NodeId,
-    split_short: StreamPool,
+    split_short: LiquidationLane<true>,
     split_divider: NodeId,
-    split_long: StreamPool,
+    split_long: LiquidationLane<true>,
     empty_notice_wrap: NodeId,
     empty_notice_text: NodeId,
     empty_notice_visible: bool,
@@ -649,16 +1223,11 @@ impl LiquidationsView {
             VisualStyle::default(),
         );
 
-        let primary = mount_stream_pool(
+        let primary = mount_liquidation_lane::<false>(
             ui,
             body_stage,
-            StreamPoolInit {
-                lane: StreamLane::Primary,
-                split_mode: false,
-                shown: !config.display_mode.is_split(),
-                width_tier,
-                split_show_time,
-            },
+            StreamLane::Primary,
+            !config.display_mode.is_split(),
             lang,
             Rc::clone(&actions),
         );
@@ -668,16 +1237,11 @@ impl LiquidationsView {
             split_container_layout(config.display_mode.is_split()),
             VisualStyle::default(),
         );
-        let split_short = mount_stream_pool(
+        let split_short = mount_liquidation_lane::<true>(
             ui,
             split_container,
-            StreamPoolInit {
-                lane: StreamLane::SplitShort,
-                split_mode: true,
-                shown: config.display_mode.is_split(),
-                width_tier,
-                split_show_time,
-            },
+            StreamLane::SplitShort,
+            config.display_mode.is_split(),
             lang,
             Rc::clone(&actions),
         );
@@ -689,16 +1253,11 @@ impl LiquidationsView {
                 .flex_shrink(0.0),
             VisualStyle::default().with_background(divider_color),
         );
-        let split_long = mount_stream_pool(
+        let split_long = mount_liquidation_lane::<true>(
             ui,
             split_container,
-            StreamPoolInit {
-                lane: StreamLane::SplitLong,
-                split_mode: true,
-                shown: config.display_mode.is_split(),
-                width_tier,
-                split_show_time,
-            },
+            StreamLane::SplitLong,
+            config.display_mode.is_split(),
             lang,
             Rc::clone(&actions),
         );
@@ -954,9 +1513,10 @@ impl LiquidationsView {
     pub fn filter_popover_chip_nodes(&self) -> Option<[NodeId; 2]> {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
-                ActivePopoverKind::FilterPanel(panel) => {
-                    Some([panel.chip_slots[0].root, panel.chip_slots[1].root])
-                }
+                ActivePopoverKind::FilterPanel(panel) => Some([
+                    panel.chip_slots[0].chip.root(),
+                    panel.chip_slots[1].chip.root(),
+                ]),
                 ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
@@ -967,8 +1527,14 @@ impl LiquidationsView {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
                 ActivePopoverKind::FilterPanel(panel) => Some([
-                    panel.chip_slots[0].remove_btn,
-                    panel.chip_slots[1].remove_btn,
+                    panel.chip_slots[0]
+                        .chip
+                        .remove_button()
+                        .expect("removable chip"),
+                    panel.chip_slots[1]
+                        .chip
+                        .remove_button()
+                        .expect("removable chip"),
                 ]),
                 ActivePopoverKind::AudioPanel(_) => None,
             },
@@ -979,7 +1545,7 @@ impl LiquidationsView {
     pub fn filter_popover_overflow_node(&self) -> Option<NodeId> {
         match &self.active_popup {
             Some(ActivePopupDom::Popover { kind, .. }) => match kind.as_ref() {
-                ActivePopoverKind::FilterPanel(panel) => Some(panel.overflow_badge.root),
+                ActivePopoverKind::FilterPanel(panel) => Some(panel.overflow_badge.chip.root()),
                 ActivePopoverKind::AudioPanel(_) => None,
             },
             _ => None,
@@ -1087,40 +1653,123 @@ impl LiquidationsView {
     }
 
     pub fn lane_hover_overlay_nodes(&self, lane: StreamLane) -> (NodeId, NodeId) {
-        let pair = self.pool(lane).hover;
-        (pair.row_veil, pair.edge_line)
+        let (_, row_veil, edge_line) = match lane {
+            StreamLane::Primary => self.primary.list.hover_overlay_nodes(),
+            StreamLane::SplitShort => self.split_short.list.hover_overlay_nodes(),
+            StreamLane::SplitLong => self.split_long.list.hover_overlay_nodes(),
+        };
+        (row_veil, edge_line)
     }
 
     pub fn lane_hover_slot(&self, lane: StreamLane) -> Option<usize> {
-        self.pool(lane).hover_slot
+        let (hovered, range) = match lane {
+            StreamLane::Primary => (
+                self.primary.list.hovered_index(),
+                self.primary.list.visible_range(),
+            ),
+            StreamLane::SplitShort => (
+                self.split_short.list.hovered_index(),
+                self.split_short.list.visible_range(),
+            ),
+            StreamLane::SplitLong => (
+                self.split_long.list.hovered_index(),
+                self.split_long.list.visible_range(),
+            ),
+        };
+        let idx = hovered?;
+        range.contains(&idx).then(|| idx - range.start)
     }
 
     pub fn lane_slot(&self, lane: StreamLane) -> NodeId {
-        self.pool(lane).slot
+        match lane {
+            StreamLane::Primary => self.primary.slot,
+            StreamLane::SplitShort => self.split_short.slot,
+            StreamLane::SplitLong => self.split_long.slot,
+        }
+    }
+
+    pub fn lane_viewport_node(&self, lane: StreamLane) -> NodeId {
+        match lane {
+            StreamLane::Primary => self.primary.list.root(),
+            StreamLane::SplitShort => self.split_short.list.root(),
+            StreamLane::SplitLong => self.split_long.list.root(),
+        }
+    }
+
+    pub fn is_lane_scrollbar_visible(&self, lane: StreamLane) -> bool {
+        match lane {
+            StreamLane::Primary => self.primary.list.is_scrollbar_visible(),
+            StreamLane::SplitShort => self.split_short.list.is_scrollbar_visible(),
+            StreamLane::SplitLong => self.split_long.list.is_scrollbar_visible(),
+        }
     }
 
     pub fn lane_jump_pill(&self, lane: StreamLane) -> NodeId {
-        self.pool(lane).jump_pill.button
-    }
-
-    pub fn lane_scrollbar(&self, lane: StreamLane) -> &OverlayScrollbarHandle {
-        &self.pool(lane).scrollbar
-    }
-
-    fn bound_row(&self, lane: StreamLane, slot: usize) -> Option<&RowSlotDom> {
-        let pool = self.pool(lane);
-        if let Some(binding) = pool.keyed.bindings().get(slot) {
-            return pool.rows.get(binding.slot);
+        match lane {
+            StreamLane::Primary => self.primary.jump_pill.root(),
+            StreamLane::SplitShort => self.split_short.jump_pill.root(),
+            StreamLane::SplitLong => self.split_long.jump_pill.root(),
         }
-        pool.rows.get(slot)
+    }
+
+    pub fn lane_scroll_y(&self, lane: StreamLane) -> f32 {
+        match lane {
+            StreamLane::Primary => self.primary.list.scroll_y(),
+            StreamLane::SplitShort => self.split_short.list.scroll_y(),
+            StreamLane::SplitLong => self.split_long.list.scroll_y(),
+        }
+    }
+
+    pub fn lane_eff_row_height(&self, lane: StreamLane) -> f32 {
+        match lane {
+            StreamLane::Primary => self.primary.list.effective_row_height(),
+            StreamLane::SplitShort => self.split_short.list.effective_row_height(),
+            StreamLane::SplitLong => self.split_long.list.effective_row_height(),
+        }
+    }
+
+    pub fn lane_visible_range(&self, lane: StreamLane) -> std::ops::Range<usize> {
+        match lane {
+            StreamLane::Primary => self.primary.list.visible_range(),
+            StreamLane::SplitShort => self.split_short.list.visible_range(),
+            StreamLane::SplitLong => self.split_long.list.visible_range(),
+        }
     }
 
     pub fn lane_row_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.row_node)
+        match lane {
+            StreamLane::Primary => self.primary.list.row_node_for_visible(slot),
+            StreamLane::SplitShort => self.split_short.list.row_node_for_visible(slot),
+            StreamLane::SplitLong => self.split_long.list.row_node_for_visible(slot),
+        }
+    }
+
+    pub fn lane_row_node_for_key(&self, lane: StreamLane, order_id: u64) -> Option<NodeId> {
+        match lane {
+            StreamLane::Primary => self.primary.list.row_node_for_key(&order_id),
+            StreamLane::SplitShort => self.split_short.list.row_node_for_key(&order_id),
+            StreamLane::SplitLong => self.split_long.list.row_node_for_key(&order_id),
+        }
     }
 
     pub fn lane_row_venue_icon(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.bound_row(lane, slot).map(|r| r.venue_icon)
+        match lane {
+            StreamLane::Primary => self
+                .primary
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.venue_icon),
+            StreamLane::SplitShort => self
+                .split_short
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.venue_icon),
+            StreamLane::SplitLong => self
+                .split_long
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.venue_icon),
+        }
     }
 
     pub fn lane_row_cells(
@@ -1128,27 +1777,101 @@ impl LiquidationsView {
         lane: StreamLane,
         slot: usize,
     ) -> Option<(NodeId, NodeId, NodeId, NodeId, NodeId)> {
-        self.bound_row(lane, slot).map(|r| {
-            (
-                r.symbol_node,
-                r.price_node,
-                r.qty_node,
-                r.notional_node,
-                r.time_node,
-            )
-        })
+        match lane {
+            StreamLane::Primary => self.primary.list.slot_for_visible(slot).map(|r| {
+                (
+                    r.symbol.node(),
+                    r.price.node(),
+                    r.qty.node(),
+                    r.notional.node(),
+                    r.time.node(),
+                )
+            }),
+            StreamLane::SplitShort => self.split_short.list.slot_for_visible(slot).map(|r| {
+                (
+                    r.symbol.node(),
+                    r.price.node(),
+                    r.qty.node(),
+                    r.notional.node(),
+                    r.time.node(),
+                )
+            }),
+            StreamLane::SplitLong => self.split_long.list.slot_for_visible(slot).map(|r| {
+                (
+                    r.symbol.node(),
+                    r.price.node(),
+                    r.qty.node(),
+                    r.notional.node(),
+                    r.time.node(),
+                )
+            }),
+        }
     }
 
     pub fn lane_flash_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.bound_row(lane, slot).map(|r| r.flash_bar)
+        match lane {
+            StreamLane::Primary => self
+                .primary
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.flash.node()),
+            StreamLane::SplitShort => self
+                .split_short
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.flash.node()),
+            StreamLane::SplitLong => self
+                .split_long
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.flash.node()),
+        }
     }
 
     pub fn lane_volume_bar_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.bound_row(lane, slot).map(|r| r.volume_bar)
+        match lane {
+            StreamLane::Primary => self
+                .primary
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.volume_fill.node()),
+            StreamLane::SplitShort => self
+                .split_short
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.volume_fill.node()),
+            StreamLane::SplitLong => self
+                .split_long
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.volume_fill.node()),
+        }
     }
 
     pub fn lane_tier_accent_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.bound_row(lane, slot).map(|r| r.tier_accent)
+        match lane {
+            StreamLane::Primary => self
+                .primary
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.tier_accent.node()),
+            StreamLane::SplitShort => self
+                .split_short
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.tier_accent.node()),
+            StreamLane::SplitLong => self
+                .split_long
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.tier_accent.node()),
+        }
+    }
+
+    pub fn clear_hover(&mut self, window: &mut Window) {
+        self.primary.list.set_hover_index(window, None, 0.0);
+        self.split_short.list.set_hover_index(window, None, 0.0);
+        self.split_long.list.set_hover_index(window, None, 0.0);
     }
 
     pub fn active_popup_root(&self) -> Option<NodeId> {
@@ -1156,22 +1879,6 @@ impl LiquidationsView {
             ActivePopupDom::Popover { handle, .. } => handle.panel(),
             ActivePopupDom::Menu { handle } => handle.panel(),
         })
-    }
-
-    fn pool(&self, lane: StreamLane) -> &StreamPool {
-        match lane {
-            StreamLane::Primary => &self.primary,
-            StreamLane::SplitShort => &self.split_short,
-            StreamLane::SplitLong => &self.split_long,
-        }
-    }
-
-    fn pool_mut(&mut self, lane: StreamLane) -> &mut StreamPool {
-        match lane {
-            StreamLane::Primary => &mut self.primary,
-            StreamLane::SplitShort => &mut self.split_short,
-            StreamLane::SplitLong => &mut self.split_long,
-        }
     }
 
     pub fn set_display_mode(
@@ -1200,10 +1907,13 @@ impl LiquidationsView {
             self.split_short.shown = now_split;
             self.split_long.shown = now_split;
             if now_split {
-                clear_stream_pool(window, theme, &mut self.primary);
+                self.primary.jump_pill.hide(window);
+                self.primary.list.clear_content(window);
             } else {
-                clear_stream_pool(window, theme, &mut self.split_short);
-                clear_stream_pool(window, theme, &mut self.split_long);
+                self.split_short.jump_pill.hide(window);
+                self.split_long.jump_pill.hide(window);
+                self.split_short.list.clear_content(window);
+                self.split_long.list.clear_content(window);
             }
         }
         if self.mode_seg.set_selected(window, next_idx, theme) {
@@ -1242,9 +1952,9 @@ impl LiquidationsView {
         );
     }
 
-    pub fn sync_responsive_layout(&mut self, window: &mut Window, _theme: &Theme) -> bool {
+    pub fn sync_responsive_layout(&mut self, window: &mut Window, theme: &Arc<Theme>) -> bool {
         let w = window.node_screen_rect(self.body_root).size.width.value();
-        let eff_w = if w > 1.0 {
+        let eff_w = if w.is_finite() && w > 1.0 {
             w
         } else {
             window.viewport().width.value()
@@ -1256,7 +1966,6 @@ impl LiquidationsView {
         let mut changed = false;
         if next_tier != self.width_tier {
             self.width_tier = next_tier;
-            self.primary.width_tier = next_tier;
             let _ = window.set_layout_style(
                 self.single_header_price,
                 unified_price_col_layout(next_tier),
@@ -1270,30 +1979,17 @@ impl LiquidationsView {
             );
             let _ = window
                 .set_layout_style(self.single_header_time, unified_time_col_layout(next_tier));
-            for slot in &self.primary.rows {
-                let _ =
-                    window.set_layout_style(slot.price_node, unified_price_col_layout(next_tier));
-                let _ = window.set_layout_style(slot.qty_node, unified_qty_col_layout(next_tier));
-                let _ = window
-                    .set_layout_style(slot.notional_node, unified_notional_col_layout(next_tier));
-                let _ = window.set_layout_style(slot.time_node, unified_time_col_layout(next_tier));
-            }
+            self.primary.list.sync_theme(window, theme);
             changed = true;
         }
 
         if next_split_time != self.split_show_time {
             self.split_show_time = next_split_time;
-            self.split_short.split_show_time = next_split_time;
-            self.split_long.split_show_time = next_split_time;
             let lay = split_time_col_layout(next_split_time);
             let _ = window.set_layout_style(self.split_short_header_time, lay.clone());
-            let _ = window.set_layout_style(self.split_long_header_time, lay.clone());
-            for slot in &self.split_short.rows {
-                let _ = window.set_layout_style(slot.time_node, lay.clone());
-            }
-            for slot in &self.split_long.rows {
-                let _ = window.set_layout_style(slot.time_node, lay.clone());
-            }
+            let _ = window.set_layout_style(self.split_long_header_time, lay);
+            self.split_short.list.sync_theme(window, theme);
+            self.split_long.list.sync_theme(window, theme);
             changed = true;
         }
 
@@ -1373,11 +2069,11 @@ impl LiquidationsView {
         let row_phys_h = scale_logical_length(logical_h, dpr).max(1.0);
         let eff_row_h = row_phys_h / dpr;
         let slot_h = window
-            .node_screen_rect(self.pool(lane).slot)
+            .node_screen_rect(self.lane_viewport_node(lane))
             .size
             .height
             .value();
-        if slot_h > 1.0 {
+        if slot_h.is_finite() && slot_h > 1.0 {
             let phys_h = (slot_h * dpr).round();
             return ((phys_h / row_phys_h).floor() as usize).max(1);
         }
@@ -1393,13 +2089,12 @@ impl LiquidationsView {
     pub fn geometry_changed(&self, window: &Window, theme: &Theme) -> bool {
         let logical_h = logical_row_height(theme);
         let eff_row_h = effective_row_height(window, theme);
-        let inset = row_inset_logical(window);
         let dom_rect = window.node_screen_rect(self.dominance_track);
         let active_changed = if self.active_mode.is_split() {
-            pool_geometry_changed(window, &self.split_short, logical_h, eff_row_h, inset)
-                || pool_geometry_changed(window, &self.split_long, logical_h, eff_row_h, inset)
+            lane_geometry_changed(window, &self.split_short, logical_h, eff_row_h)
+                || lane_geometry_changed(window, &self.split_long, logical_h, eff_row_h)
         } else {
-            pool_geometry_changed(window, &self.primary, logical_h, eff_row_h, inset)
+            lane_geometry_changed(window, &self.primary, logical_h, eff_row_h)
         };
         active_changed || !rects_close(dom_rect, self.last_dominance_rect)
     }
@@ -1418,7 +2113,7 @@ impl LiquidationsView {
             StreamLane::SplitShort => engine.short_rows(),
             StreamLane::SplitLong => engine.long_rows(),
         };
-        let theme = ui.theme.clone();
+        let theme = Arc::clone(&ui.theme);
         let now_s = ui.window.clock_s();
         let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
         let impact_filter = match params.lane {
@@ -1429,26 +2124,33 @@ impl LiquidationsView {
             StreamLane::SplitShort => Some(true),
             StreamLane::SplitLong => Some(false),
         };
-        let width_tier = self.width_tier;
-        let split_show_time = self.split_show_time;
-        let pool = self.pool_mut(params.lane);
-        pool.width_tier = width_tier;
-        pool.split_show_time = split_show_time;
         let flash_flags = FlashReconcileFlags {
             now_s,
             allow_trigger: params.allow_flash && params.scroll_offset == 0,
             reduce_motion,
             impact_filter,
         };
-        let ctx = PoolSyncContext {
+        let args = LaneSyncArgs {
             theme: &theme,
             lang,
             engine,
             params,
             flash_flags,
             candidates,
+            width_tier: self.width_tier,
+            split_show_time: self.split_show_time,
         };
-        sync_stream_pool(ui, pool, rows, flash, ctx);
+        match params.lane {
+            StreamLane::Primary => {
+                sync_liquidation_lane(ui, &mut self.primary, rows, flash, args);
+            }
+            StreamLane::SplitShort => {
+                sync_liquidation_lane(ui, &mut self.split_short, rows, flash, args);
+            }
+            StreamLane::SplitLong => {
+                sync_liquidation_lane(ui, &mut self.split_long, rows, flash, args);
+            }
+        }
     }
 
     pub fn sync_summary_bar(
@@ -1510,14 +2212,14 @@ impl LiquidationsView {
         self.last_dominance_rect = track_rect;
         let tw = track_rect.size.width.value();
         let th = track_rect.size.height.value();
-        if tw <= 1.0 || th <= 1.0 {
+        if !(tw.is_finite() && tw > 1.0 && th.is_finite() && th > 1.0) {
             window.set_motion_scalar(self.dominance_short_bar, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.dominance_long_bar, PropertyKind::Opacity, 0.0);
             self.dominance_initialized = false;
             return;
         }
 
-        let r = summary.short_ratio.clamp(0.0, 1.0);
+        let r = clamp_f32(summary.short_ratio, 0.0, 1.0);
         let gap = if r > 0.002 && r < 0.998 && tw > 4.0 {
             DOMINANCE_GAP_PX
         } else {
@@ -1583,9 +2285,12 @@ impl LiquidationsView {
     }
 
     pub fn clear_content(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
-        clear_stream_pool(window, theme, &mut self.primary);
-        clear_stream_pool(window, theme, &mut self.split_short);
-        clear_stream_pool(window, theme, &mut self.split_long);
+        self.primary.jump_pill.hide(window);
+        self.primary.list.clear_content(window);
+        self.split_short.jump_pill.hide(window);
+        self.split_short.list.clear_content(window);
+        self.split_long.jump_pill.hide(window);
+        self.split_long.list.clear_content(window);
         self.sync_summary_bar(
             window,
             theme,
@@ -1596,138 +2301,49 @@ impl LiquidationsView {
         );
     }
 
-    pub fn hit_test_row(
-        &self,
-        window: &Window,
-        theme: &Theme,
-        lane: StreamLane,
-        position: LogicalPoint,
-        scroll_offset: usize,
-        rows: &VecDeque<RawOrder>,
-    ) -> Option<(HoverTarget, LogicalRect)> {
-        let pool = self.pool(lane);
-        if !pool.shown || pool.visible_count == 0 {
-            return None;
-        }
-        let rect = window.node_screen_rect(pool.slot);
-        if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-            return None;
-        }
-        let px_x = position.x.value();
-        let px_y = position.y.value();
-        if px_x < rect.origin.x.value()
-            || px_x > rect.origin.x.value() + rect.size.width.value()
-            || px_y < rect.origin.y.value()
-            || px_y > rect.origin.y.value() + rect.size.height.value()
-        {
-            return None;
-        }
-        let eff_row_h = effective_row_height(window, theme);
-        let slot_f = (px_y - rect.origin.y.value()) / eff_row_h;
-        if slot_f < 0.0 {
-            return None;
-        }
-        let mut visible_slot = slot_f.floor() as usize;
-        if visible_slot >= pool.visible_count {
-            return None;
-        }
-        if let Some(slot) = pool.rows.get(visible_slot) {
-            let r = window.node_screen_rect(slot.row_node);
-            if r.size.height.value() > 1.0 {
-                let top = r.origin.y.value();
-                let bot = top + r.size.height.value();
-                if px_y >= bot && visible_slot + 1 < pool.visible_count {
-                    visible_slot += 1;
-                } else if px_y < top && visible_slot > 0 {
-                    visible_slot -= 1;
-                }
-            }
-        }
-        let index = scroll_offset + visible_slot;
-        let row = rows.get(index)?;
-        let (y, h) = row_node_vertical_span(
-            window,
-            pool.rows.get(visible_slot).map(|s| s.row_node),
-            rect,
-            eff_row_h,
-            visible_slot,
-        );
-        let row_rect = LogicalRect::new(rect.origin.x, px(y), rect.size.width, px(h));
-        Some((
-            HoverTarget {
-                lane,
-                index,
-                visible_slot,
-                order_id: row.id,
-            },
-            row_rect,
-        ))
-    }
-
-    pub fn sync_hover_overlays(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        target: Option<(HoverTarget, PositionSide)>,
-    ) {
-        let eff_row_h = effective_row_height(window, theme);
-        let hairline = row_inset_logical(window);
-        sync_lane_hover_overlay(
-            window,
-            theme,
-            &mut self.primary,
-            target,
-            eff_row_h,
-            hairline,
-        );
-        sync_lane_hover_overlay(
-            window,
-            theme,
-            &mut self.split_short,
-            target,
-            eff_row_h,
-            hairline,
-        );
-        sync_lane_hover_overlay(
-            window,
-            theme,
-            &mut self.split_long,
-            target,
-            eff_row_h,
-            hairline,
-        );
-    }
-
     pub fn sync_context_menu_highlight(
         &mut self,
         window: &mut Window,
-        theme: &Theme,
         target: Option<(StreamLane, u64)>,
+        engine: &LiquidationsEngine,
     ) {
-        let found = target.and_then(|(lane, order_id)| {
-            let pool = self.pool(lane);
-            if !pool.shown || pool.visible_count == 0 {
-                return None;
-            }
-            pool.keyed.bindings().iter().find_map(|binding| {
-                if binding.key == order_id {
-                    let slot = pool.rows.get(binding.slot)?;
-                    let side = slot.last_side.unwrap_or(PositionSide::Short);
-                    Some((
-                        HoverTarget {
-                            lane,
-                            index: binding.visible_index,
-                            visible_slot: binding.visible_index,
-                            order_id,
-                        },
-                        side,
-                    ))
-                } else {
-                    None
-                }
-            })
-        });
-        self.sync_hover_overlays(window, theme, found);
+        let primary_idx =
+            target
+                .filter(|(l, _)| *l == StreamLane::Primary)
+                .and_then(|(_, order_id)| {
+                    let rows = engine.rows_for_filter(self.active_mode.side_filter());
+                    let idx = rows.iter().position(|r| r.id == order_id)?;
+                    self.primary
+                        .list
+                        .visible_range()
+                        .contains(&idx)
+                        .then_some(idx)
+                });
+        let short_idx = target
+            .filter(|(l, _)| *l == StreamLane::SplitShort)
+            .and_then(|(_, order_id)| {
+                let idx = engine.short_rows().iter().position(|r| r.id == order_id)?;
+                self.split_short
+                    .list
+                    .visible_range()
+                    .contains(&idx)
+                    .then_some(idx)
+            });
+        let long_idx = target
+            .filter(|(l, _)| *l == StreamLane::SplitLong)
+            .and_then(|(_, order_id)| {
+                let idx = engine.long_rows().iter().position(|r| r.id == order_id)?;
+                self.split_long
+                    .list
+                    .visible_range()
+                    .contains(&idx)
+                    .then_some(idx)
+            });
+        self.primary.list.set_hover_index(window, primary_idx, 1.0);
+        self.split_short
+            .list
+            .set_hover_index(window, short_idx, 1.0);
+        self.split_long.list.set_hover_index(window, long_idx, 1.0);
     }
 
     pub fn is_filter_popup_open(&self) -> bool {
@@ -2154,7 +2770,7 @@ impl LiquidationsView {
         }
 
         let extra_count = sym_count.saturating_sub(2);
-        sync_symbol_overflow_badge(window, overflow_badge, extra_count);
+        sync_symbol_overflow_badge(window, theme, overflow_badge, extra_count);
     }
 
     pub fn open_audio_popup(
@@ -2663,10 +3279,26 @@ impl LiquidationsView {
 
         self.sync_filter_bar(ui.window, &theme, lang, config, true);
 
-        let row_h = logical_row_height(&theme);
-        restyle_stream_pool(ui.window, &theme, &mut self.primary, row_h);
-        restyle_stream_pool(ui.window, &theme, &mut self.split_short, row_h);
-        restyle_stream_pool(ui.window, &theme, &mut self.split_long, row_h);
+        let jump_default = lang.text("widget.liquidations.jump_latest");
+        let theme_arc = Arc::clone(&ui.theme);
+        restyle_liquidation_lane(
+            ui.window,
+            &theme_arc,
+            &mut self.primary,
+            jump_default.as_str(),
+        );
+        restyle_liquidation_lane(
+            ui.window,
+            &theme_arc,
+            &mut self.split_short,
+            jump_default.as_str(),
+        );
+        restyle_liquidation_lane(
+            ui.window,
+            &theme_arc,
+            &mut self.split_long,
+            jump_default.as_str(),
+        );
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
@@ -2820,48 +3452,6 @@ fn symbol_empty_layout(visible: bool) -> LayoutStyle {
     if visible { base } else { base.display_none() }
 }
 
-fn symbol_chip_layout(visible: bool) -> LayoutStyle {
-    if visible {
-        LayoutStyle::default()
-            .row()
-            .height(px(22.0))
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-            .align_center()
-            .gap(px(4.0), px(0.0))
-            .flex_shrink(1.0)
-            .min_width(px(0.0))
-            .max_size(px(CHIP_MAX_WIDTH_PX), px(22.0))
-            .overflow_hidden()
-    } else {
-        LayoutStyle::default().display_none()
-    }
-}
-
-fn symbol_chip_visual(theme: &Theme, offline: bool) -> (VisualStyle, Color, Color) {
-    let p = theme.palette;
-    let (bg, text_col, icon_col) = if offline {
-        (p.warning_soft, p.warning, p.warning)
-    } else {
-        (p.control, p.text_primary, p.text_muted)
-    };
-    (
-        VisualStyle::default()
-            .with_background(bg)
-            .with_radius(theme.radius.base),
-        text_col,
-        icon_col,
-    )
-}
-
-fn chip_label_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::CompactLabel, color);
-    ts.align = TextAlign::Start;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
 fn mount_symbol_chip_slot(
     ui: &mut UiContext<'_>,
     parent: NodeId,
@@ -2870,66 +3460,34 @@ fn mount_symbol_chip_slot(
     remove_a11y: SmolStr,
     actions: Rc<RefCell<Vec<ViewAction>>>,
 ) -> SymbolChipSlot {
-    let theme = ui.theme.clone();
     let visible = initial_sym.is_some();
-    let (vis, text_col, icon_col) = symbol_chip_visual(&theme, offline);
-    let root = ui.mount_box(parent, symbol_chip_layout(visible), vis);
-
     let text = initial_sym
         .cloned()
         .unwrap_or_else(|| SmolStr::new_static(""));
-    let label = ui.mount_text_styled(
-        root,
-        text.clone(),
-        chip_label_text_style(&theme, text_col),
-        LayoutStyle::default()
-            .flex_shrink(1.0)
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(label, true);
-    ui.set_a11y_hidden(label, true);
-
-    let remove_btn = ui.mount_box(
-        root,
-        LayoutStyle::default()
-            .row()
-            .size(px(14.0), px(14.0))
-            .align_center()
-            .justify_center()
-            .flex_shrink(0.0)
-            .overflow_hidden(),
-        VisualStyle::default().with_radius(theme.radius.base),
-    );
-    ui.set_a11y(remove_btn, accesskit::Role::Button, remove_a11y, None);
-    ui.set_focusable(remove_btn, FocusPolicy::TabStop);
-    ui.set_cursor(remove_btn, Cursor::Pointer);
-    attach_button_motion(ui, remove_btn, Color::TRANSPARENT, None, false);
-
-    let remove_icon = Icon::new(IconName::Close)
-        .size(IconSize::Xs.px())
-        .color(icon_col)
-        .mount(ui, remove_btn);
-    ui.window.set_pointer_transparent(remove_icon, true);
-    ui.set_a11y_hidden(remove_icon, true);
-
+    let tone = if offline {
+        BadgeTone::Warning
+    } else {
+        BadgeTone::Neutral
+    };
     let symbol_cell = Rc::new(RefCell::new(initial_sym.cloned()));
     let sym_cb = Rc::clone(&symbol_cell);
-    wire_click_handler(ui, remove_btn, false, move || {
-        if let Some(sym) = sym_cb.borrow().as_ref().cloned() {
-            actions
-                .borrow_mut()
-                .push(ViewAction::RemoveSelectedSymbol(sym));
-        }
-    });
+    let chip = Chip::new(text.clone())
+        .tone(tone)
+        .visible(visible)
+        .max_width(CHIP_MAX_WIDTH_PX)
+        .removable(true)
+        .remove_label(remove_a11y)
+        .mount_removable(ui, parent, None, move || {
+            if let Some(sym) = sym_cb.borrow().as_ref().cloned() {
+                actions
+                    .borrow_mut()
+                    .push(ViewAction::RemoveSelectedSymbol(sym));
+            }
+        });
 
     SymbolChipSlot {
-        root,
-        label,
-        remove_btn,
-        remove_icon,
+        chip,
         symbol: symbol_cell,
-        visible,
         last_sym: text,
         last_offline: offline,
     }
@@ -2943,10 +3501,7 @@ fn sync_symbol_chip_slot(
     offline: bool,
 ) {
     let next_visible = sym.is_some();
-    if slot.visible != next_visible {
-        slot.visible = next_visible;
-        let _ = window.set_layout_style(slot.root, symbol_chip_layout(next_visible));
-    }
+    slot.chip.set_visible(window, next_visible, theme);
     let Some(sym) = sym else {
         *slot.symbol.borrow_mut() = None;
         slot.last_sym = SmolStr::new_static("");
@@ -2957,45 +3512,14 @@ fn sync_symbol_chip_slot(
         *slot.symbol.borrow_mut() = Some(sym.clone());
         slot.last_sym = sym.clone();
         slot.last_offline = offline;
-        let (vis, text_col, icon_col) = symbol_chip_visual(theme, offline);
-        let _ = window.set_visual_style(slot.root, vis);
-        window.set_text_content(
-            slot.label,
-            TextContent {
-                text: sym.clone(),
-                spans: Vec::new(),
-                style_override: Some(chip_label_text_style(theme, text_col)),
-                version: 1,
-            },
-        );
-        Icon::new(IconName::Close)
-            .size(IconSize::Xs.px())
-            .color(icon_col)
-            .update_node(window, slot.remove_icon, icon_col);
+        let tone = if offline {
+            BadgeTone::Warning
+        } else {
+            BadgeTone::Neutral
+        };
+        slot.chip.set_tone(window, tone, theme);
+        slot.chip.set_label(window, sym.clone());
     }
-}
-
-fn overflow_badge_layout(visible: bool) -> LayoutStyle {
-    if visible {
-        LayoutStyle::default()
-            .row()
-            .height(px(20.0))
-            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-            .align_center()
-            .justify_center()
-            .flex_shrink(0.0)
-    } else {
-        LayoutStyle::default().display_none()
-    }
-}
-
-fn overflow_badge_text_style(theme: &Theme) -> TextStyle {
-    let mut ts = theme
-        .text_style(TextRole::CompactLabel, theme.palette.text_secondary)
-        .tabular();
-    ts.wrap = TextWrap::NoWrap;
-    ts.max_lines = Some(1);
-    ts
 }
 
 fn mount_symbol_overflow_badge(
@@ -3004,60 +3528,39 @@ fn mount_symbol_overflow_badge(
     extra_count: usize,
     actions: Rc<RefCell<Vec<ViewAction>>>,
 ) -> SymbolOverflowBadge {
-    let theme = ui.theme.clone();
-    let p = theme.palette;
     let visible = extra_count > 0;
     let text = if visible {
         format_smolstr!("+{extra_count}")
     } else {
         SmolStr::new_static("")
     };
-    let root = ui.mount_box(
-        parent,
-        overflow_badge_layout(visible),
-        VisualStyle::default()
-            .with_background(p.control)
-            .with_radius(theme.radius.base),
-    );
-    ui.set_a11y(root, accesskit::Role::Button, text.clone(), None);
-    ui.set_focusable(root, FocusPolicy::TabStop);
-    ui.set_cursor(root, Cursor::Pointer);
-    attach_button_motion(ui, root, p.control, None, false);
-    wire_click_handler(ui, root, false, move || {
-        actions.borrow_mut().push(ViewAction::OpenSymbolPicker);
-    });
-    let label = ui.mount_text_styled(
-        root,
-        text,
-        overflow_badge_text_style(&theme),
-        LayoutStyle::default(),
-    );
-    ui.window.set_pointer_transparent(label, true);
-    ui.set_a11y_hidden(label, true);
+    let chip = Chip::new(text)
+        .tone(BadgeTone::Neutral)
+        .tabular(true)
+        .visible(visible)
+        .mount_with(ui, parent, move || {
+            actions.borrow_mut().push(ViewAction::OpenSymbolPicker);
+        });
 
     SymbolOverflowBadge {
-        root,
-        label,
-        visible,
+        chip,
         last_count: extra_count,
     }
 }
 
 fn sync_symbol_overflow_badge(
     window: &mut Window,
+    theme: &Theme,
     badge: &mut SymbolOverflowBadge,
     extra_count: usize,
 ) {
     let next_visible = extra_count > 0;
-    if badge.visible != next_visible {
-        badge.visible = next_visible;
-        let _ = window.set_layout_style(badge.root, overflow_badge_layout(next_visible));
-    }
+    badge.chip.set_visible(window, next_visible, theme);
     if next_visible && badge.last_count != extra_count {
         badge.last_count = extra_count;
-        let text = format_smolstr!("+{extra_count}");
-        window.set_a11y_label(badge.root, text.clone());
-        let _ = window.set_text(badge.label, text);
+        badge
+            .chip
+            .set_label(window, format_smolstr!("+{extra_count}"));
     } else if !next_visible {
         badge.last_count = 0;
     }
@@ -3117,264 +3620,268 @@ fn mount_divider(ui: &mut UiContext<'_>, parent: NodeId, color: Color) -> NodeId
     node
 }
 
-fn mount_stream_pool(
+struct LaneSyncArgs<'a> {
+    theme: &'a Theme,
+    lang: &'a LanguageState,
+    engine: &'a LiquidationsEngine,
+    params: SyncLaneParams,
+    flash_flags: FlashReconcileFlags,
+    candidates: &'a [FlashCandidate],
+    width_tier: UnifiedWidthTier,
+    split_show_time: bool,
+}
+
+fn mount_liquidation_lane<const SPLIT: bool>(
     ui: &mut UiContext<'_>,
     parent: NodeId,
-    init: StreamPoolInit,
+    lane: StreamLane,
+    shown: bool,
     lang: &LanguageState,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> StreamPool {
-    let StreamPoolInit {
-        lane,
-        split_mode,
-        shown,
-        width_tier,
-        split_show_time,
-    } = init;
+) -> LiquidationLane<SPLIT> {
     let slot = ui.mount_box(
         parent,
-        if split_mode {
+        if SPLIT {
             split_lane_slot_layout()
         } else {
             stream_slot_layout(shown)
         },
         VisualStyle::default(),
     );
-    ui.set_a11y(
-        slot,
-        accesskit::Role::List,
-        match lane {
-            StreamLane::Primary => grid_a11y_label(lang),
-            StreamLane::SplitShort => lang.text("widget.liquidations.shorts_stream"),
-            StreamLane::SplitLong => lang.text("widget.liquidations.longs_stream"),
-        },
-        None,
-    );
 
-    let act_target = Rc::clone(&actions);
-    ui.window
-        .on_event(slot, EventPhase::Target, move |ev, _| match ev.event {
-            RoutedEvent::PointerMove { position, .. }
-            | RoutedEvent::PointerEnter { position, .. } => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::HoverMove(lane, position));
-                Propagation::Continue
-            }
-            RoutedEvent::PointerLeave => {
-                act_target.borrow_mut().push(ViewAction::HoverLeave(lane));
-                Propagation::Continue
-            }
-            RoutedEvent::PointerDown {
-                position,
-                button: PointerButton::Secondary,
-                ..
-            } => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::OpenRowContextMenu(lane, position));
-                Propagation::Stop
-            }
-            RoutedEvent::Scroll { delta_y, .. } if delta_y.is_finite() && delta_y != 0.0 => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::Scroll(lane, delta_y));
-                Propagation::Stop
-            }
-            _ => Propagation::Continue,
-        });
-    let act_bubble = Rc::clone(&actions);
-    ui.window.on_event(slot, EventPhase::Bubble, move |ev, _| {
-        if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-            && delta_y.is_finite()
-            && delta_y != 0.0
-        {
-            act_bubble
-                .borrow_mut()
-                .push(ViewAction::Scroll(lane, delta_y));
-            return Propagation::Stop;
-        }
-        Propagation::Continue
-    });
-
-    let bars_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(bars_layer, true);
-    ui.set_a11y_hidden(bars_layer, true);
-
-    let overlay_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(overlay_layer, true);
-    ui.set_a11y_hidden(overlay_layer, true);
-
-    let hover = mount_hover_overlay(ui, overlay_layer);
-
-    let rows_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(rows_layer, true);
-
-    let jump_pill = mount_jump_pill(ui, slot, lane, split_mode, lang, Rc::clone(&actions));
-
+    let a11y_label = match lane {
+        StreamLane::Primary => grid_a11y_label(lang),
+        StreamLane::SplitShort => lang.text("widget.liquidations.shorts_stream"),
+        StreamLane::SplitLong => lang.text("widget.liquidations.longs_stream"),
+    };
+    let logical_h = logical_row_height(&ui.theme);
     let eff_row_h = effective_row_height(ui.window, &ui.theme);
-    let row_h_cell = Rc::new(Cell::new(eff_row_h));
-    let row_h_cb = Rc::clone(&row_h_cell);
-    let act_scroll = actions;
-    let scrollbar = OverlayScrollbar::vertical().mount(ui, slot, move |next_off| {
-        let row_h = row_h_cb.get().max(1.0);
-        let row_idx = (next_off / row_h).round().max(0.0) as usize;
-        act_scroll
-            .borrow_mut()
-            .push(ViewAction::SetScroll(lane, row_idx));
-    });
 
-    StreamPool {
-        lane,
-        split_mode,
+    let act_scroll = Rc::clone(&actions);
+    let act_hover = Rc::clone(&actions);
+    let act_ctx = Rc::clone(&actions);
+    let list = VirtualList::<u64, LiquidationRowSlot<SPLIT>>::mount(
+        ui,
         slot,
-        bars_layer,
-        hover,
-        hover_slot: None,
-        rows_layer,
+        VirtualListConfig::new(a11y_label)
+            .direction(StackDirection::TopDown)
+            .extent(RowExtent::Uniform(logical_h))
+            .overscan(0)
+            .hover_overlay(HoverOverlay::SingleRow)
+            .on_scroll(move |scroll_y| {
+                act_scroll
+                    .borrow_mut()
+                    .push(ViewAction::SetScrollPx(lane, scroll_y));
+            })
+            .on_hover(move |hovered| {
+                let target = hovered.map(|(&key, idx, _rect)| (idx, key));
+                act_hover
+                    .borrow_mut()
+                    .push(ViewAction::HoverRow(lane, target));
+            })
+            .on_context_menu(move |&order_id, idx, pos| {
+                act_ctx
+                    .borrow_mut()
+                    .push(ViewAction::OpenRowContextMenu(lane, idx, order_id, pos));
+            }),
+    );
+    ui.set_focusable(list.root(), FocusPolicy::None);
+
+    let act_jump = actions;
+    let jump_pill = FloatingNotice::new(lang.text("widget.liquidations.jump_latest"))
+        .anchor(FloatingNoticeAnchor::TopCenter)
+        .margin(px(6.0))
+        .leading_icon(IconName::ArrowLineUp)
+        .visible(false)
+        .mount_with(ui, slot, move || {
+            act_jump.borrow_mut().push(ViewAction::JumpToLatest(lane));
+        });
+
+    LiquidationLane {
+        lane,
+        slot,
+        list,
         jump_pill,
-        scrollbar,
-        row_h_cell,
-        rows: Vec::with_capacity(32),
-        keyed: KeyedSlotPool::with_capacity(0),
-        visible_count: 0,
         last_rect: LogicalRect::ZERO,
-        last_logical_row_h: logical_row_height(&ui.theme),
+        last_logical_row_h: logical_h,
         last_eff_row_h: eff_row_h,
+        shown,
+        keys_scratch: Vec::with_capacity(256),
+        prev_ids_scratch: Vec::with_capacity(64),
+        visible_scratch: Vec::with_capacity(64),
+        flash_scratch: Vec::with_capacity(64),
+    }
+}
+
+fn sync_liquidation_lane<const SPLIT: bool>(
+    ui: &mut UiContext<'_>,
+    lane: &mut LiquidationLane<SPLIT>,
+    rows: &VecDeque<RawOrder>,
+    flash: &mut LiquidationsFlashTracker,
+    args: LaneSyncArgs<'_>,
+) {
+    let LaneSyncArgs {
+        theme,
+        lang,
+        engine,
+        params,
+        flash_flags,
+        candidates,
         width_tier,
         split_show_time,
-        shown,
-        prev_ids_scratch: Vec::with_capacity(32),
-        visible_scratch: Vec::with_capacity(32),
-        flash_scratch: Vec::with_capacity(32),
+    } = args;
+
+    let logical_h = logical_row_height(theme);
+    let eff_row_h = effective_row_height(ui.window, theme);
+    let bar_inset = row_inset_logical(ui.window);
+    lane.list.set_row_extent(RowExtent::Uniform(logical_h));
+    if let Some(target_y) = params.scroll_y_override {
+        let _ = lane.list.set_scroll_y(ui.window, target_y);
+    }
+
+    let vp_rect = lane.list.viewport_rect(ui.window);
+    let measured_h = vp_rect.size.height.value();
+    let vp_h = if measured_h.is_finite() && measured_h > 0.5 {
+        measured_h
+    } else {
+        let fallback = ui.window.viewport().height.value();
+        if fallback.is_finite() && fallback > 0.5 {
+            fallback
+        } else {
+            0.0
+        }
+    };
+    let total_h = (rows.len() as f32 * eff_row_h).max(0.0);
+    let max_scroll = (total_h - vp_h).max(0.0);
+    let effective_scroll_y = clamp_f32(
+        params
+            .scroll_y_override
+            .unwrap_or_else(|| lane.list.scroll_y()),
+        0.0,
+        max_scroll,
+    );
+    let (range_start, range_end) = if rows.is_empty() || !(vp_h.is_finite() && vp_h > 0.0) {
+        (0, 0)
+    } else {
+        let h = eff_row_h.max(1.0);
+        let first = (effective_scroll_y / h).floor().max(0.0) as usize;
+        let last = ((effective_scroll_y + vp_h) / h).ceil().max(0.0) as usize;
+        (first.min(rows.len()), last.min(rows.len()))
+    };
+
+    lane.keys_scratch.clear();
+    lane.keys_scratch.extend(rows.iter().map(|r| r.id));
+
+    lane.visible_scratch.clear();
+    lane.prev_ids_scratch.clear();
+    for idx in range_start..range_end {
+        if let Some(&row) = rows.get(idx) {
+            lane.visible_scratch.push(row);
+            let reused = lane.list.slot_for_key(&row.id).is_some();
+            lane.prev_ids_scratch
+                .push(if reused { Some(row.id) } else { None });
+        }
+    }
+
+    flash.reconcile_lane(
+        lane.lane,
+        &lane.visible_scratch,
+        &lane.prev_ids_scratch,
+        candidates,
+        flash_flags,
+        &mut lane.flash_scratch,
+    );
+
+    let badge_short = lang.text("widget.liquidations.badge_short");
+    let badge_long = lang.text("widget.liquidations.badge_long");
+
+    let mut row_ctx = LiquidationRowContext {
+        theme,
+        engine,
+        tz_offset: params.tz_offset,
+        scale: params.scale,
+        width_tier,
+        split_show_time,
+        badge_short: badge_short.clone(),
+        badge_long: badge_long.clone(),
+        force_styles: params.force_styles,
+        bar_inset,
+        range_start,
+        flash_actions: &lane.flash_scratch,
+    };
+    lane.list
+        .sync_uniform(ui, &lane.keys_scratch, |idx| rows[idx], &mut row_ctx);
+
+    if let Some(target_y) = params.scroll_y_override
+        && (lane.list.scroll_y() - target_y).abs() > 0.5
+        && lane.list.set_scroll_y(ui.window, target_y)
+    {
+        let final_start = lane.list.visible_range().start;
+        let mut resync_ctx = LiquidationRowContext {
+            theme,
+            engine,
+            tz_offset: params.tz_offset,
+            scale: params.scale,
+            width_tier,
+            split_show_time,
+            badge_short,
+            badge_long,
+            force_styles: params.force_styles,
+            bar_inset,
+            range_start: final_start,
+            flash_actions: &[],
+        };
+        lane.list
+            .sync_uniform(ui, &lane.keys_scratch, |idx| rows[idx], &mut resync_ctx);
+    }
+
+    let should_show_jump = params.scroll_offset > 0 && !rows.is_empty();
+    if should_show_jump {
+        let text = if params.missed_live_count > 0 {
+            t!(
+                lang.translate(),
+                "widget.liquidations.jump_latest_count",
+                count = params.missed_live_count
+            )
+        } else {
+            lang.text("widget.liquidations.jump_latest")
+        };
+        lane.jump_pill.show(ui.window, text.as_str());
+    } else {
+        lane.jump_pill.hide(ui.window);
+    }
+
+    lane.last_rect = lane.list.viewport_rect(ui.window);
+    lane.last_logical_row_h = logical_h;
+    lane.last_eff_row_h = eff_row_h;
+}
+
+fn restyle_liquidation_lane<const SPLIT: bool>(
+    window: &mut Window,
+    theme: &Arc<Theme>,
+    lane: &mut LiquidationLane<SPLIT>,
+    jump_default_text: &str,
+) {
+    lane.list.sync_theme(window, theme);
+    lane.jump_pill.sync_theme(window, theme);
+    if !lane.jump_pill.is_visible() {
+        lane.jump_pill.set_text(window, jump_default_text);
     }
 }
 
-fn mount_jump_pill(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    lane: StreamLane,
-    split_mode: bool,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> JumpPillDom {
-    let wrap = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .column()
-            .align_center()
-            .padding(LogicalEdges::xy(px(0.0), px(6.0)))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.set_local_layer(wrap, LocalLayer::Hud);
-    ui.window.set_pointer_transparent(wrap, true);
-    ui.set_a11y_hidden(wrap, true);
-
-    let pill_w = if split_mode { 104.0 } else { 124.0 };
-    let button = ui.mount_box(
-        wrap,
-        LayoutStyle::default()
-            .row()
-            .width(px(pill_w))
-            .height(px(22.0))
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .gap(px(4.0), px(0.0))
-            .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-            .overflow_hidden(),
-        jump_pill_visual(&ui.theme, false),
-    );
-    ui.set_local_layer(button, LocalLayer::Hud);
-    ui.set_cursor(button, Cursor::Pointer);
-    ui.set_focusable(button, FocusPolicy::TabStop);
-    ui.window.set_pointer_transparent(button, true);
-    ui.set_a11y(
-        button,
-        accesskit::Role::Button,
-        lang.text("widget.liquidations.jump_latest"),
-        None,
-    );
-    ui.set_a11y_hidden(button, true);
-    wire_click_handler(ui, button, false, move || {
-        actions.borrow_mut().push(ViewAction::JumpToLatest(lane));
-    });
-
-    let icon = Icon::new(IconName::ArrowLineUp)
-        .size(px(11.0))
-        .color(ui.theme.palette.accent)
-        .mount(ui, button);
-    ui.window.set_pointer_transparent(icon, true);
-    ui.set_a11y_hidden(icon, true);
-
-    let label = ui.mount_text_styled(
-        button,
-        SmolStr::new_static(""),
-        header_text_style(&ui.theme, ui.theme.palette.text_primary, TextAlign::Center),
-        LayoutStyle::default()
-            .flex_grow(1.0)
-            .flex_basis(px(0.0))
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(label, true);
-    ui.set_a11y_hidden(label, true);
-
-    JumpPillDom {
-        button,
-        icon,
-        label,
-        visible: false,
-        last_text: SmolStr::new_static(""),
+fn lane_geometry_changed<const SPLIT: bool>(
+    window: &Window,
+    lane: &LiquidationLane<SPLIT>,
+    logical_h: f32,
+    eff_row_h: f32,
+) -> bool {
+    if !lane.shown {
+        return false;
     }
-}
-
-fn mount_hover_overlay(ui: &mut UiContext<'_>, parent: NodeId) -> OverlayQuadPair {
-    let row_veil = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(Color::WHITE.with_opacity(HOVER_ROW_OPACITY)),
-    );
-    let edge_line = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(
-            ui.theme
-                .market_color(true)
-                .with_opacity(HOVER_EDGE_LINE_OPACITY),
-        ),
-    );
-    OverlayQuadPair {
-        row_veil,
-        edge_line,
-        visible: false,
-        last_positive: None,
-    }
+    let rect = lane.list.viewport_rect(window);
+    !rects_close(rect, lane.last_rect)
+        || (logical_h - lane.last_logical_row_h).abs() > 0.05
+        || (eff_row_h - lane.last_eff_row_h).abs() > 0.05
 }
 
 fn mount_motion_quad(ui: &mut UiContext<'_>, parent: NodeId, vis: VisualStyle) -> NodeId {
@@ -3407,930 +3914,11 @@ fn mount_dominance_segment(ui: &mut UiContext<'_>, parent: NodeId, color: Color)
     )
 }
 
-fn ensure_pool_capacity(
-    ui: &mut UiContext<'_>,
-    theme: &Theme,
-    pool: &mut StreamPool,
-    required: usize,
-    row_h: f32,
-) {
-    if pool.rows.len() >= required {
-        return;
-    }
-    let default_positive = !matches!(pool.lane, StreamLane::SplitLong);
-    let side_col = theme.market_color(default_positive);
-    let bar_vis = volume_bar_visual(side_col, LiquidationTier::Normal);
-    let flash_vis = VisualStyle::default().with_background(side_col);
-    let accent_vis = VisualStyle::default().with_background(side_col);
-    let sym_ts = symbol_text_style(theme, theme.palette.text_primary);
-    let badge_ts = side_badge_text_style(theme, side_col);
-    let price_ts = numeric_text_style(theme, side_col, TextAlign::End);
-    let qty_ts = numeric_text_style(theme, theme.palette.text_secondary, TextAlign::End);
-    let notional_ts = numeric_text_style(theme, theme.palette.text_primary, TextAlign::End);
-    let time_ts = numeric_text_style(theme, theme.palette.text_muted, TextAlign::End);
-    let row_lay = data_row_layout(row_h, pool.split_mode);
-
-    let (inst_lay, price_lay, qty_lay, notional_lay, time_lay) = if pool.split_mode {
-        (
-            split_instrument_col_layout(),
-            split_price_col_layout(),
-            LayoutStyle::default().display_none(),
-            split_notional_col_layout(),
-            split_time_col_layout(pool.split_show_time),
-        )
-    } else {
-        (
-            unified_instrument_col_layout(),
-            unified_price_col_layout(pool.width_tier),
-            unified_qty_col_layout(pool.width_tier),
-            unified_notional_col_layout(pool.width_tier),
-            unified_time_col_layout(pool.width_tier),
-        )
-    };
-
-    let icon_px = if pool.split_mode { 11.0 } else { 12.0 };
-    let badge_lay = if pool.split_mode {
-        LayoutStyle::default().display_none()
-    } else {
-        side_badge_box_layout()
-    };
-
-    while pool.rows.len() < required {
-        let slot_idx = pool.rows.len();
-        let volume_bar = mount_motion_quad(ui, pool.bars_layer, bar_vis.clone());
-        let flash_bar = mount_motion_quad(ui, pool.bars_layer, flash_vis.clone());
-        let tier_accent = mount_motion_quad(ui, pool.bars_layer, accent_vis.clone());
-
-        let row_node = ui.mount_box(
-            pool.rows_layer,
-            row_lay.clone(),
-            VisualStyle::default().with_opacity(0.0),
-        );
-        ui.window.set_pointer_transparent(row_node, true);
-        ui.set_a11y(
-            row_node,
-            accesskit::Role::Row,
-            format_smolstr!("row {slot_idx}"),
-            None,
-        );
-        ui.set_a11y_hidden(row_node, true);
-
-        let instrument_cell = ui.mount_box(
-            row_node,
-            inst_lay
-                .clone()
-                .row()
-                .align_center()
-                .gap(px(if pool.split_mode { 3.0 } else { 4.0 }), px(0.0)),
-            VisualStyle::default(),
-        );
-        ui.window.set_pointer_transparent(instrument_cell, true);
-        ui.set_a11y_hidden(instrument_cell, true);
-
-        let venue_icon = Icon::new(IconName::BrandBinance)
-            .size(px(icon_px))
-            .color(theme.palette.text_secondary)
-            .mount(ui, instrument_cell);
-        ui.window.set_pointer_transparent(venue_icon, true);
-        ui.set_a11y_hidden(venue_icon, true);
-
-        let symbol_node = ui.mount_text_styled(
-            instrument_cell,
-            SmolStr::new_static(""),
-            sym_ts.clone(),
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(symbol_node, true);
-        ui.set_a11y_hidden(symbol_node, true);
-
-        let side_badge_box = ui.mount_box(
-            instrument_cell,
-            badge_lay.clone(),
-            side_badge_visual(theme, default_positive),
-        );
-        ui.window.set_pointer_transparent(side_badge_box, true);
-        ui.set_a11y_hidden(side_badge_box, true);
-
-        let side_badge_text = ui.mount_text_styled(
-            side_badge_box,
-            SmolStr::new_static(""),
-            badge_ts.clone(),
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(side_badge_text, true);
-        ui.set_a11y_hidden(side_badge_text, true);
-
-        let price_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            price_ts.clone(),
-            price_lay.clone(),
-        );
-        ui.window.set_pointer_transparent(price_node, true);
-        ui.set_a11y_hidden(price_node, true);
-
-        let qty_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            qty_ts.clone(),
-            qty_lay.clone(),
-        );
-        ui.window.set_pointer_transparent(qty_node, true);
-        ui.set_a11y_hidden(qty_node, true);
-
-        let notional_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            notional_ts.clone(),
-            notional_lay.clone(),
-        );
-        ui.window.set_pointer_transparent(notional_node, true);
-        ui.set_a11y_hidden(notional_node, true);
-
-        let time_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            time_ts.clone(),
-            time_lay.clone(),
-        );
-        ui.window.set_pointer_transparent(time_node, true);
-        ui.set_a11y_hidden(time_node, true);
-
-        pool.rows.push(RowSlotDom {
-            volume_bar,
-            flash_bar,
-            tier_accent,
-            row_node,
-            venue_icon,
-            symbol_node,
-            side_badge_box,
-            side_badge_text,
-            price_node,
-            qty_node,
-            notional_node,
-            time_node,
-            active: false,
-            bound_id: None,
-            last_listing_id: None,
-            last_venue_icon: None,
-            last_symbol_text: SmolStr::new_static(""),
-            last_side: None,
-            last_tier: LiquidationTier::Normal,
-            last_price: None,
-            last_qty: None,
-            last_notional: None,
-            last_ts: None,
-            last_tz_secs: i32::MIN,
-            last_ms_time: false,
-            last_bar_positive: Some(default_positive),
-            last_bar_tier: LiquidationTier::Normal,
-            last_flash_positive: Some(default_positive),
-            flash_active: false,
-            accent_width: 0.0,
-            bar_initialized: false,
-            last_y: 0.0,
-            last_h: 0.0,
-            last_bar_x: 0.0,
-            last_bar_w: 0.0,
-            last_flash_x: 0.0,
-            last_flash_w: 0.0,
-            last_translate_y: 0.0,
-            last_a11y_index: Some(slot_idx),
-        });
-    }
-    pool.keyed.ensure_capacity(pool.rows.len());
-}
-
-struct PoolSyncContext<'a> {
-    theme: &'a Theme,
-    lang: &'a LanguageState,
-    engine: &'a LiquidationsEngine,
-    params: SyncLaneParams,
-    flash_flags: FlashReconcileFlags,
-    candidates: &'a [FlashCandidate],
-}
-
-fn sync_stream_pool(
-    ui: &mut UiContext<'_>,
-    pool: &mut StreamPool,
-    rows: &VecDeque<RawOrder>,
-    flash: &mut LiquidationsFlashTracker,
-    ctx: PoolSyncContext<'_>,
-) {
-    let PoolSyncContext {
-        theme,
-        lang,
-        engine,
-        params,
-        flash_flags,
-        candidates,
-    } = ctx;
-    let SyncLaneParams {
-        scroll_offset,
-        missed_live_count,
-        cap,
-        tz_offset,
-        scale,
-        force_styles,
-        ..
-    } = params;
-    let logical_h = logical_row_height(theme);
-    let eff_row_h = effective_row_height(ui.window, theme);
-    pool.row_h_cell.set(eff_row_h);
-    let bar_inset = row_inset_logical(ui.window);
-    ensure_pool_capacity(ui, theme, pool, cap, logical_h);
-
-    let slot_rect = ui.window.node_screen_rect(pool.slot);
-    let logical_h_changed = (logical_h - pool.last_logical_row_h).abs() > 0.05;
-    pool.last_rect = slot_rect;
-    pool.last_logical_row_h = logical_h;
-    pool.last_eff_row_h = eff_row_h;
-
-    if logical_h_changed {
-        let lay = data_row_layout(logical_h, pool.split_mode);
-        for slot in &pool.rows {
-            let _ = ui.window.set_layout_style(slot.row_node, lay.clone());
-        }
-    }
-
-    let visible_end = (scroll_offset.saturating_add(cap)).min(rows.len());
-    pool.visible_scratch.clear();
-    if scroll_offset < visible_end {
-        for idx in scroll_offset..visible_end {
-            if let Some(&row) = rows.get(idx) {
-                pool.visible_scratch.push(row);
-            }
-        }
-    }
-
-    pool.keyed
-        .reconcile(pool.visible_scratch.iter().map(|r| r.id));
-    for &vac_slot in pool.keyed.vacated() {
-        deactivate_row_slot(ui.window, &mut pool.rows[vac_slot]);
-    }
-
-    pool.prev_ids_scratch.clear();
-    for binding in pool.keyed.bindings() {
-        pool.prev_ids_scratch.push(if binding.reused {
-            Some(binding.key)
-        } else {
-            None
-        });
-    }
-
-    flash.reconcile_lane(
-        pool.lane,
-        &pool.visible_scratch,
-        &pool.prev_ids_scratch,
-        candidates,
-        flash_flags,
-        &mut pool.flash_scratch,
-    );
-
-    let pos_col = theme.market_color(true);
-    let neg_col = theme.market_color(false);
-    let sym_ts = symbol_text_style(theme, theme.palette.text_primary);
-    let pos_price_ts = numeric_text_style(theme, pos_col, TextAlign::End);
-    let neg_price_ts = numeric_text_style(theme, neg_col, TextAlign::End);
-    let qty_ts = numeric_text_style(theme, theme.palette.text_secondary, TextAlign::End);
-    let normal_notional_ts = numeric_text_style(theme, theme.palette.text_primary, TextAlign::End);
-    let pos_notional_ts = numeric_text_style(theme, pos_col, TextAlign::End);
-    let neg_notional_ts = numeric_text_style(theme, neg_col, TextAlign::End);
-    let time_ts = numeric_text_style(theme, theme.palette.text_muted, TextAlign::End);
-    let dim_col = theme.palette.text_dim;
-    let badge_short = lang.text("widget.liquidations.badge_short");
-    let badge_long = lang.text("widget.liquidations.badge_long");
-    let a11y_active = ui.window.is_a11y_active();
-
-    let tz_secs = tz_offset.whole_seconds();
-    let show_qty = !pool.split_mode && pool.width_tier.shows_qty();
-    let show_time = !pool.split_mode || pool.split_show_time;
-    let ms_time = !pool.split_mode && pool.width_tier.uses_ms_time();
-    let icon_px = if pool.split_mode { 11.0 } else { 12.0 };
-
-    let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
-    let left_edge = slot_rect.origin.x.value();
-    let slot_w = slot_rect.size.width.value();
-    let right_edge = left_edge + slot_w;
-
-    pool.visible_count = pool.visible_scratch.len();
-
-    let binding_count = pool.keyed.bindings().len().min(pool.visible_scratch.len());
-    for bind_i in 0..binding_count {
-        let binding = pool.keyed.bindings()[bind_i];
-        let phys_slot = binding.slot;
-        let vis_idx = binding.visible_index;
-        let row = pool.visible_scratch[vis_idx];
-        let is_pos = row.is_positive_impact();
-        let side_col = if is_pos { pos_col } else { neg_col };
-        let tier = scale.tier_for(row.notional_f64);
-        let volume_ratio = scale.volume_ratio(row.notional_f64);
-        let listing = engine.listing(row.listing_id);
-
-        let (vis_y, vis_h) = row_node_vertical_span(
-            ui.window,
-            pool.rows.get(vis_idx).map(|s| s.row_node),
-            slot_rect,
-            eff_row_h,
-            vis_idx,
-        );
-        let (phys_y, _) = row_node_vertical_span(
-            ui.window,
-            pool.rows.get(phys_slot).map(|s| s.row_node),
-            slot_rect,
-            eff_row_h,
-            phys_slot,
-        );
-        let translate_y = if has_rect { vis_y - phys_y } else { 0.0 };
-
-        let slot = &mut pool.rows[phys_slot];
-        let was_inactive = !slot.active;
-        if was_inactive {
-            slot.active = true;
-            let _ = ui
-                .window
-                .set_visual_style(slot.row_node, VisualStyle::default());
-            ui.window.set_a11y_hidden(slot.row_node, false);
-        }
-        if was_inactive || (slot.last_translate_y - translate_y).abs() > 0.05 {
-            if translate_y.abs() <= 0.05 {
-                ui.window
-                    .clear_motion_property(slot.row_node, PropertyKind::TranslateY);
-                slot.last_translate_y = 0.0;
-            } else {
-                ui.window
-                    .set_motion_scalar(slot.row_node, PropertyKind::TranslateY, translate_y);
-                slot.last_translate_y = translate_y;
-            }
-        }
-
-        let venue_icon = listing
-            .map(|l| l.venue_icon)
-            .unwrap_or_else(|| venue_brand_icon(row.venue));
-        if force_styles || slot.last_venue_icon != Some(venue_icon) {
-            slot.last_venue_icon = Some(venue_icon);
-            Icon::new(venue_icon)
-                .size(px(icon_px))
-                .color(theme.palette.text_secondary)
-                .update_node(ui.window, slot.venue_icon, theme.palette.text_secondary);
-        }
-
-        let sym_text = match listing {
-            Some(l) => l.unified_symbol.clone(),
-            None => SmolStr::new_static("--"),
-        };
-        if force_styles || slot.last_symbol_text != sym_text {
-            slot.last_symbol_text = sym_text.clone();
-            ui.window.set_text_content_paint_only(
-                slot.symbol_node,
-                TextContent::styled(sym_text, sym_ts.clone()),
-            );
-        }
-
-        if !pool.split_mode && (force_styles || slot.last_side != Some(row.position_side)) {
-            let _ = ui
-                .window
-                .set_visual_style(slot.side_badge_box, side_badge_visual(theme, is_pos));
-            let badge_txt = if is_pos {
-                badge_short.clone()
-            } else {
-                badge_long.clone()
-            };
-            ui.window.set_text_content_paint_only(
-                slot.side_badge_text,
-                TextContent::styled(badge_txt, side_badge_text_style(theme, side_col)),
-            );
-        }
-
-        let price_decimals = listing.map(|l| l.price_decimals);
-        let qty_decimals = listing.map(|l| l.qty_decimals);
-        let price_dirty = force_styles
-            || slot.last_price != Some(row.price)
-            || slot.last_side != Some(row.position_side)
-            || slot.last_listing_id != Some(row.listing_id);
-        let qty_dirty = show_qty
-            && (force_styles
-                || slot.last_qty != Some(row.base_quantity)
-                || slot.last_listing_id != Some(row.listing_id));
-        let notional_dirty = force_styles
-            || slot.last_notional != Some(row.notional)
-            || slot.last_tier != tier
-            || (tier != LiquidationTier::Normal && slot.last_side != Some(row.position_side));
-        let time_dirty = show_time
-            && (force_styles
-                || slot.last_ts != Some(row.timestamp)
-                || slot.last_tz_secs != tz_secs
-                || slot.last_ms_time != ms_time);
-
-        if price_dirty {
-            let text = format_order_price(row.price, price_decimals);
-            let ts = if is_pos {
-                pos_price_ts.clone()
-            } else {
-                neg_price_ts.clone()
-            };
-            ui.window
-                .set_text_content_paint_only(slot.price_node, TextContent::styled(text, ts));
-            slot.last_price = Some(row.price);
-        }
-
-        if qty_dirty {
-            let text = format_order_base_qty(row.base_quantity, qty_decimals);
-            let spans = trailing_zero_spans(&text, dim_col);
-            ui.window.set_text_content_paint_only(
-                slot.qty_node,
-                TextContent {
-                    text,
-                    spans,
-                    style_override: Some(qty_ts.clone()),
-                    version: 1,
-                },
-            );
-            slot.last_qty = Some(row.base_quantity);
-        }
-
-        if notional_dirty {
-            let text = format_usd_notional_compact(row.notional_f64);
-            let ts = match tier {
-                LiquidationTier::Normal => normal_notional_ts.clone(),
-                LiquidationTier::Large | LiquidationTier::Whale => {
-                    if is_pos {
-                        pos_notional_ts.clone()
-                    } else {
-                        neg_notional_ts.clone()
-                    }
-                }
-            };
-            ui.window
-                .set_text_content_paint_only(slot.notional_node, TextContent::styled(text, ts));
-            slot.last_notional = Some(row.notional);
-        }
-
-        if time_dirty {
-            let text = if ms_time {
-                format_time_ms(row.timestamp, tz_offset)
-            } else {
-                format_time_sec(row.timestamp, tz_offset)
-            };
-            ui.window.set_text_content_paint_only(
-                slot.time_node,
-                TextContent::styled(text, time_ts.clone()),
-            );
-            slot.last_ts = Some(row.timestamp);
-            slot.last_tz_secs = tz_secs;
-            slot.last_ms_time = ms_time;
-        }
-
-        let row_a11y_idx = scroll_offset + vis_idx;
-        if a11y_active && slot.last_a11y_index != Some(row_a11y_idx) {
-            ui.window.set_a11y(
-                slot.row_node,
-                accesskit::Role::Row,
-                format_smolstr!("row {row_a11y_idx}"),
-                None,
-            );
-            slot.last_a11y_index = Some(row_a11y_idx);
-        }
-
-        slot.bound_id = Some(row.id);
-        slot.last_listing_id = Some(row.listing_id);
-        slot.last_side = Some(row.position_side);
-        slot.last_tier = tier;
-
-        if has_rect {
-            let bar_y = vis_y + bar_inset;
-            let bar_h = (vis_h - bar_inset * 2.0).max(2.0);
-            let target_w = if volume_ratio > 0.002 {
-                (slot_w * volume_ratio.clamp(0.0, 1.0)).max(2.0)
-            } else {
-                0.0
-            };
-            let target_x = right_edge - target_w;
-
-            if force_styles || slot.last_bar_positive != Some(is_pos) || slot.last_bar_tier != tier
-            {
-                let _ = ui
-                    .window
-                    .set_visual_style(slot.volume_bar, volume_bar_visual(side_col, tier));
-                let _ = ui.window.set_visual_style(
-                    slot.tier_accent,
-                    VisualStyle::default().with_background(side_col),
-                );
-                slot.last_bar_positive = Some(is_pos);
-                slot.last_bar_tier = tier;
-            }
-
-            let y_changed = (slot.last_y - bar_y).abs() > 0.05 || !slot.bar_initialized;
-            let h_changed = (slot.last_h - bar_h).abs() > 0.05 || !slot.bar_initialized;
-
-            if y_changed {
-                ui.window
-                    .set_motion_scalar(slot.volume_bar, PropertyKind::RectY, bar_y);
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectY, bar_y);
-                ui.window
-                    .set_motion_scalar(slot.tier_accent, PropertyKind::RectY, bar_y);
-                slot.last_y = bar_y;
-            }
-            if h_changed {
-                ui.window
-                    .set_motion_scalar(slot.volume_bar, PropertyKind::RectH, bar_h);
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectH, bar_h);
-                ui.window
-                    .set_motion_scalar(slot.tier_accent, PropertyKind::RectH, bar_h);
-                slot.last_h = bar_h;
-            }
-
-            if !slot.bar_initialized
-                || (slot.last_bar_x - target_x).abs() > 0.25
-                || (slot.last_bar_w - target_w).abs() > 0.25
-            {
-                ui.window
-                    .set_motion_scalar(slot.volume_bar, PropertyKind::RectX, target_x);
-                ui.window
-                    .set_motion_scalar(slot.volume_bar, PropertyKind::RectW, target_w);
-                ui.window.set_motion_scalar(
-                    slot.volume_bar,
-                    PropertyKind::Opacity,
-                    if target_w > 0.0 { 1.0 } else { 0.0 },
-                );
-                slot.last_bar_x = target_x;
-                slot.last_bar_w = target_w;
-            }
-
-            let flash_geom_changed = !slot.bar_initialized
-                || (slot.last_flash_x - left_edge).abs() > 0.05
-                || (slot.last_flash_w - slot_w).abs() > 0.05;
-            if flash_geom_changed {
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
-                slot.last_flash_x = left_edge;
-                slot.last_flash_w = slot_w;
-            }
-
-            let want_accent_w = match tier {
-                LiquidationTier::Normal => 0.0,
-                LiquidationTier::Large => LARGE_ACCENT_WIDTH_PX,
-                LiquidationTier::Whale => WHALE_ACCENT_WIDTH_PX,
-            };
-            if want_accent_w > 0.0 {
-                if flash_geom_changed || (slot.accent_width - want_accent_w).abs() > 0.05 {
-                    ui.window
-                        .set_motion_scalar(slot.tier_accent, PropertyKind::RectX, left_edge);
-                    ui.window.set_motion_scalar(
-                        slot.tier_accent,
-                        PropertyKind::RectW,
-                        want_accent_w,
-                    );
-                    ui.window
-                        .set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 1.0);
-                    slot.accent_width = want_accent_w;
-                }
-            } else if slot.accent_width > 0.0 || !slot.bar_initialized {
-                ui.window
-                    .set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 0.0);
-                ui.window
-                    .set_motion_scalar(slot.tier_accent, PropertyKind::RectW, 0.0);
-                slot.accent_width = 0.0;
-            }
-
-            let flash_action = pool
-                .flash_scratch
-                .get(vis_idx)
-                .copied()
-                .unwrap_or(SlotFlashAction::EnsureOff);
-            apply_slot_flash(ui.window, theme, slot, flash_action, force_styles);
-            slot.bar_initialized = true;
-        }
-    }
-
-    sync_jump_pill(
-        ui.window,
-        theme,
-        lang,
-        &mut pool.jump_pill,
-        scroll_offset > 0 && !rows.is_empty(),
-        missed_live_count,
-        force_styles,
-    );
-
-    let slot_h = slot_rect.size.height.value();
-    if !pool.shown || slot_h <= 0.5 {
-        pool.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
-    } else {
-        let effective_vp_len = if cap > 0 {
-            cap as f32 * eff_row_h
-        } else {
-            slot_h
-        };
-        pool.scrollbar.sync(
-            ui.window,
-            effective_vp_len,
-            rows.len() as f32 * eff_row_h,
-            scroll_offset as f32 * eff_row_h,
-        );
-    }
-}
-
-fn apply_slot_flash(
-    window: &mut Window,
-    theme: &Theme,
-    slot: &mut RowSlotDom,
-    action: SlotFlashAction,
-    force_styles: bool,
-) {
-    match action {
-        SlotFlashAction::TriggerFresh {
-            is_positive_impact,
-            peak_opacity,
-            duration_s,
-        } => {
-            if force_styles || slot.last_flash_positive != Some(is_positive_impact) {
-                let col = theme.market_color(is_positive_impact);
-                let _ = window
-                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
-                slot.last_flash_positive = Some(is_positive_impact);
-            }
-            window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
-            window.animate_scalar(
-                Some(slot.flash_bar),
-                PropertyKind::Opacity,
-                peak_opacity,
-                0.0,
-                TransitionCurve::Timed {
-                    duration_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-            slot.flash_active = true;
-        }
-        SlotFlashAction::KeepRunning => {}
-        SlotFlashAction::TransferRemaining {
-            is_positive_impact,
-            from_opacity,
-            remaining_s,
-        } => {
-            if force_styles || slot.last_flash_positive != Some(is_positive_impact) {
-                let col = theme.market_color(is_positive_impact);
-                let _ = window
-                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
-                slot.last_flash_positive = Some(is_positive_impact);
-            }
-            if from_opacity > 0.004 && remaining_s > 0.01 {
-                window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
-                window.animate_scalar(
-                    Some(slot.flash_bar),
-                    PropertyKind::Opacity,
-                    from_opacity,
-                    0.0,
-                    TransitionCurve::Timed {
-                        duration_s: remaining_s,
-                        easing: Easing::EaseOut,
-                        repeat: RepeatMode::Once,
-                    },
-                    0.0,
-                );
-                slot.flash_active = true;
-            } else if slot.flash_active {
-                window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-                slot.flash_active = false;
-            }
-        }
-        SlotFlashAction::EnsureOff => {
-            if slot.flash_active || !slot.bar_initialized {
-                window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-                slot.flash_active = false;
-            }
-        }
-    }
-}
-
-fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
-    if slot.active {
-        slot.active = false;
-        slot.last_translate_y = 0.0;
-        let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
-        window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
-        window.set_a11y_hidden(slot.row_node, true);
-    }
-    if slot.bar_initialized || slot.last_bar_w > 0.0 || slot.flash_active || slot.accent_width > 0.0
-    {
-        window.set_motion_scalar(slot.volume_bar, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(slot.volume_bar, PropertyKind::RectW, 0.0);
-        window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(slot.tier_accent, PropertyKind::RectW, 0.0);
-        slot.last_bar_w = 0.0;
-        slot.flash_active = false;
-        slot.accent_width = 0.0;
-        slot.bar_initialized = false;
-    }
-    slot.bound_id = None;
-}
-
-fn sync_jump_pill(
-    window: &mut Window,
-    theme: &Theme,
-    lang: &LanguageState,
-    pill: &mut JumpPillDom,
-    visible: bool,
-    missed_live_count: usize,
-    force: bool,
-) {
-    if !visible {
-        hide_jump_pill(window, theme, pill);
-        return;
-    }
-    let text = if missed_live_count > 0 {
-        t!(
-            lang.translate(),
-            "widget.liquidations.jump_latest_count",
-            count = missed_live_count
-        )
-    } else {
-        lang.text("widget.liquidations.jump_latest")
-    };
-    if !pill.visible || force {
-        pill.visible = true;
-        let _ = window.set_visual_style(pill.button, jump_pill_visual(theme, true));
-        window.set_pointer_transparent(pill.button, false);
-        window.set_a11y_hidden(pill.button, false);
-    }
-    if force || pill.last_text != text {
-        pill.last_text = text.clone();
-        window.set_text_content_paint_only(
-            pill.label,
-            TextContent::styled(
-                text.clone(),
-                header_text_style(theme, theme.palette.text_primary, TextAlign::Center),
-            ),
-        );
-        window.set_a11y(pill.button, accesskit::Role::Button, text, None);
-    }
-}
-
-fn hide_jump_pill(window: &mut Window, theme: &Theme, pill: &mut JumpPillDom) {
-    if !pill.visible {
-        return;
-    }
-    pill.visible = false;
-    let _ = window.set_visual_style(pill.button, jump_pill_visual(theme, false));
-    window.set_pointer_transparent(pill.button, true);
-    window.set_a11y_hidden(pill.button, true);
-}
-
-fn clear_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool) {
-    pool.visible_count = 0;
-    pool.keyed.clear();
-    for slot in &mut pool.rows {
-        deactivate_row_slot(window, slot);
-    }
-    hide_overlay_pair(window, &mut pool.hover);
-    pool.hover_slot = None;
-    hide_jump_pill(window, theme, &mut pool.jump_pill);
-    pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
-}
-
-fn restyle_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool, row_h: f32) {
-    pool.row_h_cell.set(effective_row_height(window, theme));
-    pool.scrollbar.sync_theme(window, theme);
-    let lay = data_row_layout(row_h, pool.split_mode);
-    for slot in &mut pool.rows {
-        let _ = window.set_layout_style(slot.row_node, lay.clone());
-        slot.last_bar_positive = None;
-        slot.last_flash_positive = None;
-        slot.last_venue_icon = None;
-    }
-    pool.hover.last_positive = None;
-    if pool.jump_pill.visible {
-        let _ = window.set_visual_style(pool.jump_pill.button, jump_pill_visual(theme, true));
-        Icon::new(IconName::ArrowLineUp)
-            .size(px(11.0))
-            .color(theme.palette.accent)
-            .update_node(window, pool.jump_pill.icon, theme.palette.accent);
-    }
-}
-
-fn sync_lane_hover_overlay(
-    window: &mut Window,
-    theme: &Theme,
-    pool: &mut StreamPool,
-    target: Option<(HoverTarget, PositionSide)>,
-    eff_row_h: f32,
-    hairline: f32,
-) {
-    let Some((t, side)) = target.filter(|(t, _)| t.lane == pool.lane) else {
-        hide_overlay_pair(window, &mut pool.hover);
-        pool.hover_slot = None;
-        return;
-    };
-    if !pool.shown || pool.visible_count == 0 || t.visible_slot >= pool.visible_count {
-        hide_overlay_pair(window, &mut pool.hover);
-        pool.hover_slot = None;
-        return;
-    }
-    let rect = window.node_screen_rect(pool.slot);
-    if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-        hide_overlay_pair(window, &mut pool.hover);
-        pool.hover_slot = None;
-        return;
-    }
-
-    let is_pos = matches!(side, PositionSide::Short);
-    let (row_y, row_h) = row_node_vertical_span(
-        window,
-        pool.rows.get(t.visible_slot).map(|s| s.row_node),
-        rect,
-        eff_row_h,
-        t.visible_slot,
-    );
-    if pool.hover.last_positive != Some(is_pos) {
-        let col = theme.market_color(is_pos);
-        let _ = window.set_visual_style(
-            pool.hover.edge_line,
-            VisualStyle::default().with_background(col.with_opacity(HOVER_EDGE_LINE_OPACITY)),
-        );
-        pool.hover.last_positive = Some(is_pos);
-    }
-    set_motion_rect(
-        window,
-        pool.hover.row_veil,
-        rect.origin.x.value(),
-        row_y,
-        rect.size.width.value(),
-        row_h,
-    );
-    window.set_motion_scalar(pool.hover.row_veil, PropertyKind::Opacity, 1.0);
-    set_motion_rect(
-        window,
-        pool.hover.edge_line,
-        rect.origin.x.value(),
-        row_y + row_h - hairline,
-        rect.size.width.value(),
-        hairline,
-    );
-    window.set_motion_scalar(pool.hover.edge_line, PropertyKind::Opacity, 1.0);
-    pool.hover.visible = true;
-    pool.hover_slot = Some(t.visible_slot);
-}
-
-fn hide_overlay_pair(window: &mut Window, pair: &mut OverlayQuadPair) {
-    if !pair.visible {
-        return;
-    }
-    pair.visible = false;
-    window.set_motion_scalar(pair.row_veil, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(pair.row_veil, PropertyKind::RectW, 0.0);
-    window.set_motion_scalar(pair.edge_line, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(pair.edge_line, PropertyKind::RectW, 0.0);
-}
-
-fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h: f32) {
-    window.set_motion_scalar(node, PropertyKind::RectX, x);
-    window.set_motion_scalar(node, PropertyKind::RectY, y);
-    window.set_motion_scalar(node, PropertyKind::RectW, w);
-    window.set_motion_scalar(node, PropertyKind::RectH, h);
-}
-
-fn volume_bar_visual(side_col: Color, tier: LiquidationTier) -> VisualStyle {
-    let (a0, a1) = match tier {
-        LiquidationTier::Normal => (0.04, 0.14),
-        LiquidationTier::Large => (0.09, 0.22),
-        LiquidationTier::Whale => (0.14, 0.30),
-    };
-    VisualStyle::default().with_gradient(GradientStyle {
-        kind: GradientKind::Horizontal,
-        start: side_col.with_opacity(a0),
-        end: side_col.with_opacity(a1),
-    })
-}
-
 fn side_badge_visual(theme: &Theme, is_positive_impact: bool) -> VisualStyle {
     let col = theme.market_color(is_positive_impact);
     VisualStyle::default()
         .with_background(col.with_opacity(0.14))
         .with_radius(theme.radius.base)
-}
-
-fn jump_pill_visual(theme: &Theme, visible: bool) -> VisualStyle {
-    let p = theme.palette;
-    VisualStyle::default()
-        .with_background(blend_over(p.glass_floating, p.canvas))
-        .with_radius(theme.radius.base)
-        .with_shadow(p.shadow_floating)
-        .with_opacity(if visible { 1.0 } else { 0.0 })
 }
 
 fn single_header_row_layout(shown: bool) -> LayoutStyle {
@@ -4404,19 +3992,6 @@ fn split_lane_slot_layout() -> LayoutStyle {
         .overflow_hidden()
 }
 
-fn data_row_layout(row_h: f32, split_mode: bool) -> LayoutStyle {
-    let (pad_x, gap_x) = if split_mode { (4.0, 4.0) } else { (8.0, 6.0) };
-    LayoutStyle::default()
-        .row()
-        .width_percent(1.0)
-        .height(px(row_h))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(pad_x), px(0.0)))
-        .align_center()
-        .gap(px(gap_x), px(0.0))
-        .overflow_hidden()
-}
-
 fn unified_instrument_col_layout() -> LayoutStyle {
     LayoutStyle::default()
         .flex_grow(1.0)
@@ -4431,17 +4006,11 @@ fn unified_price_col_layout(tier: UnifiedWidthTier) -> LayoutStyle {
         UnifiedWidthTier::Medium => 88.0,
         UnifiedWidthTier::Wide => 92.0,
     };
-    LayoutStyle::default()
-        .width(px(w))
-        .flex_shrink(0.0)
-        .overflow_hidden()
+    LayoutStyle::default().width(px(w)).flex_shrink(0.0)
 }
 
 fn unified_qty_col_layout(tier: UnifiedWidthTier) -> LayoutStyle {
-    let base = LayoutStyle::default()
-        .width(px(82.0))
-        .flex_shrink(0.0)
-        .overflow_hidden();
+    let base = LayoutStyle::default().width(px(82.0)).flex_shrink(0.0);
     if tier.shows_qty() {
         base
     } else {
@@ -4455,10 +4024,7 @@ fn unified_notional_col_layout(tier: UnifiedWidthTier) -> LayoutStyle {
         UnifiedWidthTier::Medium => 76.0,
         UnifiedWidthTier::Wide => 82.0,
     };
-    LayoutStyle::default()
-        .width(px(w))
-        .flex_shrink(0.0)
-        .overflow_hidden()
+    LayoutStyle::default().width(px(w)).flex_shrink(0.0)
 }
 
 fn unified_time_col_layout(tier: UnifiedWidthTier) -> LayoutStyle {
@@ -4467,10 +4033,7 @@ fn unified_time_col_layout(tier: UnifiedWidthTier) -> LayoutStyle {
         UnifiedWidthTier::Medium => 60.0,
         UnifiedWidthTier::Wide => 84.0,
     };
-    LayoutStyle::default()
-        .width(px(w))
-        .flex_shrink(0.0)
-        .overflow_hidden()
+    LayoutStyle::default().width(px(w)).flex_shrink(0.0)
 }
 
 fn split_instrument_col_layout() -> LayoutStyle {
@@ -4486,7 +4049,6 @@ fn split_price_col_layout() -> LayoutStyle {
         .flex_grow(1.0)
         .flex_basis(px(0.0))
         .min_width(px(0.0))
-        .overflow_hidden()
 }
 
 fn split_notional_col_layout() -> LayoutStyle {
@@ -4494,14 +4056,10 @@ fn split_notional_col_layout() -> LayoutStyle {
         .flex_grow(0.95)
         .flex_basis(px(0.0))
         .min_width(px(0.0))
-        .overflow_hidden()
 }
 
 fn split_time_col_layout(shown: bool) -> LayoutStyle {
-    let base = LayoutStyle::default()
-        .width(px(54.0))
-        .flex_shrink(0.0)
-        .overflow_hidden();
+    let base = LayoutStyle::default().width(px(54.0)).flex_shrink(0.0);
     if shown { base } else { base.display_none() }
 }
 
@@ -4513,15 +4071,11 @@ fn side_badge_box_layout() -> LayoutStyle {
         .flex_shrink(0.0)
         .align_center()
         .justify_center()
-        .overflow_hidden()
 }
 
 fn summary_metric_layout(show_usd: bool) -> LayoutStyle {
     let w = if show_usd { 104.0 } else { 42.0 };
-    LayoutStyle::default()
-        .width(px(w))
-        .flex_shrink(0.0)
-        .overflow_hidden()
+    LayoutStyle::default().width(px(w)).flex_shrink(0.0)
 }
 
 fn header_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
@@ -4541,32 +4095,6 @@ fn micro_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle 
     ts
 }
 
-fn symbol_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::CompactLabel, color);
-    ts.align = TextAlign::Start;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn side_badge_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Meta, color);
-    ts.align = TextAlign::Center;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
-    ts
-}
-
-fn numeric_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Numeric, color);
-    ts.align = align;
-    ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
-    ts
-}
-
 fn summary_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
     let mut ts = theme.text_style(TextRole::NumericCompact, color);
     ts.align = align;
@@ -4574,20 +4102,6 @@ fn summary_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyl
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
-}
-
-fn trailing_zero_spans(text: &SmolStr, dim_color: Color) -> Vec<TextSpan> {
-    let Some(start) = find_trailing_zero_start(text.as_str()) else {
-        return Vec::new();
-    };
-    vec![TextSpan {
-        start,
-        end: text.len(),
-        color: Some(dim_color),
-        font_weight: None,
-        font_slant: None,
-        underline: None,
-    }]
 }
 
 pub fn logical_row_height(theme: &Theme) -> f32 {
@@ -4603,61 +4117,6 @@ pub fn effective_row_height(window: &Window, theme: &Theme) -> f32 {
 fn row_inset_logical(window: &Window) -> f32 {
     let dpr = window.scale().value().max(1.0);
     snap_hairline_px(1.0, dpr) / dpr
-}
-
-fn row_node_vertical_span(
-    window: &Window,
-    row_node: Option<NodeId>,
-    slot_rect: LogicalRect,
-    eff_row_h: f32,
-    idx: usize,
-) -> (f32, f32) {
-    if let Some(node) = row_node {
-        let r = window.node_screen_rect(node);
-        if r.size.height.value() > 1.0 {
-            return (r.origin.y.value(), r.size.height.value());
-        }
-    }
-    (
-        slot_rect.origin.y.value() + (idx as f32) * eff_row_h,
-        eff_row_h,
-    )
-}
-
-fn pool_geometry_changed(
-    window: &Window,
-    pool: &StreamPool,
-    logical_h: f32,
-    eff_row_h: f32,
-    inset: f32,
-) -> bool {
-    if !pool.shown {
-        return false;
-    }
-    let rect = window.node_screen_rect(pool.slot);
-    if !rects_close(rect, pool.last_rect) {
-        return true;
-    }
-    if (logical_h - pool.last_logical_row_h).abs() > 0.05
-        || (eff_row_h - pool.last_eff_row_h).abs() > 0.05
-    {
-        return true;
-    }
-    if let Some(binding) = pool.keyed.bindings().first()
-        && let Some(first) = pool.rows.get(binding.slot)
-        && let Some(layout_row) = pool.rows.first()
-        && first.active
-        && first.bar_initialized
-    {
-        let r = window.node_screen_rect(layout_row.row_node);
-        if r.size.height.value() > 1.0 {
-            let expected_y = r.origin.y.value() + inset;
-            if (first.last_y - expected_y).abs() > 0.25 {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {

@@ -1,44 +1,47 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use data_core::address::EvmAddress;
+use i18n::locale::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    animation::PropertyKind,
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
+        color_swatch::{ColorSwatch, ColorSwatchHandle, ColorSwatchShape},
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
         forms::{FormField, SettingRow},
+        icon::IconName,
         input::{
             NumberInput, NumberInputHandle, SearchInput, SearchInputHandle, TextInput,
             TextInputHandle,
         },
-        navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{ConfirmDialog, ModalHandle, ModalPreset, ModalShell, Popover, PopoverHandle},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
+        surface::Separator,
         tabs::{
             TabBar, TabBarHandle, TabItem, underline_tab_indicator_visual,
             underline_tab_state_style, underline_tab_visual,
         },
+        text::{RetainedTextHandle, RetainedTextMode},
         toggle::{CheckState, Checkbox, CheckboxHandle, Switch, SwitchHandle},
-        virtual_list::KeyedSlotPool,
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowExtent, RowSlot, RowSlotHost, VirtualList,
+            VirtualListConfig, VirtualListHandle,
+        },
     },
-    interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::Separator,
-    },
-    math::{LogicalEdges, clamp_f32, clamp_f64, px},
+    interaction::{PopupAlign, PopupSide},
+    math::{LogicalEdges, clamp_f32, clamp_f64, px, scale_logical_length},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
+    style::{LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextAlign, TextContent},
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
     tree::NodeId,
@@ -48,7 +51,7 @@ use widget::services::LanguageState;
 use crate::{
     address_book::{
         AddressBookDocument, BundleId, COLOR_SLOT_COUNT, MAX_BUNDLES, MAX_REALTIME_WS_SLOTS,
-        MAX_WALLETS, WalletStreamMode,
+        MAX_WALLETS, WalletEntry, WalletStreamMode,
     },
     config::{
         AlertConfig, MAX_ALERT_NOTIONAL_USD, MAX_LIQ_DISTANCE_THRESHOLD_PCT,
@@ -62,11 +65,6 @@ use crate::{
         actions::{ActionSink, ViewAction, bump_counter, push_action},
         badge_sync::build_stream_tooltip,
         shell::single_line_ts,
-        text_sync::{
-            FixedBoxText, IntrinsicText, compute_visible_pool_count, configure_interactive,
-            effective_row_height, is_activate, mount_box_plain, mount_icon_px, mount_text_plain,
-            set_pointer_transparent,
-        },
     },
 };
 
@@ -74,7 +72,6 @@ const MANAGE_MODAL_W_PX: f32 = 640.0;
 const MANAGE_MODAL_MAX_H_PX: f32 = 580.0;
 const MANAGE_ROW_H_PX: f32 = 38.0;
 const MANAGE_LIST_H_PX: f32 = 380.0;
-const MANAGE_POOL_INIT_ROWS: usize = 12;
 const BUNDLE_ROW_H_PX: f32 = 40.0;
 const STACKED_MODAL_W_PX: f32 = 520.0;
 const BUNDLE_MODAL_MAX_H_PX: f32 = 580.0;
@@ -108,18 +105,31 @@ pub struct ManageModalDraft {
     pub list_scroll_y: f32,
 }
 
-struct ColorSwatchSlot {
-    container: NodeId,
-    dot: NodeId,
-    check_icon: NodeId,
+struct ManageWalletBindCtx<'a> {
+    actions: &'a ActionSink,
+    dispatcher: &'a Dispatcher,
+    stream_lookup: &'a dyn Fn(EvmAddress) -> WalletStreamStatus,
+    now_ms: i64,
+    ws_full: bool,
+    locale: Locale,
+    lang: &'a LanguageState,
+    pin_tip_on: SmolStr,
+    pin_tip_off: SmolStr,
+    bell_tip_on: SmolStr,
+    bell_tip_off: SmolStr,
+    ws_tip_normal: SmolStr,
+    ws_tip_full: SmolStr,
+    rest_tip_base: SmolStr,
+    seg_labels: [SmolStr; 2],
+    edit_lbl: SmolStr,
+    del_lbl: SmolStr,
 }
 
 struct ManageWalletRowSlot {
-    root: NodeId,
     color_stripe: NodeId,
     pin_btn: ButtonHandle,
-    name: FixedBoxText,
-    addr: FixedBoxText,
+    name: RetainedTextHandle,
+    addr: RetainedTextHandle,
     bell_btn: ButtonHandle,
     mode_seg: SegmentedControlHandle,
     edit_btn: ButtonHandle,
@@ -127,13 +137,172 @@ struct ManageWalletRowSlot {
     bound_addr: Rc<Cell<Option<EvmAddress>>>,
     bound_ws: Rc<Cell<bool>>,
     syncing_seg: Rc<Cell<bool>>,
-    visible: bool,
-    last_y: f32,
+    action_ctx: Rc<RefCell<Option<(ActionSink, Dispatcher)>>>,
     last_color: Option<Color>,
     last_pinned: Option<bool>,
     last_alerts_enabled: Option<bool>,
     last_ws_tip: SmolStr,
     last_rest_tip: SmolStr,
+    last_locale: Option<Locale>,
+}
+
+impl RowSlot for ManageWalletRowSlot {
+    type Item<'a> = &'a WalletEntry;
+    type Context<'a> = ManageWalletBindCtx<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        mount_manage_wallet_row(ctx, host.row_node)
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        _meta: &RowBindMeta,
+        entry: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if self.action_ctx.borrow().is_none() {
+            *self.action_ctx.borrow_mut() =
+                Some((Rc::clone(user.actions), user.dispatcher.clone()));
+        }
+        let theme = &ctx.theme;
+        let p = theme.palette;
+        let tr = user.lang.translate();
+
+        if self.last_locale != Some(user.locale) {
+            self.last_locale = Some(user.locale);
+            self.mode_seg.set_labels(ctx.window, &user.seg_labels);
+            ctx.window
+                .set_tooltip(self.edit_btn.root(), Some(user.edit_lbl.clone()));
+            ctx.window
+                .set_a11y_label(self.edit_btn.root(), user.edit_lbl.clone());
+            ctx.window
+                .set_tooltip(self.delete_btn.root(), Some(user.del_lbl.clone()));
+            ctx.window
+                .set_a11y_label(self.delete_btn.root(), user.del_lbl.clone());
+            self.last_pinned = None;
+            self.last_alerts_enabled = None;
+            self.last_ws_tip = SmolStr::default();
+            self.last_rest_tip = SmolStr::default();
+        }
+
+        let rebound = self.bound_addr.get() != Some(entry.address);
+        let is_ws = entry.stream_mode == WalletStreamMode::RealtimeWs;
+        self.bound_addr.set(Some(entry.address));
+        self.bound_ws.set(is_ws);
+
+        let stripe_col = p.follow_groups[(entry.color_slot as usize) % p.follow_groups.len()].dot;
+        if self.last_color != Some(stripe_col) {
+            self.last_color = Some(stripe_col);
+            let _ = ctx.window.set_visual_style(
+                self.color_stripe,
+                VisualStyle::default()
+                    .with_background(stripe_col)
+                    .with_radius(theme.radius.pill),
+            );
+        }
+
+        if self.last_pinned != Some(entry.pinned) {
+            self.last_pinned = Some(entry.pinned);
+            self.pin_btn.set_icon(
+                ctx.window,
+                if entry.pinned {
+                    IconName::PinFill
+                } else {
+                    IconName::Pin
+                },
+                theme,
+            );
+            self.pin_btn.set_active(ctx.window, entry.pinned, theme);
+            let tip = if entry.pinned {
+                user.pin_tip_on.clone()
+            } else {
+                user.pin_tip_off.clone()
+            };
+            ctx.window
+                .set_tooltip(self.pin_btn.root(), Some(tip.clone()));
+            ctx.window.set_a11y_label(self.pin_btn.root(), tip);
+        }
+
+        self.name
+            .set_text(ctx.window, entry.display_name().as_str());
+        self.addr
+            .set_text(ctx.window, format_short_address(entry.address).as_str());
+
+        if self.last_alerts_enabled != Some(entry.alerts_enabled) {
+            self.last_alerts_enabled = Some(entry.alerts_enabled);
+            self.bell_btn.set_icon(
+                ctx.window,
+                if entry.alerts_enabled {
+                    IconName::Bell
+                } else {
+                    IconName::BellSlash
+                },
+                theme,
+            );
+            let tip = if entry.alerts_enabled {
+                user.bell_tip_on.clone()
+            } else {
+                user.bell_tip_off.clone()
+            };
+            ctx.window
+                .set_tooltip(self.bell_btn.root(), Some(tip.clone()));
+            ctx.window.set_a11y_label(self.bell_btn.root(), tip);
+        }
+
+        self.syncing_seg.set(true);
+        self.mode_seg
+            .set_selected(ctx.window, usize::from(!is_ws), theme);
+        self.syncing_seg.set(false);
+
+        let stream = (user.stream_lookup)(entry.address);
+        let live_note = build_stream_tooltip(&stream, user.now_ms, tr);
+        let ws_base = if user.ws_full && !is_ws {
+            user.ws_tip_full.as_str()
+        } else {
+            user.ws_tip_normal.as_str()
+        };
+        let ws_tip = format_smolstr!("{ws_base} · {live_note}");
+        let rest_tip = format_smolstr!("{} · {live_note}", user.rest_tip_base);
+        let seg_btns = self.mode_seg.buttons();
+        if let Some(&ws_btn) = seg_btns.first()
+            && self.last_ws_tip != ws_tip
+        {
+            self.last_ws_tip = ws_tip.clone();
+            ctx.window.set_tooltip(ws_btn, Some(ws_tip));
+        }
+        if let Some(&rest_btn) = seg_btns.get(1)
+            && self.last_rest_tip != rest_tip
+        {
+            self.last_rest_tip = rest_tip.clone();
+            ctx.window.set_tooltip(rest_btn, Some(rest_tip));
+        }
+
+        if rebound {
+            ctx.window.cancel_node_animations(self.pin_btn.root());
+            ctx.window.cancel_node_animations(self.bell_btn.root());
+        }
+    }
+
+    fn deactivate_slot(&mut self, _window: &mut Window) {
+        self.bound_addr.set(None);
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        self.pin_btn.sync_theme(window, theme);
+        self.bell_btn.sync_theme(window, theme);
+        self.mode_seg.sync_theme(window, theme);
+        self.edit_btn.sync_theme(window, theme);
+        self.delete_btn.sync_theme(window, theme);
+        self.name.invalidate_style();
+        self.addr.invalidate_style();
+        self.last_color = None;
+        self.last_pinned = None;
+        self.last_alerts_enabled = None;
+        self.last_ws_tip = SmolStr::default();
+        self.last_rest_tip = SmolStr::default();
+        self.last_locale = None;
+    }
 }
 
 struct MountedManageModal {
@@ -148,15 +317,13 @@ struct MountedManageModal {
     notice_wrap: NodeId,
     notice_banner: AlertBannerHandle,
     notice_shown: bool,
-    list_host: NodeId,
     list_viewport_h: f32,
-    wallet_rows: Vec<ManageWalletRowSlot>,
-    wallet_pool: KeyedSlotPool<EvmAddress>,
-    wallet_scrollbar: OverlayScrollbarHandle,
+    wallet_list: VirtualListHandle<EvmAddress, ManageWalletRowSlot>,
+    wallet_keys_scratch: Vec<EvmAddress>,
     wallet_empty_lbl: NodeId,
     empty_shown: bool,
     bundles_tab_root: NodeId,
-    bundles_count_text: FixedBoxText,
+    bundles_count_text: RetainedTextHandle,
     new_bundle_btn: ButtonHandle,
     bundles_scroll: ScrollAreaHandle,
     bundles_body: NodeId,
@@ -167,7 +334,7 @@ struct MountedManageModal {
 struct MountedEditWalletModal {
     seq: u64,
     handle: ModalHandle,
-    color_swatches: Vec<ColorSwatchSlot>,
+    color_swatches: Vec<ColorSwatchHandle>,
     alerts_switch: SwitchHandle,
     cancel_btn: ButtonHandle,
     save_btn: ButtonHandle,
@@ -187,9 +354,9 @@ struct MountedBundleModal {
     error_wrap: NodeId,
     error_banner: AlertBannerHandle,
     error_shown: bool,
-    color_swatches: Vec<ColorSwatchSlot>,
+    color_swatches: Vec<ColorSwatchHandle>,
     include_subs_switch: SwitchHandle,
-    selected_count_text: IntrinsicText,
+    selected_count_text: RetainedTextHandle,
     members_search: SearchInputHandle,
     members_scroll: ScrollAreaHandle,
     member_rows: Vec<BundleMemberRow>,
@@ -325,7 +492,7 @@ impl ModalsHost {
             .manage
             .as_ref()
             .map_or(MANAGE_LIST_H_PX, |m| m.list_viewport_h);
-        let row_h = effective_row_height(MANAGE_ROW_H_PX, dpr);
+        let row_h = snapped_row_h(MANAGE_ROW_H_PX, dpr);
         let max_scroll = ((total_wallets as f32) * row_h - vp_h).max(0.0);
         self.draft.list_scroll_y = clamp_f32(self.draft.list_scroll_y + delta_y, 0.0, max_scroll);
     }
@@ -338,7 +505,7 @@ impl ModalsHost {
             .manage
             .as_ref()
             .map_or(MANAGE_LIST_H_PX, |m| m.list_viewport_h);
-        let row_h = effective_row_height(MANAGE_ROW_H_PX, dpr);
+        let row_h = snapped_row_h(MANAGE_ROW_H_PX, dpr);
         let max_scroll = ((total_wallets as f32) * row_h - vp_h).max(0.0);
         self.draft.list_scroll_y = clamp_f32(px_off, 0.0, max_scroll);
     }
@@ -380,8 +547,7 @@ impl ModalsHost {
             );
         let body = handle.body();
 
-        let tab_bar_root = mount_box_plain(
-            ctx,
+        let tab_bar_root = ctx.mount_box(
             body,
             LayoutStyle::default()
                 .column()
@@ -389,9 +555,9 @@ impl ModalsHost {
                 .height(px(ch.pane_toolbar.0 + 1.0))
                 .flex_shrink(0.0)
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
-        let tab_bar_row = mount_box_plain(
-            ctx,
+        let tab_bar_row = ctx.mount_box(
             tab_bar_root,
             LayoutStyle::default()
                 .row()
@@ -401,6 +567,7 @@ impl ModalsHost {
                 .padding(LogicalEdges::xy(sp.xs, px(0.0)))
                 .align_center()
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
         let a_tab = Rc::clone(&self.actions);
         let d_tab = self.dispatcher.clone();
@@ -425,8 +592,7 @@ impl ModalsHost {
         });
         Separator::horizontal().mount(ctx, tab_bar_root);
 
-        let padded_body = mount_box_plain(
-            ctx,
+        let padded_body = ctx.mount_box(
             body,
             LayoutStyle::default()
                 .column()
@@ -435,21 +601,21 @@ impl ModalsHost {
                 .min_height(px(0.0))
                 .padding(LogicalEdges::all(sp.md))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
 
         let show_wallets = self.draft.active_tab == 0;
-        let wallets_tab_root = mount_box_plain(
-            ctx,
+        let wallets_tab_root = ctx.mount_box(
             padded_body,
             if show_wallets {
                 manage_tab_root_layout(sp.sm)
             } else {
                 LayoutStyle::default().display_none()
             },
+            VisualStyle::default(),
         );
 
-        let top_bar = mount_box_plain(
-            ctx,
+        let top_bar = ctx.mount_box(
             wallets_tab_root,
             LayoutStyle::default()
                 .row()
@@ -457,6 +623,7 @@ impl ModalsHost {
                 .align_center()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let ws_used = book.permanent_ws_count();
         let ws_txt = tr.format(
@@ -485,10 +652,10 @@ impl ModalsHost {
             })
             .mount(ctx, top_bar);
 
-        let add_wrap = mount_box_plain(
-            ctx,
+        let add_wrap = ctx.mount_box(
             top_bar,
             LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+            VisualStyle::default(),
         );
         let a_ac = Rc::clone(&self.actions);
         let d_ac = self.dispatcher.clone();
@@ -514,12 +681,14 @@ impl ModalsHost {
                 push_action(&a_ab, &d_ab, ViewAction::ManageAddWalletSubmit);
             });
 
-        let notice_wrap =
-            mount_box_plain(ctx, wallets_tab_root, LayoutStyle::default().display_none());
+        let notice_wrap = ctx.mount_box(
+            wallets_tab_root,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
         let notice_banner = AlertBanner::new("", AlertTone::Info).mount(ctx, notice_wrap);
 
-        let list_host = mount_box_plain(
-            ctx,
+        let list_host = ctx.mount_box(
             wallets_tab_root,
             LayoutStyle::default()
                 .relative()
@@ -528,6 +697,7 @@ impl ModalsHost {
                 .flex_grow(1.0)
                 .min_height(px(MANAGE_LIST_H_PX))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
         let last_lh = Rc::new(Cell::new(0.0f32));
         let a_lr = Rc::clone(&self.actions);
@@ -543,20 +713,19 @@ impl ModalsHost {
                 );
             }
         });
-        for phase in [EventPhase::Target, EventPhase::Bubble] {
-            let a_lw = Rc::clone(&self.actions);
-            let d_lw = self.dispatcher.clone();
-            ctx.window.on_event(list_host, phase, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y != 0.0
-                {
-                    push_action(&a_lw, &d_lw, ViewAction::ManageListScrollDelta(delta_y));
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-        }
+        let a_lsb = Rc::clone(&self.actions);
+        let d_lsb = self.dispatcher.clone();
+        let wallet_list_cfg = VirtualListConfig::<EvmAddress>::new(
+            tr.text("widget.hyperliquid_wallet.manage.tab_wallets"),
+        )
+        .extent(RowExtent::Uniform(MANAGE_ROW_H_PX))
+        .overscan(2)
+        .hover_overlay(HoverOverlay::SingleRow)
+        .on_scroll(move |off| {
+            push_action(&a_lsb, &d_lsb, ViewAction::ManageListScrollTo(off));
+        });
+        let wallet_list =
+            VirtualList::<EvmAddress, ManageWalletRowSlot>::mount(ctx, list_host, wallet_list_cfg);
         let wallet_empty_lbl = ctx.mount_text(
             list_host,
             tr.text("widget.hyperliquid_wallet.empty.no_wallets_title"),
@@ -566,33 +735,17 @@ impl ModalsHost {
                 .display_none()
                 .padding(LogicalEdges::all(sp.md)),
         );
-        let mut wallet_rows = Vec::with_capacity(MANAGE_POOL_INIT_ROWS);
-        for _ in 0..MANAGE_POOL_INIT_ROWS {
-            wallet_rows.push(mount_manage_wallet_row(
-                ctx,
-                list_host,
-                lang,
-                &self.actions,
-                &self.dispatcher,
-            ));
-        }
-        let a_lsb = Rc::clone(&self.actions);
-        let d_lsb = self.dispatcher.clone();
-        let wallet_scrollbar = OverlayScrollbar::vertical().mount(ctx, list_host, move |off| {
-            push_action(&a_lsb, &d_lsb, ViewAction::ManageListScrollTo(off));
-        });
 
-        let bundles_tab_root = mount_box_plain(
-            ctx,
+        let bundles_tab_root = ctx.mount_box(
             padded_body,
             if show_wallets {
                 LayoutStyle::default().display_none()
             } else {
                 manage_tab_root_layout(sp.sm)
             },
+            VisualStyle::default(),
         );
-        let b_hdr = mount_box_plain(
-            ctx,
+        let b_hdr = ctx.mount_box(
             bundles_tab_root,
             LayoutStyle::default()
                 .row()
@@ -601,6 +754,7 @@ impl ModalsHost {
                 .justify_between()
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0),
+            VisualStyle::default(),
         );
         let b_cnt_ts = single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Start);
         let b_cnt_txt = format_smolstr!(
@@ -615,7 +769,13 @@ impl ModalsHost {
             b_cnt_ts.clone(),
             LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
         );
-        let bundles_count_text = FixedBoxText::new(b_cnt_node, b_cnt_txt, &b_cnt_ts);
+        let bundles_count_text = RetainedTextHandle::adopt(
+            b_cnt_node,
+            RetainedTextMode::FixedBox,
+            TextRole::Meta,
+            b_cnt_txt,
+            b_cnt_ts,
+        );
         let a_bn = Rc::clone(&self.actions);
         let d_bn = self.dispatcher.clone();
         let new_bundle_btn = Button::new(tr.text("widget.hyperliquid_wallet.manage.bundle_new"))
@@ -635,13 +795,13 @@ impl ModalsHost {
                     .height(px(MANAGE_LIST_H_PX)),
             )
             .mount(ctx, bundles_tab_root);
-        let bundles_body = mount_box_plain(
-            ctx,
+        let bundles_body = ctx.mount_box(
             bundles_scroll.viewport(),
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .gap(px(0.0), sp.xxs),
+            VisualStyle::default(),
         );
 
         self.manage = Some(MountedManageModal {
@@ -656,11 +816,9 @@ impl ModalsHost {
             notice_wrap,
             notice_banner,
             notice_shown: false,
-            list_host,
             list_viewport_h: MANAGE_LIST_H_PX,
-            wallet_rows,
-            wallet_pool: KeyedSlotPool::with_capacity(MANAGE_POOL_INIT_ROWS),
-            wallet_scrollbar,
+            wallet_list,
+            wallet_keys_scratch: Vec::with_capacity(16),
             wallet_empty_lbl,
             empty_shown: false,
             bundles_tab_root,
@@ -687,7 +845,7 @@ impl ModalsHost {
             return;
         };
         let theme = ctx.theme.clone();
-        let (p, sp) = (theme.palette, theme.spacing);
+        let sp = theme.spacing;
         let tr = lang.translate();
 
         let ws_used = book.permanent_ws_count();
@@ -768,202 +926,60 @@ impl ModalsHost {
         }
 
         let sorted_wallets = book.sorted_wallets_for_sidebar();
-        let total = sorted_wallets.len();
-        let show_empty = total == 0;
+        let show_empty = sorted_wallets.is_empty();
         if m.empty_shown != show_empty {
             m.empty_shown = show_empty;
             ctx.set_layout_style(
                 m.wallet_empty_lbl,
                 if show_empty {
-                    LayoutStyle::default().padding(LogicalEdges::all(sp.md))
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(0.0))
+                        .padding(LogicalEdges::all(sp.md))
                 } else {
                     LayoutStyle::default().display_none()
                 },
             );
         }
 
-        let dpr = ctx.window.scale().value();
-        let row_h = effective_row_height(MANAGE_ROW_H_PX, dpr);
-        let vp_rect = ctx.window.node_screen_rect(m.list_host);
-        let vp_h = if vp_rect.size.height.0 > 1.0 {
-            vp_rect.size.height.0
-        } else {
-            m.list_viewport_h.max(MANAGE_LIST_H_PX)
+        m.wallet_keys_scratch.clear();
+        m.wallet_keys_scratch
+            .extend(sorted_wallets.iter().map(|w| w.address));
+
+        if (m.wallet_list.scroll_y() - self.draft.list_scroll_y).abs() > 0.01 {
+            m.wallet_list
+                .set_scroll_y(ctx.window, self.draft.list_scroll_y);
+        }
+
+        let mut bind_ctx = ManageWalletBindCtx {
+            actions: &self.actions,
+            dispatcher: &self.dispatcher,
+            stream_lookup,
+            now_ms,
+            ws_full: ws_used >= MAX_REALTIME_WS_SLOTS,
+            locale: lang.current(),
+            lang,
+            pin_tip_on: tr.text("widget.hyperliquid_wallet.sidebar.unpin"),
+            pin_tip_off: tr.text("widget.hyperliquid_wallet.sidebar.pin"),
+            bell_tip_on: tr.text("widget.hyperliquid_wallet.manage.bell_enabled_tip"),
+            bell_tip_off: tr.text("widget.hyperliquid_wallet.manage.bell_disabled_tip"),
+            ws_tip_normal: tr.text("widget.hyperliquid_wallet.manage.ws_segment_tip"),
+            ws_tip_full: tr.text("widget.hyperliquid_wallet.manage.ws_segment_full_tip"),
+            rest_tip_base: tr.text("widget.hyperliquid_wallet.manage.rest_segment_tip"),
+            seg_labels: [
+                tr.text("widget.hyperliquid_wallet.manage.ws_segment"),
+                tr.text("widget.hyperliquid_wallet.manage.rest_segment"),
+            ],
+            edit_lbl: tr.text("widget.hyperliquid_wallet.context.edit_wallet"),
+            del_lbl: tr.text("widget.hyperliquid_wallet.context.delete_wallet"),
         };
-        let content_h = (total as f32) * row_h;
-        let max_scroll = (content_h - vp_h).max(0.0);
-        self.draft.list_scroll_y = clamp_f32(self.draft.list_scroll_y, 0.0, max_scroll);
-        let scroll_y = self.draft.list_scroll_y;
-        m.wallet_scrollbar
-            .sync(ctx.window, vp_h, content_h, scroll_y);
-
-        let needed = compute_visible_pool_count(vp_h, row_h, 2, MANAGE_POOL_INIT_ROWS);
-        if m.wallet_rows.len() < needed {
-            while m.wallet_rows.len() < needed {
-                m.wallet_rows.push(mount_manage_wallet_row(
-                    ctx,
-                    m.list_host,
-                    lang,
-                    &self.actions,
-                    &self.dispatcher,
-                ));
-            }
-            m.wallet_pool.ensure_capacity(m.wallet_rows.len());
-        }
-
-        let first = ((scroll_y / row_h).floor().max(0.0) as usize).min(total.saturating_sub(1));
-        let vis_count = ((vp_h / row_h).ceil() as usize + 2).min(m.wallet_rows.len());
-        let visible_end = (first + vis_count).min(total);
-        let visible_slice = if first < visible_end {
-            &sorted_wallets[first..visible_end]
-        } else {
-            &[]
-        };
-        if visible_slice.is_empty() {
-            m.wallet_pool.clear();
-        } else {
-            m.wallet_pool
-                .reconcile(visible_slice.iter().map(|e| e.address));
-        }
-
-        for &vac in m.wallet_pool.vacated() {
-            let slot = &mut m.wallet_rows[vac];
-            if slot.visible {
-                slot.visible = false;
-                slot.last_y = -10_000.0;
-                slot.bound_addr.set(None);
-                ctx.window
-                    .set_motion_scalar(slot.root, PropertyKind::TranslateY, -10_000.0);
-                ctx.window
-                    .set_motion_scalar(slot.root, PropertyKind::Opacity, 0.0);
-                ctx.window.set_pointer_transparent(slot.root, true);
-                ctx.window.set_a11y_hidden(slot.root, true);
-            }
-        }
-
-        let ws_full = ws_used >= MAX_REALTIME_WS_SLOTS;
-        let pin_tip_on = tr.text("widget.hyperliquid_wallet.sidebar.unpin");
-        let pin_tip_off = tr.text("widget.hyperliquid_wallet.sidebar.pin");
-        let bell_tip_on = tr.text("widget.hyperliquid_wallet.manage.bell_enabled_tip");
-        let bell_tip_off = tr.text("widget.hyperliquid_wallet.manage.bell_disabled_tip");
-        let ws_tip_normal = tr.text("widget.hyperliquid_wallet.manage.ws_segment_tip");
-        let ws_tip_full = tr.text("widget.hyperliquid_wallet.manage.ws_segment_full_tip");
-        let rest_tip_base = tr.text("widget.hyperliquid_wallet.manage.rest_segment_tip");
-
-        for binding in m.wallet_pool.bindings() {
-            let item_idx = first + binding.visible_index;
-            let entry = visible_slice[binding.visible_index];
-            let slot = &mut m.wallet_rows[binding.slot];
-            let y = (item_idx as f32) * row_h - scroll_y;
-            if !slot.visible || (slot.last_y - y).abs() > 0.05 {
-                ctx.window
-                    .set_motion_scalar(slot.root, PropertyKind::TranslateY, y);
-                slot.last_y = y;
-            }
-            if !slot.visible {
-                slot.visible = true;
-                ctx.window
-                    .set_motion_scalar(slot.root, PropertyKind::Opacity, 1.0);
-                ctx.window.set_pointer_transparent(slot.root, false);
-                ctx.window.set_a11y_hidden(slot.root, false);
-            }
-            let rebound = slot.bound_addr.get() != Some(entry.address);
-            let is_ws = entry.stream_mode == WalletStreamMode::RealtimeWs;
-            slot.bound_addr.set(Some(entry.address));
-            slot.bound_ws.set(is_ws);
-
-            let stripe_col =
-                p.follow_groups[(entry.color_slot as usize) % p.follow_groups.len()].dot;
-            if slot.last_color != Some(stripe_col) {
-                slot.last_color = Some(stripe_col);
-                let _ = ctx.window.set_visual_style(
-                    slot.color_stripe,
-                    VisualStyle::default()
-                        .with_background(stripe_col)
-                        .with_radius(theme.radius.pill),
-                );
-            }
-
-            if slot.last_pinned != Some(entry.pinned) {
-                slot.last_pinned = Some(entry.pinned);
-                slot.pin_btn.set_icon(
-                    ctx.window,
-                    if entry.pinned {
-                        IconName::PinFill
-                    } else {
-                        IconName::Pin
-                    },
-                    &theme,
-                );
-                slot.pin_btn.set_active(ctx.window, entry.pinned, &theme);
-                let tip = if entry.pinned {
-                    pin_tip_on.clone()
-                } else {
-                    pin_tip_off.clone()
-                };
-                ctx.window
-                    .set_tooltip(slot.pin_btn.root(), Some(tip.clone()));
-                ctx.window.set_a11y_label(slot.pin_btn.root(), tip);
-            }
-
-            slot.name.sync_text(ctx.window, entry.display_name());
-            slot.addr
-                .sync_text(ctx.window, format_short_address(entry.address));
-
-            if slot.last_alerts_enabled != Some(entry.alerts_enabled) {
-                slot.last_alerts_enabled = Some(entry.alerts_enabled);
-                slot.bell_btn.set_icon(
-                    ctx.window,
-                    if entry.alerts_enabled {
-                        IconName::Bell
-                    } else {
-                        IconName::BellSlash
-                    },
-                    &theme,
-                );
-                let tip = if entry.alerts_enabled {
-                    bell_tip_on.clone()
-                } else {
-                    bell_tip_off.clone()
-                };
-                ctx.window
-                    .set_tooltip(slot.bell_btn.root(), Some(tip.clone()));
-                ctx.window.set_a11y_label(slot.bell_btn.root(), tip);
-            }
-
-            slot.syncing_seg.set(true);
-            slot.mode_seg
-                .set_selected(ctx.window, usize::from(!is_ws), &theme);
-            slot.syncing_seg.set(false);
-
-            let stream = stream_lookup(entry.address);
-            let live_note = build_stream_tooltip(&stream, now_ms, tr);
-            let ws_base = if ws_full && !is_ws {
-                ws_tip_full.as_str()
-            } else {
-                ws_tip_normal.as_str()
-            };
-            let ws_tip = format_smolstr!("{ws_base} · {live_note}");
-            let rest_tip = format_smolstr!("{rest_tip_base} · {live_note}");
-            let seg_btns = slot.mode_seg.buttons();
-            if let Some(&ws_btn) = seg_btns.first()
-                && slot.last_ws_tip != ws_tip
-            {
-                slot.last_ws_tip = ws_tip.clone();
-                ctx.window.set_tooltip(ws_btn, Some(ws_tip));
-            }
-            if let Some(&rest_btn) = seg_btns.get(1)
-                && slot.last_rest_tip != rest_tip
-            {
-                slot.last_rest_tip = rest_tip.clone();
-                ctx.window.set_tooltip(rest_btn, Some(rest_tip));
-            }
-
-            if rebound {
-                ctx.window.cancel_node_animations(slot.pin_btn.root());
-                ctx.window.cancel_node_animations(slot.bell_btn.root());
-            }
-        }
+        m.wallet_list.sync_uniform(
+            ctx,
+            &m.wallet_keys_scratch,
+            |idx| sorted_wallets[idx],
+            &mut bind_ctx,
+        );
+        self.draft.list_scroll_y = m.wallet_list.scroll_y();
 
         let b_cnt_txt = format_smolstr!(
             "{} · {}/{}",
@@ -971,7 +987,8 @@ impl ModalsHost {
             book.bundles.len(),
             MAX_BUNDLES
         );
-        m.bundles_count_text.sync_text(ctx.window, b_cnt_txt);
+        m.bundles_count_text
+            .set_text(ctx.window, b_cnt_txt.as_str());
 
         if self.draft.active_tab == 1 {
             let mut bfp: u64 = 14_695_981_039_346_656_037 ^ (lang.current() as u64);
@@ -1049,20 +1066,20 @@ impl ModalsHost {
             );
         let body = handle.body();
 
-        let addr_block = mount_box_plain(
-            ctx,
+        let addr_block = ctx.mount_box(
             body,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .gap(px(0.0), sp.xxs),
+            VisualStyle::default(),
         );
-        mount_text_plain(
-            ctx,
+        ctx.mount_text(
             addr_block,
             tr.text("widget.hyperliquid_wallet.manage.address_label"),
             TextRole::Meta,
             p.text_muted,
+            LayoutStyle::default(),
         );
         let code_ts = single_line_ts(&theme, TextRole::Code, p.text_muted, TextAlign::Start);
         ctx.mount_text_styled(
@@ -1258,7 +1275,11 @@ impl ModalsHost {
             );
         let body = handle.body();
 
-        let error_wrap = mount_box_plain(ctx, body, LayoutStyle::default().display_none());
+        let error_wrap = ctx.mount_box(
+            body,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
         let error_banner = AlertBanner::new("", AlertTone::Danger).mount(ctx, error_wrap);
 
         let a_bn = Rc::clone(&self.actions);
@@ -1306,16 +1327,15 @@ impl ModalsHost {
                         })
                 });
 
-        let members_section = mount_box_plain(
-            ctx,
+        let members_section = ctx.mount_box(
             body,
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .gap(px(0.0), sp.xs),
+            VisualStyle::default(),
         );
-        let members_hdr = mount_box_plain(
-            ctx,
+        let members_hdr = ctx.mount_box(
             members_section,
             LayoutStyle::default()
                 .row()
@@ -1323,13 +1343,14 @@ impl ModalsHost {
                 .align_center()
                 .justify_between()
                 .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
         );
-        mount_text_plain(
-            ctx,
+        ctx.mount_text(
             members_hdr,
             tr.text("widget.hyperliquid_wallet.manage.bundle_members_label"),
             TextRole::ControlLabel,
             p.text_secondary,
+            LayoutStyle::default(),
         );
         let cnt = self.draft.bundle_members.len();
         let sel_cnt_txt = tr.format(
@@ -1343,7 +1364,13 @@ impl ModalsHost {
             cnt_ts.clone(),
             LayoutStyle::default().flex_shrink(0.0),
         );
-        let selected_count_text = IntrinsicText::new(cnt_node, sel_cnt_txt, &cnt_ts);
+        let selected_count_text = RetainedTextHandle::adopt(
+            cnt_node,
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::Meta,
+            sel_cnt_txt,
+            cnt_ts,
+        );
 
         let search_ph = tr.text("widget.hyperliquid_wallet.manage.bundle_members_search");
         let a_ms = Rc::clone(&self.actions);
@@ -1369,23 +1396,23 @@ impl ModalsHost {
                     .height(px(BUNDLE_MEMBERS_LIST_H_PX)),
             )
             .mount(ctx, members_section);
-        let members_list = mount_box_plain(
-            ctx,
+        let members_list = ctx.mount_box(
             members_scroll.viewport(),
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .gap(px(0.0), sp.xxs),
+            VisualStyle::default(),
         );
 
         let mut member_rows = Vec::with_capacity(book.wallets.len());
         if book.wallets.is_empty() {
-            mount_text_plain(
-                ctx,
+            ctx.mount_text(
                 members_list,
                 tr.text("widget.hyperliquid_wallet.empty.no_wallets_title"),
                 TextRole::Meta,
                 p.text_muted,
+                LayoutStyle::default(),
             );
         } else {
             for w in book.sorted_wallets_for_sidebar() {
@@ -1403,7 +1430,11 @@ impl ModalsHost {
                     addr.to_hex(),
                     w.tags.join(" ")
                 );
-                let row_wrap = mount_box_plain(ctx, members_list, bundle_member_row_layout(sp.xs));
+                let row_wrap = ctx.mount_box(
+                    members_list,
+                    bundle_member_row_layout(sp.xs),
+                    VisualStyle::default(),
+                );
                 let a_m = Rc::clone(&self.actions);
                 let d_m = self.dispatcher.clone();
                 let checkbox = Checkbox::new(
@@ -1515,7 +1546,7 @@ impl ModalsHost {
             "widget.hyperliquid_wallet.manage.bundle_selected_count",
             &[("count", &cnt)],
         );
-        m.selected_count_text.sync_text(window, txt);
+        m.selected_count_text.set_text(window, txt.as_str());
     }
 
     pub fn sync_bundle_members_filter(&mut self, window: &mut Window, theme: &Theme) {
@@ -1629,7 +1660,13 @@ impl ModalsHost {
             "widget.hyperliquid_wallet.stream.swap_description",
             &[("max", &MAX_REALTIME_WS_SLOTS), ("wallet", &target_label)],
         );
-        mount_text_plain(ctx, body, desc, TextRole::Body, p.text_secondary);
+        ctx.mount_text(
+            body,
+            desc,
+            TextRole::Body,
+            p.text_secondary,
+            LayoutStyle::default(),
+        );
 
         let mask = PrivacyMask::new(privacy);
         for w in book
@@ -1648,26 +1685,25 @@ impl ModalsHost {
                     .padding(LogicalEdges::xy(sp.sm, sp.xs))
                     .gap(sp.sm, px(0.0)),
             );
-            let info_col = mount_box_plain(
-                ctx,
+            let info_col = ctx.mount_box(
                 row,
                 LayoutStyle::default()
                     .column()
                     .flex_grow(1.0)
                     .min_width(px(0.0)),
+                VisualStyle::default(),
             );
-            mount_text_plain(
-                ctx,
+            ctx.mount_text(
                 info_col,
                 w.display_name(),
                 TextRole::ControlLabel,
                 p.text_primary,
+                LayoutStyle::default(),
             );
             let nav = engine
                 .state(w.address)
                 .map_or(0.0, |s| s.metrics.total_equity);
-            mount_text_plain(
-                ctx,
+            ctx.mount_text(
                 info_col,
                 format_smolstr!(
                     "{} · {}",
@@ -1676,6 +1712,7 @@ impl ModalsHost {
                 ),
                 TextRole::Meta,
                 p.text_muted,
+                LayoutStyle::default(),
             );
 
             let downgrade_addr = w.address;
@@ -1814,12 +1851,12 @@ impl ModalsHost {
                 anchor,
                 move |c, panel| {
                     let p = c.theme.palette;
-                    mount_text_plain(
-                        c,
+                    c.mount_text(
                         panel,
                         tr.text("widget.hyperliquid_wallet.alerts.title"),
                         TextRole::SectionTitle,
                         p.text_primary,
+                        LayoutStyle::default(),
                     );
                     let a0 = Rc::clone(&actions);
                     let d0 = dispatcher.clone();
@@ -2068,7 +2105,12 @@ impl ModalsHost {
         self.alerts_popover = None;
     }
 
-    pub fn on_theme_or_locale(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
+    pub fn on_theme_or_locale(
+        &mut self,
+        window: &mut Window,
+        theme: &Arc<Theme>,
+        lang: &LanguageState,
+    ) {
         let tr = lang.translate();
         if let Some(m) = self.manage.as_mut() {
             let tab_keys = [
@@ -2115,35 +2157,25 @@ impl ModalsHost {
                 window,
                 tr.text("widget.hyperliquid_wallet.manage.bundle_new"),
             );
-            m.wallet_scrollbar.sync_theme(window, theme);
-            m.bundles_scroll.sync_theme(window, theme);
-            m.bundles_count_text.invalidate_style();
-            m.last_bundles_fp = 0;
+            m.wallet_list.sync_theme(window, theme);
             let seg_labels = [
                 tr.text("widget.hyperliquid_wallet.manage.ws_segment"),
                 tr.text("widget.hyperliquid_wallet.manage.rest_segment"),
             ];
             let edit_lbl = tr.text("widget.hyperliquid_wallet.context.edit_wallet");
             let del_lbl = tr.text("widget.hyperliquid_wallet.context.delete_wallet");
-            for slot in &mut m.wallet_rows {
-                slot.pin_btn.sync_theme(window, theme);
-                slot.bell_btn.sync_theme(window, theme);
-                slot.mode_seg.sync_theme(window, theme);
-                slot.mode_seg.set_labels(window, &seg_labels);
-                slot.edit_btn.sync_theme(window, theme);
-                window.set_tooltip(slot.edit_btn.root(), Some(edit_lbl.clone()));
-                window.set_a11y_label(slot.edit_btn.root(), edit_lbl.clone());
-                slot.delete_btn.sync_theme(window, theme);
-                window.set_tooltip(slot.delete_btn.root(), Some(del_lbl.clone()));
-                window.set_a11y_label(slot.delete_btn.root(), del_lbl.clone());
-                slot.name.invalidate_style();
-                slot.addr.invalidate_style();
-                slot.last_color = None;
-                slot.last_pinned = None;
-                slot.last_alerts_enabled = None;
-                slot.last_ws_tip = SmolStr::default();
-                slot.last_rest_tip = SmolStr::default();
+            for key in &m.wallet_keys_scratch {
+                if let Some(slot) = m.wallet_list.slot_for_key_mut(key) {
+                    slot.mode_seg.set_labels(window, &seg_labels);
+                    window.set_tooltip(slot.edit_btn.root(), Some(edit_lbl.clone()));
+                    window.set_a11y_label(slot.edit_btn.root(), edit_lbl.clone());
+                    window.set_tooltip(slot.delete_btn.root(), Some(del_lbl.clone()));
+                    window.set_a11y_label(slot.delete_btn.root(), del_lbl.clone());
+                }
             }
+            m.bundles_scroll.sync_theme(window, theme);
+            m.bundles_count_text.invalidate_style();
+            m.last_bundles_fp = 0;
         }
         if let Some(m) = self.edit_wallet_modal.as_mut() {
             m.cancel_btn.sync_theme(window, theme);
@@ -2209,133 +2241,58 @@ fn mount_color_swatch_picker(
     actions: &ActionSink,
     dispatcher: &Dispatcher,
     make_action: fn(u8) -> ViewAction,
-) -> Vec<ColorSwatchSlot> {
+) -> Vec<ColorSwatchHandle> {
     let theme_arc = std::sync::Arc::clone(&ctx.theme);
     let theme: &Theme = &theme_arc;
     let (p, sp) = (theme.palette, theme.spacing);
     let active = active_slot % COLOR_SLOT_COUNT;
 
-    let wrap = mount_box_plain(
-        ctx,
+    let wrap = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .column()
             .width_percent(1.0)
             .gap(px(0.0), sp.xs),
+        VisualStyle::default(),
     );
-    mount_text_plain(ctx, wrap, label, TextRole::ControlLabel, p.text_secondary);
+    ctx.mount_text(
+        wrap,
+        label,
+        TextRole::ControlLabel,
+        p.text_secondary,
+        LayoutStyle::default(),
+    );
 
-    let row = mount_box_plain(
-        ctx,
+    let row = ctx.mount_box(
         wrap,
         LayoutStyle::default()
             .row()
             .align_center()
             .gap(sp.xs, px(0.0)),
+        VisualStyle::default(),
     );
     let mut swatches = Vec::with_capacity(usize::from(COLOR_SLOT_COUNT));
     for slot_i in 0..COLOR_SLOT_COUNT {
         let is_selected = slot_i == active;
-        let bg = if is_selected {
-            p.accent_soft
-        } else {
-            Color::TRANSPARENT
-        };
-        let container = ctx.mount_box(
-            row,
-            LayoutStyle::default()
-                .row()
-                .size(px(24.0), px(24.0))
-                .align_center()
-                .justify_center()
-                .flex_shrink(0.0),
-            VisualStyle::default()
-                .with_background(bg)
-                .with_radius(theme.radius.base),
-        );
-        configure_interactive(
-            ctx,
-            container,
-            accesskit::Role::RadioButton,
-            format_smolstr!("Color {}", slot_i + 1),
-            None,
-            false,
-            Cursor::Pointer,
-        );
-        ctx.window.set_a11y_selected(container, Some(is_selected));
-        ctx.window
-            .set_state_style(container, swatch_container_state_style(theme, is_selected));
+        let dot_color = p.follow_groups[(slot_i as usize) % p.follow_groups.len()].dot;
         let a_c = Rc::clone(actions);
         let d_c = dispatcher.clone();
-        ctx.window
-            .on_event(container, EventPhase::Target, move |ev, _| {
-                if is_activate(&ev.event) {
-                    push_action(&a_c, &d_c, make_action(slot_i));
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
+        let sw = ColorSwatch::new(dot_color)
+            .size(px(20.0))
+            .shape(ColorSwatchShape::Dot)
+            .selected(is_selected)
+            .a11y_label(format_smolstr!("Color {}", slot_i + 1))
+            .mount_with(ctx, row, move || {
+                push_action(&a_c, &d_c, make_action(slot_i));
             });
-
-        let dot_color = p.follow_groups[(slot_i as usize) % p.follow_groups.len()].dot;
-        let dot = ctx.mount_box(
-            container,
-            LayoutStyle::default()
-                .row()
-                .size(px(16.0), px(16.0))
-                .align_center()
-                .justify_center(),
-            VisualStyle::default()
-                .with_background(dot_color)
-                .with_radius(theme.radius.pill),
-        );
-        set_pointer_transparent(ctx, dot);
-        ctx.set_a11y_hidden(dot, true);
-
-        let check_icon = mount_icon_px(ctx, dot, IconName::Check, px(10.0).0, p.on_accent);
-        set_pointer_transparent(ctx, check_icon);
-        ctx.set_a11y_hidden(check_icon, true);
-        ctx.window.set_motion_scalar(
-            check_icon,
-            PropertyKind::Opacity,
-            if is_selected { 1.0 } else { 0.0 },
-        );
-
-        swatches.push(ColorSwatchSlot {
-            container,
-            dot,
-            check_icon,
-        });
+        swatches.push(sw);
     }
     swatches
 }
 
-fn swatch_container_state_style(theme: &Theme, selected: bool) -> NodeStateStyle {
-    let p = theme.palette;
-    let rest = if selected {
-        p.accent_soft
-    } else {
-        Color::TRANSPARENT
-    };
-    let hover = if selected {
-        p.accent_soft_hover
-    } else {
-        p.hover_veil
-    };
-    let press = if selected {
-        p.accent_soft_press
-    } else {
-        p.active_veil
-    };
-    NodeStateStyle::default()
-        .with_rest(StateStyleTarget::default().with_fill(rest))
-        .with_hover(StateStyleTarget::default().with_fill(hover))
-        .with_pressed(StateStyleTarget::default().with_fill(press))
-        .with_focus_ring(theme.focus_ring())
-}
-
 fn sync_color_swatches(
     window: &mut Window,
-    swatches: &mut [ColorSwatchSlot],
+    swatches: &mut [ColorSwatchHandle],
     active_slot: u8,
     theme: &Theme,
 ) {
@@ -2343,83 +2300,33 @@ fn sync_color_swatches(
     let active = active_slot % COLOR_SLOT_COUNT;
     for (idx, sw) in swatches.iter_mut().enumerate() {
         let is_selected = idx as u8 == active;
-        let bg = if is_selected {
-            p.accent_soft
-        } else {
-            Color::TRANSPARENT
-        };
-        let _ = window.set_visual_style(
-            sw.container,
-            VisualStyle::default()
-                .with_background(bg)
-                .with_radius(theme.radius.base),
-        );
-        window.set_state_style(
-            sw.container,
-            swatch_container_state_style(theme, is_selected),
-        );
-        window.set_a11y_selected(sw.container, Some(is_selected));
         let dot_color = p.follow_groups[idx % p.follow_groups.len()].dot;
-        let _ = window.set_visual_style(
-            sw.dot,
-            VisualStyle::default()
-                .with_background(dot_color)
-                .with_radius(theme.radius.pill),
-        );
-        Icon::new(IconName::Check)
-            .size(px(10.0))
-            .color(p.on_accent)
-            .update_node(window, sw.check_icon, p.on_accent);
-        window.set_motion_scalar(
-            sw.check_icon,
-            PropertyKind::Opacity,
-            if is_selected { 1.0 } else { 0.0 },
-        );
+        sw.set_color(window, dot_color, theme);
+        sw.set_selected(window, is_selected, theme);
     }
 }
 
-fn mount_manage_wallet_row(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    lang: &LanguageState,
-    actions: &ActionSink,
-    dispatcher: &Dispatcher,
-) -> ManageWalletRowSlot {
-    let theme_arc = std::sync::Arc::clone(&ctx.theme);
+fn mount_manage_wallet_row(ctx: &mut UiContext<'_>, row_node: NodeId) -> ManageWalletRowSlot {
+    let theme_arc = Arc::clone(&ctx.theme);
     let theme: &Theme = &theme_arc;
     let (p, sp) = (theme.palette, theme.spacing);
-    let tr = lang.translate();
 
-    let root = ctx.mount_surface(
-        parent,
-        SurfaceRole::FlatRow,
+    let inner = ctx.mount_box(
+        row_node,
         LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
             .row()
-            .width_percent(1.0)
-            .height(px(MANAGE_ROW_H_PX))
+            .fill()
+            .relative()
             .align_center()
             .padding(LogicalEdges::new(px(10.0), px(0.0), px(6.0), px(0.0)))
             .gap(sp.xs, px(0.0))
             .overflow_hidden(),
+        VisualStyle::default().with_radius(theme.radius.base),
     );
-    ctx.window.set_state_style(
-        root,
-        NodeStateStyle::default()
-            .with_rest(StateStyleTarget::default().with_fill(Color::TRANSPARENT))
-            .with_hover(StateStyleTarget::default().with_fill(p.hover_veil))
-            .with_pressed(StateStyleTarget::default().with_fill(p.active_veil)),
-    );
-    set_pointer_transparent(ctx, root);
-    ctx.set_a11y_hidden(root, true);
-    ctx.window
-        .set_motion_scalar(root, PropertyKind::TranslateY, -10_000.0);
-    ctx.window
-        .set_motion_scalar(root, PropertyKind::Opacity, 0.0);
+    ctx.window.set_pointer_transparent(inner, true);
 
     let color_stripe = ctx.mount_box(
-        root,
+        inner,
         LayoutStyle::default()
             .absolute()
             .inset_xy(px(0.0), px(8.0))
@@ -2428,39 +2335,38 @@ fn mount_manage_wallet_row(
             .with_background(p.follow_groups[0].dot)
             .with_radius(theme.radius.pill),
     );
-    set_pointer_transparent(ctx, color_stripe);
+    ctx.window.set_pointer_transparent(color_stripe, true);
     ctx.set_a11y_hidden(color_stripe, true);
 
     let bound_addr: Rc<Cell<Option<EvmAddress>>> = Rc::new(Cell::new(None));
     let bound_ws: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let syncing_seg: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let action_ctx: Rc<RefCell<Option<(ActionSink, Dispatcher)>>> = Rc::new(RefCell::new(None));
 
     let ba_pin = Rc::clone(&bound_addr);
-    let a_pin = Rc::clone(actions);
-    let d_pin = dispatcher.clone();
-    let pin_btn = Button::icon(
-        IconName::Pin,
-        tr.text("widget.hyperliquid_wallet.sidebar.pin"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, root, move || {
-        if let Some(addr) = ba_pin.get() {
-            push_action(&a_pin, &d_pin, ViewAction::TogglePinWallet(addr));
-        }
-    });
+    let act_pin = Rc::clone(&action_ctx);
+    let pin_btn = Button::icon(IconName::Pin, "")
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, inner, move || {
+            if let Some(addr) = ba_pin.get()
+                && let Some((actions, dispatcher)) = act_pin.borrow().as_ref()
+            {
+                push_action(actions, dispatcher, ViewAction::TogglePinWallet(addr));
+            }
+        });
 
-    let info_col = mount_box_plain(
-        ctx,
-        root,
+    let info_col = ctx.mount_box(
+        inner,
         LayoutStyle::default()
             .column()
             .flex_grow(1.0)
             .flex_shrink(1.0)
             .min_width(px(0.0))
             .overflow_hidden(),
+        VisualStyle::default(),
     );
-    set_pointer_transparent(ctx, info_col);
+    ctx.window.set_pointer_transparent(info_col, true);
     let n_ts = single_line_ts(
         theme,
         TextRole::CompactLabel,
@@ -2473,7 +2379,7 @@ fn mount_manage_wallet_row(
         n_ts.clone(),
         LayoutStyle::default().width_percent(1.0),
     );
-    set_pointer_transparent(ctx, nn);
+    ctx.window.set_pointer_transparent(nn, true);
     let a_ts = single_line_ts(theme, TextRole::Meta, p.text_dim, TextAlign::Start);
     let an = ctx.mount_text_styled(
         info_col,
@@ -2481,87 +2387,96 @@ fn mount_manage_wallet_row(
         a_ts.clone(),
         LayoutStyle::default().width_percent(1.0),
     );
-    set_pointer_transparent(ctx, an);
+    ctx.window.set_pointer_transparent(an, true);
 
     let ba_bell = Rc::clone(&bound_addr);
-    let a_bell = Rc::clone(actions);
-    let d_bell = dispatcher.clone();
-    let bell_btn = Button::icon(
-        IconName::Bell,
-        tr.text("widget.hyperliquid_wallet.manage.bell_enabled_tip"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, root, move || {
-        if let Some(addr) = ba_bell.get() {
-            push_action(&a_bell, &d_bell, ViewAction::ToggleWalletAlerts(addr));
-        }
-    });
+    let act_bell = Rc::clone(&action_ctx);
+    let bell_btn = Button::icon(IconName::Bell, "")
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, inner, move || {
+            if let Some(addr) = ba_bell.get()
+                && let Some((actions, dispatcher)) = act_bell.borrow().as_ref()
+            {
+                push_action(actions, dispatcher, ViewAction::ToggleWalletAlerts(addr));
+            }
+        });
 
     let ba_seg = Rc::clone(&bound_addr);
     let bws_seg = Rc::clone(&bound_ws);
     let sync_ev = Rc::clone(&syncing_seg);
-    let a_seg = Rc::clone(actions);
-    let d_seg = dispatcher.clone();
+    let act_seg = Rc::clone(&action_ctx);
     let mode_seg = SegmentedControl::new(
         vec![
-            SegmentedOption::new("ws", tr.text("widget.hyperliquid_wallet.manage.ws_segment")),
-            SegmentedOption::new(
-                "rest",
-                tr.text("widget.hyperliquid_wallet.manage.rest_segment"),
-            ),
+            SegmentedOption::new("ws", "WS"),
+            SegmentedOption::new("rest", "REST"),
         ],
         1,
     )
     .size(ControlSize::Xs)
-    .mount_with(ctx, root, move |idx| {
+    .mount_with(ctx, inner, move |idx| {
         if sync_ev.get() {
             return;
         }
-        if let Some(addr) = ba_seg.get() {
+        if let Some(addr) = ba_seg.get()
+            && let Some((actions, dispatcher)) = act_seg.borrow().as_ref()
+        {
             let cur_ws = bws_seg.get();
             if idx == 0 && !cur_ws {
-                push_action(&a_seg, &d_seg, ViewAction::RequestUpgradeWs(addr));
+                push_action(actions, dispatcher, ViewAction::RequestUpgradeWs(addr));
             } else if idx == 1 && cur_ws {
-                push_action(&a_seg, &d_seg, ViewAction::RequestDowngradeRest(addr));
+                push_action(actions, dispatcher, ViewAction::RequestDowngradeRest(addr));
             }
         }
     });
 
     let ba_ed = Rc::clone(&bound_addr);
-    let a_ed = Rc::clone(actions);
-    let d_ed = dispatcher.clone();
-    let edit_lbl = tr.text("widget.hyperliquid_wallet.context.edit_wallet");
-    let edit_btn = Button::icon(IconName::PencilSimpleLine, edit_lbl.clone())
+    let act_ed = Rc::clone(&action_ctx);
+    let edit_btn = Button::icon(IconName::PencilSimpleLine, "")
         .tone(ButtonTone::Ghost)
         .size(ControlSize::Xs)
-        .tooltip(edit_lbl)
-        .mount_with(ctx, root, move || {
-            if let Some(addr) = ba_ed.get() {
-                push_action(&a_ed, &d_ed, ViewAction::OpenManageModalEditWallet(addr));
+        .mount_with(ctx, inner, move || {
+            if let Some(addr) = ba_ed.get()
+                && let Some((actions, dispatcher)) = act_ed.borrow().as_ref()
+            {
+                push_action(
+                    actions,
+                    dispatcher,
+                    ViewAction::OpenManageModalEditWallet(addr),
+                );
             }
         });
 
     let ba_del = Rc::clone(&bound_addr);
-    let a_del = Rc::clone(actions);
-    let d_del = dispatcher.clone();
-    let del_lbl = tr.text("widget.hyperliquid_wallet.context.delete_wallet");
-    let delete_btn = Button::icon(IconName::Trash, del_lbl.clone())
+    let act_del = Rc::clone(&action_ctx);
+    let delete_btn = Button::icon(IconName::Trash, "")
         .tone(ButtonTone::Ghost)
         .size(ControlSize::Xs)
-        .tooltip(del_lbl)
-        .mount_with(ctx, root, move || {
-            if let Some(addr) = ba_del.get() {
-                push_action(&a_del, &d_del, ViewAction::RequestDeleteWallet(addr));
+        .mount_with(ctx, inner, move || {
+            if let Some(addr) = ba_del.get()
+                && let Some((actions, dispatcher)) = act_del.borrow().as_ref()
+            {
+                push_action(actions, dispatcher, ViewAction::RequestDeleteWallet(addr));
             }
         });
 
     ManageWalletRowSlot {
-        root,
         color_stripe,
         pin_btn,
-        name: FixedBoxText::new(nn, SmolStr::new_static(""), &n_ts),
-        addr: FixedBoxText::new(an, SmolStr::new_static(""), &a_ts),
+        name: RetainedTextHandle::adopt(
+            nn,
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
+            SmolStr::new_static(""),
+            n_ts,
+        ),
+        addr: RetainedTextHandle::adopt(
+            an,
+            RetainedTextMode::FixedBox,
+            TextRole::Meta,
+            SmolStr::new_static(""),
+            a_ts,
+        ),
         bell_btn,
         mode_seg,
         edit_btn,
@@ -2569,13 +2484,13 @@ fn mount_manage_wallet_row(
         bound_addr,
         bound_ws,
         syncing_seg,
-        visible: false,
-        last_y: -10_000.0,
+        action_ctx,
         last_color: None,
         last_pinned: None,
         last_alerts_enabled: None,
         last_ws_tip: SmolStr::default(),
         last_rest_tip: SmolStr::default(),
+        last_locale: None,
     }
 }
 
@@ -2594,12 +2509,12 @@ fn rebuild_bundles_body(
     let tr = lang.translate();
 
     if book.bundles.is_empty() {
-        mount_text_plain(
-            ctx,
+        ctx.mount_text(
             parent,
             tr.text("widget.hyperliquid_wallet.empty.no_bundles"),
             TextRole::Meta,
             p.text_muted,
+            LayoutStyle::default(),
         );
         return;
     }
@@ -2613,9 +2528,8 @@ fn rebuild_bundles_body(
     let meta_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
 
     for b in book.sorted_bundles_for_sidebar() {
-        let row = ctx.mount_surface(
+        let row = ctx.mount_box(
             parent,
-            SurfaceRole::FlatRow,
             LayoutStyle::default()
                 .relative()
                 .row()
@@ -2626,6 +2540,7 @@ fn rebuild_bundles_body(
                 .gap(sp.xs, px(0.0))
                 .flex_shrink(0.0)
                 .overflow_hidden(),
+            VisualStyle::default().with_radius(theme.radius.base),
         );
         ctx.window.set_state_style(
             row,
@@ -2646,7 +2561,7 @@ fn rebuild_bundles_body(
                 .with_background(stripe_col)
                 .with_radius(theme.radius.pill),
         );
-        set_pointer_transparent(ctx, stripe);
+        ctx.window.set_pointer_transparent(stripe, true);
         ctx.set_a11y_hidden(stripe, true);
 
         let bid_pin = b.id.clone();
@@ -2673,8 +2588,7 @@ fn rebuild_bundles_body(
             push_action(&a_p, &d_p, ViewAction::TogglePinBundle(bid_pin.clone()));
         });
 
-        let info = mount_box_plain(
-            ctx,
+        let info = ctx.mount_box(
             row,
             LayoutStyle::default()
                 .column()
@@ -2682,15 +2596,16 @@ fn rebuild_bundles_body(
                 .flex_shrink(1.0)
                 .min_width(px(0.0))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
-        set_pointer_transparent(ctx, info);
+        ctx.window.set_pointer_transparent(info, true);
         let n_node = ctx.mount_text_styled(
             info,
             b.name.clone(),
             name_ts.clone(),
             LayoutStyle::default().width_percent(1.0),
         );
-        set_pointer_transparent(ctx, n_node);
+        ctx.window.set_pointer_transparent(n_node, true);
         let cnt = b.members.len();
         let cnt_txt = if cnt == 1 {
             tr.format(
@@ -2718,7 +2633,7 @@ fn rebuild_bundles_body(
             meta_ts.clone(),
             LayoutStyle::default().width_percent(1.0),
         );
-        set_pointer_transparent(ctx, m_node);
+        ctx.window.set_pointer_transparent(m_node, true);
 
         let bid_ed = b.id.clone();
         let a_ed = Rc::clone(actions);
@@ -2752,6 +2667,20 @@ fn rebuild_bundles_body(
                 );
             });
     }
+}
+
+fn snapped_row_h(logical_px: f32, dpr: f32) -> f32 {
+    let scale = if dpr.is_finite() && dpr > 1.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let h = if logical_px.is_finite() && logical_px > 1.0 {
+        logical_px
+    } else {
+        1.0
+    };
+    scale_logical_length(h, scale).max(1.0) / scale
 }
 
 fn hash_str(mut h: u64, s: &str) -> u64 {

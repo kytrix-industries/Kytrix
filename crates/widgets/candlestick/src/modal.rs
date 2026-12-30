@@ -3,25 +3,23 @@ use std::{cell::RefCell, rc::Rc};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
-    color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
+        color_swatch::ColorSwatch,
+        icon::IconName,
         input::{SearchInput, TextInput},
-        navigation::ScrollArea,
+        list_item::ListItem,
         overlay::{ModalHandle, ModalPreset, ModalShell},
+        scroll_area::ScrollArea,
         toggle::{CheckState, Checkbox},
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        interactive::{attach_row_motion, wire_click_handler},
-    },
     math::{LogicalEdges, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, TextRole, Theme},
-    tree::{FocusPolicy, NodeId},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -319,95 +317,63 @@ impl IndicatorModal {
     ) {
         let p = ctx.theme.palette;
         let is_selected = self.selected == kind;
-        let bg = if is_selected {
-            p.accent_soft
-        } else {
-            Color::TRANSPARENT
-        };
-        let row = ctx.mount_box(
-            self.list_slot,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(30.0))
-                .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .align_center()
-                .gap(px(8.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default()
-                .with_background(bg)
-                .with_radius(ctx.theme.radius.base),
-        );
-        attach_row_motion(ctx, row, bg, false);
-        ctx.set_cursor(row, Cursor::Pointer);
-
         let label = lang.text(kind.label_key());
         let check_act = Rc::clone(&actions);
+        let sel_act = Rc::clone(&actions);
         let check_state = if enabled {
             CheckState::Checked
         } else {
             CheckState::Unchecked
         };
-        let cb_handle = Checkbox::new(label.clone(), check_state).mount_with(ctx, row, move || {
-            check_act
-                .borrow_mut()
-                .push(IndicatorModalAction::SetEnabled(kind, !enabled));
-        });
-        ctx.window
-            .on_event(cb_handle.root(), EventPhase::Target, |ev, _| {
-                if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
-                    Propagation::Stop
-                } else {
-                    Propagation::Continue
-                }
-            });
+        let _ = ListItem::new(label.clone())
+            .height(px(30.0))
+            .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+            .gap(px(8.0))
+            .selected(is_selected)
+            .mount_custom_with(
+                ctx,
+                self.list_slot,
+                |c, row| {
+                    let cb_handle =
+                        Checkbox::new(label.clone(), check_state).mount_with(c, row, move || {
+                            check_act
+                                .borrow_mut()
+                                .push(IndicatorModalAction::SetEnabled(kind, !enabled));
+                        });
+                    c.window
+                        .on_event(cb_handle.root(), EventPhase::Target, |ev, _| {
+                            if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
+                                Propagation::Stop
+                            } else {
+                                Propagation::Continue
+                            }
+                        });
 
-        let select_btn = ctx.mount_box(
-            row,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_width(px(0.0))
-                .align_center(),
-            VisualStyle::default(),
-        );
-        ctx.set_a11y(
-            select_btn,
-            accesskit::Role::ListBoxOption,
-            label.clone(),
-            None,
-        );
-        ctx.set_a11y_selected(select_btn, Some(is_selected));
-        ctx.set_focusable(select_btn, FocusPolicy::TabStop);
-        ctx.set_cursor(select_btn, Cursor::Pointer);
-
-        let mut ts = ctx.theme.text_style(
-            TextRole::Body,
-            if is_selected {
-                p.accent
-            } else {
-                p.text_primary
-            },
-        );
-        ts.wrap = TextWrap::NoWrap;
-        ts.overflow = TextOverflow::Ellipsis;
-        ts.max_lines = Some(1);
-        let txt = ctx.mount_text_styled(
-            select_btn,
-            label,
-            ts,
-            LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-        );
-        ctx.window.set_pointer_transparent(txt, true);
-
-        let sel_act = Rc::clone(&actions);
-        wire_click_handler(ctx, select_btn, false, move || {
-            sel_act
-                .borrow_mut()
-                .push(IndicatorModalAction::SelectKind(kind));
-        });
+                    let mut ts = c.theme.text_style(
+                        TextRole::Body,
+                        if is_selected {
+                            p.accent
+                        } else {
+                            p.text_primary
+                        },
+                    );
+                    ts.wrap = TextWrap::NoWrap;
+                    ts.overflow = TextOverflow::Ellipsis;
+                    ts.max_lines = Some(1);
+                    let txt = c.mount_text_styled(
+                        row,
+                        label,
+                        ts,
+                        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+                    );
+                    c.window.set_pointer_transparent(txt, true);
+                },
+                move || {
+                    sel_act
+                        .borrow_mut()
+                        .push(IndicatorModalAction::SelectKind(kind));
+                },
+            );
     }
 
     pub fn refresh_detail(
@@ -919,7 +885,6 @@ fn mount_line_series_editor(
     lang: &LanguageState,
     actions: Rc<RefCell<Vec<IndicatorModalAction>>>,
 ) {
-    let p = ctx.theme.palette;
     let can_remove = lines.len() > 1;
     for (index, line) in lines.iter().enumerate() {
         let row = ctx.mount_box(
@@ -1016,39 +981,24 @@ fn mount_line_series_editor(
         for ci in 0..(INDICATOR_PALETTE_LEN as u8) {
             let col = indicator_color(&ctx.theme, ci);
             let active = line.color_index == ci;
-            let mut sw_vis = VisualStyle::default()
-                .with_background(col)
-                .with_radius(ctx.theme.radius.base);
-            if active {
-                sw_vis = sw_vis.with_border(px(2.0), p.accent);
-            }
-            let sw = ctx.mount_box(
-                swatches,
-                LayoutStyle::default().size(px(16.0), px(16.0)),
-                sw_vis,
-            );
-            ctx.set_a11y(
-                sw,
-                accesskit::Role::Button,
-                format_smolstr!(
+            let sw_act = Rc::clone(&actions);
+            let _ = ColorSwatch::new(col)
+                .size(px(16.0))
+                .selected(active)
+                .a11y_label(format_smolstr!(
                     "{} {}",
                     lang.text("widget.candlestick.indicator.line_color"),
                     ci + 1
-                ),
-                None,
-            );
-            ctx.set_focusable(sw, FocusPolicy::TabStop);
-            ctx.set_cursor(sw, Cursor::Pointer);
-            let sw_act = Rc::clone(&actions);
-            wire_click_handler(ctx, sw, false, move || {
-                sw_act
-                    .borrow_mut()
-                    .push(IndicatorModalAction::SetLineColor {
-                        kind,
-                        index,
-                        color_index: ci,
-                    });
-            });
+                ))
+                .mount_with(ctx, swatches, move || {
+                    sw_act
+                        .borrow_mut()
+                        .push(IndicatorModalAction::SetLineColor {
+                            kind,
+                            index,
+                            color_index: ci,
+                        });
+                });
         }
 
         if can_remove {

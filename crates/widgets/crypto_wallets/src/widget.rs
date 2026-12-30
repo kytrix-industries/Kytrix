@@ -11,7 +11,7 @@ use kytrix_model::{
     ports::KytrixDataSource,
 };
 use smol_str::SmolStr;
-use ui::{controls::feedback::AlertTone, kit::icon::IconName};
+use ui::controls::{feedback::AlertTone, icon::IconName};
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
     descriptor::{WidgetCategory, WidgetDescriptor},
@@ -41,7 +41,7 @@ use crate::{
     sound::CRYPTO_WALLETS_SOUND_CUES,
     view::{
         CryptoWalletsView, HoverTarget, RowContextMenuParams, SyncPoolParams, ViewAction,
-        WalletHoverCard, WalletHoverPayload,
+        WalletHoverCard, WalletHoverPayload, effective_row_height,
     },
 };
 
@@ -94,8 +94,12 @@ pub struct CryptoWalletsWidget {
     batch_tally: Option<BatchAddTally>,
     dialog_notice_override: Option<(AlertTone, SmolStr, Option<SmolStr>)>,
     pending_scroll_anchor: Option<usize>,
+    pending_scroll_delta_rows: usize,
+    scroll_y_override: Option<f32>,
+    last_synced_scroll_y: f32,
     pending_flash: Vec<FlashCandidate>,
     stream_dirty: bool,
+    stream_width_only: bool,
     summary_dirty: bool,
     toolbar_dirty: bool,
     status_dirty: bool,
@@ -167,8 +171,12 @@ impl Widget for CryptoWalletsWidget {
             batch_tally: None,
             dialog_notice_override: None,
             pending_scroll_anchor: None,
+            pending_scroll_delta_rows: 0,
+            scroll_y_override: None,
+            last_synced_scroll_y: 0.0,
             pending_flash: Vec::with_capacity(16),
             stream_dirty: true,
+            stream_width_only: false,
             summary_dirty: true,
             toolbar_dirty: true,
             status_dirty: true,
@@ -257,12 +265,28 @@ impl Widget for CryptoWalletsWidget {
             .view
             .sync_responsive_layout(ctx.ui.window, &ctx.ui.theme)
         {
+            if self.scroll.offset > 0 {
+                let eff_h = effective_row_height(ctx.ui.window, self.view.responsive_tier());
+                self.scroll_y_override = Some(self.scroll.offset as f32 * eff_h);
+            }
             self.stream_dirty = true;
             self.summary_dirty = true;
             self.snap_summary_once = true;
         }
         if self.view.geometry_changed(ctx.ui.window) {
-            self.stream_dirty = true;
+            if !self.stream_dirty
+                && self.pending_flash.is_empty()
+                && self.scroll_y_override.is_none()
+                && self.pending_scroll_anchor.is_none()
+                && self.pending_scroll_delta_rows == 0
+                && self
+                    .view
+                    .can_rebind_width_only(ctx.ui.window, self.engine.filtered_len())
+            {
+                self.stream_width_only = true;
+            } else {
+                self.stream_dirty = true;
+            }
             self.summary_dirty = true;
             self.snap_summary_once = true;
         }
@@ -275,6 +299,7 @@ impl Widget for CryptoWalletsWidget {
 
         if ui_dirty
             || self.stream_dirty
+            || self.stream_width_only
             || self.summary_dirty
             || self.toolbar_dirty
             || self.status_dirty
@@ -437,6 +462,9 @@ impl CryptoWalletsWidget {
         self.batch_tally = None;
         self.dialog_notice_override = None;
         self.pending_scroll_anchor = None;
+        self.pending_scroll_delta_rows = 0;
+        self.scroll_y_override = Some(0.0);
+        self.last_synced_scroll_y = 0.0;
         self.suppress_alerts_during_warm = false;
         self.service_unavailable = false;
 
@@ -753,7 +781,11 @@ impl CryptoWalletsWidget {
                         any_ingested = true;
                         if outcome.matched_filter {
                             any_matched = true;
+                            let prev_offset = self.scroll.offset;
                             self.scroll.on_new_matched(outcome.inserted_filtered_pos);
+                            let delta = self.scroll.offset.saturating_sub(prev_offset);
+                            self.pending_scroll_delta_rows =
+                                self.pending_scroll_delta_rows.saturating_add(delta);
                         }
                         if let Some(meta) = outcome.meta {
                             if outcome.matched_filter && outcome.inserted_filtered_pos == Some(0) {
@@ -989,37 +1021,23 @@ impl CryptoWalletsWidget {
                         self.snap_summary_once = true;
                     }
                 }
-                ViewAction::Scroll(delta_y) => {
-                    let row_h = self.view.responsive_tier().row_height().max(1.0);
-                    let steps = if delta_y.abs() >= 12.0 {
-                        (delta_y / row_h).round() as isize
-                    } else if delta_y > 0.0 {
-                        1
-                    } else if delta_y < 0.0 {
-                        -1
+                ViewAction::SetScrollPx(scroll_y) => {
+                    let eff_h =
+                        effective_row_height(ctx.ui.window, self.view.responsive_tier()).max(1.0);
+                    let next_offset = if scroll_y.is_finite() && scroll_y > 0.0 {
+                        (scroll_y / eff_h).round() as usize
                     } else {
                         0
                     };
-                    if steps != 0 {
-                        let cap = self.compute_cap(ctx);
-                        let prev = self.scroll.offset;
-                        self.scroll
-                            .scroll_by_rows(-steps, self.engine.filtered_len(), cap);
-                        if self.scroll.offset != prev {
-                            self.pending_scroll_anchor = None;
-                            self.stream_dirty = true;
-                            self.hovered_target = None;
-                            self.hide_hover_card(ctx);
-                        }
-                    }
-                }
-                ViewAction::SetScrollOffset(next_offset) => {
                     let cap = self.compute_cap(ctx);
                     let prev = self.scroll.offset;
                     self.scroll
                         .set_offset(next_offset, self.engine.filtered_len(), cap);
-                    if self.scroll.offset != prev {
+                    if self.scroll.offset != prev
+                        || (scroll_y - self.last_synced_scroll_y).abs() > 0.5
+                    {
                         self.pending_scroll_anchor = None;
+                        self.pending_scroll_delta_rows = 0;
                         self.stream_dirty = true;
                         self.hovered_target = None;
                         self.hide_hover_card(ctx);
@@ -1028,9 +1046,11 @@ impl CryptoWalletsWidget {
                 ViewAction::JumpToLatest => {
                     self.scroll.jump_to_latest();
                     self.pending_scroll_anchor = None;
+                    self.pending_scroll_delta_rows = 0;
+                    self.scroll_y_override = Some(0.0);
                     self.stream_dirty = true;
                 }
-                ViewAction::HoverMove(pos) => {
+                ViewAction::HoverRow(hovered) => {
                     if self.view.is_filter_popup_open()
                         || self.view.is_reminder_popup_open()
                         || self.view.is_context_menu_open()
@@ -1038,41 +1058,27 @@ impl CryptoWalletsWidget {
                     {
                         if self.hovered_target.is_some() {
                             self.hovered_target = None;
-                            self.view
-                                .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, None);
                             self.hide_hover_card(ctx);
                         }
                     } else {
-                        let target = self.view.hit_test_row(
-                            ctx.ui.window,
-                            pos,
-                            self.scroll.offset,
-                            &self.engine,
-                        );
+                        let visible_start = self.view.visible_range().start;
+                        let target = hovered.and_then(|(idx, id)| {
+                            let meta = self.engine.filtered_meta(idx)?;
+                            (meta.id == id).then_some(HoverTarget {
+                                index: idx,
+                                visible_slot: idx.saturating_sub(visible_start),
+                                transfer_id: id,
+                            })
+                        });
                         if target != self.hovered_target {
                             self.hovered_target = target;
-                            let overlay = target.and_then(|t| {
-                                self.engine
-                                    .filtered_meta(t.index)
-                                    .map(|m| (t, m.direction()))
-                            });
-                            self.view
-                                .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, overlay);
                             self.sync_hover_card(ctx, target);
                         }
                     }
                 }
-                ViewAction::HoverLeave => {
-                    self.hovered_target = None;
-                    self.view
-                        .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, None);
-                    self.hide_hover_card(ctx);
-                }
-                ViewAction::ClickRow(pos) => {
-                    if let Some(target) =
-                        self.view
-                            .hit_test_row(ctx.ui.window, pos, self.scroll.offset, &self.engine)
-                        && let Some(meta) = self.engine.filtered_meta(target.index)
+                ViewAction::ClickRow(idx, id) => {
+                    if let Some(meta) = self.engine.filtered_meta(idx)
+                        && meta.id == id
                     {
                         let monitored_addr = self.primary_monitored_address(meta);
                         let tx_hash = self.engine.payload(meta).map_or("", |p| p.tx_hash.as_str());
@@ -1086,15 +1092,11 @@ impl CryptoWalletsWidget {
                         ctx.host.open_url(&url);
                     }
                 }
-                ViewAction::OpenRowContextMenu(pos) => {
-                    if let Some(target) =
-                        self.view
-                            .hit_test_row(ctx.ui.window, pos, self.scroll.offset, &self.engine)
-                        && let Some(meta) = self.engine.filtered_meta(target.index).copied()
+                ViewAction::OpenRowContextMenu(idx, id, pos) => {
+                    if let Some(meta) = self.engine.filtered_meta(idx).copied()
+                        && meta.id == id
                     {
                         self.hovered_target = None;
-                        self.view
-                            .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, None);
                         self.hide_hover_card(ctx);
                         let params = self.build_context_menu_params(pos, &meta);
                         self.view.open_row_context_menu(
@@ -1446,6 +1448,8 @@ impl CryptoWalletsWidget {
         );
         self.scroll.jump_to_latest();
         self.pending_scroll_anchor = None;
+        self.pending_scroll_delta_rows = 0;
+        self.scroll_y_override = Some(0.0);
     }
 
     fn compute_cap(&self, ctx: &WidgetContext<'_>) -> usize {
@@ -1625,7 +1629,7 @@ impl CryptoWalletsWidget {
 
         if !self.signed_in {
             self.view
-                .clear_content(ctx.ui.window, &ctx.ui.theme, &ctx.host.language);
+                .clear_content(&mut ctx.ui, &ctx.host.language, &self.engine);
             let notice = self.empty_notice_message(ctx);
             self.view
                 .sync_empty_notice(ctx.ui.window, &ctx.ui.theme, notice, true);
@@ -1637,21 +1641,33 @@ impl CryptoWalletsWidget {
         }
 
         let cap = self.compute_cap(ctx);
+        let eff_h = effective_row_height(ctx.ui.window, self.view.responsive_tier());
         if let Some(anchor) = self.pending_scroll_anchor.take() {
             self.scroll
                 .set_offset(anchor, self.engine.filtered_len(), cap);
+            self.scroll_y_override = Some(self.scroll.offset as f32 * eff_h);
+            self.pending_scroll_delta_rows = 0;
         } else {
             self.scroll.clamp_to(self.engine.filtered_len(), cap);
+            if self.pending_scroll_delta_rows > 0 {
+                let delta_px = self.pending_scroll_delta_rows as f32 * eff_h;
+                let base_y = self
+                    .scroll_y_override
+                    .unwrap_or_else(|| self.view.scroll_y());
+                self.scroll_y_override = Some(base_y + delta_px);
+                self.pending_scroll_delta_rows = 0;
+            }
         }
 
         if force || self.stream_dirty || !self.pending_flash.is_empty() {
             self.stream_dirty = false;
+            self.stream_width_only = false;
             let tz_offset = ctx.host.current_time_zone(ctx.reactive);
             let candidates = std::mem::take(&mut self.pending_flash);
             let params = SyncPoolParams {
                 scroll_offset: self.scroll.offset,
+                scroll_y_override: self.scroll_y_override.take(),
                 missed_live_count: self.scroll.missed_live_count,
-                cap,
                 tz_offset,
                 allow_flash: !self.suppress_alerts_during_warm,
                 force_styles: force,
@@ -1664,28 +1680,30 @@ impl CryptoWalletsWidget {
                 &mut self.flash,
                 &candidates,
             );
+            self.last_synced_scroll_y = self.view.scroll_y();
             let notice = self.empty_notice_message(ctx);
             self.view
                 .sync_empty_notice(ctx.ui.window, &ctx.ui.theme, notice, force);
 
             if let Some(target) = self.hovered_target {
-                let refreshed = self.engine.filtered_meta(target.index).and_then(|meta| {
-                    if meta.id == target.transfer_id {
-                        Some((target, meta.direction()))
-                    } else {
-                        None
-                    }
-                });
-                if refreshed.is_none() {
+                let still_valid = self
+                    .engine
+                    .filtered_meta(target.index)
+                    .is_some_and(|meta| meta.id == target.transfer_id);
+                if !still_valid {
                     self.hovered_target = None;
-                    self.view
-                        .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, None);
                     self.hide_hover_card(ctx);
-                } else {
-                    self.view
-                        .sync_hover_overlay(ctx.ui.window, &ctx.ui.theme, refreshed);
                 }
             }
+        } else if self.stream_width_only {
+            self.stream_width_only = false;
+            let tz_offset = ctx.host.current_time_zone(ctx.reactive);
+            self.view.rebind_visible_width_only(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &self.engine,
+                tz_offset,
+            );
         }
 
         if force || self.summary_dirty {
@@ -1752,7 +1770,11 @@ impl CryptoWalletsWidget {
             self.hide_hover_card(ctx);
             return;
         };
-        let Some(anchor) = self.view.row_node(t.visible_slot) else {
+        let Some(anchor) = self
+            .view
+            .row_node_for_key(t.transfer_id)
+            .or_else(|| self.view.row_node(t.visible_slot))
+        else {
             self.hide_hover_card(ctx);
             return;
         };

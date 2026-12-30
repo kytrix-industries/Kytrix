@@ -2,10 +2,11 @@ use market_model::prediction::PredictionLegRef;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::{BarInstance, ChartContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
+    canvas::{BarInstance, CanvasContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
-    finance::plot_frame::{
-        PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair,
+    controls::plot::{
+        scale::{AxisScale, PlotRect, compute_nice_scale},
+        series::{LayerPool, push_horizontal_grid, push_vertical_crosshair},
     },
     math::{LogicalPoint, clamp_f32, clamp_f64, px},
     theme::Theme,
@@ -230,7 +231,7 @@ pub fn sample_series_at_ts(
                     let prob = logit_to_prob(l);
                     let point_y = if ctx.plot.height.is_finite() && ctx.plot.height > 0.0 {
                         ctx.plot
-                            .value_to_y(l, ctx.y_transform.lo, ctx.y_transform.hi)
+                            .value_to_y_linear(l, ctx.y_transform.lo, ctx.y_transform.hi)
                     } else {
                         ctx.plot.y + ctx.plot.height
                     };
@@ -258,6 +259,7 @@ pub struct PredictionSceneScratch {
     pub grid_ys: Vec<f32>,
     pub depth_bid_pts: Vec<LogicalPoint>,
     pub depth_ask_pts: Vec<LogicalPoint>,
+    pub layer_pool: LayerPool,
     x_tick_cache: Vec<((i64, u8, i32, i18n::locale::Locale), SmolStr)>,
 }
 
@@ -354,7 +356,7 @@ impl YScaleTransform {
             ChartScale::Logit => prob_to_logit(prob),
             ChartScale::Auto | ChartScale::ZeroToHundred => clamp_f64(prob, 0.0, 1.0),
         };
-        plot.value_to_y(val, self.lo, self.hi)
+        plot.value_to_y_linear(val, self.lo, self.hi)
     }
 
     pub fn y_to_prob(&self, y: f32, plot: PlotRect) -> f64 {
@@ -399,7 +401,12 @@ impl YScaleTransform {
             }
             ChartScale::Auto => {
                 let target_ticks = ((plot.height / 28.0).floor() as usize).clamp(2, 5);
-                let nice = compute_nice_scale(self.lo * 100.0, self.hi * 100.0, target_ticks);
+                let nice = compute_nice_scale(
+                    self.lo * 100.0,
+                    self.hi * 100.0,
+                    target_ticks,
+                    AxisScale::Linear,
+                );
                 let mut out = Vec::with_capacity(nice.ticks.len());
                 let mut last_y: Option<f32> = None;
                 for pct in nice.ticks {
@@ -505,7 +512,7 @@ impl Default for BaseSceneOptions {
 
 #[derive(Clone, Debug)]
 pub struct BaseScene {
-    pub content: ChartContent,
+    pub content: CanvasContent,
     pub plot: PlotRect,
     pub viewport: ChartViewport,
     pub y_transform: YScaleTransform,
@@ -826,7 +833,7 @@ pub fn build_base_scene(
     scratch: &mut PredictionSceneScratch,
 ) -> BaseScene {
     scratch.clear();
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
 
     if series_inputs.is_empty()
         || !viewport.has_data
@@ -923,6 +930,7 @@ pub fn build_base_scene(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         theme.palette.grid_line,
@@ -1370,7 +1378,7 @@ pub struct HoverEval {
     pub future_dimming_x: Option<f32>,
     pub series_values: Vec<HoverSeriesSample>,
     pub ruler: Option<RangeRulerEval>,
-    pub hover_content: ChartContent,
+    pub hover_content: CanvasContent,
     pub x_pill_label: SmolStr,
     pub y_pill_label: SmolStr,
 }
@@ -1418,7 +1426,7 @@ pub fn evaluate_hover(
     );
     let cursor_prob = base.y_transform.y_to_prob(clamped_y, plot);
 
-    let mut hover_content = ChartContent::new();
+    let mut hover_content = CanvasContent::new();
 
     let future_dimming_x = if future_dimming {
         let right = plot.x + plot.width;
@@ -1533,7 +1541,14 @@ pub fn evaluate_hover(
         }
     });
 
-    push_vertical_crosshair(&mut hover_content, plot, snapped_x, theme.palette.text_dim);
+    let mut crosshair_pool = LayerPool::new();
+    push_vertical_crosshair(
+        &mut hover_content,
+        &mut crosshair_pool,
+        plot,
+        snapped_x,
+        theme.palette.text_dim,
+    );
     if !discs.is_empty() {
         hover_content.push_discs(discs);
     }
@@ -1565,7 +1580,7 @@ pub struct DistributionMarker {
 
 #[derive(Clone, Debug)]
 pub struct DistributionScene {
-    pub content: ChartContent,
+    pub content: CanvasContent,
     pub plot: PlotRect,
     pub x_ticks: Vec<XTick>,
     pub left_y_ticks: Vec<AxisTick>,
@@ -1583,7 +1598,7 @@ pub fn build_distribution_scene(
     scratch: &mut PredictionSceneScratch,
 ) -> DistributionScene {
     scratch.clear();
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
     let Some(dist) = dist else {
         return DistributionScene {
             content,
@@ -1626,14 +1641,14 @@ pub fn build_distribution_scene(
         .max(0.05);
     let pdf_top = (max_pdf * 1.15).min(1.0);
 
-    let left_scale = compute_nice_scale(0.0, pdf_top * 100.0, 4);
+    let left_scale = compute_nice_scale(0.0, pdf_top * 100.0, 4, AxisScale::Linear);
     let left_y_ticks: Vec<AxisTick> = left_scale
         .ticks
         .iter()
         .map(|&pct| {
             let p = pct * 0.01;
             AxisTick {
-                y: plot.value_to_y(p, 0.0, pdf_top),
+                y: plot.value_to_y_linear(p, 0.0, pdf_top),
                 label: format_odds_axis(p, OddsUnit::Percent),
             }
         })
@@ -1641,7 +1656,7 @@ pub fn build_distribution_scene(
     let right_y_ticks: Vec<AxisTick> = [0.0, 0.25, 0.50, 0.75, 1.0]
         .iter()
         .map(|&p| AxisTick {
-            y: plot.value_to_y(p, 0.0, 1.0),
+            y: plot.value_to_y_linear(p, 0.0, 1.0),
             label: format_odds_axis(p, OddsUnit::Percent),
         })
         .collect();
@@ -1652,6 +1667,7 @@ pub fn build_distribution_scene(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         theme.palette.grid_line,
@@ -1671,7 +1687,7 @@ pub fn build_distribution_scene(
     for (idx, bucket) in dist.buckets.iter().enumerate() {
         let xc = plot.index_to_x(idx, n);
         if has_24h_comparison && let Some(p24) = bucket.pdf_24h_ago {
-            let y24 = plot.value_to_y(p24, 0.0, pdf_top);
+            let y24 = plot.value_to_y_linear(p24, 0.0, pdf_top);
             scratch.bars.push(BarInstance::volume_bar(
                 xc - bar_w * 0.18,
                 (bar_w * 0.55).max(2.0),
@@ -1680,7 +1696,7 @@ pub fn build_distribution_scene(
                 theme.palette.text_dim.with_opacity(0.45),
             ));
         }
-        let y_pdf = plot.value_to_y(bucket.pdf, 0.0, pdf_top);
+        let y_pdf = plot.value_to_y_linear(bucket.pdf, 0.0, pdf_top);
         let pdf_x = if has_24h_comparison {
             xc + bar_w * 0.14
         } else {
@@ -1699,10 +1715,10 @@ pub fn build_distribution_scene(
             theme.series_color(0).with_opacity(0.75),
         ));
 
-        let y_cdf = plot.value_to_y(bucket.cdf, 0.0, 1.0);
+        let y_cdf = plot.value_to_y_linear(bucket.cdf, 0.0, 1.0);
         cdf_pts.push(LogicalPoint::new(px(xc), px(y_cdf)));
         if let Some(c24) = bucket.cdf_24h_ago {
-            let y_c24 = plot.value_to_y(c24, 0.0, 1.0);
+            let y_c24 = plot.value_to_y_linear(c24, 0.0, 1.0);
             cdf_24h_pts.push(LogicalPoint::new(px(xc), px(y_c24)));
         }
 
@@ -1820,7 +1836,7 @@ fn map_strike_to_x(dist: &ImpliedDistribution, value: f64, plot: PlotRect) -> f3
 
 #[derive(Clone, Debug)]
 pub struct DepthScene {
-    pub content: ChartContent,
+    pub content: CanvasContent,
     pub plot: PlotRect,
     pub x_ticks: Vec<XTick>,
     pub y_ticks: Vec<AxisTick>,
@@ -1838,7 +1854,7 @@ pub fn build_depth_scene(
     scratch: &mut PredictionSceneScratch,
 ) -> DepthScene {
     scratch.clear();
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
 
     if book.is_empty
         || (book.bid_prices.is_empty() && book.ask_prices.is_empty())
@@ -1908,13 +1924,13 @@ pub fn build_depth_scene(
         plot.x + norm * plot.width
     };
 
-    let y_scale = compute_nice_scale(0.0, y_max, 4);
+    let y_scale = compute_nice_scale(0.0, y_max, 4, AxisScale::Linear);
     let y_ticks: Vec<AxisTick> = y_scale
         .ticks
         .iter()
         .filter(|&&v| v >= 0.0 && v <= y_max + 1e-6)
         .map(|&v| AxisTick {
-            y: plot.value_to_y(v, 0.0, y_max),
+            y: plot.value_to_y_linear(v, 0.0, y_max),
             label: format_compact_usd(v),
         })
         .collect();
@@ -1924,6 +1940,7 @@ pub fn build_depth_scene(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         theme.palette.grid_line,
@@ -1940,7 +1957,7 @@ pub fn build_depth_scene(
         {
             scratch.depth_bid_pts.push(LogicalPoint::new(
                 px(px_to_x(p)),
-                px(plot.value_to_y(cum_n, 0.0, y_max)),
+                px(plot.value_to_y_linear(cum_n, 0.0, y_max)),
             ));
         }
         expand_step_points_into(&scratch.depth_bid_pts, &mut scratch.step_pts);
@@ -1966,7 +1983,7 @@ pub fn build_depth_scene(
         for (&p, &cum_n) in book.ask_prices.iter().zip(book.ask_cum_notional.iter()) {
             scratch.depth_ask_pts.push(LogicalPoint::new(
                 px(px_to_x(p)),
-                px(plot.value_to_y(cum_n, 0.0, y_max)),
+                px(plot.value_to_y_linear(cum_n, 0.0, y_max)),
             ));
         }
         expand_step_points_into(&scratch.depth_ask_pts, &mut scratch.step_pts);
@@ -2040,7 +2057,7 @@ pub fn build_depth_scene(
         (None, None, None)
     };
 
-    let x_scale = compute_nice_scale(min_px * 100.0, max_px * 100.0, 5);
+    let x_scale = compute_nice_scale(min_px * 100.0, max_px * 100.0, 5, AxisScale::Linear);
     let x_ticks: Vec<XTick> = x_scale
         .ticks
         .into_iter()

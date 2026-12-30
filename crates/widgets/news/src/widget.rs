@@ -10,8 +10,10 @@ use kytrix_model::{domains::NewsItem, ports::KytrixDataSource};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    controls::feedback::{ToastItem, ToastTone},
-    kit::icon::IconName,
+    controls::{
+        feedback::{ToastItem, ToastTone},
+        icon::IconName,
+    },
     math::clamp_f32,
     tree::NodeId,
 };
@@ -129,6 +131,7 @@ impl NewsWidget {
 
         if let Some(view) = &mut self.view {
             view.close_all_overlays(ctx.ui.window);
+            view.clear_list_content(ctx.ui.window);
             view.invalidate_slot_bindings();
         }
 
@@ -507,6 +510,13 @@ impl NewsWidget {
                 NewsUiAction::OpenRowDetail(wire_id) => {
                     self.open_detail_for(wire_id, ctx.ui.window);
                 }
+                NewsUiAction::OpenRowDetailAt(row_idx) => {
+                    if let Some(crate::engine::DisplayRow::Item { wire_id }) =
+                        self.engine.rows.get(row_idx)
+                    {
+                        self.open_detail_for(wire_id.clone(), ctx.ui.window);
+                    }
+                }
                 NewsUiAction::ToggleRowTranslation(wire_id) => {
                     self.handle_translate_or_toggle(wire_id, ctx);
                 }
@@ -520,9 +530,6 @@ impl NewsWidget {
                 }
                 NewsUiAction::ScrollTo(offset) => {
                     self.set_scroll_y(offset, ctx.ui.window);
-                }
-                NewsUiAction::ScrollDelta(delta) => {
-                    self.set_scroll_y(self.scroll_y + delta, ctx.ui.window);
                 }
                 NewsUiAction::KeyArrowUp => {
                     self.step_selection(-1, ctx.ui.window);
@@ -585,6 +592,28 @@ impl NewsWidget {
                             tr_state,
                             show_tr,
                         );
+                    }
+                }
+                NewsUiAction::ContextMenuAt { row_idx, pos } => {
+                    if let Some(crate::engine::DisplayRow::Item { wire_id }) =
+                        self.engine.rows.get(row_idx)
+                    {
+                        let wire_id = wire_id.clone();
+                        self.selected_wire_id = Some(wire_id.clone());
+                        self.feed_dirty = true;
+                        let tr_state = self.translations.peek_state(wire_id.as_str(), self.locale);
+                        let show_tr = !self.translations.is_showing_original(wire_id.as_str());
+                        if let Some(view) = &mut self.view {
+                            view.open_context_menu(
+                                ctx.ui.window,
+                                &ctx.ui.theme,
+                                tr,
+                                wire_id,
+                                pos,
+                                tr_state,
+                                show_tr,
+                            );
+                        }
                     }
                 }
                 NewsUiAction::ContextMenuClosed(pid) => {

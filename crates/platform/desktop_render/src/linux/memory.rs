@@ -14,7 +14,7 @@ use crate::{
     capacity::{MAX_IN_FLIGHT_FRAMES, surface_err},
     error::RenderError,
     linux::device::SharedVulkanContext,
-    packet::{EffectQuad, GpuBrandLoader, GpuChartGlow, GpuChartVertex, GpuClipEntry, TexQuad},
+    packet::{EffectQuad, GpuBrandLoader, GpuCanvasGlow, GpuCanvasVertex, GpuClipEntry, TexQuad},
 };
 
 pub(crate) const FRAME_RING_SLOTS: usize = MAX_IN_FLIGHT_FRAMES;
@@ -875,10 +875,12 @@ pub(crate) struct SceneGpuBuffers {
     pub clips: SceneBuffer,
     pub quads: SceneBuffer,
     pub tex_quads: SceneBuffer,
-    pub chart_vb: SceneBuffer,
-    pub chart_ib: SceneBuffer,
-    pub chart_metas: SceneBuffer,
-    pub chart_glows: SceneBuffer,
+    pub standalone_canvas_vb: SceneBuffer,
+    pub standalone_canvas_ib: SceneBuffer,
+    pub micro_canvas_vb: SceneBuffer,
+    pub micro_canvas_ib: SceneBuffer,
+    pub canvas_metas: SceneBuffer,
+    pub canvas_glows: SceneBuffer,
     pub brand_loaders: SceneBuffer,
 }
 
@@ -895,12 +897,17 @@ impl SceneGpuBuffers {
             (256 * size_of::<EffectQuad>() as u64, ssbo),
             (1024 * size_of::<TexQuad>() as u64, ssbo),
             (
-                256 * size_of::<GpuChartVertex>() as u64,
+                256 * size_of::<GpuCanvasVertex>() as u64,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            ),
+            (512 * 4, vk::BufferUsageFlags::INDEX_BUFFER),
+            (
+                256 * size_of::<GpuCanvasVertex>() as u64,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
             ),
             (512 * 4, vk::BufferUsageFlags::INDEX_BUFFER),
             (16 * 16, ssbo),
-            (16 * size_of::<GpuChartGlow>() as u64, ssbo),
+            (16 * size_of::<GpuCanvasGlow>() as u64, ssbo),
             (16 * size_of::<GpuBrandLoader>() as u64, ssbo),
         ];
         let mut bufs = Vec::with_capacity(specs.len());
@@ -920,10 +927,12 @@ impl SceneGpuBuffers {
             clips: next(),
             quads: next(),
             tex_quads: next(),
-            chart_vb: next(),
-            chart_ib: next(),
-            chart_metas: next(),
-            chart_glows: next(),
+            standalone_canvas_vb: next(),
+            standalone_canvas_ib: next(),
+            micro_canvas_vb: next(),
+            micro_canvas_ib: next(),
+            canvas_metas: next(),
+            canvas_glows: next(),
             brand_loaders: next(),
         })
     }
@@ -933,10 +942,12 @@ impl SceneGpuBuffers {
             &mut self.clips,
             &mut self.quads,
             &mut self.tex_quads,
-            &mut self.chart_vb,
-            &mut self.chart_ib,
-            &mut self.chart_metas,
-            &mut self.chart_glows,
+            &mut self.standalone_canvas_vb,
+            &mut self.standalone_canvas_ib,
+            &mut self.micro_canvas_vb,
+            &mut self.micro_canvas_ib,
+            &mut self.canvas_metas,
+            &mut self.canvas_glows,
             &mut self.brand_loaders,
         ] {
             buf.clear_slot_bound(frame_slot);
@@ -948,10 +959,12 @@ impl SceneGpuBuffers {
             &mut self.clips,
             &mut self.quads,
             &mut self.tex_quads,
-            &mut self.chart_vb,
-            &mut self.chart_ib,
-            &mut self.chart_metas,
-            &mut self.chart_glows,
+            &mut self.standalone_canvas_vb,
+            &mut self.standalone_canvas_ib,
+            &mut self.micro_canvas_vb,
+            &mut self.micro_canvas_ib,
+            &mut self.canvas_metas,
+            &mut self.canvas_glows,
             &mut self.brand_loaders,
         ] {
             buf.clear_all_bound();

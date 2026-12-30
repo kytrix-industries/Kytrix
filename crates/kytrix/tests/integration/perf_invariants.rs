@@ -97,7 +97,7 @@ use transport::{
     ws::{Utf8Bytes, WsMessage},
 };
 use ui::{
-    event::{CanvasBackdropMode, KeyCode, Modifiers},
+    event::{KeyCode, Modifiers, WindowBackdropMode},
     math::{LogicalPoint, px},
 };
 use url::Url;
@@ -314,7 +314,7 @@ fn kytrix_steady_idle_shell_frames_zero_layout_zero_redraw_zero_node_churn() {
     h.headless
         .window_mut(h.win_id)
         .expect("win")
-        .set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        .set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
     h.step_ms(16.6);
     let frosted_kawase_before = h.headless.kawase_pass_count(h.win_id);
     for ts in ["2026-07-15T14:30:15Z", "2026-07-15T14:31:00Z"] {
@@ -3265,7 +3265,7 @@ fn kytrix_statusbar_pinned_markets_0_to_5_and_closed_zero_dom_mutations() {
         let mut stack = vec![left_slot];
         let mut chart_count = 0usize;
         while let Some(node) = stack.pop() {
-            if win.chart_content(node).is_some() {
+            if win.canvas_content(node).is_some() {
                 chart_count += 1;
             }
             stack.extend(win.children(node));
@@ -3986,19 +3986,18 @@ fn kytrix_trading_selector_pooled_rows_and_incremental_filter_zero_node_churn() 
         h.step_ms(16.0);
     }
 
-    let list_host = h
+    let rows_slot = h
         .shell
         .selector_modal()
         .trading()
         .expect("trading")
-        .list_host()
-        .expect("list host");
-    let (rows_slot, pool_nodes_before, total_nodes_before) = {
+        .list_rows_layer()
+        .expect("list rows layer");
+    let (pool_nodes_before, total_nodes_before) = {
         let win = h.headless.window(h.win_id).expect("win");
-        let slot = win.first_child(list_host).expect("rows slot");
-        let children = win.children(slot);
+        let children = win.children(rows_slot);
         assert!(children.len() >= 14);
-        (slot, children[..14].to_vec(), win.live_node_count())
+        (children[..14].to_vec(), win.live_node_count())
     };
 
     for key in [

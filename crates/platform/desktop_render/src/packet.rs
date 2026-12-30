@@ -110,18 +110,50 @@ pub struct GpuBrandLoader {
 
 const _: () = assert!(std::mem::size_of::<GpuBrandLoader>() == 32);
 
+pub const MICRO_CANVAS_MAX_VERTS: usize = 256;
+pub const MICRO_CANVAS_MAX_INDICES: usize = 384;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct GpuChartVertex {
+pub struct GpuCanvasVertex {
     pub pos: [f32; 2],
     pub color: [f32; 4],
     pub aa_coord: f32,
     pub aa_feather: f32,
+    pub meta_idx: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<GpuCanvasVertex>() == 36);
+
+pub fn compute_vertex_bounds(vertices: &[GpuCanvasVertex]) -> [f32; 4] {
+    if vertices.is_empty() {
+        return [0.0; 4];
+    }
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for v in vertices {
+        if v.pos[0].is_finite() && v.pos[1].is_finite() {
+            min_x = min_x.min(v.pos[0]);
+            min_y = min_y.min(v.pos[1]);
+            max_x = max_x.max(v.pos[0]);
+            max_y = max_y.max(v.pos[1]);
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        [
+            min_x,
+            min_y,
+            (max_x - min_x).max(0.0),
+            (max_y - min_y).max(0.0),
+        ]
+    } else {
+        [0.0; 4]
+    }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct GpuChartGlow {
+pub struct GpuCanvasGlow {
     pub bounds: [f32; 4],
     pub color: [f32; 4],
     pub geom_a: [f32; 4],
@@ -300,13 +332,14 @@ impl DecodedImage {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct TessellatedChart {
-    pub vertices: Vec<GpuChartVertex>,
+pub struct TessellatedCanvas {
+    pub vertices: Vec<GpuCanvasVertex>,
     pub indices: Vec<u32>,
-    pub glows: Vec<GpuChartGlow>,
+    pub glows: Vec<GpuCanvasGlow>,
+    pub bounds: [f32; 4],
 }
 
-impl TessellatedChart {
+impl TessellatedCanvas {
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
@@ -314,13 +347,38 @@ impl TessellatedChart {
     pub fn has_content(&self) -> bool {
         !self.indices.is_empty() || !self.glows.is_empty()
     }
+
+    pub fn is_micro_batchable(&self) -> bool {
+        !self.indices.is_empty()
+            && self.vertices.len() <= MICRO_CANVAS_MAX_VERTS
+            && self.indices.len() <= MICRO_CANVAS_MAX_INDICES
+    }
 }
 
 #[derive(Clone, Debug)]
-pub struct ChartDrawItem {
+pub struct CanvasDrawItem {
     pub clip_id: u32,
     pub motion_id: u32,
-    pub tess: Arc<TessellatedChart>,
+    pub bounds: [f32; 4],
+    pub tess: Arc<TessellatedCanvas>,
+}
+
+impl CanvasDrawItem {
+    pub fn effective_bounds(&self) -> [f32; 4] {
+        if self.bounds[2].is_finite()
+            && self.bounds[3].is_finite()
+            && (self.bounds[2] > 0.0 || self.bounds[3] > 0.0)
+        {
+            self.bounds
+        } else if self.tess.bounds[2].is_finite()
+            && self.tess.bounds[3].is_finite()
+            && (self.tess.bounds[2] > 0.0 || self.tess.bounds[3] > 0.0)
+        {
+            self.tess.bounds
+        } else {
+            compute_vertex_bounds(&self.tess.vertices)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,8 +398,12 @@ pub enum RenderBatch {
         count: u32,
         source: TexSource,
     },
-    Chart(u32),
-    ChartGlows {
+    Canvas(u32),
+    CanvasBatch {
+        order_start: u32,
+        order_count: u32,
+    },
+    CanvasGlows {
         start: u32,
         count: u32,
     },
@@ -367,8 +429,8 @@ pub struct FramePacket<'a> {
     pub clips: &'a [GpuClipEntry],
     pub quads: &'a [EffectQuad],
     pub tex_quads: &'a [TexQuad],
-    pub charts: &'a [ChartDrawItem],
-    pub chart_glows: &'a [GpuChartGlow],
+    pub canvases: &'a [CanvasDrawItem],
+    pub canvas_glows: &'a [GpuCanvasGlow],
     pub images: &'a [(ResourceId, Arc<DecodedImage>)],
     pub backdrop_blurs: &'a [BackdropBlurItem],
     pub brand_loaders: &'a [GpuBrandLoader],
@@ -394,8 +456,8 @@ impl<'a> FramePacket<'a> {
             clips: &[],
             quads: &[],
             tex_quads: &[],
-            charts: &[],
-            chart_glows: &[],
+            canvases: &[],
+            canvas_glows: &[],
             images: &[],
             backdrop_blurs: &[],
             brand_loaders: &[],
@@ -499,6 +561,8 @@ struct BatchScratch {
     tex_groups: Vec<(TexSource, u32, u32, u32)>,
     tex_slices: Vec<(u32, u32, u32)>,
     grid: TileGrid<([f32; 4], TexSource)>,
+    canvas_indices: Vec<u32>,
+    canvas_grid: TileGrid<[f32; 4]>,
     runs: Vec<[f32; 4]>,
 }
 
@@ -506,8 +570,10 @@ struct BatchScratch {
 pub struct BatchPlan {
     pub quads: Vec<EffectQuad>,
     pub tex_quads: Vec<TexQuad>,
+    pub canvas_order: Vec<u32>,
     pub batches: Vec<RenderBatch>,
     pub draw_call_count: usize,
+    pub canvas_batches_coalesced: u64,
     solid_quads: usize,
     glyph_quads: usize,
     scratch: BatchScratch,
@@ -584,12 +650,15 @@ impl BatchPlan {
     pub fn rebuild(&mut self, packet: &FramePacket<'_>) {
         self.quads.clear();
         self.tex_quads.clear();
+        self.canvas_order.clear();
         self.batches.clear();
         self.draw_call_count = 0;
+        self.canvas_batches_coalesced = 0;
         self.solid_quads = 0;
         self.glyph_quads = 0;
         self.quads.reserve(packet.quads.len());
         self.tex_quads.reserve(packet.tex_quads.len());
+        self.canvas_order.reserve(packet.canvases.len());
         let (inv_w, inv_h) = (
             8.0 / packet.viewport_px[0].max(1) as f32,
             8.0 / packet.viewport_px[1].max(1) as f32,
@@ -600,8 +669,13 @@ impl BatchPlan {
         let mut sc = std::mem::take(&mut self.scratch);
         let mut runs_buf = std::mem::take(&mut sc.runs);
         let mut tex_mode = BatchMotion::Unset;
+        let mut canvas_mode = BatchMotion::Unset;
         sc.grid.nodes.reserve(packet.items.len());
-        let flush = |p: &mut Self, sc: &mut BatchScratch, tex_mode: &mut BatchMotion| {
+        sc.canvas_grid.nodes.reserve(packet.canvases.len());
+        let flush = |p: &mut Self,
+                     sc: &mut BatchScratch,
+                     tex_mode: &mut BatchMotion,
+                     canvas_mode: &mut BatchMotion| {
             if sc.quad_count > 0 {
                 let out_start = p.quads.len() as u32;
                 for &(s, c) in &sc.quad_ranges {
@@ -637,6 +711,20 @@ impl BatchPlan {
             sc.tex_slices.clear();
             sc.grid.clear();
             *tex_mode = BatchMotion::Unset;
+            if !sc.canvas_indices.is_empty() {
+                let order_start = p.canvas_order.len() as u32;
+                let order_count = sc.canvas_indices.len() as u32;
+                p.canvas_order.extend_from_slice(&sc.canvas_indices);
+                p.batches.push(RenderBatch::CanvasBatch {
+                    order_start,
+                    order_count,
+                });
+                p.draw_call_count += 1;
+                p.canvas_batches_coalesced += order_count.saturating_sub(1) as u64;
+                sc.canvas_indices.clear();
+                sc.canvas_grid.clear();
+                *canvas_mode = BatchMotion::Unset;
+            }
         };
         for &item in packet.items {
             match item {
@@ -648,7 +736,7 @@ impl BatchPlan {
                     let mut cached_tx = [0.0f32; 2];
                     let mut cached_affine: Option<[f32; 6]> = None;
                     while cur < end {
-                        if sc.grid.mask == 0 {
+                        if sc.grid.mask == 0 && sc.canvas_indices.is_empty() {
                             let rem = end - cur;
                             if let Some((s, c)) = sc.quad_ranges.last_mut()
                                 && *s + *c == cur
@@ -671,8 +759,10 @@ impl BatchPlan {
                         } else {
                             (BatchMotion::Static, [0.0, 0.0], None)
                         };
-                        if tex_mode != next_mode {
-                            flush(self, &mut sc, &mut tex_mode);
+                        if (sc.grid.mask != 0 && tex_mode != next_mode)
+                            || (!sc.canvas_indices.is_empty() && canvas_mode != next_mode)
+                        {
+                            flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
                             continue;
                         }
                         let pad = if q.flags() == 0 {
@@ -697,11 +787,11 @@ impl BatchPlan {
                         } else {
                             base_r
                         };
-                        if sc
-                            .grid
-                            .any(tile_mask(r, inv_w, inv_h), |(g, _)| overlaps(g, r))
+                        let tm = tile_mask(r, inv_w, inv_h);
+                        if sc.grid.any(tm, |(g, _)| overlaps(g, r))
+                            || sc.canvas_grid.any(tm, |c| overlaps(c, r))
                         {
-                            flush(self, &mut sc, &mut tex_mode);
+                            flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
                             continue;
                         }
                         if let Some((s, c)) = sc.quad_ranges.last_mut()
@@ -787,12 +877,13 @@ impl BatchPlan {
                         single_run = Some([x0, y0, x1, y1]);
                     }
                     if slice_mode == Some(BatchMotion::Mixed) {
-                        let can_append_in_order = sc.tex_groups.is_empty()
-                            || (sc.tex_groups.len() == 1
-                                && sc.tex_groups[0].0 == source
-                                && !matches!(tex_mode, BatchMotion::Affine(_)));
+                        let can_append_in_order = sc.canvas_indices.is_empty()
+                            && (sc.tex_groups.is_empty()
+                                || (sc.tex_groups.len() == 1
+                                    && sc.tex_groups[0].0 == source
+                                    && !matches!(tex_mode, BatchMotion::Affine(_))));
                         if !can_append_in_order {
-                            flush(self, &mut sc, &mut tex_mode);
+                            flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
                         }
                         tex_mode = BatchMotion::Mixed;
                         sc.grid.mask |= 1;
@@ -816,8 +907,18 @@ impl BatchPlan {
                     } else {
                         std::slice::from_ref(&last_rect)
                     };
+                    if !sc.canvas_indices.is_empty()
+                        && (canvas_mode != next_mode
+                            || runs.iter().any(|&r| {
+                                sc.canvas_grid
+                                    .any(tile_mask(r, inv_w, inv_h), |c| overlaps(c, r))
+                            }))
+                    {
+                        flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
+                    }
                     if tex_mode != BatchMotion::Unset && tex_mode != next_mode {
-                        let can_tail_merge = sc.tex_groups.len() == 1
+                        let can_tail_merge = sc.canvas_indices.is_empty()
+                            && sc.tex_groups.len() == 1
                             && sc.tex_groups[0].0 == source
                             && matches!(
                                 tex_mode,
@@ -836,7 +937,7 @@ impl BatchPlan {
                             self.glyph_quads += sl_glyphs;
                             continue;
                         }
-                        flush(self, &mut sc, &mut tex_mode);
+                        flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
                     }
                     if (sc.tex_groups.len() > 1
                         || (sc.tex_groups.len() == 1 && sc.tex_groups[0].0 != source))
@@ -846,7 +947,7 @@ impl BatchPlan {
                             })
                         })
                     {
-                        flush(self, &mut sc, &mut tex_mode);
+                        flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
                     }
                     tex_mode = next_mode;
                     for &r in runs {
@@ -855,22 +956,55 @@ impl BatchPlan {
                     push_tex_slice(&mut sc, source, start, count);
                     self.glyph_quads += sl_glyphs;
                 }
+                RenderBatch::Canvas(idx) => {
+                    let Some(ch) = packet.canvases.get(idx as usize) else {
+                        flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
+                        self.batches.push(RenderBatch::Canvas(idx));
+                        self.draw_call_count += 1;
+                        continue;
+                    };
+                    if !ch.tess.is_micro_batchable() {
+                        flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
+                        self.batches.push(RenderBatch::Canvas(idx));
+                        self.draw_call_count += 1;
+                        continue;
+                    }
+                    let (next_mode, tx, affine) = if has_motion {
+                        motion_info(packet, ch.motion_id)
+                    } else {
+                        (BatchMotion::Static, [0.0, 0.0], None)
+                    };
+                    let b = ch.effective_bounds();
+                    let padded = [b[0] - 1.0, b[1] - 1.0, b[2] + 2.0, b[3] + 2.0];
+                    let r = if has_motion {
+                        apply_motion_rect(padded, tx, affine)
+                    } else {
+                        padded
+                    };
+                    if canvas_mode == BatchMotion::Unset {
+                        canvas_mode = next_mode;
+                    } else if canvas_mode != next_mode {
+                        canvas_mode = BatchMotion::Mixed;
+                    }
+                    sc.canvas_grid.push(tile_mask(r, inv_w, inv_h), r);
+                    sc.canvas_indices.push(idx);
+                }
                 other => {
-                    flush(self, &mut sc, &mut tex_mode);
+                    flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
                     self.batches.push(other);
                     self.draw_call_count +=
                         usize::from(!matches!(other, RenderBatch::PushLayer { .. }));
                 }
             }
         }
-        flush(self, &mut sc, &mut tex_mode);
+        flush(self, &mut sc, &mut tex_mode, &mut canvas_mode);
         sc.runs = runs_buf;
         self.scratch = sc;
     }
 
     pub fn stats(
         &self,
-        chart_triangles: usize,
+        canvas_triangles: usize,
         atlas_upload_bytes: u64,
         frame_time_us: u64,
         backend_name: &'static str,
@@ -880,7 +1014,7 @@ impl BatchPlan {
             solid_quads: self.solid_quads,
             effect_quads: self.quads.len() - self.solid_quads,
             glyph_quads: self.glyph_quads,
-            chart_triangles,
+            canvas_triangles,
             atlas_upload_bytes,
             frame_time_us,
             backend_name,
@@ -994,6 +1128,10 @@ pub struct GpuTelemetry {
     pub current_max_latency: u32,
     pub last_gpu_time_us: f64,
     pub upload_arena_reallocs: u64,
+    pub canvas_geom_uploads: u64,
+    pub canvas_meta_uploads: u64,
+    pub canvas_glow_uploads: u64,
+    pub canvas_batches_coalesced: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1002,7 +1140,7 @@ pub struct RenderStats {
     pub solid_quads: usize,
     pub effect_quads: usize,
     pub glyph_quads: usize,
-    pub chart_triangles: usize,
+    pub canvas_triangles: usize,
     pub atlas_upload_bytes: u64,
     pub frame_time_us: u64,
     pub backend_name: &'static str,

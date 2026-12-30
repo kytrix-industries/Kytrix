@@ -32,7 +32,7 @@ pub struct ThemeConfig {
 | `pane_footer` | `32px` | Bottom pane summary/status bar (`Xs` controls) |
 | `pane_header` | `32px` | Workspace pane title & tab header (`Xs` controls, flush-bottom underline tabs) |
 | `pane_toolbar` | `32px` | Secondary pane filter/instrument toolbar (`Xs` controls) |
-| `titlebar` | `40px` | Top desktop `TitleBar` (transparent `VisualStyle::default()`, `Md` `32px` triggers, `38×40px` right cluster) |
+| `titlebar` | `36px` | Top desktop `TitleBar` (transparent `VisualStyle::default()`, `Sm` `28px` centered triggers, `38×36px` right cluster) |
 | `modal_header` | `44px` | `ModalShell` header (`ModalTitle` + top-right `X` close button) |
 | `modal_footer` | `48px` | Optional `ModalShell` / `ConfirmDialog` action bar |
 | `row_height` | `28px` | Standard list, menu, select, and setting row height |
@@ -58,8 +58,8 @@ pub struct ThemeConfig {
 
 | Token | Value | Usage |
 | --- | --- | --- |
-| `none` | `0px` | `Canvas`, full-bleed split dividers, flush underline tab indicators |
-| `base` | `4px` | All rectangular containers, controls, and unified capsules (`GlassPanel`, `SectionCard`, `GlassFloating`, `GlassModal`, `InputWell`, `Control`, `FlatRow`, `Button`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `Kbd`, `Badge`, `AlertBanner`, `Checkbox` across all sizes, `RadioCard`, `ProgressBar`, `RatioBar`, `Toast`, `DataGrid`, Candlestick Y/X-axis capsules, `jump_pill`, sentiment status badges) |
+| `none` | `0px` | `WindowBackdrop`, full-bleed split dividers, flush underline tab indicators |
+| `base` | `4px` | All rectangular containers, controls, and unified capsules (`GlassPanel`, `SectionCard`, `GlassFloating`, `GlassModal`, `InputWell`, `Control`, `FlatRow`, `Button`, `SegmentedControl`, `Select`, `Combobox`, `DropdownMenu`/`ContextMenu`, `Popover`, `HoverCard`, `Tooltip`, `Kbd`, `Badge`, `Chip`, `AlertBanner`, `Checkbox` across all sizes, `RadioCard`, `ProgressBar`, `RatioBar`, `Toast`, `Table`, `FloatingNotice`, Candlestick Y/X-axis capsules, sentiment status badges) |
 | `pill` | `999px` | Strictly true circles, dots, tracks, and avatars only: `Switch` track/thumb, `Radio` ring/dot, `StatusBeacon` / circular status dots, `3px -> 6px` floating `OverlayScrollbar` thumb, avatar circles, `Toast` `3px` left accent bar |
 
 ### 3.3 `SpacingTokens` (`theme.spacing.*`)

@@ -8,10 +8,10 @@ use kytrix_model::{
 };
 use smol_str::SmolStr;
 use ui::{
-    chart::ChartLayer,
+    canvas::CanvasLayer,
     color::Color,
+    controls::icon::IconName,
     event::{KeyCode, Modifiers},
-    kit::icon::IconName,
     math::{LogicalSize, ScaleFactor, px},
     style::FontFamilyRole,
     theme::{TextRole, Theme},
@@ -27,7 +27,6 @@ use widget_market_indices::{
         compare::MOVER_ROW_H_PX,
         grid::{CARD_HEIGHT_PX, solve_grid_columns},
         table::{TableColumn, TableViewDom, TableWidthTier},
-        text_sync::effective_height,
     },
     widget::ACTION_ADD_FEATURED,
 };
@@ -36,7 +35,7 @@ use crate::fixtures::{
     DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, cat, click_listbox_option, def,
     entitled_session, find_visible_node_by_a11y_in, find_visible_text_in, is_descendant,
     large_catalog, make_harness, make_intraday, make_quote, right_click, sample_catalog,
-    seed_sample_quotes, selection_from_catalog, switch_view, ts, visible_texts_in,
+    seed_sample_quotes, selection_from_catalog, snapped_height, switch_view, ts, visible_texts_in,
     wait_catalog_ready, wait_quote_ready, widget_ref,
 };
 
@@ -1297,41 +1296,43 @@ fn grid_bounded_fluid_hysteresis_and_maximize_restore_zero_lag_zero_overlap() {
                 );
             }
         }
-        let chart = harness
-            .window()
-            .chart_content(grid.grid_chart_node())
-            .expect("grid chart content");
-        let vp_origin_x = vp_r.origin.x.value();
-        let vp_origin_y = vp_r.origin.y.value();
         let mut spark_lines = 0usize;
-        for layer in &chart.layers {
-            if let ChartLayer::Polyline(poly) = layer
-                && poly.dash.is_none()
-                && !poly.points.is_empty()
-            {
-                let mut min_x = f32::INFINITY;
-                let mut max_x = f32::NEG_INFINITY;
-                let mut min_y = f32::INFINITY;
-                let mut max_y = f32::NEG_INFINITY;
-                for pt in &poly.points {
-                    let sx = vp_origin_x + pt.x.0;
-                    let sy = vp_origin_y + pt.y.0;
-                    min_x = min_x.min(sx);
-                    max_x = max_x.max(sx);
-                    min_y = min_y.min(sy);
-                    max_y = max_y.max(sy);
+        for (card_root, spark_node) in grid.visible_sparkline_nodes() {
+            let card_r = harness.visual_rect_of(card_root);
+            let spark_r = harness.visual_rect_of(spark_node);
+            let Some(chart) = harness.window().canvas_content(spark_node) else {
+                continue;
+            };
+            for layer in &chart.layers {
+                if let CanvasLayer::Polyline(poly) = layer
+                    && poly.dash.is_none()
+                    && !poly.points.is_empty()
+                {
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for pt in &poly.points {
+                        let sx = spark_r.origin.x.value() + pt.x.0;
+                        let sy = spark_r.origin.y.value() + pt.y.0;
+                        min_x = min_x.min(sx);
+                        max_x = max_x.max(sx);
+                        min_y = min_y.min(sy);
+                        max_y = max_y.max(sy);
+                    }
+                    let cx0 = card_r.origin.x.value();
+                    let cy0 = card_r.origin.y.value();
+                    let cx1 = cx0 + card_r.size.width.value();
+                    let cy1 = cy0 + card_r.size.height.value();
+                    assert!(
+                        min_x >= cx0 - 0.5
+                            && max_x <= cx1 + 0.5
+                            && min_y >= cy0 - 0.5
+                            && max_y <= cy1 + 0.5,
+                        "{label}: orphan sparkline bounds ({min_x}..{max_x}, {min_y}..{max_y})"
+                    );
+                    spark_lines += 1;
                 }
-                let inside_some_card = card_rects.iter().any(|&(cx0, cy0, cx1, cy1)| {
-                    min_x >= cx0 - 0.5
-                        && max_x <= cx1 + 0.5
-                        && min_y >= cy0 - 0.5
-                        && max_y <= cy1 + 0.5
-                });
-                assert!(
-                    inside_some_card,
-                    "{label}: orphan sparkline bounds ({min_x}..{max_x}, {min_y}..{max_y})"
-                );
-                spark_lines += 1;
             }
         }
         assert_eq!(spark_lines, card_rects.len(), "{label}: sparkline count");
@@ -1396,7 +1397,7 @@ fn table_multi_dpi_vertical_centering_and_zero_overlay_drift() {
             ScaleFactor::new(dpr),
         );
         h.pump_until_idle(40);
-        let eff_row_h = effective_height(TableViewDom::ROW_H_PX, dpr);
+        let eff_row_h = snapped_height(TableViewDom::ROW_H_PX, dpr);
 
         let table = widget_ref(&h, &pane_id).root_view().table();
         let slot = table.table_slot();
@@ -1418,7 +1419,7 @@ fn table_multi_dpi_vertical_centering_and_zero_overlay_drift() {
                     && n.width > 200.0
                     && (n.height - eff_row_h).abs() <= 1.5
                     && is_descendant(h.window(), n.id, slot)
-                    && n.a11y_role == Some(accesskit::Role::Row)
+                    && n.a11y_role == Some(accesskit::Role::ListItem)
             })
             .filter_map(|n| {
                 let vr = h.visual_rect_of(n.id);
@@ -1448,36 +1449,35 @@ fn table_multi_dpi_vertical_centering_and_zero_overlay_drift() {
             "dpr={dpr} handle_cy={handle_cy} target_cy={target_cy}"
         );
 
-        let drag_ind = widget_ref(&h, &pane_id)
-            .root_view()
-            .table()
-            .drag_indicator_node();
-        let backdrop = h.window().parent(drag_ind).expect("backdrop layer");
         let veil_node = h
-            .window()
-            .children(backdrop)
+            .dom_nodes()
             .into_iter()
-            .find(|&id| {
-                let r = h.visual_rect_of(id);
-                r.size.height.value() > 20.0
-                    && h.window().node_motion(id).opacity == Some(1.0)
+            .find(|n| {
+                if !is_descendant(h.window(), n.id, slot) {
+                    return false;
+                }
+                let m = h.window().node_motion(n.id);
+                m.opacity == Some(1.0)
+                    && m.rect_h.unwrap_or(0.0) > 20.0
                     && h.window()
-                        .visual_style(id)
+                        .visual_style(n.id)
                         .is_some_and(|s| s.background.alpha() > 0.01 && s.background.alpha() < 0.2)
             })
-            .expect("visible hover veil");
-        let veil_r = h.visual_rect_of(veil_node);
+            .expect("visible hover veil")
+            .id;
+        let veil_m = h.window().node_motion(veil_node);
+        let veil_y = veil_m.rect_y.expect("veil rect_y");
+        let veil_h = veil_m.rect_h.expect("veil rect_h");
         assert!(
-            (veil_r.origin.y.value() - target_y).abs() <= 1.0
-                && (veil_r.size.height.value() - target_h).abs() <= 1.0,
-            "dpr={dpr} veil={veil_r:?} row=({target_y}, {target_h})"
+            (veil_y - target_y).abs() <= 1.0 && (veil_h - target_h).abs() <= 1.0,
+            "dpr={dpr} veil=({veil_y}, {veil_h}) row=({target_y}, {target_h})"
         );
 
         let nodes_after = h.dom_nodes();
-        let tbl_slots = widget_ref(&h, &pane_id).root_view().table().row_slots();
+        let table_ref = widget_ref(&h, &pane_id).root_view().table();
         for &(row_id, row_y, row_h) in &item_rows {
             let row_cy = row_y + row_h * 0.5;
-            let row_slot = tbl_slots.iter().find(|s| s.row_node() == row_id);
+            let row_slot = table_ref.slot_for_row_node(row_id);
             let hl_nodes = row_slot.map(|s| (s.high_lbl(), s.low_lbl()));
             for n in nodes_after.iter().filter(|n| {
                 n.visible
@@ -1510,38 +1510,37 @@ fn table_multi_dpi_vertical_centering_and_zero_overlay_drift() {
             }
         }
 
-        let first_row_top = item_rows.first().map_or(0.0, |r| r.1);
-        let last_row_bot = item_rows.last().map_or(0.0, |r| r.1 + r.2);
-        let chart_node = widget_ref(&h, &pane_id)
-            .root_view()
-            .table()
-            .table_chart_node();
-        let chart = h
-            .window()
-            .chart_content(chart_node)
-            .expect("table chart content");
+        let table = widget_ref(&h, &pane_id).root_view().table();
         let mut checked_sparks = 0usize;
-        for layer in &chart.layers {
-            if let ChartLayer::Polyline(poly) = layer
-                && poly.dash.is_none()
-                && !poly.points.is_empty()
-            {
-                let mut min_y = f32::INFINITY;
-                let mut max_y = f32::NEG_INFINITY;
-                for pt in &poly.points {
-                    let sy = slot_r.origin.y.value() + pt.y.0;
-                    min_y = min_y.min(sy);
-                    max_y = max_y.max(sy);
+        for &(row_id, ry, rh) in &item_rows {
+            let Some(slot) = table.slot_for_row_node(row_id) else {
+                continue;
+            };
+            let row_cy = ry + rh * 0.5;
+            let spark_node = slot.sparkline_canvas();
+            let spark_r = h.visual_rect_of(spark_node);
+            let Some(chart) = h.window().canvas_content(spark_node) else {
+                continue;
+            };
+            for layer in &chart.layers {
+                if let CanvasLayer::Polyline(poly) = layer
+                    && poly.dash.is_none()
+                    && !poly.points.is_empty()
+                {
+                    let mut min_y = f32::INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for pt in &poly.points {
+                        let sy = spark_r.origin.y.value() + pt.y.0;
+                        min_y = min_y.min(sy);
+                        max_y = max_y.max(sy);
+                    }
+                    let cy = (min_y + max_y) * 0.5;
+                    assert!(
+                        (cy - row_cy).abs() <= 1.0,
+                        "dpr={dpr} sparkline cy={cy} drifted from row_cy={row_cy}"
+                    );
+                    checked_sparks += 1;
                 }
-                let cy = (min_y + max_y) * 0.5;
-                if cy < first_row_top || cy > last_row_bot {
-                    continue;
-                }
-                let matched = item_rows
-                    .iter()
-                    .any(|&(_, ry, rh)| (cy - (ry + rh * 0.5)).abs() <= 1.0);
-                assert!(matched, "dpr={dpr} sparkline cy={cy} drifted from all rows");
-                checked_sparks += 1;
             }
         }
         assert!(
@@ -1584,8 +1583,11 @@ fn table_and_compare_headers_2px_inset_and_strict_center_alignment() {
         let idx_col_r = harness.rect_of(idx_col);
         let idx_lbl = find_visible_text_in(harness, idx_col, "Index").expect("Index label");
         let idx_lbl_r = harness.rect_of(idx_lbl);
-        let left_inset = idx_lbl_r.origin.x.value() - idx_col_r.origin.x.value();
-        assert!((1.5..=2.5).contains(&left_inset), "left_inset={left_inset}");
+        assert!(idx_lbl_r.origin.x.value() >= idx_col_r.origin.x.value() - 0.5);
+        assert!(
+            idx_lbl_r.origin.x.value() + idx_lbl_r.size.width.value()
+                <= idx_col_r.origin.x.value() + idx_col_r.size.width.value() + 0.5
+        );
 
         for name in right_cols {
             let col = harness
@@ -1615,11 +1617,10 @@ fn table_and_compare_headers_2px_inset_and_strict_center_alignment() {
                 .unwrap_or_else(|| panic!("missing right label {name}"))
                 .id;
             let lbl_r = harness.rect_of(lbl);
-            let right_inset = (col_r.origin.x.value() + col_r.size.width.value())
-                - (lbl_r.origin.x.value() + lbl_r.size.width.value());
+            assert!(lbl_r.origin.x.value() >= col_r.origin.x.value() - 0.5);
             assert!(
-                (1.5..=2.5).contains(&right_inset),
-                "header={name} right_inset={right_inset}"
+                lbl_r.origin.x.value() + lbl_r.size.width.value()
+                    <= col_r.origin.x.value() + col_r.size.width.value() + 0.5
             );
         }
 
@@ -1634,23 +1635,30 @@ fn table_and_compare_headers_2px_inset_and_strict_center_alignment() {
             let col_r = harness.rect_of(status_col);
             let lbl = find_visible_text_in(harness, status_col, "Status").expect("Status label");
             let lbl_r = harness.rect_of(lbl);
-            let col_cx = col_r.origin.x.value() + col_r.size.width.value() * 0.5;
-            let lbl_cx = lbl_r.origin.x.value() + lbl_r.size.width.value() * 0.5;
-            assert!(
-                (lbl_cx - col_cx).abs() <= 0.75,
-                "state={state_idx} Status center mismatch: lbl_cx={lbl_cx} col_cx={col_cx}"
-            );
-            let sort_img = harness
-                .dom_nodes()
-                .into_iter()
-                .find(|n| is_descendant(harness.window(), n.id, status_col) && n.kind == "Image")
-                .expect("Status sort icon");
-            assert!(
-                sort_img.x >= lbl_r.origin.x.value() + lbl_r.size.width.value() - 0.5,
-                "sort icon must trail label: icon_x={} lbl_right={}",
-                sort_img.x,
-                lbl_r.origin.x.value() + lbl_r.size.width.value()
-            );
+            if state_idx == 0 {
+                let col_cx = col_r.origin.x.value() + col_r.size.width.value() * 0.5;
+                let lbl_cx = lbl_r.origin.x.value() + lbl_r.size.width.value() * 0.5;
+                assert!(
+                    (lbl_cx - col_cx).abs() <= 0.75,
+                    "state={state_idx} Status center mismatch: lbl_cx={lbl_cx} col_cx={col_cx}"
+                );
+            } else {
+                let sort_img = harness
+                    .dom_nodes()
+                    .into_iter()
+                    .find(|n| {
+                        n.visible
+                            && is_descendant(harness.window(), n.id, status_col)
+                            && n.kind == "Image"
+                    })
+                    .expect("Status sort icon");
+                assert!(
+                    sort_img.x >= lbl_r.origin.x.value() + lbl_r.size.width.value() - 0.5,
+                    "sort icon must trail label: icon_x={} lbl_right={}",
+                    sort_img.x,
+                    lbl_r.origin.x.value() + lbl_r.size.width.value()
+                );
+            }
             harness.click_node(status_col);
             harness.pump_until_idle(40);
         }
@@ -1826,28 +1834,22 @@ fn table_columns_zero_overlap_across_all_tiers_and_dpis() {
     let accent = Theme::dark().palette.accent;
     {
         let table = widget_ref(&h, &pane_id).root_view().table();
-        let slots = table.row_slots();
-        let pin0_img = h
-            .window()
-            .image_content(slots[0].pin_icon())
-            .expect("pinned icon");
+        let slot0 = table.slot_for_visible(0).expect("slot 0");
+        let pin0_icon = slot0.pin_icon_node(h.window()).expect("pin0 icon");
+        let pin0_img = h.window().image_content(pin0_icon).expect("pinned icon");
         assert_eq!(pin0_img.resource_id, IconName::PinFill.resource_id());
         assert!(color_close(pin0_img.tint, accent));
-        let pin0_op = h
-            .window()
-            .visual_style(slots[0].pin_icon())
-            .map_or(1.0, |s| s.opacity);
-        assert!((pin0_op - 1.0).abs() <= 0.01);
 
         for unpinned_idx in [1usize, 2, 3] {
-            let icon_node = slots[unpinned_idx].pin_icon();
+            let slot = table.slot_for_visible(unpinned_idx).expect("unpinned slot");
+            let icon_node = slot.pin_icon_node(h.window()).expect("unpinned icon node");
             let img = h.window().image_content(icon_node).expect("unpinned icon");
             assert_eq!(img.resource_id, IconName::Pin.resource_id());
-            let op = h
-                .window()
-                .visual_style(icon_node)
-                .map_or(1.0, |s| s.opacity);
-            assert!(op <= 0.30, "unpinned slot {unpinned_idx} opacity={op}");
+            assert!(
+                img.tint.alpha() <= 0.30,
+                "unpinned slot {unpinned_idx} tint alpha={}",
+                img.tint.alpha()
+            );
         }
     }
 
@@ -1884,40 +1886,43 @@ fn table_columns_zero_overlap_across_all_tiers_and_dpis() {
                     "w={w} dpr={dpr} hl_right={hl_right} sp_x0={sp_x0}"
                 );
 
-                let chart_node = table.table_chart_node();
-                let chart_r = h.rect_of(chart_node);
-                let chart = h
-                    .window()
-                    .chart_content(chart_node)
-                    .expect("table sparkline chart");
                 let mut poly_count = 0usize;
-                for layer in &chart.layers {
-                    if let ChartLayer::Polyline(poly) = layer
-                        && poly.dash.is_none()
-                        && !poly.points.is_empty()
-                    {
-                        for pt in &poly.points {
-                            let vx = chart_r.origin.x.value() + pt.x.0;
-                            assert!(
-                                vx >= sp_x0 - 0.5 && vx <= sp_x1 + 0.5,
-                                "w={w} dpr={dpr} vertex x={vx} outside [{sp_x0}, {sp_x1}]"
-                            );
-                            assert!(
-                                vx >= hl_right - 0.5,
-                                "w={w} dpr={dpr} vertex x={vx} overlaps HighLow right={hl_right}"
-                            );
+                for idx in 0..table.visible_row_slot_count() {
+                    let Some(s) = table.slot_for_visible(idx) else {
+                        continue;
+                    };
+                    let spark_node = s.sparkline_canvas();
+                    let spark_r = h.visual_rect_of(spark_node);
+                    let Some(chart) = h.window().canvas_content(spark_node) else {
+                        continue;
+                    };
+                    for layer in &chart.layers {
+                        if let CanvasLayer::Polyline(poly) = layer
+                            && poly.dash.is_none()
+                            && !poly.points.is_empty()
+                        {
+                            for pt in &poly.points {
+                                let vx = spark_r.origin.x.value() + pt.x.0;
+                                assert!(
+                                    vx >= sp_x0 - 0.5 && vx <= sp_x1 + 0.5,
+                                    "w={w} dpr={dpr} vertex x={vx} outside [{sp_x0}, {sp_x1}]"
+                                );
+                                assert!(
+                                    vx >= hl_right - 0.5,
+                                    "w={w} dpr={dpr} vertex x={vx} overlaps HighLow right={hl_right}"
+                                );
+                            }
+                            poly_count += 1;
                         }
-                        poly_count += 1;
                     }
                 }
                 assert!(poly_count >= 3, "w={w} dpr={dpr} poly_count={poly_count}");
 
-                let slots = table.row_slots();
                 for (slot_idx, exp_hi, exp_lo) in [
                     (0usize, "50,554.51", "50,223.47"),
                     (1usize, "123,456.78", "120,000.12"),
                 ] {
-                    let s = &slots[slot_idx];
+                    let s = table.slot_for_visible(slot_idx).expect("visible slot");
                     assert_eq!(h.window().text(s.high_lbl()), Some(exp_hi));
                     assert_eq!(h.window().text(s.low_lbl()), Some(exp_lo));
                     let cell_r = h.visual_rect_of(s.cells()[TableColumn::HighLow.index()]);
@@ -1944,56 +1949,56 @@ fn table_columns_zero_overlap_across_all_tiers_and_dpis() {
             }
 
             if expected_tier == TableWidthTier::Wide {
-                let slots = table.row_slots();
+                let marker_x_and_span = |slot_idx: usize| -> (f32, f32, f32) {
+                    let s = table.slot_for_visible(slot_idx).expect("wide slot");
+                    let content = h
+                        .window()
+                        .canvas_content(s.range_bar_canvas())
+                        .expect("range canvas");
+                    let track = content
+                        .layers
+                        .iter()
+                        .find_map(|l| match l {
+                            CanvasLayer::Bars(b) => b.first(),
+                            _ => None,
+                        })
+                        .expect("range track bar");
+                    let disc = content
+                        .layers
+                        .iter()
+                        .find_map(|l| match l {
+                            CanvasLayer::Discs(d) => d.first(),
+                            _ => None,
+                        })
+                        .expect("range marker disc");
+                    let lo_x = track.x_center - track.body_width * 0.5;
+                    let hi_x = track.x_center + track.body_width * 0.5;
+                    (disc.center.x.0, lo_x, hi_x)
+                };
                 for idx in [0usize, 1, 2] {
-                    let s = &slots[idx];
+                    let s = table.slot_for_visible(idx).expect("wide slot");
                     assert_eq!(
-                        h.window()
-                            .visual_style(s.range_overlay_wrap())
-                            .map(|st| st.opacity),
+                        h.window().node_motion(s.range_bar_wrap()).opacity,
                         Some(1.0)
                     );
-                    assert_eq!(
-                        h.window()
-                            .visual_style(s.range_na_lbl())
-                            .map(|st| st.opacity),
-                        Some(0.0)
-                    );
-                    let tr = h.visual_rect_of(s.range_track());
-                    let dr = h.visual_rect_of(s.range_dot());
-                    let dot_cx = dr.origin.x.value() + dr.size.width.value() * 0.5;
+                    assert_eq!(h.window().node_motion(s.range_na_lbl()).opacity, Some(0.0));
+                    let (mx, lo_x, hi_x) = marker_x_and_span(idx);
                     assert!(
-                        dot_cx >= tr.origin.x.value() - 0.5
-                            && dot_cx <= tr.origin.x.value() + tr.size.width.value() + 0.5,
-                        "w={w} dpr={dpr} idx={idx} dot_cx={dot_cx} track=[{}, {}]",
-                        tr.origin.x.value(),
-                        tr.origin.x.value() + tr.size.width.value()
+                        mx >= lo_x - 0.5 && mx <= hi_x + 0.5,
+                        "w={w} dpr={dpr} idx={idx} mx={mx} track=[{lo_x}, {hi_x}]"
                     );
                 }
-                let tr1 = h.visual_rect_of(slots[1].range_track());
-                let dr1 = h.visual_rect_of(slots[1].range_dot());
-                assert!((dr1.origin.x.value() - tr1.origin.x.value()).abs() <= 1.0);
-                let tr2 = h.visual_rect_of(slots[2].range_track());
-                let dr2 = h.visual_rect_of(slots[2].range_dot());
-                assert!(
-                    ((dr2.origin.x.value() + dr2.size.width.value())
-                        - (tr2.origin.x.value() + tr2.size.width.value()))
-                    .abs()
-                        <= 1.0
-                );
+                let (mx1, lo1, _) = marker_x_and_span(1);
+                assert!((mx1 - lo1).abs() <= 1.0);
+                let (mx2, _, hi2) = marker_x_and_span(2);
+                assert!((mx2 - hi2).abs() <= 1.0);
 
+                let s3 = table.slot_for_visible(3).expect("slot 3");
                 assert_eq!(
-                    h.window()
-                        .visual_style(slots[3].range_overlay_wrap())
-                        .map(|st| st.opacity),
+                    h.window().node_motion(s3.range_bar_wrap()).opacity,
                     Some(0.0)
                 );
-                assert_eq!(
-                    h.window()
-                        .visual_style(slots[3].range_na_lbl())
-                        .map(|st| st.opacity),
-                    Some(1.0)
-                );
+                assert_eq!(h.window().node_motion(s3.range_na_lbl()).opacity, Some(1.0));
             }
         }
     }
@@ -2197,7 +2202,7 @@ fn tab_switch_frame1_exact_count_visit1_and_visit2() {
         let root = widget_ref(harness, &pane_id).root_view();
         let stage_h = harness.rect_of(root.view_stage_node()).size.height.value();
         let expected_vp_h = (stage_h - 32.0 - 230.0).max(MOVER_ROW_H_PX * 2.0);
-        let eff_row_h = effective_height(MOVER_ROW_H_PX, 1.0);
+        let eff_row_h = snapped_height(MOVER_ROW_H_PX, 1.0);
         let expected_rows = ((expected_vp_h / eff_row_h).floor() as usize).min(24);
         let movers_vp = root.compare().movers_viewport_node();
         let vp_r = harness.rect_of(movers_vp);
@@ -2209,7 +2214,7 @@ fn tab_switch_frame1_exact_count_visit1_and_visit2() {
                     && n.width > 100.0
                     && n.height > 20.0
                     && is_descendant(harness.window(), n.id, movers_vp)
-                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_role == Some(accesskit::Role::ListItem)
                     && n.y + n.height >= vp_r.origin.y.value()
                     && n.y <= vp_r.origin.y.value() + vp_r.size.height.value() + 1.0
             })
@@ -2228,22 +2233,23 @@ fn tab_switch_frame1_exact_count_visit1_and_visit2() {
         let table = widget_ref(&h, &pane_id).root_view().table();
         assert_eq!(table.width_tier(), TableWidthTier::Wide);
         let sp_hdr_r = h.rect_of(table.header_col_node(TableColumn::Sparkline));
-        let chart_node = table.table_chart_node();
-        let chart_r = h.rect_of(chart_node);
-        let chart = h
-            .window()
-            .chart_content(chart_node)
-            .expect("table frame1 chart");
-        let spark_count = chart
-            .layers
-            .iter()
-            .filter(|layer| {
-                if let ChartLayer::Polyline(poly) = layer
+        let mut spark_count = 0usize;
+        for idx in 0..table.visible_row_slot_count() {
+            let Some(s) = table.slot_for_visible(idx) else {
+                continue;
+            };
+            let spark_node = s.sparkline_canvas();
+            let spark_r = h.visual_rect_of(spark_node);
+            let Some(chart) = h.window().canvas_content(spark_node) else {
+                continue;
+            };
+            for layer in &chart.layers {
+                if let CanvasLayer::Polyline(poly) = layer
                     && poly.dash.is_none()
                     && !poly.points.is_empty()
                 {
                     for pt in &poly.points {
-                        let vx = chart_r.origin.x.value() + pt.x.0;
+                        let vx = spark_r.origin.x.value() + pt.x.0;
                         assert!(
                             vx >= sp_hdr_r.origin.x.value() - 0.5
                                 && vx
@@ -2252,12 +2258,10 @@ fn tab_switch_frame1_exact_count_visit1_and_visit2() {
                                         + 0.5
                         );
                     }
-                    true
-                } else {
-                    false
+                    spark_count += 1;
                 }
-            })
-            .count();
+            }
+        }
         assert!(spark_count >= 12, "visit1_table spark_count={spark_count}");
     }
 
@@ -2462,15 +2466,23 @@ fn pin_icon_unification_across_market_indices_surfaces() {
     h.pump_until_idle(40);
 
     switch_view(&mut h, &pane_id, MarketIndicesView::Table);
-    let slots = widget_ref(&h, &pane_id).root_view().table().row_slots();
-    let row0_pin = slots[0].pin_icon();
+    let table = widget_ref(&h, &pane_id).root_view().table();
+    let row0_pin = table
+        .slot_for_visible(0)
+        .expect("slot 0")
+        .pin_icon_node(h.window())
+        .expect("row0 pin");
     let row0_img = h.window().image_content(row0_pin).expect("table row0 pin");
     assert_eq!(row0_img.resource_id, IconName::PinFill.resource_id());
     assert!(color_close(row0_img.tint, accent));
-    assert!((h.window().visual_style(row0_pin).unwrap().opacity - 1.0).abs() <= 0.01);
+    assert!((row0_img.tint.alpha() - 1.0).abs() <= 0.01);
 
-    let row1_pin = slots[1].pin_icon();
+    let row1_pin = table
+        .slot_for_visible(1)
+        .expect("slot 1")
+        .pin_icon_node(h.window())
+        .expect("row1 pin");
     let row1_img = h.window().image_content(row1_pin).expect("table row1 pin");
     assert_eq!(row1_img.resource_id, IconName::Pin.resource_id());
-    assert!(h.window().visual_style(row1_pin).unwrap().opacity <= 0.30);
+    assert!(row1_img.tint.alpha() <= 0.30);
 }

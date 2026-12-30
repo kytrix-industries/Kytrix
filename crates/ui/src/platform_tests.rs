@@ -16,15 +16,15 @@ use crate::{
     animation::MotionTable,
     app::{App, Window},
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
+    controls::{
+        icon::{Icon, IconName},
+        surface::GlassPanel,
+    },
     error::{PlatformError, RenderError},
-    event::{CanvasBackdropMode, EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers},
+    event::{EditorImeSnapshot, InputKind, KeyCode, KeyState, Modifiers, WindowBackdropMode},
     headless::{
         HeadlessApp, HeadlessBackend, HeadlessRenderer, HostIsolationGuard, RenderStats, RgbaImage,
-    },
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{CanvasRoot, GlassPanel},
     },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
@@ -335,7 +335,7 @@ fn desktop_app_host_commands_modal_steps_and_timer_wake() {
         modal_steps: 0,
     };
     assert!(!host.is_in_modal_loop());
-    assert_eq!(host.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
+    assert_eq!(host.window_backdrop_mode(), WindowBackdropMode::Opaque);
     assert!(host.pending_geometry().is_none());
     host.hold_before_input_sample(1.0, false);
     host.reveal_after_first_present();
@@ -797,6 +797,7 @@ fn desktop_app_close_resize_trim_errors_and_ewma_pacing() {
             ctx: &RuntimeContext,
         ) {
             assert!(!ctx.uses_macos_chrome());
+            assert_eq!(std::mem::size_of_val(&ctx.canvas_capability()), 0);
         }
         fn handle_input(
             &mut self,
@@ -1196,7 +1197,7 @@ fn deferred_renderer_startup_order_early_close_minimized_and_errors() {
         fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, _: &RuntimeContext) {
             self.events.borrow_mut().push("mount");
             let mut ctx = UiContext::new(window, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let _ = ctx.mount_text(
                 root,
                 "Startup Order Gate",
@@ -1498,14 +1499,14 @@ fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
     for requested in [false, true] {
         for supports in [false, true] {
             for host_mode in [
-                CanvasBackdropMode::Opaque,
-                CanvasBackdropMode::RawBlur,
-                CanvasBackdropMode::PreTintedMaterial,
+                WindowBackdropMode::Opaque,
+                WindowBackdropMode::RawBlur,
+                WindowBackdropMode::PreTintedMaterial,
             ] {
                 let expected = if requested && supports {
                     host_mode
                 } else {
-                    CanvasBackdropMode::Opaque
+                    WindowBackdropMode::Opaque
                 };
                 assert_eq!(
                     resolve_effective_backdrop_mode(requested, host_mode, supports),
@@ -1517,7 +1518,7 @@ fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
 
     struct FrostedHost {
         disp: Dispatcher,
-        mode: CanvasBackdropMode,
+        mode: WindowBackdropMode,
         batches: VecDeque<Vec<InputKind>>,
     }
     impl PlatformHost for FrostedHost {
@@ -1542,7 +1543,7 @@ fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
         fn uses_macos_chrome(&self) -> bool {
             false
         }
-        fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
+        fn window_backdrop_mode(&self) -> WindowBackdropMode {
             self.mode
         }
         fn dispatcher(&self) -> Dispatcher {
@@ -1610,14 +1611,14 @@ fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
 
     struct FrostedDelegate {
         theme: Arc<Theme>,
-        mount_modes: Vec<CanvasBackdropMode>,
-        tick_clears: Vec<(CanvasBackdropMode, Color)>,
+        mount_modes: Vec<WindowBackdropMode>,
+        tick_clears: Vec<(WindowBackdropMode, Color)>,
     }
     impl WindowDelegate for FrostedDelegate {
         fn mount(&mut self, window: &mut Window, _: &mut ReactiveRuntime, _: &RuntimeContext) {
-            self.mount_modes.push(window.canvas_backdrop_mode());
+            self.mount_modes.push(window.window_backdrop_mode());
             let mut ctx = UiContext::new(window, Arc::clone(&self.theme));
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             GlassPanel::new().mount(&mut ctx, root);
         }
         fn handle_input(&mut self, _: &mut Window, _: &mut ReactiveRuntime, _: &InputKind) -> bool {
@@ -1625,7 +1626,7 @@ fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
         }
         fn tick(&mut self, window: &mut Window, _: &mut ReactiveRuntime, _: f64) -> bool {
             self.tick_clears
-                .push((window.canvas_backdrop_mode(), window.clear_color()));
+                .push((window.window_backdrop_mode(), window.clear_color()));
             false
         }
         fn chrome_regions(&self, _: &Window) -> ChromeRegions {
@@ -1649,17 +1650,17 @@ fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
 
     let mut host_ok = FrostedHost {
         disp: Dispatcher::new(),
-        mode: CanvasBackdropMode::PreTintedMaterial,
+        mode: WindowBackdropMode::PreTintedMaterial,
         batches: VecDeque::from([
             vec![InputKind::WindowFocusChanged { focused: false }],
-            vec![InputKind::CanvasBackdropModeChanged(
-                CanvasBackdropMode::Opaque,
+            vec![InputKind::WindowBackdropModeChanged(
+                WindowBackdropMode::Opaque,
             )],
-            vec![InputKind::CanvasBackdropModeChanged(
-                CanvasBackdropMode::RawBlur,
+            vec![InputKind::WindowBackdropModeChanged(
+                WindowBackdropMode::RawBlur,
             )],
-            vec![InputKind::CanvasBackdropModeChanged(
-                CanvasBackdropMode::PreTintedMaterial,
+            vec![InputKind::WindowBackdropModeChanged(
+                WindowBackdropMode::PreTintedMaterial,
             )],
             vec![InputKind::CloseRequested],
         ]),
@@ -1685,34 +1686,37 @@ fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
     .expect("frosted ok run");
     assert_eq!(
         del_ok.mount_modes,
-        vec![CanvasBackdropMode::PreTintedMaterial]
+        vec![WindowBackdropMode::PreTintedMaterial]
     );
     assert_eq!(
         del_ok.tick_clears,
         vec![
-            (CanvasBackdropMode::PreTintedMaterial, Color::TRANSPARENT),
-            (CanvasBackdropMode::Opaque, theme.palette.canvas),
-            (CanvasBackdropMode::RawBlur, theme.palette.canvas_raw_blur),
-            (CanvasBackdropMode::PreTintedMaterial, Color::TRANSPARENT),
+            (WindowBackdropMode::PreTintedMaterial, Color::TRANSPARENT),
+            (WindowBackdropMode::Opaque, theme.palette.window_backdrop),
+            (
+                WindowBackdropMode::RawBlur,
+                theme.palette.window_backdrop_raw_blur
+            ),
+            (WindowBackdropMode::PreTintedMaterial, Color::TRANSPARENT),
         ]
     );
     assert_eq!(
         *clears_ok.borrow(),
         vec![
             Color::TRANSPARENT,
-            theme.palette.canvas,
-            theme.palette.canvas_raw_blur,
+            theme.palette.window_backdrop,
+            theme.palette.window_backdrop_raw_blur,
             Color::TRANSPARENT,
         ]
     );
 
     let mut host_downgrade = FrostedHost {
         disp: Dispatcher::new(),
-        mode: CanvasBackdropMode::PreTintedMaterial,
+        mode: WindowBackdropMode::PreTintedMaterial,
         batches: VecDeque::from([
             vec![],
-            vec![InputKind::CanvasBackdropModeChanged(
-                CanvasBackdropMode::PreTintedMaterial,
+            vec![InputKind::WindowBackdropModeChanged(
+                WindowBackdropMode::PreTintedMaterial,
             )],
             vec![InputKind::CloseRequested],
         ]),
@@ -1738,16 +1742,16 @@ fn desktop_app_frosted_backdrop_reconciliation_and_runtime_toggle() {
     .expect("frosted downgrade run");
     assert_eq!(
         del_dg.mount_modes,
-        vec![CanvasBackdropMode::PreTintedMaterial]
+        vec![WindowBackdropMode::PreTintedMaterial]
     );
     assert_eq!(
         del_dg.tick_clears,
         vec![
-            (CanvasBackdropMode::Opaque, theme.palette.canvas),
-            (CanvasBackdropMode::Opaque, theme.palette.canvas),
+            (WindowBackdropMode::Opaque, theme.palette.window_backdrop),
+            (WindowBackdropMode::Opaque, theme.palette.window_backdrop),
         ]
     );
-    assert_eq!(clears_dg.borrow()[0], theme.palette.canvas);
+    assert_eq!(clears_dg.borrow()[0], theme.palette.window_backdrop);
 
     let sw = HeadlessRenderer::new_headless(64, 64, BackendMode::Software).expect("sw");
     assert!(!sw.supports_translucent_surface());
@@ -1805,7 +1809,7 @@ fn startup_targeted_fonts_icon_atlas_and_30_icon_batching() {
     {
         let w = headless.window_mut(icon_win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row());
         for &name in IconName::ALL.iter().take(30) {
             let _ = Icon::new(name).size(px(16.0)).mount(&mut ctx, root);
         }
@@ -2025,16 +2029,16 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
             InputKind::AppearanceChanged(Appearance::Dark),
         ),
         (
-            WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::Opaque),
-            InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::Opaque),
+            WindowEvent::WindowBackdropModeChanged(WindowBackdropMode::Opaque),
+            InputKind::WindowBackdropModeChanged(WindowBackdropMode::Opaque),
         ),
         (
-            WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::RawBlur),
-            InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::RawBlur),
+            WindowEvent::WindowBackdropModeChanged(WindowBackdropMode::RawBlur),
+            InputKind::WindowBackdropModeChanged(WindowBackdropMode::RawBlur),
         ),
         (
-            WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial),
-            InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial),
+            WindowEvent::WindowBackdropModeChanged(WindowBackdropMode::PreTintedMaterial),
+            InputKind::WindowBackdropModeChanged(WindowBackdropMode::PreTintedMaterial),
         ),
         (WindowEvent::CloseRequested, InputKind::CloseRequested),
     ] {
@@ -2230,7 +2234,7 @@ fn platform_convert_cursor_assets_fonts_and_native_host_coverage() {
         let mut bridge = crate::platform::native_host::Win32HostBridge::connect(&pcfg, false)
             .expect("win32 host bridge");
         assert!(!bridge.uses_macos_chrome());
-        let _ = bridge.canvas_backdrop_mode();
+        let _ = bridge.window_backdrop_mode();
         assert_eq!(bridge.macos_traffic_light_inset(), 0.0);
         assert!(bridge.refresh_rate_hz() >= 24.0);
         assert!(!bridge.is_maximized());

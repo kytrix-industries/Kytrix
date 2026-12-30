@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use tempfile::tempdir;
 use ui::{
+    context::{UiContext, WindowBackdropRoot},
+    controls::icon::IconName,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::LayoutStyle,
@@ -284,7 +285,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let mut manager = {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
@@ -520,7 +521,7 @@ fn workspace_manager_round_trips_through_debounced_workspace_store() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
     let mut manager = WorkspaceManager::mount(

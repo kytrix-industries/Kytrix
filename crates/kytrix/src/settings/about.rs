@@ -1,15 +1,17 @@
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
+        card::SectionCard,
         feedback::{
             AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, ProgressBar,
             ProgressBarHandle, Spinner,
         },
-        forms::SectionCard,
+        icon::IconName,
+        surface::Separator,
     },
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::px,
     style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},

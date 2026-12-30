@@ -9,8 +9,10 @@ use kytrix_model::ports::KytrixDataSource;
 use smol_str::{SmolStr, format_smolstr};
 use time::{Date, UtcOffset};
 use ui::{
-    controls::feedback::{ToastItem, ToastTone},
-    kit::icon::IconName,
+    controls::{
+        feedback::{ToastItem, ToastTone},
+        icon::IconName,
+    },
     math::LogicalSize,
     style::Cursor,
     theme::MarketColorScheme,
@@ -824,9 +826,9 @@ impl CryptoEtfWidget {
                         self.issuers_hover_local = None;
                         self.hovered_issuer_ticker = None;
                         self.view.issuers().clear_hovered_ticker_guard();
-                        self.view.issuers_mut().reset_scroll();
+                        self.view.issuers_mut().reset_scroll(ctx.ui.window);
                         if let Some(ledger) = self.view.ledger_mut() {
-                            ledger.reset_scroll();
+                            ledger.reset_scroll(ctx.ui.window);
                         }
                         self.flow_proj = None;
                         self.ledger_proj = None;
@@ -912,7 +914,7 @@ impl CryptoEtfWidget {
                             self.config.ledger_granularity = next_gran;
                             self.config.ledger_window = next_win;
                             if let Some(ledger) = self.view.ledger_mut() {
-                                ledger.reset_scroll_y();
+                                ledger.reset_scroll_y(ctx.ui.window);
                             }
                             self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
                             ctx.mark_config_dirty();
@@ -990,7 +992,7 @@ impl CryptoEtfWidget {
                             self.config.ledger_window = next_window;
                             self.config.ledger_granularity = next_gran;
                             if let Some(ledger) = self.view.ledger_mut() {
-                                ledger.reset_scroll_y();
+                                ledger.reset_scroll_y(ctx.ui.window);
                             }
                             self.ledger_data_epoch = self.ledger_data_epoch.wrapping_add(1).max(1);
                             ctx.mark_config_dirty();
@@ -1464,23 +1466,8 @@ impl CryptoEtfWidget {
                         }
                     }
                 }
-                ViewAction::IssuersScrollDelta(delta_y) => {
-                    if self.view.issuers_mut().scroll_by(
-                        ctx.ui.window,
-                        delta_y,
-                        self.last_pane_size.1,
-                    ) {
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_SCROLL);
-                    }
-                }
-                ViewAction::IssuersScrollTo(next_y) => {
-                    if self.view.issuers_mut().set_scroll_y(
-                        ctx.ui.window,
-                        next_y,
-                        self.last_pane_size.1,
-                    ) {
-                        self.pending_dirty.insert(DirtyFlags::ISSUERS_SCROLL);
-                    }
+                ViewAction::IssuersScrolled => {
+                    self.pending_dirty.insert(DirtyFlags::ISSUERS_SCROLL);
                 }
                 ViewAction::IssuersTableViewportResized { height } => {
                     if height.is_finite()
@@ -1545,40 +1532,12 @@ impl CryptoEtfWidget {
                         self.pending_dirty.insert(DirtyFlags::ISSUERS_HOVER);
                     }
                 }
-                ViewAction::LedgerScrollDelta {
-                    delta_x,
-                    delta_y,
-                    shift,
-                } => {
-                    let pane_size = self.last_pane_size;
-                    if let Some(ledger) = self.view.ledger_mut() {
-                        let (xc, yc) =
-                            ledger.scroll_by(ctx.ui.window, delta_x, delta_y, shift, pane_size);
-                        if xc {
-                            self.pending_dirty.insert(
-                                DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS,
-                            );
-                        } else if yc {
-                            self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
-                        }
-                    }
+                ViewAction::LedgerScrolledY => {
+                    self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
                 }
-                ViewAction::LedgerScrollYTo(next_y) => {
-                    let pane_size = self.last_pane_size;
-                    if let Some(ledger) = self.view.ledger_mut()
-                        && ledger.set_scroll_y(ctx.ui.window, next_y, pane_size)
-                    {
-                        self.pending_dirty.insert(DirtyFlags::LEDGER_ROWS);
-                    }
-                }
-                ViewAction::LedgerScrollXTo(next_x) => {
-                    let pane_size = self.last_pane_size;
-                    if let Some(ledger) = self.view.ledger_mut()
-                        && ledger.set_scroll_x(ctx.ui.window, next_x, pane_size)
-                    {
-                        self.pending_dirty
-                            .insert(DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS);
-                    }
+                ViewAction::LedgerScrolledX => {
+                    self.pending_dirty
+                        .insert(DirtyFlags::LEDGER_HEADER_SUMMARY | DirtyFlags::LEDGER_ROWS);
                 }
                 ViewAction::LedgerViewportResized { width, height } => {
                     if width.is_finite()
@@ -1714,7 +1673,8 @@ impl CryptoEtfWidget {
                 .sync_toolbar(ctx.ui.window, &ctx.ui.theme, &ctx.host.language, sync);
             if has_any {
                 if has_asset && active_view == EtfView::Ledger {
-                    self.view.ensure_ledger(&mut ctx.ui, &ctx.host.language);
+                    self.view
+                        .ensure_ledger(&mut ctx.ui, &ctx.host.language, &tickers);
                 }
                 self.view.set_active_view_stack(
                     ctx.ui.window,
@@ -2189,7 +2149,8 @@ impl CryptoEtfWidget {
                 if need_header || need_rows {
                     let was_unmounted = self.view.ledger().is_none();
                     if was_unmounted {
-                        self.view.ensure_ledger(&mut ctx.ui, &ctx.host.language);
+                        self.view
+                            .ensure_ledger(&mut ctx.ui, &ctx.host.language, &matrix.tickers);
                         self.view.set_active_view_stack(
                             ctx.ui.window,
                             &ctx.ui.theme,
@@ -2213,7 +2174,7 @@ impl CryptoEtfWidget {
                     let data_epoch = self.ledger_data_epoch;
                     if need_header || was_unmounted {
                         self.view
-                            .ensure_ledger(&mut ctx.ui, &ctx.host.language)
+                            .ensure_ledger(&mut ctx.ui, &ctx.host.language, &matrix.tickers)
                             .sync_header_and_summary(
                                 &mut ctx.ui,
                                 &ctx.host.language,
@@ -2231,9 +2192,10 @@ impl CryptoEtfWidget {
                     }
                     if need_rows || was_unmounted {
                         self.view
-                            .ensure_ledger(&mut ctx.ui, &ctx.host.language)
+                            .ensure_ledger(&mut ctx.ui, &ctx.host.language, &matrix.tickers)
                             .sync_rows(
                                 &mut ctx.ui,
+                                &ctx.host.language,
                                 LedgerRowsSyncArgs {
                                     matrix: &matrix,
                                     proj: &proj,

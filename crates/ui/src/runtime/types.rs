@@ -2,6 +2,7 @@ use smol_str::SmolStr;
 
 use crate::{
     app::Window,
+    canvas::CanvasCapability,
     event::InputKind,
     math::{LogicalSize, px},
     reactive::ReactiveRuntime,
@@ -85,6 +86,9 @@ impl RuntimeContext {
     }
     pub const fn macos_traffic_light_inset(&self) -> f32 {
         self.macos_traffic_light_inset
+    }
+    pub const fn canvas_capability(&self) -> CanvasCapability {
+        CanvasCapability::mint()
     }
 }
 

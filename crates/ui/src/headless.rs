@@ -9,6 +9,7 @@ use smol_str::SmolStr;
 use crate::{
     animation::NodeMotionSnapshot,
     app::{App, FrameOutcome, Window},
+    canvas::CanvasCapability,
     color::Color,
     error::RenderError,
     event::{
@@ -51,11 +52,13 @@ pub struct SceneSnapshot {
     pub clip_count: usize,
     pub quad_count: usize,
     pub tex_quad_count: usize,
-    pub chart_count: usize,
+    pub canvas_count: usize,
     pub image_count: usize,
     pub backdrop_blur_count: usize,
     pub brand_loader_count: usize,
     pub batch_item_count: usize,
+    pub quad_batches: usize,
+    pub micro_canvas_batches: usize,
     pub batch_rebuilds: u64,
     pub last_render_stats: RenderStats,
 }
@@ -94,7 +97,7 @@ pub struct DomDumpNode {
 
 pub fn dump_dom_nodes(window: &Window) -> Vec<DomDumpNode> {
     let mut out = Vec::new();
-    collect_node(window, window.root(), None, 0, true, &mut out);
+    collect_node(window, window.root(), None, 0, true, (0.0, 0.0), &mut out);
     out
 }
 
@@ -113,6 +116,7 @@ fn collect_node(
     parent: Option<NodeId>,
     depth: usize,
     pvis: bool,
+    acc_translate: (f32, f32),
     out: &mut Vec<DomDumpNode>,
 ) {
     let tree = w.tree();
@@ -120,17 +124,31 @@ fn collect_node(
         NodeKind::Box => "Box",
         NodeKind::Text(_) => "Text",
         NodeKind::Image(_) => "Image",
-        NodeKind::Chart(_) => "Chart",
+        NodeKind::Canvas(_) => "Canvas",
         NodeKind::BrandLoader => "BrandLoader",
     };
     let geom = tree.geometry(node).unwrap_or_default();
     let g = geom.world_rect;
+    let m = w.timeline().node_motion(node);
+    let tx = acc_translate.0
+        + if m.translate.x.is_finite() {
+            m.translate.x
+        } else {
+            0.0
+        };
+    let ty = acc_translate.1
+        + if m.translate.y.is_finite() {
+            m.translate.y
+        } else {
+            0.0
+        };
     let visible = pvis
         && !geom.overflow_hidden
         && tree
             .layout_style(node)
             .is_none_or(|s| s.taffy.display != taffy::style::Display::None)
         && tree.visual_style(node).is_none_or(|v| v.opacity > 0.001)
+        && m.opacity.is_none_or(|o| o > 0.001)
         && tree.inherited_style(node).is_none_or(|s| s.visible);
     let rare = tree.rare(node);
     out.push(DomDumpNode {
@@ -138,8 +156,8 @@ fn collect_node(
         parent,
         depth,
         kind,
-        x: g.origin.x.0,
-        y: g.origin.y.0,
+        x: g.origin.x.0 + tx,
+        y: g.origin.y.0 + ty,
         width: g.size.width.0,
         height: g.size.height.0,
         visible,
@@ -161,7 +179,7 @@ fn collect_node(
         text: w.text(node).map(ToString::to_string),
     });
     for &c in tree.children_slice(node) {
-        collect_node(w, c, Some(node), depth + 1, visible, out);
+        collect_node(w, c, Some(node), depth + 1, visible, (tx, ty), out);
     }
 }
 
@@ -665,6 +683,9 @@ impl HeadlessApp {
             inspect_shaper: TextShaper::new(),
         }
     }
+    pub const fn canvas_capability(&self) -> CanvasCapability {
+        CanvasCapability::mint()
+    }
     pub fn clock_s(&self) -> f64 {
         self.now_s
     }
@@ -943,6 +964,19 @@ impl HeadlessApp {
     pub fn inspect_scene(&self, id: WindowId) -> Option<SceneSnapshot> {
         let w = self.app.window(id)?;
         let dl = w.display_list();
+        let mut plan = platform_desktop_render::packet::BatchPlan::default();
+        plan.rebuild(&dl.to_frame_packet(w.motion()));
+        let mut quad_batches = 0usize;
+        let mut micro_canvas_batches = 0usize;
+        for batch in &plan.batches {
+            match batch {
+                platform_desktop_render::packet::RenderBatch::Quads { .. } => quad_batches += 1,
+                platform_desktop_render::packet::RenderBatch::CanvasBatch { .. } => {
+                    micro_canvas_batches += 1;
+                }
+                _ => {}
+            }
+        }
         Some(SceneSnapshot {
             generation: dl.generation,
             viewport_px: dl.viewport_px,
@@ -950,11 +984,13 @@ impl HeadlessApp {
             clip_count: dl.clips.len(),
             quad_count: dl.quads.len(),
             tex_quad_count: dl.tex_quads.len(),
-            chart_count: dl.charts.len(),
+            canvas_count: dl.canvases.len(),
             image_count: dl.images.len(),
             backdrop_blur_count: dl.backdrop_blurs.len(),
             brand_loader_count: dl.brand_loaders.len(),
             batch_item_count: dl.items.len(),
+            quad_batches,
+            micro_canvas_batches,
             batch_rebuilds: self.batch_rebuilds(id),
             last_render_stats: w.last_render_stats(),
         })

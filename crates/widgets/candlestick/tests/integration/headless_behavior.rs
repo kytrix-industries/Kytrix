@@ -37,9 +37,9 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use ui::{
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{HeadlessBackend, RgbaImage},
-    kit::icon::IconName,
     math::{CornerRadii, LogicalPoint, LogicalRect, LogicalSize, px},
     style::Cursor,
     theme::{MarketColorScheme, Theme, ThemeConfig},
@@ -409,7 +409,7 @@ fn build_loaded_harness(
     sel: Option<InstrumentSelection>,
     config: CandlestickTabConfig,
 ) -> WidgetHarness {
-    WidgetHarness::for_widget::<CandlestickWidget>(
+    WidgetHarness::for_canvas_widget::<CandlestickWidget>(
         i18n_locales::catalog::embedded(),
         InstrumentTabsConfig::single_with_config(sel, config),
         move |_, services, _| {
@@ -1433,8 +1433,6 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
         panic!("expected candlestick widget pane");
     }
 
-    let mut fresh_reg = WidgetRegistry::new();
-    fresh_reg.register_widget::<CandlestickWidget>().unwrap();
     let fresh_ws = widget::persistence::WorkspaceId::generate();
     let fresh_doc = widget::persistence::WorkspacesDocument {
         schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
@@ -1456,9 +1454,13 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
         widget_defaults: reloaded_doc.widget_defaults,
     };
     let hub2 = Arc::clone(&hub);
-    let mut h2 = WidgetHarness::for_workspace(
+    let mut h2 = WidgetHarness::for_workspace_with_registry(
         i18n_locales::catalog::embedded(),
-        fresh_reg,
+        |cap| {
+            let mut fresh_reg = WidgetRegistry::new();
+            fresh_reg.register_canvas_widget::<CandlestickWidget>(cap)?;
+            Ok(fresh_reg)
+        },
         fresh_doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::Auto,
@@ -2020,7 +2022,7 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     hub.set_on_candles(|_| Ok(make_candles(60, 1_700_000_000_000, 60_000)));
 
     let hub_fmt = Arc::clone(&hub);
-    let mut h = WidgetHarness::for_widget::<CandlestickWidget>(
+    let mut h = WidgetHarness::for_canvas_widget::<CandlestickWidget>(
         i18n_locales::catalog::embedded(),
         InstrumentTabsConfig::from_tabs(
             vec![InstrumentTabEntry {
@@ -2180,7 +2182,7 @@ fn candlestick_top_toolbar_omits_symbol_picker_and_tab_coins_replaces_instrument
     let mut saw_okx_brand = false;
     while let Some(node) = stack.pop() {
         if let Some(img) = h.window().image_content(node)
-            && img.resource_id == ui::kit::icon::IconName::BrandOkx.resource_id()
+            && img.resource_id == ui::controls::icon::IconName::BrandOkx.resource_id()
         {
             saw_okx_brand = true;
             break;
@@ -2251,7 +2253,7 @@ fn left_and_right_drag_two_bar_limits_projected_blank_space_and_warm_cache() {
     let last_ts = candles[count - 1].open_time.as_i64();
     let latest_open_text = format!(
         "O {}",
-        ui::kit::format::format_price(
+        ui::format::format_price(
             rust_decimal::prelude::ToPrimitive::to_f64(&candles[count - 1].open).unwrap(),
             2
         )
@@ -2443,9 +2445,6 @@ fn build_two_pane_split_harness(
     cfg: CandlestickTabConfig,
     chart_on_right: bool,
 ) -> WidgetHarness {
-    let mut registry = WidgetRegistry::new();
-    registry.register_widget::<CandlestickWidget>().unwrap();
-
     let empty_pane = widget::persistence::PaneSpec::empty();
     let chart_pane = widget::persistence::PaneSpec {
         id: widget::persistence::PaneId::generate(),
@@ -2491,9 +2490,13 @@ fn build_two_pane_split_harness(
         widget_defaults: Default::default(),
     };
 
-    WidgetHarness::for_workspace(
+    WidgetHarness::for_workspace_with_registry(
         i18n_locales::catalog::embedded(),
-        registry,
+        |cap| {
+            let mut registry = WidgetRegistry::new();
+            registry.register_canvas_widget::<CandlestickWidget>(cap)?;
+            Ok(registry)
+        },
         doc,
         LogicalSize::new(px(1400.0), px(800.0)),
         HeadlessBackend::Auto,
@@ -4033,7 +4036,7 @@ fn top_toolbar_ticker_persists_across_timeframe_switch_and_tab_warm_cache() {
     ));
 
     let hub_for_setup = Arc::clone(&hub);
-    let mut h = WidgetHarness::for_widget::<CandlestickWidget>(
+    let mut h = WidgetHarness::for_canvas_widget::<CandlestickWidget>(
         i18n_locales::catalog::embedded(),
         InstrumentTabsConfig::from_tabs(
             vec![
@@ -4133,7 +4136,7 @@ fn timeframe_labels_localize_across_dropdown_quick_bar_and_tab_on_locale_switch(
     });
 
     let hub_for_setup = Arc::clone(&hub);
-    let mut h = WidgetHarness::for_widget::<CandlestickWidget>(
+    let mut h = WidgetHarness::for_canvas_widget::<CandlestickWidget>(
         i18n_locales::catalog::embedded(),
         InstrumentTabsConfig::from_tabs(
             vec![InstrumentTabEntry {
@@ -5201,7 +5204,7 @@ fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_co
     let cfg = InstrumentTabsConfig::from_tabs(vec![t1, t2], 0);
 
     let hub_srv = Arc::clone(&hub);
-    let mut h = WidgetHarness::for_widget::<CandlestickWidget>(
+    let mut h = WidgetHarness::for_canvas_widget::<CandlestickWidget>(
         i18n_locales::catalog::embedded(),
         cfg,
         move |_rt, services, _host| {

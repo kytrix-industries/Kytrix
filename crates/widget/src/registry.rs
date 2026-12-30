@@ -1,7 +1,7 @@
 use ahash::AHashMap;
 use smol_str::SmolStr;
 use thiserror::Error;
-use ui::tree::NodeId;
+use ui::{canvas::CanvasCapability, tree::NodeId};
 
 use crate::{
     contract::{ErasedWidget, Widget, WidgetAdapter, WidgetContext, WidgetInit},
@@ -18,19 +18,40 @@ pub(crate) struct MountPayload {
     pub pane_warm: Option<WarmPayload>,
 }
 
-type FactoryFn = fn(MountPayload, &mut WidgetContext<'_>) -> Box<dyn ErasedWidget>;
+type StandardFactoryFn = fn(MountPayload, &mut WidgetContext<'_>) -> Box<dyn ErasedWidget>;
+type CanvasFactoryFn =
+    fn(MountPayload, &mut WidgetContext<'_>, CanvasCapability) -> Box<dyn ErasedWidget>;
+
+#[derive(Clone)]
+enum RegistrationFactory {
+    Standard(StandardFactoryFn),
+    Canvas {
+        factory: CanvasFactoryFn,
+        cap: CanvasCapability,
+    },
+}
 
 #[derive(Clone)]
 pub struct WidgetRegistration {
     descriptor: WidgetDescriptor,
-    factory: FactoryFn,
+    factory: RegistrationFactory,
 }
 
 impl WidgetRegistration {
-    pub fn for_widget<W: Widget>() -> Self {
+    pub fn for_widget<W: Widget<()>>() -> Self {
         Self {
             descriptor: W::DESCRIPTOR,
-            factory: mount_widget::<W>,
+            factory: RegistrationFactory::Standard(mount_widget::<W>),
+        }
+    }
+
+    pub fn for_canvas_widget<W: Widget<CanvasCapability>>(cap: CanvasCapability) -> Self {
+        Self {
+            descriptor: W::DESCRIPTOR,
+            factory: RegistrationFactory::Canvas {
+                factory: mount_canvas_widget::<W>,
+                cap,
+            },
         }
     }
 
@@ -50,11 +71,14 @@ impl WidgetRegistration {
         payload: MountPayload,
         ctx: &mut WidgetContext<'_>,
     ) -> Box<dyn ErasedWidget> {
-        (self.factory)(payload, ctx)
+        match &self.factory {
+            RegistrationFactory::Standard(f) => f(payload, ctx),
+            RegistrationFactory::Canvas { factory, cap } => factory(payload, ctx, *cap),
+        }
     }
 }
 
-fn mount_widget<W: Widget>(
+fn mount_widget<W: Widget<()>>(
     payload: MountPayload,
     ctx: &mut WidgetContext<'_>,
 ) -> Box<dyn ErasedWidget> {
@@ -72,10 +96,37 @@ fn mount_widget<W: Widget>(
             body_slot: payload.body_slot,
             config,
             warm,
+            cap: (),
         },
         ctx,
     );
-    Box::new(WidgetAdapter::new(widget))
+    Box::new(WidgetAdapter::<W, ()>::new(widget))
+}
+
+fn mount_canvas_widget<W: Widget<CanvasCapability>>(
+    payload: MountPayload,
+    ctx: &mut WidgetContext<'_>,
+    cap: CanvasCapability,
+) -> Box<dyn ErasedWidget> {
+    let raw_cfg = match payload.content {
+        PaneContentSpec::Widget { config, .. } => config,
+        PaneContentSpec::Empty => None,
+    };
+    let config = decode_or_default::<W::Config>(raw_cfg);
+    let warm = payload
+        .pane_warm
+        .and_then(|p| p.downcast::<W::Warm>().ok().map(|b| *b));
+    let widget = W::mount(
+        WidgetInit {
+            header_slot: payload.header_slot,
+            body_slot: payload.body_slot,
+            config,
+            warm,
+            cap,
+        },
+        ctx,
+    );
+    Box::new(WidgetAdapter::<W, CanvasCapability>::new(widget))
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -109,8 +160,15 @@ impl WidgetRegistry {
         Ok(())
     }
 
-    pub fn register_widget<W: Widget>(&mut self) -> Result<(), WidgetRegistryError> {
+    pub fn register_widget<W: Widget<()>>(&mut self) -> Result<(), WidgetRegistryError> {
         self.register(WidgetRegistration::for_widget::<W>())
+    }
+
+    pub fn register_canvas_widget<W: Widget<CanvasCapability>>(
+        &mut self,
+        cap: CanvasCapability,
+    ) -> Result<(), WidgetRegistryError> {
+        self.register(WidgetRegistration::for_canvas_widget::<W>(cap))
     }
 
     pub fn get(&self, id: &WidgetId) -> Option<&WidgetRegistration> {

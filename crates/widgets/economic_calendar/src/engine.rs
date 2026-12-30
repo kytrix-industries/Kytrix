@@ -1,6 +1,11 @@
-use std::{cmp::Ordering, ops::Range, sync::Arc};
+use std::{
+    cmp::Ordering,
+    hash::{Hash, Hasher},
+    ops::Range,
+    sync::Arc,
+};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::{AHashMap, AHashSet, AHasher};
 use data_core::time::UnixMillis;
 use kytrix_model::domains::{
     CalendarDate, CalendarEvent, CalendarImportance, CalendarMetricValue, CalendarPolarity,
@@ -55,6 +60,7 @@ pub struct SnapshotDiff {
     pub baseline_loaded: bool,
     pub landed_events: Vec<DiffEventChange>,
     pub invalidated_open_detail: bool,
+    pub values_only_incremental: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -370,6 +376,7 @@ pub struct CalendarDataset {
     pub range_end: CalendarDate,
     pub updated_at_ms: UnixMillis,
     pub events: Vec<IndexedEvent>,
+    pub event_id_hashes: Vec<u64>,
     pub event_index_by_id: AHashMap<SmolStr, usize>,
     pub timed_events_by_at: Vec<(i64, usize)>,
     pub extra_countries: AHashMap<SmolStr, u16>,
@@ -536,6 +543,11 @@ impl CalendarDataset {
         if cap < self.events.len() {
             self.event_index_by_id.reserve(self.events.len() - cap);
         }
+        self.event_id_hashes.clear();
+        let hcap = self.event_id_hashes.capacity();
+        if hcap < self.events.len() {
+            self.event_id_hashes.reserve(self.events.len() - hcap);
+        }
         self.timed_events_by_at.clear();
         let tcap = self.timed_events_by_at.capacity();
         if tcap < self.events.len() {
@@ -544,6 +556,9 @@ impl CalendarDataset {
         let mut prev_at = i64::MIN;
         let mut sorted = true;
         for (idx, ev) in self.events.iter().enumerate() {
+            let mut hasher = AHasher::default();
+            ev.raw.event_id.as_str().hash(&mut hasher);
+            self.event_id_hashes.push(hasher.finish());
             self.event_index_by_id.insert(ev.raw.event_id.clone(), idx);
             if let Some(at) = ev.at_ms {
                 if at < prev_at {
@@ -768,6 +783,7 @@ impl CalendarEngine {
             baseline_loaded: !self.live_initialized,
             landed_events: Vec::new(),
             invalidated_open_detail: false,
+            values_only_incremental: false,
         };
 
         if self.live_initialized && self.try_incremental_live_update(snapshot, zone, &mut diff) {
@@ -878,6 +894,7 @@ impl CalendarEngine {
         }
 
         let mut needs_resort = false;
+        let mut structure_changed = false;
         for &(snap_idx, store_idx) in &changed {
             let next_raw = &snapshot.events[snap_idx];
             let slot = &mut self.live_store.events[store_idx];
@@ -895,6 +912,7 @@ impl CalendarEngine {
                 || slot.raw.polarity != next_raw.polarity;
 
             needs_resort |= time_changed || imp_changed || slot.raw.name != next_raw.name;
+            structure_changed |= time_changed || imp_changed || cat_changed || haystack_changed;
 
             if time_changed {
                 let secs = next_raw.seconds_of_day.map(|s| s.as_u32());
@@ -950,6 +968,7 @@ impl CalendarEngine {
             self.live_store.rebuild_id_index();
         }
 
+        diff.values_only_incremental = !needs_resort && !structure_changed;
         self.live_store.updated_at_ms = snapshot.updated_at_ms;
         self.changed_pairs_scratch = changed;
         true

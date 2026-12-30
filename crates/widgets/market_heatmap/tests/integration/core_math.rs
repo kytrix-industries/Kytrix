@@ -14,8 +14,7 @@ use market_model::{
 };
 use proptest::prelude::*;
 use ui::{
-    finance::treemap::{TreemapColor, TreemapColorScale},
-    kit::icon::IconName,
+    controls::{icon::IconName, treemap::TreemapColorValue},
     math::{LogicalSize, px},
 };
 use widget::{
@@ -32,7 +31,7 @@ use widget_market_heatmap::{
     },
     model::{
         DEFAULT_ATTEMPT_TIMEOUT, EQUITY_CHANGE_CLAMP_PCT, EQUITY_RVOL_CLAMP, EquityBuildOptions,
-        HeatmapTiming, MAX_TICKERS_PER_ROUTE, MarketBreadth, MarketHeatmapError,
+        HeatmapColorScale, HeatmapTiming, MAX_TICKERS_PER_ROUTE, MarketBreadth, MarketHeatmapError,
         PERP_FUNDING_CLAMP_APR_PCT, PerpBuildOptions, RoutePerpAnswer, RouteTickerAnswer,
         SpotBuildOptions, TilePayload, build_equity_scene, combine_perp_snapshots,
         combine_spot_snapshots, format_compact_notional, format_countdown, format_funding_apr,
@@ -333,7 +332,7 @@ fn spot_multi_venue_usdt_usdc_aggregation_dedup_weighted_change_filters_and_prim
     );
     assert_eq!(scene.breadth.total(), 4);
     assert!((scene.breadth.up_ratio() - (1.0 / 3.0)).abs() < 1e-5);
-    assert_eq!(scene.color_scale, TreemapColorScale::MarketDelta);
+    assert_eq!(scene.color_scale, HeatmapColorScale::MarketDelta);
 
     let btc = &scene.tiles[0];
     assert_eq!(btc.primary_listing, btc_o_usdt.key);
@@ -606,14 +605,17 @@ fn perps_canonical_routes_reject_hip3_metrics_funding_apr_and_guards() {
     assert!((apr_none - apr_8h).abs() < 1e-9);
 
     assert_eq!(
-        TreemapColor::funding_apr(f64::NAN, PERP_FUNDING_CLAMP_APR_PCT),
-        TreemapColor::Neutral
+        TreemapColorValue::diverging(f64::NAN, PERP_FUNDING_CLAMP_APR_PCT),
+        TreemapColorValue::Neutral
     );
     assert_eq!(
-        TreemapColor::funding_apr(f64::INFINITY, PERP_FUNDING_CLAMP_APR_PCT),
-        TreemapColor::Neutral
+        TreemapColorValue::diverging(f64::INFINITY, PERP_FUNDING_CLAMP_APR_PCT),
+        TreemapColorValue::Neutral
     );
-    assert_eq!(TreemapColor::funding_apr(10.0, 0.0), TreemapColor::Neutral);
+    assert_eq!(
+        TreemapColorValue::diverging(10.0, 0.0),
+        TreemapColorValue::Neutral
+    );
     assert_eq!(format_funding_apr(Some(f64::NAN)), "--");
     assert_eq!(format_funding_apr(Some(f64::INFINITY)), "--");
 
@@ -732,7 +734,7 @@ fn perps_canonical_routes_reject_hip3_metrics_funding_apr_and_guards() {
     assert_eq!(vol_scene.tiles[0].symbol, "BTC");
     assert_eq!(vol_scene.tiles[1].symbol, "ETH");
     assert_eq!(vol_scene.tiles[0].primary_listing, b_perp.key);
-    assert_eq!(vol_scene.color_scale, TreemapColorScale::MarketDelta);
+    assert_eq!(vol_scene.color_scale, HeatmapColorScale::MarketDelta);
     assert_eq!(vol_scene.legend_max_label, "+10%");
 
     let oi_funding_scene = combine_perp_snapshots(
@@ -751,7 +753,7 @@ fn perps_canonical_routes_reject_hip3_metrics_funding_apr_and_guards() {
     assert_eq!(oi_funding_scene.tiles[0].symbol, "ETH");
     assert_eq!(oi_funding_scene.tiles[1].symbol, "BTC");
     assert_eq!(oi_funding_scene.tiles[1].primary_listing, o_perp.key);
-    assert_eq!(oi_funding_scene.color_scale, TreemapColorScale::FundingApr);
+    assert_eq!(oi_funding_scene.color_scale, HeatmapColorScale::FundingApr);
     assert_eq!(oi_funding_scene.legend_min_label, "-50%");
     assert_eq!(oi_funding_scene.legend_max_label, "+50%");
 
@@ -884,12 +886,12 @@ fn us_stocks_universes_sizing_session_extended_rvol_sectors_drilldown_and_search
     assert!(sp_turn_flat.groups.is_empty());
     assert_eq!(sp_turn_flat.tiles[0].symbol, "MSFT");
     assert_eq!(sp_turn_flat.tiles[1].symbol, "AAPL");
-    assert_eq!(sp_turn_flat.color_scale, TreemapColorScale::RelativeVolume);
+    assert_eq!(sp_turn_flat.color_scale, HeatmapColorScale::RelativeVolume);
     assert_eq!(sp_turn_flat.legend_min_label, "0x");
     assert_eq!(sp_turn_flat.legend_max_label, "3x+");
     assert_eq!(
         sp_turn_flat.tiles[0].color,
-        TreemapColor::relative_volume(2.40, EQUITY_RVOL_CLAMP)
+        TreemapColorValue::sequential(2.40, EQUITY_RVOL_CLAMP)
     );
 
     let drilled = build_equity_scene(
@@ -944,7 +946,7 @@ fn us_stocks_universes_sizing_session_extended_rvol_sectors_drilldown_and_search
         );
         assert_eq!(
             ext_scene.tiles[0].color,
-            TreemapColor::market_delta(expected_ext, EQUITY_CHANGE_CLAMP_PCT)
+            TreemapColorValue::diverging(expected_ext, EQUITY_CHANGE_CLAMP_PCT)
         );
     }
 

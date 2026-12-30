@@ -9,18 +9,16 @@ use kytrix_model::domains::{XSelectionStatus, XUserProfile, parse_x_handle_or_ur
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         feedback::{
             AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone, Spinner,
         },
-        input::{SearchInput, SearchInputHandle, TextInput, TextInputHandle},
-        navigation::{ScrollArea, ScrollAreaHandle},
-        overlay::{ModalHandle, ModalPreset, ModalShell},
-    },
-    kit::{
-        context::UiContext,
         icon::{Icon, IconName},
+        input::{SearchInput, SearchInputHandle, TextInput, TextInputHandle},
+        overlay::{ModalHandle, ModalPreset, ModalShell},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
         surface::{EmptyState, Separator},
     },
     math::{LogicalEdges, LogicalPx, LogicalSize, clamp_f32, px},

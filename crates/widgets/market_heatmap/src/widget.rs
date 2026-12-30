@@ -13,9 +13,8 @@ use ui::{
     controls::{
         button::ButtonTone,
         feedback::{ToastItem, ToastTone},
+        icon::IconName,
     },
-    finance::treemap::TreemapColorScale,
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalRect},
     tree::NodeId,
 };
@@ -40,11 +39,11 @@ use crate::{
     },
     detail_card::HeatmapDetailCard,
     model::{
-        EquityBuildOptions, HeatmapSceneData, HeatmapTiming, MarketHeatmapError, MarketHeatmapWarm,
-        PerpBuildOptions, SpotBuildOptions, UsUniverseSnapshot, VenuePerpSnapshot,
-        VenueSpotSnapshot, build_equity_scene, combine_perp_snapshots, combine_spot_snapshots,
-        format_countdown, is_us_equity_loaded, perp_readable_venues, perp_routes_of,
-        spot_readable_venues, spot_routes_of, unix_millis_now,
+        EquityBuildOptions, HeatmapColorScale, HeatmapSceneData, HeatmapTiming, MarketHeatmapError,
+        MarketHeatmapWarm, PerpBuildOptions, SpotBuildOptions, UsUniverseSnapshot,
+        VenuePerpSnapshot, VenueSpotSnapshot, build_equity_scene, combine_perp_snapshots,
+        combine_spot_snapshots, format_countdown, is_us_equity_loaded, perp_readable_venues,
+        perp_routes_of, spot_readable_venues, spot_routes_of, unix_millis_now,
     },
     render::{
         BodyHandles, BodySyncState, ContextMenuAction, HeaderHandles, HeaderSyncState,
@@ -179,18 +178,18 @@ impl MarketHeatmapWidget {
         }
     }
 
-    fn active_color_scale(&self) -> TreemapColorScale {
+    fn active_color_scale(&self) -> HeatmapColorScale {
         match self.config.active_tab {
-            MarketHeatmapTab::Spot => TreemapColorScale::MarketDelta,
+            MarketHeatmapTab::Spot => HeatmapColorScale::MarketDelta,
             MarketHeatmapTab::Perps => match self.config.perps.color_metric {
-                PerpColorMetric::Change24h => TreemapColorScale::MarketDelta,
-                PerpColorMetric::FundingApr => TreemapColorScale::FundingApr,
+                PerpColorMetric::Change24h => HeatmapColorScale::MarketDelta,
+                PerpColorMetric::FundingApr => HeatmapColorScale::FundingApr,
             },
             MarketHeatmapTab::UsStocks => match self.config.us_stocks.color_metric {
                 EquityColorMetric::Change1d | EquityColorMetric::ExtendedHours => {
-                    TreemapColorScale::MarketDelta
+                    HeatmapColorScale::MarketDelta
                 }
-                EquityColorMetric::RelativeVolume => TreemapColorScale::RelativeVolume,
+                EquityColorMetric::RelativeVolume => HeatmapColorScale::RelativeVolume,
             },
         }
     }

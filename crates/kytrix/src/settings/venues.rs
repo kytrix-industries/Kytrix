@@ -6,14 +6,17 @@ use config::schema::{
 use i18n::locale::Locale;
 use smol_str::SmolStr;
 use ui::{
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
+        card::SectionCard,
         feedback::{Badge, BadgeTone},
-        forms::{SectionCard, SettingRow},
+        forms::SettingRow,
+        icon::IconName,
         overlay::{ConfirmDialog, ModalHandle},
         select::{Select, SelectOption},
+        surface::Separator,
     },
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::px,
     style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},

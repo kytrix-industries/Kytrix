@@ -14,10 +14,10 @@ use crate::{
         outset_rect_raw, slot_affine, slot_from_snapshot_scaled, transform_phys_rect,
         union_phys_rect,
     },
-    chart::{ChartContent, ChartStore},
+    canvas::{CanvasCapability, CanvasContent, CanvasStore},
     color::Color,
     error::{NodeError, RenderError},
-    event::{CanvasBackdropMode, EditorImeSnapshot, InputKind, KeyState, Modifiers, PointerButton},
+    event::{EditorImeSnapshot, InputKind, KeyState, Modifiers, PointerButton, WindowBackdropMode},
     headless::RenderStats,
     interaction::{
         DispatchOutcome, DispatchedEvent, EventPhase, InteractionEngine, OverlayLayer,
@@ -50,7 +50,7 @@ use crate::{
         sync_tooltip_source_change, sync_tooltip_style_change, tick_tooltip,
     },
     tree::{
-        ChartNodeId, DirtyFlags, DomTree, FocusPolicy, HitboxList, ImageNodeId, LayoutGeometry,
+        CanvasNodeId, DirtyFlags, DomTree, FocusPolicy, HitboxList, ImageNodeId, LayoutGeometry,
         NodeId, NodeKind, ScrollAxes, ScrollState, ScrollStore, TextNodeId, WindowId,
     },
 };
@@ -184,7 +184,7 @@ pub struct Window {
     layout_observers: AHashMap<NodeId, Vec<LayoutObserver>>,
     layout_observer_last: AHashMap<NodeId, LayoutGeometry>,
     texts: TextStore,
-    charts: ChartStore,
+    canvases: CanvasStore,
     images: AHashMap<NodeId, ImageContent>,
     editors: AHashMap<NodeId, TextEditor>,
     state_styles: AHashMap<NodeId, NodeStateStyle>,
@@ -199,8 +199,8 @@ pub struct Window {
     viewport: LogicalSize,
     scale: ScaleFactor,
     clear_color: Color,
-    canvas_backdrop_mode: CanvasBackdropMode,
-    canvas_clear_colors: Option<(Color, Color)>,
+    window_backdrop_mode: WindowBackdropMode,
+    window_backdrop_clear_colors: Option<(Color, Color)>,
     last_render_stats: RenderStats,
     frame_index: u64,
     clipboard: Box<dyn Clipboard>,
@@ -288,7 +288,7 @@ impl Window {
             layout_observers: AHashMap::new(),
             layout_observer_last: AHashMap::new(),
             texts: TextStore::default(),
-            charts: ChartStore::default(),
+            canvases: CanvasStore::default(),
             images: AHashMap::new(),
             editors: AHashMap::new(),
             state_styles: AHashMap::new(),
@@ -303,8 +303,8 @@ impl Window {
             viewport,
             scale,
             clear_color: Color::hex(0x0B0F17),
-            canvas_backdrop_mode: CanvasBackdropMode::Opaque,
-            canvas_clear_colors: None,
+            window_backdrop_mode: WindowBackdropMode::Opaque,
+            window_backdrop_clear_colors: None,
             last_render_stats: RenderStats::default(),
             frame_index: 0,
             clipboard: Box::new(String::new()),
@@ -394,17 +394,17 @@ impl Window {
             self.mark_scene_dirty();
         }
     }
-    pub const fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        self.canvas_backdrop_mode
+    pub const fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        self.window_backdrop_mode
     }
-    pub fn set_canvas_backdrop_mode(&mut self, mode: CanvasBackdropMode) {
-        if self.canvas_backdrop_mode != mode {
-            self.canvas_backdrop_mode = mode;
-            if let Some((opaque, raw_blur)) = self.canvas_clear_colors {
+    pub fn set_window_backdrop_mode(&mut self, mode: WindowBackdropMode) {
+        if self.window_backdrop_mode != mode {
+            self.window_backdrop_mode = mode;
+            if let Some((opaque, raw_blur)) = self.window_backdrop_clear_colors {
                 let next = match mode {
-                    CanvasBackdropMode::Opaque => opaque,
-                    CanvasBackdropMode::RawBlur => raw_blur,
-                    CanvasBackdropMode::PreTintedMaterial => Color::TRANSPARENT,
+                    WindowBackdropMode::Opaque => opaque,
+                    WindowBackdropMode::RawBlur => raw_blur,
+                    WindowBackdropMode::PreTintedMaterial => Color::TRANSPARENT,
                 };
                 self.set_clear_color(next);
             }
@@ -412,9 +412,12 @@ impl Window {
             self.mark_scene_dirty();
         }
     }
-    pub fn apply_canvas_theme(&mut self, theme: &Theme) {
-        self.canvas_clear_colors = Some((theme.palette.canvas, theme.palette.canvas_raw_blur));
-        self.set_clear_color(theme.resolved_canvas_color(self.canvas_backdrop_mode));
+    pub fn apply_window_backdrop_theme(&mut self, theme: &Theme) {
+        self.window_backdrop_clear_colors = Some((
+            theme.palette.window_backdrop,
+            theme.palette.window_backdrop_raw_blur,
+        ));
+        self.set_clear_color(theme.resolved_window_backdrop_color(self.window_backdrop_mode));
     }
     pub const fn frame_index(&self) -> u64 {
         self.frame_index
@@ -471,21 +474,32 @@ impl Window {
         self.set_text_content(node, content);
         Ok(node)
     }
-    pub fn create_chart(
+    pub fn create_canvas(
         &mut self,
         parent: NodeId,
-        id: ChartNodeId,
+        id: CanvasNodeId,
         layout: LayoutStyle,
         visual: VisualStyle,
-        content: ChartContent,
+        content: CanvasContent,
+        _cap: CanvasCapability,
+    ) -> Result<NodeId, NodeError> {
+        self.create_canvas_internal(parent, id, layout, visual, content)
+    }
+    pub(crate) fn create_canvas_internal(
+        &mut self,
+        parent: NodeId,
+        id: CanvasNodeId,
+        layout: LayoutStyle,
+        visual: VisualStyle,
+        content: CanvasContent,
     ) -> Result<NodeId, NodeError> {
         let node = self.create_node(
             parent,
-            NodeKind::Chart(id),
+            NodeKind::Canvas(id),
             Rc::new(layout),
             Arc::new(visual),
         )?;
-        self.set_chart(node, content);
+        self.set_canvas_internal(node, content);
         Ok(node)
     }
     pub fn create_image(
@@ -594,6 +608,17 @@ impl Window {
         style: VisualStyle,
     ) -> Result<bool, NodeError> {
         let changed = self.tree.set_visual_style(node, Arc::new(style))?;
+        if changed {
+            self.pacer.request_redraw();
+        }
+        Ok(changed)
+    }
+    pub fn set_node_opacity_paint_only(
+        &mut self,
+        node: NodeId,
+        opacity: f32,
+    ) -> Result<bool, NodeError> {
+        let changed = self.tree.set_node_opacity_paint_only(node, opacity)?;
         if changed {
             self.pacer.request_redraw();
         }
@@ -1200,11 +1225,23 @@ impl Window {
     pub fn text_content(&self, node: NodeId) -> Option<&TextContent> {
         self.texts.get(node)
     }
-    pub fn chart_content(&self, node: NodeId) -> Option<&ChartContent> {
-        self.charts.get(node)
+    pub fn canvas_content(&self, node: NodeId) -> Option<&CanvasContent> {
+        self.canvases.get(node)
     }
-    pub fn set_chart(&mut self, node: NodeId, content: ChartContent) {
-        self.charts.set(node, content);
+    pub fn set_canvas(&mut self, node: NodeId, content: CanvasContent, _cap: CanvasCapability) {
+        self.set_canvas_internal(node, content);
+    }
+    pub(crate) fn set_canvas_internal(&mut self, node: NodeId, content: CanvasContent) {
+        self.canvases.set(node, content);
+        self.tree.mark_dirty(node, DirtyFlags::PAINT);
+        self.pacer.request_redraw();
+    }
+    pub(crate) fn update_canvas_in_place(
+        &mut self,
+        node: NodeId,
+        f: impl FnOnce(&mut CanvasContent),
+    ) {
+        self.canvases.update_in_place(node, f);
         self.tree.mark_dirty(node, DirtyFlags::PAINT);
         self.pacer.request_redraw();
     }
@@ -1796,8 +1833,8 @@ impl Window {
         &self.texts
     }
     #[inline(always)]
-    pub(crate) fn charts_mut(&mut self) -> &mut ChartStore {
-        &mut self.charts
+    pub(crate) fn canvases_mut(&mut self) -> &mut CanvasStore {
+        &mut self.canvases
     }
     #[inline(always)]
     pub(crate) fn images_mut(&mut self) -> &mut AHashMap<NodeId, ImageContent> {
@@ -2660,7 +2697,7 @@ impl Window {
             self.motion.remove_node(n);
             self.layout.remove_node(n);
             self.texts.remove(n);
-            self.charts.remove(n);
+            self.canvases.remove(n);
             self.images.remove(&n);
             self.scroll.remove_node(n);
             if has_culled {
@@ -3803,7 +3840,12 @@ impl Window {
                 &mut unready,
                 |n| {
                     if !self.is_anim_paintable(n) {
-                        return false;
+                        return self.motion.has_slot(n)
+                            && self.timeline.is_node_settled_invisible(n)
+                            && self
+                                .tree
+                                .visual_style(n)
+                                .is_some_and(|v| v.backdrop_blur.0 > 0.0);
                     }
                     if !self.motion.has_slot(n) {
                         return true;

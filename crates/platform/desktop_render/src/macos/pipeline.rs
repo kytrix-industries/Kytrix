@@ -19,12 +19,12 @@ use objc2_metal::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{error::RenderError, packet::GpuChartVertex};
+use crate::{error::RenderError, packet::GpuCanvasVertex};
 
 pub(crate) const P_QUAD: usize = 0;
 pub(crate) const P_TEX: usize = 1;
-pub(crate) const P_CHART: usize = 2;
-pub(crate) const P_CHART_GLOW: usize = 3;
+pub(crate) const P_CANVAS: usize = 2;
+pub(crate) const P_CANVAS_GLOW: usize = 3;
 pub(crate) const P_LAYER: usize = 4;
 pub(crate) const P_KAWASE_DOWN: usize = 5;
 pub(crate) const P_BD_COMP: usize = 6;
@@ -32,15 +32,15 @@ pub(crate) const P_BRAND_LOADER: usize = 7;
 
 pub(crate) const PSO_COUNT: usize = 8;
 pub(crate) const TIER_A_PSOS: [usize; 4] = [P_QUAD, P_TEX, P_KAWASE_DOWN, P_BD_COMP];
-pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CHART, P_CHART_GLOW, P_LAYER, P_BRAND_LOADER];
+pub(crate) const TIER_B_PSOS: [usize; 4] = [P_CANVAS, P_CANVAS_GLOW, P_LAYER, P_BRAND_LOADER];
 
-const PSO_CACHE_VERSION: u32 = 3;
+const PSO_CACHE_VERSION: u32 = 4;
 
 const COMMON_METAL: &str = include_str!("shaders/common.metal");
 const QUAD_METAL: &str = include_str!("shaders/quad.metal");
 const TEX_METAL: &str = include_str!("shaders/tex.metal");
-const CHART_METAL: &str = include_str!("shaders/chart.metal");
-const CHART_GLOW_METAL: &str = include_str!("shaders/chart_glow.metal");
+const CANVAS_METAL: &str = include_str!("shaders/canvas.metal");
+const CANVAS_GLOW_METAL: &str = include_str!("shaders/canvas_glow.metal");
 const BACKDROP_METAL: &str = include_str!("shaders/backdrop.metal");
 const BRAND_LOADER_METAL: &str = include_str!("shaders/brand_loader.metal");
 
@@ -54,10 +54,10 @@ enum BlendKind {
 const PSO_SPECS: [(&str, &str, bool, BlendKind, bool); PSO_COUNT] = [
     ("vs_quad", "fs_quad", false, BlendKind::PremulOver, true),
     ("vs_tex", "fs_tex", false, BlendKind::PremulOver, true),
-    ("vs_chart", "fs_chart", true, BlendKind::PremulOver, false),
+    ("vs_canvas", "fs_canvas", true, BlendKind::PremulOver, false),
     (
-        "vs_chart_glow",
-        "fs_chart_glow",
+        "vs_canvas_glow",
+        "fs_canvas_glow",
         false,
         BlendKind::PremulOver,
         false,
@@ -95,8 +95,8 @@ const PSO_SPECS: [(&str, &str, bool, BlendKind, bool); PSO_COUNT] = [
 const PSO_LABELS: [&str; PSO_COUNT] = [
     "kytrix_quad",
     "kytrix_tex",
-    "kytrix_chart",
-    "kytrix_chart_glow",
+    "kytrix_canvas",
+    "kytrix_canvas_glow",
     "kytrix_layer",
     "kytrix_kawase_down",
     "kytrix_bd_comp",
@@ -247,16 +247,16 @@ pub(crate) fn tier_a_source() -> String {
 pub(crate) fn tier_b_source() -> String {
     let mut out = String::with_capacity(
         COMMON_METAL.len()
-            + CHART_METAL.len()
-            + CHART_GLOW_METAL.len()
+            + CANVAS_METAL.len()
+            + CANVAS_GLOW_METAL.len()
             + BRAND_LOADER_METAL.len()
             + 8,
     );
     out.push_str(COMMON_METAL);
     out.push('\n');
-    out.push_str(CHART_METAL);
+    out.push_str(CANVAS_METAL);
     out.push('\n');
-    out.push_str(CHART_GLOW_METAL);
+    out.push_str(CANVAS_GLOW_METAL);
     out.push('\n');
     out.push_str(BRAND_LOADER_METAL);
     out
@@ -279,8 +279,8 @@ pub(crate) fn compute_pso_cache_digest(gpu_name: &str, arch: &str, os_build: &st
         COMMON_METAL,
         QUAD_METAL,
         TEX_METAL,
-        CHART_METAL,
-        CHART_GLOW_METAL,
+        CANVAS_METAL,
+        CANVAS_GLOW_METAL,
         BACKDROP_METAL,
         BRAND_LOADER_METAL,
     ] {
@@ -367,8 +367,8 @@ pub(crate) fn compile_library(
         .map_err(|e| pipeline_err(e.localizedDescription()))
 }
 
-fn chart_vertex_descriptor() -> Retained<MTLVertexDescriptor> {
-    const _: () = assert!(size_of::<GpuChartVertex>() == 32);
+fn canvas_vertex_descriptor() -> Retained<MTLVertexDescriptor> {
+    const _: () = assert!(size_of::<GpuCanvasVertex>() == 36);
     let vd = MTLVertexDescriptor::new();
     let attrs = vd.attributes();
     let specs = [
@@ -376,6 +376,7 @@ fn chart_vertex_descriptor() -> Retained<MTLVertexDescriptor> {
         (1usize, MTLVertexFormat::Float4, 8usize),
         (2usize, MTLVertexFormat::Float, 24usize),
         (3usize, MTLVertexFormat::Float, 28usize),
+        (4usize, MTLVertexFormat::UInt, 32usize),
     ];
     unsafe {
         for (idx, fmt, off) in specs {
@@ -385,7 +386,7 @@ fn chart_vertex_descriptor() -> Retained<MTLVertexDescriptor> {
             attr.setBufferIndex(4);
         }
         let layout = vd.layouts().objectAtIndexedSubscript(4);
-        layout.setStride(size_of::<GpuChartVertex>());
+        layout.setStride(size_of::<GpuCanvasVertex>());
         layout.setStepFunction(MTLVertexStepFunction::PerVertex);
         layout.setStepRate(1);
     }
@@ -416,7 +417,7 @@ pub(crate) fn build_pipeline_descriptor(
     desc.setVertexFunction(Some(&vs_fn));
     desc.setFragmentFunction(Some(&fs_fn));
     if has_vb {
-        let vd = chart_vertex_descriptor();
+        let vd = canvas_vertex_descriptor();
         desc.setVertexDescriptor(Some(&vd));
     }
     let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };

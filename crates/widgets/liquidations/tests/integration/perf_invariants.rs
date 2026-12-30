@@ -1098,7 +1098,7 @@ fn stream_and_interaction_structural_invariants() {
         );
         (
             harness.rect_of(w.lane_slot_node(StreamLane::Primary)),
-            harness.rect_of(w.lane_row_node(StreamLane::Primary, 3).expect("row 3")),
+            harness.visual_rect_of(w.lane_row_node(StreamLane::Primary, 3).expect("row 3")),
         )
     };
     let nodes_before_first_hover = harness.dom_nodes().len();

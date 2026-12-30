@@ -47,6 +47,7 @@ use ui::{
     math::{LogicalSize, px},
 };
 use widget::{
+    descriptor::WidgetDescriptor,
     headless::harness::WidgetHarness,
     instrument_tabs::{DefaultTabConfig, InstrumentTabEntry, InstrumentTabsConfig},
     persistence::{
@@ -54,17 +55,16 @@ use widget::{
         VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
         WorkspaceLayout, WorkspacesDocument,
     },
-    registry::WidgetRegistry,
 };
 use widget_candlestick::config::{CandlestickIndicatorConfig, CandlestickTabConfig};
 use widget_market_heatmap::config::{MarketHeatmapConfig, SpotTabConfig};
-use widget_registry::catalogue::build_registry;
+use widget_registry::catalogue::{all_descriptors, build_registry};
 use widget_watchlist::config::WatchlistConfig;
 
-fn build_showcase_audio_hub(registry: &WidgetRegistry) -> Arc<AudioHub> {
+fn build_showcase_audio_hub(descriptors: &[WidgetDescriptor]) -> Arc<AudioHub> {
     let mut cues: Vec<(SoundCueId, CueRoute)> = Vec::new();
-    for reg in registry.iter() {
-        for cue in reg.descriptor().sound_cues {
+    for desc in descriptors {
+        for cue in desc.sound_cues {
             if let Some(preset_idx) = preset_index(cue.default_preset) {
                 cues.push((
                     cue.cue_id,
@@ -473,9 +473,9 @@ fn render_market_page(out_dir: &Path) {
     }
 
     let hub_init = Arc::clone(&hub);
-    let mut harness = WidgetHarness::for_workspace(
+    let mut harness = WidgetHarness::for_workspace_with_registry(
         i18n_locales::catalog::embedded(),
-        build_registry().expect("registry"),
+        build_registry,
         doc,
         LogicalSize::new(px(1440.0), px(900.0)),
         HeadlessBackend::Auto,
@@ -933,11 +933,11 @@ fn render_intel_page(out_dir: &Path) {
     let hub = Arc::new(InMemoryKytrixHub::new());
     configure_intel_hub(&hub);
     let hub_init = Arc::clone(&hub);
-    let registry = build_registry().expect("registry");
-    let audio_hub = build_showcase_audio_hub(&registry);
-    let mut harness = WidgetHarness::for_workspace(
+    let descriptors = all_descriptors();
+    let audio_hub = build_showcase_audio_hub(&descriptors);
+    let mut harness = WidgetHarness::for_workspace_with_registry(
         i18n_locales::catalog::embedded(),
-        registry,
+        build_registry,
         doc,
         LogicalSize::new(px(1440.0), px(900.0)),
         HeadlessBackend::Auto,

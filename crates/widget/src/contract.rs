@@ -1,10 +1,11 @@
-use std::{any::Any, cell::RefCell, rc::Rc};
+use std::{any::Any, cell::RefCell, marker::PhantomData, rc::Rc};
 
 use market_model::{instrument::InstrumentSelection, venue::VenueMask};
 use smol_str::SmolStr;
 use ui::{
-    controls::feedback::ToastItem,
-    kit::{context::UiContext, icon::IconName},
+    canvas::CanvasCapability,
+    context::UiContext,
+    controls::{feedback::ToastItem, icon::IconName},
     math::LogicalPoint,
     reactive::{ReactiveRuntime, ScopeId},
     tree::NodeId,
@@ -146,20 +147,26 @@ impl<'a> WidgetContext<'a> {
     }
 }
 
-pub struct WidgetInit<C, W> {
+pub trait WidgetCap: crate::sealed::Sealed + Copy + 'static {}
+
+impl WidgetCap for () {}
+impl WidgetCap for CanvasCapability {}
+
+pub struct WidgetInit<C, W, Cap: WidgetCap = ()> {
     pub header_slot: NodeId,
     pub body_slot: NodeId,
     pub config: C,
     pub warm: Option<W>,
+    pub cap: Cap,
 }
 
-pub trait Widget: Sized + 'static {
+pub trait Widget<Cap: WidgetCap = ()>: Sized + 'static {
     type Config: WidgetConfig;
     type Warm: 'static;
 
     const DESCRIPTOR: WidgetDescriptor;
 
-    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self;
+    fn mount(init: WidgetInit<Self::Config, Self::Warm, Cap>, ctx: &mut WidgetContext<'_>) -> Self;
 
     fn poll_async(&mut self, _ctx: &mut WidgetContext<'_>) {}
 
@@ -257,17 +264,21 @@ pub(crate) trait ErasedWidget {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
-pub(crate) struct WidgetAdapter<W: Widget> {
+pub(crate) struct WidgetAdapter<W: Widget<Cap>, Cap: WidgetCap = ()> {
     inner: W,
+    _cap: PhantomData<Cap>,
 }
 
-impl<W: Widget> WidgetAdapter<W> {
+impl<W: Widget<Cap>, Cap: WidgetCap> WidgetAdapter<W, Cap> {
     pub(crate) fn new(inner: W) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            _cap: PhantomData,
+        }
     }
 }
 
-impl<W: Widget> ErasedWidget for WidgetAdapter<W> {
+impl<W: Widget<Cap>, Cap: WidgetCap> ErasedWidget for WidgetAdapter<W, Cap> {
     fn descriptor(&self) -> WidgetDescriptor {
         W::DESCRIPTOR
     }

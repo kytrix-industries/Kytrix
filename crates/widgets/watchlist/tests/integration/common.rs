@@ -37,10 +37,10 @@ use parking_lot::Mutex;
 use smol_str::SmolStr;
 use tokio::sync::watch;
 use ui::{
-    controls::scrollbar::OverlayScrollbarHandle,
+    controls::{icon::IconName, scroll_area::ScrollbarMetrics},
     event::{InputKind, Modifiers, PointerButton},
-    kit::icon::IconName,
     math::{LogicalPoint, px},
+    tree::NodeId,
 };
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
@@ -611,20 +611,17 @@ pub fn right_click(harness: &mut WidgetHarness, x: f32, y: f32) {
 }
 
 pub fn assert_no_row_selection(harness: &WidgetHarness, pane_id: &PaneId) {
-    let (backdrop_children, expected_children) = {
+    let backdrop_children = {
         let wl = harness
             .manager
             .stage()
             .pane_widget_ref::<WatchlistWidget>(pane_id)
             .expect("wl");
-        (
-            harness.window().children(wl.backdrop_layer_node()).len(),
-            3 + wl.mounted_row_slots(),
-        )
+        harness.window().children(wl.backdrop_layer_node()).len()
     };
     assert_eq!(
-        backdrop_children, expected_children,
-        "backdrop_layer must contain only hover_veil, hover_edge, drag_indicator, and row flash bars"
+        backdrop_children, 3,
+        "backdrop_layer must contain only hover_veil, hover_edge, and drag_indicator"
     );
     for node in harness.dom_nodes() {
         if node.a11y_role == Some(accesskit::Role::Row) {
@@ -778,15 +775,11 @@ pub fn assert_toolbar_layout_aligned(harness: &WidgetHarness, pane_id: &PaneId, 
     assert_no_legacy_filter_controls(harness);
 }
 
-pub fn drag_wl_scrollbar(harness: &mut WidgetHarness, sb: &OverlayScrollbarHandle, dy: f32) {
-    let dpr = harness.window().scale().value().max(1.0);
-    let hit_ov = harness
-        .window()
-        .node_motion(sb.hit_target())
-        .rect_override()
-        .expect("hit target rect");
-    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
-    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+pub fn drag_wl_scrollbar(harness: &mut WidgetHarness, table_slot: NodeId, dy: f32) {
+    let slot_rect = harness.rect_of(table_slot);
+    let cx = slot_rect.origin.x.value() + slot_rect.size.width.value()
+        - ScrollbarMetrics::HIT_TARGET_THICKNESS_PX * 0.5;
+    let cy = slot_rect.origin.y.value() + 14.0;
     let start = LogicalPoint::new(px(cx), px(cy));
     let end = LogicalPoint::new(px(cx), px(cy + dy));
     harness.headless.inject_input(

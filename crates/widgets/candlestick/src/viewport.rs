@@ -1,7 +1,7 @@
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    finance::plot_frame::compute_nice_scale,
-    kit::format::{format_compact_volume, format_percent, format_price},
+    controls::plot::scale::{AxisScale, compute_nice_scale},
+    format::{format_compact_volume, format_percent, format_price},
 };
 
 use crate::{
@@ -776,7 +776,7 @@ fn collect_linear_nice(
     let eps = (hi - lo) * 1e-6;
     let min_wanted = (target / 2).max(2);
     let try_count = |count: usize| -> (Vec<f64>, f64) {
-        let scale = compute_nice_scale(lo, hi, count);
+        let scale = compute_nice_scale(lo, hi, count, AxisScale::Linear);
         let filtered: Vec<f64> = scale
             .ticks
             .into_iter()

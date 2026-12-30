@@ -1,5 +1,5 @@
 use ui::{
-    finance::plot_frame::PlotRect,
+    controls::plot::scale::PlotRect,
     math::{clamp_f32, clamp_f64},
 };
 

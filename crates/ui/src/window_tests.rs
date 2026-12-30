@@ -15,13 +15,15 @@ use crate::{
         App, DamageState, FramePacer, LocalLayer, PORTAL_LAYER_STRIDE, Window, clamp_damage,
         measure_leaf, quantize_damage_px,
     },
-    chart::ChartContent,
+    canvas::CanvasContent,
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         button::{Button, ButtonStyle, ButtonTone, SegmentedControl, SegmentedOption},
+        icon::IconName,
         input::{SearchInput, TextInput},
-        navigation::ScrollArea,
         overlay::{HoverCard, ModalPreset, ModalShell, Popover},
+        scroll_area::ScrollArea,
         scrollbar::OverlayScrollbar,
         slider::Slider,
         tabs::{
@@ -32,8 +34,8 @@ use crate::{
     },
     error::RenderError,
     event::{
-        CanvasBackdropMode, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta,
-        ScrollPhase,
+        InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase,
+        WindowBackdropMode,
     },
     headless::{
         HeadlessApp, HeadlessBackend, HeadlessRenderer, RenderStats, RgbaImage, dump_dom_nodes,
@@ -42,7 +44,6 @@ use crate::{
         EventPhase, OverlayLayer, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide,
         Propagation, RoutedEvent, emit_focus_diff, lca, reveal_node, route_scroll,
     },
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
     reactive::{ReactiveRuntime, ScopeId},
     render::types::{BackendMode, RenderDamage, RendererBackend},
@@ -63,7 +64,7 @@ use crate::{
     theme::{ControlSize, OverlaySurfaceRole, Theme, ThemeConfig},
     tooltip::{TooltipContent, mount_tooltip_nodes},
     tree::{
-        ChartNodeId, DomTree, FocusPolicy, ImageNodeId, LayoutGeometry, NodeId, NodeKind,
+        CanvasNodeId, DomTree, FocusPolicy, ImageNodeId, LayoutGeometry, NodeId, NodeKind,
         ScrollAxes, ScrollState, WindowId,
     },
 };
@@ -359,12 +360,13 @@ fn window_node_mutations_reparent_reorder_and_dead_node_guards() {
         .is_err()
     );
     assert!(
-        w.create_chart(
+        w.create_canvas(
             dead_node,
-            ChartNodeId(1),
+            CanvasNodeId(1),
             LayoutStyle::default(),
             VisualStyle::default(),
-            ChartContent::default(),
+            CanvasContent::default(),
+            crate::canvas::CanvasCapability::mint(),
         )
         .is_err()
     );
@@ -1125,21 +1127,21 @@ fn window_editor_alignment_masked_ime_and_a11y_actions() {
     }));
 
     let theme = Theme::dark();
-    assert_eq!(w.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
-    w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+    assert_eq!(w.window_backdrop_mode(), WindowBackdropMode::Opaque);
+    w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
     assert_eq!(
-        w.canvas_backdrop_mode(),
-        CanvasBackdropMode::PreTintedMaterial
+        w.window_backdrop_mode(),
+        WindowBackdropMode::PreTintedMaterial
     );
-    w.apply_canvas_theme(&theme);
+    w.apply_window_backdrop_theme(&theme);
     assert_eq!(w.clear_color(), Color::TRANSPARENT);
     let _ = w.step_frame(0.7, 0.016, &mut shaper, &mut atlas, &mut sw);
-    w.set_canvas_backdrop_mode(CanvasBackdropMode::RawBlur);
-    assert_eq!(w.canvas_backdrop_mode(), CanvasBackdropMode::RawBlur);
-    assert_eq!(w.clear_color(), theme.palette.canvas_raw_blur);
-    w.set_canvas_backdrop_mode(CanvasBackdropMode::Opaque);
-    assert_eq!(w.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
-    assert_eq!(w.clear_color(), theme.palette.canvas);
+    w.set_window_backdrop_mode(WindowBackdropMode::RawBlur);
+    assert_eq!(w.window_backdrop_mode(), WindowBackdropMode::RawBlur);
+    assert_eq!(w.clear_color(), theme.palette.window_backdrop_raw_blur);
+    w.set_window_backdrop_mode(WindowBackdropMode::Opaque);
+    assert_eq!(w.window_backdrop_mode(), WindowBackdropMode::Opaque);
+    assert_eq!(w.clear_color(), theme.palette.window_backdrop);
     let _ = w.set_visual_style(box_a, VisualStyle::default().with_background(Color::BLACK));
     let _ = w.step_frame(0.8, 0.016, &mut shaper, &mut atlas, &mut sw);
 }
@@ -2204,15 +2206,16 @@ fn window_accessors_brand_loader_focus_and_animation_queries() {
     assert!(w.is_alive(loader));
 
     let chart_node = w
-        .create_chart(
+        .create_canvas(
             root,
-            crate::tree::ChartNodeId(1),
+            crate::tree::CanvasNodeId(1),
             LayoutStyle::default().size(px(40.0), px(40.0)),
             VisualStyle::default(),
-            ChartContent::new(),
+            CanvasContent::new(),
+            crate::canvas::CanvasCapability::mint(),
         )
         .expect("chart");
-    assert!(w.chart_content(chart_node).is_some());
+    assert!(w.canvas_content(chart_node).is_some());
 
     let img_node = w
         .create_image(
@@ -3007,7 +3010,7 @@ fn tint_only_text_and_placeholder_glyph_colors_and_cleanup() {
         let w = headless.window_mut(wid).expect("win");
         let _ = w.set_locale(Some("zh-CN"));
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = crate::kit::surface::CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default()
                 .column()
@@ -3132,7 +3135,7 @@ fn tint_only_text_and_placeholder_glyph_colors_and_cleanup() {
 
 #[test]
 fn non_primary_pointer_does_not_press_or_activate() {
-    use crate::kit::interactive::{attach_row_motion, is_activate, wire_click_handler};
+    use crate::internal::interactive::{attach_row_motion, is_activate, wire_gated_activate};
 
     let pt = LogicalPoint::new(px(10.0), px(10.0));
     assert!(is_activate(&RoutedEvent::Click {
@@ -3199,7 +3202,12 @@ fn non_primary_pointer_does_not_press_or_activate() {
         );
         attach_row_motion(&mut ctx, row, Color::TRANSPARENT, false);
         let ra = Rc::clone(&row_activates);
-        wire_click_handler(&mut ctx, row, false, move || ra.set(ra.get() + 1));
+        wire_gated_activate(
+            &mut ctx,
+            row,
+            Rc::new(Cell::new(false)),
+            Box::new(move || ra.set(ra.get() + 1)),
+        );
 
         let rc = Rc::clone(&raw_clicks);
         let sd = Rc::clone(&secondary_downs);
@@ -3442,13 +3450,13 @@ fn persistent_hover_card_culls_when_hidden_and_guards_noop_present() {
                 .0
                 > 0.0
         );
-        assert_eq!(w.visual_style(card.root()).expect("v").opacity, 0.0);
-        assert_eq!(w.visual_style(pop.root()).expect("v").opacity, 0.0);
+        assert_eq!(w.node_motion(card.root()).opacity, Some(0.0));
+        assert_eq!(w.node_motion(pop.root()).opacity, Some(0.0));
     }
     {
         let w = headless.window_mut(wid).expect("w");
         card.apply_theme(w, &theme);
-        assert_eq!(w.visual_style(card.root()).expect("v").opacity, 0.0);
+        assert_eq!(w.node_motion(card.root()).opacity, Some(0.0));
         pop.show_anchored(w, anchor, &theme);
     }
     let _ = headless.step_window(wid, 16.0).expect("pop show");
@@ -3471,7 +3479,7 @@ fn persistent_hover_card_culls_when_hidden_and_guards_noop_present() {
     {
         let w = headless.window_mut(wid).expect("w");
         pop.hide(w, &theme);
-        assert_eq!(w.visual_style(pop.root()).expect("v").opacity, 0.0);
+        assert_eq!(w.node_motion(pop.root()).opacity, Some(0.0));
     }
     let _ = headless.step_window(wid, 16.0).expect("pop hide");
     assert!(
@@ -3542,7 +3550,7 @@ fn persistent_hover_card_culls_when_hidden_and_guards_noop_present() {
         card.show_anchored(w, anchor, &theme);
         w.set_motion_scalar(card.root(), PropertyKind::Opacity, 0.0);
         card.hide(w, &theme);
-        assert_eq!(w.visual_style(card.root()).expect("v").opacity, 0.0);
+        assert_eq!(w.node_motion(card.root()).opacity, Some(0.0));
         card.unmount(w);
         assert!(!card.is_visible());
     }
@@ -6683,4 +6691,53 @@ fn non_visual_cursor_cascade_preserves_partial_damage_and_cached_scroll_affine_w
     let out_vis = headless.step_window(wid, 16.0).expect("foreground cascade");
     assert!(out_vis.did_cascade);
     assert_eq!(out_vis.damage_rect, Some([0.0, 0.0, 600.0, 400.0]));
+}
+
+#[test]
+fn window_set_node_opacity_paint_only_guards_and_no_layout() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = headless
+        .create_window(
+            "opacity-paint-only",
+            LogicalSize::new(px(240.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let node = {
+        let w = headless.window_mut(wid).expect("win");
+        let root = w.root();
+        w.create_box(
+            root,
+            LayoutStyle::default().size(px(80.0), px(40.0)),
+            VisualStyle::default().with_background(Color::hex(0x38BDF8)),
+        )
+        .expect("box")
+    };
+    let _ = headless.step_window(wid, 16.0).expect("init");
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        assert!(!w.set_node_opacity_paint_only(node, 1.0).expect("same"));
+        assert!(w.set_node_opacity_paint_only(node, 0.25).expect("changed"));
+        assert_eq!(w.visual_style(node).expect("vis").opacity, 0.25);
+        assert!(
+            w.set_node_opacity_paint_only(node, f32::NAN)
+                .expect("nan clamp")
+        );
+        assert_eq!(w.visual_style(node).expect("vis").opacity, 0.0);
+        assert!(
+            w.set_node_opacity_paint_only(node, 2.5)
+                .expect("upper clamp")
+        );
+        assert_eq!(w.visual_style(node).expect("vis").opacity, 1.0);
+    }
+    let out = headless.step_window(wid, 16.0).expect("paint");
+    assert!(out.did_paint);
+    assert!(!out.did_layout);
+
+    {
+        let w = headless.window_mut(wid).expect("win");
+        w.remove_node(node);
+        assert!(w.set_node_opacity_paint_only(node, 0.5).is_err());
+    }
 }

@@ -206,7 +206,6 @@ pub(crate) enum ViewAction {
     ScannerRefresh,
     ScannerToggleOverflow,
     ScannerOverflowDismissed(PopupId),
-    ScannerScrollBy(f32),
     ScannerSetScroll(f32),
     ScannerOpenEvent {
         event: PredictionEventRef,
@@ -298,18 +297,9 @@ pub(crate) enum ViewAction {
     SplitterDragRatio(f32),
     OutcomesSortBy(OutcomeSortField),
     OutcomesTogglePin(SmolStr),
-    OutcomesScrollBy(f32),
     OutcomesSetScroll(f32),
     SelectBookMode(BookMode),
     SelectBookGrouping(u32),
-    BookScrollBy {
-        is_ask: bool,
-        delta_y: f32,
-    },
-    BookSetScroll {
-        is_ask: bool,
-        row: usize,
-    },
     BookHover {
         is_ask: bool,
         position: LogicalPoint,
@@ -324,7 +314,6 @@ pub(crate) enum ViewAction {
     SelectTradeMinNotional(f64),
     SelectWhaleThreshold(f64),
     ToggleWhaleSound,
-    TradesScrollBy(f32),
     TradesSetScroll(f32),
     TradesRetry,
     CopyText(SmolStr),

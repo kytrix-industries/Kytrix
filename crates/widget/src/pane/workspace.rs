@@ -9,9 +9,9 @@ use market_model::venue::VenueMask;
 use smol_str::SmolStr;
 use ui::{
     app::Window,
+    context::UiContext,
     event::{KeyCode, Modifiers, PointerButton},
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    kit::context::UiContext,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId},
     style::{
@@ -3122,7 +3122,7 @@ impl WorkspaceStage {
     ) {
         self.close_active_popover_immediate(window, reactive, host);
         let stage_theme = host.current_theme(reactive);
-        window.apply_canvas_theme(&stage_theme);
+        window.apply_window_backdrop_theme(&stage_theme);
         let active_gallery_pane = self.gallery.active_pane().cloned();
         let gallery_animating = self.gallery.phase().is_animating();
         let hoisted_drag_pane = self.drag_state.hoisted_pane.clone();

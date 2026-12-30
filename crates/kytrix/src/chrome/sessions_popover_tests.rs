@@ -11,9 +11,9 @@ use kytrix_model::{
 };
 use smol_str::SmolStr;
 use ui::{
+    context::UiContext,
     event::{InputKind, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::context::UiContext,
     math::{LogicalSize, ScaleFactor, px},
     style::{LayoutStyle, VisualStyle},
     theme::{Theme, ThemeConfig},

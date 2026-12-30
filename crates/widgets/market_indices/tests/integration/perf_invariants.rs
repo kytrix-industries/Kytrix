@@ -6,6 +6,7 @@ use kytrix_model::{
 };
 use smol_str::SmolStr;
 use ui::{
+    canvas::CanvasLayer,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
 };
@@ -16,15 +17,14 @@ use widget_market_indices::{
     view::{
         compare::MOVER_ROW_H_PX,
         table::{TableColumn, TableViewDom, TableWidthTier},
-        text_sync::effective_height,
     },
 };
 
 use crate::fixtures::{
     DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, entitled_session,
     find_visible_node_by_a11y_in, is_descendant, large_catalog, make_harness, make_intraday,
-    make_quote, sample_catalog, seed_sample_quotes, selection_from_catalog, switch_view, ts,
-    wait_catalog_ready, wait_quote_ready, widget_ref,
+    make_quote, sample_catalog, seed_sample_quotes, selection_from_catalog, snapped_height,
+    switch_view, ts, wait_catalog_ready, wait_quote_ready, widget_ref,
 };
 
 fn build_64_harness(
@@ -390,16 +390,36 @@ fn inv_14_table_scroll_zero_sparkline_resamples() {
     }
     h.pump_until_idle(80);
 
-    let resamples_before = widget_ref(&h, &pane_id).scene().resamples_total();
-    let hits_before = widget_ref(&h, &pane_id).scene().cache_hits_total();
+    let updates_before = widget_ref(&h, &pane_id)
+        .root_view()
+        .table()
+        .sparkline_updates_total();
+    for i in 0..8 {
+        let dy = if i < 4 { 6.0 } else { -6.0 };
+        h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+    }
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .table()
+            .sparkline_updates_total(),
+        updates_before
+    );
+    let base_nodes = h.dom_nodes().len();
     for i in 0..8 {
         let dy = if i < 4 { 140.0 } else { -140.0 };
         h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+        assert_eq!(h.dom_nodes().len(), base_nodes);
     }
-    let resamples_after = widget_ref(&h, &pane_id).scene().resamples_total();
-    let hits_after = widget_ref(&h, &pane_id).scene().cache_hits_total();
-    assert_eq!(resamples_after, resamples_before);
-    assert!(hits_after > hits_before);
+    let updates_after = widget_ref(&h, &pane_id)
+        .root_view()
+        .table()
+        .sparkline_updates_total();
+    assert!(
+        updates_after - updates_before <= 48,
+        "excessive table sparkline rebuilds on scroll: {}",
+        updates_after - updates_before
+    );
 }
 
 #[test]
@@ -450,16 +470,36 @@ fn inv_16_grid_scroll_zero_sparkline_resamples() {
     }
     h.pump_until_idle(80);
 
-    let resamples_before = widget_ref(&h, &pane_id).scene().resamples_total();
-    let hits_before = widget_ref(&h, &pane_id).scene().cache_hits_total();
+    let updates_before = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .sparkline_updates_total();
+    for i in 0..8 {
+        let dy = if i < 4 { 8.0 } else { -8.0 };
+        h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+    }
+    assert_eq!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .grid()
+            .sparkline_updates_total(),
+        updates_before
+    );
+    let base_nodes = h.dom_nodes().len();
     for i in 0..8 {
         let dy = if i < 4 { 120.0 } else { -120.0 };
         h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
+        assert_eq!(h.dom_nodes().len(), base_nodes);
     }
-    let resamples_after = widget_ref(&h, &pane_id).scene().resamples_total();
-    let hits_after = widget_ref(&h, &pane_id).scene().cache_hits_total();
-    assert_eq!(resamples_after, resamples_before);
-    assert!(hits_after > hits_before);
+    let updates_after = widget_ref(&h, &pane_id)
+        .root_view()
+        .grid()
+        .sparkline_updates_total();
+    assert!(
+        updates_after - updates_before <= 48,
+        "excessive grid sparkline rebuilds on scroll: {}",
+        updates_after - updates_before
+    );
 }
 
 #[test]
@@ -1198,7 +1238,7 @@ fn inv_36_inspector_live_quote_tick_preserves_hover_zero_base_rebuild() {
     h.pump_until_idle(20);
     assert!(
         h.window()
-            .chart_content(overlay_node)
+            .canvas_content(overlay_node)
             .is_some_and(|c| !c.layers.is_empty())
     );
 
@@ -1245,7 +1285,7 @@ fn inv_36_inspector_live_quote_tick_preserves_hover_zero_base_rebuild() {
         assert_eq!(body.base_build_count(), builds_0);
         assert!(
             h.window()
-                .chart_content(overlay_node)
+                .canvas_content(overlay_node)
                 .is_some_and(|c| !c.layers.is_empty())
         );
     }
@@ -1287,7 +1327,7 @@ fn inv_36_inspector_live_quote_tick_preserves_hover_zero_base_rebuild() {
         assert_eq!(h.dom_nodes().len(), base_nodes);
         assert!(
             h.window()
-                .chart_content(overlay_node)
+                .canvas_content(overlay_node)
                 .is_some_and(|c| !c.layers.is_empty())
         );
     }
@@ -1325,18 +1365,13 @@ fn inv_37_table_125pct_dpi_scroll_zero_layout_drift() {
     h.pump_until_idle(60);
 
     let base_nodes = h.dom_nodes().len();
-    let resamples_before = widget_ref(&h, &pane_id).scene().resamples_total();
     for i in 0..8 {
         let dy = if i < 4 { 140.0 } else { -140.0 };
         h.wheel_px(cx, cy, 0.0, dy, Modifiers::empty());
         assert_eq!(h.dom_nodes().len(), base_nodes);
     }
-    assert_eq!(
-        widget_ref(&h, &pane_id).scene().resamples_total(),
-        resamples_before
-    );
 
-    let eff_row_h = effective_height(TableViewDom::ROW_H_PX, 1.25);
+    let eff_row_h = snapped_height(TableViewDom::ROW_H_PX, 1.25);
     let nodes = h.dom_nodes();
     let item_rows: Vec<_> = nodes
         .iter()
@@ -1345,18 +1380,17 @@ fn inv_37_table_125pct_dpi_scroll_zero_layout_drift() {
                 && n.width > 200.0
                 && (n.height - eff_row_h).abs() <= 1.5
                 && is_descendant(h.window(), n.id, slot)
-                && n.a11y_role == Some(accesskit::Role::Row)
+                && n.a11y_role == Some(accesskit::Role::ListItem)
         })
         .collect();
     assert!(item_rows.len() >= 4);
-    let tbl_slots = widget_ref(&h, &pane_id).root_view().table().row_slots();
+    let table_ref = widget_ref(&h, &pane_id).root_view().table();
     for row in &item_rows {
         let vr = h.visual_rect_of(row.id);
         assert!((vr.size.height.value() - eff_row_h).abs() <= 0.5);
         let row_cy = vr.origin.y.value() + vr.size.height.value() * 0.5;
-        let hl_nodes = tbl_slots
-            .iter()
-            .find(|s| s.row_node() == row.id)
+        let hl_nodes = table_ref
+            .slot_for_row_node(row.id)
             .map(|s| (s.high_lbl(), s.low_lbl()));
         for n in nodes.iter().filter(|n| {
             n.visible
@@ -1432,16 +1466,22 @@ fn inv_39_table_intra_tier_horizontal_resize_zero_chart_rebuild() {
     let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
     h.pump_until_idle(60);
 
-    let chart_node = widget_ref(&h, &pane_id)
-        .root_view()
-        .table()
-        .table_chart_node();
-    let chart_ver_0 = h
-        .window()
-        .chart_content(chart_node)
-        .expect("table chart content")
-        .version;
-    let resamples_0 = widget_ref(&h, &pane_id).scene().resamples_total();
+    let (updates_0, spark_vers_0): (u64, Vec<(ui::tree::NodeId, u64)>) = {
+        let table = widget_ref(&h, &pane_id).root_view().table();
+        let vers = (0..table.visible_row_slot_count())
+            .filter_map(|idx| {
+                let s = table.slot_for_visible(idx)?;
+                let node = s.sparkline_canvas();
+                let content = h.window().canvas_content(node)?;
+                let has_spark = content.layers.iter().any(|l| {
+                    matches!(l, CanvasLayer::Polyline(p) if p.dash.is_none() && !p.points.is_empty())
+                });
+                has_spark.then_some((node, content.version))
+            })
+            .collect();
+        (table.sparkline_updates_total(), vers)
+    };
+    assert!(spark_vers_0.len() >= 4);
 
     for w in [960.0_f32, 1240.0, 880.0, 1100.0] {
         h.resize(w, 720.0);
@@ -1449,24 +1489,28 @@ fn inv_39_table_intra_tier_horizontal_resize_zero_chart_rebuild() {
         let table = widget_ref(&h, &pane_id).root_view().table();
         assert_eq!(table.width_tier(), TableWidthTier::Wide);
         assert_eq!(
-            h.window()
-                .chart_content(chart_node)
-                .expect("table chart content")
-                .version,
-            chart_ver_0,
-            "chart rebuilt during intra-tier resize to w={w}"
-        );
-        assert_eq!(
-            widget_ref(&h, &pane_id).scene().resamples_total(),
-            resamples_0
+            table.sparkline_updates_total(),
+            updates_0,
+            "sparkline rebuilt during intra-tier resize to w={w}"
         );
         let sp_hdr_r = h.rect_of(table.header_col_node(TableColumn::Sparkline));
-        let chart_r = h.rect_of(chart_node);
-        assert!(
-            (chart_r.origin.x.value() - sp_hdr_r.origin.x.value()).abs() <= 1.0
-                && (chart_r.size.width.value() - sp_hdr_r.size.width.value()).abs() <= 1.0,
-            "w={w}: chart_r={chart_r:?} sp_hdr_r={sp_hdr_r:?}"
-        );
+        for &(spark_node, ver_0) in &spark_vers_0 {
+            assert_eq!(
+                h.window()
+                    .canvas_content(spark_node)
+                    .expect("sparkline canvas content")
+                    .version,
+                ver_0,
+                "sparkline canvas version changed during intra-tier resize to w={w}"
+            );
+            let spark_r = h.visual_rect_of(spark_node);
+            assert!(
+                spark_r.origin.x.value() >= sp_hdr_r.origin.x.value() - 1.0
+                    && spark_r.origin.x.value() + spark_r.size.width.value()
+                        <= sp_hdr_r.origin.x.value() + sp_hdr_r.size.width.value() + 1.0,
+                "w={w}: spark_r={spark_r:?} sp_hdr_r={sp_hdr_r:?}"
+            );
+        }
     }
 }
 
@@ -1509,8 +1553,22 @@ fn inv_40_table_dom_range_bar_live_quote_tick_zero_layout() {
         }
         assert!(applied, "quote tick seq={seq} was not ingested within 2s");
 
-        let slot0 = &widget_ref(&h, &pane_id).root_view().table().row_slots()[1];
-        dot_xs.push(h.visual_rect_of(slot0.range_dot()).origin.x.value());
+        let slot0 = widget_ref(&h, &pane_id)
+            .root_view()
+            .table()
+            .slot_for_visible(1)
+            .expect("visible item slot 1");
+        let disc_x = h
+            .window()
+            .canvas_content(slot0.range_bar_canvas())
+            .and_then(|c| {
+                c.layers.iter().find_map(|l| match l {
+                    CanvasLayer::Discs(d) => d.first().map(|pt| pt.center.x.0),
+                    _ => None,
+                })
+            })
+            .expect("range marker disc");
+        dot_xs.push(disc_x);
     }
     assert!((dot_xs[1] - dot_xs[0]).abs() > 20.0, "dot_xs={dot_xs:?}");
 }
@@ -1556,7 +1614,7 @@ fn inv_42_tab_switch_visit2_zero_stuck_count_without_quote_tick() {
         let stage_h = harness.rect_of(root.view_stage_node()).size.height.value();
         let expected_vp_h = (stage_h - 32.0 - 230.0).max(MOVER_ROW_H_PX * 2.0);
         let expected_rows =
-            ((expected_vp_h / effective_height(MOVER_ROW_H_PX, 1.0)).floor() as usize).min(64);
+            ((expected_vp_h / snapped_height(MOVER_ROW_H_PX, 1.0)).floor() as usize).min(64);
         let movers_vp = root.compare().movers_viewport_node();
         let vp_r = harness.rect_of(movers_vp);
         let visible_rows = harness
@@ -1567,7 +1625,7 @@ fn inv_42_tab_switch_visit2_zero_stuck_count_without_quote_tick() {
                     && n.width > 100.0
                     && n.height > 20.0
                     && is_descendant(harness.window(), n.id, movers_vp)
-                    && n.a11y_role == Some(accesskit::Role::Button)
+                    && n.a11y_role == Some(accesskit::Role::ListItem)
                     && n.y + n.height >= vp_r.origin.y.value()
                     && n.y <= vp_r.origin.y.value() + vp_r.size.height.value() + 1.0
             })

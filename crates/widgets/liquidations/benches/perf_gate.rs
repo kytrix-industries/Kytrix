@@ -1039,7 +1039,7 @@ fn main() {
             .expect("force_order");
         (
             harness.rect_of(w.lane_slot_node(StreamLane::Primary)),
-            harness.rect_of(w.lane_row_node(StreamLane::Primary, 3).expect("row 3")),
+            harness.visual_rect_of(w.lane_row_node(StreamLane::Primary, 3).expect("row 3")),
         )
     };
     let fh_pt = LogicalPoint::new(

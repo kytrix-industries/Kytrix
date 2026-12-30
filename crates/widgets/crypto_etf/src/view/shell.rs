@@ -9,22 +9,25 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
+        card::SectionCard,
         feedback::{Badge, BadgeHandle, BadgeTone},
-        forms::{SectionCard, SettingRow},
+        forms::SettingRow,
+        icon::IconName,
         overlay::{Popover, PopoverHandle},
         pane::PaneToolbar,
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
+        surface::EmptyState,
         tabs::{TabBar, TabBarHandle, TabItem},
         toggle::{RadioGroup, RadioGroupHandle, RadioOption, Switch, SwitchHandle},
         tooltip::Tooltip,
     },
     interaction::{PopupAlign, PopupSide},
-    kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -98,20 +101,14 @@ pub enum ViewAction {
     IssuersRemoveChip(usize),
     IssuersResetCompare,
     IssuersHoverTicker(Option<usize>),
-    IssuersScrollDelta(f32),
-    IssuersScrollTo(f32),
+    IssuersScrolled,
     IssuersTableViewportResized {
         height: f32,
     },
     IssuersPlotPointerMove(ui::math::LogicalPoint),
     IssuersPlotPointerLeave,
-    LedgerScrollDelta {
-        delta_x: f32,
-        delta_y: f32,
-        shift: bool,
-    },
-    LedgerScrollYTo(f32),
-    LedgerScrollXTo(f32),
+    LedgerScrolledY,
+    LedgerScrolledX,
     LedgerViewportResized {
         width: f32,
         height: f32,
@@ -646,12 +643,14 @@ impl EtfShellView {
         &mut self,
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
+        initial_tickers: &[SmolStr],
     ) -> &mut LedgerView {
         if self.ledger_view.is_none() {
             self.ledger_view = Some(Box::new(LedgerView::mount(
                 self.body_root,
                 ctx,
                 lang,
+                initial_tickers,
                 &self.actions,
                 self.dispatcher.clone(),
             )));

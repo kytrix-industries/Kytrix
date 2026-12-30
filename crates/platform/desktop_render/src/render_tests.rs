@@ -5,7 +5,7 @@ use smol_str::SmolStr;
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, BufferDamage, ChartUploadDelta, ChartUploadState,
+        AUX_TARGET_QUANTUM, BackendMode, BufferDamage, CanvasUploadDelta, CanvasUploadState,
         DamageTracker, SURFACE_CAPACITY_QUANTUM, backdrop_pyramid_rects, clamp_atlas_used_height,
         clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity, quantize_surface_capacity,
         rect_u32_covers, rect_u32_overlaps_f32_padded, rects_overlap_padded, scale_scissor_down2,
@@ -19,9 +19,9 @@ use crate::{
     error::RenderError,
     packet::{
         AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, BatchPlan,
-        ChartDrawItem, DecodedImage, EffectQuad, FramePacket, GpuChartGlow, GpuChartVertex,
+        CanvasDrawItem, DecodedImage, EffectQuad, FramePacket, GpuCanvasGlow, GpuCanvasVertex,
         GpuMotionSlot, ImageDiffMetrics, RegionStats, RenderBatch, RenderDamage, RgbaImage,
-        TessellatedChart, TexQuad, TexSource,
+        TessellatedCanvas, TexQuad, TexSource,
     },
 };
 
@@ -506,7 +506,7 @@ fn packet_pod_methods_and_image_helpers() {
         (0, 0, 0)
     );
 
-    let mut chart = TessellatedChart::default();
+    let mut chart = TessellatedCanvas::default();
     assert!(chart.is_empty());
     assert!(!chart.has_content());
     chart.indices.extend_from_slice(&[0, 1, 2]);
@@ -661,7 +661,7 @@ fn batch_plan_rebuilds_merges_and_flushes_overlaps() {
     assert_eq!(stats.solid_quads, 3);
     assert_eq!(stats.effect_quads, 1);
     assert_eq!(stats.glyph_quads, 3);
-    assert_eq!(stats.chart_triangles, 12);
+    assert_eq!(stats.canvas_triangles, 12);
     assert_eq!(stats.atlas_upload_bytes, 64);
     assert_eq!(stats.frame_time_us, 99);
     assert_eq!(stats.backend_name, "test");
@@ -695,7 +695,7 @@ fn batch_plan_rebuilds_merges_and_flushes_overlaps() {
     plan.rebuild(&pkt2);
     assert_eq!(plan.quads.len(), 2);
     assert_eq!(GpuMotionSlot::default(), GpuMotionSlot::IDENTITY);
-    let _ = Arc::new(TessellatedChart::default());
+    let _ = Arc::new(TessellatedCanvas::default());
 
     assert_eq!(clamp_atlas_used_height(None, 0), 0);
     assert_eq!(clamp_atlas_used_height(Some(12), 0), 0);
@@ -1299,7 +1299,7 @@ fn batch_plan_steady_state_rebuild_reuses_buffers_across_multi_flushes() {
             count: 1,
             source: TexSource::Atlas(0),
         },
-        RenderBatch::Chart(0),
+        RenderBatch::Canvas(0),
         RenderBatch::TexQuads {
             start: 5,
             count: 1,
@@ -1419,57 +1419,81 @@ fn backdrop_subrect_helpers_clamp_bounds_and_reject_invalid_inputs() {
 
 #[test]
 fn chart_upload_state_tracks_arc_identity_meta_glows_and_allows_try_unwrap() {
-    let mut state = ChartUploadState::default();
+    let mut state = CanvasUploadState::default();
     assert_eq!(
-        state.check(&[], &[]),
-        ChartUploadDelta {
-            geom_dirty: true,
+        state.check(&[], &[], &[]),
+        CanvasUploadDelta {
+            standalone_geom_dirty: true,
+            micro_geom_dirty: true,
             meta_dirty: true,
             glows_dirty: true,
         }
     );
-    state.record(&[], &[]);
-    assert!(!state.check(&[], &[]).any());
+    state.record(&[], &[], &[]);
+    assert!(!state.check(&[], &[], &[]).any());
 
-    let mut tess = TessellatedChart::default();
-    tess.vertices.push(GpuChartVertex {
+    let mut micro_tess = TessellatedCanvas::default();
+    micro_tess.vertices.push(GpuCanvasVertex {
         pos: [1.0, 2.0],
         color: [1.0; 4],
         aa_coord: 0.0,
         aa_feather: 1.0,
+        meta_idx: 0,
     });
-    tess.indices.extend_from_slice(&[0, 0, 0]);
-    let arc_a = Arc::new(tess);
-    let glow_a = GpuChartGlow {
+    micro_tess.indices.extend_from_slice(&[0, 0, 0]);
+    let arc_micro = Arc::new(micro_tess);
+
+    let mut large_tess = TessellatedCanvas::default();
+    for i in 0..300u32 {
+        large_tess.vertices.push(GpuCanvasVertex {
+            pos: [i as f32, 2.0],
+            color: [1.0; 4],
+            aa_coord: 0.0,
+            aa_feather: 1.0,
+            meta_idx: 0,
+        });
+    }
+    large_tess.indices.extend((0..390u32).map(|i| i % 300));
+    let arc_large = Arc::new(large_tess);
+
+    let glow_a = GpuCanvasGlow {
         bounds: [0.0, 0.0, 10.0, 10.0],
         color: [1.0, 0.0, 0.0, 1.0],
         ..Default::default()
     };
-    let item_a = ChartDrawItem {
+    let item_micro = CanvasDrawItem {
         clip_id: 1,
         motion_id: 2,
-        tess: Arc::clone(&arc_a),
+        bounds: [0.0; 4],
+        tess: Arc::clone(&arc_micro),
     };
+    let item_large = CanvasDrawItem {
+        clip_id: 1,
+        motion_id: 2,
+        bounds: [0.0; 4],
+        tess: Arc::clone(&arc_large),
+    };
+    let canvases_both = [item_micro.clone(), item_large.clone()];
+    let order = [0u32];
     assert_eq!(
-        state.check(std::slice::from_ref(&item_a), &[glow_a]),
-        ChartUploadDelta {
-            geom_dirty: true,
+        state.check(&canvases_both, &order, &[glow_a]),
+        CanvasUploadDelta {
+            standalone_geom_dirty: true,
+            micro_geom_dirty: true,
             meta_dirty: true,
             glows_dirty: true,
         }
     );
-    state.record(std::slice::from_ref(&item_a), &[glow_a]);
-    assert!(!state.check(std::slice::from_ref(&item_a), &[glow_a]).any());
+    state.record(&canvases_both, &order, &[glow_a]);
+    assert!(!state.check(&canvases_both, &order, &[glow_a]).any());
 
-    let item_meta = ChartDrawItem {
-        clip_id: 3,
-        motion_id: 2,
-        tess: Arc::clone(&arc_a),
-    };
+    let mut canvases_meta = canvases_both.clone();
+    canvases_meta[0].clip_id = 3;
     assert_eq!(
-        state.check(std::slice::from_ref(&item_meta), &[glow_a]),
-        ChartUploadDelta {
-            geom_dirty: false,
+        state.check(&canvases_meta, &order, &[glow_a]),
+        CanvasUploadDelta {
+            standalone_geom_dirty: false,
+            micro_geom_dirty: false,
             meta_dirty: true,
             glows_dirty: false,
         }
@@ -1478,35 +1502,92 @@ fn chart_upload_state_tracks_arc_identity_meta_glows_and_allows_try_unwrap() {
     let mut glow_b = glow_a;
     glow_b.color[1] = 0.5;
     assert_eq!(
-        state.check(std::slice::from_ref(&item_a), &[glow_b]),
-        ChartUploadDelta {
-            geom_dirty: false,
+        state.check(&canvases_both, &order, &[glow_b]),
+        CanvasUploadDelta {
+            standalone_geom_dirty: false,
+            micro_geom_dirty: false,
             meta_dirty: false,
             glows_dirty: true,
         }
     );
 
-    drop(item_a);
-    drop(item_meta);
-    let mut unwrapped = Arc::try_unwrap(arc_a).expect("Weak guard must not block try_unwrap");
-    unwrapped.vertices[0].pos[0] = 99.0;
-    let arc_b = Arc::new(unwrapped);
-    let item_b = ChartDrawItem {
-        clip_id: 1,
-        motion_id: 2,
-        tess: arc_b,
-    };
+    drop(canvases_both);
+    drop(canvases_meta);
+    drop(item_micro);
+    let mut unwrapped_micro =
+        Arc::try_unwrap(arc_micro).expect("Weak guard must not block try_unwrap");
+    unwrapped_micro.vertices[0].pos[0] = 99.0;
+    let arc_micro_b = Arc::new(unwrapped_micro);
+    let canvases_micro_changed = [
+        CanvasDrawItem {
+            clip_id: 1,
+            motion_id: 2,
+            bounds: [0.0; 4],
+            tess: arc_micro_b,
+        },
+        item_large.clone(),
+    ];
     assert_eq!(
-        state.check(std::slice::from_ref(&item_b), &[glow_a]),
-        ChartUploadDelta {
-            geom_dirty: true,
+        state.check(&canvases_micro_changed, &order, &[glow_a]),
+        CanvasUploadDelta {
+            standalone_geom_dirty: false,
+            micro_geom_dirty: true,
             meta_dirty: false,
             glows_dirty: false,
         }
     );
 
-    state.record(std::slice::from_ref(&item_b), &[glow_a]);
-    assert!(!state.check(std::slice::from_ref(&item_b), &[glow_a]).any());
+    state.record(&canvases_micro_changed, &order, &[glow_a]);
+    assert!(
+        !state
+            .check(&canvases_micro_changed, &order, &[glow_a])
+            .any()
+    );
+
+    let mut canvases_order_changed = canvases_micro_changed.to_vec();
+    canvases_order_changed.push(canvases_micro_changed[0].clone());
+    assert!(
+        state
+            .check(&canvases_order_changed, &[2, 0], &[glow_a])
+            .micro_geom_dirty
+    );
+
+    drop(item_large);
+    drop(canvases_order_changed);
+    let item_micro_keep = canvases_micro_changed[0].clone();
+    drop(canvases_micro_changed);
+    let mut unwrapped_large =
+        Arc::try_unwrap(arc_large).expect("Weak guard must not block standalone try_unwrap");
+    unwrapped_large.vertices[0].pos[0] = 55.0;
+    let canvases_large_changed = [
+        item_micro_keep,
+        CanvasDrawItem {
+            clip_id: 1,
+            motion_id: 2,
+            bounds: [0.0; 4],
+            tess: Arc::new(unwrapped_large),
+        },
+    ];
+    assert_eq!(
+        state.check(&canvases_large_changed, &order, &[glow_a]),
+        CanvasUploadDelta {
+            standalone_geom_dirty: true,
+            micro_geom_dirty: false,
+            meta_dirty: false,
+            glows_dirty: false,
+        }
+    );
+
+    state.record(&canvases_large_changed, &order, &[glow_a]);
+    assert!(
+        !state
+            .check(&canvases_large_changed, &order, &[glow_a])
+            .any()
+    );
     state.invalidate();
-    assert!(state.check(std::slice::from_ref(&item_b), &[glow_a]).any());
+    assert!(
+        state
+            .check(&canvases_large_changed, &order, &[glow_a])
+            .any()
+    );
 }

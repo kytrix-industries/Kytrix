@@ -28,18 +28,18 @@ use windows::Win32::{
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, ChartUploadState, DamageTracker, SURFACE_CAPACITY_QUANTUM,
-        backdrop_pyramid_rects, clamp_atlas_used_height, clamp_u32_rect, expand_u32_rect_for_f32,
-        quantize_aux_capacity, quantize_surface_capacity, rect_u32_covers,
+        AUX_TARGET_QUANTUM, BackendMode, CanvasUploadState, DamageTracker,
+        SURFACE_CAPACITY_QUANTUM, backdrop_pyramid_rects, clamp_atlas_used_height, clamp_u32_rect,
+        expand_u32_rect_for_f32, quantize_aux_capacity, quantize_surface_capacity, rect_u32_covers,
         rect_u32_overlaps_f32_padded, rects_overlap_padded, scale_scissor_down2,
         should_trim_capacity, subrect_uv_params, surface_err, union_u32_rect, uv_subregion_params,
     },
     color::{linear_to_srgb_u8, srgb_u8_to_linear},
     error::RenderError,
     packet::{
-        AtlasKind, AtlasSource, BackdropBlurItem, BatchPlan, EffectQuad, FramePacket, GpuChartGlow,
-        GpuChartVertex, GpuClipEntry, GpuMotionSlot, GpuTelemetry, RenderBatch, RenderDamage,
-        RenderStats, ResourceId, RgbaImage, TexQuad, TexSource,
+        AtlasKind, AtlasSource, BackdropBlurItem, BatchPlan, EffectQuad, FramePacket,
+        GpuCanvasGlow, GpuCanvasVertex, GpuClipEntry, GpuMotionSlot, GpuTelemetry, RenderBatch,
+        RenderDamage, RenderStats, ResourceId, RgbaImage, TexQuad, TexSource,
     },
     windows::{
         bootstrap::take_prewarmed_parts,
@@ -51,7 +51,7 @@ use crate::{
             fallback_rgba8_format, map_write_only_with, transition_resource, transition_resources,
         },
         pipeline::{
-            P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
+            P_BD_COMP, P_BRAND_LOADER, P_CANVAS, P_CANVAS_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
             P_SRGB_PREMUL_RESOLVE, P_TEX, PSO_COUNT, ROOT_CONSTANT_DWORDS,
         },
         swapchain::{D3d12Presenter, DCompSwapChainPresenter, PresentAcquire},
@@ -466,8 +466,9 @@ fn compute_backdrop_region_hash(
             }
             RenderBatch::PushLayer { .. }
             | RenderBatch::PopLayer
-            | RenderBatch::Chart(_)
-            | RenderBatch::ChartGlows { .. }
+            | RenderBatch::Canvas(_)
+            | RenderBatch::CanvasBatch { .. }
+            | RenderBatch::CanvasGlows { .. }
             | RenderBatch::BrandLoaders { .. } => return None,
         }
     }
@@ -527,8 +528,9 @@ fn pad_srgb_rgba8_1px(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
 #[derive(Clone, Copy)]
 enum NonTexBatch {
     Quads { start: u32, count: u32 },
-    Chart(u32),
-    ChartGlows { start: u32, count: u32 },
+    Canvas(u32),
+    CanvasBatch { order_start: u32, order_count: u32 },
+    CanvasGlows { start: u32, count: u32 },
     BrandLoaders { start: u32, count: u32 },
 }
 
@@ -556,9 +558,16 @@ fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
             count,
             source,
         }),
-        RenderBatch::Chart(idx) => Some(DrawBatch::NonTex(NonTexBatch::Chart(idx))),
-        RenderBatch::ChartGlows { start, count } => {
-            Some(DrawBatch::NonTex(NonTexBatch::ChartGlows { start, count }))
+        RenderBatch::Canvas(idx) => Some(DrawBatch::NonTex(NonTexBatch::Canvas(idx))),
+        RenderBatch::CanvasBatch {
+            order_start,
+            order_count,
+        } => Some(DrawBatch::NonTex(NonTexBatch::CanvasBatch {
+            order_start,
+            order_count,
+        })),
+        RenderBatch::CanvasGlows { start, count } => {
+            Some(DrawBatch::NonTex(NonTexBatch::CanvasGlows { start, count }))
         }
         RenderBatch::BrandLoaders { start, count } => {
             Some(DrawBatch::NonTex(NonTexBatch::BrandLoaders {
@@ -600,11 +609,18 @@ pub struct D3d12Renderer {
     plan_dl_gen: u64,
     uploaded_gen: u64,
     batch_rebuilds: u64,
-    chart_ranges: Vec<(u32, u32, i32)>,
-    chart_tris: usize,
-    chart_scratch: (Vec<GpuChartVertex>, Vec<u32>),
-    scratch_chart_metas: Vec<[u32; 4]>,
-    chart_upload: ChartUploadState,
+    standalone_canvas_ranges: Vec<(u32, u32, i32)>,
+    micro_order_ranges: Vec<(u32, u32)>,
+    standalone_canvas_tris: usize,
+    micro_canvas_tris: usize,
+    standalone_canvas_scratch: (Vec<GpuCanvasVertex>, Vec<u32>),
+    micro_canvas_scratch: (Vec<GpuCanvasVertex>, Vec<u32>),
+    scratch_canvas_metas: Vec<[u32; 4]>,
+    canvas_upload: CanvasUploadState,
+    canvas_geom_uploads: u64,
+    canvas_meta_uploads: u64,
+    canvas_glow_uploads: u64,
+    canvas_batches_coalesced: u64,
     fence: u64,
     aux_alloc_gen: u64,
     backdrop_copy_count: u64,
@@ -614,7 +630,7 @@ pub struct D3d12Renderer {
     #[cfg(test)]
     bd_blur_cache_hits: u64,
     #[cfg(test)]
-    chart_upload_count: u64,
+    canvas_upload_count: u64,
     #[cfg(test)]
     atlas_barrier_count: u64,
 }
@@ -659,11 +675,18 @@ impl D3d12Renderer {
             plan_dl_gen: 0,
             uploaded_gen: 0,
             batch_rebuilds: 0,
-            chart_ranges: Vec::new(),
-            chart_tris: 0,
-            chart_scratch: (Vec::new(), Vec::new()),
-            scratch_chart_metas: Vec::new(),
-            chart_upload: ChartUploadState::default(),
+            standalone_canvas_ranges: Vec::new(),
+            micro_order_ranges: Vec::new(),
+            standalone_canvas_tris: 0,
+            micro_canvas_tris: 0,
+            standalone_canvas_scratch: (Vec::new(), Vec::new()),
+            micro_canvas_scratch: (Vec::new(), Vec::new()),
+            scratch_canvas_metas: Vec::new(),
+            canvas_upload: CanvasUploadState::default(),
+            canvas_geom_uploads: 0,
+            canvas_meta_uploads: 0,
+            canvas_glow_uploads: 0,
+            canvas_batches_coalesced: 0,
             fence: 0,
             aux_alloc_gen: 0,
             backdrop_copy_count: 0,
@@ -673,7 +696,7 @@ impl D3d12Renderer {
             #[cfg(test)]
             bd_blur_cache_hits: 0,
             #[cfg(test)]
-            chart_upload_count: 0,
+            canvas_upload_count: 0,
             #[cfg(test)]
             atlas_barrier_count: 0,
         }
@@ -927,6 +950,10 @@ impl D3d12Renderer {
             current_max_latency: self.current_max_latency(),
             last_gpu_time_us: self.last_gpu_time_us(),
             upload_arena_reallocs: self.upload_arena_realloc_count(),
+            canvas_geom_uploads: self.canvas_geom_uploads,
+            canvas_meta_uploads: self.canvas_meta_uploads,
+            canvas_glow_uploads: self.canvas_glow_uploads,
+            canvas_batches_coalesced: self.canvas_batches_coalesced,
         }
     }
 
@@ -1027,8 +1054,8 @@ impl D3d12Renderer {
     }
 
     #[cfg(test)]
-    pub(crate) fn chart_upload_count(&self) -> u64 {
-        self.chart_upload_count
+    pub(crate) fn canvas_upload_count(&self) -> u64 {
+        self.canvas_upload_count
     }
 
     #[cfg(test)]
@@ -1582,37 +1609,53 @@ impl D3d12Renderer {
         Ok(uploaded)
     }
 
-    fn upload_charts(&mut self, slot: usize, packet: &FramePacket<'_>) -> Result<(), RenderError> {
-        let delta = self.chart_upload.check(packet.charts, packet.chart_glows);
+    fn upload_canvases(
+        &mut self,
+        slot: usize,
+        packet: &FramePacket<'_>,
+    ) -> Result<(), RenderError> {
+        let delta = self.canvas_upload.check(
+            packet.canvases,
+            &self.plan.canvas_order,
+            packet.canvas_glows,
+        );
         if !delta.any() {
             return Ok(());
         }
-        self.chart_upload.invalidate();
+        self.canvas_upload.invalidate();
         let cmd = self.ring.cmd_list.clone();
         let pending_fence = self.ring.pending_submit_fence();
         let completed_fence = self.ring.completed_fence();
         let frame_slot = &mut self.ring.slots[slot];
-        if delta.geom_dirty {
-            self.chart_ranges.clear();
-            self.chart_tris = 0;
-            self.chart_scratch.0.clear();
-            self.chart_scratch.1.clear();
-            for ch in packet.charts {
+        if delta.standalone_geom_dirty {
+            self.standalone_canvas_ranges.clear();
+            self.standalone_canvas_tris = 0;
+            self.standalone_canvas_scratch.0.clear();
+            self.standalone_canvas_scratch.1.clear();
+            for ch in packet.canvases {
+                if ch.tess.is_micro_batchable() {
+                    self.standalone_canvas_ranges.push((0, 0, 0));
+                    continue;
+                }
                 let (bv, fi, ic) = (
-                    self.chart_scratch.0.len() as i32,
-                    self.chart_scratch.1.len() as u32,
+                    self.standalone_canvas_scratch.0.len() as i32,
+                    self.standalone_canvas_scratch.1.len() as u32,
                     ch.tess.indices.len() as u32,
                 );
-                self.chart_tris += ch.tess.indices.len() / 3;
-                self.chart_scratch.0.extend_from_slice(&ch.tess.vertices);
-                self.chart_scratch.1.extend_from_slice(&ch.tess.indices);
-                self.chart_ranges.push((fi, ic, bv));
+                self.standalone_canvas_tris += ch.tess.indices.len() / 3;
+                self.standalone_canvas_scratch
+                    .0
+                    .extend_from_slice(&ch.tess.vertices);
+                self.standalone_canvas_scratch
+                    .1
+                    .extend_from_slice(&ch.tess.indices);
+                self.standalone_canvas_ranges.push((fi, ic, bv));
             }
-            let vb_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.0);
-            let ib_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.1);
+            let vb_bytes: &[u8] = bytemuck::cast_slice(&self.standalone_canvas_scratch.0);
+            let ib_bytes: &[u8] = bytemuck::cast_slice(&self.standalone_canvas_scratch.1);
             for (buf, bytes) in [
-                (&mut self.scene_bufs.chart_vb, vb_bytes),
-                (&mut self.scene_bufs.chart_ib, ib_bytes),
+                (&mut self.scene_bufs.standalone_canvas_vb, vb_bytes),
+                (&mut self.scene_bufs.standalone_canvas_ib, ib_bytes),
             ] {
                 buf.upload_bytes(
                     &self.ctx.device,
@@ -1626,20 +1669,85 @@ impl D3d12Renderer {
                     bytes,
                 )?;
             }
+            self.canvas_geom_uploads += 1;
+        }
+        if delta.micro_geom_dirty {
+            self.micro_order_ranges.clear();
+            self.micro_canvas_tris = 0;
+            self.micro_canvas_scratch.0.clear();
+            self.micro_canvas_scratch.1.clear();
+            let mut total_verts = 0usize;
+            let mut total_inds = 0usize;
+            for &canvas_idx in &self.plan.canvas_order {
+                if let Some(ch) = packet.canvases.get(canvas_idx as usize) {
+                    total_verts += ch.tess.vertices.len();
+                    total_inds += ch.tess.indices.len();
+                }
+            }
+            self.micro_canvas_scratch.0.reserve(total_verts);
+            self.micro_canvas_scratch.1.reserve(total_inds);
+            self.micro_order_ranges
+                .reserve(self.plan.canvas_order.len());
+            for &canvas_idx in &self.plan.canvas_order {
+                let Some(ch) = packet.canvases.get(canvas_idx as usize) else {
+                    self.micro_order_ranges.push((0, 0));
+                    continue;
+                };
+                let v_base_usize = self.micro_canvas_scratch.0.len();
+                let v_base = v_base_usize as u32;
+                let fi = self.micro_canvas_scratch.1.len() as u32;
+                let ic = ch.tess.indices.len() as u32;
+                self.micro_canvas_tris += ch.tess.indices.len() / 3;
+                self.micro_canvas_scratch
+                    .0
+                    .extend_from_slice(&ch.tess.vertices);
+                for v in &mut self.micro_canvas_scratch.0[v_base_usize..] {
+                    v.meta_idx = canvas_idx;
+                }
+                if v_base == 0 {
+                    self.micro_canvas_scratch
+                        .1
+                        .extend_from_slice(&ch.tess.indices);
+                } else {
+                    self.micro_canvas_scratch
+                        .1
+                        .extend(ch.tess.indices.iter().map(|&i| i.wrapping_add(v_base)));
+                }
+                self.micro_order_ranges.push((fi, ic));
+            }
+            let vb_bytes: &[u8] = bytemuck::cast_slice(&self.micro_canvas_scratch.0);
+            let ib_bytes: &[u8] = bytemuck::cast_slice(&self.micro_canvas_scratch.1);
+            for (buf, bytes) in [
+                (&mut self.scene_bufs.micro_canvas_vb, vb_bytes),
+                (&mut self.scene_bufs.micro_canvas_ib, ib_bytes),
+            ] {
+                buf.upload_bytes(
+                    &self.ctx.device,
+                    &self.tracker,
+                    &mut self.descriptors,
+                    &cmd,
+                    &mut frame_slot.upload,
+                    &mut frame_slot.retired,
+                    pending_fence,
+                    completed_fence,
+                    bytes,
+                )?;
+            }
+            self.canvas_geom_uploads += 1;
         }
         if delta.meta_dirty {
-            self.scratch_chart_metas.clear();
-            for ch in packet.charts {
-                self.scratch_chart_metas
+            self.scratch_canvas_metas.clear();
+            for ch in packet.canvases {
+                self.scratch_canvas_metas
                     .push([ch.clip_id, ch.motion_id, 0u32, 0u32]);
             }
             let meta_fb = [[0u32; 4]];
-            let meta_bytes: &[u8] = bytemuck::cast_slice(if self.scratch_chart_metas.is_empty() {
+            let meta_bytes: &[u8] = bytemuck::cast_slice(if self.scratch_canvas_metas.is_empty() {
                 &meta_fb[..]
             } else {
-                &self.scratch_chart_metas[..]
+                &self.scratch_canvas_metas[..]
             });
-            self.scene_bufs.chart_metas.upload_bytes(
+            self.scene_bufs.canvas_metas.upload_bytes(
                 &self.ctx.device,
                 &self.tracker,
                 &mut self.descriptors,
@@ -1650,15 +1758,16 @@ impl D3d12Renderer {
                 completed_fence,
                 meta_bytes,
             )?;
+            self.canvas_meta_uploads += 1;
         }
         if delta.glows_dirty {
-            let glow_fb = [GpuChartGlow::default()];
-            let glow_bytes: &[u8] = bytemuck::cast_slice(if packet.chart_glows.is_empty() {
+            let glow_fb = [GpuCanvasGlow::default()];
+            let glow_bytes: &[u8] = bytemuck::cast_slice(if packet.canvas_glows.is_empty() {
                 &glow_fb[..]
             } else {
-                packet.chart_glows
+                packet.canvas_glows
             });
-            self.scene_bufs.chart_glows.upload_bytes(
+            self.scene_bufs.canvas_glows.upload_bytes(
                 &self.ctx.device,
                 &self.tracker,
                 &mut self.descriptors,
@@ -1669,11 +1778,16 @@ impl D3d12Renderer {
                 completed_fence,
                 glow_bytes,
             )?;
+            self.canvas_glow_uploads += 1;
         }
-        self.chart_upload.record(packet.charts, packet.chart_glows);
+        self.canvas_upload.record(
+            packet.canvases,
+            &self.plan.canvas_order,
+            packet.canvas_glows,
+        );
         #[cfg(test)]
         {
-            self.chart_upload_count += 1;
+            self.canvas_upload_count += 1;
         }
         Ok(())
     }
@@ -2367,7 +2481,7 @@ impl D3d12Renderer {
                     },
                 )?;
             }
-            self.upload_charts(slot, packet)?;
+            self.upload_canvases(slot, packet)?;
             self.plan_dl_gen = packet.generation;
             self.uploaded_gen = packet.generation;
         } else {
@@ -2823,8 +2937,9 @@ impl D3d12Renderer {
         self.damage_tracker.mark_rendered(bb_idx);
         self.damage_tracker.mark_presented();
         self.fence += 1;
+        self.canvas_batches_coalesced += self.plan.canvas_batches_coalesced;
         let mut stats = self.plan.stats(
-            self.chart_tris,
+            self.standalone_canvas_tris + self.micro_canvas_tris,
             upload_bytes,
             t0.elapsed().as_micros() as u64,
             self.ctx.backend_label,
@@ -2845,11 +2960,11 @@ impl D3d12Renderer {
         if has_visible_backdrops(packet) {
             mask |= (1u16 << P_KAWASE_DOWN) | (1u16 << P_BD_COMP);
         }
-        if !packet.charts.is_empty() {
-            mask |= 1u16 << P_CHART;
+        if !packet.canvases.is_empty() {
+            mask |= 1u16 << P_CANVAS;
         }
-        if !packet.chart_glows.is_empty() {
-            mask |= 1u16 << P_CHART_GLOW;
+        if !packet.canvas_glows.is_empty() {
+            mask |= 1u16 << P_CANVAS_GLOW;
         }
         if !packet.brand_loaders.is_empty() {
             mask |= 1u16 << P_BRAND_LOADER;
@@ -3293,30 +3408,38 @@ impl D3d12Renderer {
                     cmd.DrawInstanced(6, count, 0, 0);
                 }
             }
-            NonTexBatch::Chart(idx) => {
-                if let Some(&(fi, ic, bv)) = self.chart_ranges.get(idx as usize)
+            NonTexBatch::Canvas(idx) => {
+                if let Some(&(fi, ic, bv)) = self.standalone_canvas_ranges.get(idx as usize)
                     && ic > 0
                 {
                     let cm_srv = self
                         .scene_bufs
-                        .chart_metas
+                        .canvas_metas
                         .srv_slot
-                        .expect("chart_metas srv");
+                        .expect("canvas_metas srv");
                     let vbv = D3D12_VERTEX_BUFFER_VIEW {
                         BufferLocation: unsafe {
-                            self.scene_bufs.chart_vb.buf.resource.GetGPUVirtualAddress()
+                            self.scene_bufs
+                                .standalone_canvas_vb
+                                .buf
+                                .resource
+                                .GetGPUVirtualAddress()
                         },
-                        SizeInBytes: self.scene_bufs.chart_vb.cap_bytes as u32,
-                        StrideInBytes: size_of::<GpuChartVertex>() as u32,
+                        SizeInBytes: self.scene_bufs.standalone_canvas_vb.cap_bytes as u32,
+                        StrideInBytes: size_of::<GpuCanvasVertex>() as u32,
                     };
                     let ibv = D3D12_INDEX_BUFFER_VIEW {
                         BufferLocation: unsafe {
-                            self.scene_bufs.chart_ib.buf.resource.GetGPUVirtualAddress()
+                            self.scene_bufs
+                                .standalone_canvas_ib
+                                .buf
+                                .resource
+                                .GetGPUVirtualAddress()
                         },
-                        SizeInBytes: self.scene_bufs.chart_ib.cap_bytes as u32,
+                        SizeInBytes: self.scene_bufs.standalone_canvas_ib.cap_bytes as u32,
                         Format: DXGI_FORMAT_R32_UINT,
                     };
-                    let pso = self.ctx.psos.try_get(P_CHART).expect("chart pso");
+                    let pso = self.ctx.psos.try_get(P_CANVAS).expect("canvas pso");
                     unsafe {
                         cmd.SetPipelineState(pso);
                         cmd.SetGraphicsRoot32BitConstant(0, cm_srv, 6);
@@ -3327,13 +3450,70 @@ impl D3d12Renderer {
                     }
                 }
             }
-            NonTexBatch::ChartGlows { start, count } => {
+            NonTexBatch::CanvasBatch {
+                order_start,
+                order_count,
+            } => {
+                let start = order_start as usize;
+                let end = start.saturating_add(order_count as usize);
+                if order_count > 0
+                    && let (Some(&(fi, _)), Some(&(last_fi, last_ic))) = (
+                        self.micro_order_ranges.get(start),
+                        self.micro_order_ranges.get(end - 1),
+                    )
+                {
+                    let ic = last_fi.saturating_add(last_ic).saturating_sub(fi);
+                    if ic > 0 {
+                        let cm_srv = self
+                            .scene_bufs
+                            .canvas_metas
+                            .srv_slot
+                            .expect("canvas_metas srv");
+                        let vbv = D3D12_VERTEX_BUFFER_VIEW {
+                            BufferLocation: unsafe {
+                                self.scene_bufs
+                                    .micro_canvas_vb
+                                    .buf
+                                    .resource
+                                    .GetGPUVirtualAddress()
+                            },
+                            SizeInBytes: self.scene_bufs.micro_canvas_vb.cap_bytes as u32,
+                            StrideInBytes: size_of::<GpuCanvasVertex>() as u32,
+                        };
+                        let ibv = D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: unsafe {
+                                self.scene_bufs
+                                    .micro_canvas_ib
+                                    .buf
+                                    .resource
+                                    .GetGPUVirtualAddress()
+                            },
+                            SizeInBytes: self.scene_bufs.micro_canvas_ib.cap_bytes as u32,
+                            Format: DXGI_FORMAT_R32_UINT,
+                        };
+                        let pso = self.ctx.psos.try_get(P_CANVAS).expect("canvas pso");
+                        unsafe {
+                            cmd.SetPipelineState(pso);
+                            cmd.SetGraphicsRoot32BitConstant(0, cm_srv, 6);
+                            cmd.SetGraphicsRoot32BitConstant(0, 0, 9);
+                            cmd.IASetVertexBuffers(0, Some(&[vbv]));
+                            cmd.IASetIndexBuffer(Some(&ibv));
+                            cmd.DrawIndexedInstanced(ic, 1, fi, 0, 0);
+                        }
+                    }
+                }
+            }
+            NonTexBatch::CanvasGlows { start, count } => {
                 let cg_srv = self
                     .scene_bufs
-                    .chart_glows
+                    .canvas_glows
                     .srv_slot
-                    .expect("chart_glows srv");
-                let pso = self.ctx.psos.try_get(P_CHART_GLOW).expect("chart glow pso");
+                    .expect("canvas_glows srv");
+                let pso = self
+                    .ctx
+                    .psos
+                    .try_get(P_CANVAS_GLOW)
+                    .expect("chart glow pso");
                 unsafe {
                     cmd.SetPipelineState(pso);
                     cmd.SetGraphicsRoot32BitConstant(0, cg_srv, 6);

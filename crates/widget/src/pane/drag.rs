@@ -2,7 +2,8 @@ use smol_str::SmolStr;
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::{LocalLayer, Window},
-    kit::{context::UiContext, icon::Icon},
+    context::UiContext,
+    controls::icon::Icon,
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, clamp_f32, px},
     style::{Clip, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     theme::{IconSize, TextRole, blend_over},
@@ -895,7 +896,7 @@ impl FloatingDragOverlay {
     fn rebuild_detach_capsule(&self, ctx: &mut UiContext<'_>, preview: &DetachPreview) {
         clear_children(ctx, self.tab_host);
         let p = ctx.theme.palette;
-        let bg = blend_over(p.glass_floating, p.canvas);
+        let bg = blend_over(p.glass_floating, p.window_backdrop);
         let fg = if preview.accented {
             p.accent
         } else {

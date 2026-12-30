@@ -56,10 +56,10 @@ use crate::{
     error::WindowError,
     scroll::{WIN32_DEFAULT_WHEEL_CHARS, WIN32_DEFAULT_WHEEL_LINES, normalize_win32_wheel},
     types::{
-        A11ySyncCallbacks, Appearance, CanvasBackdropMode, ChromeLayout, CursorKind,
-        CursorRasterizer, Dispatcher, EditorImeSnapshot, ImeEvent, KeyCode, KeyState, Modifiers,
-        PointF, PointerButton, ScrollDelta, ScrollPhase, SizeF, Win32BindSwapChainFn,
-        Win32SurfaceHandle, WindowConfig, WindowEvent, normalize_scale,
+        A11ySyncCallbacks, Appearance, ChromeLayout, CursorKind, CursorRasterizer, Dispatcher,
+        EditorImeSnapshot, ImeEvent, KeyCode, KeyState, Modifiers, PointF, PointerButton,
+        ScrollDelta, ScrollPhase, SizeF, Win32BindSwapChainFn, Win32SurfaceHandle,
+        WindowBackdropMode, WindowConfig, WindowEvent, normalize_scale,
     },
 };
 
@@ -265,7 +265,7 @@ impl Win32SharedBridge {
             close_requested: AtomicBool::new(false),
             modal_depth: AtomicU32::new(0),
             alive: AtomicBool::new(true),
-            backdrop_mode: AtomicU8::new(CanvasBackdropMode::Opaque.to_u8()),
+            backdrop_mode: AtomicU8::new(WindowBackdropMode::Opaque.to_u8()),
             refresh_rate_bits: AtomicU64::new(60.0f64.to_bits()),
             wake_slot,
             close_slot,
@@ -484,8 +484,8 @@ impl Win32SharedBridge {
         drop(pending);
     }
 
-    pub(crate) fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        CanvasBackdropMode::from_u8(self.backdrop_mode.load(Ordering::Acquire))
+    pub(crate) fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        WindowBackdropMode::from_u8(self.backdrop_mode.load(Ordering::Acquire))
     }
 
     #[cfg(test)]
@@ -757,7 +757,7 @@ impl Win32Window {
         } else {
             bridge
                 .backdrop_mode
-                .store(CanvasBackdropMode::Opaque.to_u8(), Ordering::Release);
+                .store(WindowBackdropMode::Opaque.to_u8(), Ordering::Release);
         }
         unsafe {
             let _ = SetWindowPos(
@@ -815,8 +815,8 @@ impl Win32Window {
         self.hwnd
     }
 
-    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        unsafe { (*self.state_ptr).bridge.canvas_backdrop_mode() }
+    pub fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        unsafe { (*self.state_ptr).bridge.window_backdrop_mode() }
     }
 
     #[cfg(test)]
@@ -1067,8 +1067,8 @@ impl Win32Host {
         self.hwnd
     }
 
-    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        self.bridge.canvas_backdrop_mode()
+    pub fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        self.bridge.window_backdrop_mode()
     }
 
     pub fn surface_handle(&self) -> Win32SurfaceHandle {
@@ -1591,13 +1591,13 @@ pub(crate) fn apply_frosted_backdrop_mode_change(
     if let Some(comp) = comp {
         comp.set_backdrop_visible(next_mode.is_translucent());
     }
-    let prev = CanvasBackdropMode::from_u8(
+    let prev = WindowBackdropMode::from_u8(
         bridge
             .backdrop_mode
             .swap(next_mode.to_u8(), Ordering::AcqRel),
     );
     if prev != next_mode {
-        bridge.push_input(WindowEvent::CanvasBackdropModeChanged(next_mode));
+        bridge.push_input(WindowEvent::WindowBackdropModeChanged(next_mode));
         true
     } else {
         false

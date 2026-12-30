@@ -4,20 +4,24 @@ use std::{
     rc::Rc,
 };
 
-use i18n::t;
+use i18n::{locale::Locale, t};
 use kytrix_model::domains::{WalletChain, WalletSelection};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
+        icon::IconName,
         input::{TextInput, TextInputHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowExtent, RowSlot, RowSlotHost, VirtualList,
+            VirtualListConfig, VirtualListHandle,
+        },
     },
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
+    interaction::{EventPhase, Propagation},
     math::{LogicalEdges, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -37,7 +41,7 @@ use crate::{
 const DIALOG_WIDTH_MAX_PX: f32 = 580.0;
 const DIALOG_ROW_HEIGHT_PX: f32 = 32.0;
 const LIST_VIEWPORT_HEIGHT_PX: f32 = 224.0;
-const RETAINED_ROW_SLOTS: usize = 7;
+const VISIBLE_PAGE_ROWS: usize = 7;
 
 #[derive(Clone, Debug)]
 pub enum DialogAction {
@@ -79,8 +83,23 @@ pub struct DialogSyncInput<'a> {
     pub dispatcher: &'a Dispatcher,
 }
 
-struct RetainedRowSlot {
-    root: NodeId,
+type DialogActionSink = Rc<RefCell<Vec<DialogAction>>>;
+
+struct DialogRowBindCtx<'a> {
+    actions: &'a DialogActionSink,
+    dispatcher: &'a Dispatcher,
+    lang: &'a LanguageState,
+    locale: Locale,
+    delete_disabled: bool,
+    eth_explorer: EthExplorer,
+    sol_explorer: SolExplorer,
+    copy_lbl: SmolStr,
+    alias_lbl: SmolStr,
+    delete_lbl: SmolStr,
+}
+
+struct DialogWalletRowSlot {
+    row_node: NodeId,
     chain_badge: BadgeHandle,
     title_node: NodeId,
     copy_btn: ButtonHandle,
@@ -88,13 +107,272 @@ struct RetainedRowSlot {
     alias_btn: ButtonHandle,
     delete_btn: ButtonHandle,
     bound_key: Rc<RefCell<Option<WalletKey>>>,
-    visible: bool,
+    action_ctx: Rc<RefCell<Option<(DialogActionSink, Dispatcher)>>>,
     last_chain: Option<WalletChain>,
     last_explorer_key: Option<&'static str>,
     last_title: SmolStr,
     last_delete_disabled: bool,
+    last_locale: Option<Locale>,
+    last_row_index: Option<usize>,
     a11y_open_dirty: bool,
     a11y_row_dirty: bool,
+}
+
+impl RowSlot for DialogWalletRowSlot {
+    type Item<'a> = &'a DialogRowEntry;
+    type Context<'a> = DialogRowBindCtx<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let sp = ctx.theme.spacing;
+        let p = ctx.theme.palette;
+
+        let inner = ctx.mount_box(
+            host.row_node,
+            LayoutStyle::default()
+                .row()
+                .fill()
+                .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+                .align_center()
+                .gap(sp.xs, px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default().with_radius(ctx.theme.radius.base),
+        );
+        ctx.window.set_pointer_transparent(inner, true);
+
+        let chain_badge = Badge::new("ETH").tone(BadgeTone::Info).mount(ctx, inner);
+        ctx.window.set_pointer_transparent(chain_badge.root(), true);
+
+        let mut ts = ctx.theme.text_style(TextRole::Code, p.text_primary);
+        ts.wrap = TextWrap::NoWrap;
+        ts.overflow = TextOverflow::Ellipsis;
+        ts.max_lines = Some(1);
+        let title_node = ctx.mount_text_styled(
+            inner,
+            SmolStr::new_static(""),
+            ts,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .min_width(px(0.0))
+                .overflow_hidden(),
+        );
+        ctx.window.set_pointer_transparent(title_node, true);
+
+        let btns = ctx.mount_box(
+            inner,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(sp.xxs, px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+
+        let bound_key: Rc<RefCell<Option<WalletKey>>> = Rc::new(RefCell::new(None));
+        let action_ctx: Rc<RefCell<Option<(DialogActionSink, Dispatcher)>>> =
+            Rc::new(RefCell::new(None));
+
+        let k_copy = Rc::clone(&bound_key);
+        let act_copy = Rc::clone(&action_ctx);
+        let copy_btn = Button::icon(IconName::Copy, "")
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, btns, move || {
+                if let Some(key) = k_copy.borrow().as_ref()
+                    && let Some((actions, dispatcher)) = act_copy.borrow().as_ref()
+                {
+                    actions
+                        .borrow_mut()
+                        .push(DialogAction::CopyAddress(key.address.clone()));
+                    dispatcher.wake();
+                }
+            });
+
+        let k_open = Rc::clone(&bound_key);
+        let act_open = Rc::clone(&action_ctx);
+        let open_btn = Button::icon(IconName::ExternalLink, "")
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, btns, move || {
+                if let Some(key) = k_open.borrow().as_ref()
+                    && let Some((actions, dispatcher)) = act_open.borrow().as_ref()
+                {
+                    actions
+                        .borrow_mut()
+                        .push(DialogAction::OpenAddressExplorer(key.clone()));
+                    dispatcher.wake();
+                }
+            });
+
+        let k_alias = Rc::clone(&bound_key);
+        let act_alias = Rc::clone(&action_ctx);
+        let alias_btn = Button::icon(IconName::PencilSimpleLine, "")
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, btns, move || {
+                if let Some(key) = k_alias.borrow().as_ref()
+                    && let Some((actions, dispatcher)) = act_alias.borrow().as_ref()
+                {
+                    actions
+                        .borrow_mut()
+                        .push(DialogAction::StartEditAlias(key.clone()));
+                    dispatcher.wake();
+                }
+            });
+
+        let k_del = Rc::clone(&bound_key);
+        let act_del = Rc::clone(&action_ctx);
+        let delete_btn = Button::icon(IconName::Trash, "")
+            .tone(ButtonTone::Danger)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, btns, move || {
+                if let Some(key) = k_del.borrow().as_ref()
+                    && let Some((actions, dispatcher)) = act_del.borrow().as_ref()
+                {
+                    actions
+                        .borrow_mut()
+                        .push(DialogAction::DeleteAddress(key.clone()));
+                    dispatcher.wake();
+                }
+            });
+
+        Self {
+            row_node: host.row_node,
+            chain_badge,
+            title_node,
+            copy_btn,
+            open_btn,
+            alias_btn,
+            delete_btn,
+            bound_key,
+            action_ctx,
+            last_chain: None,
+            last_explorer_key: None,
+            last_title: SmolStr::new_static(""),
+            last_delete_disabled: false,
+            last_locale: None,
+            last_row_index: None,
+            a11y_open_dirty: true,
+            a11y_row_dirty: true,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        entry: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if self.action_ctx.borrow().is_none() {
+            *self.action_ctx.borrow_mut() =
+                Some((Rc::clone(user.actions), user.dispatcher.clone()));
+        }
+        let window = &mut *ctx.window;
+        let theme = &ctx.theme;
+        let a11y_active = window.is_a11y_active();
+
+        if self.last_locale != Some(user.locale) {
+            self.last_locale = Some(user.locale);
+            window.set_a11y_label(self.copy_btn.root(), user.copy_lbl.clone());
+            window.set_a11y_label(self.alias_btn.root(), user.alias_lbl.clone());
+            window.set_a11y_label(self.delete_btn.root(), user.delete_lbl.clone());
+            self.last_chain = None;
+            self.last_explorer_key = None;
+            self.a11y_open_dirty = true;
+        }
+
+        let key_changed = self.bound_key.borrow().as_ref() != Some(&entry.key);
+        if key_changed {
+            *self.bound_key.borrow_mut() = Some(entry.key.clone());
+        }
+
+        let exp_key =
+            token_explorer_label_key(user.eth_explorer, user.sol_explorer, entry.key.chain);
+        let exp_changed = self.last_explorer_key != Some(exp_key);
+        if exp_changed || (a11y_active && self.a11y_open_dirty) {
+            let exp_name = user.lang.text(exp_key);
+            if exp_changed {
+                self.last_explorer_key = Some(exp_key);
+                window.set_tooltip(self.open_btn.root(), Some(exp_name.clone()));
+            }
+            if a11y_active {
+                window.set_a11y(
+                    self.open_btn.root(),
+                    accesskit::Role::Button,
+                    exp_name,
+                    None,
+                );
+                self.a11y_open_dirty = false;
+            } else {
+                self.a11y_open_dirty = true;
+            }
+        }
+
+        if self.last_chain != Some(entry.key.chain) {
+            self.last_chain = Some(entry.key.chain);
+            let (lbl, tone) = match entry.key.chain {
+                WalletChain::Ethereum => (
+                    user.lang.text("widget.crypto_wallets.chain_eth"),
+                    BadgeTone::Info,
+                ),
+                WalletChain::Solana => (
+                    user.lang.text("widget.crypto_wallets.chain_sol"),
+                    BadgeTone::Accent,
+                ),
+            };
+            self.chain_badge.set_content(window, lbl, tone, theme);
+        }
+
+        let title = match &entry.alias {
+            Some(alias) if !alias.is_empty() => format_smolstr!(
+                "{alias} ({})",
+                format_short_address(entry.key.address.as_str())
+            ),
+            _ => entry.key.address.clone(),
+        };
+        let title_changed = self.last_title != title;
+        let row_changed = !meta.slot_reused || self.last_row_index != Some(meta.row_index);
+        if title_changed {
+            self.last_title = title.clone();
+            let mut ts = theme.text_style(TextRole::Code, theme.palette.text_primary);
+            ts.wrap = TextWrap::NoWrap;
+            ts.overflow = TextOverflow::Ellipsis;
+            ts.max_lines = Some(1);
+            window.set_text_content_paint_only(self.title_node, TextContent::styled(title, ts));
+            self.a11y_row_dirty = true;
+        }
+        if a11y_active && (title_changed || row_changed || self.a11y_row_dirty) {
+            self.last_row_index = Some(meta.row_index);
+            window.set_a11y(
+                self.row_node,
+                accesskit::Role::ListItem,
+                self.last_title.clone(),
+                None,
+            );
+            self.a11y_row_dirty = false;
+        }
+        if self.last_delete_disabled != user.delete_disabled {
+            self.last_delete_disabled = user.delete_disabled;
+            let _ = self
+                .delete_btn
+                .set_disabled(window, user.delete_disabled, theme);
+        }
+    }
+
+    fn deactivate_slot(&mut self, _window: &mut Window) {
+        *self.bound_key.borrow_mut() = None;
+        self.last_row_index = None;
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        self.copy_btn.sync_theme(window, theme);
+        self.open_btn.sync_theme(window, theme);
+        self.alias_btn.sync_theme(window, theme);
+        self.delete_btn.sync_theme(window, theme);
+        self.last_chain = None;
+        self.last_title = SmolStr::new_static("");
+    }
 }
 
 struct MountedDialog {
@@ -112,8 +390,8 @@ struct MountedDialog {
     alias_input: TextInputHandle,
     alias_save_btn: ButtonHandle,
     empty_label: NodeId,
-    scrollbar: OverlayScrollbarHandle,
-    row_slots: Vec<RetainedRowSlot>,
+    list: VirtualListHandle<WalletKey, DialogWalletRowSlot>,
+    pending_scroll_y: Rc<Cell<Option<f32>>>,
     ignore_dismiss: Rc<Cell<bool>>,
     dismissed: Rc<Cell<bool>>,
 }
@@ -125,10 +403,11 @@ pub struct ManageWalletsDialog {
     last_rendered_hint: Option<Option<WalletChain>>,
     editing_alias_key: Option<WalletKey>,
     draft_alias: SmolStr,
-    scroll_offset: usize,
+    scroll_y: f32,
     rows_cache: Vec<DialogRowEntry>,
+    rows_keys_scratch: Vec<WalletKey>,
     mounted: Option<MountedDialog>,
-    actions: Rc<RefCell<Vec<DialogAction>>>,
+    actions: DialogActionSink,
     shell_dirty: bool,
 }
 
@@ -147,8 +426,9 @@ impl ManageWalletsDialog {
             last_rendered_hint: None,
             editing_alias_key: None,
             draft_alias: SmolStr::new_static(""),
-            scroll_offset: 0,
+            scroll_y: 0.0,
             rows_cache: Vec::new(),
+            rows_keys_scratch: Vec::new(),
             mounted: None,
             actions: Rc::new(RefCell::new(Vec::with_capacity(16))),
             shell_dirty: true,
@@ -163,7 +443,7 @@ impl ManageWalletsDialog {
         self.draft_input.as_str()
     }
 
-    pub fn clear_draft_input(&mut self, window: &mut ui::app::Window) {
+    pub fn clear_draft_input(&mut self, window: &mut Window) {
         self.draft_input = SmolStr::new_static("");
         if let Some(m) = self.mounted.as_mut() {
             m.address_input.set_value(window, "", false);
@@ -174,7 +454,7 @@ impl ManageWalletsDialog {
         &mut self,
         key: WalletKey,
         existing_alias: Option<SmolStr>,
-        window: &mut ui::app::Window,
+        window: &mut Window,
     ) {
         let val = existing_alias.unwrap_or_default();
         self.editing_alias_key = Some(key);
@@ -205,25 +485,26 @@ impl ManageWalletsDialog {
             return;
         }
         let step = if delta_y > 0.0 {
-            -1isize
+            -DIALOG_ROW_HEIGHT_PX
         } else if delta_y < 0.0 {
-            1isize
+            DIALOG_ROW_HEIGHT_PX
         } else {
-            0
+            0.0
         };
-        let max_off = self.rows_cache.len().saturating_sub(RETAINED_ROW_SLOTS);
-        self.scroll_offset = if step < 0 {
-            self.scroll_offset.saturating_sub(1)
-        } else if step > 0 {
-            (self.scroll_offset + 1).min(max_off)
-        } else {
-            self.scroll_offset.min(max_off)
-        };
+        let max_scroll =
+            (self.rows_cache.len().saturating_sub(VISIBLE_PAGE_ROWS) as f32) * DIALOG_ROW_HEIGHT_PX;
+        self.scroll_y = clamp_f32(self.scroll_y + step, 0.0, max_scroll.max(0.0));
     }
 
     pub fn set_scroll_offset(&mut self, next_offset: usize) {
-        let max_off = self.rows_cache.len().saturating_sub(RETAINED_ROW_SLOTS);
-        self.scroll_offset = next_offset.min(max_off);
+        if let Some(m) = self.mounted.as_ref()
+            && let Some(exact_y) = m.pending_scroll_y.take()
+        {
+            self.scroll_y = exact_y.max(0.0);
+            return;
+        }
+        let max_off = self.rows_cache.len().saturating_sub(VISIBLE_PAGE_ROWS);
+        self.scroll_y = (next_offset.min(max_off) as f32) * DIALOG_ROW_HEIGHT_PX;
     }
 
     pub fn mark_shell_dirty(&mut self) {
@@ -263,15 +544,23 @@ impl ManageWalletsDialog {
     }
 
     pub fn row_nodes(&self) -> Vec<NodeId> {
-        self.mounted
-            .as_ref()
-            .map(|m| m.row_slots.iter().map(|r| r.root).collect())
-            .unwrap_or_default()
+        let Some(m) = self.mounted.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(self.rows_keys_scratch.len());
+        for i in 0..self.rows_keys_scratch.len() {
+            if let Some(node) = m.list.row_node_for_visible(i) {
+                out.push(node);
+            } else {
+                break;
+            }
+        }
+        out
     }
 
     pub fn first_row_action_nodes(&self) -> Option<(NodeId, NodeId, NodeId, NodeId)> {
         self.mounted.as_ref().and_then(|m| {
-            m.row_slots.first().map(|r| {
+            m.list.slot_for_visible(0).map(|r| {
                 (
                     r.copy_btn.root(),
                     r.open_btn.root(),
@@ -347,10 +636,6 @@ impl ManageWalletsDialog {
         }
 
         self.rebuild_rows_cache(input);
-        let max_off = self.rows_cache.len().saturating_sub(RETAINED_ROW_SLOTS);
-        if self.scroll_offset > max_off {
-            self.scroll_offset = max_off;
-        }
 
         let hint = self.resolve_chain_hint();
         let Some(mounted) = self.mounted.as_mut() else {
@@ -493,6 +778,20 @@ impl ManageWalletsDialog {
                 .set_layout_style(mounted.alias_wrap, LayoutStyle::default().display_none());
         }
 
+        let delete_disabled = !input.signed_in || input.fetching || input.mutating;
+        let mut bind_ctx = DialogRowBindCtx {
+            actions: &self.actions,
+            dispatcher: input.dispatcher,
+            lang,
+            locale: lang.current(),
+            delete_disabled,
+            eth_explorer: input.eth_explorer,
+            sol_explorer: input.sol_explorer,
+            copy_lbl: lang.text("window.account.copy_wallet_address"),
+            alias_lbl: lang.text("widget.crypto_wallets.ctx_set_alias"),
+            delete_lbl: lang.text("widget.crypto_wallets.delete_address"),
+        };
+
         if self.rows_cache.is_empty() {
             let empty_msg = if !input.signed_in {
                 crate::format::strip_paragraph_markup(
@@ -507,52 +806,46 @@ impl ManageWalletsDialog {
             };
             let _ = ctx.window.set_layout_style(
                 mounted.empty_label,
-                LayoutStyle::default().width_percent(1.0),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(4.0), px(4.0))
+                    .width_percent(1.0),
             );
             ctx.window.set_text_content_paint_only(
                 mounted.empty_label,
                 TextContent::styled(empty_msg, theme.text_style(TextRole::Meta, p.text_muted)),
             );
-            for slot in &mut mounted.row_slots {
-                hide_row_slot(ctx.window, slot);
-            }
-            mounted.scrollbar.sync(ctx.window, 0.0, 0.0, 0.0);
+            let rows_ref = &self.rows_cache;
+            mounted
+                .list
+                .sync_uniform(ctx, &[], |i| &rows_ref[i], &mut bind_ctx);
+            self.scroll_y = 0.0;
         } else {
             let _ = ctx
                 .window
                 .set_layout_style(mounted.empty_label, LayoutStyle::default().display_none());
-            let delete_disabled = !input.signed_in || input.fetching || input.mutating;
-            for (slot_idx, slot) in mounted.row_slots.iter_mut().enumerate() {
-                let row_idx = self.scroll_offset + slot_idx;
-                if let Some(entry) = self.rows_cache.get(row_idx) {
-                    sync_row_slot(
-                        ctx.window,
-                        &theme,
-                        lang,
-                        slot,
-                        entry,
-                        (delete_disabled, input.eth_explorer, input.sol_explorer),
-                    );
-                } else {
-                    hide_row_slot(ctx.window, slot);
-                }
+            if (mounted.list.scroll_y() - self.scroll_y).abs() > 0.01 {
+                mounted.list.set_scroll_y(ctx.window, self.scroll_y);
             }
-            let total_h = self.rows_cache.len() as f32 * DIALOG_ROW_HEIGHT_PX;
-            mounted.scrollbar.sync(
-                ctx.window,
-                LIST_VIEWPORT_HEIGHT_PX,
-                total_h,
-                self.scroll_offset as f32 * DIALOG_ROW_HEIGHT_PX,
+            let rows_ref = &self.rows_cache;
+            mounted.list.sync_uniform(
+                ctx,
+                &self.rows_keys_scratch,
+                |i| &rows_ref[i],
+                &mut bind_ctx,
             );
+            self.scroll_y = mounted.list.scroll_y();
         }
     }
 
     fn rebuild_rows_cache(&mut self, input: &DialogSyncInput<'_>) {
         self.rows_cache.clear();
+        self.rows_keys_scratch.clear();
         if let Some(eth) = input.eth_selections {
             for sel in eth {
                 let key = WalletKey::new(WalletChain::Ethereum, sel.address.to_smol_str());
                 let alias = input.aliases.get(&key).cloned();
+                self.rows_keys_scratch.push(key.clone());
                 self.rows_cache.push(DialogRowEntry { key, alias });
             }
         }
@@ -560,6 +853,7 @@ impl ManageWalletsDialog {
             for sel in sol {
                 let key = WalletKey::new(WalletChain::Solana, sel.address.to_smol_str());
                 let alias = input.aliases.get(&key).cloned();
+                self.rows_keys_scratch.push(key.clone());
                 self.rows_cache.push(DialogRowEntry { key, alias });
             }
         }
@@ -802,53 +1096,49 @@ impl ManageWalletsDialog {
                 .overflow_hidden(),
         );
 
+        let pending_scroll_y: Rc<Cell<Option<f32>>> = Rc::new(Cell::new(None));
+        let ps_cb = Rc::clone(&pending_scroll_y);
+        let q_sb = Rc::clone(&self.actions);
+        let w_sb = input.dispatcher.clone();
+        let list_cfg =
+            VirtualListConfig::<WalletKey>::new(lang.text("widget.crypto_wallets.dialog_title"))
+                .extent(RowExtent::Uniform(DIALOG_ROW_HEIGHT_PX))
+                .overscan(2)
+                .hover_overlay(HoverOverlay::SingleRow)
+                .on_scroll(move |next_y| {
+                    ps_cb.set(Some(next_y));
+                    let idx = (next_y / DIALOG_ROW_HEIGHT_PX).round().max(0.0) as usize;
+                    q_sb.borrow_mut()
+                        .push(DialogAction::SetListScrollOffset(idx));
+                    w_sb.wake();
+                });
+        let list = VirtualList::<WalletKey, DialogWalletRowSlot>::mount(ctx, list_vp, list_cfg);
+        {
+            let last_h = Cell::new(0.0_f32);
+            let q_lay = Rc::clone(&self.actions);
+            let w_lay = input.dispatcher.clone();
+            ctx.window.on_layout_change(list.root(), move |geom, _| {
+                let h = geom.local_rect.size.height.0;
+                if h.is_finite() && h > 1.0 && (h - last_h.get()).abs() > 0.5 {
+                    last_h.set(h);
+                    q_lay
+                        .borrow_mut()
+                        .push(DialogAction::SetListScrollOffset(0));
+                    w_lay.wake();
+                }
+            });
+        }
+
         let empty_label = ctx.mount_text_styled(
             list_vp,
             SmolStr::new_static(""),
             theme.text_style(TextRole::Meta, p.text_muted),
-            LayoutStyle::default().width_percent(1.0),
+            LayoutStyle::default().display_none(),
         );
 
-        let mut row_slots = Vec::with_capacity(RETAINED_ROW_SLOTS);
-        for _ in 0..RETAINED_ROW_SLOTS {
-            row_slots.push(mount_retained_row(
-                ctx,
-                list_vp,
-                lang,
-                Rc::clone(&self.actions),
-                input.dispatcher.clone(),
-            ));
-        }
-
-        let q_wheel = Rc::clone(&self.actions);
-        let w_wheel = input.dispatcher.clone();
-        ctx.window
-            .on_event(list_vp, EventPhase::Bubble, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y != 0.0
-                {
-                    q_wheel
-                        .borrow_mut()
-                        .push(DialogAction::ScrollListDelta(delta_y));
-                    w_wheel.wake();
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-
-        let q_sb = Rc::clone(&self.actions);
-        let w_sb = input.dispatcher.clone();
-        let scrollbar = OverlayScrollbar::vertical().mount(ctx, list_vp, move |next_y| {
-            let idx = (next_y / DIALOG_ROW_HEIGHT_PX).round().max(0.0) as usize;
-            q_sb.borrow_mut()
-                .push(DialogAction::SetListScrollOffset(idx));
-            w_sb.wake();
-        });
-
         let _ = address_url;
+        let _ = alias_cancel_btn;
 
-        let _ = (alias_cancel_btn, list_vp);
         self.mounted = Some(MountedDialog {
             handle,
             eth_quota_badge,
@@ -864,8 +1154,8 @@ impl ManageWalletsDialog {
             alias_input,
             alias_save_btn,
             empty_label,
-            scrollbar,
-            row_slots,
+            list,
+            pending_scroll_y,
             ignore_dismiss,
             dismissed,
         });
@@ -873,144 +1163,8 @@ impl ManageWalletsDialog {
     }
 }
 
-fn mount_retained_row(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<DialogAction>>>,
-    dispatcher: Dispatcher,
-) -> RetainedRowSlot {
-    let sp = ctx.theme.spacing;
-    let p = ctx.theme.palette;
-    let root = ctx.mount_surface(
-        parent,
-        SurfaceRole::FlatRow,
-        LayoutStyle::default().display_none(),
-    );
-    let chain_badge = Badge::new("ETH").tone(BadgeTone::Info).mount(ctx, root);
-
-    let mut ts = ctx.theme.text_style(TextRole::Code, p.text_primary);
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    let title_node = ctx.mount_text_styled(
-        root,
-        SmolStr::new_static(""),
-        ts,
-        LayoutStyle::default()
-            .flex_grow(1.0)
-            .flex_basis(px(0.0))
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-
-    let btns = ctx.mount_box(
-        root,
-        LayoutStyle::default()
-            .row()
-            .align_center()
-            .gap(sp.xxs, px(0.0))
-            .flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-
-    let bound_key: Rc<RefCell<Option<WalletKey>>> = Rc::new(RefCell::new(None));
-
-    let k_copy = Rc::clone(&bound_key);
-    let q_copy = Rc::clone(&actions);
-    let w_copy = dispatcher.clone();
-    let copy_btn = Button::icon(
-        IconName::Copy,
-        lang.text("window.account.copy_wallet_address"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, btns, move || {
-        if let Some(key) = k_copy.borrow().as_ref() {
-            q_copy
-                .borrow_mut()
-                .push(DialogAction::CopyAddress(key.address.clone()));
-            w_copy.wake();
-        }
-    });
-
-    let k_open = Rc::clone(&bound_key);
-    let q_open = Rc::clone(&actions);
-    let w_open = dispatcher.clone();
-    let open_btn = Button::icon(
-        IconName::ExternalLink,
-        lang.text("widget.crypto_wallets.explorer_etherscan"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, btns, move || {
-        if let Some(key) = k_open.borrow().as_ref() {
-            q_open
-                .borrow_mut()
-                .push(DialogAction::OpenAddressExplorer(key.clone()));
-            w_open.wake();
-        }
-    });
-
-    let k_alias = Rc::clone(&bound_key);
-    let q_alias = Rc::clone(&actions);
-    let w_alias = dispatcher.clone();
-    let alias_btn = Button::icon(
-        IconName::PencilSimpleLine,
-        lang.text("widget.crypto_wallets.ctx_set_alias"),
-    )
-    .tone(ButtonTone::Ghost)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, btns, move || {
-        if let Some(key) = k_alias.borrow().as_ref() {
-            q_alias
-                .borrow_mut()
-                .push(DialogAction::StartEditAlias(key.clone()));
-            w_alias.wake();
-        }
-    });
-
-    let k_del = Rc::clone(&bound_key);
-    let q_del = actions;
-    let w_del = dispatcher;
-    let delete_btn = Button::icon(
-        IconName::Trash,
-        lang.text("widget.crypto_wallets.delete_address"),
-    )
-    .tone(ButtonTone::Danger)
-    .size(ControlSize::Xs)
-    .mount_with(ctx, btns, move || {
-        if let Some(key) = k_del.borrow().as_ref() {
-            q_del
-                .borrow_mut()
-                .push(DialogAction::DeleteAddress(key.clone()));
-            w_del.wake();
-        }
-    });
-
-    let _ = PointerButton::Primary;
-
-    RetainedRowSlot {
-        root,
-        chain_badge,
-        title_node,
-        copy_btn,
-        open_btn,
-        alias_btn,
-        delete_btn,
-        bound_key,
-        visible: false,
-        last_chain: None,
-        last_explorer_key: None,
-        last_title: SmolStr::new_static(""),
-        last_delete_disabled: false,
-        a11y_open_dirty: true,
-        a11y_row_dirty: true,
-    }
-}
-
 fn apply_chain_hint_badge(
-    window: &mut ui::app::Window,
+    window: &mut Window,
     theme: &Theme,
     lang: &LanguageState,
     badge: &mut BadgeHandle,
@@ -1038,117 +1192,5 @@ fn apply_chain_hint_badge(
         None => {
             let _ = window.set_layout_style(badge.root(), LayoutStyle::default().display_none());
         }
-    }
-}
-
-fn row_visible_layout(theme: &Theme) -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .width_percent(1.0)
-        .height(px(DIALOG_ROW_HEIGHT_PX))
-        .padding(LogicalEdges::xy(theme.spacing.xs, px(0.0)))
-        .align_center()
-        .gap(theme.spacing.xs, px(0.0))
-        .flex_shrink(0.0)
-        .overflow_hidden()
-}
-
-fn hide_row_slot(window: &mut ui::app::Window, slot: &mut RetainedRowSlot) {
-    if slot.visible {
-        slot.visible = false;
-        *slot.bound_key.borrow_mut() = None;
-        let _ = window.set_layout_style(slot.root, LayoutStyle::default().display_none());
-        window.set_a11y_hidden(slot.root, true);
-    }
-}
-
-fn sync_row_slot(
-    window: &mut ui::app::Window,
-    theme: &Theme,
-    lang: &LanguageState,
-    slot: &mut RetainedRowSlot,
-    entry: &DialogRowEntry,
-    (delete_disabled, eth_explorer, sol_explorer): (bool, EthExplorer, SolExplorer),
-) {
-    let a11y_active = window.is_a11y_active();
-    if !slot.visible {
-        slot.visible = true;
-        let _ = window.set_layout_style(slot.root, row_visible_layout(theme));
-        window.set_a11y_hidden(slot.root, false);
-    }
-    let key_changed = slot.bound_key.borrow().as_ref() != Some(&entry.key);
-    if key_changed {
-        *slot.bound_key.borrow_mut() = Some(entry.key.clone());
-    }
-
-    let exp_key = token_explorer_label_key(eth_explorer, sol_explorer, entry.key.chain);
-    let exp_changed = slot.last_explorer_key != Some(exp_key);
-    if exp_changed || (a11y_active && slot.a11y_open_dirty) {
-        let exp_name = lang.text(exp_key);
-        if exp_changed {
-            slot.last_explorer_key = Some(exp_key);
-            window.set_tooltip(slot.open_btn.root(), Some(exp_name.clone()));
-        }
-        if a11y_active {
-            window.set_a11y(
-                slot.open_btn.root(),
-                accesskit::Role::Button,
-                exp_name,
-                None,
-            );
-            slot.a11y_open_dirty = false;
-        } else {
-            slot.a11y_open_dirty = true;
-        }
-    }
-
-    if slot.last_chain != Some(entry.key.chain) {
-        slot.last_chain = Some(entry.key.chain);
-        let (lbl, tone) = match entry.key.chain {
-            WalletChain::Ethereum => (
-                lang.text("widget.crypto_wallets.chain_eth"),
-                BadgeTone::Info,
-            ),
-            WalletChain::Solana => (
-                lang.text("widget.crypto_wallets.chain_sol"),
-                BadgeTone::Accent,
-            ),
-        };
-        slot.chain_badge.set_content(window, lbl, tone, theme);
-    }
-
-    let title = match &entry.alias {
-        Some(alias) if !alias.is_empty() => format_smolstr!(
-            "{alias} ({})",
-            format_short_address(entry.key.address.as_str())
-        ),
-        _ => entry.key.address.clone(),
-    };
-    let title_changed = slot.last_title != title;
-    if title_changed {
-        slot.last_title = title.clone();
-        let mut ts = theme.text_style(TextRole::Code, theme.palette.text_primary);
-        ts.wrap = TextWrap::NoWrap;
-        ts.overflow = TextOverflow::Ellipsis;
-        ts.max_lines = Some(1);
-        window.set_text_content_paint_only(slot.title_node, TextContent::styled(title.clone(), ts));
-        if a11y_active {
-            window.set_a11y(slot.root, accesskit::Role::ListItem, title, None);
-            slot.a11y_row_dirty = false;
-        } else {
-            slot.a11y_row_dirty = true;
-        }
-    } else if a11y_active && slot.a11y_row_dirty {
-        window.set_a11y(
-            slot.root,
-            accesskit::Role::ListItem,
-            slot.last_title.clone(),
-            None,
-        );
-        slot.a11y_row_dirty = false;
-    }
-    if slot.last_delete_disabled != delete_disabled {
-        slot.last_delete_disabled = delete_disabled;
-        let _ = slot.delete_btn.set_disabled(window, delete_disabled, theme);
     }
 }

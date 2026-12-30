@@ -4,18 +4,17 @@ use i18n::{locale::Locale, translate::Translate};
 use smol_str::SmolStr;
 use ui::{
     app::Window,
-    color::Color,
-    controls::input::{SearchInput, SearchInputHandle},
-    kit::{
-        context::UiContext,
+    context::UiContext,
+    controls::{
+        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors, ButtonTone},
         icon::{Icon, IconName},
-        interactive::{attach_button_motion, wire_click_handler},
+        input::{SearchInput, SearchInputHandle},
     },
-    math::{LogicalEdges, px},
-    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
+    math::px,
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, IconSize, TextRole, Theme, ThemeConfig},
-    tree::{FocusPolicy, NodeId},
+    tree::NodeId,
 };
 
 use crate::brand::mount_brand_symbol;
@@ -80,24 +79,21 @@ pub struct TitleBar {
     left_inset_spacer: NodeId,
     left_drag_spacer: NodeId,
     center_cluster: NodeId,
-    workspace_trigger: NodeId,
+    workspace_trigger: ButtonHandle,
     ws_icon: NodeId,
     ws_label: NodeId,
     ws_chevron: NodeId,
     command_input: SearchInputHandle,
-    kytrix_trigger: NodeId,
+    kytrix_trigger: ButtonHandle,
     kytrix_update_dot: NodeId,
     kytrix_chevron: NodeId,
     right_wing: NodeId,
     right_drag_spacer: NodeId,
     win_controls: NodeId,
     right_inset_spacer: NodeId,
-    minimize_button: NodeId,
-    minimize_icon: NodeId,
-    maximize_button: NodeId,
-    maximize_icon: NodeId,
-    close_button: NodeId,
-    close_icon: NodeId,
+    minimize_button: ButtonHandle,
+    maximize_button: ButtonHandle,
+    close_button: ButtonHandle,
     is_macos: bool,
     last_sig: Option<TitleBarSignature>,
     actions: Rc<RefCell<Vec<TitleBarAction>>>,
@@ -163,44 +159,39 @@ impl TitleBar {
             VisualStyle::default(),
         );
 
-        let workspace_trigger = ctx.mount_box(
-            center_cluster,
-            LayoutStyle::default()
-                .row()
-                .height(ControlSize::Sm.height())
-                .max_size(px(TITLEBAR_WORKSPACE_MAX_WIDTH), ControlSize::Sm.height())
-                .padding(LogicalEdges::xy(theme.spacing.sm, px(0.0)))
-                .align_center()
-                .gap(theme.spacing.xs, px(0.0))
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-            ghost_trigger_visual(theme, false),
-        );
-        ctx.set_cursor(workspace_trigger, Cursor::Pointer);
-        ctx.set_focusable(workspace_trigger, FocusPolicy::TabStop);
-        attach_button_motion(&mut ctx, workspace_trigger, Color::TRANSPARENT, None, false);
         let q_ws = Rc::clone(&actions);
-        wire_click_handler(&mut ctx, workspace_trigger, false, move || {
-            q_ws.borrow_mut().push(TitleBarAction::ToggleWorkspaces);
-        });
-
-        let ws_icon = Icon::new(workspace_icon_for_index(0))
-            .size(IconSize::Sm.px())
-            .color(p.text_secondary)
-            .mount(&mut ctx, workspace_trigger);
-        ctx.window.set_pointer_transparent(ws_icon, true);
-        let ws_label = ctx.mount_text_styled(
-            workspace_trigger,
-            SmolStr::new_static(""),
-            workspace_label_style(theme),
-            LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-        );
-        ctx.window.set_pointer_transparent(ws_label, true);
-        let ws_chevron = Icon::new(IconName::ChevronDown)
-            .size(IconSize::Xs.px())
-            .color(p.text_muted)
-            .mount(&mut ctx, workspace_trigger);
-        ctx.window.set_pointer_transparent(ws_chevron, true);
+        let (workspace_trigger, (ws_icon, ws_label, ws_chevron)) = Button::new("")
+            .size(ControlSize::Sm)
+            .tone(ButtonTone::Ghost)
+            .max_width_px(TITLEBAR_WORKSPACE_MAX_WIDTH)
+            .padding_x_px(theme.spacing.sm.0)
+            .mount_custom_with(
+                &mut ctx,
+                center_cluster,
+                |c, slot| {
+                    let ws_icon = Icon::new(workspace_icon_for_index(0))
+                        .size(IconSize::Sm.px())
+                        .color(p.text_secondary)
+                        .mount(c, slot.root());
+                    c.window.set_pointer_transparent(ws_icon, true);
+                    let ws_label = c.mount_text_styled(
+                        slot.root(),
+                        SmolStr::new_static(""),
+                        workspace_label_style(&c.theme),
+                        LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
+                    );
+                    c.window.set_pointer_transparent(ws_label, true);
+                    let ws_chevron = Icon::new(IconName::ChevronDown)
+                        .size(IconSize::Xs.px())
+                        .color(p.text_muted)
+                        .mount(c, slot.root());
+                    c.window.set_pointer_transparent(ws_chevron, true);
+                    (ws_icon, ws_label, ws_chevron)
+                },
+                move |_| {
+                    q_ws.borrow_mut().push(TitleBarAction::ToggleWorkspaces);
+                },
+            );
 
         let command_input = SearchInput::new("")
             .size(ControlSize::Sm)
@@ -214,51 +205,47 @@ impl TitleBar {
             );
         }
 
-        let kytrix_trigger = ctx.mount_box(
-            center_cluster,
-            LayoutStyle::default()
-                .row()
-                .height(ControlSize::Sm.height())
-                .padding(LogicalEdges::xy(theme.spacing.xs, px(0.0)))
-                .align_center()
-                .gap(theme.spacing.xs, px(0.0))
-                .flex_shrink(0.0),
-            ghost_trigger_visual(theme, false),
-        );
-        ctx.set_cursor(kytrix_trigger, Cursor::Pointer);
-        ctx.set_focusable(kytrix_trigger, FocusPolicy::TabStop);
-        attach_button_motion(&mut ctx, kytrix_trigger, Color::TRANSPARENT, None, false);
         let q_kx = Rc::clone(&actions);
-        wire_click_handler(&mut ctx, kytrix_trigger, false, move || {
-            q_kx.borrow_mut().push(TitleBarAction::ToggleKytrixMenu);
-        });
-
-        let kytrix_logo_box = ctx.mount_box(
-            kytrix_trigger,
-            LayoutStyle::default()
-                .relative()
-                .size(IconSize::Sm.px(), IconSize::Sm.px())
-                .align_center()
-                .justify_center()
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        ctx.window.set_pointer_transparent(kytrix_logo_box, true);
-        let kytrix_logo = mount_brand_symbol(&mut ctx, kytrix_logo_box, IconSize::Sm.px());
-        ctx.window.set_pointer_transparent(kytrix_logo, true);
-        let kytrix_update_dot = ctx.mount_box(
-            kytrix_logo_box,
-            update_dot_layout(false),
-            VisualStyle::default()
-                .with_background(p.success)
-                .with_radius(theme.radius.pill),
-        );
-        ctx.window.set_pointer_transparent(kytrix_update_dot, true);
-        let kytrix_chevron = Icon::new(IconName::ChevronDown)
-            .size(IconSize::Xs.px())
-            .color(p.text_muted)
-            .mount(&mut ctx, kytrix_trigger);
-        ctx.window.set_pointer_transparent(kytrix_chevron, true);
+        let (kytrix_trigger, (kytrix_update_dot, kytrix_chevron)) = Button::new("")
+            .size(ControlSize::Sm)
+            .tone(ButtonTone::Ghost)
+            .padding_x_px(theme.spacing.xs.0)
+            .mount_custom_with(
+                &mut ctx,
+                center_cluster,
+                |c, slot| {
+                    let kytrix_logo_box = c.mount_box(
+                        slot.root(),
+                        LayoutStyle::default()
+                            .relative()
+                            .size(IconSize::Sm.px(), IconSize::Sm.px())
+                            .align_center()
+                            .justify_center()
+                            .flex_shrink(0.0),
+                        VisualStyle::default(),
+                    );
+                    c.window.set_pointer_transparent(kytrix_logo_box, true);
+                    let kytrix_logo = mount_brand_symbol(c, kytrix_logo_box, IconSize::Sm.px());
+                    c.window.set_pointer_transparent(kytrix_logo, true);
+                    let kytrix_update_dot = c.mount_box(
+                        kytrix_logo_box,
+                        update_dot_layout(false),
+                        VisualStyle::default()
+                            .with_background(p.success)
+                            .with_radius(c.theme.radius.pill),
+                    );
+                    c.window.set_pointer_transparent(kytrix_update_dot, true);
+                    let kytrix_chevron = Icon::new(IconName::ChevronDown)
+                        .size(IconSize::Xs.px())
+                        .color(p.text_muted)
+                        .mount(c, slot.root());
+                    c.window.set_pointer_transparent(kytrix_chevron, true);
+                    (kytrix_update_dot, kytrix_chevron)
+                },
+                move |_| {
+                    q_kx.borrow_mut().push(TitleBarAction::ToggleKytrixMenu);
+                },
+            );
 
         let right_wing = ctx.mount_box(
             content_slot,
@@ -284,44 +271,41 @@ impl TitleBar {
             VisualStyle::default(),
         );
 
+        let neutral_win_tint = window_control_neutral_tint(theme);
+        let close_win_tint = window_control_close_tint(theme);
+
         let q_min = Rc::clone(&actions);
-        let (minimize_button, minimize_icon) = mount_window_control(
-            &mut ctx,
-            win_controls,
-            p.text_secondary,
-            p.text_primary,
-            p.text_primary.with_opacity(0.72),
-            IconName::Minimize,
-            move || {
+        let minimize_button = Button::icon(IconName::Minimize, "")
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::TintOnly)
+            .tint_colors(neutral_win_tint)
+            .width_px(TITLEBAR_WIN_BTN_W)
+            .height_px(TITLEBAR_HEIGHT)
+            .mount_with(&mut ctx, win_controls, move || {
                 q_min.borrow_mut().push(TitleBarAction::Minimize);
-            },
-        );
+            });
 
         let q_max = Rc::clone(&actions);
-        let (maximize_button, maximize_icon) = mount_window_control(
-            &mut ctx,
-            win_controls,
-            p.text_secondary,
-            p.text_primary,
-            p.text_primary.with_opacity(0.72),
-            IconName::Maximize,
-            move || {
+        let maximize_button = Button::icon(IconName::Maximize, "")
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::TintOnly)
+            .tint_colors(neutral_win_tint)
+            .width_px(TITLEBAR_WIN_BTN_W)
+            .height_px(TITLEBAR_HEIGHT)
+            .mount_with(&mut ctx, win_controls, move || {
                 q_max.borrow_mut().push(TitleBarAction::ToggleMaximize);
-            },
-        );
+            });
 
         let q_close = Rc::clone(&actions);
-        let (close_button, close_icon) = mount_window_control(
-            &mut ctx,
-            win_controls,
-            p.text_secondary,
-            p.danger,
-            p.danger.with_opacity(0.75),
-            IconName::Close,
-            move || {
+        let close_button = Button::icon(IconName::Close, "")
+            .size(ControlSize::Xs)
+            .style(ButtonStyle::TintOnly)
+            .tint_colors(close_win_tint)
+            .width_px(TITLEBAR_WIN_BTN_W)
+            .height_px(TITLEBAR_HEIGHT)
+            .mount_with(&mut ctx, win_controls, move || {
                 q_close.borrow_mut().push(TitleBarAction::CloseWindow);
-            },
-        );
+            });
 
         Self {
             root,
@@ -344,11 +328,8 @@ impl TitleBar {
             win_controls,
             right_inset_spacer,
             minimize_button,
-            minimize_icon,
             maximize_button,
-            maximize_icon,
             close_button,
-            close_icon,
             is_macos: false,
             last_sig: None,
             actions,
@@ -418,10 +399,11 @@ impl TitleBar {
                     || old.state.workspaces_open != state.workspaces_open
             });
         if ws_changed {
-            let ws_vis = ghost_trigger_visual(theme, state.workspaces_open);
-            let rest_bg = ws_vis.background;
-            ctx.set_visual_style(self.workspace_trigger, ws_vis);
-            attach_button_motion(&mut ctx, self.workspace_trigger, rest_bg, None, false);
+            self.workspace_trigger
+                .set_active(ctx.window, state.workspaces_open, theme);
+            if theme_changed {
+                self.workspace_trigger.sync_theme(ctx.window, theme);
+            }
 
             let ws_icon_color = if state.workspaces_open {
                 p.accent
@@ -456,7 +438,7 @@ impl TitleBar {
                 .color(p.text_muted)
                 .update_node(ctx.window, self.ws_chevron, p.text_muted);
             ctx.window
-                .set_a11y_expanded(self.workspace_trigger, Some(state.workspaces_open));
+                .set_a11y_expanded(self.workspace_trigger.root(), Some(state.workspaces_open));
         }
 
         if locale_changed || theme_changed {
@@ -467,14 +449,20 @@ impl TitleBar {
             );
         }
         if locale_changed {
+            ctx.window.set_a11y_label(
+                self.workspace_trigger.root(),
+                tr.text("shell.workspace.title"),
+            );
+            ctx.window.set_a11y_label(
+                self.kytrix_trigger.root(),
+                tr.text("shell.kytrix_menu.title"),
+            );
+            ctx.window.set_a11y_label(
+                self.minimize_button.root(),
+                tr.text("window.system.minimize"),
+            );
             ctx.window
-                .set_a11y_label(self.workspace_trigger, tr.text("shell.workspace.title"));
-            ctx.window
-                .set_a11y_label(self.kytrix_trigger, tr.text("shell.kytrix_menu.title"));
-            ctx.window
-                .set_a11y_label(self.minimize_button, tr.text("window.system.minimize"));
-            ctx.window
-                .set_a11y_label(self.close_button, tr.text("window.system.close"));
+                .set_a11y_label(self.close_button.root(), tr.text("window.system.close"));
         }
 
         let kx_changed = theme_changed
@@ -483,10 +471,11 @@ impl TitleBar {
                     || old.state.has_update_indicator != state.has_update_indicator
             });
         if kx_changed {
-            let kx_vis = ghost_trigger_visual(theme, state.kytrix_open);
-            let rest_bg = kx_vis.background;
-            ctx.set_visual_style(self.kytrix_trigger, kx_vis);
-            attach_button_motion(&mut ctx, self.kytrix_trigger, rest_bg, None, false);
+            self.kytrix_trigger
+                .set_active(ctx.window, state.kytrix_open, theme);
+            if theme_changed {
+                self.kytrix_trigger.sync_theme(ctx.window, theme);
+            }
 
             ctx.set_layout_style(
                 self.kytrix_update_dot,
@@ -511,7 +500,7 @@ impl TitleBar {
                 .color(p.text_muted)
                 .update_node(ctx.window, self.kytrix_chevron, p.text_muted);
             ctx.window
-                .set_a11y_expanded(self.kytrix_trigger, Some(state.kytrix_open));
+                .set_a11y_expanded(self.kytrix_trigger.root(), Some(state.kytrix_open));
         }
 
         let max_changed = theme_changed
@@ -525,43 +514,28 @@ impl TitleBar {
             } else {
                 IconName::Maximize
             };
-            Icon::new(max_icon)
-                .size(IconSize::Xs.px())
-                .color(p.text_secondary)
-                .update_node(ctx.window, self.maximize_icon, p.text_secondary);
+            self.maximize_button.set_icon(ctx.window, max_icon, theme);
             let max_label = tr.text(if state.is_maximized {
                 "window.system.restore"
             } else {
                 "window.system.maximize"
             });
-            ctx.window.set_a11y_label(self.maximize_button, max_label);
+            ctx.window
+                .set_a11y_label(self.maximize_button.root(), max_label);
         }
 
         if theme_changed {
-            apply_window_control_theme(
-                &mut ctx,
-                self.minimize_button,
-                self.minimize_icon,
-                p.text_secondary,
-                p.text_primary,
-                p.text_primary.with_opacity(0.72),
-            );
-            apply_window_control_theme(
-                &mut ctx,
-                self.maximize_button,
-                self.maximize_icon,
-                p.text_secondary,
-                p.text_primary,
-                p.text_primary.with_opacity(0.72),
-            );
-            apply_window_control_theme(
-                &mut ctx,
-                self.close_button,
-                self.close_icon,
-                p.text_secondary,
-                p.danger,
-                p.danger.with_opacity(0.75),
-            );
+            let neutral_tint = window_control_neutral_tint(theme);
+            let close_tint = window_control_close_tint(theme);
+            self.minimize_button
+                .set_tint_colors(ctx.window, Some(neutral_tint), theme);
+            self.minimize_button.sync_theme(ctx.window, theme);
+            self.maximize_button
+                .set_tint_colors(ctx.window, Some(neutral_tint), theme);
+            self.maximize_button.sync_theme(ctx.window, theme);
+            self.close_button
+                .set_tint_colors(ctx.window, Some(close_tint), theme);
+            self.close_button.sync_theme(ctx.window, theme);
         }
 
         ctx.window.mark_scene_dirty();
@@ -576,7 +550,7 @@ impl TitleBar {
     }
 
     pub const fn workspace_trigger_node(&self) -> Option<NodeId> {
-        Some(self.workspace_trigger)
+        Some(self.workspace_trigger.root())
     }
 
     pub const fn command_input_node(&self) -> NodeId {
@@ -588,7 +562,7 @@ impl TitleBar {
     }
 
     pub const fn kytrix_trigger_node(&self) -> NodeId {
-        self.kytrix_trigger
+        self.kytrix_trigger.root()
     }
 
     pub const fn kytrix_update_dot_node(&self) -> NodeId {
@@ -600,15 +574,15 @@ impl TitleBar {
     }
 
     pub fn minimize_button_node(&self) -> Option<NodeId> {
-        (!self.is_macos).then_some(self.minimize_button)
+        (!self.is_macos).then_some(self.minimize_button.root())
     }
 
     pub fn maximize_button_node(&self) -> Option<NodeId> {
-        (!self.is_macos).then_some(self.maximize_button)
+        (!self.is_macos).then_some(self.maximize_button.root())
     }
 
     pub fn close_button_node(&self) -> Option<NodeId> {
-        (!self.is_macos).then_some(self.close_button)
+        (!self.is_macos).then_some(self.close_button.root())
     }
 
     pub fn drag_nodes(&self) -> Vec<NodeId> {
@@ -674,15 +648,6 @@ fn update_dot_layout(visible: bool) -> LayoutStyle {
     if visible { base } else { base.display_none() }
 }
 
-fn ghost_trigger_visual(theme: &Theme, open: bool) -> VisualStyle {
-    let base = VisualStyle::default().with_radius(theme.radius.base);
-    if open {
-        base.with_background(theme.palette.accent_soft)
-    } else {
-        base
-    }
-}
-
 fn workspace_label_style(theme: &Theme) -> ui::text::shaper::TextStyle {
     theme
         .text_style(TextRole::ControlLabel, theme.palette.text_primary)
@@ -691,67 +656,20 @@ fn workspace_label_style(theme: &Theme) -> ui::text::shaper::TextStyle {
         .with_max_lines(Some(1))
 }
 
-fn mount_window_control(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    rest_color: Color,
-    hover_color: Color,
-    press_color: Color,
-    icon: IconName,
-    on_click: impl FnMut() + 'static,
-) -> (NodeId, NodeId) {
-    let btn = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width(px(TITLEBAR_WIN_BTN_W))
-            .height_percent(1.0)
-            .align_center()
-            .justify_center()
-            .flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-    ctx.set_cursor(btn, Cursor::Pointer);
-    ctx.set_focusable(btn, FocusPolicy::TabStop);
-    wire_click_handler(ctx, btn, false, on_click);
-    let icon_node = Icon::new(icon)
-        .size(IconSize::Xs.px())
-        .color(rest_color)
-        .mount(ctx, btn);
-    ctx.window.set_pointer_transparent(icon_node, true);
-    apply_window_control_theme(ctx, btn, icon_node, rest_color, hover_color, press_color);
-    (btn, icon_node)
+fn window_control_neutral_tint(theme: &Theme) -> ButtonTintColors {
+    let p = theme.palette;
+    ButtonTintColors {
+        rest: p.text_secondary,
+        hover: p.text_primary,
+        pressed: p.text_primary.with_opacity(0.72),
+    }
 }
 
-fn apply_window_control_theme(
-    ctx: &mut UiContext<'_>,
-    btn: NodeId,
-    icon_node: NodeId,
-    rest_color: Color,
-    hover_color: Color,
-    press_color: Color,
-) {
-    let m = ctx.theme.motion;
-    ctx.window.set_state_style(
-        btn,
-        NodeStateStyle::default()
-            .with_focus_ring(ctx.theme.focus_ring())
-            .with_durations(m.hover_duration_s, m.press_duration_s),
-    );
-    let icon_state = NodeStateStyle::default()
-        .with_state_source(btn)
-        .with_rest(StateStyleTarget {
-            fill: Some(rest_color),
-            ..Default::default()
-        })
-        .with_hover(StateStyleTarget {
-            fill: Some(hover_color),
-            ..Default::default()
-        })
-        .with_pressed(StateStyleTarget {
-            fill: Some(press_color),
-            ..Default::default()
-        })
-        .with_durations(m.hover_duration_s, m.press_duration_s);
-    ctx.window.set_state_style(icon_node, icon_state);
+fn window_control_close_tint(theme: &Theme) -> ButtonTintColors {
+    let p = theme.palette;
+    ButtonTintColors {
+        rest: p.text_secondary,
+        hover: p.danger,
+        pressed: p.danger.with_opacity(0.75),
+    }
 }

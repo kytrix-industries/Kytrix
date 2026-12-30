@@ -6,6 +6,7 @@ pub mod modal;
 pub mod overlay;
 pub mod scene;
 pub mod simd_kernels;
+pub mod status;
 pub mod store;
 pub mod time_axis;
 pub mod toolbar;

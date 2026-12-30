@@ -30,7 +30,7 @@ use smallvec::SmallVec;
 
 use crate::{
     capacity::{
-        AUX_TARGET_QUANTUM, BackendMode, ChartUploadState, DamageTracker, backdrop_pyramid_rects,
+        AUX_TARGET_QUANTUM, BackendMode, CanvasUploadState, DamageTracker, backdrop_pyramid_rects,
         clamp_atlas_used_height, clamp_u32_rect, expand_u32_rect_for_f32, quantize_aux_capacity,
         readback_err, rect_u32_covers, rect_u32_overlaps_f32_padded, rects_overlap_padded,
         scale_scissor_down2, should_trim_capacity, subrect_uv_params, surface_err, union_u32_rect,
@@ -48,14 +48,14 @@ use crate::{
             encode_texture_to_readback, encode_upload_to_texture, fallback_rgba8_format,
         },
         pipeline::{
-            P_BD_COMP, P_BRAND_LOADER, P_CHART, P_CHART_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
+            P_BD_COMP, P_BRAND_LOADER, P_CANVAS, P_CANVAS_GLOW, P_KAWASE_DOWN, P_LAYER, P_QUAD,
             P_TEX, PSO_COUNT, PsoBank,
         },
         presenter::{MetalPresenter, RawDrawableTakeFn},
     },
     packet::{
         AtlasKind, AtlasSource, BackdropBlurItem, BatchPlan, EffectQuad, FramePacket,
-        GpuBrandLoader, GpuChartGlow, GpuChartVertex, GpuClipEntry, GpuMotionSlot, GpuTelemetry,
+        GpuBrandLoader, GpuCanvasGlow, GpuCanvasVertex, GpuClipEntry, GpuMotionSlot, GpuTelemetry,
         RenderBatch, RenderDamage, RenderStats, ResourceId, RgbaImage, TexQuad, TexSource,
     },
 };
@@ -332,8 +332,9 @@ fn compute_backdrop_region_hash(
             }
             RenderBatch::PushLayer { .. }
             | RenderBatch::PopLayer
-            | RenderBatch::Chart(_)
-            | RenderBatch::ChartGlows { .. }
+            | RenderBatch::Canvas(_)
+            | RenderBatch::CanvasBatch { .. }
+            | RenderBatch::CanvasGlows { .. }
             | RenderBatch::BrandLoaders { .. } => return None,
         }
     }
@@ -508,7 +509,7 @@ fn tex_quad_world_aabb(q: &TexQuad, motions: &[GpuMotionSlot]) -> Option<[f32; 4
     Some(world_aabb_of_rect(q.rect, pad, &m, q.meta[1]))
 }
 
-fn glow_world_aabb(g: &GpuChartGlow, motions: &[GpuMotionSlot]) -> Option<[f32; 4]> {
+fn glow_world_aabb(g: &GpuCanvasGlow, motions: &[GpuMotionSlot]) -> Option<[f32; 4]> {
     let m = motions
         .get(g.motion_id as usize)
         .copied()
@@ -555,7 +556,7 @@ fn compute_layer_scissors(
     batches: &[RenderBatch],
     quads: &[EffectQuad],
     tex_quads: &[TexQuad],
-    chart_bounds: &[[f32; 4]],
+    canvas_order: &[u32],
     packet: &FramePacket<'_>,
     motions: &[GpuMotionSlot],
     vp: (u32, u32),
@@ -619,9 +620,10 @@ fn compute_layer_scissors(
                     }
                 }
             }
-            RenderBatch::Chart(idx) => {
-                if let Some((_, top)) = stack.last_mut() {
-                    let ch = &packet.charts[idx as usize];
+            RenderBatch::Canvas(idx) => {
+                if let Some((_, top)) = stack.last_mut()
+                    && let Some(ch) = packet.canvases.get(idx as usize)
+                {
                     let m = motions
                         .get(ch.motion_id as usize)
                         .copied()
@@ -629,7 +631,7 @@ fn compute_layer_scissors(
                     union_aabb_opt(
                         top,
                         Some(world_aabb_of_rect(
-                            chart_bounds[idx as usize],
+                            ch.effective_bounds(),
                             0.0,
                             &m,
                             ch.motion_id,
@@ -637,9 +639,37 @@ fn compute_layer_scissors(
                     );
                 }
             }
-            RenderBatch::ChartGlows { start, count } => {
+            RenderBatch::CanvasBatch {
+                order_start,
+                order_count,
+            } => {
                 if let Some((_, top)) = stack.last_mut() {
-                    for g in &packet.chart_glows[start as usize..start as usize + count as usize] {
+                    let s = order_start as usize;
+                    let e = s
+                        .saturating_add(order_count as usize)
+                        .min(canvas_order.len());
+                    for &idx in &canvas_order[s..e] {
+                        if let Some(ch) = packet.canvases.get(idx as usize) {
+                            let m = motions
+                                .get(ch.motion_id as usize)
+                                .copied()
+                                .unwrap_or(GpuMotionSlot::IDENTITY);
+                            union_aabb_opt(
+                                top,
+                                Some(world_aabb_of_rect(
+                                    ch.effective_bounds(),
+                                    0.0,
+                                    &m,
+                                    ch.motion_id,
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+            RenderBatch::CanvasGlows { start, count } => {
+                if let Some((_, top)) = stack.last_mut() {
+                    for g in &packet.canvas_glows[start as usize..start as usize + count as usize] {
                         union_aabb_opt(top, glow_world_aabb(g, motions));
                     }
                 }
@@ -749,11 +779,15 @@ enum PreparedDraw {
         cull: CulledInstances,
         frag_source: Option<TexSource>,
     },
-    Chart {
+    Canvas {
         idx: u32,
         fi: u32,
         ic: u32,
         bv: i32,
+    },
+    CanvasBatch {
+        fi: u32,
+        ic: u32,
     },
 }
 
@@ -818,8 +852,9 @@ fn pad_srgb_rgba8_1px(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
 #[derive(Clone, Copy)]
 enum NonTexBatch {
     Quads { start: u32, count: u32 },
-    Chart(u32),
-    ChartGlows { start: u32, count: u32 },
+    Canvas(u32),
+    CanvasBatch { order_start: u32, order_count: u32 },
+    CanvasGlows { start: u32, count: u32 },
     BrandLoaders { start: u32, count: u32 },
 }
 
@@ -847,9 +882,16 @@ fn as_draw_batch(batch: RenderBatch) -> Option<DrawBatch> {
             count,
             source,
         }),
-        RenderBatch::Chart(idx) => Some(DrawBatch::NonTex(NonTexBatch::Chart(idx))),
-        RenderBatch::ChartGlows { start, count } => {
-            Some(DrawBatch::NonTex(NonTexBatch::ChartGlows { start, count }))
+        RenderBatch::Canvas(idx) => Some(DrawBatch::NonTex(NonTexBatch::Canvas(idx))),
+        RenderBatch::CanvasBatch {
+            order_start,
+            order_count,
+        } => Some(DrawBatch::NonTex(NonTexBatch::CanvasBatch {
+            order_start,
+            order_count,
+        })),
+        RenderBatch::CanvasGlows { start, count } => {
+            Some(DrawBatch::NonTex(NonTexBatch::CanvasGlows { start, count }))
         }
         RenderBatch::BrandLoaders { start, count } => {
             Some(DrawBatch::NonTex(NonTexBatch::BrandLoaders {
@@ -916,11 +958,17 @@ pub struct MetalRenderer {
     plan_dl_gen: u64,
     uploaded_gen: u64,
     batch_rebuilds: u64,
-    chart_ranges: Vec<(u32, u32, i32)>,
-    chart_bounds: Vec<[f32; 4]>,
-    chart_tris: usize,
-    chart_scratch: (Vec<GpuChartVertex>, Vec<u32>),
-    chart_upload: ChartUploadState,
+    standalone_canvas_ranges: Vec<(u32, u32, i32)>,
+    micro_order_ranges: Vec<(u32, u32)>,
+    standalone_canvas_tris: usize,
+    micro_canvas_tris: usize,
+    standalone_canvas_scratch: (Vec<GpuCanvasVertex>, Vec<u32>),
+    micro_canvas_scratch: (Vec<GpuCanvasVertex>, Vec<u32>),
+    canvas_upload: CanvasUploadState,
+    canvas_geom_uploads: u64,
+    canvas_meta_uploads: u64,
+    canvas_glow_uploads: u64,
+    canvas_batches_coalesced: u64,
     scratch_pending_uploads: Vec<PendingTexUpload>,
     scratch_pending_copies: Vec<PendingBufferCopy>,
     scratch_lstack: Vec<(usize, f32, Option<[u32; 4]>)>,
@@ -928,7 +976,7 @@ pub struct MetalRenderer {
     scratch_layer_dirty: Vec<bool>,
     scratch_layer_scissors: Vec<Option<[u32; 4]>>,
     scratch_vis_bytes: Vec<u8>,
-    scratch_chart_metas: Vec<[u32; 4]>,
+    scratch_canvas_metas: Vec<[u32; 4]>,
     scratch_atlas_full_pages: Vec<bool>,
     fence: u64,
     aux_alloc_gen: u64,
@@ -975,11 +1023,17 @@ impl MetalRenderer {
             plan_dl_gen: 0,
             uploaded_gen: 0,
             batch_rebuilds: 0,
-            chart_ranges: Vec::new(),
-            chart_bounds: Vec::new(),
-            chart_tris: 0,
-            chart_scratch: (Vec::new(), Vec::new()),
-            chart_upload: ChartUploadState::default(),
+            standalone_canvas_ranges: Vec::new(),
+            micro_order_ranges: Vec::new(),
+            standalone_canvas_tris: 0,
+            micro_canvas_tris: 0,
+            standalone_canvas_scratch: (Vec::new(), Vec::new()),
+            micro_canvas_scratch: (Vec::new(), Vec::new()),
+            canvas_upload: CanvasUploadState::default(),
+            canvas_geom_uploads: 0,
+            canvas_meta_uploads: 0,
+            canvas_glow_uploads: 0,
+            canvas_batches_coalesced: 0,
             scratch_pending_uploads: Vec::new(),
             scratch_pending_copies: Vec::new(),
             scratch_lstack: Vec::new(),
@@ -987,7 +1041,7 @@ impl MetalRenderer {
             scratch_layer_dirty: Vec::new(),
             scratch_layer_scissors: Vec::new(),
             scratch_vis_bytes: Vec::new(),
-            scratch_chart_metas: Vec::new(),
+            scratch_canvas_metas: Vec::new(),
             scratch_atlas_full_pages: Vec::new(),
             fence: 0,
             aux_alloc_gen: 0,
@@ -1239,6 +1293,10 @@ impl MetalRenderer {
             current_max_latency: self.current_max_latency(),
             last_gpu_time_us: self.last_gpu_time_us(),
             upload_arena_reallocs: self.upload_arena_realloc_count(),
+            canvas_geom_uploads: self.canvas_geom_uploads,
+            canvas_meta_uploads: self.canvas_meta_uploads,
+            canvas_glow_uploads: self.canvas_glow_uploads,
+            canvas_batches_coalesced: self.canvas_batches_coalesced,
         }
     }
 
@@ -1677,67 +1735,51 @@ impl MetalRenderer {
         res
     }
 
-    fn upload_charts(
+    fn upload_canvases(
         &mut self,
         slot: usize,
         packet: &FramePacket<'_>,
         pending_copies: &mut Vec<PendingBufferCopy>,
     ) -> Result<(), RenderError> {
-        let delta = self.chart_upload.check(packet.charts, packet.chart_glows);
+        let delta = self.canvas_upload.check(
+            packet.canvases,
+            &self.plan.canvas_order,
+            packet.canvas_glows,
+        );
         if !delta.any() {
             return Ok(());
         }
-        self.chart_upload.invalidate();
+        self.canvas_upload.invalidate();
         let frame_slot = &mut self.ring.slots[slot];
-        if delta.geom_dirty {
-            self.chart_ranges.clear();
-            self.chart_bounds.clear();
-            self.chart_tris = 0;
-            self.chart_scratch.0.clear();
-            self.chart_scratch.1.clear();
-            for ch in packet.charts {
+        if delta.standalone_geom_dirty {
+            self.standalone_canvas_ranges.clear();
+            self.standalone_canvas_tris = 0;
+            self.standalone_canvas_scratch.0.clear();
+            self.standalone_canvas_scratch.1.clear();
+            for ch in packet.canvases {
+                if ch.tess.is_micro_batchable() {
+                    self.standalone_canvas_ranges.push((0, 0, 0));
+                    continue;
+                }
                 let (bv, fi, ic) = (
-                    self.chart_scratch.0.len() as i32,
-                    self.chart_scratch.1.len() as u32,
+                    self.standalone_canvas_scratch.0.len() as i32,
+                    self.standalone_canvas_scratch.1.len() as u32,
                     ch.tess.indices.len() as u32,
                 );
-                let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-                    f32::INFINITY,
-                    f32::INFINITY,
-                    f32::NEG_INFINITY,
-                    f32::NEG_INFINITY,
-                );
-                for v in &ch.tess.vertices {
-                    min_x = min_x.min(v.pos[0]);
-                    min_y = min_y.min(v.pos[1]);
-                    max_x = max_x.max(v.pos[0]);
-                    max_y = max_y.max(v.pos[1]);
-                }
-                let bounds = if min_x.is_finite()
-                    && min_y.is_finite()
-                    && max_x.is_finite()
-                    && max_y.is_finite()
-                {
-                    [
-                        min_x,
-                        min_y,
-                        (max_x - min_x).max(0.0),
-                        (max_y - min_y).max(0.0),
-                    ]
-                } else {
-                    [0.0; 4]
-                };
-                self.chart_tris += ch.tess.indices.len() / 3;
-                self.chart_scratch.0.extend_from_slice(&ch.tess.vertices);
-                self.chart_scratch.1.extend_from_slice(&ch.tess.indices);
-                self.chart_ranges.push((fi, ic, bv));
-                self.chart_bounds.push(bounds);
+                self.standalone_canvas_tris += ch.tess.indices.len() / 3;
+                self.standalone_canvas_scratch
+                    .0
+                    .extend_from_slice(&ch.tess.vertices);
+                self.standalone_canvas_scratch
+                    .1
+                    .extend_from_slice(&ch.tess.indices);
+                self.standalone_canvas_ranges.push((fi, ic, bv));
             }
-            let vb_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.0);
-            let ib_bytes: &[u8] = bytemuck::cast_slice(&self.chart_scratch.1);
+            let vb_bytes: &[u8] = bytemuck::cast_slice(&self.standalone_canvas_scratch.0);
+            let ib_bytes: &[u8] = bytemuck::cast_slice(&self.standalone_canvas_scratch.1);
             for (buf, bytes) in [
-                (&mut self.scene_bufs.chart_vb, vb_bytes),
-                (&mut self.scene_bufs.chart_ib, ib_bytes),
+                (&mut self.scene_bufs.standalone_canvas_vb, vb_bytes),
+                (&mut self.scene_bufs.standalone_canvas_ib, ib_bytes),
             ] {
                 buf.upload_bytes(
                     &self.ctx.device,
@@ -1749,20 +1791,83 @@ impl MetalRenderer {
                     bytes,
                 )?;
             }
+            self.canvas_geom_uploads += 1;
+        }
+        if delta.micro_geom_dirty {
+            self.micro_order_ranges.clear();
+            self.micro_canvas_tris = 0;
+            self.micro_canvas_scratch.0.clear();
+            self.micro_canvas_scratch.1.clear();
+            let mut total_verts = 0usize;
+            let mut total_inds = 0usize;
+            for &canvas_idx in &self.plan.canvas_order {
+                if let Some(ch) = packet.canvases.get(canvas_idx as usize) {
+                    total_verts += ch.tess.vertices.len();
+                    total_inds += ch.tess.indices.len();
+                }
+            }
+            self.micro_canvas_scratch.0.reserve(total_verts);
+            self.micro_canvas_scratch.1.reserve(total_inds);
+            self.micro_order_ranges
+                .reserve(self.plan.canvas_order.len());
+            for &canvas_idx in &self.plan.canvas_order {
+                let Some(ch) = packet.canvases.get(canvas_idx as usize) else {
+                    self.micro_order_ranges.push((0, 0));
+                    continue;
+                };
+                let v_base_usize = self.micro_canvas_scratch.0.len();
+                let v_base = v_base_usize as u32;
+                let fi = self.micro_canvas_scratch.1.len() as u32;
+                let ic = ch.tess.indices.len() as u32;
+                self.micro_canvas_tris += ch.tess.indices.len() / 3;
+                self.micro_canvas_scratch
+                    .0
+                    .extend_from_slice(&ch.tess.vertices);
+                for v in &mut self.micro_canvas_scratch.0[v_base_usize..] {
+                    v.meta_idx = canvas_idx;
+                }
+                if v_base == 0 {
+                    self.micro_canvas_scratch
+                        .1
+                        .extend_from_slice(&ch.tess.indices);
+                } else {
+                    self.micro_canvas_scratch
+                        .1
+                        .extend(ch.tess.indices.iter().map(|&i| i.wrapping_add(v_base)));
+                }
+                self.micro_order_ranges.push((fi, ic));
+            }
+            let vb_bytes: &[u8] = bytemuck::cast_slice(&self.micro_canvas_scratch.0);
+            let ib_bytes: &[u8] = bytemuck::cast_slice(&self.micro_canvas_scratch.1);
+            for (buf, bytes) in [
+                (&mut self.scene_bufs.micro_canvas_vb, vb_bytes),
+                (&mut self.scene_bufs.micro_canvas_ib, ib_bytes),
+            ] {
+                buf.upload_bytes(
+                    &self.ctx.device,
+                    &self.tracker,
+                    slot,
+                    &mut frame_slot.upload,
+                    &mut frame_slot.retired_buffers,
+                    pending_copies,
+                    bytes,
+                )?;
+            }
+            self.canvas_geom_uploads += 1;
         }
         if delta.meta_dirty {
-            self.scratch_chart_metas.clear();
-            for ch in packet.charts {
-                self.scratch_chart_metas
+            self.scratch_canvas_metas.clear();
+            for ch in packet.canvases {
+                self.scratch_canvas_metas
                     .push([ch.clip_id, ch.motion_id, 0u32, 0u32]);
             }
             let meta_fb = [[0u32; 4]];
-            let meta_bytes: &[u8] = bytemuck::cast_slice(if self.scratch_chart_metas.is_empty() {
+            let meta_bytes: &[u8] = bytemuck::cast_slice(if self.scratch_canvas_metas.is_empty() {
                 &meta_fb[..]
             } else {
-                &self.scratch_chart_metas[..]
+                &self.scratch_canvas_metas[..]
             });
-            self.scene_bufs.chart_metas.upload_bytes(
+            self.scene_bufs.canvas_metas.upload_bytes(
                 &self.ctx.device,
                 &self.tracker,
                 slot,
@@ -1771,15 +1876,16 @@ impl MetalRenderer {
                 pending_copies,
                 meta_bytes,
             )?;
+            self.canvas_meta_uploads += 1;
         }
         if delta.glows_dirty {
-            let glow_fb = [GpuChartGlow::default()];
-            let glow_bytes: &[u8] = bytemuck::cast_slice(if packet.chart_glows.is_empty() {
+            let glow_fb = [GpuCanvasGlow::default()];
+            let glow_bytes: &[u8] = bytemuck::cast_slice(if packet.canvas_glows.is_empty() {
                 &glow_fb[..]
             } else {
-                packet.chart_glows
+                packet.canvas_glows
             });
-            self.scene_bufs.chart_glows.upload_bytes(
+            self.scene_bufs.canvas_glows.upload_bytes(
                 &self.ctx.device,
                 &self.tracker,
                 slot,
@@ -1788,8 +1894,13 @@ impl MetalRenderer {
                 pending_copies,
                 glow_bytes,
             )?;
+            self.canvas_glow_uploads += 1;
         }
-        self.chart_upload.record(packet.charts, packet.chart_glows);
+        self.canvas_upload.record(
+            packet.canvases,
+            &self.plan.canvas_order,
+            packet.canvas_glows,
+        );
         Ok(())
     }
 
@@ -2129,11 +2240,11 @@ impl MetalRenderer {
         if has_bd {
             mask |= 1u16 << P_BD_COMP;
         }
-        if !packet.charts.is_empty() {
-            mask |= 1u16 << P_CHART;
+        if !packet.canvases.is_empty() {
+            mask |= 1u16 << P_CANVAS;
         }
-        if !packet.chart_glows.is_empty() {
-            mask |= 1u16 << P_CHART_GLOW;
+        if !packet.canvas_glows.is_empty() {
+            mask |= 1u16 << P_CANVAS_GLOW;
         }
         if !packet.brand_loaders.is_empty() {
             mask |= 1u16 << P_BRAND_LOADER;
@@ -2377,7 +2488,7 @@ impl MetalRenderer {
                         )?;
                     }
                 }
-                self.upload_charts(slot, packet, &mut pending_buf_copies)?;
+                self.upload_canvases(slot, packet, &mut pending_buf_copies)?;
                 self.plan_dl_gen = packet.generation;
                 self.uploaded_gen = packet.generation;
             } else {
@@ -2514,7 +2625,7 @@ impl MetalRenderer {
                     &self.plan.batches,
                     &self.plan.quads,
                     &self.plan.tex_quads,
-                    &self.chart_bounds,
+                    &self.plan.canvas_order,
                     packet,
                     motion_slots,
                     root_vp,
@@ -3439,11 +3550,12 @@ impl MetalRenderer {
                                                     frag_source: None,
                                                 })
                                             }
-                                            NonTexBatch::Chart(idx) => {
-                                                let (fi, ic, bv) = self.chart_ranges[idx as usize];
+                                            NonTexBatch::Canvas(idx) => {
+                                                let (fi, ic, bv) =
+                                                    self.standalone_canvas_ranges[idx as usize];
                                                 let vis = ic > 0
                                                     && sr_f.is_none_or(|sr| {
-                                                        let ch = &packet.charts[idx as usize];
+                                                        let ch = &packet.canvases[idx as usize];
                                                         let m = motion_slots
                                                             .get(ch.motion_id as usize)
                                                             .copied()
@@ -3451,7 +3563,7 @@ impl MetalRenderer {
                                                         m.opacity() > 0.0001
                                                             && aabb_overlaps_sr(
                                                                 world_aabb_of_rect(
-                                                                    self.chart_bounds[idx as usize],
+                                                                    ch.effective_bounds(),
                                                                     0.0,
                                                                     &m,
                                                                     ch.motion_id,
@@ -3459,16 +3571,74 @@ impl MetalRenderer {
                                                                 sr,
                                                             )
                                                     });
-                                                vis.then_some(PreparedDraw::Chart {
+                                                vis.then_some(PreparedDraw::Canvas {
                                                     idx,
                                                     fi,
                                                     ic,
                                                     bv,
                                                 })
                                             }
-                                            NonTexBatch::ChartGlows { start, count } => {
+                                            NonTexBatch::CanvasBatch {
+                                                order_start,
+                                                order_count,
+                                            } => {
+                                                let start = order_start as usize;
+                                                let end =
+                                                    start.saturating_add(order_count as usize);
+                                                if order_count == 0 {
+                                                    None
+                                                } else if let (
+                                                    Some(&(fi, _)),
+                                                    Some(&(last_fi, last_ic)),
+                                                ) = (
+                                                    self.micro_order_ranges.get(start),
+                                                    self.micro_order_ranges.get(end - 1),
+                                                ) {
+                                                    let ic = last_fi
+                                                        .saturating_add(last_ic)
+                                                        .saturating_sub(fi);
+                                                    let vis = ic > 0
+                                                        && sr_f.is_none_or(|sr| {
+                                                            self.plan.canvas_order[start..end]
+                                                                .iter()
+                                                                .any(|&cidx| {
+                                                                    packet
+                                                                        .canvases
+                                                                        .get(cidx as usize)
+                                                                        .is_some_and(|ch| {
+                                                                            let m = motion_slots
+                                                                                .get(
+                                                                                    ch.motion_id
+                                                                                        as usize,
+                                                                                )
+                                                                                .copied()
+                                                                                .unwrap_or(
+                                                                                    GpuMotionSlot::IDENTITY,
+                                                                                );
+                                                                            m.opacity() > 0.0001
+                                                                                && aabb_overlaps_sr(
+                                                                                    world_aabb_of_rect(
+                                                                                        ch.effective_bounds(),
+                                                                                        0.0,
+                                                                                        &m,
+                                                                                        ch.motion_id,
+                                                                                    ),
+                                                                                    sr,
+                                                                                )
+                                                                        })
+                                                                })
+                                                        });
+                                                    vis.then_some(PreparedDraw::CanvasBatch {
+                                                        fi,
+                                                        ic,
+                                                    })
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            NonTexBatch::CanvasGlows { start, count } => {
                                                 cull_visible_instances(
-                                                    packet.chart_glows,
+                                                    packet.canvas_glows,
                                                     start,
                                                     count,
                                                     sr_f,
@@ -3476,7 +3646,7 @@ impl MetalRenderer {
                                                     |g| glow_world_aabb(g, motion_slots),
                                                 )
                                                 .map(|cull| PreparedDraw::Instanced {
-                                                    pso_idx: P_CHART_GLOW,
+                                                    pso_idx: P_CANVAS_GLOW,
                                                     cull,
                                                     frag_source: None,
                                                 })
@@ -3552,9 +3722,9 @@ impl MetalRenderer {
                                                         P_QUAD => {
                                                             self.scene_bufs.quads.active_buffer()
                                                         }
-                                                        P_CHART_GLOW => self
+                                                        P_CANVAS_GLOW => self
                                                             .scene_bufs
-                                                            .chart_glows
+                                                            .canvas_glows
                                                             .active_buffer(),
                                                         _ => self
                                                             .scene_bufs
@@ -3583,12 +3753,18 @@ impl MetalRenderer {
                                                 buf3_off,
                                             );
                                         }
-                                        PreparedDraw::Chart { idx, fi, ic, bv } => {
-                                            let pso = frame_psos[P_CHART].expect("chart pso");
+                                        PreparedDraw::Canvas { idx, fi, ic, bv } => {
+                                            let pso = frame_psos[P_CANVAS].expect("canvas pso");
                                             let cm_buf =
-                                                self.scene_bufs.chart_metas.active_buffer();
-                                            let vb_buf = self.scene_bufs.chart_vb.active_buffer();
-                                            let ib_buf = self.scene_bufs.chart_ib.active_buffer();
+                                                self.scene_bufs.canvas_metas.active_buffer();
+                                            let vb_buf = self
+                                                .scene_bufs
+                                                .standalone_canvas_vb
+                                                .active_buffer();
+                                            let ib_buf = self
+                                                .scene_bufs
+                                                .standalone_canvas_ib
+                                                .active_buffer();
                                             let u_data = MetalUniforms {
                                                 viewport: [dst_vp.0 as f32, dst_vp.1 as f32],
                                                 inv_viewport: [
@@ -3600,8 +3776,7 @@ impl MetalRenderer {
                                                 pad0: 0,
                                                 pad1: 0,
                                             };
-                                            let chart_switched = *active_pso != Some(P_CHART);
-                                            bind_pso(enc, active_pso, P_CHART, pso);
+                                            bind_pso(enc, active_pso, P_CANVAS, pso);
                                             *active_buf3 = None;
                                             unsafe {
                                                 enc.setVertexBytes_length_atIndex(
@@ -3614,18 +3789,16 @@ impl MetalRenderer {
                                                     size_of::<MetalUniforms>(),
                                                     0,
                                                 );
-                                                if chart_switched {
-                                                    enc.setVertexBuffer_offset_atIndex(
-                                                        Some(cm_buf),
-                                                        0,
-                                                        3,
-                                                    );
-                                                    enc.setVertexBuffer_offset_atIndex(
-                                                        Some(vb_buf),
-                                                        0,
-                                                        4,
-                                                    );
-                                                }
+                                                enc.setVertexBuffer_offset_atIndex(
+                                                    Some(cm_buf),
+                                                    0,
+                                                    3,
+                                                );
+                                                enc.setVertexBuffer_offset_atIndex(
+                                                    Some(vb_buf),
+                                                    0,
+                                                    4,
+                                                );
                                                 enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
                                                     MTLPrimitiveType::Triangle,
                                                     ic as usize,
@@ -3634,6 +3807,60 @@ impl MetalRenderer {
                                                     (fi as usize) * size_of::<u32>(),
                                                     1,
                                                     bv as isize,
+                                                    0,
+                                                );
+                                            }
+                                        }
+                                        PreparedDraw::CanvasBatch { fi, ic } => {
+                                            let pso = frame_psos[P_CANVAS].expect("canvas pso");
+                                            let cm_buf =
+                                                self.scene_bufs.canvas_metas.active_buffer();
+                                            let vb_buf =
+                                                self.scene_bufs.micro_canvas_vb.active_buffer();
+                                            let ib_buf =
+                                                self.scene_bufs.micro_canvas_ib.active_buffer();
+                                            let u_data = MetalUniforms {
+                                                viewport: [dst_vp.0 as f32, dst_vp.1 as f32],
+                                                inv_viewport: [
+                                                    1.0 / dst_vp.0 as f32,
+                                                    1.0 / dst_vp.1 as f32,
+                                                ],
+                                                base_instance: 0,
+                                                extra_idx: 0,
+                                                pad0: 0,
+                                                pad1: 0,
+                                            };
+                                            bind_pso(enc, active_pso, P_CANVAS, pso);
+                                            *active_buf3 = None;
+                                            unsafe {
+                                                enc.setVertexBytes_length_atIndex(
+                                                    NonNull::from(&u_data).cast(),
+                                                    size_of::<MetalUniforms>(),
+                                                    0,
+                                                );
+                                                enc.setFragmentBytes_length_atIndex(
+                                                    NonNull::from(&u_data).cast(),
+                                                    size_of::<MetalUniforms>(),
+                                                    0,
+                                                );
+                                                enc.setVertexBuffer_offset_atIndex(
+                                                    Some(cm_buf),
+                                                    0,
+                                                    3,
+                                                );
+                                                enc.setVertexBuffer_offset_atIndex(
+                                                    Some(vb_buf),
+                                                    0,
+                                                    4,
+                                                );
+                                                enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                                                    MTLPrimitiveType::Triangle,
+                                                    ic as usize,
+                                                    MTLIndexType::UInt32,
+                                                    ib_buf,
+                                                    (fi as usize) * size_of::<u32>(),
+                                                    1,
+                                                    0,
                                                     0,
                                                 );
                                             }
@@ -3690,9 +3917,10 @@ impl MetalRenderer {
             self.damage_tracker.mark_rendered(0);
             self.damage_tracker.mark_presented();
             self.fence += 1;
+            self.canvas_batches_coalesced += self.plan.canvas_batches_coalesced;
             let total_us = t0.elapsed().as_micros() as u64;
             let mut stats = self.plan.stats(
-                self.chart_tris,
+                self.standalone_canvas_tris + self.micro_canvas_tris,
                 upload_bytes,
                 total_us,
                 self.ctx.backend_label,

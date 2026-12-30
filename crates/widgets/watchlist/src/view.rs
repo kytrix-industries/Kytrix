@@ -1,34 +1,39 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
+    animation::{PropertyKind, SpringConfig, TransitionCurve},
     app::{LocalLayer, Window},
-    chart::{ChartContent, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
         feedback::{AlertBanner, AlertTone},
+        icon::{Icon, IconName},
         input::TextInput,
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
         pane::{PaneFooter, PaneToolbar},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
+        sparkline::{SparklineData, SparklineStyle},
+        table::{
+            action_cells::{RangeBarCell, RangeBarCellHandle, SparklineCell, SparklineCellHandle},
+            grid::{Table, TableConfig, TableHandle},
+            text_cells::{NumericCell, NumericCellHandle, TextCell, TextCellHandle},
+        },
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
+        virtual_list::{HoverOverlay, RowBindMeta, RowClickKind, RowSlot, RowSlotHost},
     },
-    event::PointerButton,
+    event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::wire_click_handler,
-    },
     math::{
         CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px, scale_logical_length,
         snap_hairline_px,
@@ -44,13 +49,13 @@ use widget::services::LanguageState;
 use crate::{
     config::{MAX_WATCHLIST_ENTRIES, SortDirection, WatchlistSort, WatchlistSortColumn},
     engine::{
-        ActiveMarketWindow, BreadthStats, CachedSparkGeom, FilterPolarity, SparklineRing,
-        UniverseEntry, UniverseId, WatchlistEngine,
+        ActiveMarketWindow, BreadthStats, FilterPolarity, SPARKLINE_CAPACITY, UniverseId,
+        WatchlistEngine,
     },
     flash::{FlashCandidate, FlashReconcileFlags, SlotFlashAction, WatchlistFlashTracker},
     format::{
         FORMAT_COL_CHANGE, FORMAT_COL_NOTIONAL, FORMAT_COL_PRICE_PCT, FORMAT_COL_VOLUME,
-        FormattedSpanText, PriceDirection,
+        PriceDirection,
     },
     stream::StreamHealth,
 };
@@ -82,7 +87,7 @@ const SPARKLINE_H_PX: f32 = 18.0;
 const PCT_COL_W_PX: f32 = 72.0;
 const RANGE_COL_W_PX: f32 = 64.0;
 const RANGE_TRACK_W_PX: f32 = 56.0;
-const RANGE_DOT_PX: f32 = 5.0;
+const RANGE_BAR_H_PX: f32 = 12.0;
 const DRAG_HANDLE_W_PX: f32 = 14.0;
 const HOVER_ROW_OPACITY: f32 = 0.045;
 const HOVER_EDGE_OPACITY: f32 = 0.42;
@@ -95,6 +100,10 @@ const HOVER_CARD_KV_ROW_COUNT: usize = 12;
 const HOVER_CARD_LABEL_COL_W_PX: f32 = 80.0;
 const HOVER_CARD_RANGE_TRACK_H_PX: f32 = 4.0;
 const HOVER_CARD_RANGE_DOT_PX: f32 = 6.0;
+
+thread_local! {
+    static MOUNT_WIDTH_TIER: Cell<WidthTier> = const { Cell::new(WidthTier::UltraWide) };
+}
 
 fn pixel_spring(stiffness: f64) -> TransitionCurve {
     let mut cfg = SpringConfig::critical(stiffness, 1.0);
@@ -212,13 +221,12 @@ pub enum ViewAction {
     SetPolarity(FilterPolarity),
     ToggleSort(WatchlistSortColumn),
     HeaderHover(WatchColumn, bool),
-    TablePointerMove(LogicalPoint),
-    TablePointerLeave,
-    ClickAt(LogicalPoint),
-    OpenRowContextMenu(LogicalPoint),
+    HoverRow(Option<(usize, UniverseId)>),
+    ClickRow(usize, UniverseId),
+    OpenRowContextMenu(usize, UniverseId, LogicalPoint),
     BeginDrag,
+    DragMove(LogicalPoint),
     FinishDrag(LogicalPoint),
-    Scroll(f32),
     SetScrollPx(f32),
     ContextPin(UniverseId),
     ContextMoveTo(UniverseId, usize),
@@ -233,9 +241,7 @@ pub enum ViewAction {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RowSyncOptions {
-    pub scroll_offset: usize,
-    pub scroll_offset_px: f32,
-    pub cap: usize,
+    pub scroll_y_override: Option<f32>,
     pub allow_flash: bool,
     pub force_styles: bool,
 }
@@ -258,44 +264,745 @@ struct HeaderColDom {
     last_hovered: bool,
 }
 
-struct RowSlotDom {
-    flash_bar: NodeId,
+struct WatchRowBindCtx<'a> {
+    theme: &'a Theme,
+    engine: &'a mut WatchlistEngine,
+    tier: WidthTier,
+    range_start: usize,
+    flash_actions: &'a [SlotFlashAction],
+    force_styles: bool,
+}
+
+struct WatchRowSlot {
+    flash: RowFlashHandle,
     row_node: NodeId,
     cells: [NodeId; 9],
     pin_icon: NodeId,
     venue_icon: NodeId,
-    symbol_node: NodeId,
+    symbol: TextCellHandle,
     health_dot: NodeId,
-    price_node: NodeId,
-    change_node: NodeId,
-    pct_text: NodeId,
-    range_na: NodeId,
-    volume_node: NodeId,
-    notional_node: NodeId,
-    unloaded_notice: NodeId,
-    active: bool,
+    sparkline: SparklineCellHandle,
+    price: NumericCellHandle,
+    change: NumericCellHandle,
+    pct: NumericCellHandle,
+    range_bar: RangeBarCellHandle,
+    range_na: RetainedTextHandle,
+    volume: NumericCellHandle,
+    notional: NumericCellHandle,
+    unloaded_notice: RetainedTextHandle,
     bound_id: Option<UniverseId>,
+    last_row_index: Option<usize>,
     last_data_version: u64,
-    last_tier: Option<WidthTier>,
+    last_tier: WidthTier,
+    last_spark_version: u64,
+    last_spark_dir: Option<PriceDirection>,
+    spark_has_content: bool,
+    range_visible: bool,
     numeric_cleared: bool,
     last_pinned: bool,
     last_loaded: bool,
     last_icon: Option<IconName>,
     last_symbol: SmolStr,
     last_health_kind: u8,
-    last_price: SmolStr,
-    last_price_dim: Option<usize>,
     last_price_dir: Option<PriceDirection>,
-    last_change: SmolStr,
-    last_change_dim: Option<usize>,
-    last_pct: SmolStr,
     last_range_na: bool,
-    last_volume: SmolStr,
-    last_notional: SmolStr,
     last_unloaded_text: SmolStr,
-    last_flash_up: Option<bool>,
     flash_active: bool,
-    last_local_y: f32,
+}
+
+impl RowSlot for WatchRowSlot {
+    type Item<'a> = UniverseId;
+    type Context<'a> = WatchRowBindCtx<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let theme = ctx.theme.clone();
+        let p = theme.palette;
+        let init_tier = MOUNT_WIDTH_TIER.with(Cell::get);
+
+        let flash = RowFlashHandle::mount_overlay(ctx, host.backdrop_slot.flash_host, p.market_up);
+        ctx.set_a11y(host.row_node, accesskit::Role::Row, "", None);
+
+        let row_content = ctx.mount_box(
+            host.row_node,
+            row_bar_layout(logical_row_height(&theme))
+                .height_percent(1.0)
+                .relative(),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(row_content, true);
+
+        let c0 = mount_row_cell(ctx, row_content, WatchColumn::Pin, init_tier);
+        let c1 = mount_row_cell(ctx, row_content, WatchColumn::Instrument, init_tier);
+        let c2 = mount_row_cell(ctx, row_content, WatchColumn::Sparkline, init_tier);
+        let c3 = mount_row_cell(ctx, row_content, WatchColumn::Price, init_tier);
+        let c4 = mount_row_cell(ctx, row_content, WatchColumn::Change, init_tier);
+        let c5 = mount_row_cell(ctx, row_content, WatchColumn::ChangePercent, init_tier);
+        let c6 = ctx.mount_box(
+            row_content,
+            row_col_layout(WatchColumn::RangeBar, init_tier).relative(),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(c6, true);
+        let c7 = mount_row_cell(ctx, row_content, WatchColumn::Volume, init_tier);
+        let c8 = mount_row_cell(ctx, row_content, WatchColumn::Notional, init_tier);
+
+        let pin_icon = Icon::new(IconName::PinFill)
+            .size(px(PIN_ICON_SIZE_PX))
+            .color(p.accent)
+            .mount(ctx, c0);
+        ctx.window.set_pointer_transparent(pin_icon, true);
+        ctx.set_a11y_hidden(pin_icon, true);
+        let _ = ctx
+            .window
+            .set_visual_style(pin_icon, VisualStyle::default().with_opacity(0.0));
+
+        let venue_icon = Icon::new(IconName::BrandBinance)
+            .size(px(12.0))
+            .color(p.text_secondary)
+            .mount(ctx, c1);
+        ctx.window.set_pointer_transparent(venue_icon, true);
+        ctx.set_a11y_hidden(venue_icon, true);
+
+        let symbol = TextCell::new(TextRole::ControlLabel, p.text_primary)
+            .align(TextAlign::Start)
+            .layout(
+                LayoutStyle::default()
+                    .flex_grow(1.0)
+                    .flex_basis(px(0.0))
+                    .min_width(px(0.0))
+                    .overflow_hidden(),
+            )
+            .mount(ctx, c1, "");
+
+        let health_dot = ctx.mount_box(
+            c1,
+            LayoutStyle::default()
+                .size(px(5.0), px(5.0))
+                .flex_shrink(0.0),
+            VisualStyle::default()
+                .with_background(p.warning)
+                .with_radius(theme.radius.pill)
+                .with_opacity(0.0),
+        );
+        ctx.window.set_pointer_transparent(health_dot, true);
+        ctx.set_a11y_hidden(health_dot, true);
+
+        let sparkline = SparklineCell::new(px(SPARKLINE_W_PX), px(SPARKLINE_H_PX), p.text_muted)
+            .layout(
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .justify_center()
+                    .flex_shrink(0.0),
+            )
+            .mount(ctx, c2, SparklineData::new(&[]));
+
+        let num_cell_lay = LayoutStyle::default().width_percent(1.0).min_width(px(0.0));
+
+        let price = NumericCell::new(p.text_primary)
+            .role(TextRole::Numeric)
+            .align(TextAlign::End)
+            .layout(num_cell_lay.clone())
+            .mount(ctx, c3, "");
+
+        let change = NumericCell::new(p.text_secondary)
+            .role(TextRole::Numeric)
+            .align(TextAlign::End)
+            .layout(num_cell_lay.clone())
+            .mount(ctx, c4, "");
+
+        let pct = NumericCell::new(p.text_secondary)
+            .role(TextRole::Numeric)
+            .align(TextAlign::End)
+            .layout(num_cell_lay.clone())
+            .mount(ctx, c5, "");
+
+        let range_bar =
+            RangeBarCell::new(px(RANGE_TRACK_W_PX), px(RANGE_BAR_H_PX), p.text_secondary)
+                .marker(true)
+                .layout(
+                    LayoutStyle::default()
+                        .row()
+                        .align_center()
+                        .justify_center()
+                        .flex_shrink(0.0),
+                )
+                .mount(ctx, c6, 0.0);
+        ctx.window
+            .set_motion_scalar(range_bar.canvas_node(), PropertyKind::Opacity, 0.0);
+
+        let range_na_wrap = ctx.mount_box(
+            c6,
+            LayoutStyle::default()
+                .absolute()
+                .inset_all(px(0.0))
+                .row()
+                .align_center()
+                .justify_center(),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(range_na_wrap, true);
+        ctx.set_a11y_hidden(range_na_wrap, true);
+
+        let range_na = RetainedText::new(RetainedTextMode::FixedBox, TextRole::Meta, p.text_muted)
+            .align(TextAlign::Center)
+            .wrap(TextWrap::NoWrap)
+            .overflow(TextOverflow::Ellipsis)
+            .max_lines(Some(1))
+            .pointer_transparent(true)
+            .a11y_hidden(true)
+            .layout(LayoutStyle::default().width_percent(1.0).overflow_hidden())
+            .mount(ctx, range_na_wrap, "");
+
+        let volume = NumericCell::new(p.text_primary)
+            .role(TextRole::Numeric)
+            .align(TextAlign::End)
+            .layout(num_cell_lay.clone())
+            .mount(ctx, c7, "");
+
+        let notional = NumericCell::new(p.text_primary)
+            .role(TextRole::Numeric)
+            .align(TextAlign::End)
+            .layout(num_cell_lay)
+            .mount(ctx, c8, "");
+
+        let unloaded_notice =
+            RetainedText::new(RetainedTextMode::FixedBox, TextRole::Meta, p.text_muted)
+                .align(TextAlign::End)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .a11y_hidden(true)
+                .layout(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(0.0))
+                        .width_percent(1.0)
+                        .height_percent(1.0)
+                        .padding(LogicalEdges {
+                            left: px(160.0),
+                            right: px(ROW_PAD_RIGHT_PX + CELL_EDGE_INSET_PX),
+                            top: px(6.0),
+                            bottom: px(0.0),
+                        })
+                        .overflow_hidden(),
+                )
+                .mount(ctx, row_content, "");
+
+        Self {
+            flash,
+            row_node: host.row_node,
+            cells: [c0, c1, c2, c3, c4, c5, c6, c7, c8],
+            pin_icon,
+            venue_icon,
+            symbol,
+            health_dot,
+            sparkline,
+            price,
+            change,
+            pct,
+            range_bar,
+            range_na,
+            volume,
+            notional,
+            unloaded_notice,
+            bound_id: None,
+            last_row_index: None,
+            last_data_version: 0,
+            last_tier: init_tier,
+            last_spark_version: 0,
+            last_spark_dir: None,
+            spark_has_content: false,
+            range_visible: false,
+            numeric_cleared: true,
+            last_pinned: false,
+            last_loaded: true,
+            last_icon: None,
+            last_symbol: SmolStr::new_static(""),
+            last_health_kind: u8::MAX,
+            last_price_dir: None,
+            last_range_na: false,
+            last_unloaded_text: SmolStr::new_static(""),
+            flash_active: false,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        id: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        let theme = user.theme;
+        let p = theme.palette;
+        let tier = user.tier;
+        let force = user.force_styles;
+
+        if self.last_tier != tier {
+            self.last_tier = tier;
+            for col in WatchColumn::ALL {
+                let mut lay = row_col_layout(col, tier);
+                if col == WatchColumn::RangeBar {
+                    lay = lay.relative();
+                }
+                let _ = ctx.window.set_layout_style(self.cells[col.index()], lay);
+            }
+        }
+
+        let is_pinned = user.engine.is_pinned_in_active(id);
+        let Some(entry) = user.engine.entry_mut(id) else {
+            return;
+        };
+
+        let rebind = !meta.slot_reused || self.bound_id != Some(entry.id);
+        self.bound_id = Some(entry.id);
+
+        if rebind || force || self.last_pinned != is_pinned {
+            self.last_pinned = is_pinned;
+            let _ = ctx.window.set_visual_style(
+                self.pin_icon,
+                VisualStyle::default().with_opacity(if is_pinned { 1.0 } else { 0.0 }),
+            );
+        }
+
+        if rebind || force || self.last_icon != Some(entry.venue_icon) {
+            self.last_icon = Some(entry.venue_icon);
+            Icon::new(entry.venue_icon)
+                .size(px(12.0))
+                .color(p.text_secondary)
+                .update_node(ctx.window, self.venue_icon, p.text_secondary);
+        }
+
+        let sym_changed = rebind
+            || force
+            || self.last_symbol != entry.instrument_label
+            || self.last_loaded != entry.route_loaded;
+        if sym_changed {
+            self.last_symbol = entry.instrument_label.clone();
+            let sym_color = if entry.route_loaded {
+                p.text_primary
+            } else {
+                p.text_muted
+            };
+            let _ = self.symbol.set_color(ctx.window, sym_color);
+            let _ = self
+                .symbol
+                .set_text(ctx.window, entry.instrument_label.as_str());
+        }
+        if sym_changed || self.last_row_index != Some(meta.row_index) {
+            ctx.window.set_a11y(
+                self.row_node,
+                accesskit::Role::Row,
+                format_smolstr!("row {} {}", meta.row_index, entry.instrument_label),
+                None,
+            );
+        }
+        self.last_row_index = Some(meta.row_index);
+
+        let health_kind = match entry.health {
+            StreamHealth::Live => 0,
+            StreamHealth::Loading | StreamHealth::Reconnecting(_) | StreamHealth::Resyncing => 1,
+            StreamHealth::Failed(_) => 2,
+            StreamHealth::Unloaded => 3,
+        };
+        if rebind || force || self.last_health_kind != health_kind {
+            self.last_health_kind = health_kind;
+            match health_kind {
+                0 => {
+                    let _ = ctx.window.set_visual_style(
+                        self.health_dot,
+                        VisualStyle::default().with_opacity(0.0),
+                    );
+                }
+                1 => {
+                    let _ = ctx.window.set_visual_style(
+                        self.health_dot,
+                        VisualStyle::default()
+                            .with_background(p.warning)
+                            .with_radius(theme.radius.pill)
+                            .with_opacity(1.0),
+                    );
+                }
+                2 => {
+                    let _ = ctx.window.set_visual_style(
+                        self.health_dot,
+                        VisualStyle::default()
+                            .with_background(p.danger)
+                            .with_radius(theme.radius.pill)
+                            .with_opacity(1.0),
+                    );
+                }
+                _ => {
+                    let _ = ctx.window.set_visual_style(
+                        self.health_dot,
+                        VisualStyle::default()
+                            .with_background(p.text_muted)
+                            .with_radius(theme.radius.pill)
+                            .with_opacity(0.8),
+                    );
+                }
+            }
+        }
+
+        let was_loaded = self.last_loaded;
+        self.last_loaded = entry.route_loaded;
+
+        let flash_idx = meta.row_index.saturating_sub(user.range_start);
+        let flash_action = user
+            .flash_actions
+            .get(flash_idx)
+            .copied()
+            .unwrap_or(SlotFlashAction::EnsureOff);
+
+        if !entry.route_loaded {
+            if rebind || force || self.last_unloaded_text != entry.unloaded_notice {
+                self.last_unloaded_text = entry.unloaded_notice.clone();
+                let _ = self.unloaded_notice.set_color(ctx.window, p.text_muted);
+                let _ = self
+                    .unloaded_notice
+                    .set_text(ctx.window, entry.unloaded_notice.as_str());
+                ctx.window
+                    .set_a11y_hidden(self.unloaded_notice.node(), false);
+            }
+            if rebind || was_loaded || force || !self.numeric_cleared {
+                self.clear_numeric_cells(ctx.window);
+            }
+            self.apply_flash(ctx.window, theme, SlotFlashAction::EnsureOff);
+            return;
+        }
+
+        if !self.last_unloaded_text.is_empty() {
+            self.last_unloaded_text = SmolStr::new_static("");
+            let _ = self.unloaded_notice.set_text(ctx.window, "");
+            ctx.window
+                .set_a11y_hidden(self.unloaded_notice.node(), true);
+        }
+
+        let need_data_sync =
+            rebind || force || !was_loaded || self.last_data_version != entry.data_version;
+        if !need_data_sync {
+            if tier == WidthTier::UltraWide {
+                self.sync_sparkline_cell(ctx.window, theme, entry, false);
+            }
+            self.apply_flash(ctx.window, theme, flash_action);
+            return;
+        }
+        self.last_data_version = entry.data_version;
+        self.numeric_cleared = false;
+
+        let Some(metrics) = entry.metrics else {
+            self.sync_placeholder_cells(ctx.window, theme, tier, force);
+            self.sync_sparkline_cell(ctx.window, theme, entry, force || rebind);
+            self.apply_flash(ctx.window, theme, flash_action);
+            return;
+        };
+        let dir = metrics.direction;
+        let range_ratio = metrics.range_ratio;
+
+        let Some(cached) = entry.ensure_formatted(width_tier_format_mask(tier)) else {
+            self.sync_placeholder_cells(ctx.window, theme, tier, force);
+            self.sync_sparkline_cell(ctx.window, theme, entry, force || rebind);
+            self.apply_flash(ctx.window, theme, flash_action);
+            return;
+        };
+
+        let price_color = match dir {
+            PriceDirection::Up => p.market_up,
+            PriceDirection::Down => p.market_down,
+            PriceDirection::Flat => p.text_primary,
+        };
+        let delta_color = match dir {
+            PriceDirection::Up => p.market_up,
+            PriceDirection::Down => p.market_down,
+            PriceDirection::Flat => p.text_secondary,
+        };
+        self.last_price_dir = Some(dir);
+
+        let _ = self.price.set_dimmed_decimal(
+            ctx.window,
+            cached.price.text.as_str(),
+            price_color,
+            p.text_dim,
+        );
+
+        if tier.shows_column(WatchColumn::Change) {
+            let _ = self.change.set_dimmed_decimal(
+                ctx.window,
+                cached.change.text.as_str(),
+                delta_color,
+                p.text_dim,
+            );
+        }
+
+        let _ = self.pct.set_color(ctx.window, delta_color);
+        let _ = self.pct.set_text(ctx.window, cached.pct.as_str());
+
+        if tier.shows_column(WatchColumn::Volume) {
+            let col = if cached.volume == "--" {
+                p.text_muted
+            } else {
+                p.text_primary
+            };
+            let _ = self.volume.set_color(ctx.window, col);
+            let _ = self.volume.set_text(ctx.window, cached.volume.as_str());
+        }
+
+        if tier.shows_column(WatchColumn::Notional) {
+            let col = if cached.notional == "--" {
+                p.text_muted
+            } else {
+                p.text_primary
+            };
+            let _ = self.notional.set_color(ctx.window, col);
+            let _ = self.notional.set_text(ctx.window, cached.notional.as_str());
+        }
+
+        if tier.shows_column(WatchColumn::RangeBar) {
+            if let Some(ratio) = range_ratio {
+                let _ = self
+                    .range_bar
+                    .set_value(ctx.window, ratio, delta_color, p.text_primary);
+                if !self.range_visible || force {
+                    ctx.window.set_motion_scalar(
+                        self.range_bar.canvas_node(),
+                        PropertyKind::Opacity,
+                        1.0,
+                    );
+                    self.range_visible = true;
+                }
+                if rebind || force || self.last_range_na {
+                    self.last_range_na = false;
+                    let _ = self.range_na.set_text(ctx.window, "");
+                }
+            } else {
+                if self.range_visible || force {
+                    ctx.window.set_motion_scalar(
+                        self.range_bar.canvas_node(),
+                        PropertyKind::Opacity,
+                        0.0,
+                    );
+                    self.range_visible = false;
+                }
+                if rebind || force || !self.last_range_na {
+                    self.last_range_na = true;
+                    let _ = self.range_na.set_color(ctx.window, p.text_muted);
+                    let _ = self.range_na.set_text(ctx.window, "--");
+                }
+            }
+        } else if self.range_visible {
+            ctx.window
+                .set_motion_scalar(self.range_bar.canvas_node(), PropertyKind::Opacity, 0.0);
+            self.range_visible = false;
+        }
+
+        if tier.shows_column(WatchColumn::Sparkline) {
+            self.sync_sparkline_cell(ctx.window, theme, entry, force || rebind);
+        } else if self.spark_has_content {
+            self.sparkline.clear(ctx.window);
+            self.spark_has_content = false;
+            self.last_spark_version = 0;
+            self.last_spark_dir = None;
+        }
+
+        self.apply_flash(ctx.window, theme, flash_action);
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        self.bound_id = None;
+        self.last_row_index = None;
+        self.last_pinned = false;
+        self.last_symbol = SmolStr::new_static("");
+        self.last_unloaded_text = SmolStr::new_static("");
+        if self.flash_active {
+            self.flash.reset(window, 0.0);
+            self.flash_active = false;
+        }
+        let _ = self.symbol.set_text(window, "");
+        let _ = self.unloaded_notice.set_text(window, "");
+        window.set_a11y_hidden(self.unloaded_notice.node(), true);
+        let _ = window.set_visual_style(self.pin_icon, VisualStyle::default().with_opacity(0.0));
+        let _ = window.set_visual_style(self.health_dot, VisualStyle::default().with_opacity(0.0));
+        self.clear_numeric_cells(window);
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let p = theme.palette;
+        Icon::new(IconName::PinFill)
+            .size(px(PIN_ICON_SIZE_PX))
+            .color(p.accent)
+            .update_node(window, self.pin_icon, p.accent);
+        self.symbol.sync_theme(window, theme, p.text_primary);
+        self.price.sync_theme(window, theme, p.text_primary);
+        self.change.sync_theme(window, theme, p.text_secondary);
+        self.pct.sync_theme(window, theme, p.text_secondary);
+        self.volume.sync_theme(window, theme, p.text_primary);
+        self.notional.sync_theme(window, theme, p.text_primary);
+        self.range_na.sync_theme(window, theme, p.text_muted);
+        self.unloaded_notice.sync_theme(window, theme, p.text_muted);
+        self.range_bar.sync_theme(window, theme);
+        self.last_price_dir = None;
+        self.last_health_kind = u8::MAX;
+        self.last_spark_dir = None;
+    }
+}
+
+impl WatchRowSlot {
+    fn sync_sparkline_cell(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        entry: &crate::engine::UniverseEntry,
+        force: bool,
+    ) {
+        let len = entry.sparkline.len();
+        if !entry.route_loaded || len < 2 {
+            if self.spark_has_content {
+                self.sparkline.clear(window);
+                self.spark_has_content = false;
+                self.last_spark_version = 0;
+                self.last_spark_dir = None;
+            }
+            return;
+        }
+        let dir = entry
+            .metrics
+            .as_ref()
+            .map_or(PriceDirection::Flat, |m| m.direction);
+        let spark_ver = entry.sparkline.version();
+        if !force
+            && self.spark_has_content
+            && self.last_spark_version == spark_ver
+            && self.last_spark_dir == Some(dir)
+        {
+            return;
+        }
+        let p = theme.palette;
+        let spark_color = match dir {
+            PriceDirection::Up => p.market_up,
+            PriceDirection::Down => p.market_down,
+            PriceDirection::Flat => p.text_muted,
+        };
+        let mut buf = [0.0_f64; SPARKLINE_CAPACITY];
+        let count = len.min(SPARKLINE_CAPACITY);
+        for (i, slot) in buf.iter_mut().enumerate().take(count) {
+            *slot = entry.sparkline.get(i) as f64;
+        }
+        let mut style = SparklineStyle::line(spark_color);
+        style.stroke_width = 1.25;
+        style.area_top_alpha = 0.22;
+        self.sparkline
+            .update(window, SparklineData::new(&buf[..count]), style);
+        self.spark_has_content = true;
+        self.last_spark_version = spark_ver;
+        self.last_spark_dir = Some(dir);
+    }
+
+    fn sync_placeholder_cells(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        tier: WidthTier,
+        force: bool,
+    ) {
+        let muted = theme.palette.text_muted;
+        self.last_price_dir = Some(PriceDirection::Flat);
+        let _ = self.price.set_color(window, muted);
+        let _ = self.price.set_text(window, "--");
+        let _ = self.change.set_color(window, muted);
+        let _ = self.change.set_text(window, "--");
+        let _ = self.pct.set_color(window, muted);
+        let _ = self.pct.set_text(window, "--");
+        let _ = self.volume.set_color(window, muted);
+        let _ = self.volume.set_text(window, "--");
+        let _ = self.notional.set_color(window, muted);
+        let _ = self.notional.set_text(window, "--");
+        if self.range_visible {
+            window.set_motion_scalar(self.range_bar.canvas_node(), PropertyKind::Opacity, 0.0);
+            self.range_visible = false;
+        }
+        if tier.shows_column(WatchColumn::RangeBar) && (force || !self.last_range_na) {
+            self.last_range_na = true;
+            let _ = self.range_na.set_color(window, muted);
+            let _ = self.range_na.set_text(window, "--");
+        }
+    }
+
+    fn clear_numeric_cells(&mut self, window: &mut Window) {
+        self.numeric_cleared = true;
+        self.last_data_version = 0;
+        self.last_range_na = false;
+        let _ = self.price.set_text(window, "");
+        let _ = self.change.set_text(window, "");
+        let _ = self.pct.set_text(window, "");
+        let _ = self.volume.set_text(window, "");
+        let _ = self.notional.set_text(window, "");
+        let _ = self.range_na.set_text(window, "");
+        if self.range_visible {
+            window.set_motion_scalar(self.range_bar.canvas_node(), PropertyKind::Opacity, 0.0);
+            self.range_visible = false;
+        }
+        if self.spark_has_content {
+            self.sparkline.clear(window);
+            self.spark_has_content = false;
+            self.last_spark_version = 0;
+            self.last_spark_dir = None;
+        }
+    }
+
+    fn apply_flash(&mut self, window: &mut Window, theme: &Theme, action: SlotFlashAction) {
+        match action {
+            SlotFlashAction::TriggerFresh {
+                is_up,
+                peak_opacity,
+                duration_s,
+            } => {
+                let col = theme.market_color(is_up);
+                self.flash.trigger(
+                    window,
+                    Some(col),
+                    RowFlashSpec {
+                        peak_opacity,
+                        rest_opacity: 0.0,
+                        duration_s,
+                    },
+                );
+                self.flash_active = true;
+            }
+            SlotFlashAction::KeepRunning => {
+                self.flash_active = true;
+            }
+            SlotFlashAction::TransferRemaining {
+                is_up,
+                from_opacity,
+                remaining_s,
+            } => {
+                if from_opacity > 0.004 && remaining_s > 0.01 {
+                    let col = theme.market_color(is_up);
+                    self.flash.trigger(
+                        window,
+                        Some(col),
+                        RowFlashSpec {
+                            peak_opacity: from_opacity,
+                            rest_opacity: 0.0,
+                            duration_s: remaining_s,
+                        },
+                    );
+                    self.flash_active = true;
+                } else if self.flash_active {
+                    self.flash.reset(window, 0.0);
+                    self.flash_active = false;
+                }
+            }
+            SlotFlashAction::EnsureOff => {
+                if self.flash_active {
+                    self.flash.reset(window, 0.0);
+                    self.flash_active = false;
+                }
+            }
+        }
+    }
 }
 
 struct HoverDragDom {
@@ -342,7 +1049,7 @@ pub struct WatchlistView {
     last_header_window: Option<ActiveMarketWindow>,
     last_header_sort: Option<Option<WatchlistSort>>,
     header_divider: NodeId,
-    table_slot: NodeId,
+    table: TableHandle<UniverseId, WatchRowSlot>,
     backdrop_layer: NodeId,
     hover_veil: NodeId,
     hover_edge: NodeId,
@@ -351,23 +1058,12 @@ pub struct WatchlistView {
     last_hover_edge_y: f32,
     drag_indicator: NodeId,
     drag_indicator_visible: bool,
-    table_chart_canvas: NodeId,
-    last_chart_sig: Option<u64>,
-    chart_has_content: bool,
-    last_spark_col_x: f32,
-    last_spark_col_w: f32,
-    last_range_col_x: f32,
-    last_range_col_w: f32,
-    rows_layer: NodeId,
-    empty_notice: NodeId,
+    empty_notice: RetainedTextHandle,
     empty_notice_shown: bool,
-    last_empty_notice: SmolStr,
-    rows: Vec<RowSlotDom>,
     hover_drag: HoverDragDom,
-    scrollbar: OverlayScrollbarHandle,
     footer_bar: NodeId,
-    breadth_up_label: NodeId,
-    breadth_down_label: NodeId,
+    breadth_up_label: RetainedTextHandle,
+    breadth_down_label: RetainedTextHandle,
     breadth_track: NodeId,
     breadth_up_bar: NodeId,
     breadth_down_bar: NodeId,
@@ -375,14 +1071,11 @@ pub struct WatchlistView {
     breadth_up_w: f32,
     breadth_down_x: f32,
     breadth_down_w: f32,
-    retry_all_btn: NodeId,
-    retry_all_label: NodeId,
+    retry_all_wrap: NodeId,
+    retry_all_btn: ButtonHandle,
     retry_all_visible: bool,
     last_retry_all_text: SmolStr,
-    capacity_label: NodeId,
-    last_capacity_text: SmolStr,
-    last_up_text: SmolStr,
-    last_down_text: SmolStr,
+    capacity_label: RetainedTextHandle,
     last_footer_stats: Option<BreadthStats>,
     last_footer_track_rect: LogicalRect,
     last_footer_reduce_motion: bool,
@@ -396,10 +1089,11 @@ pub struct WatchlistView {
     active_popup: Option<ActivePopupDom>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     dragging_active: Rc<Cell<bool>>,
+    last_pointer_pos: Rc<Cell<Option<LogicalPoint>>>,
+    projected_keys_scratch: Vec<UniverseId>,
     prev_keys_scratch: Vec<Option<u16>>,
     visible_keys_scratch: Vec<u16>,
     flash_actions_scratch: Vec<SlotFlashAction>,
-    row_spans_scratch: Vec<(f32, f32)>,
 }
 
 impl WatchlistView {
@@ -464,34 +1158,63 @@ impl WatchlistView {
 
         let header_divider = mount_divider(ui, body_root, p.divider);
 
-        let table_slot = ui.mount_box(
+        let last_pointer_pos = Rc::new(Cell::new(None));
+        let act_scroll = Rc::clone(&actions);
+        let act_hover = Rc::clone(&actions);
+        let act_click = Rc::clone(&actions);
+        let act_ctx = Rc::clone(&actions);
+        let drag_click_guard = Rc::clone(&dragging_active);
+        let drag_hover_guard = Rc::clone(&dragging_active);
+        let table = Table::<UniverseId, WatchRowSlot>::mount(
+            ui,
             body_root,
-            LayoutStyle::default()
-                .column()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
+            TableConfig::<UniverseId>::new(lang.text("widget.watchlist.table"), Vec::new())
+                .show_header(false)
+                .row_height(logical_row_height(&theme))
+                .overscan(0)
+                .hover_overlay(HoverOverlay::None)
+                .on_scroll(move |next_px| {
+                    act_scroll
+                        .borrow_mut()
+                        .push(ViewAction::SetScrollPx(next_px));
+                })
+                .on_hover(move |hovered| {
+                    if drag_hover_guard.get() {
+                        return;
+                    }
+                    let target = hovered.map(|(&id, idx, _rect)| (idx, id));
+                    act_hover.borrow_mut().push(ViewAction::HoverRow(target));
+                })
+                .on_click(move |&id, idx, kind| {
+                    if !drag_click_guard.get()
+                        && matches!(kind, RowClickKind::Primary | RowClickKind::DoubleClick)
+                    {
+                        act_click.borrow_mut().push(ViewAction::ClickRow(idx, id));
+                    }
+                })
+                .on_context_menu(move |&id, idx, pos| {
+                    act_ctx
+                        .borrow_mut()
+                        .push(ViewAction::OpenRowContextMenu(idx, id, pos));
+                }),
         );
+        let table_slot = table.list_root();
+        ui.set_focusable(table_slot, FocusPolicy::None);
 
-        wire_table_slot_events(
+        wire_table_drag_and_pointer(
             ui,
             table_slot,
             Rc::clone(&actions),
             Rc::clone(&dragging_active),
+            Rc::clone(&last_pointer_pos),
         );
 
         let backdrop_layer = ui.mount_box(
             table_slot,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .overflow_hidden(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)),
             VisualStyle::default(),
         );
+        let _ = ui.window.reorder_child(table_slot, backdrop_layer, 0);
         ui.window.set_pointer_transparent(backdrop_layer, true);
         ui.set_a11y_hidden(backdrop_layer, true);
 
@@ -521,41 +1244,22 @@ impl WatchlistView {
         );
         ui.set_local_layer(drag_indicator, LocalLayer::Hud);
 
-        let table_chart_canvas = ui.mount_chart(
-            table_slot,
-            ChartContent::new(),
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(table_chart_canvas, true);
-        ui.set_a11y_hidden(table_chart_canvas, true);
-
-        let rows_layer = ui.mount_box(
-            table_slot,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ui.window.set_pointer_transparent(rows_layer, true);
-
-        let empty_notice = ui.mount_text_styled(
-            table_slot,
-            SmolStr::new_static(""),
-            meta_text_style(&theme, p.text_muted, TextAlign::Center),
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(0.0), px(24.0))
-                .width_percent(1.0)
-                .padding(LogicalEdges::xy(px(12.0), px(0.0)))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(empty_notice, true);
-        ui.set_a11y_hidden(empty_notice, true);
+        let empty_notice =
+            RetainedText::new(RetainedTextMode::FixedBox, TextRole::Meta, p.text_muted)
+                .align(TextAlign::Center)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Ellipsis)
+                .max_lines(Some(1))
+                .pointer_transparent(true)
+                .a11y_hidden(true)
+                .layout(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(24.0))
+                        .width_percent(1.0)
+                        .padding(LogicalEdges::xy(px(12.0), px(0.0))),
+                )
+                .mount(ui, table_slot, "");
 
         let hover_drag = mount_hover_drag_handle(
             ui,
@@ -566,13 +1270,6 @@ impl WatchlistView {
             Rc::clone(&dragging_active),
         );
 
-        let act_scroll = Rc::clone(&actions);
-        let scrollbar = OverlayScrollbar::vertical().mount(ui, table_slot, move |next_px| {
-            act_scroll
-                .borrow_mut()
-                .push(ViewAction::SetScrollPx(next_px));
-        });
-
         let (footer_bar, footer_left, footer_right) = PaneFooter::new().mount(ui, body_root);
         ui.set_a11y(
             footer_bar,
@@ -581,12 +1278,18 @@ impl WatchlistView {
             None,
         );
 
-        let breadth_up_label = ui.mount_text_styled(
-            footer_left,
-            SmolStr::new_static("0"),
-            numeric_micro_style(&theme, p.market_up, TextAlign::Start),
-            LayoutStyle::default().width(px(24.0)).flex_shrink(0.0),
-        );
+        let breadth_up_label = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.market_up,
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().width(px(24.0)).flex_shrink(0.0))
+        .mount(ui, footer_left, "0");
+
         let breadth_track = ui.mount_box(
             footer_left,
             LayoutStyle::default()
@@ -613,50 +1316,43 @@ impl WatchlistView {
                 .with_background(p.market_down)
                 .with_radius(theme.radius.pill),
         );
-        let breadth_down_label = ui.mount_text_styled(
-            footer_left,
-            SmolStr::new_static("0"),
-            numeric_micro_style(&theme, p.market_down, TextAlign::End),
-            LayoutStyle::default().width(px(24.0)).flex_shrink(0.0),
-        );
+        let breadth_down_label = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.market_down,
+        )
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().width(px(24.0)).flex_shrink(0.0))
+        .mount(ui, footer_left, "0");
 
-        let retry_all_btn = ui.mount_box(
+        let retry_all_wrap = ui.mount_box(
             footer_right,
-            LayoutStyle::default()
-                .row()
-                .width(px(88.0))
-                .height(px(18.0))
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .flex_shrink(0.0)
-                .align_center()
-                .justify_center()
-                .overflow_hidden(),
-            retry_all_visual(&theme, false),
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
         );
-        ui.window.set_pointer_transparent(retry_all_btn, true);
-        ui.set_a11y_hidden(retry_all_btn, true);
-        ui.set_cursor(retry_all_btn, Cursor::Pointer);
+        ui.set_a11y_hidden(retry_all_wrap, true);
         let q_retry_all = Rc::clone(&actions);
-        wire_click_handler(ui, retry_all_btn, false, move || {
-            q_retry_all.borrow_mut().push(ViewAction::RetryAllFailed);
-        });
-        let retry_all_label = ui.mount_text_styled(
-            retry_all_btn,
-            SmolStr::new_static(""),
-            micro_text_style(&theme, p.danger, TextAlign::Center),
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(retry_all_label, true);
+        let retry_all_btn = Button::new("")
+            .tone(ButtonTone::Danger)
+            .size(ControlSize::Xs)
+            .mount_with(ui, retry_all_wrap, move || {
+                q_retry_all.borrow_mut().push(ViewAction::RetryAllFailed);
+            });
 
-        let capacity_label = ui.mount_text_styled(
-            footer_right,
-            SmolStr::new_static("0 · 0/100"),
-            numeric_micro_style(&theme, p.text_muted, TextAlign::End),
-            LayoutStyle::default().width(px(68.0)).flex_shrink(0.0),
-        );
+        let capacity_label = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.text_muted,
+        )
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().width(px(68.0)).flex_shrink(0.0))
+        .mount(ui, footer_right, "0 · 0/100");
 
         Self {
             body_root,
@@ -675,7 +1371,7 @@ impl WatchlistView {
             last_header_window: None,
             last_header_sort: None,
             header_divider,
-            table_slot,
+            table,
             backdrop_layer,
             hover_veil,
             hover_edge,
@@ -684,20 +1380,9 @@ impl WatchlistView {
             last_hover_edge_y: -1.0,
             drag_indicator,
             drag_indicator_visible: false,
-            table_chart_canvas,
-            last_chart_sig: None,
-            chart_has_content: false,
-            last_spark_col_x: 0.0,
-            last_spark_col_w: 0.0,
-            last_range_col_x: 0.0,
-            last_range_col_w: 0.0,
-            rows_layer,
             empty_notice,
             empty_notice_shown: false,
-            last_empty_notice: SmolStr::new_static(""),
-            rows: Vec::with_capacity(32),
             hover_drag,
-            scrollbar,
             footer_bar,
             breadth_up_label,
             breadth_down_label,
@@ -708,14 +1393,11 @@ impl WatchlistView {
             breadth_up_w: 0.0,
             breadth_down_x: 0.0,
             breadth_down_w: 0.0,
+            retry_all_wrap,
             retry_all_btn,
-            retry_all_label,
             retry_all_visible: false,
             last_retry_all_text: SmolStr::new_static(""),
             capacity_label,
-            last_capacity_text: SmolStr::new_static("0 · 0/100"),
-            last_up_text: SmolStr::new_static("0"),
-            last_down_text: SmolStr::new_static("0"),
             last_footer_stats: None,
             last_footer_track_rect: LogicalRect::ZERO,
             last_footer_reduce_motion: false,
@@ -729,10 +1411,11 @@ impl WatchlistView {
             active_popup: None,
             actions,
             dragging_active,
+            last_pointer_pos,
+            projected_keys_scratch: Vec::with_capacity(MAX_WATCHLIST_ENTRIES),
             prev_keys_scratch: Vec::with_capacity(32),
             visible_keys_scratch: Vec::with_capacity(32),
             flash_actions_scratch: Vec::with_capacity(32),
-            row_spans_scratch: Vec::with_capacity(32),
         }
     }
 
@@ -747,11 +1430,23 @@ impl WatchlistView {
     }
 
     pub const fn table_slot(&self) -> NodeId {
-        self.table_slot
+        self.table.list_root()
     }
 
-    pub const fn table_scrollbar(&self) -> &OverlayScrollbarHandle {
-        &self.scrollbar
+    pub fn is_scrollbar_visible(&self) -> bool {
+        self.table.is_vertical_scrollbar_visible()
+    }
+
+    pub fn scroll_y(&self) -> f32 {
+        self.table.scroll_y()
+    }
+
+    pub fn visible_range(&self) -> std::ops::Range<usize> {
+        self.table.visible_range()
+    }
+
+    pub fn last_pointer_pos(&self) -> Option<LogicalPoint> {
+        self.last_pointer_pos.get()
     }
 
     pub const fn is_renaming(&self) -> bool {
@@ -774,10 +1469,6 @@ impl WatchlistView {
         self.backdrop_layer
     }
 
-    pub fn mounted_row_slots(&self) -> usize {
-        self.rows.len()
-    }
-
     pub const fn toolbar_node(&self) -> NodeId {
         self.toolbar
     }
@@ -791,7 +1482,7 @@ impl WatchlistView {
     }
 
     pub const fn retry_all_btn(&self) -> NodeId {
-        self.retry_all_btn
+        self.retry_all_btn.root()
     }
 
     pub const fn hover_drag_handle(&self) -> NodeId {
@@ -819,39 +1510,45 @@ impl WatchlistView {
     }
 
     pub fn row_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.row_node)
+        self.table.row_node_for_visible(slot)
+    }
+
+    pub fn row_node_for_key(&self, id: UniverseId) -> Option<NodeId> {
+        self.table.row_node_for_key(&id)
     }
 
     pub fn row_cell_node(&self, slot: usize, col: WatchColumn) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.cells[col.index()])
+        self.table
+            .slot_for_visible(slot)
+            .map(|r| r.cells[col.index()])
     }
 
     pub fn row_pin_icon_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.pin_icon)
+        self.table.slot_for_visible(slot).map(|r| r.pin_icon)
     }
 
     pub fn row_venue_icon_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.venue_icon)
+        self.table.slot_for_visible(slot).map(|r| r.venue_icon)
     }
 
     pub fn row_price_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.price_node)
+        self.table.slot_for_visible(slot).map(|r| r.price.node())
     }
 
     pub fn row_change_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.change_node)
+        self.table.slot_for_visible(slot).map(|r| r.change.node())
     }
 
     pub fn row_pct_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.pct_text)
+        self.table.slot_for_visible(slot).map(|r| r.pct.node())
     }
 
     pub fn row_volume_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.volume_node)
+        self.table.slot_for_visible(slot).map(|r| r.volume.node())
     }
 
     pub fn row_notional_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.notional_node)
+        self.table.slot_for_visible(slot).map(|r| r.notional.node())
     }
 
     pub const fn hover_veil_node(&self) -> NodeId {
@@ -862,12 +1559,8 @@ impl WatchlistView {
         self.hover_edge
     }
 
-    pub const fn table_chart_canvas(&self) -> NodeId {
-        self.table_chart_canvas
-    }
-
     pub fn row_flash_node(&self, slot: usize) -> Option<NodeId> {
-        self.rows.get(slot).map(|r| r.flash_bar)
+        self.table.slot_for_visible(slot).map(|r| r.flash.node())
     }
 
     pub fn active_popup_root(&self) -> Option<NodeId> {
@@ -1057,7 +1750,7 @@ impl WatchlistView {
 
     pub fn sync_responsive_width(&mut self, window: &mut Window) -> bool {
         let w = window.node_screen_rect(self.body_root).size.width.value();
-        let effective_w = if w > 1.0 {
+        let effective_w = if w.is_finite() && w > 1.0 {
             w
         } else {
             window.viewport().width.value()
@@ -1074,11 +1767,16 @@ impl WatchlistView {
                 hcol.col == WatchColumn::Pin || !next.shows_column(hcol.col),
             );
         }
-        for slot in &self.rows {
+        self.table.for_each_slot_mut(|slot| {
+            slot.last_tier = next;
             for col in WatchColumn::ALL {
-                let _ = window.set_layout_style(slot.cells[col.index()], row_col_layout(col, next));
+                let mut lay = row_col_layout(col, next);
+                if col == WatchColumn::RangeBar {
+                    lay = lay.relative();
+                }
+                let _ = window.set_layout_style(slot.cells[col.index()], lay);
             }
-        }
+        });
         true
     }
 
@@ -1194,8 +1892,8 @@ impl WatchlistView {
         let dpr = window.scale().value().max(1.0);
         let row_phys_h = scale_logical_length(logical_h, dpr).max(1.0);
         let eff_row_h = row_phys_h / dpr;
-        let slot_h = window.node_screen_rect(self.table_slot).size.height.value();
-        if slot_h > 1.0 {
+        let slot_h = self.table.viewport_rect(window).size.height.value();
+        if slot_h.is_finite() && slot_h > 1.0 {
             let phys_h = (slot_h * dpr).round();
             return ((phys_h / row_phys_h).floor() as usize).max(1);
         }
@@ -1206,69 +1904,30 @@ impl WatchlistView {
     }
 
     pub fn geometry_changed(&self, window: &Window, theme: &Theme) -> bool {
-        let rect = window.node_screen_rect(self.table_slot);
+        let rect = self.table.viewport_rect(window);
         let eff_row_h = effective_row_height(window, theme);
         let logical_h = logical_row_height(theme);
-        if !rects_close(rect, self.last_slot_rect)
+        !rects_close(rect, self.last_slot_rect)
             || (eff_row_h - self.last_eff_row_h).abs() > 0.01
             || (logical_h - self.last_logical_row_h).abs() > 0.01
-        {
-            return true;
-        }
-        if self.width_tier == WidthTier::UltraWide && self.visible_count > 0 {
-            let ((sx, sw), (rx, rw)) = self.measure_ultrawide_col_spans(window, rect);
-            if (sx - self.last_spark_col_x).abs() > 0.25
-                || (sw - self.last_spark_col_w).abs() > 0.25
-                || (rx - self.last_range_col_x).abs() > 0.25
-                || (rw - self.last_range_col_w).abs() > 0.25
-            {
-                return true;
-            }
-        }
-        false
     }
 
-    fn measure_ultrawide_col_spans(
-        &self,
-        window: &Window,
-        slot_rect: LogicalRect,
-    ) -> ((f32, f32), (f32, f32)) {
-        let measure = |col: WatchColumn| -> (f32, f32) {
-            if let Some(first) = self.rows.first() {
-                let r = window.node_screen_rect(first.cells[col.index()]);
-                if r.size.width.value() > 1.0 {
-                    return (
-                        r.origin.x.value() - slot_rect.origin.x.value(),
-                        r.size.width.value(),
-                    );
-                }
-            }
-            let hr = window.node_screen_rect(self.header_cols[col.index()].root);
-            if hr.size.width.value() > 1.0 {
-                return (
-                    hr.origin.x.value() - slot_rect.origin.x.value(),
-                    hr.size.width.value(),
-                );
-            }
-            (0.0, 0.0)
-        };
-        (
-            measure(WatchColumn::Sparkline),
-            measure(WatchColumn::RangeBar),
-        )
-    }
-
-    pub fn slot_from_point(
+    pub fn projected_index_from_point(
         &self,
         window: &Window,
         theme: &Theme,
         pt: LogicalPoint,
+        total_rows: usize,
     ) -> Option<usize> {
-        if self.visible_count == 0 {
+        if total_rows == 0 || self.visible_count == 0 {
             return None;
         }
-        let rect = window.node_screen_rect(self.table_slot);
-        if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
+        let rect = self.table.viewport_rect(window);
+        if !(rect.size.width.value().is_finite()
+            && rect.size.width.value() > 1.0
+            && rect.size.height.value().is_finite()
+            && rect.size.height.value() > 1.0)
+        {
             return None;
         }
         let rel_x = pt.x.value() - rect.origin.x.value();
@@ -1281,33 +1940,35 @@ impl WatchlistView {
             return None;
         }
         let eff_h = effective_row_height(window, theme).max(1.0);
-        let slot = (rel_y / eff_h).floor() as usize;
-        (slot < self.visible_count).then_some(slot)
+        let proj = ((rel_y + self.table.scroll_y()) / eff_h).floor();
+        if !(proj.is_finite() && proj >= 0.0) {
+            return None;
+        }
+        let idx = proj as usize;
+        (idx < total_rows).then_some(idx)
     }
 
     pub fn row_screen_rect(
         &self,
         window: &Window,
         theme: &Theme,
-        visible_slot: usize,
+        projected_index: usize,
     ) -> Option<LogicalRect> {
-        let slot_rect = window.node_screen_rect(self.table_slot);
-        if slot_rect.size.width.value() <= 1.0 || slot_rect.size.height.value() <= 1.0 {
+        let slot_rect = self.table.viewport_rect(window);
+        if !(slot_rect.size.width.value().is_finite()
+            && slot_rect.size.width.value() > 1.0
+            && slot_rect.size.height.value().is_finite()
+            && slot_rect.size.height.value() > 1.0)
+        {
             return None;
         }
         let eff_h = effective_row_height(window, theme);
-        let (y, h) = row_vertical_span(
-            window,
-            self.rows.get(visible_slot).map(|r| r.row_node),
-            slot_rect,
-            eff_h,
-            visible_slot,
-        );
+        let local_y = (projected_index as f32) * eff_h - self.table.scroll_y();
         Some(LogicalRect::new(
             slot_rect.origin.x,
-            px(y),
+            px(slot_rect.origin.y.value() + local_y),
             slot_rect.size.width,
-            px(h),
+            px(eff_h),
         ))
     }
 
@@ -1321,55 +1982,37 @@ impl WatchlistView {
         opts: RowSyncOptions,
     ) {
         let RowSyncOptions {
-            scroll_offset,
-            scroll_offset_px,
-            cap,
+            scroll_y_override,
             allow_flash,
             force_styles,
         } = opts;
-        let theme = ui.theme.clone();
+        let theme = Arc::clone(&ui.theme);
         let logical_h = logical_row_height(&theme);
         let eff_row_h = effective_row_height(ui.window, &theme);
         let hairline = snap_hairline_px(1.0, ui.window.scale().value().max(1.0));
-        let slot_rect = ui.window.node_screen_rect(self.table_slot);
-        let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
-
-        self.last_slot_rect = slot_rect;
-        self.last_eff_row_h = eff_row_h;
-        self.last_logical_row_h = logical_h;
         self.sync_overlay_heights(ui.window, eff_row_h, hairline);
 
-        let target_slots = cap.max(1);
-        while self.rows.len() < target_slots {
-            let slot_idx = self.rows.len();
-            let dom = mount_row_slot(
-                ui,
-                self.backdrop_layer,
-                self.rows_layer,
-                slot_idx,
-                logical_h,
-                eff_row_h,
-                self.width_tier,
-            );
-            self.rows.push(dom);
+        if let Some(target_y) = scroll_y_override {
+            let _ = self.table.set_scroll_y(ui.window, target_y);
         }
 
-        let projected_len = {
-            let projected = engine.projected();
-            let start = scroll_offset.min(projected.len());
-            let end = (start + target_slots).min(projected.len());
-            let slice = &projected[start..end];
-            self.visible_count = slice.len();
-            self.prev_keys_scratch.clear();
-            for slot in self.rows.iter().take(slice.len()) {
-                self.prev_keys_scratch.push(slot.bound_id.map(|id| id.0));
+        let vp_rect = self.table.viewport_rect(ui.window);
+        let measured_h = vp_rect.size.height.value();
+        let vp_h = if measured_h.is_finite() && measured_h > 0.5 {
+            measured_h
+        } else {
+            let fallback = ui.window.viewport().height.value();
+            if fallback.is_finite() && fallback > 0.5 {
+                fallback
+            } else {
+                0.0
             }
-            self.visible_keys_scratch.clear();
-            for &id in slice {
-                self.visible_keys_scratch.push(id.0);
-            }
-            projected.len()
         };
+
+        self.projected_keys_scratch.clear();
+        self.projected_keys_scratch
+            .extend_from_slice(engine.projected());
+        let projected_len = self.projected_keys_scratch.len();
 
         let empty_text = if projected_len == 0 {
             if engine.has_active_filter() && !engine.active_list().entries.is_empty() {
@@ -1382,27 +2025,48 @@ impl WatchlistView {
         };
         match empty_text {
             Some(msg) => {
-                if !self.empty_notice_shown || force_styles || self.last_empty_notice != msg {
+                if !self.empty_notice_shown || force_styles {
                     self.empty_notice_shown = true;
-                    self.last_empty_notice = msg.clone();
-                    ui.window.set_text_content_paint_only(
-                        self.empty_notice,
-                        TextContent::styled(
-                            msg,
-                            meta_text_style(&theme, theme.palette.text_muted, TextAlign::Center),
-                        ),
-                    );
-                    ui.window.set_a11y_hidden(self.empty_notice, false);
+                    ui.window.set_a11y_hidden(self.empty_notice.node(), false);
                 }
+                let _ = self
+                    .empty_notice
+                    .set_color(ui.window, theme.palette.text_muted);
+                let _ = self.empty_notice.set_text(ui.window, msg.as_str());
             }
             None => {
                 if self.empty_notice_shown {
                     self.empty_notice_shown = false;
-                    self.last_empty_notice = SmolStr::new_static("");
-                    ui.window.set_text_paint_only(self.empty_notice, "");
-                    ui.window.set_a11y_hidden(self.empty_notice, true);
+                    let _ = self.empty_notice.set_text(ui.window, "");
+                    ui.window.set_a11y_hidden(self.empty_notice.node(), true);
                 }
             }
+        }
+
+        let total_h = (projected_len as f32 * eff_row_h).max(0.0);
+        let max_scroll = (total_h - vp_h).max(0.0);
+        let effective_scroll_y = clamp_f32(
+            scroll_y_override.unwrap_or_else(|| self.table.scroll_y()),
+            0.0,
+            max_scroll,
+        );
+        let (range_start, range_end) = if projected_len == 0 || !(vp_h.is_finite() && vp_h > 0.0) {
+            (0, 0)
+        } else {
+            let h = eff_row_h.max(1.0);
+            let first = (effective_scroll_y / h).floor().max(0.0) as usize;
+            let last = ((effective_scroll_y + vp_h) / h).ceil().max(0.0) as usize;
+            (first.min(projected_len), last.min(projected_len))
+        };
+
+        self.visible_keys_scratch.clear();
+        self.prev_keys_scratch.clear();
+        for idx in range_start..range_end {
+            let id = self.projected_keys_scratch[idx];
+            self.visible_keys_scratch.push(id.0);
+            let reused = self.table.slot_for_key(&id).is_some();
+            self.prev_keys_scratch
+                .push(if reused { Some(id.0) } else { None });
         }
 
         let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
@@ -1419,65 +2083,41 @@ impl WatchlistView {
             &mut self.flash_actions_scratch,
         );
 
-        let visible_len = self.visible_keys_scratch.len();
-        for slot_idx in 0..visible_len {
-            let id = UniverseId(self.visible_keys_scratch[slot_idx]);
-            let is_pinned = engine.is_pinned_in_active(id);
-            let Some(entry) = engine.entry_mut(id) else {
-                continue;
-            };
-            let flash_action = self
-                .flash_actions_scratch
-                .get(slot_idx)
-                .copied()
-                .unwrap_or(SlotFlashAction::EnsureOff);
-            let slot = &mut self.rows[slot_idx];
-            sync_row_slot(
-                ui.window,
-                &theme,
-                slot,
-                slot_idx,
-                entry,
-                is_pinned,
-                self.width_tier,
-                slot_rect,
-                eff_row_h,
-                has_rect,
-                flash_action,
-                force_styles,
-            );
-        }
-
-        for slot in self.rows.iter_mut().skip(visible_len) {
-            deactivate_row_slot(ui.window, slot);
-        }
-
-        self.sync_table_chart_canvas(
-            ui.window,
-            &theme,
+        MOUNT_WIDTH_TIER.with(|c| c.set(self.width_tier));
+        let keys_slice = &self.projected_keys_scratch;
+        let mut bind_ctx = WatchRowBindCtx {
+            theme: &theme,
             engine,
-            slot_rect,
-            eff_row_h,
-            has_rect,
+            tier: self.width_tier,
+            range_start,
+            flash_actions: &self.flash_actions_scratch,
             force_styles,
-        );
+        };
+        self.table
+            .sync_rows(ui, keys_slice, |idx| keys_slice[idx], &mut bind_ctx);
 
-        let table_h = slot_rect.size.height.value();
-        if !has_rect || table_h <= 0.5 {
-            self.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
-        } else {
-            let effective_vp_len = if cap > 0 {
-                cap as f32 * eff_row_h
-            } else {
-                table_h
+        if let Some(target_y) = scroll_y_override
+            && (self.table.scroll_y() - target_y).abs() > 0.5
+            && self.table.set_scroll_y(ui.window, target_y)
+        {
+            let final_start = self.table.visible_range().start;
+            let mut resync_ctx = WatchRowBindCtx {
+                theme: &theme,
+                engine: bind_ctx.engine,
+                tier: self.width_tier,
+                range_start: final_start,
+                flash_actions: &[],
+                force_styles,
             };
-            self.scrollbar.sync(
-                ui.window,
-                effective_vp_len,
-                projected_len as f32 * eff_row_h,
-                scroll_offset_px,
-            );
+            self.table
+                .sync_rows(ui, keys_slice, |idx| keys_slice[idx], &mut resync_ctx);
         }
+
+        let vis_range = self.table.visible_range();
+        self.visible_count = vis_range.len();
+        self.last_slot_rect = self.table.viewport_rect(ui.window);
+        self.last_eff_row_h = eff_row_h;
+        self.last_logical_row_h = logical_h;
     }
 
     fn sync_overlay_heights(&mut self, window: &mut Window, eff_row_h: f32, hairline: f32) {
@@ -1489,10 +2129,6 @@ impl WatchlistView {
         if row_h_changed {
             self.last_overlay_row_h = eff_row_h;
             let _ = window.set_layout_style(self.hover_veil, row_overlay_layout(None, eff_row_h));
-            for slot in &self.rows {
-                let _ =
-                    window.set_layout_style(slot.flash_bar, row_overlay_layout(None, eff_row_h));
-            }
             let _ = window
                 .set_layout_style(self.hover_drag.handle, hover_drag_handle_layout(eff_row_h));
         }
@@ -1518,23 +2154,20 @@ impl WatchlistView {
             self.hide_hover_overlays(window);
             return;
         }
-        let slot_rect = window.node_screen_rect(self.table_slot);
-        if slot_rect.size.width.value() <= 1.0 || slot_rect.size.height.value() <= 1.0 {
+        let slot_rect = self.table.viewport_rect(window);
+        if !(slot_rect.size.width.value().is_finite()
+            && slot_rect.size.width.value() > 1.0
+            && slot_rect.size.height.value().is_finite()
+            && slot_rect.size.height.value() > 1.0)
+        {
             self.hide_hover_overlays(window);
             return;
         }
         let eff_h = effective_row_height(window, theme);
         let hairline = snap_hairline_px(1.0, window.scale().value().max(1.0));
         self.sync_overlay_heights(window, eff_h, hairline);
-        let (row_y, row_h) = row_vertical_span(
-            window,
-            self.rows.get(t.visible_slot).map(|r| r.row_node),
-            slot_rect,
-            eff_h,
-            t.visible_slot,
-        );
-        let local_y = row_y - slot_rect.origin.y.value();
-        let edge_y = local_y + row_h - hairline;
+        let local_y = (t.projected_index as f32) * eff_h - self.table.scroll_y();
+        let edge_y = local_y + eff_h - hairline;
 
         if !self.hover_visible || (self.last_hover_local_y - local_y).abs() > 0.25 {
             self.last_hover_local_y = local_y;
@@ -1597,21 +2230,21 @@ impl WatchlistView {
         &mut self,
         window: &mut Window,
         theme: &Theme,
-        target_visible_slot: Option<usize>,
+        target_projected: Option<usize>,
     ) {
-        let Some(slot_idx) = target_visible_slot else {
+        let Some(proj_idx) = target_projected else {
             if self.drag_indicator_visible {
                 self.drag_indicator_visible = false;
                 window.set_motion_scalar(self.drag_indicator, PropertyKind::Opacity, 0.0);
             }
             return;
         };
-        let slot_rect = window.node_screen_rect(self.table_slot);
-        if slot_rect.size.width.value() <= 1.0 {
+        let slot_rect = self.table.viewport_rect(window);
+        if !(slot_rect.size.width.value().is_finite() && slot_rect.size.width.value() > 1.0) {
             return;
         }
         let eff_h = effective_row_height(window, theme);
-        let local_y = (slot_idx as f32) * eff_h;
+        let local_y = (proj_idx as f32) * eff_h - self.table.scroll_y();
         window.set_motion_scalar(self.drag_indicator, PropertyKind::TranslateY, local_y);
         window.set_motion_scalar(self.drag_indicator, PropertyKind::Opacity, 1.0);
         self.drag_indicator_visible = true;
@@ -1654,31 +2287,22 @@ impl WatchlistView {
         self.last_footer_track_rect = track_rect;
         self.last_footer_reduce_motion = reduce_motion;
 
+        if force {
+            self.breadth_up_label
+                .sync_theme(window, theme, theme.palette.market_up);
+            self.breadth_down_label
+                .sync_theme(window, theme, theme.palette.market_down);
+            self.capacity_label
+                .sync_theme(window, theme, theme.palette.text_muted);
+        }
+
         if force || prev_stats.is_none_or(|p| p.up != stats.up) {
             let up_text = format_smolstr!("↑{}", stats.up);
-            if force || self.last_up_text != up_text {
-                self.last_up_text = up_text.clone();
-                window.set_text_content_paint_only(
-                    self.breadth_up_label,
-                    TextContent::styled(
-                        up_text,
-                        numeric_micro_style(theme, theme.palette.market_up, TextAlign::Start),
-                    ),
-                );
-            }
+            let _ = self.breadth_up_label.set_text(window, up_text.as_str());
         }
         if force || prev_stats.is_none_or(|p| p.down != stats.down) {
             let down_text = format_smolstr!("↓{}", stats.down);
-            if force || self.last_down_text != down_text {
-                self.last_down_text = down_text.clone();
-                window.set_text_content_paint_only(
-                    self.breadth_down_label,
-                    TextContent::styled(
-                        down_text,
-                        numeric_micro_style(theme, theme.palette.market_down, TextAlign::End),
-                    ),
-                );
-            }
+            let _ = self.breadth_down_label.set_text(window, down_text.as_str());
         }
         if force
             || prev_stats.is_none_or(|p| {
@@ -1691,16 +2315,7 @@ impl WatchlistView {
                 stats.unique_count,
                 MAX_WATCHLIST_ENTRIES
             );
-            if force || self.last_capacity_text != cap_text {
-                self.last_capacity_text = cap_text.clone();
-                window.set_text_content_paint_only(
-                    self.capacity_label,
-                    TextContent::styled(
-                        cap_text,
-                        numeric_micro_style(theme, theme.palette.text_muted, TextAlign::End),
-                    ),
-                );
-            }
+            let _ = self.capacity_label.set_text(window, cap_text.as_str());
         }
 
         let show_retry_all = stats.failed > 0;
@@ -1714,30 +2329,25 @@ impl WatchlistView {
                     "widget.watchlist.retry_all_failed",
                     count = stats.failed
                 );
-                if force || !self.retry_all_visible || self.last_retry_all_text != txt {
+                if !self.retry_all_visible {
                     self.retry_all_visible = true;
-                    self.last_retry_all_text = txt.clone();
-                    let _ =
-                        window.set_visual_style(self.retry_all_btn, retry_all_visual(theme, true));
-                    window.set_text_content_paint_only(
-                        self.retry_all_label,
-                        TextContent::styled(
-                            txt.clone(),
-                            micro_text_style(theme, theme.palette.danger, TextAlign::Center),
-                        ),
+                    let _ = window.set_layout_style(
+                        self.retry_all_wrap,
+                        LayoutStyle::default().row().align_center().flex_shrink(0.0),
                     );
-                    window.set_a11y(self.retry_all_btn, accesskit::Role::Button, txt, None);
-                    window.set_pointer_transparent(self.retry_all_btn, false);
-                    window.set_a11y_hidden(self.retry_all_btn, false);
+                    window.set_a11y_hidden(self.retry_all_wrap, false);
+                }
+                if force || self.last_retry_all_text != txt {
+                    self.last_retry_all_text = txt.clone();
+                    let _ = self.retry_all_btn.set_label(window, txt);
                 }
             }
         } else if self.retry_all_visible {
             self.retry_all_visible = false;
             self.last_retry_all_text = SmolStr::new_static("");
-            let _ = window.set_visual_style(self.retry_all_btn, retry_all_visual(theme, false));
-            window.set_pointer_transparent(self.retry_all_btn, true);
-            window.set_a11y_hidden(self.retry_all_btn, true);
-            window.set_text_paint_only(self.retry_all_label, "");
+            let _ =
+                window.set_layout_style(self.retry_all_wrap, LayoutStyle::default().display_none());
+            window.set_a11y_hidden(self.retry_all_wrap, true);
         }
 
         let tw = track_rect.size.width.value();
@@ -1876,7 +2486,7 @@ impl WatchlistView {
             }
             let target_name = list.display_name(lang);
             items.push((
-                IconName::ArrowRightOrLink(),
+                IconName::CaretLineRight,
                 format_smolstr!("{} · {target_name}", lang.text("widget.watchlist.move_to")),
                 false,
                 ViewAction::ContextMoveTo(id, idx),
@@ -2091,24 +2701,13 @@ impl WatchlistView {
             }
         }
 
-        let row_h = logical_row_height(&theme);
         let eff_row_h = effective_row_height(ui.window, &theme);
         let hairline = snap_hairline_px(1.0, ui.window.scale().value().max(1.0));
         self.sync_overlay_heights(ui.window, eff_row_h, hairline);
-        self.scrollbar.sync_theme(ui.window, &theme);
-        for slot in &mut self.rows {
-            let _ = ui
-                .window
-                .set_layout_style(slot.row_node, row_bar_layout(row_h));
-            Icon::new(IconName::PinFill)
-                .size(px(PIN_ICON_SIZE_PX))
-                .color(p.accent)
-                .update_node(ui.window, slot.pin_icon, p.accent);
-            slot.last_flash_up = None;
-            slot.last_price_dir = None;
-            slot.last_health_kind = u8::MAX;
-        }
-        self.last_chart_sig = None;
+        self.table.sync_theme(ui.window, &theme);
+        self.empty_notice
+            .sync_theme(ui.window, &theme, p.text_muted);
+        self.retry_all_btn.sync_theme(ui.window, &theme);
         self.last_footer_stats = None;
         self.sync_headers(
             ui.window,
@@ -2123,199 +2722,6 @@ impl WatchlistView {
 
     pub fn unmount(&mut self, window: &mut Window) {
         self.close_popup(window);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sync_table_chart_canvas(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        engine: &mut WatchlistEngine,
-        slot_rect: LogicalRect,
-        eff_row_h: f32,
-        has_rect: bool,
-        force: bool,
-    ) {
-        let visible_len = self.visible_keys_scratch.len();
-        if self.width_tier != WidthTier::UltraWide || !has_rect || visible_len == 0 {
-            self.last_spark_col_x = 0.0;
-            self.last_spark_col_w = 0.0;
-            self.last_range_col_x = 0.0;
-            self.last_range_col_w = 0.0;
-            if self.chart_has_content {
-                window.set_chart(self.table_chart_canvas, ChartContent::new());
-                self.chart_has_content = false;
-            }
-            self.last_chart_sig = None;
-            return;
-        }
-
-        let ((spark_col_x, spark_col_w), (range_col_x, range_col_w)) =
-            self.measure_ultrawide_col_spans(window, slot_rect);
-        self.last_spark_col_x = spark_col_x;
-        self.last_spark_col_w = spark_col_w;
-        self.last_range_col_x = range_col_x;
-        self.last_range_col_w = range_col_w;
-
-        if spark_col_w <= 1.0 && range_col_w <= 1.0 {
-            if self.chart_has_content {
-                window.set_chart(self.table_chart_canvas, ChartContent::new());
-                self.chart_has_content = false;
-            }
-            self.last_chart_sig = None;
-            return;
-        }
-
-        let p = theme.palette;
-        let mut sig = 0xcbf2_9ce4_8422_2325_u64;
-        sig = hash_u64(sig, (spark_col_x * 4.0).round() as i64 as u64);
-        sig = hash_u64(sig, (spark_col_w * 4.0).round() as i64 as u64);
-        sig = hash_u64(sig, (range_col_x * 4.0).round() as i64 as u64);
-        sig = hash_u64(sig, (range_col_w * 4.0).round() as i64 as u64);
-        sig = hash_u64(sig, (eff_row_h * 4.0).round() as i64 as u64);
-        sig = hash_color(sig, p.market_up);
-        sig = hash_color(sig, p.market_down);
-        sig = hash_color(sig, p.text_secondary);
-        sig = hash_color(sig, p.text_muted);
-        sig = hash_color(sig, p.text_primary);
-        sig = hash_color(sig, p.divider);
-
-        self.row_spans_scratch.clear();
-        for slot_idx in 0..visible_len {
-            let id = UniverseId(self.visible_keys_scratch[slot_idx]);
-            let (row_y, row_h) = row_vertical_span(
-                window,
-                self.rows.get(slot_idx).map(|r| r.row_node),
-                slot_rect,
-                eff_row_h,
-                slot_idx,
-            );
-            let local_y = row_y - slot_rect.origin.y.value();
-            self.row_spans_scratch.push((local_y, row_h));
-            let Some(entry) = engine.entry(id) else {
-                continue;
-            };
-            sig = hash_u64(sig, id.0 as u64);
-            sig = hash_u64(sig, u64::from(entry.route_loaded));
-            sig = hash_u64(sig, (local_y * 4.0).round() as i64 as u64);
-            sig = hash_u64(sig, (row_h * 4.0).round() as i64 as u64);
-            if entry.route_loaded {
-                let (dir_u8, range_q) = match &entry.metrics {
-                    Some(m) => {
-                        let rq = m
-                            .range_ratio
-                            .map_or(u16::MAX, |r| (r.clamp(0.0, 1.0) * 1000.0).round() as u16);
-                        (m.direction as u8, rq)
-                    }
-                    None => (PriceDirection::Flat as u8, u16::MAX),
-                };
-                sig = hash_u64(sig, entry.sparkline.version());
-                sig = hash_u64(sig, (dir_u8 as u64) | ((range_q as u64) << 8));
-            }
-        }
-
-        if !force && self.last_chart_sig == Some(sig) {
-            return;
-        }
-        self.last_chart_sig = Some(sig);
-
-        let mut mesh = ColoredMesh::default();
-        let mut polylines: Vec<PolylineLayer> = Vec::with_capacity(visible_len);
-        let mut discs: Vec<DiscInstance> = Vec::with_capacity(visible_len * 2);
-
-        let spark_x0 = spark_col_x + ((spark_col_w - SPARKLINE_W_PX) * 0.5).max(0.0);
-        let spark_w = SPARKLINE_W_PX.min(spark_col_w);
-        let range_x0 = range_col_x + ((range_col_w - RANGE_TRACK_W_PX) * 0.5).max(0.0);
-        let range_w = RANGE_TRACK_W_PX.min(range_col_w);
-
-        for slot_idx in 0..visible_len {
-            let id = UniverseId(self.visible_keys_scratch[slot_idx]);
-            let Some(entry) = engine.entry_mut(id) else {
-                continue;
-            };
-            if !entry.route_loaded {
-                continue;
-            }
-            let (local_y, row_h) = self.row_spans_scratch[slot_idx];
-            let dir = entry
-                .metrics
-                .as_ref()
-                .map_or(PriceDirection::Flat, |m| m.direction);
-
-            if spark_w > 2.0 && entry.sparkline.len() >= 2 {
-                let spark_color = match dir {
-                    PriceDirection::Up => p.market_up,
-                    PriceDirection::Down => p.market_down,
-                    PriceDirection::Flat => p.text_muted,
-                };
-                let sy = local_y + ((row_h - SPARKLINE_H_PX) * 0.5).max(0.0);
-                push_cached_sparkline_into_batch(
-                    SparklineDrawSpec {
-                        origin_x: spark_x0,
-                        origin_y: sy,
-                        width: spark_w,
-                        height: SPARKLINE_H_PX,
-                        color: spark_color,
-                    },
-                    &entry.sparkline,
-                    &mut entry.spark_cache,
-                    &mut mesh,
-                    &mut polylines,
-                    &mut discs,
-                );
-            }
-
-            if range_w > 4.0
-                && let Some(ratio) = entry.metrics.as_ref().and_then(|m| m.range_ratio)
-            {
-                let delta_color = match dir {
-                    PriceDirection::Up => p.market_up,
-                    PriceDirection::Down => p.market_down,
-                    PriceDirection::Flat => p.text_secondary,
-                };
-                let r = ratio.clamp(0.0, 1.0);
-                let track_h = 3.0;
-                let track_y = local_y + (row_h - track_h) * 0.5;
-                let fill_w = (range_w * r).max(2.0).min(range_w);
-                push_mesh_rect(&mut mesh, range_x0, track_y, range_w, track_h, p.divider);
-                push_mesh_rect(&mut mesh, range_x0, track_y, fill_w, track_h, delta_color);
-                let dot_r = RANGE_DOT_PX * 0.5;
-                let dot_cx = range_x0 + dot_r + (range_w - RANGE_DOT_PX).max(0.0) * r;
-                let dot_cy = local_y + row_h * 0.5;
-                discs.push(DiscInstance::new(
-                    LogicalPoint::new(px(dot_cx), px(dot_cy)),
-                    dot_r,
-                    p.text_primary,
-                ));
-            }
-        }
-
-        let mut content = ChartContent::new();
-        if !mesh.indices.is_empty() {
-            content.push_mesh(mesh);
-        }
-        for poly in polylines {
-            content.push_polyline(poly);
-        }
-        if !discs.is_empty() {
-            content.push_discs(discs);
-        }
-        let has_layers = !content.layers.is_empty();
-        if has_layers || self.chart_has_content {
-            window.set_chart(self.table_chart_canvas, content);
-            self.chart_has_content = has_layers;
-        }
-    }
-}
-
-trait IconNameExt {
-    #[allow(non_snake_case)]
-    fn ArrowRightOrLink() -> IconName;
-}
-
-impl IconNameExt for IconName {
-    fn ArrowRightOrLink() -> IconName {
-        IconName::CaretLineRight
     }
 }
 
@@ -2451,11 +2857,13 @@ fn row_bar_layout(height_px: f32) -> LayoutStyle {
 }
 
 fn col_track_base(col: WatchColumn) -> LayoutStyle {
-    let base = LayoutStyle::default()
+    let mut base = LayoutStyle::default()
         .row()
         .height_percent(1.0)
-        .align_center()
-        .overflow_hidden();
+        .align_center();
+    if col == WatchColumn::Instrument {
+        base = base.overflow_hidden();
+    }
     let left_inset = LogicalEdges {
         left: px(CELL_EDGE_INSET_PX),
         right: px(0.0),
@@ -2733,24 +3141,27 @@ fn mount_header_col(
         ui.set_cursor(root, Cursor::Pointer);
         ui.window
             .set_state_style(root, header_hover_state_style(&theme));
-        let q_click = Rc::clone(&actions);
-        wire_click_handler(ui, root, false, move || {
-            q_click.borrow_mut().push(ViewAction::ToggleSort(sc));
-        });
-        let q_hover = actions;
+        let q = actions;
         ui.window
             .on_event(root, EventPhase::Target, move |ev, _| match ev.event {
                 RoutedEvent::PointerEnter { .. } => {
-                    q_hover
-                        .borrow_mut()
-                        .push(ViewAction::HeaderHover(col, true));
+                    q.borrow_mut().push(ViewAction::HeaderHover(col, true));
                     Propagation::Continue
                 }
                 RoutedEvent::PointerLeave => {
-                    q_hover
-                        .borrow_mut()
-                        .push(ViewAction::HeaderHover(col, false));
+                    q.borrow_mut().push(ViewAction::HeaderHover(col, false));
                     Propagation::Continue
+                }
+                RoutedEvent::Click {
+                    button: PointerButton::Primary,
+                    ..
+                }
+                | RoutedEvent::KeyDown {
+                    key: KeyCode::Enter | KeyCode::Space,
+                    ..
+                } => {
+                    q.borrow_mut().push(ViewAction::ToggleSort(sc));
+                    Propagation::Stop
                 }
                 _ => Propagation::Continue,
             });
@@ -2828,95 +3239,52 @@ fn mount_header_col(
     }
 }
 
-fn wire_table_slot_events(
+fn wire_table_drag_and_pointer(
     ui: &mut UiContext<'_>,
     table_slot: NodeId,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     dragging_active: Rc<Cell<bool>>,
+    last_pointer_pos: Rc<Cell<Option<LogicalPoint>>>,
 ) {
-    let pressed_in_table = Rc::new(Cell::new(false));
     for phase in [EventPhase::Target, EventPhase::Bubble] {
         let q = Rc::clone(&actions);
-        let pressed = Rc::clone(&pressed_in_table);
         let dragging = Rc::clone(&dragging_active);
+        let ptr_pos = Rc::clone(&last_pointer_pos);
         ui.window
             .on_event(table_slot, phase, move |ev, win| match ev.event {
                 RoutedEvent::PointerMove { position, .. } => {
-                    q.borrow_mut().push(ViewAction::TablePointerMove(position));
+                    ptr_pos.set(Some(position));
+                    if dragging.get() {
+                        q.borrow_mut().push(ViewAction::DragMove(position));
+                    }
                     Propagation::Continue
                 }
                 RoutedEvent::PointerLeave if phase == EventPhase::Target => {
-                    pressed.set(false);
-                    q.borrow_mut().push(ViewAction::TablePointerLeave);
+                    ptr_pos.set(None);
                     Propagation::Continue
                 }
                 RoutedEvent::PointerDown {
-                    position,
-                    button: PointerButton::Primary,
+                    button: PointerButton::Primary | PointerButton::Secondary,
                     ..
-                } if phase == EventPhase::Target => {
+                } => {
                     if win.focused_node().is_some() {
                         let _ = win.blur_focus();
                     }
-                    let rect = win.node_screen_rect(table_slot);
-                    let rel_y = position.y.value() - rect.origin.y.value();
-                    if rel_y >= 0.0 && rect.size.height.value() > 1.0 {
-                        pressed.set(true);
-                    }
-                    Propagation::Stop
+                    Propagation::Continue
                 }
                 RoutedEvent::PointerUp {
                     position,
                     button: PointerButton::Primary,
                     ..
-                } => {
-                    if dragging.get() {
-                        win.release_pointer(table_slot);
-                        dragging.set(false);
-                        pressed.set(false);
-                        q.borrow_mut().push(ViewAction::FinishDrag(position));
-                        return Propagation::Stop;
-                    }
-                    if phase == EventPhase::Target && pressed.replace(false) {
-                        let rect = win.node_screen_rect(table_slot);
-                        let rel_y = position.y.value() - rect.origin.y.value();
-                        if rel_y >= 0.0 && rel_y < rect.size.height.value() {
-                            q.borrow_mut().push(ViewAction::ClickAt(position));
-                        }
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
-                }
-                RoutedEvent::PointerDown {
-                    position,
-                    button: PointerButton::Secondary,
-                    ..
-                } if phase == EventPhase::Target => {
-                    if win.focused_node().is_some() {
-                        let _ = win.blur_focus();
-                    }
-                    q.borrow_mut()
-                        .push(ViewAction::OpenRowContextMenu(position));
+                } if dragging.get() => {
+                    win.release_pointer(table_slot);
+                    dragging.set(false);
+                    q.borrow_mut().push(ViewAction::FinishDrag(position));
                     Propagation::Stop
-                }
-                RoutedEvent::Scroll { delta_y, .. } => {
-                    if delta_y.is_finite() && delta_y.abs() > 0.01 {
-                        q.borrow_mut().push(ViewAction::Scroll(delta_y));
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
                 }
                 _ => Propagation::Continue,
             });
     }
-}
-
-fn retry_all_visual(theme: &Theme, visible: bool) -> VisualStyle {
-    let p = theme.palette;
-    VisualStyle::default()
-        .with_background(p.danger.with_opacity(0.16))
-        .with_radius(theme.radius.base)
-        .with_opacity(if visible { 1.0 } else { 0.0 })
 }
 
 fn hover_drag_handle_layout(row_h: f32) -> LayoutStyle {
@@ -2961,18 +3329,21 @@ fn mount_hover_drag_handle(
     ui.window.set_pointer_transparent(icon, true);
 
     ui.window
-        .on_event(handle, EventPhase::Target, move |ev, win| {
-            if let RoutedEvent::PointerDown {
+        .on_event(handle, EventPhase::Target, move |ev, win| match ev.event {
+            RoutedEvent::PointerDown {
                 button: PointerButton::Primary,
                 ..
-            } = ev.event
-            {
+            } => {
                 dragging_active.set(true);
                 win.capture_pointer_with_cursor(table_slot, Cursor::Grabbing);
                 actions.borrow_mut().push(ViewAction::BeginDrag);
-                return Propagation::Stop;
+                Propagation::Stop
             }
-            Propagation::Continue
+            RoutedEvent::Click {
+                button: PointerButton::Primary,
+                ..
+            } => Propagation::Stop,
+            _ => Propagation::Continue,
         });
 
     HoverDragDom {
@@ -2980,217 +3351,6 @@ fn mount_hover_drag_handle(
         icon,
         visible: false,
         last_y: -1.0,
-    }
-}
-
-fn mount_row_slot(
-    ui: &mut UiContext<'_>,
-    backdrop_layer: NodeId,
-    rows_layer: NodeId,
-    slot_idx: usize,
-    row_h: f32,
-    eff_row_h: f32,
-    tier: WidthTier,
-) -> RowSlotDom {
-    let theme = ui.theme.clone();
-    let p = theme.palette;
-
-    let flash_bar = mount_row_overlay_node(
-        ui,
-        backdrop_layer,
-        None,
-        eff_row_h,
-        VisualStyle::default().with_background(p.market_up),
-    );
-
-    let row_node = ui.mount_box(
-        rows_layer,
-        row_bar_layout(row_h).relative(),
-        VisualStyle::default().with_opacity(0.0),
-    );
-    ui.window.set_pointer_transparent(row_node, true);
-    ui.set_a11y(
-        row_node,
-        accesskit::Role::Row,
-        format_smolstr!("row {slot_idx}"),
-        None,
-    );
-    ui.set_a11y_hidden(row_node, true);
-
-    let c0 = mount_row_cell(ui, row_node, WatchColumn::Pin, tier);
-    let c1 = mount_row_cell(ui, row_node, WatchColumn::Instrument, tier);
-    let c2 = mount_row_cell(ui, row_node, WatchColumn::Sparkline, tier);
-    let c3 = mount_row_cell(ui, row_node, WatchColumn::Price, tier);
-    let c4 = mount_row_cell(ui, row_node, WatchColumn::Change, tier);
-    let c5 = mount_row_cell(ui, row_node, WatchColumn::ChangePercent, tier);
-    let c6 = mount_row_cell(ui, row_node, WatchColumn::RangeBar, tier);
-    let c7 = mount_row_cell(ui, row_node, WatchColumn::Volume, tier);
-    let c8 = mount_row_cell(ui, row_node, WatchColumn::Notional, tier);
-
-    let pin_icon = Icon::new(IconName::PinFill)
-        .size(px(PIN_ICON_SIZE_PX))
-        .color(p.accent)
-        .mount(ui, c0);
-    ui.window.set_pointer_transparent(pin_icon, true);
-    ui.set_a11y_hidden(pin_icon, true);
-    let _ = ui
-        .window
-        .set_visual_style(pin_icon, VisualStyle::default().with_opacity(0.0));
-
-    let venue_icon = Icon::new(IconName::BrandBinance)
-        .size(px(12.0))
-        .color(p.text_secondary)
-        .mount(ui, c1);
-    ui.window.set_pointer_transparent(venue_icon, true);
-    ui.set_a11y_hidden(venue_icon, true);
-
-    let symbol_node = ui.mount_text_styled(
-        c1,
-        SmolStr::new_static(""),
-        label_text_style(&theme, p.text_primary),
-        LayoutStyle::default()
-            .flex_grow(1.0)
-            .flex_basis(px(0.0))
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(symbol_node, true);
-
-    let health_dot = ui.mount_box(
-        c1,
-        LayoutStyle::default()
-            .size(px(5.0), px(5.0))
-            .flex_shrink(0.0),
-        VisualStyle::default()
-            .with_background(p.warning)
-            .with_radius(theme.radius.pill)
-            .with_opacity(0.0),
-    );
-    ui.window.set_pointer_transparent(health_dot, true);
-    ui.set_a11y_hidden(health_dot, true);
-
-    let price_node = ui.mount_text_styled(
-        c3,
-        SmolStr::new_static(""),
-        numeric_cell_style(&theme, p.text_primary),
-        LayoutStyle::default()
-            .width_percent(1.0)
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(price_node, true);
-
-    let change_node = ui.mount_text_styled(
-        c4,
-        SmolStr::new_static(""),
-        numeric_cell_style(&theme, p.text_secondary),
-        LayoutStyle::default()
-            .width_percent(1.0)
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(change_node, true);
-
-    let pct_text = ui.mount_text_styled(
-        c5,
-        SmolStr::new_static(""),
-        numeric_cell_style(&theme, p.text_secondary),
-        LayoutStyle::default()
-            .width_percent(1.0)
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(pct_text, true);
-
-    let range_na = ui.mount_text_styled(
-        c6,
-        SmolStr::new_static(""),
-        micro_text_style(&theme, p.text_muted, TextAlign::Center),
-        LayoutStyle::default().width_percent(1.0).overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(range_na, true);
-    ui.set_a11y_hidden(range_na, true);
-
-    let volume_node = ui.mount_text_styled(
-        c7,
-        SmolStr::new_static(""),
-        numeric_cell_style(&theme, p.text_primary),
-        LayoutStyle::default()
-            .width_percent(1.0)
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(volume_node, true);
-
-    let notional_node = ui.mount_text_styled(
-        c8,
-        SmolStr::new_static(""),
-        numeric_cell_style(&theme, p.text_primary),
-        LayoutStyle::default()
-            .width_percent(1.0)
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(notional_node, true);
-
-    let unloaded_notice = ui.mount_text_styled(
-        row_node,
-        SmolStr::new_static(""),
-        meta_text_style(&theme, p.text_muted, TextAlign::End),
-        LayoutStyle::default()
-            .absolute()
-            .inset_xy(px(0.0), px(0.0))
-            .width_percent(1.0)
-            .height_percent(1.0)
-            .padding(LogicalEdges {
-                left: px(160.0),
-                right: px(ROW_PAD_RIGHT_PX + CELL_EDGE_INSET_PX),
-                top: px(6.0),
-                bottom: px(0.0),
-            })
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(unloaded_notice, true);
-    ui.set_a11y_hidden(unloaded_notice, true);
-
-    RowSlotDom {
-        flash_bar,
-        row_node,
-        cells: [c0, c1, c2, c3, c4, c5, c6, c7, c8],
-        pin_icon,
-        venue_icon,
-        symbol_node,
-        health_dot,
-        price_node,
-        change_node,
-        pct_text,
-        range_na,
-        volume_node,
-        notional_node,
-        unloaded_notice,
-        active: false,
-        bound_id: None,
-        last_data_version: 0,
-        last_tier: None,
-        numeric_cleared: true,
-        last_pinned: false,
-        last_loaded: true,
-        last_icon: None,
-        last_symbol: SmolStr::new_static(""),
-        last_health_kind: u8::MAX,
-        last_price: SmolStr::new_static(""),
-        last_price_dim: None,
-        last_price_dir: None,
-        last_change: SmolStr::new_static(""),
-        last_change_dim: None,
-        last_pct: SmolStr::new_static(""),
-        last_range_na: false,
-        last_volume: SmolStr::new_static(""),
-        last_notional: SmolStr::new_static(""),
-        last_unloaded_text: SmolStr::new_static(""),
-        last_flash_up: None,
-        flash_active: false,
-        last_local_y: -1.0,
     }
 }
 
@@ -3219,640 +3379,6 @@ fn mount_row_cell(
     cell
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sync_row_slot(
-    window: &mut Window,
-    theme: &Theme,
-    slot: &mut RowSlotDom,
-    slot_idx: usize,
-    entry: &mut UniverseEntry,
-    is_pinned: bool,
-    tier: WidthTier,
-    slot_rect: LogicalRect,
-    eff_row_h: f32,
-    has_rect: bool,
-    flash_action: SlotFlashAction,
-    force: bool,
-) {
-    let p = theme.palette;
-    let rebind = !slot.active || slot.bound_id != Some(entry.id);
-    if !slot.active || force {
-        slot.active = true;
-        let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(1.0));
-        window.set_a11y_hidden(slot.row_node, false);
-    }
-    slot.bound_id = Some(entry.id);
-
-    if rebind || force || slot.last_pinned != is_pinned {
-        slot.last_pinned = is_pinned;
-        let _ = window.set_visual_style(
-            slot.pin_icon,
-            VisualStyle::default().with_opacity(if is_pinned { 1.0 } else { 0.0 }),
-        );
-    }
-
-    if rebind || force || slot.last_icon != Some(entry.venue_icon) {
-        slot.last_icon = Some(entry.venue_icon);
-        Icon::new(entry.venue_icon)
-            .size(px(12.0))
-            .color(p.text_secondary)
-            .update_node(window, slot.venue_icon, p.text_secondary);
-    }
-
-    if rebind
-        || force
-        || slot.last_symbol != entry.instrument_label
-        || slot.last_loaded != entry.route_loaded
-    {
-        slot.last_symbol = entry.instrument_label.clone();
-        let sym_color = if entry.route_loaded {
-            p.text_primary
-        } else {
-            p.text_muted
-        };
-        window.set_text_content_paint_only(
-            slot.symbol_node,
-            TextContent::styled(
-                entry.instrument_label.clone(),
-                label_text_style(theme, sym_color),
-            ),
-        );
-        window.set_a11y(
-            slot.row_node,
-            accesskit::Role::Row,
-            format_smolstr!("row {slot_idx} {}", entry.instrument_label),
-            None,
-        );
-    }
-
-    let health_kind = match entry.health {
-        StreamHealth::Live => 0,
-        StreamHealth::Loading | StreamHealth::Reconnecting(_) | StreamHealth::Resyncing => 1,
-        StreamHealth::Failed(_) => 2,
-        StreamHealth::Unloaded => 3,
-    };
-    if rebind || force || slot.last_health_kind != health_kind {
-        slot.last_health_kind = health_kind;
-        match health_kind {
-            0 => {
-                let _ = window
-                    .set_visual_style(slot.health_dot, VisualStyle::default().with_opacity(0.0));
-            }
-            1 => {
-                let _ = window.set_visual_style(
-                    slot.health_dot,
-                    VisualStyle::default()
-                        .with_background(p.warning)
-                        .with_radius(theme.radius.pill)
-                        .with_opacity(1.0),
-                );
-            }
-            2 => {
-                let _ = window.set_visual_style(
-                    slot.health_dot,
-                    VisualStyle::default()
-                        .with_background(p.danger)
-                        .with_radius(theme.radius.pill)
-                        .with_opacity(1.0),
-                );
-            }
-            _ => {
-                let _ = window.set_visual_style(
-                    slot.health_dot,
-                    VisualStyle::default()
-                        .with_background(p.text_muted)
-                        .with_radius(theme.radius.pill)
-                        .with_opacity(0.8),
-                );
-            }
-        }
-    }
-
-    let was_loaded = slot.last_loaded;
-    slot.last_loaded = entry.route_loaded;
-
-    if !entry.route_loaded {
-        if rebind || force || slot.last_unloaded_text != entry.unloaded_notice {
-            slot.last_unloaded_text = entry.unloaded_notice.clone();
-            window.set_text_content_paint_only(
-                slot.unloaded_notice,
-                TextContent::styled(
-                    entry.unloaded_notice.clone(),
-                    meta_text_style(theme, p.text_muted, TextAlign::End),
-                ),
-            );
-            window.set_a11y_hidden(slot.unloaded_notice, false);
-        }
-        if rebind || was_loaded || force || !slot.numeric_cleared {
-            clear_numeric_cells(window, slot);
-        }
-        apply_slot_flash(window, theme, slot, SlotFlashAction::EnsureOff, force);
-        return;
-    }
-
-    if !slot.last_unloaded_text.is_empty() {
-        slot.last_unloaded_text = SmolStr::new_static("");
-        window.set_text_paint_only(slot.unloaded_notice, "");
-        window.set_a11y_hidden(slot.unloaded_notice, true);
-    }
-
-    if !rebind
-        && !force
-        && was_loaded
-        && slot.last_data_version == entry.data_version
-        && slot.last_tier == Some(tier)
-    {
-        sync_flash_geometry_and_action(
-            window,
-            theme,
-            slot,
-            slot_idx,
-            slot_rect,
-            eff_row_h,
-            has_rect,
-            flash_action,
-            force,
-        );
-        return;
-    }
-    slot.last_data_version = entry.data_version;
-    slot.last_tier = Some(tier);
-    slot.numeric_cleared = false;
-
-    let (dir, range_is_none) = match entry.metrics {
-        Some(m) => (m.direction, m.range_ratio.is_none()),
-        None => {
-            let empty = FormattedSpanText::empty_placeholder();
-            sync_placeholder_cells(window, theme, slot, &empty, tier, force);
-            sync_flash_geometry_and_action(
-                window,
-                theme,
-                slot,
-                slot_idx,
-                slot_rect,
-                eff_row_h,
-                has_rect,
-                flash_action,
-                force,
-            );
-            return;
-        }
-    };
-    let Some(cached) = entry.ensure_formatted(width_tier_format_mask(tier)) else {
-        let empty = FormattedSpanText::empty_placeholder();
-        sync_placeholder_cells(window, theme, slot, &empty, tier, force);
-        sync_flash_geometry_and_action(
-            window,
-            theme,
-            slot,
-            slot_idx,
-            slot_rect,
-            eff_row_h,
-            has_rect,
-            flash_action,
-            force,
-        );
-        return;
-    };
-
-    let dir_changed = rebind || force || slot.last_price_dir != Some(dir);
-    slot.last_price_dir = Some(dir);
-
-    let price_color = match dir {
-        PriceDirection::Up => p.market_up,
-        PriceDirection::Down => p.market_down,
-        PriceDirection::Flat => p.text_primary,
-    };
-    let delta_color = match dir {
-        PriceDirection::Up => p.market_up,
-        PriceDirection::Down => p.market_down,
-        PriceDirection::Flat => p.text_secondary,
-    };
-
-    if dir_changed
-        || slot.last_price != cached.price.text
-        || slot.last_price_dim != cached.price.dim_start
-    {
-        slot.last_price = cached.price.text.clone();
-        slot.last_price_dim = cached.price.dim_start;
-        window.set_text_content_paint_only(
-            slot.price_node,
-            build_dimmed_text(
-                &cached.price,
-                numeric_cell_style(theme, price_color),
-                p.text_dim,
-            ),
-        );
-    }
-
-    if tier.shows_column(WatchColumn::Change)
-        && (dir_changed
-            || slot.last_change != cached.change.text
-            || slot.last_change_dim != cached.change.dim_start)
-    {
-        slot.last_change = cached.change.text.clone();
-        slot.last_change_dim = cached.change.dim_start;
-        window.set_text_content_paint_only(
-            slot.change_node,
-            build_dimmed_text(
-                &cached.change,
-                numeric_cell_style(theme, delta_color),
-                p.text_dim,
-            ),
-        );
-    }
-
-    if dir_changed || slot.last_pct != cached.pct {
-        slot.last_pct = cached.pct.clone();
-        window.set_text_content_paint_only(
-            slot.pct_text,
-            TextContent::styled(cached.pct.clone(), numeric_cell_style(theme, delta_color)),
-        );
-    }
-
-    if tier.shows_column(WatchColumn::Volume)
-        && (rebind || force || slot.last_volume != cached.volume)
-    {
-        let col = if cached.volume == "--" {
-            p.text_muted
-        } else {
-            p.text_primary
-        };
-        slot.last_volume = cached.volume.clone();
-        window.set_text_content_paint_only(
-            slot.volume_node,
-            TextContent::styled(cached.volume.clone(), numeric_cell_style(theme, col)),
-        );
-    }
-
-    if tier.shows_column(WatchColumn::Notional)
-        && (rebind || force || slot.last_notional != cached.notional)
-    {
-        let col = if cached.notional == "--" {
-            p.text_muted
-        } else {
-            p.text_primary
-        };
-        slot.last_notional = cached.notional.clone();
-        window.set_text_content_paint_only(
-            slot.notional_node,
-            TextContent::styled(cached.notional.clone(), numeric_cell_style(theme, col)),
-        );
-    }
-
-    if tier.shows_column(WatchColumn::RangeBar) {
-        let show_na = range_is_none;
-        if rebind || force || slot.last_range_na != show_na {
-            slot.last_range_na = show_na;
-            if show_na {
-                window.set_text_content_paint_only(
-                    slot.range_na,
-                    TextContent::styled(
-                        SmolStr::new_static("--"),
-                        micro_text_style(theme, p.text_muted, TextAlign::Center),
-                    ),
-                );
-            } else {
-                window.set_text_paint_only(slot.range_na, "");
-            }
-        }
-    }
-
-    sync_flash_geometry_and_action(
-        window,
-        theme,
-        slot,
-        slot_idx,
-        slot_rect,
-        eff_row_h,
-        has_rect,
-        flash_action,
-        force,
-    );
-}
-
-struct SparklineDrawSpec {
-    origin_x: f32,
-    origin_y: f32,
-    width: f32,
-    height: f32,
-    color: Color,
-}
-
-fn push_cached_sparkline_into_batch(
-    spec: SparklineDrawSpec,
-    ring: &SparklineRing,
-    cache: &mut CachedSparkGeom,
-    mesh: &mut ColoredMesh,
-    polylines: &mut Vec<PolylineLayer>,
-    discs: &mut Vec<DiscInstance>,
-) {
-    let n = ring.len();
-    if n < 2 {
-        return;
-    }
-    let spark_ver = ring.version();
-    let x0_q = (spec.origin_x * 4.0).round() as i32;
-    let w_q = (spec.width * 4.0).round() as i32;
-
-    let shape_dirty = cache.spark_ver != spark_ver
-        || cache.x0_q != x0_q
-        || cache.w_q != w_q
-        || cache.pts.len() != n;
-
-    if shape_dirty {
-        cache.spark_ver = spark_ver;
-        cache.x0_q = x0_q;
-        cache.w_q = w_q;
-        cache.origin_y = spec.origin_y;
-        cache.pts.clear();
-        cache.pts.reserve(n);
-        let lo = ring.min();
-        let hi = ring.max();
-        let span = hi - lo;
-        let pad_y = 2.0;
-        let inner_h = (spec.height - pad_y * 2.0).max(2.0);
-        let step_x = spec.width / ((n - 1) as f32);
-        for i in 0..n {
-            let v = ring.get(i);
-            let norm = if span > 1e-6 {
-                ((v - lo) / span).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let x = spec.origin_x + (i as f32) * step_x;
-            let y = spec.origin_y + pad_y + (1.0 - norm) * inner_h;
-            cache.pts.push(LogicalPoint::new(px(x), px(y)));
-        }
-    } else if (cache.origin_y - spec.origin_y).abs() > 0.01 {
-        let dy = spec.origin_y - cache.origin_y;
-        cache.origin_y = spec.origin_y;
-        for pt in &mut cache.pts {
-            pt.y = px(pt.y.0 + dy);
-        }
-    }
-
-    let base = mesh.vertices.len() as u32;
-    let base_y = spec.origin_y + spec.height - 1.0;
-    let top_col = spec.color.with_opacity(0.22);
-    let bot_col = spec.color.with_opacity(0.0);
-    mesh.vertices.reserve(n * 2);
-    mesh.indices.reserve((n - 1) * 6);
-    for pt in &cache.pts {
-        mesh.vertices
-            .push(ColoredVertex::new(pt.x.0, pt.y.0, top_col));
-        mesh.vertices
-            .push(ColoredVertex::new(pt.x.0, base_y, bot_col));
-    }
-    for i in 0..n - 1 {
-        let b = base + (i * 2) as u32;
-        mesh.indices
-            .extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
-    }
-    let last_pt = *cache.pts.last().expect("at least 2 points");
-    polylines.push(PolylineLayer::new(cache.pts.clone(), px(1.25), spec.color));
-    discs.push(DiscInstance::new(last_pt, 1.8, spec.color));
-}
-
-fn push_mesh_rect(mesh: &mut ColoredMesh, x: f32, y: f32, w: f32, h: f32, color: Color) {
-    if w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let base = mesh.vertices.len() as u32;
-    mesh.vertices.push(ColoredVertex::new(x, y, color));
-    mesh.vertices.push(ColoredVertex::new(x + w, y, color));
-    mesh.vertices.push(ColoredVertex::new(x + w, y + h, color));
-    mesh.vertices.push(ColoredVertex::new(x, y + h, color));
-    mesh.indices
-        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-}
-
-#[inline(always)]
-fn hash_u64(h: u64, v: u64) -> u64 {
-    (h ^ v).wrapping_mul(0x0000_0100_0000_01b3)
-}
-
-#[inline(always)]
-fn hash_color(h: u64, c: Color) -> u64 {
-    let [r, g, b, a] = c.to_srgb_u8();
-    hash_u64(
-        h,
-        (r as u64) | ((g as u64) << 8) | ((b as u64) << 16) | ((a as u64) << 24),
-    )
-}
-
-fn sync_placeholder_cells(
-    window: &mut Window,
-    theme: &Theme,
-    slot: &mut RowSlotDom,
-    empty: &FormattedSpanText,
-    tier: WidthTier,
-    force: bool,
-) {
-    let muted = theme.palette.text_muted;
-    if force || slot.last_price != empty.text {
-        slot.last_price = empty.text.clone();
-        slot.last_price_dim = None;
-        slot.last_price_dir = Some(PriceDirection::Flat);
-        window.set_text_content_paint_only(
-            slot.price_node,
-            TextContent::styled(empty.text.clone(), numeric_cell_style(theme, muted)),
-        );
-    }
-    if force || slot.last_change != empty.text {
-        slot.last_change = empty.text.clone();
-        slot.last_change_dim = None;
-        window.set_text_content_paint_only(
-            slot.change_node,
-            TextContent::styled(empty.text.clone(), numeric_cell_style(theme, muted)),
-        );
-    }
-    if force || slot.last_pct != empty.text {
-        slot.last_pct = empty.text.clone();
-        window.set_text_content_paint_only(
-            slot.pct_text,
-            TextContent::styled(empty.text.clone(), numeric_cell_style(theme, muted)),
-        );
-    }
-    if force || slot.last_volume != empty.text {
-        slot.last_volume = empty.text.clone();
-        window.set_text_content_paint_only(
-            slot.volume_node,
-            TextContent::styled(empty.text.clone(), numeric_cell_style(theme, muted)),
-        );
-    }
-    if force || slot.last_notional != empty.text {
-        slot.last_notional = empty.text.clone();
-        window.set_text_content_paint_only(
-            slot.notional_node,
-            TextContent::styled(empty.text.clone(), numeric_cell_style(theme, muted)),
-        );
-    }
-    if tier.shows_column(WatchColumn::RangeBar) && (force || !slot.last_range_na) {
-        slot.last_range_na = true;
-        window.set_text_content_paint_only(
-            slot.range_na,
-            TextContent::styled(
-                SmolStr::new_static("--"),
-                micro_text_style(theme, muted, TextAlign::Center),
-            ),
-        );
-    }
-}
-
-fn clear_numeric_cells(window: &mut Window, slot: &mut RowSlotDom) {
-    slot.numeric_cleared = true;
-    slot.last_data_version = 0;
-    slot.last_price = SmolStr::new_static("");
-    slot.last_change = SmolStr::new_static("");
-    slot.last_pct = SmolStr::new_static("");
-    slot.last_volume = SmolStr::new_static("");
-    slot.last_notional = SmolStr::new_static("");
-    slot.last_range_na = false;
-    window.set_text_paint_only(slot.price_node, "");
-    window.set_text_paint_only(slot.change_node, "");
-    window.set_text_paint_only(slot.pct_text, "");
-    window.set_text_paint_only(slot.volume_node, "");
-    window.set_text_paint_only(slot.notional_node, "");
-    window.set_text_paint_only(slot.range_na, "");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sync_flash_geometry_and_action(
-    window: &mut Window,
-    theme: &Theme,
-    slot: &mut RowSlotDom,
-    slot_idx: usize,
-    slot_rect: LogicalRect,
-    eff_row_h: f32,
-    has_rect: bool,
-    action: SlotFlashAction,
-    force: bool,
-) {
-    if has_rect {
-        let (row_y, _row_h) =
-            row_vertical_span(window, Some(slot.row_node), slot_rect, eff_row_h, slot_idx);
-        let local_y = row_y - slot_rect.origin.y.value();
-        if force || (slot.last_local_y - local_y).abs() > 0.25 {
-            slot.last_local_y = local_y;
-            window.set_motion_scalar(slot.flash_bar, PropertyKind::TranslateY, local_y);
-        }
-        apply_slot_flash(window, theme, slot, action, force);
-    } else {
-        apply_slot_flash(window, theme, slot, SlotFlashAction::EnsureOff, force);
-    }
-}
-
-fn apply_slot_flash(
-    window: &mut Window,
-    theme: &Theme,
-    slot: &mut RowSlotDom,
-    action: SlotFlashAction,
-    force: bool,
-) {
-    match action {
-        SlotFlashAction::TriggerFresh {
-            is_up,
-            peak_opacity,
-            duration_s,
-        } => {
-            if force || slot.last_flash_up != Some(is_up) {
-                let col = theme.market_color(is_up);
-                let _ = window
-                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
-                slot.last_flash_up = Some(is_up);
-            }
-            window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
-            window.animate_scalar(
-                Some(slot.flash_bar),
-                PropertyKind::Opacity,
-                peak_opacity,
-                0.0,
-                TransitionCurve::Timed {
-                    duration_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-            slot.flash_active = true;
-        }
-        SlotFlashAction::KeepRunning => {
-            slot.flash_active = true;
-        }
-        SlotFlashAction::TransferRemaining {
-            is_up,
-            from_opacity,
-            remaining_s,
-        } => {
-            if force || slot.last_flash_up != Some(is_up) {
-                let col = theme.market_color(is_up);
-                let _ = window
-                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
-                slot.last_flash_up = Some(is_up);
-            }
-            window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
-            window.animate_scalar(
-                Some(slot.flash_bar),
-                PropertyKind::Opacity,
-                from_opacity,
-                0.0,
-                TransitionCurve::Timed {
-                    duration_s: remaining_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-            slot.flash_active = true;
-        }
-        SlotFlashAction::EnsureOff => {
-            if slot.flash_active {
-                window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-                slot.flash_active = false;
-            }
-        }
-    }
-}
-
-fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
-    if !slot.active {
-        return;
-    }
-    slot.active = false;
-    slot.bound_id = None;
-    slot.last_pinned = false;
-    slot.last_symbol = SmolStr::new_static("");
-    slot.last_unloaded_text = SmolStr::new_static("");
-    slot.flash_active = false;
-    let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
-    window.set_a11y_hidden(slot.row_node, true);
-    window.set_a11y_hidden(slot.unloaded_notice, true);
-    window.set_text_paint_only(slot.symbol_node, "");
-    window.set_text_paint_only(slot.unloaded_notice, "");
-    let _ = window.set_visual_style(slot.pin_icon, VisualStyle::default().with_opacity(0.0));
-    let _ = window.set_visual_style(slot.health_dot, VisualStyle::default().with_opacity(0.0));
-    window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-    clear_numeric_cells(window, slot);
-}
-
-fn build_dimmed_text(val: &FormattedSpanText, style: TextStyle, dim_color: Color) -> TextContent {
-    let mut content = TextContent::styled(val.text.clone(), style);
-    if let Some(start) = val.dim_start
-        && start < val.text.len()
-    {
-        content.spans.push(TextSpan {
-            start,
-            end: val.text.len(),
-            color: Some(dim_color),
-            font_weight: None,
-            font_slant: None,
-            underline: None,
-        });
-    }
-    content
-}
-
 pub fn logical_row_height(theme: &Theme) -> f32 {
     theme.chrome.row_height.value().max(26.0)
 }
@@ -3862,25 +3388,6 @@ pub fn effective_row_height(window: &Window, theme: &Theme) -> f32 {
     scale_logical_length(logical_row_height(theme), dpr).max(1.0) / dpr
 }
 
-fn row_vertical_span(
-    window: &Window,
-    row_node: Option<NodeId>,
-    slot_rect: LogicalRect,
-    eff_row_h: f32,
-    slot_idx: usize,
-) -> (f32, f32) {
-    if let Some(node) = row_node {
-        let r = window.node_screen_rect(node);
-        if r.size.height.value() > 1.0 {
-            return (r.origin.y.value(), r.size.height.value());
-        }
-    }
-    (
-        slot_rect.origin.y.value() + (slot_idx as f32) * eff_row_h,
-        eff_row_h,
-    )
-}
-
 fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
     (a.origin.x.value() - b.origin.x.value()).abs() <= 0.25
         && (a.origin.y.value() - b.origin.y.value()).abs() <= 0.25
@@ -3888,48 +3395,11 @@ fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
         && (a.size.height.value() - b.size.height.value()).abs() <= 0.25
 }
 
-fn label_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::ControlLabel, color);
-    ts.align = TextAlign::Start;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn meta_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Meta, color);
-    ts.align = align;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
 fn micro_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
     let mut ts = theme.text_style(TextRole::Meta, color);
     ts.align = align;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn numeric_cell_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Numeric, color);
-    ts.align = TextAlign::End;
-    ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn numeric_micro_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::NumericCompact, color);
-    ts.align = align;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
     ts.max_lines = Some(1);
     ts
 }
@@ -4614,11 +4084,14 @@ impl WatchlistHoverCard {
 
     fn apply_range_visuals(&self, window: &mut Window, theme: &Theme, range_ratio: Option<f32>) {
         if let Some(ratio) = range_ratio {
-            let r = ratio.clamp(0.0, 1.0);
-            let fill_w = (RANGE_TRACK_WIDTH_PX * r).clamp(2.0, RANGE_TRACK_WIDTH_PX);
+            let r = clamp_f32(ratio, 0.0, 1.0);
+            let fill_w = clamp_f32(RANGE_TRACK_WIDTH_PX * r, 2.0, RANGE_TRACK_WIDTH_PX);
             let fill_tx = fill_w - RANGE_TRACK_WIDTH_PX;
-            let dot_x = ((RANGE_TRACK_WIDTH_PX - HOVER_CARD_RANGE_DOT_PX) * r)
-                .clamp(0.0, RANGE_TRACK_WIDTH_PX - HOVER_CARD_RANGE_DOT_PX);
+            let dot_x = clamp_f32(
+                (RANGE_TRACK_WIDTH_PX - HOVER_CARD_RANGE_DOT_PX) * r,
+                0.0,
+                RANGE_TRACK_WIDTH_PX - HOVER_CARD_RANGE_DOT_PX,
+            );
             window.set_motion_scalar(self.range_track, PropertyKind::Opacity, 1.0);
             window.set_motion_scalar(self.range_fill, PropertyKind::Opacity, 1.0);
             window.set_motion_scalar(self.range_fill, PropertyKind::TranslateX, fill_tx);

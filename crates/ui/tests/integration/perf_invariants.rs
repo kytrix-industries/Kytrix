@@ -1,27 +1,52 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use smol_str::format_smolstr;
 use ui::{
+    app::Window,
+    canvas::{CanvasContent, DiscInstance},
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         feedback::BrandLoader,
+        icon::{Icon, IconName},
         input::SearchInput,
-        navigation::ScrollArea,
+        key_value::KeyValueRow,
         overlay::HoverCard,
-        scrollbar::OverlayScrollbar,
+        plot::{
+            frame::{PlotFrame, PlotFrameConfig, PlotFrameSync},
+            hover_card::PlotHoverCardHandle,
+            hud::{PlotBucketReadout, PlotHudHandle, PlotPointerInput, PlotSnapDot},
+            scale::{AxisScale, compute_nice_scale},
+            series::{LayerPool, SeriesData, build_series_canvas, push_horizontal_grid},
+            viewport::PlotViewport,
+        },
+        row_fill::{RowFill, RowFillAnchor, RowFillHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
+        scroll_area::{ScrollArea, ScrollbarMetrics},
         select::{Combobox, MultiCombobox, MultiSelect, SelectOption},
         slider::Slider,
+        sparkline::{SparklineData, SparklineStyle},
+        surface::GlassPanel,
+        table::{
+            action_cells::{
+                CheckboxCell, CheckboxCellHandle, IconActionCell, IconActionCellHandle,
+                RangeBarCell, RangeBarCellHandle, SparklineCell, SparklineCellHandle,
+            },
+            grid::{PinnedSummarySlot, Table, TableConfig},
+            spec::{ColumnAlign, ColumnSpec},
+            text_cells::{NumericCell, NumericCellHandle, TextCell, TextCellHandle},
+        },
+        virtual_list::{RowBindMeta, RowSlot, RowSlotHost, VisibleCols},
     },
     event::{
-        CanvasBackdropMode, InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase,
+        InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase, WindowBackdropMode,
     },
     headless::{HeadlessApp, HeadlessBackend},
     interaction::{PopupAlign, PopupSide},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{CanvasRoot, GlassPanel},
-    },
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     resources::{DecodedImage, ResourceManager},
     style::{Clip, LayoutStyle, VisualStyle},
@@ -47,7 +72,7 @@ fn dashboard_800_and_steady_state_invariants() {
     let (anim_node, a11y_target) = {
         let w = headless.window_mut(win).expect("win");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let mut first_cell = root;
         let mut last_btn = root;
         for r in 0..80 {
@@ -216,7 +241,7 @@ fn terminal_1080p_gpu_telemetry_invariants() {
     let quote_node = {
         let w = headless.window_mut(win1080).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let header = ctx.mount_box(
             root,
             LayoutStyle::default()
@@ -337,10 +362,10 @@ fn scrollbar_structural_invariants() {
             ScaleFactor::ONE,
         )
         .expect("sb win");
-    let (sa, manual_sb) = {
+    let sa = {
         let w = headless.window_mut(swin).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().row().gap(px(16.0), px(0.0)),
         );
@@ -356,23 +381,9 @@ fn scrollbar_structural_invariants() {
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
-        let manual_host = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .size(px(240.0), px(200.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let manual_sb = OverlayScrollbar::vertical().mount(&mut ctx, manual_host, |_| {});
-        (sa, manual_sb)
+        sa
     };
     let _ = headless.step_window(swin, 16.0).expect("sb init");
-    {
-        let w = headless.window_mut(swin).expect("w");
-        manual_sb.sync(w, 200.0, 1000.0, 0.0);
-    }
-    let _ = headless.step_window(swin, 16.0).expect("manual init");
 
     let host_r = headless
         .window(swin)
@@ -380,36 +391,6 @@ fn scrollbar_structural_invariants() {
         .node_screen_rect(sa.outer());
     let host_right = host_r.origin.x.0 + host_r.size.width.0;
     let host_y = host_r.origin.y.0;
-
-    let mut scrollbar_noop_sync_non_idle = 0u64;
-    for delta in [0.0f32, 0.02, 0.08] {
-        {
-            let w = headless.window_mut(swin).expect("w");
-            manual_sb.sync(w, 200.0, 1000.0 + delta, 0.0);
-        }
-        if !headless.step_window(swin, 16.0).expect("noop").idle {
-            scrollbar_noop_sync_non_idle += 1;
-        }
-    }
-    assert_eq!(
-        scrollbar_noop_sync_non_idle, 0,
-        "scrollbar_noop_sync_non_idle"
-    );
-
-    let mut scrollbar_overflow_toggle_layouts = 0u64;
-    for ct in [150.0f32, 1000.0] {
-        {
-            let w = headless.window_mut(swin).expect("w");
-            manual_sb.sync(w, 200.0, ct, 0.0);
-        }
-        if headless.step_window(swin, 16.0).expect("toggle").did_layout {
-            scrollbar_overflow_toggle_layouts += 1;
-        }
-    }
-    assert_eq!(
-        scrollbar_overflow_toggle_layouts, 0,
-        "scrollbar_overflow_toggle_layouts"
-    );
 
     let mut scrollbar_wheel_pulse_layouts = 0u64;
     headless.inject_input(
@@ -469,15 +450,9 @@ fn scrollbar_structural_invariants() {
         "scrollbar_hover_anim_paint_or_layout"
     );
 
-    let sb = sa.vertical_scrollbar().expect("sa vertical sb").clone();
-    let hit_r = headless
-        .window(swin)
-        .expect("w")
-        .node_motion(sb.hit_target())
-        .rect_override()
-        .expect("hit rect");
-    let hx = hit_r[0] + hit_r[2] * 0.5;
-    let hy = hit_r[1] + hit_r[3] * 0.5;
+    assert!(sa.is_vertical_scrollbar_visible());
+    let hx = host_right - ScrollbarMetrics::EDGE_INSET_PX - 2.0;
+    let hy = host_y + 24.0;
     let mut scrollbar_drag_layouts = 0u64;
     headless.inject_input(
         swin,
@@ -540,7 +515,7 @@ fn multi_combobox_2k_and_multi_select_invariants() {
     let (mut mc, mut ms) = {
         let w = headless.window_mut(ms_win).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&ms_theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         for i in 0..200 {
             let b = ctx.mount_box(
                 root,
@@ -700,7 +675,7 @@ fn brand_loader_1080p_and_d3d12_invariants() {
     let holder = {
         let w = headless.window_mut(bl_win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let holder = ctx.mount_box(
             root,
             LayoutStyle::default().column().gap(px(0.0), px(12.0)),
@@ -829,7 +804,7 @@ fn startup_first_frame_and_font_targeted_init_invariants() {
     {
         let w = startup_headless.window_mut(start_win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let lp = Rc::clone(&layout_passes);
         ctx.window.on_layout_change(root, move |_, _| {
             lp.set(lp.get() + 1);
@@ -919,7 +894,7 @@ fn macos_static_backdrop_kawase_passes_invariant() {
     {
         let w = headless.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let _ = ctx.mount_box(
             root,
             LayoutStyle::default()
@@ -1037,7 +1012,7 @@ fn mask_atlas_r8_1bpp_upload_budget() {
     {
         let w = headless.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         for &name in IconName::ALL.iter().take(16) {
             let _ = Icon::new(name).size(px(16.0)).mount(&mut ctx, root);
         }
@@ -1124,7 +1099,7 @@ fn slider_drag_zero_layout_and_zero_node_churn_invariant() {
     let mut slider = {
         let w = headless.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let lp = Rc::clone(&layout_passes);
         ctx.window.on_layout_change(root, move |_, _| {
             lp.set(lp.get() + 1);
@@ -1266,10 +1241,11 @@ fn frosted_workspace_zero_kawase_and_partial_scissor_invariants() {
         .expect("frosted win");
     let quote_node = {
         let w = headless.window_mut(win).expect("w");
-        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
         let mut ctx = UiContext::new(w, Theme::dark());
         assert_eq!(ctx.window.clear_color(), Color::TRANSPARENT);
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(8.0)));
+        let root =
+            WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(8.0)));
         let mut quote = root;
         for p_idx in 0..4 {
             let panel = GlassPanel::new()
@@ -1347,9 +1323,10 @@ fn glass_panel_1px_rim_zero_extra_quads_and_zero_damage_expansion() {
         .expect("rim win");
     let quote_node = {
         let w = headless.window_mut(win).expect("w");
-        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(4.0), px(4.0)));
+        let root =
+            WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(4.0), px(4.0)));
         let mut first_txt = root;
         for idx in 0..4 {
             let panel = GlassPanel::new()
@@ -1406,9 +1383,9 @@ fn chrome_well_hover_stays_motion_only_and_subtractive() {
     let theme = Theme::dark();
     let search = {
         let w = headless.window_mut(win).expect("w");
-        w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row());
         SearchInput::new("BTC-USDT")
             .width(px(360.0))
             .chrome_well(true)
@@ -1457,7 +1434,7 @@ fn rect_override_first_wake_full_damage_zero_layout() {
     let ov_node = {
         let w = headless.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let n = ctx.mount_box(
             root,
             LayoutStyle::default()
@@ -1514,7 +1491,7 @@ fn persistent_hover_card_cursor_follow_motion_only_zero_batch_rebuild() {
     let mut handle = {
         let w = headless.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let panel = GlassPanel::new()
             .layout(
                 LayoutStyle::default()
@@ -1600,4 +1577,825 @@ fn persistent_hover_card_cursor_follow_motion_only_zero_batch_rebuild() {
             sr.origin.y.0
         );
     }
+}
+
+#[test]
+fn table_30rows_sparkline_range_bar_coalesces_quads_and_canvas_batch() {
+    struct CoalesceRow {
+        fill: RowFillHandle,
+        flash: RowFlashHandle,
+        sym: TextCellHandle,
+        price: NumericCellHandle,
+        spark: SparklineCellHandle,
+        range: RangeBarCellHandle,
+    }
+
+    impl RowSlot for CoalesceRow {
+        type Item<'a> = (usize, &'a [f64]);
+        type Context<'a> = ();
+
+        fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+            let p = ctx.theme.palette;
+            let fill = RowFill::new(p.market_up.with_opacity(0.08))
+                .anchor(RowFillAnchor::Trailing)
+                .mount(ctx, host.backdrop_slot.fill_host);
+            let flash = RowFlashHandle::bind_existing(fill.node());
+            let inner = ctx.mount_box(
+                host.row_node,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height_percent(1.0)
+                    .align_center()
+                    .gap(px(8.0), px(0.0)),
+                VisualStyle::default(),
+            );
+            let sym = TextCell::new(TextRole::ControlLabel, p.text_primary)
+                .layout(LayoutStyle::default().width(px(120.0)).flex_shrink(0.0))
+                .mount(ctx, inner, "");
+            let price = NumericCell::new(p.text_primary)
+                .layout(LayoutStyle::default().width(px(110.0)).flex_shrink(0.0))
+                .mount(ctx, inner, "");
+            let spark = SparklineCell::new(px(96.0), px(18.0), p.market_up)
+                .layout(LayoutStyle::default().width(px(110.0)).flex_shrink(0.0))
+                .mount(ctx, inner, SparklineData::new(&[]));
+            let range = RangeBarCell::new(px(84.0), px(6.0), p.accent)
+                .layout(LayoutStyle::default().width(px(96.0)).flex_shrink(0.0))
+                .mount(ctx, inner, 0.5);
+            Self {
+                fill,
+                flash,
+                sym,
+                price,
+                spark,
+                range,
+            }
+        }
+
+        fn bind_slot(
+            &mut self,
+            ctx: &mut UiContext<'_>,
+            meta: &RowBindMeta,
+            item: Self::Item<'_>,
+            _user: &mut Self::Context<'_>,
+        ) {
+            let (idx, pts) = item;
+            let p = ctx.theme.palette;
+            self.fill.sync_geometry(
+                ctx.window,
+                meta.row_rect,
+                ((idx % 10) + 1) as f32 * 0.08,
+                false,
+            );
+            let _ = self
+                .sym
+                .set_text(ctx.window, &format_smolstr!("SYM{idx:02}"));
+            let _ = self.price.set_text(
+                ctx.window,
+                &format_smolstr!("{:.2}", 100.0 + idx as f64 * 1.35),
+            );
+            let col = if idx % 2 == 0 {
+                p.market_up
+            } else {
+                p.market_down
+            };
+            self.spark.update(
+                ctx.window,
+                SparklineData::new(pts),
+                SparklineStyle::line(col),
+            );
+            let _ = self.range.set_value(
+                ctx.window,
+                ((idx % 9) + 1) as f32 * 0.1,
+                col,
+                p.text_primary,
+            );
+        }
+
+        fn deactivate_slot(&mut self, window: &mut Window) {
+            self.fill.hide(window);
+            self.flash.reset(window, 0.0);
+        }
+
+        fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+            self.sym
+                .sync_theme(window, theme, theme.palette.text_primary);
+            self.price
+                .sync_theme(window, theme, theme.palette.text_primary);
+            self.range.sync_theme(window, theme);
+        }
+    }
+
+    let theme = Theme::dark();
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-table-canvas-coalesce",
+            LogicalSize::new(px(720.0), px(820.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let keys: Vec<usize> = (0..30).collect();
+    let series: Vec<Vec<f64>> = (0..30)
+        .map(|r| {
+            (0..16)
+                .map(|i| 100.0 + (r as f64) * 0.5 + ((i as f64) * 0.45 + r as f64).sin() * 4.0)
+                .collect()
+        })
+        .collect();
+    let cols = vec![
+        ColumnSpec::fixed("sym", "Symbol", 120.0),
+        ColumnSpec::fixed("px", "Price", 110.0).align(ColumnAlign::End),
+        ColumnSpec::fixed("sp", "Trend", 110.0).align(ColumnAlign::End),
+        ColumnSpec::fixed("rg", "Range", 96.0).align(ColumnAlign::End),
+    ];
+    let mut table = {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let mut tbl = Table::<usize, CoalesceRow>::mount(
+            &mut ctx,
+            root,
+            TableConfig::new("coalesce-table", cols)
+                .row_height(24.0)
+                .show_header(false),
+        );
+        tbl.sync_rows(&mut ctx, &keys, |i| (i, series[i].as_slice()), &mut ());
+        tbl
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        table.sync_rows(&mut ctx, &keys, |i| (i, series[i].as_slice()), &mut ());
+    }
+    let _ = headless.step_window(win, 16.0).expect("sync");
+
+    let snap = headless.inspect_scene(win).expect("scene");
+    assert!(
+        snap.canvas_count >= 60,
+        "canvas_count={}",
+        snap.canvas_count
+    );
+    assert!(
+        snap.quad_batches <= 1 && snap.micro_canvas_batches <= 1,
+        "quad_batches={} micro_canvas_batches={}",
+        snap.quad_batches,
+        snap.micro_canvas_batches
+    );
+    let tel = headless.gpu_telemetry(win).unwrap_or_default();
+    assert!(
+        tel.canvas_batches_coalesced >= 59,
+        "canvas_batches_coalesced={}",
+        tel.canvas_batches_coalesced
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        if let Some(slot) = table.slot_for_key_mut(&5) {
+            slot.flash
+                .trigger(w, Some(theme.palette.market_up), RowFlashSpec::default());
+        }
+    }
+    let _ = headless.step_window(win, 16.0).expect("flash step");
+    let snap_after = headless.inspect_scene(win).expect("scene after flash");
+    assert!(
+        snap_after.quad_batches <= 1 && snap_after.micro_canvas_batches <= 1,
+        "after flash quad_batches={} micro_canvas_batches={}",
+        snap_after.quad_batches,
+        snap_after.micro_canvas_batches
+    );
+}
+
+#[test]
+fn table_frozen_2d_scroll_hittest_and_o1_horizontal_track() {
+    struct MatrixRow {
+        frozen_a: TextCellHandle,
+        frozen_b: NumericCellHandle,
+        scroll_cells: Vec<NumericCellHandle>,
+    }
+
+    impl RowSlot for MatrixRow {
+        type Item<'a> = usize;
+        type Context<'a> = ();
+
+        fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+            let p = ctx.theme.palette;
+            let f_host = host.frozen_node.expect("frozen host");
+            let frozen_a = TextCell::new(TextRole::ControlLabel, p.text_primary)
+                .layout(LayoutStyle::default().width(px(80.0)).flex_shrink(0.0))
+                .mount(ctx, f_host, "");
+            let frozen_b = NumericCell::new(p.text_primary)
+                .layout(LayoutStyle::default().width(px(72.0)).flex_shrink(0.0))
+                .mount(ctx, f_host, "");
+            let scroll_cells = (0..12)
+                .map(|_| {
+                    NumericCell::new(p.text_secondary)
+                        .layout(LayoutStyle::default().width(px(90.0)).flex_shrink(0.0))
+                        .mount(ctx, host.row_node, "")
+                })
+                .collect();
+            Self {
+                frozen_a,
+                frozen_b,
+                scroll_cells,
+            }
+        }
+
+        fn bind_slot(
+            &mut self,
+            ctx: &mut UiContext<'_>,
+            meta: &RowBindMeta,
+            item: Self::Item<'_>,
+            _user: &mut Self::Context<'_>,
+        ) {
+            let _ = self
+                .frozen_a
+                .set_text(ctx.window, &format_smolstr!("R{item:03}"));
+            let _ = self
+                .frozen_b
+                .set_text(ctx.window, &format_smolstr!("{item}.00"));
+            for (slot_i, cell) in self.scroll_cells.iter_mut().enumerate() {
+                if slot_i < meta.visible_cols.count {
+                    let col_i = meta.visible_cols.start + slot_i;
+                    let _ = cell.set_text(ctx.window, &format_smolstr!("{item}:{col_i}"));
+                } else {
+                    let _ = cell.set_text(ctx.window, "");
+                }
+            }
+        }
+
+        fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+        fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+            self.frozen_a
+                .sync_theme(window, theme, theme.palette.text_primary);
+            self.frozen_b
+                .sync_theme(window, theme, theme.palette.text_primary);
+            for cell in &mut self.scroll_cells {
+                cell.sync_theme(window, theme, theme.palette.text_secondary);
+            }
+        }
+    }
+
+    struct MatrixSummary {
+        frozen: TextCellHandle,
+        scroll_cells: Vec<NumericCellHandle>,
+    }
+
+    impl PinnedSummarySlot for MatrixSummary {
+        type Summary<'a> = ();
+
+        fn mount_summary(
+            ctx: &mut UiContext<'_>,
+            frozen_host: NodeId,
+            scroll_host: NodeId,
+        ) -> Self {
+            let p = ctx.theme.palette;
+            let frozen = TextCell::new(TextRole::CompactLabel, p.text_primary)
+                .layout(LayoutStyle::default().width(px(152.0)).flex_shrink(0.0))
+                .mount(ctx, frozen_host, "TOTAL");
+            let scroll_cells = (0..12)
+                .map(|_| {
+                    NumericCell::new(p.text_primary)
+                        .layout(LayoutStyle::default().width(px(90.0)).flex_shrink(0.0))
+                        .mount(ctx, scroll_host, "")
+                })
+                .collect();
+            Self {
+                frozen,
+                scroll_cells,
+            }
+        }
+
+        fn bind_summary(
+            &mut self,
+            ctx: &mut UiContext<'_>,
+            visible_cols: VisibleCols,
+            _cols_window_changed: bool,
+            _data: Self::Summary<'_>,
+        ) {
+            for (slot_i, cell) in self.scroll_cells.iter_mut().enumerate() {
+                if slot_i < visible_cols.count {
+                    let col_i = visible_cols.start + slot_i;
+                    let _ = cell.set_text(ctx.window, &format_smolstr!("S{col_i}"));
+                } else {
+                    let _ = cell.set_text(ctx.window, "");
+                }
+            }
+        }
+
+        fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+            self.frozen
+                .sync_theme(window, theme, theme.palette.text_primary);
+            for cell in &mut self.scroll_cells {
+                cell.sync_theme(window, theme, theme.palette.text_primary);
+            }
+        }
+    }
+
+    let theme = Theme::dark();
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-table-frozen-2d",
+            LogicalSize::new(px(640.0), px(420.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let clicked: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let clicked_cb = Rc::clone(&clicked);
+    const SCROLL_IDS: [&str; 20] = [
+        "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13",
+        "c14", "c15", "c16", "c17", "c18", "c19",
+    ];
+    let mut cols = vec![
+        ColumnSpec::fixed("f0", "Date", 80.0),
+        ColumnSpec::fixed("f1", "Net", 72.0).align(ColumnAlign::End),
+    ];
+    for (i, &id) in SCROLL_IDS.iter().enumerate() {
+        cols.push(ColumnSpec::fixed(id, format_smolstr!("C{i}"), 90.0));
+    }
+    let keys: Vec<usize> = (0..120).collect();
+
+    let mut table = {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let mut tbl = Table::<usize, MatrixRow, MatrixSummary>::mount(
+            &mut ctx,
+            root,
+            TableConfig::new("frozen-2d", cols)
+                .frozen_leading_cols(2)
+                .row_height(24.0)
+                .summary_height(26.0)
+                .on_click(move |k, _, _| clicked_cb.borrow_mut().push(*k)),
+        );
+        tbl.sync_rows(&mut ctx, &keys, |i| i, &mut ());
+        tbl.sync_summary(&mut ctx, ());
+        tbl
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        assert!(table.set_scroll_x(ctx.window, 320.0));
+        assert!(table.set_scroll_y(ctx.window, 240.0));
+        table.sync_rows(&mut ctx, &keys, |i| i, &mut ());
+        table.sync_summary(&mut ctx, ());
+    }
+    let _ = headless.step_window(win, 16.0).expect("scrolled 2d");
+    assert!(table.scroll_x() > 0.0 && table.scroll_y() > 0.0);
+    assert!(table.visible_cols().start > 0);
+
+    let vp = table.viewport_rect(headless.window(win).expect("w"));
+    let target_y = vp.origin.y.0 + 36.0;
+    let frozen_x = vp.origin.x.0 + 40.0;
+    let scroll_x_pt = vp.origin.x.0 + 260.0;
+
+    headless.click(win, frozen_x, target_y);
+    let _ = headless.step_window(win, 16.0).expect("click frozen");
+    headless.click(win, scroll_x_pt, target_y);
+    let _ = headless.step_window(win, 16.0).expect("click scrolled");
+    let hits = clicked.borrow();
+    assert_eq!(
+        hits.len(),
+        2,
+        "both frozen and scrolled panes must hit-test"
+    );
+    assert_eq!(
+        hits[0], hits[1],
+        "frozen and scrolled hit-test must resolve same row"
+    );
+    assert!(
+        hits[0] >= 10,
+        "scrolled row index must reflect scroll_y: {}",
+        hits[0]
+    );
+    drop(hits);
+
+    let rebuilds_before = headless.batch_rebuilds(win);
+    let cols_before = table.visible_cols();
+    {
+        let w = headless.window_mut(win).expect("w");
+        assert!(table.set_scroll_x(w, table.scroll_x() + 8.0));
+    }
+    assert_eq!(table.visible_cols().start, cols_before.start);
+    let o_track = headless
+        .step_window(win, 16.0)
+        .expect("o1 horizontal track");
+    assert!(
+        o_track.motion_only_update,
+        "intra-window scroll_x must be motion-only"
+    );
+    assert!(!o_track.did_layout && !o_track.did_paint);
+    assert_eq!(headless.batch_rebuilds(win) - rebuilds_before, 0);
+}
+
+#[test]
+fn table_recycled_row_slot_zero_focus_hijack() {
+    struct ActionRow {
+        check: CheckboxCellHandle,
+        action: IconActionCellHandle,
+        label: TextCellHandle,
+    }
+
+    struct ActionCtx {
+        checks: Rc<Cell<u32>>,
+        actions: Rc<Cell<u32>>,
+    }
+
+    impl RowSlot for ActionRow {
+        type Item<'a> = usize;
+        type Context<'a> = ActionCtx;
+
+        fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+            let p = ctx.theme.palette;
+            let inner = ctx.mount_box(
+                host.row_node,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height_percent(1.0)
+                    .align_center()
+                    .gap(px(8.0), px(0.0)),
+                VisualStyle::default(),
+            );
+            let check = CheckboxCell::new(false, "Select row").mount_with(ctx, inner, |_| {});
+            let action =
+                IconActionCell::new(IconName::Star, "Star row").mount_with(ctx, inner, || {});
+            let label = TextCell::new(TextRole::ControlLabel, p.text_primary)
+                .layout(LayoutStyle::default().flex_grow(1.0).flex_basis(px(0.0)))
+                .mount(ctx, inner, "");
+            Self {
+                check,
+                action,
+                label,
+            }
+        }
+
+        fn bind_slot(
+            &mut self,
+            ctx: &mut UiContext<'_>,
+            _meta: &RowBindMeta,
+            item: Self::Item<'_>,
+            user: &mut Self::Context<'_>,
+        ) {
+            let _ = self
+                .check
+                .set_checked(ctx.window, item % 2 == 0, &ctx.theme);
+            let _ = self
+                .action
+                .set_active(ctx.window, item % 3 == 0, &ctx.theme);
+            let _ = self
+                .label
+                .set_text(ctx.window, &format_smolstr!("Row #{item}"));
+            let _ = (&user.checks, &user.actions);
+        }
+
+        fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+        fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+            self.check.sync_theme(window, theme);
+            self.action.sync_theme(window, theme);
+            self.label
+                .sync_theme(window, theme, theme.palette.text_primary);
+        }
+    }
+
+    let theme = Theme::dark();
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-table-focus-hijack",
+            LogicalSize::new(px(480.0), px(360.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let keys: Vec<usize> = (0..100).collect();
+    let mut user = ActionCtx {
+        checks: Rc::new(Cell::new(0)),
+        actions: Rc::new(Cell::new(0)),
+    };
+    let (search_text, mut table) = {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let search = SearchInput::new("Filter").mount(&mut ctx, root);
+        let cols = vec![
+            ColumnSpec::fixed("c", "Chk", 32.0),
+            ColumnSpec::fixed("a", "Act", 32.0),
+            ColumnSpec::flex("l", "Label", 1.0),
+        ];
+        let mut tbl = Table::<usize, ActionRow>::mount(
+            &mut ctx,
+            root,
+            TableConfig::new("focus-table", cols).row_height(26.0),
+        );
+        tbl.sync_rows(&mut ctx, &keys, |i| i, &mut user);
+        (search.text_node(), tbl)
+    };
+    let _ = headless.step_window(win, 16.0).expect("init");
+    let search_pt = headless
+        .window(win)
+        .expect("w")
+        .node_visual_rect(search_text)
+        .center();
+    headless.click(win, search_pt.x.0, search_pt.y.0);
+    let _ = headless.step_window(win, 16.0).expect("focus search");
+    assert_eq!(headless.focused_node(win), Some(search_text));
+
+    let (chk_node, act_node, chk_pt, act_pt) = {
+        let w = headless.window(win).expect("w");
+        let slot = table.slot_for_key(&0).expect("row 0 slot");
+        assert_eq!(
+            w.focus_policy(slot.check.root()),
+            ui::tree::FocusPolicy::None
+        );
+        assert_eq!(
+            w.focus_policy(slot.action.root()),
+            ui::tree::FocusPolicy::None
+        );
+        let cr = w.node_visual_rect(slot.check.root());
+        let ar = w.node_visual_rect(slot.action.root());
+        (
+            slot.check.root(),
+            slot.action.root(),
+            cr.center(),
+            ar.center(),
+        )
+    };
+    headless.click(win, chk_pt.x.0, chk_pt.y.0);
+    let _ = headless.step_window(win, 16.0).expect("click chk");
+    let after_chk = headless.focused_node(win);
+    assert_ne!(
+        after_chk,
+        Some(chk_node),
+        "CheckboxCell must never receive focus inside a recycled row slot"
+    );
+    headless.click(win, act_pt.x.0, act_pt.y.0);
+    let _ = headless.step_window(win, 16.0).expect("click act");
+    let after_act = headless.focused_node(win);
+    assert_ne!(
+        after_act,
+        Some(act_node),
+        "IconActionCell must never receive focus inside a recycled row slot"
+    );
+    assert_eq!(
+        after_chk, after_act,
+        "focus must remain anchored on list container"
+    );
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        assert!(table.set_scroll_y(ctx.window, 1_100.0));
+        table.sync_rows(&mut ctx, &keys, |i| i, &mut user);
+    }
+    let _ = headless
+        .step_window(win, 16.0)
+        .expect("recycle scroll while list focused");
+    assert_eq!(
+        headless.focused_node(win),
+        after_act,
+        "recycled row slots must preserve list container focus without dropping it"
+    );
+
+    headless.click(win, search_pt.x.0, search_pt.y.0);
+    let _ = headless.step_window(win, 16.0).expect("refocus search");
+    assert_eq!(headless.focused_node(win), Some(search_text));
+    {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        assert!(table.set_scroll_y(ctx.window, 200.0));
+        table.sync_rows(&mut ctx, &keys, |i| i, &mut user);
+    }
+    let _ = headless
+        .step_window(win, 16.0)
+        .expect("recycle scroll while search focused");
+    assert_eq!(
+        headless.focused_node(win),
+        Some(search_text),
+        "recycled row slots must not drop or hijack external focus"
+    );
+}
+
+#[test]
+fn plot_steady_hover_intrabucket_and_crossbucket_invariants() {
+    let theme = Theme::dark();
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "inv-plot-hover-steady",
+            LogicalSize::new(px(720.0), px(420.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let xs: Vec<f64> = (0..120).map(|i| i as f64).collect();
+    let ys: Vec<f64> = (0..120)
+        .map(|i| 100.0 + (i as f64 * 0.14).sin() * 18.0 + (i as f64) * 0.05)
+        .collect();
+    let vp = PlotViewport::new(0.0, 119.0);
+    let y_scale = compute_nice_scale(80.0, 125.0, 5, AxisScale::Linear);
+    let mut pool = LayerPool::new();
+
+    let (mut frame, mut hud, mut card) = {
+        let w = headless.window_mut(win).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let frame = PlotFrame::mount(&mut ctx, root, PlotFrameConfig::new("inv-plot"));
+        let hud = PlotHudHandle::mount(
+            &mut ctx,
+            frame.plot_host(),
+            frame.left_axis_node(),
+            frame.right_axis_node(),
+            frame.x_axis_node(),
+            2,
+        );
+        let card = PlotHoverCardHandle::mount(&mut ctx, frame.plot_host(), px(180.0), 3);
+        (frame, hud, card)
+    };
+    let _ = headless.step_window(win, 16.0).expect("init layout");
+
+    let rect = frame.plot_rect(headless.window(win).expect("w"));
+    assert!(rect.is_valid());
+    {
+        let mut base = build_series_canvas(
+            &mut pool,
+            rect,
+            vp,
+            y_scale.clone(),
+            &[SeriesData::line(&xs, &ys, theme.palette.accent)],
+        );
+        let grid_ys: Vec<f32> = y_scale
+            .ticks
+            .iter()
+            .map(|&v| rect.value_to_y(v, y_scale.min, y_scale.max, AxisScale::Linear))
+            .collect();
+        push_horizontal_grid(
+            &mut base,
+            &mut pool,
+            rect,
+            &grid_ys,
+            theme.palette.grid_line,
+            true,
+        );
+        let w = headless.window_mut(win).expect("w");
+        frame.sync_data(
+            w,
+            PlotFrameSync {
+                base_canvas: Some(base),
+                ..Default::default()
+            },
+        );
+    }
+    let _ = headless.step_window(win, 16.0).expect("base paint");
+
+    let b40_x = vp.x_to_px(xs[40], rect);
+    let b40_y = rect.value_to_y(ys[40], y_scale.min, y_scale.max, AxisScale::Linear);
+    let b40_rows = [
+        KeyValueRow::new("Index", "40"),
+        KeyValueRow::new("Price", "105.42"),
+    ];
+    {
+        let mut hover = CanvasContent::new();
+        hover.push_discs(vec![DiscInstance::new(
+            LogicalPoint::new(px(b40_x), px(b40_y)),
+            4.5,
+            theme.palette.accent,
+        )]);
+        let w = headless.window_mut(win).expect("w");
+        frame.set_hover_canvas(w, hover);
+        hud.update_bucket_text(
+            w,
+            PlotBucketReadout {
+                x_label: Some("T+40"),
+                right_label: Some("105.42"),
+                ..Default::default()
+            },
+        );
+        hud.update_pointer_motion(
+            w,
+            PlotPointerInput {
+                plot_rect: rect,
+                x_px: b40_x,
+                y_px: Some(b40_y),
+                dots: &[PlotSnapDot {
+                    x_px: b40_x,
+                    y_px: b40_y,
+                    color: theme.palette.accent,
+                }],
+                x_pill_x_px: Some(b40_x),
+                left_pill_y_px: None,
+                right_pill_y_px: Some(b40_y),
+            },
+        );
+        card.present(
+            w,
+            LogicalPoint::new(px(b40_x + 12.0), px(b40_y)),
+            &b40_rows,
+            None,
+        );
+    }
+    let _ = headless.step_window(win, 16.0).expect("enter bucket 40");
+
+    let base_before = frame.stats().base_canvas_rebuilds;
+    let hover_before = frame.stats().hover_canvas_rebuilds;
+    let tel_before = headless.gpu_telemetry(win).unwrap_or_default();
+    for step in 1..=6 {
+        let dy = step as f32 * 2.0;
+        let w = headless.window_mut(win).expect("w");
+        hud.update_pointer_motion(
+            w,
+            PlotPointerInput {
+                plot_rect: rect,
+                x_px: b40_x + 0.5,
+                y_px: Some(b40_y + dy),
+                dots: &[PlotSnapDot {
+                    x_px: b40_x,
+                    y_px: b40_y,
+                    color: theme.palette.accent,
+                }],
+                x_pill_x_px: Some(b40_x),
+                left_pill_y_px: None,
+                right_pill_y_px: Some(b40_y + dy),
+            },
+        );
+        card.present(
+            w,
+            LogicalPoint::new(px(b40_x + 12.0), px(b40_y + dy)),
+            &b40_rows,
+            None,
+        );
+        let o = headless.step_window(win, 16.0).expect("intrabucket");
+        assert!(
+            o.motion_only_update && !o.did_layout && !o.did_paint,
+            "intra-bucket step {step}: motion_only={} layout={} paint={}",
+            o.motion_only_update,
+            o.did_layout,
+            o.did_paint
+        );
+    }
+    let tel_after = headless.gpu_telemetry(win).unwrap_or_default();
+    assert_eq!(
+        tel_after.canvas_geom_uploads, tel_before.canvas_geom_uploads,
+        "intra-bucket hover must upload zero canvas geometry"
+    );
+    assert_eq!(frame.stats().base_canvas_rebuilds, base_before);
+
+    let b55_x = vp.x_to_px(xs[55], rect);
+    let b55_y = rect.value_to_y(ys[55], y_scale.min, y_scale.max, AxisScale::Linear);
+    let b55_rows = [
+        KeyValueRow::new("Index", "55"),
+        KeyValueRow::new("Price", "118.90"),
+    ];
+    {
+        let mut hover = CanvasContent::new();
+        hover.push_discs(vec![DiscInstance::new(
+            LogicalPoint::new(px(b55_x), px(b55_y)),
+            4.5,
+            theme.palette.accent,
+        )]);
+        let w = headless.window_mut(win).expect("w");
+        frame.set_hover_canvas(w, hover);
+        hud.update_bucket_text(
+            w,
+            PlotBucketReadout {
+                x_label: Some("T+55"),
+                right_label: Some("118.90"),
+                ..Default::default()
+            },
+        );
+        hud.update_pointer_motion(
+            w,
+            PlotPointerInput {
+                plot_rect: rect,
+                x_px: b55_x,
+                y_px: Some(b55_y),
+                dots: &[PlotSnapDot {
+                    x_px: b55_x,
+                    y_px: b55_y,
+                    color: theme.palette.accent,
+                }],
+                x_pill_x_px: Some(b55_x),
+                left_pill_y_px: None,
+                right_pill_y_px: Some(b55_y),
+            },
+        );
+        card.present(
+            w,
+            LogicalPoint::new(px(b55_x + 12.0), px(b55_y)),
+            &b55_rows,
+            None,
+        );
+    }
+    let o_cross = headless.step_window(win, 16.0).expect("cross-bucket");
+    assert!(!o_cross.did_layout, "cross-bucket hover must skip layout");
+    assert_eq!(
+        frame.stats().base_canvas_rebuilds,
+        base_before,
+        "cross-bucket hover must never rebuild base canvas"
+    );
+    assert_eq!(frame.stats().hover_canvas_rebuilds, hover_before + 1);
 }

@@ -11,9 +11,8 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    controls::{button::ButtonTone, scrollbar::OverlayScrollbarHandle},
-    kit::icon::IconName,
-    math::LogicalPoint,
+    controls::{button::ButtonTone, icon::IconName},
+    math::{LogicalPoint, clamp_f32},
     tree::NodeId,
 };
 use widget::{
@@ -40,8 +39,8 @@ use crate::{
         MAX_WATCHLIST_ENTRIES, MAX_WATCHLISTS, WatchlistConfig, WatchlistGroupConfig, WatchlistSort,
     },
     engine::{
-        ActiveMarketWindow, BreadthStats, FilterPolarity, SparklineRing, UniverseId,
-        WatchlistEngine, WatchlistWarm,
+        ActiveMarketWindow, BreadthStats, FilterPolarity, MergedListPayload, SparklineRing,
+        UniverseId, WatchlistEngine, WatchlistWarm,
     },
     flash::{FlashCandidate, WatchlistFlashTracker},
     format::{
@@ -89,6 +88,7 @@ pub struct WatchlistWidget {
     feedback_banner: Option<SmolStr>,
     scroll_offset_px: f32,
     scroll_row_offset: usize,
+    scroll_y_override: Option<f32>,
     pointer_pos: Option<LogicalPoint>,
     hover_target: Option<HoverRowTarget>,
     last_hover_card_key: Option<(UniverseId, usize, u64, UtcOffset)>,
@@ -167,10 +167,6 @@ impl WatchlistWidget {
 
     pub const fn backdrop_layer_node(&self) -> NodeId {
         self.view.backdrop_layer()
-    }
-
-    pub fn mounted_row_slots(&self) -> usize {
-        self.view.mounted_row_slots()
     }
 
     pub const fn toolbar_node(&self) -> NodeId {
@@ -282,12 +278,8 @@ impl WatchlistWidget {
         self.view.hover_edge_node()
     }
 
-    pub fn table_chart_canvas_node(&self) -> NodeId {
-        self.view.table_chart_canvas()
-    }
-
-    pub const fn table_scrollbar(&self) -> &OverlayScrollbarHandle {
-        self.view.table_scrollbar()
+    pub fn is_scrollbar_visible(&self) -> bool {
+        self.view.is_scrollbar_visible()
     }
 
     pub const fn scroll_offset_px(&self) -> f32 {
@@ -369,9 +361,12 @@ impl WatchlistWidget {
     fn visible_target_for_id(&self, id: UniverseId) -> Option<HoverRowTarget> {
         let projected = self.engine.projected();
         let proj_idx = projected.iter().position(|&pid| pid == id)?;
-        let visible_slot = proj_idx.checked_sub(self.scroll_row_offset)?;
-        (visible_slot < self.view.visible_count()).then_some(HoverRowTarget {
-            visible_slot,
+        let vis_range = self.view.visible_range();
+        if !vis_range.contains(&proj_idx) {
+            return None;
+        }
+        Some(HoverRowTarget {
+            visible_slot: proj_idx - vis_range.start,
             projected_index: proj_idx,
             id,
         })
@@ -479,7 +474,7 @@ impl WatchlistWidget {
         self.sync_surface_status(ctx);
     }
 
-    fn clamp_scroll(&mut self, ctx: &WidgetContext<'_>) -> usize {
+    fn sync_scroll_state_from_table(&mut self, ctx: &WidgetContext<'_>) {
         let cap = self
             .view
             .compute_row_capacity(ctx.ui.window, &ctx.ui.theme)
@@ -489,27 +484,39 @@ impl WatchlistWidget {
         let max_rows = total.saturating_sub(cap);
         let eff_h = effective_row_height(ctx.ui.window, &ctx.ui.theme).max(1.0);
         let max_px = (max_rows as f32) * eff_h;
-        self.scroll_offset_px = self.scroll_offset_px.clamp(0.0, max_px);
+        let raw_px = self.view.scroll_y();
+        self.scroll_offset_px = clamp_f32(raw_px, 0.0, max_px);
         self.scroll_row_offset = ((self.scroll_offset_px / eff_h).round() as usize).min(max_rows);
-        cap
     }
 
     fn refresh_hover_target(&mut self, ctx: &WidgetContext<'_>) {
-        let Some(pos) = self.pointer_pos else {
+        let pos = self.view.last_pointer_pos();
+        self.pointer_pos = pos;
+        let Some(pos) = pos else {
             self.hover_target = None;
             return;
         };
-        let Some(slot) = self.view.slot_from_point(ctx.ui.window, &ctx.ui.theme, pos) else {
+        let projected = self.engine.projected();
+        let Some(proj_idx) = self.view.projected_index_from_point(
+            ctx.ui.window,
+            &ctx.ui.theme,
+            pos,
+            projected.len(),
+        ) else {
             self.hover_target = None;
             return;
         };
-        let proj_idx = self.scroll_row_offset + slot;
-        let Some(&id) = self.engine.projected().get(proj_idx) else {
+        let vis_range = self.view.visible_range();
+        if !vis_range.contains(&proj_idx) {
+            self.hover_target = None;
+            return;
+        }
+        let Some(&id) = projected.get(proj_idx) else {
             self.hover_target = None;
             return;
         };
         self.hover_target = Some(HoverRowTarget {
-            visible_slot: slot,
+            visible_slot: proj_idx - vis_range.start,
             projected_index: proj_idx,
             id,
         });
@@ -547,9 +554,9 @@ impl WatchlistWidget {
             self.hover_card.hide(ctx.ui.window, &theme);
             return;
         };
-        let Some(_row_rect) = self
-            .view
-            .row_screen_rect(ctx.ui.window, &theme, target.visible_slot)
+        let Some(_row_rect) =
+            self.view
+                .row_screen_rect(ctx.ui.window, &theme, target.projected_index)
         else {
             self.last_hover_card_key = None;
             self.hover_card.hide(ctx.ui.window, &theme);
@@ -575,7 +582,8 @@ impl WatchlistWidget {
 
         let anchor = self
             .view
-            .row_node(target.visible_slot)
+            .row_node_for_key(target.id)
+            .or_else(|| self.view.row_node(target.visible_slot))
             .unwrap_or(self.body_slot);
         let payload = build_hover_payload(entry, &ctx.host.language, self.last_time_zone);
         self.hover_card.show(&mut ctx.ui, anchor, payload);
@@ -620,7 +628,6 @@ impl WatchlistWidget {
     ) {
         let tier_changed = self.view.sync_responsive_width(ctx.ui.window);
         let effective_force = force_styles || tier_changed;
-        let cap = self.clamp_scroll(ctx);
         let theme = ctx.ui.theme.clone();
         self.view.sync_banner(
             &mut ctx.ui,
@@ -649,14 +656,13 @@ impl WatchlistWidget {
             &mut self.flash,
             &self.flash_scratch,
             RowSyncOptions {
-                scroll_offset: self.scroll_row_offset,
-                scroll_offset_px: self.scroll_offset_px,
-                cap,
+                scroll_y_override: self.scroll_y_override.take(),
                 allow_flash,
                 force_styles: effective_force,
             },
         );
         self.flash_scratch.clear();
+        self.sync_scroll_state_from_table(ctx);
         self.view.sync_footer(
             ctx.ui.window,
             &theme,
@@ -676,7 +682,6 @@ impl WatchlistWidget {
         force_hover_sync: bool,
         sync_footer: bool,
     ) {
-        let cap = self.clamp_scroll(ctx);
         let theme = ctx.ui.theme.clone();
         self.view.sync_rows(
             &mut ctx.ui,
@@ -685,14 +690,13 @@ impl WatchlistWidget {
             &mut self.flash,
             &self.flash_scratch,
             RowSyncOptions {
-                scroll_offset: self.scroll_row_offset,
-                scroll_offset_px: self.scroll_offset_px,
-                cap,
+                scroll_y_override: self.scroll_y_override.take(),
                 allow_flash,
                 force_styles: false,
             },
         );
         self.flash_scratch.clear();
+        self.sync_scroll_state_from_table(ctx);
         if sync_footer {
             self.view.sync_footer(
                 ctx.ui.window,
@@ -810,8 +814,8 @@ impl WatchlistWidget {
         };
         let slot_rect = ctx.ui.window.node_screen_rect(self.view.table_slot());
         let eff_h = effective_row_height(ctx.ui.window, &ctx.ui.theme).max(1.0);
-        let rel_y = (pos.y.value() - slot_rect.origin.y.value()).max(0.0);
-        let vis_slot = (rel_y / eff_h).floor() as usize;
+        let rel_y = (pos.y.value() - slot_rect.origin.y.value() + self.view.scroll_y()).max(0.0);
+        let proj_slot = (rel_y / eff_h).floor() as usize;
         let pin_len = self.engine.pinned_projected_len();
         let total = self.engine.projected().len();
         let (band_start, band_end) = if drag.source_pinned {
@@ -822,12 +826,11 @@ impl WatchlistWidget {
         if band_end <= band_start {
             return;
         }
-        let target_proj = (self.scroll_row_offset + vis_slot).clamp(band_start, band_end - 1);
+        let target_proj = proj_slot.clamp(band_start, band_end - 1);
         drag.target_projected = target_proj;
-        let indicator_vis = target_proj.saturating_sub(self.scroll_row_offset);
         let theme = ctx.ui.theme.clone();
         self.view
-            .sync_drag_indicator(ctx.ui.window, &theme, Some(indicator_vis));
+            .sync_drag_indicator(ctx.ui.window, &theme, Some(target_proj));
     }
 
     fn handle_drag_finish(&mut self, pos: LogicalPoint, ctx: &mut WidgetContext<'_>) -> bool {
@@ -1289,6 +1292,7 @@ impl Widget for WatchlistWidget {
             feedback_banner: None,
             scroll_offset_px: warm_scroll.max(0.0),
             scroll_row_offset: 0,
+            scroll_y_override: (warm_scroll > 0.0).then_some(warm_scroll.max(0.0)),
             pointer_pos: None,
             hover_target: None,
             last_hover_card_key: None,
@@ -1392,6 +1396,7 @@ impl Widget for WatchlistWidget {
                             if self.engine.switch_list(idx, now_s) {
                                 self.scroll_offset_px = 0.0;
                                 self.scroll_row_offset = 0;
+                                self.scroll_y_override = Some(0.0);
                                 ctx.mark_config_dirty();
                                 need_full_sync = true;
                                 snap_footer = true;
@@ -1410,6 +1415,7 @@ impl Widget for WatchlistWidget {
                                 }
                                 self.scroll_offset_px = 0.0;
                                 self.scroll_row_offset = 0;
+                                self.scroll_y_override = Some(0.0);
                                 ctx.mark_config_dirty();
                                 self.sync_surface_status(ctx);
                                 need_full_sync = true;
@@ -1434,6 +1440,7 @@ impl Widget for WatchlistWidget {
                                 self.feedback_banner = None;
                                 self.scroll_offset_px = 0.0;
                                 self.scroll_row_offset = 0;
+                                self.scroll_y_override = Some(0.0);
                                 ctx.mark_config_dirty();
                                 need_full_sync = true;
                                 snap_footer = true;
@@ -1550,6 +1557,7 @@ impl Widget for WatchlistWidget {
                             }
                             self.scroll_offset_px = 0.0;
                             self.scroll_row_offset = 0;
+                            self.scroll_y_override = Some(0.0);
                             ctx.mark_config_dirty();
                             self.sync_surface_status(ctx);
                             need_full_sync = true;
@@ -1562,6 +1570,7 @@ impl Widget for WatchlistWidget {
                         if self.engine.set_polarity(pol, now_s) {
                             self.scroll_offset_px = 0.0;
                             self.scroll_row_offset = 0;
+                            self.scroll_y_override = Some(0.0);
                             need_toolbar_sync = true;
                             need_live_sync = true;
                             need_hover_sync = true;
@@ -1582,59 +1591,75 @@ impl Widget for WatchlistWidget {
                             self.engine.active_list().sort,
                         );
                     }
-                    ViewAction::TablePointerMove(pos) => {
-                        self.pointer_pos = Some(pos);
-                        if self.drag_state.is_some() {
-                            self.handle_drag_move(pos, ctx);
-                        } else {
-                            let prev = self.hover_target;
-                            self.refresh_hover_target(ctx);
-                            if prev != self.hover_target {
+                    ViewAction::HoverRow(hovered) => {
+                        self.pointer_pos = self.view.last_pointer_pos();
+                        if let Some((proj_idx, id)) = hovered {
+                            let vis_start = self.view.visible_range().start;
+                            let next = (proj_idx >= vis_start).then_some(HoverRowTarget {
+                                visible_slot: proj_idx - vis_start,
+                                projected_index: proj_idx,
+                                id,
+                            });
+                            if self.hover_target != next {
+                                self.hover_target = next;
                                 need_hover_sync = true;
+                            }
+                        } else {
+                            self.pointer_pos = None;
+                            if self.hover_target.take().is_some() {
+                                need_hover_sync = true;
+                            }
+                            if !self.is_hover_frozen()
+                                && self.engine.flush_pending_sort(now_s, false, true)
+                            {
+                                need_live_sync = true;
                             }
                         }
                     }
-                    ViewAction::TablePointerLeave => {
-                        self.pointer_pos = None;
-                        self.hover_target = None;
-                        need_hover_sync = true;
-                        if !self.is_hover_frozen()
-                            && self.engine.flush_pending_sort(now_s, false, true)
-                        {
-                            need_live_sync = true;
+                    ViewAction::ClickRow(proj_idx, id) => {
+                        if ctx.ui.window.focused_node().is_some() {
+                            let _ = ctx.ui.window.blur_focus();
                         }
-                    }
-                    ViewAction::ClickAt(pos) => {
                         if self.view.active_popup_root().is_some() {
                             self.close_active_popup(ctx.ui.window);
                             need_hover_sync = true;
                         }
-                        self.pointer_pos = Some(pos);
-                        let prev = self.hover_target;
-                        self.refresh_hover_target(ctx);
-                        if prev != self.hover_target {
+                        let vis_start = self.view.visible_range().start;
+                        let clicked = (proj_idx >= vis_start).then_some(HoverRowTarget {
+                            visible_slot: proj_idx - vis_start,
+                            projected_index: proj_idx,
+                            id,
+                        });
+                        if self.hover_target != clicked {
+                            self.hover_target = clicked;
                             need_hover_sync = true;
                         }
-                        if let Some(target) = self.hover_target
-                            && self.publish_row(target.id, ctx)
-                        {
+                        if self.publish_row(id, ctx) {
                             need_full_sync = true;
                         }
                     }
-                    ViewAction::OpenRowContextMenu(pos) => {
-                        self.pointer_pos = Some(pos);
-                        self.refresh_hover_target(ctx);
-                        if let Some(target) = self.hover_target {
-                            self.context_menu_row = Some(target.id);
-                            self.view.open_row_context_menu(
-                                &mut ctx.ui,
-                                &ctx.host.language,
-                                &self.engine,
-                                target.id,
-                                pos,
-                            );
-                            need_hover_sync = true;
+                    ViewAction::OpenRowContextMenu(proj_idx, id, pos) => {
+                        if ctx.ui.window.focused_node().is_some() {
+                            let _ = ctx.ui.window.blur_focus();
                         }
+                        self.pointer_pos = Some(pos);
+                        let vis_start = self.view.visible_range().start;
+                        if proj_idx >= vis_start {
+                            self.hover_target = Some(HoverRowTarget {
+                                visible_slot: proj_idx - vis_start,
+                                projected_index: proj_idx,
+                                id,
+                            });
+                        }
+                        self.context_menu_row = Some(id);
+                        self.view.open_row_context_menu(
+                            &mut ctx.ui,
+                            &ctx.host.language,
+                            &self.engine,
+                            id,
+                            pos,
+                        );
+                        need_hover_sync = true;
                     }
                     ViewAction::BeginDrag => {
                         if self.engine.can_drag_reorder() {
@@ -1652,32 +1677,23 @@ impl Widget for WatchlistWidget {
                             self.view.set_dragging_flag(false);
                         }
                     }
+                    ViewAction::DragMove(pos) => {
+                        self.pointer_pos = Some(pos);
+                        if self.drag_state.is_some() {
+                            self.handle_drag_move(pos, ctx);
+                        }
+                    }
                     ViewAction::FinishDrag(pos) => {
                         if self.handle_drag_finish(pos, ctx) {
                             need_live_sync = true;
                         }
                         need_hover_sync = true;
                     }
-                    ViewAction::Scroll(delta_y) => {
-                        let prev_px = self.scroll_offset_px;
-                        let prev_row = self.scroll_row_offset;
-                        self.scroll_offset_px = (self.scroll_offset_px + delta_y).max(0.0);
-                        let _ = self.clamp_scroll(ctx);
-                        if self.scroll_row_offset != prev_row
-                            || (self.scroll_offset_px - prev_px).abs() > 0.01
-                        {
-                            need_live_sync = true;
-                            need_hover_sync = true;
-                        }
-                    }
                     ViewAction::SetScrollPx(next_px) => {
                         let prev_px = self.scroll_offset_px;
                         let prev_row = self.scroll_row_offset;
-                        self.scroll_offset_px = next_px.max(0.0);
-                        let _ = self.clamp_scroll(ctx);
-                        if self.scroll_row_offset != prev_row
-                            || (self.scroll_offset_px - prev_px).abs() > 0.01
-                        {
+                        self.sync_scroll_state_from_table(ctx);
+                        if self.scroll_row_offset != prev_row || (next_px - prev_px).abs() > 0.01 {
                             need_live_sync = true;
                             need_hover_sync = true;
                         }
@@ -1880,6 +1896,7 @@ impl Widget for WatchlistWidget {
         if !extracted.source_now_empty {
             self.scroll_offset_px = 0.0;
             self.scroll_row_offset = 0;
+            self.scroll_y_override = Some(0.0);
             ctx.mark_config_dirty();
             self.sync_surface_status(ctx);
             self.sync_all_view(ctx, false, true, false);
@@ -1941,10 +1958,12 @@ impl Widget for WatchlistWidget {
         let snapshot = self.catalog.as_ref().map(|c| c.snapshot());
         let now_s = ctx.ui.window.clock_s();
         match self.engine.insert_merged_list(
-            merged.group,
-            insert_at,
-            merged.snapshots,
-            merged.sparklines,
+            MergedListPayload {
+                group: merged.group,
+                insert_at,
+                snapshots: merged.snapshots,
+                sparklines: merged.sparklines,
+            },
             snapshot.as_deref(),
             ctx.host,
             now_s,
@@ -1958,6 +1977,7 @@ impl Widget for WatchlistWidget {
                 self.feedback_banner = None;
                 self.scroll_offset_px = 0.0;
                 self.scroll_row_offset = 0;
+                self.scroll_y_override = Some(0.0);
                 ctx.mark_config_dirty();
                 self.sync_surface_status(ctx);
                 self.sync_all_view(ctx, false, true, false);

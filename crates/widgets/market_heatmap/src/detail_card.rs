@@ -3,13 +3,13 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
-    controls::overlay::{HoverCard, PersistentHoverCardHandle},
-    interaction::{PopupAlign, PopupSide},
-    kit::{
-        context::UiContext,
+    context::UiContext,
+    controls::{
         icon::{Icon, IconName},
+        overlay::{HoverCard, PersistentHoverCardHandle},
         surface::Separator,
     },
+    interaction::{PopupAlign, PopupSide},
     math::{LogicalPoint, LogicalSize, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},

@@ -10,16 +10,17 @@ use i18n::{locale::Locale, translate::Translate};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
         feedback::{
             AlertBanner, AlertTone, BadgeTone, BrandLoader, ProgressBar, ProgressBarHandle, Spinner,
         },
+        icon::IconName,
         markdown::MarkdownView,
-        navigation::ScrollArea,
         overlay::{ModalHandle, ModalPreset, ModalShell},
+        scroll_area::ScrollArea,
     },
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalSize, clamp_f32, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},

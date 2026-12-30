@@ -5,22 +5,21 @@ use kytrix_model::domains::CnnIndicatorKind;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
-    chart::ChartContent,
     color::Color,
+    context::UiContext,
     controls::{
+        card::{ActionCard, ActionCardHandle},
         feedback::{Badge, BadgeHandle, BadgeTone},
-        forms::SectionCard,
-        navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{HoverCard, PersistentHoverCardHandle},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
+        sparkline::{Sparkline, SparklineData, SparklineHandle},
     },
-    event::{KeyCode, PointerButton},
-    interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, interactive::attach_row_motion},
+    interaction::{PopupAlign, PopupSide},
     math::{LogicalEdges, LogicalPoint, LogicalSize, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{SurfaceRole, TextRole, Theme},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
+    theme::{TextRole, Theme},
+    tree::{NodeId, ScrollAxes},
 };
 use widget::services::LanguageState;
 
@@ -30,7 +29,7 @@ use crate::{
         MISSING_VALUE, cnn_indicator_desc_key, cnn_indicator_name_key, cnn_indicator_ref_label_key,
         format_indicator_value, format_score_int,
     },
-    scene::{FactorBaseScene, FactorHoverFrame, build_factor_sparkline},
+    scene::{FactorBaseScene, FactorHoverFrame, factor_sparkline_style},
     view::{
         chart_surface::{ChartHoverSync, ChartSurface, ChartSurfaceMode},
         shell::{ActionSink, ViewAction, emit_action},
@@ -44,12 +43,13 @@ const HOVER_ROW_HEIGHT_PX: f32 = 16.0;
 
 pub struct FactorCardUi {
     pub kind: CnnIndicatorKind,
+    pub card: ActionCardHandle,
     pub root: NodeId,
     pub name_node: NodeId,
     pub badge: BadgeHandle,
     pub value_node: NodeId,
     pub score_node: NodeId,
-    pub sparkline_node: NodeId,
+    pub sparkline: SparklineHandle,
 }
 
 pub struct FactorHoverCardUi {
@@ -182,9 +182,10 @@ impl FactorsView {
         self.last_locale = cur_locale;
 
         self.scroll.sync_theme(window, theme);
-        for card in &self.cards {
+        for card in &mut self.cards {
             let is_sel = card.kind == self.selected_kind;
-            apply_factor_card_visual(window, card.root, is_sel, theme);
+            card.card.set_selected(window, is_sel, theme);
+            card.card.sync_theme(window, theme);
             window.set_text_color(card.name_node, p.text_primary);
             window.set_text_color(card.value_node, p.text_primary);
             window.set_text_color(card.score_node, p.text_muted);
@@ -206,7 +207,7 @@ impl FactorsView {
         self.selected_kind = selected;
         for card in &mut self.cards {
             let is_sel = card.kind == selected;
-            apply_factor_card_visual(window, card.root, is_sel, theme);
+            card.card.set_selected(window, is_sel, theme);
             let name = lang.text(cnn_indicator_name_key(card.kind));
             window.set_text(card.name_node, name.clone());
             window.set_a11y_label(card.root, name);
@@ -232,14 +233,17 @@ impl FactorsView {
                         format_score_int(factor.current_score_bps)
                     ),
                 );
-                let spark = build_factor_sparkline(factor, SPARKLINE_W_PX, SPARKLINE_H_PX, theme);
-                window.set_chart(card.sparkline_node, spark);
+                card.sparkline.update(
+                    window,
+                    SparklineData::new(&factor.values),
+                    factor_sparkline_style(factor, theme),
+                );
             } else {
                 card.badge
                     .set_content(window, MISSING_VALUE, BadgeTone::Neutral, theme);
                 window.set_text(card.value_node, MISSING_VALUE);
                 window.set_text(card.score_node, "");
-                window.set_chart(card.sparkline_node, ChartContent::new());
+                card.sparkline.clear(window);
             }
         }
 
@@ -257,8 +261,12 @@ impl FactorsView {
         let prev = self.selected_kind;
         if prev != selected {
             self.selected_kind = selected;
-            apply_factor_card_visual(window, self.cards[prev.index()].root, false, theme);
-            apply_factor_card_visual(window, self.cards[selected.index()].root, true, theme);
+            self.cards[prev.index()]
+                .card
+                .set_selected(window, false, theme);
+            self.cards[selected.index()]
+                .card
+                .set_selected(window, true, theme);
         }
         self.sync_hover_card_ref_schema(window, theme, selected, lang);
     }
@@ -425,57 +433,6 @@ impl FactorsView {
     }
 }
 
-fn apply_factor_card_visual(window: &mut Window, card: NodeId, selected: bool, theme: &Theme) {
-    let p = theme.palette;
-    let m = theme.motion;
-    if selected {
-        let _ = window.set_visual_style(
-            card,
-            VisualStyle::default()
-                .with_background(p.accent_soft)
-                .with_radius(theme.radius.base),
-        );
-        window.set_state_style(
-            card,
-            ui::style::NodeStateStyle::default()
-                .with_rest(ui::style::StateStyleTarget {
-                    fill: Some(p.accent_soft),
-                    ..Default::default()
-                })
-                .with_hover(ui::style::StateStyleTarget {
-                    fill: Some(p.accent_soft_hover),
-                    ..Default::default()
-                })
-                .with_pressed(ui::style::StateStyleTarget {
-                    fill: Some(p.accent_soft_press),
-                    ..Default::default()
-                })
-                .with_focus_ring(theme.focus_ring())
-                .with_durations(m.hover_duration_s, m.press_duration_s),
-        );
-    } else {
-        let _ = window.set_visual_style(card, theme.surface_visual(SurfaceRole::SectionCard));
-        window.set_state_style(
-            card,
-            ui::style::NodeStateStyle::default()
-                .with_rest(ui::style::StateStyleTarget {
-                    fill: Some(p.section_card),
-                    ..Default::default()
-                })
-                .with_hover(ui::style::StateStyleTarget {
-                    fill: Some(p.hover_veil),
-                    ..Default::default()
-                })
-                .with_pressed(ui::style::StateStyleTarget {
-                    fill: Some(p.active_veil),
-                    ..Default::default()
-                })
-                .with_focus_ring(theme.focus_ring())
-                .with_durations(m.hover_duration_s, m.press_duration_s),
-        );
-    }
-}
-
 fn mount_factor_card(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
@@ -486,58 +443,23 @@ fn mount_factor_card(
 ) -> FactorCardUi {
     let sp = ctx.theme.spacing;
     let p = ctx.theme.palette;
-    let root = SectionCard::new()
-        .padding(LogicalEdges::all(sp.xs))
-        .gap(sp.xxs)
-        .mount(ctx, parent);
-    ctx.set_layout_style(
-        root,
-        LayoutStyle::default()
-            .column()
-            .flex_grow(1.0)
-            .flex_basis(px(148.0))
-            .min_width(px(136.0))
-            .padding(LogicalEdges::all(sp.xs))
-            .gap(px(0.0), sp.xxs),
-    );
-    if selected {
-        attach_row_motion(ctx, root, p.accent_soft, false);
-        ctx.set_visual_style(
-            root,
-            VisualStyle::default()
-                .with_background(p.accent_soft)
-                .with_radius(ctx.theme.radius.base),
-        );
-    } else {
-        attach_row_motion(ctx, root, p.section_card, false);
-    }
-    ctx.set_a11y(
-        root,
-        accesskit::Role::Button,
-        lang.text(cnn_indicator_name_key(kind)),
-        None,
-    );
-    ctx.set_focusable(root, FocusPolicy::TabStop);
-    ctx.set_cursor(root, Cursor::Pointer);
-    ctx.window
-        .set_tooltip(root, Some(lang.text(cnn_indicator_desc_key(kind))));
     let sink = Rc::clone(on_action);
-    ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
-        if matches!(
-            ev.event,
-            RoutedEvent::PointerUp {
-                button: PointerButton::Primary,
-                ..
-            } | RoutedEvent::KeyDown {
-                key: KeyCode::Enter | KeyCode::Space,
-                ..
-            }
-        ) {
+    let card = ActionCard::new(lang.text(cnn_indicator_name_key(kind)))
+        .selected(selected)
+        .tooltip(lang.text(cnn_indicator_desc_key(kind)))
+        .layout(
+            LayoutStyle::default()
+                .column()
+                .flex_grow(1.0)
+                .flex_basis(px(148.0))
+                .min_width(px(136.0))
+                .padding(LogicalEdges::all(sp.xs))
+                .gap(px(0.0), sp.xxs),
+        )
+        .mount_with(ctx, parent, move || {
             emit_action(&sink, ViewAction::SelectCnnIndicator(kind));
-            return Propagation::Stop;
-        }
-        Propagation::Continue
-    });
+        });
+    let root = card.root();
 
     let top = ctx.mount_box(
         root,
@@ -610,23 +532,21 @@ fn mount_factor_card(
     );
     ctx.window.set_pointer_transparent(score_node, true);
 
-    let sparkline_node = ctx.mount_chart(
+    let sparkline = Sparkline::new(px(SPARKLINE_W_PX), px(SPARKLINE_H_PX), p.text_muted).mount(
+        ctx,
         bottom,
-        ChartContent::new(),
-        LayoutStyle::default()
-            .size(px(SPARKLINE_W_PX), px(SPARKLINE_H_PX))
-            .flex_shrink(0.0),
+        SparklineData::new(&[]),
     );
-    ctx.window.set_pointer_transparent(sparkline_node, true);
 
     FactorCardUi {
         kind,
+        card,
         root,
         name_node,
         badge,
         value_node,
         score_node,
-        sparkline_node,
+        sparkline,
     }
 }
 

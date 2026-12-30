@@ -8,26 +8,25 @@ use time::UtcOffset;
 use ui::{
     animation::PropertyKind,
     app::{LocalLayer, Window},
-    chart::ChartContent,
     color::Color,
+    context::UiContext,
     controls::{
         feedback::{
             Badge, BadgeHandle, BadgeTone, ProgressBar, ProgressBarHandle, RatioBar, RatioBarHandle,
         },
-        navigation::{ScrollArea, ScrollAreaHandle},
+        gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState, GaugeBand},
         overlay::{HoverCard, PersistentHoverCardHandle},
-    },
-    event::PointerButton,
-    finance::{
-        gauge::{ArcGauge, ArcGaugeHandle, ArcGaugeState},
+        plot::frame::{PlotFrame, PlotFrameConfig, PlotFrameHandle},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
+        text::{RetainedTextHandle, RetainedTextMode},
         treemap::{TreemapCallbacks, TreemapPool},
     },
+    event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::context::UiContext,
     math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::TextAlign,
+    text::shaper::{TextAlign, TextContent},
     theme::{SurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
@@ -50,7 +49,6 @@ use crate::{
         actions::{ActionSink, ViewAction, bump_counter, push_action},
         overview::sync_axis_ticks,
         shell::single_line_ts,
-        text_sync::{FixedBoxText, mount_box_plain, set_pointer_transparent},
     },
     viewport::WidthTier,
 };
@@ -82,25 +80,25 @@ pub struct AnalyticsSyncInput<'a> {
 
 struct CompareRowSlot {
     root: NodeId,
-    name: FixedBoxText,
-    equity: FixedBoxText,
-    upnl: FixedBoxText,
-    margin: FixedBoxText,
+    name: RetainedTextHandle,
+    equity: RetainedTextHandle,
+    upnl: RetainedTextHandle,
+    margin: RetainedTextHandle,
     visible: bool,
 }
 
 struct NarrowExposureRowSlot {
     root: NodeId,
-    coin: FixedBoxText,
-    notional: FixedBoxText,
-    roe: FixedBoxText,
+    coin: RetainedTextHandle,
+    notional: RetainedTextHandle,
+    roe: RetainedTextHandle,
     visible: bool,
 }
 
 struct AnalyticsHoverRow {
     row: NodeId,
-    label: FixedBoxText,
-    value: FixedBoxText,
+    label: RetainedTextHandle,
+    value: RetainedTextHandle,
     visible: bool,
 }
 
@@ -115,7 +113,7 @@ enum ActiveHoverChart {
 pub struct AnalyticsView {
     scroll: ScrollAreaHandle,
     compare_card: NodeId,
-    compare_title: FixedBoxText,
+    compare_title: RetainedTextHandle,
     compare_slots: Vec<CompareRowSlot>,
     compare_visible: bool,
     row_top: NodeId,
@@ -124,75 +122,71 @@ pub struct AnalyticsView {
     chart2_card: NodeId,
     chart3_card: NodeId,
     chart4_card: NodeId,
-    eq_title: FixedBoxText,
+    eq_title: RetainedTextHandle,
     eq_notice_badge_wrap: NodeId,
     eq_notice_badge: BadgeHandle,
     eq_notice_visible: bool,
-    eq_host: NodeId,
-    eq_base: NodeId,
+    eq_frame: PlotFrameHandle,
     eq_crosshair_v: NodeId,
     eq_hover_dot: NodeId,
     eq_empty: NodeId,
-    eq_y_ticks: [FixedBoxText; MAX_Y_TICKS],
-    eq_x_ticks: [FixedBoxText; MAX_X_TICKS],
+    eq_y_ticks: [RetainedTextHandle; MAX_Y_TICKS],
+    eq_x_ticks: [RetainedTextHandle; MAX_X_TICKS],
     eq_y_shown: [bool; MAX_Y_TICKS],
     eq_x_shown: [bool; MAX_X_TICKS],
     dd_wrap: NodeId,
-    dd_label: FixedBoxText,
-    dd_host: NodeId,
-    dd_base: NodeId,
+    dd_label: RetainedTextHandle,
+    dd_frame: PlotFrameHandle,
     dd_crosshair_v: NodeId,
-    dd_y_ticks: [FixedBoxText; MAX_DD_Y_TICKS],
-    dd_x_ticks: [FixedBoxText; MAX_DD_X_TICKS],
+    dd_y_ticks: [RetainedTextHandle; MAX_DD_Y_TICKS],
+    dd_x_ticks: [RetainedTextHandle; MAX_DD_X_TICKS],
     dd_y_shown: [bool; MAX_DD_Y_TICKS],
     dd_x_shown: [bool; MAX_DD_X_TICKS],
     dd_visible: bool,
-    exp_title: FixedBoxText,
+    exp_title: RetainedTextHandle,
     exp_ratio_bar: RatioBarHandle,
-    exp_long_txt: FixedBoxText,
-    exp_short_txt: FixedBoxText,
-    exp_net_txt: FixedBoxText,
+    exp_long_txt: RetainedTextHandle,
+    exp_short_txt: RetainedTextHandle,
+    exp_net_txt: RetainedTextHandle,
     exp_gauge_wrap: NodeId,
     exp_gauge: ArcGaugeHandle,
     exp_bar_wrap: NodeId,
     exp_bar: ProgressBarHandle,
-    exp_bar_val: FixedBoxText,
+    exp_bar_val: RetainedTextHandle,
     exp_treemap_wrap: NodeId,
     exp_treemap: TreemapPool,
     exp_treemap_empty: NodeId,
     exp_narrow_list: NodeId,
     exp_narrow_rows: Vec<NarrowExposureRowSlot>,
     exp_narrow_mode: Option<bool>,
-    daily_title: FixedBoxText,
-    sc_net_val: FixedBoxText,
-    sc_trading_val: FixedBoxText,
-    sc_funding_val: FixedBoxText,
-    sc_fees_val: FixedBoxText,
-    sc_winrate_val: FixedBoxText,
-    sc_pf_val: FixedBoxText,
-    sc_dd_val: FixedBoxText,
-    sc_ls_val: FixedBoxText,
-    sc_labels: [FixedBoxText; 8],
-    daily_host: NodeId,
-    daily_base: NodeId,
+    daily_title: RetainedTextHandle,
+    sc_net_val: RetainedTextHandle,
+    sc_trading_val: RetainedTextHandle,
+    sc_funding_val: RetainedTextHandle,
+    sc_fees_val: RetainedTextHandle,
+    sc_winrate_val: RetainedTextHandle,
+    sc_pf_val: RetainedTextHandle,
+    sc_dd_val: RetainedTextHandle,
+    sc_ls_val: RetainedTextHandle,
+    sc_labels: [RetainedTextHandle; 8],
+    daily_frame: PlotFrameHandle,
     daily_crosshair_v: NodeId,
     daily_empty: NodeId,
-    daily_y_ticks: [FixedBoxText; MAX_Y_TICKS],
-    daily_x_ticks: [FixedBoxText; MAX_X_TICKS],
+    daily_y_ticks: [RetainedTextHandle; MAX_Y_TICKS],
+    daily_x_ticks: [RetainedTextHandle; MAX_X_TICKS],
     daily_y_shown: [bool; MAX_Y_TICKS],
     daily_x_shown: [bool; MAX_X_TICKS],
-    coin_title: FixedBoxText,
-    coin_hint: FixedBoxText,
-    coin_host: NodeId,
-    coin_base: NodeId,
+    coin_title: RetainedTextHandle,
+    coin_hint: RetainedTextHandle,
+    coin_frame: PlotFrameHandle,
     coin_crosshair_v: NodeId,
     coin_empty: NodeId,
-    coin_y_ticks: [FixedBoxText; MAX_Y_TICKS],
-    coin_x_ticks: [FixedBoxText; MAX_X_TICKS],
+    coin_y_ticks: [RetainedTextHandle; MAX_Y_TICKS],
+    coin_x_ticks: [RetainedTextHandle; MAX_X_TICKS],
     coin_y_shown: [bool; MAX_Y_TICKS],
     coin_x_shown: [bool; MAX_X_TICKS],
     hover_card: PersistentHoverCardHandle,
-    hc_title: FixedBoxText,
+    hc_title: RetainedTextHandle,
     hc_rows: [AnalyticsHoverRow; 5],
     eq_build: ChartBuildOutput,
     dd_build: ChartBuildOutput,
@@ -267,13 +261,13 @@ impl AnalyticsView {
             }
         });
 
-        let root_col = mount_box_plain(
-            ctx,
+        let root_col = ctx.mount_box(
             scroll.viewport(),
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .gap(px(0.0), sp.sm),
+            VisualStyle::default(),
         );
 
         let title_ts = single_line_ts(
@@ -304,27 +298,33 @@ impl AnalyticsView {
             title_ts.clone(),
             LayoutStyle::default().width_percent(1.0),
         );
-        let compare_title = FixedBoxText::new(cmp_tn, cmp_txt, &title_ts);
+        let compare_title = RetainedTextHandle::adopt(
+            cmp_tn,
+            RetainedTextMode::FixedBox,
+            TextRole::SectionTitle,
+            cmp_txt,
+            title_ts.clone(),
+        );
         let mut compare_slots = Vec::with_capacity(COMPARE_ROWS_CAP);
         for _ in 0..COMPARE_ROWS_CAP {
             compare_slots.push(mount_compare_row(ctx, compare_card));
         }
 
-        let row_top = mount_box_plain(
-            ctx,
+        let row_top = ctx.mount_box(
             root_col,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
                 .gap(sp.sm, sp.sm),
+            VisualStyle::default(),
         );
-        let row_bottom = mount_box_plain(
-            ctx,
+        let row_bottom = ctx.mount_box(
             root_col,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
                 .gap(sp.sm, sp.sm),
+            VisualStyle::default(),
         );
 
         let chart1_card = ctx.mount_surface(
@@ -339,8 +339,7 @@ impl AnalyticsView {
                 .padding(LogicalEdges::all(sp.sm))
                 .gap(px(0.0), sp.xs),
         );
-        let eq_hdr = mount_box_plain(
-            ctx,
+        let eq_hdr = ctx.mount_box(
             chart1_card,
             LayoutStyle::default()
                 .row()
@@ -348,6 +347,7 @@ impl AnalyticsView {
                 .align_center()
                 .justify_between()
                 .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
         );
         let eq_t_txt = tr.text("widget.hyperliquid_wallet.analytics.chart_equity_pnl");
         let eq_tn = ctx.mount_text_styled(
@@ -356,30 +356,25 @@ impl AnalyticsView {
             title_ts.clone(),
             LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
         );
-        let eq_title = FixedBoxText::new(eq_tn, eq_t_txt, &title_ts);
-        let eq_notice_badge_wrap =
-            mount_box_plain(ctx, eq_hdr, LayoutStyle::default().display_none());
+        let eq_title = RetainedTextHandle::adopt(
+            eq_tn,
+            RetainedTextMode::FixedBox,
+            TextRole::SectionTitle,
+            eq_t_txt.clone(),
+            title_ts.clone(),
+        );
+        let eq_notice_badge_wrap = ctx.mount_box(
+            eq_hdr,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
         let eq_notice_badge = Badge::new("")
             .tone(BadgeTone::Info)
             .mount(ctx, eq_notice_badge_wrap);
 
-        let eq_host = mount_box_plain(
-            ctx,
-            chart1_card,
-            LayoutStyle::default()
-                .relative()
-                .width_percent(1.0)
-                .height(px(CHART_MAIN_H_PX))
-                .overflow_hidden(),
-        );
+        let eq_frame = mount_analytics_plot_frame(ctx, chart1_card, eq_t_txt, CHART_MAIN_H_PX);
+        let eq_host = eq_frame.plot_host();
         wire_chart_host_resize(ctx, eq_host, &actions, &dispatcher);
-        let eq_base = ctx.mount_chart(
-            eq_host,
-            ChartContent::new(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
-        );
-        ctx.set_local_layer(eq_base, LocalLayer::Base);
-        set_pointer_transparent(ctx, eq_base);
 
         let eq_crosshair_v = mount_gpu_crosshair(ctx, eq_host, CHART_MAIN_H_PX);
         let eq_hover_dot = mount_gpu_hover_dot(ctx, eq_host);
@@ -394,7 +389,7 @@ impl AnalyticsView {
                 .absolute()
                 .inset_xy(px(12.0), px(74.0)),
         );
-        set_pointer_transparent(ctx, eq_empty);
+        ctx.window.set_pointer_transparent(eq_empty, true);
         wire_chart_hover(
             ctx,
             eq_host,
@@ -408,7 +403,11 @@ impl AnalyticsView {
             ViewAction::EquityChartLeave,
         );
 
-        let dd_wrap = mount_box_plain(ctx, chart1_card, LayoutStyle::default().display_none());
+        let dd_wrap = ctx.mount_box(
+            chart1_card,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
         let dd_t_txt = tr.text("widget.hyperliquid_wallet.analytics.chart_drawdown_label");
         let dd_tn = ctx.mount_text_styled(
             dd_wrap,
@@ -416,23 +415,15 @@ impl AnalyticsView {
             meta_ts.clone(),
             LayoutStyle::default().width_percent(1.0),
         );
-        let dd_label = FixedBoxText::new(dd_tn, dd_t_txt, &meta_ts);
-        let dd_host = mount_box_plain(
-            ctx,
-            dd_wrap,
-            LayoutStyle::default()
-                .relative()
-                .width_percent(1.0)
-                .height(px(CHART_DD_H_PX))
-                .overflow_hidden(),
+        let dd_label = RetainedTextHandle::adopt(
+            dd_tn,
+            RetainedTextMode::FixedBox,
+            TextRole::Meta,
+            dd_t_txt.clone(),
+            meta_ts.clone(),
         );
-        let dd_base = ctx.mount_chart(
-            dd_host,
-            ChartContent::new(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
-        );
-        ctx.set_local_layer(dd_base, LocalLayer::Base);
-        set_pointer_transparent(ctx, dd_base);
+        let dd_frame = mount_analytics_plot_frame(ctx, dd_wrap, dd_t_txt, CHART_DD_H_PX);
+        let dd_host = dd_frame.plot_host();
         let dd_crosshair_v = mount_gpu_crosshair(ctx, dd_host, CHART_DD_H_PX);
         let dd_y_ticks = mount_y_ticks(ctx, dd_host, &tick_y_ts);
         let dd_x_ticks = mount_x_ticks(ctx, dd_host, &tick_x_ts);
@@ -468,35 +459,44 @@ impl AnalyticsView {
             title_ts.clone(),
             LayoutStyle::default().width_percent(1.0),
         );
-        let exp_title = FixedBoxText::new(exp_tn, exp_t_txt, &title_ts);
+        let exp_title = RetainedTextHandle::adopt(
+            exp_tn,
+            RetainedTextMode::FixedBox,
+            TextRole::SectionTitle,
+            exp_t_txt,
+            title_ts.clone(),
+        );
 
-        let exp_top_row = mount_box_plain(
-            ctx,
+        let exp_top_row = ctx.mount_box(
             chart2_card,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
                 .align_center()
                 .gap(sp.sm, px(0.0)),
+            VisualStyle::default(),
         );
-        let exp_bias_col = mount_box_plain(
-            ctx,
+        let exp_bias_col = ctx.mount_box(
             exp_top_row,
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
                 .min_width(px(0.0))
                 .gap(px(0.0), sp.xs),
+            VisualStyle::default(),
         );
-        let exp_ratio_bar = RatioBar::new(0.5).height(px(6.0)).mount(ctx, exp_bias_col);
-        let exp_nums_row = mount_box_plain(
-            ctx,
+        let exp_ratio_bar = RatioBar::new(0.5)
+            .height(px(6.0))
+            .colors(p.market_up, p.market_down)
+            .mount(ctx, exp_bias_col);
+        let exp_nums_row = ctx.mount_box(
             exp_bias_col,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
                 .justify_between()
                 .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
         );
         let num_l = single_line_ts(
             &theme,
@@ -534,27 +534,44 @@ impl AnalyticsView {
             num_r.clone(),
             LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
         );
-        let exp_long_txt = FixedBoxText::new(el_n, SmolStr::new_static(""), &num_l);
-        let exp_net_txt = FixedBoxText::new(en_n, SmolStr::new_static(""), &num_c);
-        let exp_short_txt = FixedBoxText::new(es_n, SmolStr::new_static(""), &num_r);
+        let exp_long_txt = RetainedTextHandle::adopt(
+            el_n,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            num_l,
+        );
+        let exp_net_txt = RetainedTextHandle::adopt(
+            en_n,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            num_c,
+        );
+        let exp_short_txt = RetainedTextHandle::adopt(
+            es_n,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            num_r,
+        );
 
-        let exp_gauge_wrap = mount_box_plain(
-            ctx,
+        let exp_gauge_wrap = ctx.mount_box(
             exp_top_row,
             LayoutStyle::default().row().align_center().flex_shrink(0.0),
+            VisualStyle::default(),
         );
-        let gauge_colors = [p.success, p.info, p.warning, p.warning, p.danger];
-        let exp_gauge = ArcGauge::new(
-            0.0,
-            tr.text("widget.hyperliquid_wallet.kpi.margin_usage"),
-            px(132.0),
-            px(84.0),
-        )
-        .band_thresholds([35, 60, 75, 90])
-        .band_colors(gauge_colors)
-        .mount(ctx, exp_gauge_wrap);
+        let exp_gauge = ArcGauge::new(0.0, tr.text("widget.hyperliquid_wallet.kpi.margin_usage"))
+            .size(px(132.0), px(84.0))
+            .range(0.0, 100.0)
+            .bands(exposure_gauge_bands(&theme))
+            .mount(ctx, exp_gauge_wrap);
 
-        let exp_bar_wrap = mount_box_plain(ctx, chart2_card, LayoutStyle::default().display_none());
+        let exp_bar_wrap = ctx.mount_box(
+            chart2_card,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
         let exp_bar = ProgressBar::new(0.0)
             .height(px(6.0))
             .tone(BadgeTone::Accent)
@@ -565,16 +582,22 @@ impl AnalyticsView {
             meta_ts.clone(),
             LayoutStyle::default().width_percent(1.0),
         );
-        let exp_bar_val = FixedBoxText::new(exp_bv_n, SmolStr::new_static("0.00%"), &meta_ts);
+        let exp_bar_val = RetainedTextHandle::adopt(
+            exp_bv_n,
+            RetainedTextMode::FixedBox,
+            TextRole::Meta,
+            SmolStr::new_static("0.00%"),
+            meta_ts.clone(),
+        );
 
-        let exp_treemap_wrap = mount_box_plain(
-            ctx,
+        let exp_treemap_wrap = ctx.mount_box(
             chart2_card,
             LayoutStyle::default()
                 .relative()
                 .width_percent(1.0)
                 .height(px(TREEMAP_H_PX))
                 .overflow_hidden(),
+            VisualStyle::default(),
         );
         wire_chart_host_resize(ctx, exp_treemap_wrap, &actions, &dispatcher);
         let a_tmh = Rc::clone(&actions);
@@ -604,10 +627,13 @@ impl AnalyticsView {
                 .absolute()
                 .inset_xy(px(12.0), px(58.0)),
         );
-        set_pointer_transparent(ctx, exp_treemap_empty);
+        ctx.window.set_pointer_transparent(exp_treemap_empty, true);
 
-        let exp_narrow_list =
-            mount_box_plain(ctx, chart2_card, LayoutStyle::default().display_none());
+        let exp_narrow_list = ctx.mount_box(
+            chart2_card,
+            LayoutStyle::default().display_none(),
+            VisualStyle::default(),
+        );
         let mut exp_narrow_rows = Vec::with_capacity(NARROW_EXP_ROWS_CAP);
         for _ in 0..NARROW_EXP_ROWS_CAP {
             exp_narrow_rows.push(mount_narrow_exp_row(ctx, exp_narrow_list));
@@ -632,25 +658,31 @@ impl AnalyticsView {
             title_ts.clone(),
             LayoutStyle::default().width_percent(1.0),
         );
-        let daily_title = FixedBoxText::new(daily_tn, daily_t_txt, &title_ts);
-
-        let sc_row1 = mount_box_plain(
-            ctx,
-            chart3_card,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .justify_between()
-                .gap(sp.xs, px(0.0)),
+        let daily_title = RetainedTextHandle::adopt(
+            daily_tn,
+            RetainedTextMode::FixedBox,
+            TextRole::SectionTitle,
+            daily_t_txt.clone(),
+            title_ts.clone(),
         );
-        let sc_row2 = mount_box_plain(
-            ctx,
+
+        let sc_row1 = ctx.mount_box(
             chart3_card,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
                 .justify_between()
                 .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
+        );
+        let sc_row2 = ctx.mount_box(
+            chart3_card,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .justify_between()
+                .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
         );
         let (sc_l0, sc_net_val) = mount_scorecard_cell(
             ctx,
@@ -694,23 +726,9 @@ impl AnalyticsView {
         );
         let sc_labels = [sc_l0, sc_l1, sc_l2, sc_l3, sc_l4, sc_l5, sc_l6, sc_l7];
 
-        let daily_host = mount_box_plain(
-            ctx,
-            chart3_card,
-            LayoutStyle::default()
-                .relative()
-                .width_percent(1.0)
-                .height(px(CHART_BAR_H_PX))
-                .overflow_hidden(),
-        );
+        let daily_frame = mount_analytics_plot_frame(ctx, chart3_card, daily_t_txt, CHART_BAR_H_PX);
+        let daily_host = daily_frame.plot_host();
         wire_chart_host_resize(ctx, daily_host, &actions, &dispatcher);
-        let daily_base = ctx.mount_chart(
-            daily_host,
-            ChartContent::new(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
-        );
-        ctx.set_local_layer(daily_base, LocalLayer::Base);
-        set_pointer_transparent(ctx, daily_base);
         let daily_crosshair_v = mount_gpu_crosshair(ctx, daily_host, CHART_BAR_H_PX);
         let daily_y_ticks = mount_y_ticks(ctx, daily_host, &tick_y_ts);
         let daily_x_ticks = mount_x_ticks(ctx, daily_host, &tick_x_ts);
@@ -723,7 +741,7 @@ impl AnalyticsView {
                 .absolute()
                 .inset_xy(px(12.0), px(70.0)),
         );
-        set_pointer_transparent(ctx, daily_empty);
+        ctx.window.set_pointer_transparent(daily_empty, true);
         wire_chart_hover(
             ctx,
             daily_host,
@@ -749,8 +767,7 @@ impl AnalyticsView {
                 .padding(LogicalEdges::all(sp.sm))
                 .gap(px(0.0), sp.xs),
         );
-        let coin_hdr = mount_box_plain(
-            ctx,
+        let coin_hdr = ctx.mount_box(
             chart4_card,
             LayoutStyle::default()
                 .row()
@@ -758,6 +775,7 @@ impl AnalyticsView {
                 .align_center()
                 .justify_between()
                 .gap(sp.xs, px(0.0)),
+            VisualStyle::default(),
         );
         let coin_t_txt = tr.text("widget.hyperliquid_wallet.analytics.chart_coin_net_pnl");
         let coin_tn = ctx.mount_text_styled(
@@ -766,7 +784,13 @@ impl AnalyticsView {
             title_ts.clone(),
             LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
         );
-        let coin_title = FixedBoxText::new(coin_tn, coin_t_txt, &title_ts);
+        let coin_title = RetainedTextHandle::adopt(
+            coin_tn,
+            RetainedTextMode::FixedBox,
+            TextRole::SectionTitle,
+            coin_t_txt.clone(),
+            title_ts,
+        );
         let coin_h_txt = tr.text("widget.hyperliquid_wallet.analytics.click_bar_filter");
         let coin_hn = ctx.mount_text_styled(
             coin_hdr,
@@ -774,26 +798,18 @@ impl AnalyticsView {
             meta_ts.clone(),
             LayoutStyle::default().flex_shrink(0.0),
         );
-        let coin_hint = FixedBoxText::new(coin_hn, coin_h_txt, &meta_ts);
-
-        let coin_host = mount_box_plain(
-            ctx,
-            chart4_card,
-            LayoutStyle::default()
-                .relative()
-                .width_percent(1.0)
-                .height(px(CHART_BAR_H_PX))
-                .overflow_hidden(),
+        let coin_hint = RetainedTextHandle::adopt(
+            coin_hn,
+            RetainedTextMode::FixedBox,
+            TextRole::Meta,
+            coin_h_txt,
+            meta_ts,
         );
+
+        let coin_frame = mount_analytics_plot_frame(ctx, chart4_card, coin_t_txt, CHART_BAR_H_PX);
+        let coin_host = coin_frame.plot_host();
         wire_chart_host_resize(ctx, coin_host, &actions, &dispatcher);
         ctx.set_cursor(coin_host, Cursor::Pointer);
-        let coin_base = ctx.mount_chart(
-            coin_host,
-            ChartContent::new(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)).fill(),
-        );
-        ctx.set_local_layer(coin_base, LocalLayer::Base);
-        set_pointer_transparent(ctx, coin_base);
         let coin_crosshair_v = mount_gpu_crosshair(ctx, coin_host, CHART_BAR_H_PX);
         let coin_y_ticks = mount_y_ticks(ctx, coin_host, &tick_y_ts);
         let coin_x_ticks = mount_x_ticks(ctx, coin_host, &tick_x_ts);
@@ -806,7 +822,7 @@ impl AnalyticsView {
                 .absolute()
                 .inset_xy(px(12.0), px(70.0)),
         );
-        set_pointer_transparent(ctx, coin_empty);
+        ctx.window.set_pointer_transparent(coin_empty, true);
         let a_ch = Rc::clone(&actions);
         let d_ch = dispatcher.clone();
         ctx.window
@@ -842,7 +858,7 @@ impl AnalyticsView {
                 Propagation::Continue
             });
 
-        let hc_title_cell: Rc<RefCell<Option<FixedBoxText>>> = Rc::new(RefCell::new(None));
+        let hc_title_cell: Rc<RefCell<Option<RetainedTextHandle>>> = Rc::new(RefCell::new(None));
         let hc_rows_cell: Rc<RefCell<Option<[AnalyticsHoverRow; 5]>>> = Rc::new(RefCell::new(None));
         let ht_ref = Rc::clone(&hc_title_cell);
         let hr_ref = Rc::clone(&hc_rows_cell);
@@ -864,8 +880,14 @@ impl AnalyticsView {
                     t_ts.clone(),
                     LayoutStyle::default().width(px(204.0)).height(px(16.0)),
                 );
-                set_pointer_transparent(c, tn);
-                *ht_ref.borrow_mut() = Some(FixedBoxText::new(tn, SmolStr::new_static(" "), &t_ts));
+                c.window.set_pointer_transparent(tn, true);
+                *ht_ref.borrow_mut() = Some(RetainedTextHandle::adopt(
+                    tn,
+                    RetainedTextMode::FixedBox,
+                    TextRole::ControlLabel,
+                    SmolStr::new_static(" "),
+                    t_ts,
+                ));
                 let l_ts = single_line_ts(
                     &c.theme,
                     TextRole::Meta,
@@ -879,8 +901,7 @@ impl AnalyticsView {
                     TextAlign::End,
                 );
                 let rows: [AnalyticsHoverRow; 5] = std::array::from_fn(|_| {
-                    let r = mount_box_plain(
-                        c,
+                    let r = c.mount_box(
                         root,
                         LayoutStyle::default()
                             .row()
@@ -889,8 +910,9 @@ impl AnalyticsView {
                             .align_center()
                             .justify_between()
                             .gap(c.theme.spacing.xs, px(0.0)),
+                        VisualStyle::default(),
                     );
-                    set_pointer_transparent(c, r);
+                    c.window.set_pointer_transparent(r, true);
                     let ln = c.mount_text_styled(
                         r,
                         SmolStr::new_static(" "),
@@ -900,7 +922,7 @@ impl AnalyticsView {
                             .height(px(15.0))
                             .flex_shrink(0.0),
                     );
-                    set_pointer_transparent(c, ln);
+                    c.window.set_pointer_transparent(ln, true);
                     let vn = c.mount_text_styled(
                         r,
                         SmolStr::new_static(" "),
@@ -910,11 +932,23 @@ impl AnalyticsView {
                             .height(px(15.0))
                             .flex_shrink(0.0),
                     );
-                    set_pointer_transparent(c, vn);
+                    c.window.set_pointer_transparent(vn, true);
                     AnalyticsHoverRow {
                         row: r,
-                        label: FixedBoxText::new(ln, SmolStr::new_static(" "), &l_ts),
-                        value: FixedBoxText::new(vn, SmolStr::new_static(" "), &v_ts),
+                        label: RetainedTextHandle::adopt(
+                            ln,
+                            RetainedTextMode::FixedBox,
+                            TextRole::Meta,
+                            SmolStr::new_static(" "),
+                            l_ts.clone(),
+                        ),
+                        value: RetainedTextHandle::adopt(
+                            vn,
+                            RetainedTextMode::FixedBox,
+                            TextRole::NumericCompact,
+                            SmolStr::new_static(" "),
+                            v_ts.clone(),
+                        ),
                         visible: true,
                     }
                 });
@@ -945,8 +979,7 @@ impl AnalyticsView {
             eq_notice_badge_wrap,
             eq_notice_badge,
             eq_notice_visible: false,
-            eq_host,
-            eq_base,
+            eq_frame,
             eq_crosshair_v,
             eq_hover_dot,
             eq_empty,
@@ -956,8 +989,7 @@ impl AnalyticsView {
             eq_x_shown: [false; MAX_X_TICKS],
             dd_wrap,
             dd_label,
-            dd_host,
-            dd_base,
+            dd_frame,
             dd_crosshair_v,
             dd_y_ticks,
             dd_x_ticks,
@@ -990,8 +1022,7 @@ impl AnalyticsView {
             sc_dd_val,
             sc_ls_val,
             sc_labels,
-            daily_host,
-            daily_base,
+            daily_frame,
             daily_crosshair_v,
             daily_empty,
             daily_y_ticks,
@@ -1000,8 +1031,7 @@ impl AnalyticsView {
             daily_x_shown: [false; MAX_X_TICKS],
             coin_title,
             coin_hint,
-            coin_host,
-            coin_base,
+            coin_frame,
             coin_crosshair_v,
             coin_empty,
             coin_y_ticks,
@@ -1048,19 +1078,19 @@ impl AnalyticsView {
     }
 
     pub const fn eq_host(&self) -> NodeId {
-        self.eq_host
+        self.eq_frame.plot_host()
     }
 
     pub const fn dd_host(&self) -> NodeId {
-        self.dd_host
+        self.dd_frame.plot_host()
     }
 
     pub const fn daily_host(&self) -> NodeId {
-        self.daily_host
+        self.daily_frame.plot_host()
     }
 
     pub const fn coin_host(&self) -> NodeId {
-        self.coin_host
+        self.coin_frame.plot_host()
     }
 
     pub fn set_viewport_w(&mut self, width: f32) {
@@ -1158,24 +1188,28 @@ impl AnalyticsView {
                                 .gap(sp.sm, px(0.0)),
                         );
                     }
-                    slot.name.sync_styled(
+                    slot.name.set_text_content(
                         ctx.window,
-                        row.display_name.clone(),
-                        single_line_ts(
-                            &theme,
-                            TextRole::CompactLabel,
-                            p.text_primary,
-                            TextAlign::Start,
+                        TextContent::styled(
+                            row.display_name.clone(),
+                            single_line_ts(
+                                &theme,
+                                TextRole::CompactLabel,
+                                p.text_primary,
+                                TextAlign::Start,
+                            ),
                         ),
                     );
-                    slot.equity.sync_styled(
+                    slot.equity.set_text_content(
                         ctx.window,
-                        mask.compact_usd(row.metrics.total_equity),
-                        single_line_ts(
-                            &theme,
-                            TextRole::NumericCompact,
-                            p.text_primary,
-                            TextAlign::End,
+                        TextContent::styled(
+                            mask.compact_usd(row.metrics.total_equity),
+                            single_line_ts(
+                                &theme,
+                                TextRole::NumericCompact,
+                                p.text_primary,
+                                TextAlign::End,
+                            ),
                         ),
                     );
                     let u_col = if row.metrics.total_upnl >= 0.0 {
@@ -1183,19 +1217,23 @@ impl AnalyticsView {
                     } else {
                         p.market_down
                     };
-                    slot.upnl.sync_styled(
+                    slot.upnl.set_text_content(
                         ctx.window,
-                        mask.signed_compact_usd(row.metrics.total_upnl),
-                        single_line_ts(&theme, TextRole::NumericCompact, u_col, TextAlign::End),
+                        TextContent::styled(
+                            mask.signed_compact_usd(row.metrics.total_upnl),
+                            single_line_ts(&theme, TextRole::NumericCompact, u_col, TextAlign::End),
+                        ),
                     );
-                    slot.margin.sync_styled(
+                    slot.margin.set_text_content(
                         ctx.window,
-                        format_pct(row.metrics.margin_usage_pct),
-                        single_line_ts(
-                            &theme,
-                            TextRole::NumericCompact,
-                            p.text_muted,
-                            TextAlign::End,
+                        TextContent::styled(
+                            format_pct(row.metrics.margin_usage_pct),
+                            single_line_ts(
+                                &theme,
+                                TextRole::NumericCompact,
+                                p.text_muted,
+                                TextAlign::End,
+                            ),
                         ),
                     );
                 } else if slot.visible {
@@ -1265,7 +1303,7 @@ impl AnalyticsView {
             );
         }
 
-        let rect = ctx.window.node_screen_rect(self.eq_host);
+        let rect = ctx.window.node_screen_rect(self.eq_frame.plot_host());
         let cw = if rect.size.width.0 > 1.0 {
             rect.size.width.0
         } else {
@@ -1330,8 +1368,8 @@ impl AnalyticsView {
             input.tz,
             &mut self.scratch,
         );
-        ctx.window
-            .set_chart(self.eq_base, self.eq_build.content.clone());
+        self.eq_frame
+            .set_base_canvas(ctx.window, self.eq_build.content.clone());
         let show_eq_empty = self.cached_eq_series.is_empty();
         if self.eq_empty_shown != Some(show_eq_empty) {
             self.eq_empty_shown = Some(show_eq_empty);
@@ -1378,8 +1416,8 @@ impl AnalyticsView {
                 input.tz,
                 &mut self.scratch,
             );
-            ctx.window
-                .set_chart(self.dd_base, self.dd_build.content.clone());
+            self.dd_frame
+                .set_base_canvas(ctx.window, self.dd_build.content.clone());
             sync_axis_ticks(
                 ctx.window,
                 &mut self.dd_y_ticks,
@@ -1461,47 +1499,55 @@ impl AnalyticsView {
 
         let chart_data = build_exposure_chart_data(exp, input.privacy);
         self.exp_ratio_bar
+            .set_colors(ctx.window, p.market_up, p.market_down);
+        self.exp_ratio_bar
             .set_ratio(ctx.window, chart_data.long_ratio);
-        self.exp_long_txt.sync_styled(
+        self.exp_long_txt.set_text_content(
             ctx.window,
-            format_smolstr!(
-                "{}: {}",
-                tr.text("widget.hyperliquid_wallet.analytics.long_exposure"),
-                mask.compact_usd(exp.long_notional)
-            ),
-            single_line_ts(
-                &theme,
-                TextRole::NumericCompact,
-                p.market_up,
-                TextAlign::Start,
+            TextContent::styled(
+                format_smolstr!(
+                    "{}: {}",
+                    tr.text("widget.hyperliquid_wallet.analytics.long_exposure"),
+                    mask.compact_usd(exp.long_notional)
+                ),
+                single_line_ts(
+                    &theme,
+                    TextRole::NumericCompact,
+                    p.market_up,
+                    TextAlign::Start,
+                ),
             ),
         );
-        self.exp_net_txt.sync_styled(
+        self.exp_net_txt.set_text_content(
             ctx.window,
-            format_smolstr!(
-                "{}: {}",
-                tr.text("widget.hyperliquid_wallet.analytics.net_exposure"),
-                mask.signed_compact_usd(exp.net_notional)
-            ),
-            single_line_ts(
-                &theme,
-                TextRole::NumericCompact,
-                p.text_secondary,
-                TextAlign::Center,
+            TextContent::styled(
+                format_smolstr!(
+                    "{}: {}",
+                    tr.text("widget.hyperliquid_wallet.analytics.net_exposure"),
+                    mask.signed_compact_usd(exp.net_notional)
+                ),
+                single_line_ts(
+                    &theme,
+                    TextRole::NumericCompact,
+                    p.text_secondary,
+                    TextAlign::Center,
+                ),
             ),
         );
-        self.exp_short_txt.sync_styled(
+        self.exp_short_txt.set_text_content(
             ctx.window,
-            format_smolstr!(
-                "{}: {}",
-                tr.text("widget.hyperliquid_wallet.analytics.short_exposure"),
-                mask.compact_usd(exp.short_notional)
-            ),
-            single_line_ts(
-                &theme,
-                TextRole::NumericCompact,
-                p.market_down,
-                TextAlign::End,
+            TextContent::styled(
+                format_smolstr!(
+                    "{}: {}",
+                    tr.text("widget.hyperliquid_wallet.analytics.short_exposure"),
+                    mask.compact_usd(exp.short_notional)
+                ),
+                single_line_ts(
+                    &theme,
+                    TextRole::NumericCompact,
+                    p.market_down,
+                    TextAlign::End,
+                ),
             ),
         );
 
@@ -1524,26 +1570,21 @@ impl AnalyticsView {
                 self.last_gauge_sig = gauge_sig;
                 self.exp_gauge.set_state(
                     ctx.window,
-                    ArcGaugeState {
-                        score: gauge_score,
-                        label: gauge_lbl,
-                        yesterday_score: None,
-                        band_thresholds: [35, 60, 75, 90],
-                    },
+                    ArcGaugeState::new(gauge_score, gauge_lbl)
+                        .range(0.0, 100.0)
+                        .bands(exposure_gauge_bands(&theme)),
                     &theme,
                 );
             }
         } else {
             self.exp_bar.set_value(ctx.window, gauge_score / 100.0);
-            self.exp_bar_val.sync_text(
-                ctx.window,
-                format_smolstr!(
-                    "{}: {} · {}",
-                    gauge_lbl,
-                    format_pct(f64::from(gauge_score)),
-                    format_leverage(exp.eff_leverage)
-                ),
+            let bar_txt = format_smolstr!(
+                "{}: {} · {}",
+                gauge_lbl,
+                format_pct(f64::from(gauge_score)),
+                format_leverage(exp.eff_leverage)
             );
+            self.exp_bar_val.set_text(ctx.window, bar_txt.as_str());
         }
 
         self.cached_treemap_coins.clear();
@@ -1633,24 +1674,28 @@ impl AnalyticsView {
                                 .justify_between(),
                         );
                     }
-                    slot.coin.sync_styled(
+                    slot.coin.set_text_content(
                         ctx.window,
-                        tile.coin.clone(),
-                        single_line_ts(
-                            &theme,
-                            TextRole::CompactLabel,
-                            p.text_primary,
-                            TextAlign::Start,
+                        TextContent::styled(
+                            tile.coin.clone(),
+                            single_line_ts(
+                                &theme,
+                                TextRole::CompactLabel,
+                                p.text_primary,
+                                TextAlign::Start,
+                            ),
                         ),
                     );
-                    slot.notional.sync_styled(
+                    slot.notional.set_text_content(
                         ctx.window,
-                        mask.compact_usd(tile.notional_usd),
-                        single_line_ts(
-                            &theme,
-                            TextRole::NumericCompact,
-                            p.text_secondary,
-                            TextAlign::End,
+                        TextContent::styled(
+                            mask.compact_usd(tile.notional_usd),
+                            single_line_ts(
+                                &theme,
+                                TextRole::NumericCompact,
+                                p.text_secondary,
+                                TextAlign::End,
+                            ),
                         ),
                     );
                     let r_col = if tile.roe_pct >= 0.0 {
@@ -1658,10 +1703,12 @@ impl AnalyticsView {
                     } else {
                         p.market_down
                     };
-                    slot.roe.sync_styled(
+                    slot.roe.set_text_content(
                         ctx.window,
-                        format_signed_pct(tile.roe_pct),
-                        single_line_ts(&theme, TextRole::NumericCompact, r_col, TextAlign::End),
+                        TextContent::styled(
+                            format_signed_pct(tile.roe_pct),
+                            single_line_ts(&theme, TextRole::NumericCompact, r_col, TextAlign::End),
+                        ),
                     );
                 } else if slot.visible {
                     slot.visible = false;
@@ -1690,56 +1737,66 @@ impl AnalyticsView {
                 p.text_secondary
             }
         };
-        self.sc_net_val.sync_styled(
+        self.sc_net_val.set_text_content(
             ctx.window,
-            mask.signed_compact_usd(sc.net_pnl),
-            num_ts(pnl_col(sc.net_pnl)),
+            TextContent::styled(
+                mask.signed_compact_usd(sc.net_pnl),
+                num_ts(pnl_col(sc.net_pnl)),
+            ),
         );
-        self.sc_trading_val.sync_styled(
+        self.sc_trading_val.set_text_content(
             ctx.window,
-            mask.signed_compact_usd(sc.realized_trading_pnl),
-            num_ts(pnl_col(sc.realized_trading_pnl)),
+            TextContent::styled(
+                mask.signed_compact_usd(sc.realized_trading_pnl),
+                num_ts(pnl_col(sc.realized_trading_pnl)),
+            ),
         );
-        self.sc_funding_val.sync_styled(
+        self.sc_funding_val.set_text_content(
             ctx.window,
-            mask.signed_compact_usd(sc.funding_pnl),
-            num_ts(pnl_col(sc.funding_pnl)),
+            TextContent::styled(
+                mask.signed_compact_usd(sc.funding_pnl),
+                num_ts(pnl_col(sc.funding_pnl)),
+            ),
         );
-        self.sc_fees_val.sync_styled(
+        self.sc_fees_val.set_text_content(
             ctx.window,
-            mask.compact_usd(sc.fees),
-            num_ts(p.text_secondary),
+            TextContent::styled(mask.compact_usd(sc.fees), num_ts(p.text_secondary)),
         );
         let wl = tr.format(
             "widget.hyperliquid_wallet.analytics.wins_losses",
             &[("wins", &sc.win_count), ("losses", &sc.loss_count)],
         );
-        self.sc_winrate_val.sync_styled(
+        self.sc_winrate_val.set_text_content(
             ctx.window,
-            format_smolstr!("{} ({wl})", format_pct(sc.win_rate_pct)),
-            num_ts(p.text_primary),
-        );
-        self.sc_pf_val.sync_styled(
-            ctx.window,
-            format_profit_factor(sc.profit_factor, sc.win_count > 0),
-            num_ts(p.text_primary),
-        );
-        self.sc_dd_val.sync_styled(
-            ctx.window,
-            format_pct(-sc.max_drawdown_pct),
-            num_ts(p.market_down),
-        );
-        self.sc_ls_val.sync_styled(
-            ctx.window,
-            format_smolstr!(
-                "{} / {}",
-                mask.signed_compact_usd(sc.long_pnl),
-                mask.signed_compact_usd(sc.short_pnl)
+            TextContent::styled(
+                format_smolstr!("{} ({wl})", format_pct(sc.win_rate_pct)),
+                num_ts(p.text_primary),
             ),
-            num_ts(p.text_secondary),
+        );
+        self.sc_pf_val.set_text_content(
+            ctx.window,
+            TextContent::styled(
+                format_profit_factor(sc.profit_factor, sc.win_count > 0),
+                num_ts(p.text_primary),
+            ),
+        );
+        self.sc_dd_val.set_text_content(
+            ctx.window,
+            TextContent::styled(format_pct(-sc.max_drawdown_pct), num_ts(p.market_down)),
+        );
+        self.sc_ls_val.set_text_content(
+            ctx.window,
+            TextContent::styled(
+                format_smolstr!(
+                    "{} / {}",
+                    mask.signed_compact_usd(sc.long_pnl),
+                    mask.signed_compact_usd(sc.short_pnl)
+                ),
+                num_ts(p.text_secondary),
+            ),
         );
 
-        let rect = ctx.window.node_screen_rect(self.daily_host);
+        let rect = ctx.window.node_screen_rect(self.daily_frame.plot_host());
         let cw = if rect.size.width.0 > 1.0 {
             rect.size.width.0
         } else {
@@ -1789,8 +1846,8 @@ impl AnalyticsView {
             input.tz,
             &mut self.scratch,
         );
-        ctx.window
-            .set_chart(self.daily_base, self.daily_build.content.clone());
+        self.daily_frame
+            .set_base_canvas(ctx.window, self.daily_build.content.clone());
         let show_daily_empty = self.cached_daily.is_empty();
         if self.daily_empty_shown != Some(show_daily_empty) {
             self.daily_empty_shown = Some(show_daily_empty);
@@ -1832,7 +1889,7 @@ impl AnalyticsView {
     fn sync_chart4_coins(&mut self, ctx: &mut UiContext<'_>, input: &AnalyticsSyncInput<'_>) {
         let theme_arc = std::sync::Arc::clone(&ctx.theme);
         let theme: &Theme = &theme_arc;
-        let rect = ctx.window.node_screen_rect(self.coin_host);
+        let rect = ctx.window.node_screen_rect(self.coin_frame.plot_host());
         let cw = if rect.size.width.0 > 1.0 {
             rect.size.width.0
         } else {
@@ -1885,8 +1942,8 @@ impl AnalyticsView {
         );
         self.coin_build = output;
         self.coin_hit_boxes = hit_boxes;
-        ctx.window
-            .set_chart(self.coin_base, self.coin_build.content.clone());
+        self.coin_frame
+            .set_base_canvas(ctx.window, self.coin_build.content.clone());
         let show_coin_empty = self.coin_hit_boxes.is_empty();
         if self.coin_empty_shown != Some(show_coin_empty) {
             self.coin_empty_shown = Some(show_coin_empty);
@@ -2173,7 +2230,7 @@ impl AnalyticsView {
         title: SmolStr,
         rows: &[(SmolStr, SmolStr); 5],
     ) {
-        self.hc_title.sync_text(window, title);
+        self.hc_title.set_text(window, title.as_str());
         for (slot, (lbl, val)) in self.hc_rows.iter_mut().zip(rows.iter()) {
             let show = !lbl.is_empty();
             if slot.visible != show {
@@ -2185,11 +2242,11 @@ impl AnalyticsView {
                 );
             }
             if show {
-                slot.label.sync_text(window, lbl.clone());
-                slot.value.sync_text(window, val.clone());
+                slot.label.set_text(window, lbl.as_str());
+                slot.value.set_text(window, val.as_str());
             } else {
-                slot.label.sync_text(window, SmolStr::new_static(""));
-                slot.value.sync_text(window, SmolStr::new_static(""));
+                slot.label.set_text(window, "");
+                slot.value.set_text(window, "");
             }
         }
     }
@@ -2207,40 +2264,58 @@ impl AnalyticsView {
 
         self.scroll.sync_theme(window, theme);
         self.hover_card.apply_theme(window, theme);
-        self.compare_title.sync_styled(
+        self.eq_frame.sync_theme(window, theme);
+        self.dd_frame.sync_theme(window, theme);
+        self.daily_frame.sync_theme(window, theme);
+        self.coin_frame.sync_theme(window, theme);
+        self.compare_title.set_text_content(
             window,
-            tr.text("widget.hyperliquid_wallet.analytics.bundle_comparison_title"),
-            title_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.analytics.bundle_comparison_title"),
+                title_ts.clone(),
+            ),
         );
-        self.eq_title.sync_styled(
+        self.eq_title.set_text_content(
             window,
-            tr.text("widget.hyperliquid_wallet.analytics.chart_equity_pnl"),
-            title_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.analytics.chart_equity_pnl"),
+                title_ts.clone(),
+            ),
         );
-        self.dd_label.sync_styled(
+        self.dd_label.set_text_content(
             window,
-            tr.text("widget.hyperliquid_wallet.analytics.chart_drawdown_label"),
-            meta_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.analytics.chart_drawdown_label"),
+                meta_ts.clone(),
+            ),
         );
-        self.exp_title.sync_styled(
+        self.exp_title.set_text_content(
             window,
-            tr.text("widget.hyperliquid_wallet.analytics.chart_exposure_risk"),
-            title_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.analytics.chart_exposure_risk"),
+                title_ts.clone(),
+            ),
         );
-        self.daily_title.sync_styled(
+        self.daily_title.set_text_content(
             window,
-            tr.text("widget.hyperliquid_wallet.analytics.chart_net_pnl_daily"),
-            title_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.analytics.chart_net_pnl_daily"),
+                title_ts.clone(),
+            ),
         );
-        self.coin_title.sync_styled(
+        self.coin_title.set_text_content(
             window,
-            tr.text("widget.hyperliquid_wallet.analytics.chart_coin_net_pnl"),
-            title_ts,
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.analytics.chart_coin_net_pnl"),
+                title_ts,
+            ),
         );
-        self.coin_hint.sync_styled(
+        self.coin_hint.set_text_content(
             window,
-            tr.text("widget.hyperliquid_wallet.analytics.click_bar_filter"),
-            meta_ts.clone(),
+            TextContent::styled(
+                tr.text("widget.hyperliquid_wallet.analytics.click_bar_filter"),
+                meta_ts.clone(),
+            ),
         );
 
         let sc_keys = [
@@ -2254,7 +2329,7 @@ impl AnalyticsView {
             "widget.hyperliquid_wallet.analytics.long_pnl",
         ];
         for (lbl, key) in self.sc_labels.iter_mut().zip(sc_keys.iter()) {
-            lbl.sync_styled(window, tr.text(key), meta_ts.clone());
+            lbl.set_text_content(window, TextContent::styled(tr.text(key), meta_ts.clone()));
         }
         let no_data = tr.text("widget.hyperliquid_wallet.analytics.no_data");
         let _ = window.set_text(self.eq_empty, no_data.clone());
@@ -2277,6 +2352,46 @@ impl AnalyticsView {
     }
 }
 
+fn exposure_gauge_bands(theme: &Theme) -> Vec<GaugeBand> {
+    let p = theme.palette;
+    vec![
+        GaugeBand::new(35.0, p.success),
+        GaugeBand::new(60.0, p.info),
+        GaugeBand::new(75.0, p.warning),
+        GaugeBand::new(90.0, p.warning),
+        GaugeBand::new(100.0, p.danger),
+    ]
+}
+
+fn mount_analytics_plot_frame(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    a11y_label: SmolStr,
+    height_px: f32,
+) -> PlotFrameHandle {
+    let frame = PlotFrame::mount(
+        ctx,
+        parent,
+        PlotFrameConfig::new(a11y_label)
+            .left_axis_width(None)
+            .right_axis_width(None)
+            .x_axis_height(0.0)
+            .enable_zoom_pan(false)
+            .show_back_to_latest(false),
+    );
+    ctx.set_layout_style(
+        frame.root(),
+        LayoutStyle::default()
+            .column()
+            .relative()
+            .width_percent(1.0)
+            .height(px(height_px))
+            .flex_shrink(0.0)
+            .overflow_hidden(),
+    );
+    frame
+}
+
 fn mount_gpu_crosshair(ctx: &mut UiContext<'_>, parent: NodeId, height: f32) -> NodeId {
     let n = ctx.mount_box(
         parent,
@@ -2288,7 +2403,7 @@ fn mount_gpu_crosshair(ctx: &mut UiContext<'_>, parent: NodeId, height: f32) -> 
         VisualStyle::default().with_background(ctx.theme.palette.text_muted.with_opacity(0.45)),
     );
     ctx.set_local_layer(n, LocalLayer::Overlay);
-    set_pointer_transparent(ctx, n);
+    ctx.window.set_pointer_transparent(n, true);
     ctx.set_a11y_hidden(n, true);
     ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
     n
@@ -2306,7 +2421,7 @@ fn mount_gpu_hover_dot(ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
             .with_radius(ctx.theme.radius.pill),
     );
     ctx.set_local_layer(n, LocalLayer::Overlay);
-    set_pointer_transparent(ctx, n);
+    ctx.window.set_pointer_transparent(n, true);
     ctx.set_a11y_hidden(n, true);
     ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
     n
@@ -2316,7 +2431,7 @@ fn mount_y_ticks<const N: usize>(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     ts: &ui::text::shaper::TextStyle,
-) -> [FixedBoxText; N] {
+) -> [RetainedTextHandle; N] {
     std::array::from_fn(|_| {
         let n = ctx.mount_text_styled(
             parent,
@@ -2327,9 +2442,15 @@ fn mount_y_ticks<const N: usize>(
                 .inset_xy(px(2.0), px(0.0))
                 .width(px(52.0)),
         );
-        set_pointer_transparent(ctx, n);
+        ctx.window.set_pointer_transparent(n, true);
         ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
-        FixedBoxText::new(n, SmolStr::new_static(""), ts)
+        RetainedTextHandle::adopt(
+            n,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            ts.clone(),
+        )
     })
 }
 
@@ -2337,7 +2458,7 @@ fn mount_x_ticks<const N: usize>(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     ts: &ui::text::shaper::TextStyle,
-) -> [FixedBoxText; N] {
+) -> [RetainedTextHandle; N] {
     std::array::from_fn(|_| {
         let n = ctx.mount_text_styled(
             parent,
@@ -2348,9 +2469,15 @@ fn mount_x_ticks<const N: usize>(
                 .inset_xy(px(0.0), px(0.0))
                 .width(px(56.0)),
         );
-        set_pointer_transparent(ctx, n);
+        ctx.window.set_pointer_transparent(n, true);
         ctx.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
-        FixedBoxText::new(n, SmolStr::new_static(""), ts)
+        RetainedTextHandle::adopt(
+            n,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            ts.clone(),
+        )
     })
 }
 
@@ -2411,12 +2538,11 @@ fn mount_scorecard_cell(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     label: SmolStr,
-) -> (FixedBoxText, FixedBoxText) {
+) -> (RetainedTextHandle, RetainedTextHandle) {
     let theme_arc = std::sync::Arc::clone(&ctx.theme);
     let theme: &Theme = &theme_arc;
     let p = theme.palette;
-    let cell = mount_box_plain(
-        ctx,
+    let cell = ctx.mount_box(
         parent,
         LayoutStyle::default()
             .column()
@@ -2424,6 +2550,7 @@ fn mount_scorecard_cell(
             .flex_shrink(1.0)
             .min_width(px(0.0))
             .gap(px(0.0), px(1.0)),
+        VisualStyle::default(),
     );
     let l_ts = single_line_ts(theme, TextRole::Meta, p.text_muted, TextAlign::Start);
     let ln = ctx.mount_text_styled(
@@ -2445,8 +2572,14 @@ fn mount_scorecard_cell(
         LayoutStyle::default().width_percent(1.0),
     );
     (
-        FixedBoxText::new(ln, label, &l_ts),
-        FixedBoxText::new(vn, SmolStr::new_static("—"), &v_ts),
+        RetainedTextHandle::adopt(ln, RetainedTextMode::FixedBox, TextRole::Meta, label, l_ts),
+        RetainedTextHandle::adopt(
+            vn,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static("—"),
+            v_ts,
+        ),
     )
 }
 
@@ -2454,7 +2587,11 @@ fn mount_compare_row(ctx: &mut UiContext<'_>, parent: NodeId) -> CompareRowSlot 
     let theme_arc = std::sync::Arc::clone(&ctx.theme);
     let theme: &Theme = &theme_arc;
     let p = theme.palette;
-    let root = mount_box_plain(ctx, parent, LayoutStyle::default().display_none());
+    let root = ctx.mount_box(
+        parent,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
     let l_ts = single_line_ts(
         theme,
         TextRole::CompactLabel,
@@ -2493,10 +2630,34 @@ fn mount_compare_row(ctx: &mut UiContext<'_>, parent: NodeId) -> CompareRowSlot 
     );
     CompareRowSlot {
         root,
-        name: FixedBoxText::new(nn, SmolStr::new_static(""), &l_ts),
-        equity: FixedBoxText::new(en, SmolStr::new_static(""), &n_ts),
-        upnl: FixedBoxText::new(un, SmolStr::new_static(""), &n_ts),
-        margin: FixedBoxText::new(mn, SmolStr::new_static(""), &n_ts),
+        name: RetainedTextHandle::adopt(
+            nn,
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
+            SmolStr::new_static(""),
+            l_ts,
+        ),
+        equity: RetainedTextHandle::adopt(
+            en,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            n_ts.clone(),
+        ),
+        upnl: RetainedTextHandle::adopt(
+            un,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            n_ts.clone(),
+        ),
+        margin: RetainedTextHandle::adopt(
+            mn,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            n_ts,
+        ),
         visible: false,
     }
 }
@@ -2505,7 +2666,11 @@ fn mount_narrow_exp_row(ctx: &mut UiContext<'_>, parent: NodeId) -> NarrowExposu
     let theme_arc = std::sync::Arc::clone(&ctx.theme);
     let theme: &Theme = &theme_arc;
     let p = theme.palette;
-    let root = mount_box_plain(ctx, parent, LayoutStyle::default().display_none());
+    let root = ctx.mount_box(
+        parent,
+        LayoutStyle::default().display_none(),
+        VisualStyle::default(),
+    );
     let l_ts = single_line_ts(
         theme,
         TextRole::CompactLabel,
@@ -2538,9 +2703,27 @@ fn mount_narrow_exp_row(ctx: &mut UiContext<'_>, parent: NodeId) -> NarrowExposu
     );
     NarrowExposureRowSlot {
         root,
-        coin: FixedBoxText::new(cn, SmolStr::new_static(""), &l_ts),
-        notional: FixedBoxText::new(nn, SmolStr::new_static(""), &n_ts),
-        roe: FixedBoxText::new(rn, SmolStr::new_static(""), &n_ts),
+        coin: RetainedTextHandle::adopt(
+            cn,
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
+            SmolStr::new_static(""),
+            l_ts,
+        ),
+        notional: RetainedTextHandle::adopt(
+            nn,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            n_ts.clone(),
+        ),
+        roe: RetainedTextHandle::adopt(
+            rn,
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            n_ts,
+        ),
         visible: false,
     }
 }

@@ -473,9 +473,7 @@ fn order_book_structural_perf_invariants() {
             .stage()
             .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
             .expect("order book widget");
-        let bar = w_view.side_bar_node(BookSide::Bid, 0).expect("bid bar 0");
-        let parent_layer = harness.window().parent(bar).expect("bars layer");
-        let bids_slot = harness.window().parent(parent_layer).expect("bids slot");
+        let bids_slot = w_view.side_viewport_node(BookSide::Bid);
         harness.rect_of(bids_slot)
     };
     let nodes_idle_before_hover = harness.dom_nodes().len();

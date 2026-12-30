@@ -19,9 +19,9 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
     color::Color,
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::HeadlessBackend,
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::Cursor,
     text::shaper::TextAlign,
@@ -708,7 +708,7 @@ fn hover_and_high_freq_ticks_never_block_click_publish_follow() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&watch_pane_id)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     let row1_rect = {
         let wl = harness
@@ -716,7 +716,7 @@ fn hover_and_high_freq_ticks_never_block_click_publish_follow() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&watch_pane_id)
             .expect("wl");
-        harness.rect_of(wl.row_node(1).expect("row 1"))
+        harness.visual_rect_of(wl.row_node(1).expect("row 1"))
     };
 
     let click_x = row0_rect.origin.x.value() + 80.0;
@@ -1312,7 +1312,7 @@ fn pinning_polarity_filter_and_drag_reorder() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(2).expect("row 2"))
+        harness.visual_rect_of(wl.row_node(2).expect("row 2"))
     };
     let row0_rect = {
         let wl = harness
@@ -1320,7 +1320,7 @@ fn pinning_polarity_filter_and_drag_reorder() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     harness.hover(
         row2_rect.origin.x.value() + 60.0,
@@ -1421,7 +1421,7 @@ fn pinning_polarity_filter_and_drag_reorder() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     harness.hover(
         filtered_row0.origin.x.value() + 60.0,
@@ -1626,7 +1626,7 @@ fn pro_telemetry_hover_card_sparkline_range_bar_and_breadth_footer() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     harness.hover(
         row0_rect.origin.x.value() + 80.0,
@@ -1746,7 +1746,7 @@ fn row_context_menu_copy_move_remove_and_stream_resilience() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(1).expect("row 1"))
+        harness.visual_rect_of(wl.row_node(1).expect("row 1"))
     };
     harness.hover(
         row1_rect.origin.x.value() + 80.0,
@@ -1792,7 +1792,7 @@ fn row_context_menu_copy_move_remove_and_stream_resilience() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     right_click(
         &mut harness,
@@ -1832,7 +1832,7 @@ fn row_context_menu_copy_move_remove_and_stream_resilience() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     right_click(
         &mut harness,
@@ -2312,7 +2312,7 @@ fn hover_card_12_single_line_rows_no_overflow_and_left_anchored_range() {
                     .stage()
                     .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
                     .expect("wl");
-                harness.rect_of(wl.row_node(0).expect("row 0"))
+                harness.visual_rect_of(wl.row_node(0).expect("row 0"))
             };
             harness.hover(
                 row0_rect.origin.x.value() + 120.0,
@@ -2428,7 +2428,7 @@ fn hover_card_12_single_line_rows_no_overflow_and_left_anchored_range() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(1).expect("row 1"))
+        harness.visual_rect_of(wl.row_node(1).expect("row 1"))
     };
     harness.hover(
         row1_rect.origin.x.value() + 120.0,
@@ -2627,7 +2627,7 @@ fn pane_resize_and_origin_shift_realigns_all_row_overlays_immediately() {
         let slot = h.rect_of(wl.table_slot_node());
         assert_eq!(
             h.window().children(wl.backdrop_layer_node()).len(),
-            3 + wl.mounted_row_slots(),
+            3,
             "{phase}: unexpected backdrop overlay count"
         );
         for (name, node) in [
@@ -2816,7 +2816,7 @@ fn pinned_entry_uses_pin_slash_in_hover_and_context_menu_and_no_kind_badges() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     let row0_cx = row0_rect.origin.x.value() + 120.0;
     let row0_cy = row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5;
@@ -3152,7 +3152,7 @@ fn table_cursor_defaults_to_arrow_and_drag_handle_uses_grab() {
             .expect("wl");
         (
             harness.rect_of(wl.table_slot_node()),
-            harness.rect_of(wl.row_node(0).expect("row 0")),
+            harness.visual_rect_of(wl.row_node(0).expect("row 0")),
         )
     };
 
@@ -3327,7 +3327,7 @@ fn row_context_menu_preserves_row_hover_until_dismissed() {
             .expect("wl");
         (
             harness.rect_of(wl.table_slot_node()),
-            harness.rect_of(wl.row_node(1).expect("row 1")),
+            harness.visual_rect_of(wl.row_node(1).expect("row 1")),
             wl.hover_veil_node(),
             wl.hover_edge_node(),
             wl.hover_drag_handle_node(),
@@ -3908,7 +3908,7 @@ fn header_tooltips_full_names_live_sort_status_and_locale_abbreviations() {
                 wl.header_col_node(WatchColumn::Sparkline),
                 wl.header_col_node(WatchColumn::Price),
                 wl.header_col_node(WatchColumn::Notional),
-                harness.rect_of(wl.row_node(0).expect("row 0")),
+                harness.visual_rect_of(wl.row_node(0).expect("row 0")),
             )
         };
         assert!(harness.window().resolve_tooltip(pin_hdr).is_none());
@@ -4447,7 +4447,7 @@ fn toolbar_right_aligned_polarity_only_across_densities_locales_and_widths() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&pane_id)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     harness.hover(
         row0_rect.origin.x.value() + 80.0,
@@ -4519,8 +4519,8 @@ fn row_click_publishes_follow_without_selection_state_or_redraw() {
             .expect("wl");
         (
             standalone.rect_of(wl.table_slot_node()),
-            standalone.rect_of(wl.row_node(0).expect("row 0")),
-            standalone.rect_of(wl.row_node(1).expect("row 1")),
+            standalone.visual_rect_of(wl.row_node(0).expect("row 0")),
+            standalone.visual_rect_of(wl.row_node(1).expect("row 1")),
         )
     };
     let idle_img = standalone.readback();
@@ -4645,8 +4645,8 @@ fn row_click_publishes_follow_without_selection_state_or_redraw() {
             .pane_widget_ref::<WatchlistWidget>(&watch_pane_id)
             .expect("wl");
         (
-            linked.rect_of(wl.row_node(0).expect("row 0")),
-            linked.rect_of(wl.row_node(2).expect("row 2")),
+            linked.visual_rect_of(wl.row_node(0).expect("row 0")),
+            linked.visual_rect_of(wl.row_node(2).expect("row 2")),
         )
     };
     linked.click(
@@ -4760,7 +4760,7 @@ fn hover_drag_handle_uses_text_primary_color_across_theme_and_locale() {
             .expect("wl");
         (
             wl.hover_drag_handle_node(),
-            harness.rect_of(wl.row_node(0).expect("row 0")),
+            harness.visual_rect_of(wl.row_node(0).expect("row 0")),
         )
     };
     let gutter_rect = ui::math::LogicalRect::new(
@@ -5552,7 +5552,7 @@ fn no_custom_keyboard_shortcuts_anywhere_in_watchlist() {
             .expect("wl");
         (
             wl.table_slot_node(),
-            harness.rect_of(wl.row_node(0).expect("row 0")),
+            harness.visual_rect_of(wl.row_node(0).expect("row 0")),
         )
     };
     assert_no_legacy_filter_controls(&harness);
@@ -5717,7 +5717,7 @@ fn normalized_symbol_preload_postload_sort_hover_and_copy_consistency() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
-        harness.rect_of(wl.row_node(0).expect("row 0"))
+        harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
     harness.hover(
         row0_rect.origin.x.value() + 120.0,
@@ -5781,21 +5781,21 @@ fn floating_scrollbar_drag_and_filter_sort_clamp() {
     });
     harness.pump_until_idle(60);
 
-    let (sb, losers_btn, all_btn) = {
+    let (table_slot, losers_btn, all_btn) = {
         let wl = harness
             .manager
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl");
+        assert!(wl.is_scrollbar_visible());
         (
-            wl.table_scrollbar().clone(),
+            wl.table_slot_node(),
             wl.polarity_btn_node(FilterPolarity::DownOnly),
             wl.polarity_btn_node(FilterPolarity::All),
         )
     };
-    assert!(sb.is_visible());
 
-    drag_wl_scrollbar(&mut harness, &sb, 600.0);
+    drag_wl_scrollbar(&mut harness, table_slot, 600.0);
     {
         let wl = harness
             .manager
@@ -5817,12 +5817,19 @@ fn floating_scrollbar_drag_and_filter_sort_clamp() {
             .expect("wl");
         assert_eq!(wl.scroll_row_offset(), 0);
         assert_eq!(wl.scroll_offset_px(), 0.0);
+        assert!(!wl.is_scrollbar_visible());
     }
-    assert!(!sb.is_visible());
 
     harness.click_node(all_btn);
     harness.pump_until_idle(60);
-    assert!(sb.is_visible());
+    {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(wl.is_scrollbar_visible());
+    }
 }
 
 #[test]

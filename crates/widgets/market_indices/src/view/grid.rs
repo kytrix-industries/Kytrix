@@ -10,20 +10,22 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode},
     app::{LocalLayer, Window},
-    chart::ChartContent,
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors},
         feedback::{Badge, BadgeHandle, BadgeTone},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        icon::{Icon, IconName},
+        sparkline::{Sparkline, SparklineData, SparklineHandle, SparklineStyle},
+        surface::EmptyState,
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode, RetainedTextUpdate},
+        virtual_list::{
+            RowBindMeta, RowExtent, RowSlot, RowSlotHost, VirtualList, VirtualListConfig,
+            VirtualListHandle,
+        },
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::EmptyState,
-    },
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
@@ -40,11 +42,8 @@ use crate::{
     flash::{SlotFlashAction, TickFlashDirection, TickFlashTracker},
     format::{format_change_pct, format_price, format_session_state, format_signed_change},
     model::{CategoryIdx, QuotaStatus, TopicIdx, session_badge_tone},
-    scene::{SparklineCache, SparklineSlot, UnitSparkSnapshot, batch_from_unit_snapshots},
-    view::{
-        actions::{ActionSink, DragSurfaceKind, ViewAction, push_action},
-        text_sync::{set_text_content_shape_aware, set_text_shape_aware},
-    },
+    scene::resolve_topic_sparkline,
+    view::actions::{ActionSink, DragSurfaceKind, ViewAction, push_action},
 };
 
 pub const CARD_HEIGHT_PX: f32 = 124.0;
@@ -60,8 +59,6 @@ const MAX_CARD_WIDTH_PX: f32 = 260.0;
 const IDEAL_CARD_WIDTH_PX: f32 = 216.0;
 const COMPARE_DOT_PX: f32 = 6.0;
 const DRAG_INDICATOR_W_PX: f32 = 2.0;
-const CHART_REL_X: f32 = 10.0;
-const CHART_REL_Y: f32 = 86.0;
 const CHART_REL_H: f32 = 28.0;
 
 pub fn solve_grid_columns(inner_w: f32, prev_cols: usize) -> (usize, f32) {
@@ -95,6 +92,12 @@ pub fn solve_grid_columns(inner_w: f32, prev_cols: usize) -> (usize, f32) {
     (cols, card_w)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GridBandKey {
+    CategoryHeader(CategoryIdx),
+    CardRow(usize),
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GridItemPlacement {
     topic: TopicIdx,
@@ -113,10 +116,16 @@ enum GridLayoutRow {
         y: f32,
     },
     CardRow {
-        y: f32,
         start: usize,
         count: usize,
     },
+}
+
+struct GridActionCtx {
+    viewport: NodeId,
+    shared: Rc<RefCell<GridSharedInteraction>>,
+    actions: ActionSink,
+    dispatcher: Dispatcher,
 }
 
 struct CategoryHeaderSlot {
@@ -143,12 +152,13 @@ struct GridCardSlot {
     compare_dot: NodeId,
     session_badge: BadgeHandle,
     pin_btn: ButtonHandle,
-    code_lbl: NodeId,
+    code_lbl: RetainedTextHandle,
     overflow_badge_slot: NodeId,
     overflow_badge: BadgeHandle,
     price_lbl: NodeId,
-    pct_lbl: NodeId,
-    delta_lbl: NodeId,
+    pct_lbl: RetainedTextHandle,
+    delta_lbl: RetainedTextHandle,
+    sparkline: SparklineHandle,
     bound_topic: Rc<Cell<Option<TopicIdx>>>,
     can_drag_cell: Rc<Cell<bool>>,
     hidden: bool,
@@ -157,10 +167,7 @@ struct GridCardSlot {
     last_y: f32,
     drag_handle_visible: bool,
     last_name: SmolStr,
-    last_code: SmolStr,
     last_price: SmolStr,
-    last_pct: SmolStr,
-    last_delta: SmolStr,
     last_price_color: Option<Color>,
     last_pct_color: Option<Color>,
     last_delta_color: Option<Color>,
@@ -170,9 +177,22 @@ struct GridCardSlot {
     last_overflow: Option<(bool, Locale)>,
     last_quote_ver: u64,
     last_scheme: Option<MarketColorScheme>,
+    last_spark_key: Option<(u64, u64, MarketColorScheme, u64)>,
+    last_spark_w: f32,
+    spark_has_content: bool,
     last_is_zh: bool,
     last_source_dimmed: bool,
     flash_active: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LiveSparkSnapshot {
+    intraday_ver: u64,
+    quote_ver: u64,
+    palette_hash: u64,
+    prices: Vec<f64>,
+    reference: Option<f64>,
+    style: SparklineStyle,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -190,94 +210,139 @@ struct GridSharedInteraction {
 }
 
 struct GridLiveLayout {
-    projected_rows: Vec<ProjectedRow>,
-    projected_item_count: usize,
     visible: bool,
     cols: usize,
     card_w: f32,
     vp_size: LogicalSize,
-    scroll_px: f32,
     total_content_h: f32,
-    rows: Vec<GridLayoutRow>,
-    card_placements: Vec<GridItemPlacement>,
+    baked_scroll_y: f32,
+    scroll_y: f32,
+    rows_layer: NodeId,
+    projected_rows: Vec<ProjectedRow>,
+    projected_item_count: usize,
+    rows_scratch: Vec<GridLayoutRow>,
+    keys_scratch: Vec<GridBandKey>,
+    heights_scratch: Vec<f32>,
+    placements_scratch: Vec<GridItemPlacement>,
     item_rects: Vec<LogicalRect>,
-    header_nodes: Vec<NodeId>,
-    bound_header_cats: Vec<Option<CategoryIdx>>,
-    header_shown: Vec<bool>,
-    header_geom: Vec<(f32, f32, f32)>,
+    live_headers: Vec<(usize, NodeId, CategoryIdx)>,
+    matched_headers_scratch: Vec<bool>,
+    header_geom_scratch: Vec<(f32, f32, f32)>,
     card_nodes: Vec<NodeId>,
+    card_sparklines: Vec<SparklineHandle>,
     bound_card_topics: Vec<Option<TopicIdx>>,
-    card_shown: Vec<bool>,
-    card_geom: Vec<(f32, f32, f32)>,
-    unit_sparks: AHashMap<TopicIdx, UnitSparkSnapshot>,
+    topic_sparks: AHashMap<TopicIdx, LiveSparkSnapshot>,
     palette: TerminalPalette,
-    scheme_u8: u8,
-    chart_version: u64,
-    chart_has_content: bool,
-    chart_sig: u64,
-    matched_all_visible: bool,
-    chart_content_scratch: ChartContent,
     relayout_applied: bool,
     last_layout_win_vp: LogicalSize,
-    grid_chart_canvas: NodeId,
-    scroll_px_cell: Rc<Cell<f32>>,
-    max_scroll_cell: Rc<Cell<f32>>,
     actions: ActionSink,
     dispatcher: Dispatcher,
-    matched_headers_scratch: Vec<bool>,
     matched_cards_scratch: Vec<bool>,
-    matched_sparks_scratch: Vec<(TopicIdx, f32, f32)>,
+    card_geom_scratch: Vec<(f32, f32, f32)>,
 }
 
 impl GridLiveLayout {
     fn new(
         palette: TerminalPalette,
-        grid_chart_canvas: NodeId,
-        scroll_px_cell: Rc<Cell<f32>>,
-        max_scroll_cell: Rc<Cell<f32>>,
+        rows_layer: NodeId,
         actions: ActionSink,
         dispatcher: Dispatcher,
     ) -> Self {
         Self {
-            projected_rows: Vec::with_capacity(32),
-            projected_item_count: 0,
             visible: true,
             cols: 0,
             card_w: IDEAL_CARD_WIDTH_PX,
             vp_size: LogicalSize::ZERO,
-            scroll_px: 0.0,
             total_content_h: 0.0,
-            rows: Vec::with_capacity(32),
-            card_placements: Vec::with_capacity(64),
+            baked_scroll_y: 0.0,
+            scroll_y: 0.0,
+            rows_layer,
+            projected_rows: Vec::with_capacity(64),
+            projected_item_count: 0,
+            rows_scratch: Vec::with_capacity(32),
+            keys_scratch: Vec::with_capacity(32),
+            heights_scratch: Vec::with_capacity(32),
+            placements_scratch: Vec::with_capacity(64),
             item_rects: Vec::with_capacity(64),
-            header_nodes: Vec::with_capacity(8),
-            bound_header_cats: Vec::with_capacity(8),
-            header_shown: Vec::with_capacity(8),
-            header_geom: Vec::with_capacity(8),
-            card_nodes: Vec::with_capacity(16),
-            bound_card_topics: Vec::with_capacity(16),
-            card_shown: Vec::with_capacity(16),
-            card_geom: Vec::with_capacity(16),
-            unit_sparks: AHashMap::with_capacity(64),
+            live_headers: Vec::with_capacity(16),
+            matched_headers_scratch: Vec::with_capacity(16),
+            header_geom_scratch: Vec::with_capacity(16),
+            card_nodes: Vec::with_capacity(64),
+            card_sparklines: Vec::with_capacity(64),
+            bound_card_topics: Vec::with_capacity(64),
+            topic_sparks: AHashMap::with_capacity(64),
             palette,
-            scheme_u8: 0,
-            chart_version: 0,
-            chart_has_content: false,
-            chart_sig: 0,
-            matched_all_visible: false,
-            chart_content_scratch: ChartContent::new(),
             relayout_applied: false,
             last_layout_win_vp: LogicalSize::ZERO,
-            grid_chart_canvas,
-            scroll_px_cell,
-            max_scroll_cell,
             actions,
             dispatcher,
-            matched_headers_scratch: Vec::with_capacity(8),
-            matched_cards_scratch: Vec::with_capacity(24),
-            matched_sparks_scratch: Vec::with_capacity(24),
+            matched_cards_scratch: Vec::with_capacity(64),
+            card_geom_scratch: Vec::with_capacity(64),
         }
     }
+}
+
+struct GridLayoutOut<'a> {
+    rows: &'a mut Vec<GridLayoutRow>,
+    keys: &'a mut Vec<GridBandKey>,
+    heights: &'a mut Vec<f32>,
+    placements: &'a mut Vec<GridItemPlacement>,
+    item_rects: &'a mut Vec<LogicalRect>,
+}
+
+struct HeaderSyncParams<'a> {
+    lang: &'a LanguageState,
+    engine: &'a MarketIndicesEngine,
+    category: CategoryIdx,
+    count: usize,
+    collapsed: bool,
+    width_px: f32,
+    tx: f32,
+    ty: f32,
+    force_layout: bool,
+}
+
+struct CardSyncParams<'a> {
+    lang: &'a LanguageState,
+    is_zh: bool,
+    engine: &'a MarketIndicesEngine,
+    entry: GridItemPlacement,
+    card_w: f32,
+    local_y: f32,
+    can_drag: bool,
+    force_layout: bool,
+    palette_hash: u64,
+}
+
+struct GridBandRowSlot {
+    row_node: NodeId,
+}
+
+impl RowSlot for GridBandRowSlot {
+    type Item<'a> = ();
+    type Context<'a> = ();
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        ctx.set_a11y(host.row_node, accesskit::Role::GenericContainer, "", None);
+        ctx.window.set_pointer_transparent(host.row_node, true);
+        Self {
+            row_node: host.row_node,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        _meta: &RowBindMeta,
+        _item: Self::Item<'_>,
+        _user: &mut Self::Context<'_>,
+    ) {
+        ctx.window.set_pointer_transparent(self.row_node, true);
+    }
+
+    fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+    fn sync_theme(&mut self, _window: &mut Window, _theme: &Theme) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,43 +357,36 @@ pub struct GridSyncOptions {
 pub struct GridViewDom {
     root: NodeId,
     viewport: NodeId,
-    grid_chart_canvas: NodeId,
-    headers_layer: NodeId,
+    list: VirtualListHandle<GridBandKey, GridBandRowSlot>,
     cards_layer: NodeId,
+    card_action_ctx: Rc<RefCell<Option<GridActionCtx>>>,
+    header_slots: Vec<CategoryHeaderSlot>,
+    card_slots: Vec<GridCardSlot>,
+    topic_to_slot: AHashMap<TopicIdx, usize>,
+    slot_topics: Vec<Option<TopicIdx>>,
+    slot_retained: Vec<bool>,
+    free_slots_scratch: Vec<usize>,
+    pending_entries_scratch: Vec<GridItemPlacement>,
+    assigned_entries_scratch: Vec<(usize, GridItemPlacement)>,
     drag_indicator: NodeId,
     empty_wrap: NodeId,
     empty_title_node: NodeId,
-    scrollbar: OverlayScrollbarHandle,
-    header_slots: Vec<CategoryHeaderSlot>,
-    card_slots: Vec<GridCardSlot>,
     layout_rows: Vec<GridLayoutRow>,
+    band_keys: Vec<GridBandKey>,
+    band_heights: Vec<f32>,
     card_placements: Vec<GridItemPlacement>,
     item_rects: Vec<LogicalRect>,
     visible_topics_scratch: Vec<Option<TopicIdx>>,
     prev_topics_scratch: Vec<Option<TopicIdx>>,
-    pending_headers_scratch: Vec<(CategoryIdx, usize, bool, f32)>,
-    header_slot_used_scratch: Vec<bool>,
-    header_assigned_slot_scratch: Vec<usize>,
-    pending_cards_scratch: Vec<GridItemPlacement>,
-    card_slot_used_scratch: Vec<bool>,
-    card_assigned_slot_scratch: Vec<usize>,
     flash_actions_scratch: Vec<SlotFlashAction>,
-    spark_slots_scratch: Vec<SparklineSlot>,
-    chart_content_scratch: ChartContent,
-    chart_has_content: bool,
-    chart_version: u64,
-    last_chart_sig: u64,
-    last_unit_sparks_resamples: u64,
+    live_headers_scratch: Vec<(usize, NodeId, CategoryIdx)>,
+    sparkline_updates_total: u64,
     last_proj_ver: u64,
     last_data_ver: u64,
     last_sync_locale: Option<Locale>,
     last_sync_scheme: Option<MarketColorScheme>,
-    any_card_flash_or_dim: bool,
     last_proj_cols: usize,
     last_proj_card_w: f32,
-    last_sb_vp_h: f32,
-    last_sb_content_h: f32,
-    last_sb_scroll_px: f32,
     total_content_h: f32,
     viewport_size: LogicalSize,
     cols: usize,
@@ -338,8 +396,6 @@ pub struct GridViewDom {
     drag_indicator_visible: bool,
     shared: Rc<RefCell<GridSharedInteraction>>,
     live: Rc<RefCell<GridLiveLayout>>,
-    scroll_px_cell: Rc<Cell<f32>>,
-    max_scroll_cell: Rc<Cell<f32>>,
     actions: ActionSink,
     dispatcher: Dispatcher,
     visible: bool,
@@ -378,37 +434,28 @@ impl GridViewDom {
             VisualStyle::default(),
         );
 
-        let grid_chart_canvas = ctx.mount_chart(
-            viewport,
-            ChartContent::new(),
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .overflow_hidden(),
-        );
-        ctx.set_local_layer(grid_chart_canvas, LocalLayer::Raised);
-        ctx.window.set_pointer_transparent(grid_chart_canvas, true);
-        ctx.set_a11y_hidden(grid_chart_canvas, true);
-
-        let headers_layer = ctx.mount_box(
-            viewport,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.window.set_pointer_transparent(headers_layer, true);
+        let a_sc = Rc::clone(actions);
+        let d_sc = dispatcher.clone();
+        let list_cfg = VirtualListConfig::<GridBandKey>::new("Market indices grid")
+            .extent(RowExtent::Variable)
+            .overscan(CARD_POOL_OVERSCAN_ROWS)
+            .on_scroll(move |next_px| {
+                push_action(&a_sc, &d_sc, ViewAction::ScrollGridPx(next_px));
+            });
+        let list = VirtualList::<GridBandKey, GridBandRowSlot>::mount(ctx, viewport, list_cfg);
 
         let cards_layer = ctx.mount_box(
-            viewport,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .overflow_hidden(),
+            list.rows_layer(),
+            LayoutStyle::default().absolute().inset_all(px(0.0)),
             VisualStyle::default(),
         );
         ctx.window.set_pointer_transparent(cards_layer, true);
+        let card_action_ctx = Rc::new(RefCell::new(Some(GridActionCtx {
+            viewport,
+            shared: Rc::clone(&shared),
+            actions: Rc::clone(actions),
+            dispatcher: dispatcher.clone(),
+        })));
 
         let drag_indicator = ctx.mount_box(
             viewport,
@@ -441,20 +488,9 @@ impl GridViewDom {
             .last()
             .expect("empty state title node");
 
-        let scroll_px_cell = Rc::new(Cell::new(0.0));
-        let max_scroll_cell = Rc::new(Cell::new(0.0));
-
-        let a_sc = Rc::clone(actions);
-        let d_sc = dispatcher.clone();
-        let scrollbar = OverlayScrollbar::vertical().mount(ctx, viewport, move |next_px| {
-            push_action(&a_sc, &d_sc, ViewAction::ScrollGridPx(next_px));
-        });
-
         let live = Rc::new(RefCell::new(GridLiveLayout::new(
             p,
-            grid_chart_canvas,
-            Rc::clone(&scroll_px_cell),
-            Rc::clone(&max_scroll_cell),
+            list.rows_layer(),
             Rc::clone(actions),
             dispatcher.clone(),
         )));
@@ -464,56 +500,41 @@ impl GridViewDom {
             handle_viewport_layout_change(&live_obs, geom, win);
         });
 
-        wire_viewport_events(
-            ctx,
-            viewport,
-            Rc::clone(&shared),
-            Rc::clone(&scroll_px_cell),
-            Rc::clone(&max_scroll_cell),
-            actions,
-            dispatcher,
-        );
+        wire_viewport_drag_events(ctx, viewport, Rc::clone(&shared), actions, dispatcher);
 
         Self {
             root,
             viewport,
-            grid_chart_canvas,
-            headers_layer,
+            list,
             cards_layer,
+            card_action_ctx,
+            header_slots: Vec::with_capacity(8),
+            card_slots: Vec::with_capacity(64),
+            topic_to_slot: AHashMap::with_capacity(64),
+            slot_topics: Vec::with_capacity(64),
+            slot_retained: Vec::with_capacity(64),
+            free_slots_scratch: Vec::with_capacity(64),
+            pending_entries_scratch: Vec::with_capacity(64),
+            assigned_entries_scratch: Vec::with_capacity(64),
             drag_indicator,
             empty_wrap,
             empty_title_node,
-            scrollbar,
-            header_slots: Vec::with_capacity(8),
-            card_slots: Vec::with_capacity(16),
             layout_rows: Vec::with_capacity(32),
+            band_keys: Vec::with_capacity(32),
+            band_heights: Vec::with_capacity(32),
             card_placements: Vec::with_capacity(64),
             item_rects: Vec::with_capacity(64),
-            visible_topics_scratch: Vec::with_capacity(24),
-            prev_topics_scratch: Vec::with_capacity(24),
-            pending_headers_scratch: Vec::with_capacity(8),
-            header_slot_used_scratch: Vec::with_capacity(8),
-            header_assigned_slot_scratch: Vec::with_capacity(8),
-            pending_cards_scratch: Vec::with_capacity(24),
-            card_slot_used_scratch: Vec::with_capacity(24),
-            card_assigned_slot_scratch: Vec::with_capacity(24),
-            flash_actions_scratch: Vec::with_capacity(24),
-            spark_slots_scratch: Vec::with_capacity(24),
-            chart_content_scratch: ChartContent::new(),
-            chart_has_content: false,
-            chart_version: 0,
-            last_chart_sig: 0,
-            last_unit_sparks_resamples: u64::MAX,
+            visible_topics_scratch: Vec::with_capacity(64),
+            prev_topics_scratch: Vec::with_capacity(64),
+            flash_actions_scratch: Vec::with_capacity(64),
+            live_headers_scratch: Vec::with_capacity(16),
+            sparkline_updates_total: 0,
             last_proj_ver: 0,
-            last_data_ver: 0,
+            last_data_ver: u64::MAX,
             last_sync_locale: None,
             last_sync_scheme: None,
-            any_card_flash_or_dim: false,
             last_proj_cols: 0,
             last_proj_card_w: 0.0,
-            last_sb_vp_h: -1.0,
-            last_sb_content_h: -1.0,
-            last_sb_scroll_px: -1.0,
             total_content_h: 0.0,
             viewport_size: LogicalSize::ZERO,
             cols: 0,
@@ -523,8 +544,6 @@ impl GridViewDom {
             drag_indicator_visible: false,
             shared,
             live,
-            scroll_px_cell,
-            max_scroll_cell,
             actions: Rc::clone(actions),
             dispatcher: dispatcher.clone(),
             visible: true,
@@ -539,8 +558,28 @@ impl GridViewDom {
         self.viewport
     }
 
-    pub const fn grid_chart_node(&self) -> NodeId {
-        self.grid_chart_canvas
+    pub fn visible_sparkline_nodes(&self) -> Vec<(NodeId, NodeId)> {
+        let live = self.live.borrow();
+        let use_live = live.relayout_applied;
+        self.card_slots
+            .iter()
+            .enumerate()
+            .filter(|&(idx, c)| {
+                if use_live {
+                    live.matched_cards_scratch
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    !c.hidden
+                }
+            })
+            .map(|(_, c)| (c.root, c.sparkline.node()))
+            .collect()
+    }
+
+    pub const fn sparkline_updates_total(&self) -> u64 {
+        self.sparkline_updates_total
     }
 
     pub const fn drag_indicator_node(&self) -> NodeId {
@@ -552,16 +591,20 @@ impl GridViewDom {
     }
 
     pub fn total_content_height(&self) -> f32 {
-        self.live.borrow().total_content_h
+        self.list.total_height()
     }
 
     pub fn viewport_height(&self) -> f32 {
-        self.live.borrow().vp_size.height.0
+        let h = self.list.viewport_height();
+        if h.is_finite() && h > 0.0 {
+            h
+        } else {
+            self.live.borrow().vp_size.height.0
+        }
     }
 
     pub fn max_scroll_px(&self) -> f32 {
-        let st = self.live.borrow();
-        (st.total_content_h - st.vp_size.height.0).max(0.0)
+        self.list.max_scroll()
     }
 
     pub fn item_rect(&self, visible_pos: usize) -> Option<LogicalRect> {
@@ -681,21 +724,21 @@ impl GridViewDom {
                 window.set_motion_rect(self.drag_indicator, [0.0; 4]);
                 window.set_motion_scalar(self.drag_indicator, PropertyKind::Opacity, 0.0);
             }
-            for slot in &mut self.card_slots {
-                if slot.last_source_dimmed {
-                    slot.last_source_dimmed = false;
-                    window.set_motion_scalar(slot.root, PropertyKind::Opacity, 1.0);
+            for card in &mut self.card_slots {
+                if card.last_source_dimmed {
+                    card.last_source_dimmed = false;
+                    window.set_motion_scalar(card.root, PropertyKind::Opacity, 1.0);
                 }
             }
             return;
         };
 
-        for slot in &mut self.card_slots {
-            let should_dim = !slot.hidden && slot.bound_topic.get() == Some(source_topic);
-            if slot.last_source_dimmed != should_dim {
-                slot.last_source_dimmed = should_dim;
+        for card in &mut self.card_slots {
+            let should_dim = !card.hidden && card.bound_topic.get() == Some(source_topic);
+            if card.last_source_dimmed != should_dim {
+                card.last_source_dimmed = should_dim;
                 window.set_motion_scalar(
-                    slot.root,
+                    card.root,
                     PropertyKind::Opacity,
                     if should_dim { 0.45 } else { 1.0 },
                 );
@@ -749,7 +792,6 @@ impl GridViewDom {
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
         engine: &mut MarketIndicesEngine,
-        scene: &mut SparklineCache,
         flash: &mut TickFlashTracker,
         opts: GridSyncOptions,
     ) {
@@ -779,46 +821,46 @@ impl GridViewDom {
             return;
         }
 
-        let mut live_layout_reused = false;
-        let (relayout_applied, live_matched_all) = {
+        let relayout_applied = {
             let mut st = self.live.borrow_mut();
             let applied = std::mem::replace(&mut st.relayout_applied, false);
-            let matched_all = st.matched_all_visible;
             if applied {
-                self.cols = st.cols;
-                self.chart_version = st.chart_version;
-                self.chart_has_content = st.chart_has_content;
-                self.last_chart_sig = if matched_all { st.chart_sig } else { 0 };
-                for (i, slot) in self.header_slots.iter_mut().enumerate() {
-                    let shown = st.header_shown.get(i).copied().unwrap_or(!slot.hidden);
-                    slot.hidden = !shown;
-                    if shown && let Some(&(gx, gy, gw)) = st.header_geom.get(i) {
-                        slot.last_x = gx;
-                        slot.last_y = gy;
-                        slot.width_px = gw;
-                    } else {
-                        slot.bound_cat.set(None);
-                        slot.width_px = -1.0;
-                        slot.last_x = -1.0e9;
-                        slot.last_y = -1.0e9;
+                let live_chart_w = (st.card_w - 20.0).max(4.0);
+                for (pos, &(hdr_slot_idx, _, _)) in st.live_headers.iter().enumerate() {
+                    if let Some(hdr) = self.header_slots.get_mut(hdr_slot_idx) {
+                        let matched = st
+                            .matched_headers_scratch
+                            .get(pos)
+                            .copied()
+                            .unwrap_or(false);
+                        hdr.hidden = !matched;
+                        if matched && let Some(&(x, y, w)) = st.header_geom_scratch.get(pos) {
+                            hdr.last_x = x;
+                            hdr.last_y = y;
+                            hdr.width_px = w;
+                        }
                     }
                 }
-                for (i, slot) in self.card_slots.iter_mut().enumerate() {
-                    let shown = st.card_shown.get(i).copied().unwrap_or(!slot.hidden);
-                    slot.hidden = !shown;
-                    if shown && let Some(&(gx, gy, gw)) = st.card_geom.get(i) {
-                        slot.last_x = gx;
-                        slot.last_y = gy;
-                        slot.width_px = gw;
-                    } else {
-                        slot.bound_topic.set(None);
-                        slot.width_px = -1.0;
-                        slot.last_x = -1.0e9;
-                        slot.last_y = -1.0e9;
+                for (idx, (card, &live_spark)) in self
+                    .card_slots
+                    .iter_mut()
+                    .zip(st.card_sparklines.iter())
+                    .enumerate()
+                {
+                    card.sparkline = live_spark;
+                    let matched = st.matched_cards_scratch.get(idx).copied().unwrap_or(false);
+                    card.hidden = !matched;
+                    if matched {
+                        card.last_spark_w = live_chart_w;
+                        if let Some(&(x, y, w)) = st.card_geom_scratch.get(idx) {
+                            card.last_x = x;
+                            card.last_y = y;
+                            card.width_px = w;
+                        }
                     }
                 }
             }
-            (applied, matched_all)
+            applied
         };
 
         let vp_rect = ctx.window.node_screen_rect(self.viewport);
@@ -844,6 +886,7 @@ impl GridViewDom {
         self.card_w = card_w;
 
         let proj_ver = engine.projection_version();
+        let mut live_layout_reused = false;
         let rebuilt_layout =
             if relayout_applied && self.last_proj_ver == proj_ver && proj_ver != 0 && {
                 let st = self.live.borrow();
@@ -854,9 +897,14 @@ impl GridViewDom {
                 self.last_proj_card_w = card_w;
                 self.total_content_h = st.total_content_h;
                 self.layout_rows.clear();
-                self.layout_rows.extend_from_slice(&st.rows);
+                self.layout_rows.extend_from_slice(&st.rows_scratch);
+                self.band_keys.clear();
+                self.band_keys.extend_from_slice(&st.keys_scratch);
+                self.band_heights.clear();
+                self.band_heights.extend_from_slice(&st.heights_scratch);
                 self.card_placements.clear();
-                self.card_placements.extend_from_slice(&st.card_placements);
+                self.card_placements
+                    .extend_from_slice(&st.placements_scratch);
                 self.item_rects.clear();
                 self.item_rects.extend_from_slice(&st.item_rects);
                 live_layout_reused = true;
@@ -877,44 +925,19 @@ impl GridViewDom {
                         proj.visible_items.len(),
                         cols,
                         card_w,
-                        &mut self.layout_rows,
-                        &mut self.card_placements,
-                        &mut self.item_rects,
+                        &mut GridLayoutOut {
+                            rows: &mut self.layout_rows,
+                            keys: &mut self.band_keys,
+                            heights: &mut self.band_heights,
+                            placements: &mut self.card_placements,
+                            item_rects: &mut self.item_rects,
+                        },
                     );
                 }
                 need_rebuild
             };
 
-        let max_scroll = (self.total_content_h - vp_h).max(0.0);
-        let scroll_px = clamp_f32(opts.scroll_px, 0.0, max_scroll);
-        self.scroll_px_cell.set(scroll_px);
-        self.max_scroll_cell.set(max_scroll);
-
         let is_empty = self.layout_rows.is_empty();
-        if live_layout_reused
-            && live_matched_all
-            && !is_empty
-            && !self.empty_visible
-            && self.last_data_ver == engine.data_version()
-            && self.last_sync_locale == Some(lang.current())
-            && self.last_sync_scheme == Some(scheme)
-            && !flash.has_active(opts.now_s, opts.reduce_motion)
-            && !self.any_card_flash_or_dim
-            && opts.dragging.is_none()
-            && !self.drag_indicator_visible
-        {
-            if (self.last_sb_vp_h - vp_h).abs() > 0.1
-                || (self.last_sb_content_h - self.total_content_h).abs() > 0.1
-                || (self.last_sb_scroll_px - scroll_px).abs() > 0.1
-            {
-                self.last_sb_vp_h = vp_h;
-                self.last_sb_content_h = self.total_content_h;
-                self.last_sb_scroll_px = scroll_px;
-                self.scrollbar
-                    .sync(ctx.window, vp_h, self.total_content_h, scroll_px);
-            }
-            return;
-        }
         if is_empty {
             let msg = lang.text("widget.market_indices.empty_no_matches");
             if !self.empty_visible || self.last_empty_text != msg {
@@ -925,7 +948,8 @@ impl GridViewDom {
                     self.empty_wrap,
                     LayoutStyle::default()
                         .column()
-                        .fill()
+                        .absolute()
+                        .inset_all(px(0.0))
                         .align_center()
                         .justify_center(),
                 );
@@ -935,190 +959,174 @@ impl GridViewDom {
             ctx.set_layout_style(self.empty_wrap, LayoutStyle::default().display_none());
         }
 
-        let vis_top = scroll_px;
-        let vis_bot = scroll_px + vp_h;
-        let mut first_row_idx = self
-            .layout_rows
-            .partition_point(|r| row_bottom_y(r) < vis_top);
-        first_row_idx = first_row_idx.saturating_sub(CARD_POOL_OVERSCAN_ROWS);
-        let mut last_row_idx = self
-            .layout_rows
-            .partition_point(|r| row_top_y(r) <= vis_bot);
-        last_row_idx = (last_row_idx + CARD_POOL_OVERSCAN_ROWS).min(self.layout_rows.len());
+        let max_scroll = (self.total_content_h - vp_h).max(0.0);
+        let desired_scroll = clamp_f32(opts.scroll_px, 0.0, max_scroll);
+        if (self.list.scroll_y() - desired_scroll).abs() > 0.01 {
+            self.list.set_scroll_y(ctx.window, desired_scroll);
+        }
 
-        let mut needed_headers = 0usize;
-        let mut needed_cards = 0usize;
-        for row in &self.layout_rows[first_row_idx..last_row_idx] {
-            match row {
-                GridLayoutRow::CategoryHeader { .. } => needed_headers += 1,
-                GridLayoutRow::CardRow { count, .. } => needed_cards += *count,
+        let palette_hash = palette_spark_hash(&ctx.theme.palette, scheme);
+
+        self.live_headers_scratch.clear();
+        let mut unit_ctx = ();
+        if rebuilt_layout || live_layout_reused || self.list.row_count() != self.band_keys.len() {
+            self.list.sync_variable(
+                ctx,
+                &self.band_keys,
+                &self.band_heights,
+                &[],
+                |_| (),
+                &mut unit_ctx,
+            );
+        } else if !self.list.sync_scroll_motion_only(ctx.window, &[]) {
+            let _ = self.list.sync_scroll(ctx, &[], |_| (), &mut unit_ctx);
+        }
+
+        let vis_range = self.list.visible_range();
+        let baked = self.list.baked_scroll_y();
+        let scroll_y = self.list.scroll_y();
+
+        self.slot_retained.resize(self.card_slots.len(), false);
+        self.slot_retained.fill(false);
+        self.free_slots_scratch.clear();
+        self.pending_entries_scratch.clear();
+        self.assigned_entries_scratch.clear();
+
+        let mut hdr_used = 0usize;
+        let vis_end = vis_range.end.min(self.layout_rows.len());
+        if vis_range.start < vis_end {
+            for row in &self.layout_rows[vis_range.start..vis_end] {
+                match *row {
+                    GridLayoutRow::CategoryHeader {
+                        category,
+                        count,
+                        collapsed,
+                        y,
+                    } => {
+                        if hdr_used >= self.header_slots.len() {
+                            let slot = mount_category_header_slot(
+                                ctx,
+                                self.cards_layer,
+                                &self.card_action_ctx,
+                            );
+                            self.header_slots.push(slot);
+                        }
+                        let hdr_slot_idx = hdr_used;
+                        let hdr = &mut self.header_slots[hdr_slot_idx];
+                        hdr_used += 1;
+                        sync_header_slot(
+                            ctx.window,
+                            &ctx.theme,
+                            hdr,
+                            &HeaderSyncParams {
+                                lang,
+                                engine,
+                                category,
+                                count,
+                                collapsed,
+                                width_px: inner_w,
+                                tx: PAD_PX,
+                                ty: y - baked,
+                                force_layout: false,
+                            },
+                        );
+                        self.live_headers_scratch
+                            .push((hdr_slot_idx, hdr.root, category));
+                    }
+                    GridLayoutRow::CardRow { start, count } => {
+                        let end = start.saturating_add(count).min(self.card_placements.len());
+                        for &entry in &self.card_placements[start..end] {
+                            if let Some(&slot_idx) = self.topic_to_slot.get(&entry.topic)
+                                && !self.slot_retained[slot_idx]
+                            {
+                                self.slot_retained[slot_idx] = true;
+                                self.assigned_entries_scratch.push((slot_idx, entry));
+                            } else {
+                                self.pending_entries_scratch.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for hdr in &mut self.header_slots[hdr_used..] {
+            hide_header_slot(ctx.window, hdr);
+        }
+
+        let mut idle_start = 0usize;
+        for slot_idx in 0..self.card_slots.len() {
+            if !self.slot_retained[slot_idx] {
+                if let Some(old_topic) = self.slot_topics[slot_idx].take() {
+                    self.topic_to_slot.remove(&old_topic);
+                    self.free_slots_scratch.insert(idle_start, slot_idx);
+                    idle_start += 1;
+                } else {
+                    self.free_slots_scratch.push(slot_idx);
+                }
             }
         }
 
-        let prev_header_len = self.header_slots.len();
-        let prev_card_len = self.card_slots.len();
-
-        while self.header_slots.len() < needed_headers {
-            let slot = mount_category_header_slot(
-                ctx,
-                self.headers_layer,
-                inner_w,
-                &self.actions,
-                &self.dispatcher,
-            );
-            self.header_slots.push(slot);
-        }
-
-        while self.card_slots.len() < needed_cards {
-            let slot_idx = self.card_slots.len();
-            let slot = mount_card_slot(
-                ctx,
-                self.cards_layer,
-                self.viewport,
-                slot_idx,
-                card_w,
-                &self.shared,
-                &self.actions,
-                &self.dispatcher,
-            );
-            self.card_slots.push(slot);
-        }
-
-        let mut slots_dirty = relayout_applied
-            || rebuilt_layout
-            || self.header_slots.len() != prev_header_len
-            || self.card_slots.len() != prev_card_len;
-
-        self.pending_headers_scratch.clear();
-        self.pending_cards_scratch.clear();
-        for row in &self.layout_rows[first_row_idx..last_row_idx] {
-            match *row {
-                GridLayoutRow::CategoryHeader {
-                    category,
-                    count,
-                    collapsed,
-                    y,
-                } => {
-                    self.pending_headers_scratch
-                        .push((category, count, collapsed, y));
-                }
-                GridLayoutRow::CardRow { start, count, .. } => {
-                    let end = start.saturating_add(count).min(self.card_placements.len());
-                    self.pending_cards_scratch
-                        .extend_from_slice(&self.card_placements[start..end]);
-                }
-            }
-        }
-
-        let n_hdr_slots = self.header_slots.len();
-        self.header_slot_used_scratch.clear();
-        self.header_slot_used_scratch.resize(n_hdr_slots, false);
-        self.header_assigned_slot_scratch.clear();
-        self.header_assigned_slot_scratch
-            .resize(self.pending_headers_scratch.len(), usize::MAX);
-        let mut hdr_hint = 0usize;
-        for (i, &(category, _, _, _)) in self.pending_headers_scratch.iter().enumerate() {
-            let matched = if hdr_hint < n_hdr_slots
-                && !self.header_slot_used_scratch[hdr_hint]
-                && !self.header_slots[hdr_hint].hidden
-                && self.header_slots[hdr_hint].bound_cat.get() == Some(category)
-            {
-                Some(hdr_hint)
+        let mut free_cursor = 0usize;
+        for i in 0..self.pending_entries_scratch.len() {
+            let entry = self.pending_entries_scratch[i];
+            let slot_idx = if free_cursor < self.free_slots_scratch.len() {
+                let s = self.free_slots_scratch[free_cursor];
+                free_cursor += 1;
+                s
             } else {
-                (0..n_hdr_slots).find(|&s| {
-                    !self.header_slot_used_scratch[s]
-                        && !self.header_slots[s].hidden
-                        && self.header_slots[s].bound_cat.get() == Some(category)
-                })
+                let s = self.card_slots.len();
+                let card = mount_card_slot(ctx, self.cards_layer, &self.card_action_ctx);
+                self.card_slots.push(card);
+                self.slot_topics.push(None);
+                self.slot_retained.push(true);
+                s
             };
-            if let Some(s) = matched {
-                self.header_slot_used_scratch[s] = true;
-                self.header_assigned_slot_scratch[i] = s;
-                hdr_hint = s + 1;
-            }
+            self.slot_topics[slot_idx] = Some(entry.topic);
+            self.topic_to_slot.insert(entry.topic, slot_idx);
+            self.slot_retained[slot_idx] = true;
+            self.assigned_entries_scratch.push((slot_idx, entry));
         }
-        let mut hdr_free = 0usize;
-        for i in 0..self.pending_headers_scratch.len() {
-            if self.header_assigned_slot_scratch[i] == usize::MAX {
-                while hdr_free < n_hdr_slots && self.header_slot_used_scratch[hdr_free] {
-                    hdr_free += 1;
-                }
-                self.header_slot_used_scratch[hdr_free] = true;
-                self.header_assigned_slot_scratch[i] = hdr_free;
-                hdr_free += 1;
-            }
+
+        for &slot_idx in &self.free_slots_scratch[free_cursor..] {
+            hide_card_slot(ctx.window, &mut self.card_slots[slot_idx]);
         }
-        for (i, &(category, count, collapsed, y)) in self.pending_headers_scratch.iter().enumerate()
-        {
-            let slot_idx = self.header_assigned_slot_scratch[i];
-            let slot = &mut self.header_slots[slot_idx];
-            if slot.hidden || slot.bound_cat.get() != Some(category) {
-                slots_dirty = true;
-            }
-            sync_header_slot(
+
+        let total_slots = self.card_slots.len();
+        self.visible_topics_scratch.clear();
+        self.visible_topics_scratch.resize(total_slots, None);
+        if self.prev_topics_scratch.len() < total_slots {
+            self.prev_topics_scratch.resize(total_slots, None);
+        }
+
+        let can_reorder_global = engine.config.sort.is_none() && !engine.has_active_filter();
+        let is_zh = lang.current() == Locale::ZhCn;
+        let bands = &engine.projection().bands;
+
+        for &(slot_idx, entry) in &self.assigned_entries_scratch {
+            let can_drag = can_reorder_global
+                && bands
+                    .get(entry.band_idx)
+                    .is_some_and(|b| b.end.saturating_sub(b.start) >= 2);
+            let card = &mut self.card_slots[slot_idx];
+            if sync_card_slot(
                 ctx.window,
                 &ctx.theme,
-                lang,
-                engine,
-                slot,
-                category,
-                count,
-                collapsed,
-                inner_w,
-                PAD_PX,
-                y - scroll_px,
-            );
-        }
-
-        let n_card_slots = self.card_slots.len();
-        self.prev_topics_scratch.clear();
-        for slot in &self.card_slots {
-            self.prev_topics_scratch.push(if slot.hidden {
-                None
-            } else {
-                slot.bound_topic.get()
-            });
-        }
-        self.card_slot_used_scratch.clear();
-        self.card_slot_used_scratch.resize(n_card_slots, false);
-        self.card_assigned_slot_scratch.clear();
-        self.card_assigned_slot_scratch
-            .resize(self.pending_cards_scratch.len(), usize::MAX);
-        let mut card_hint = 0usize;
-        for (i, entry) in self.pending_cards_scratch.iter().enumerate() {
-            let target = Some(entry.topic);
-            let matched = if card_hint < n_card_slots
-                && !self.card_slot_used_scratch[card_hint]
-                && self.prev_topics_scratch[card_hint] == target
-            {
-                Some(card_hint)
-            } else {
-                (0..n_card_slots).find(|&s| {
-                    !self.card_slot_used_scratch[s] && self.prev_topics_scratch[s] == target
-                })
-            };
-            if let Some(s) = matched {
-                self.card_slot_used_scratch[s] = true;
-                self.card_assigned_slot_scratch[i] = s;
-                card_hint = s + 1;
+                card,
+                &CardSyncParams {
+                    lang,
+                    is_zh,
+                    engine,
+                    entry,
+                    card_w,
+                    local_y: entry.y - baked,
+                    can_drag,
+                    force_layout: false,
+                    palette_hash,
+                },
+            ) {
+                self.sparkline_updates_total = self.sparkline_updates_total.wrapping_add(1);
             }
-        }
-        let mut card_free = 0usize;
-        for i in 0..self.pending_cards_scratch.len() {
-            if self.card_assigned_slot_scratch[i] == usize::MAX {
-                while card_free < n_card_slots && self.card_slot_used_scratch[card_free] {
-                    card_free += 1;
-                }
-                self.card_slot_used_scratch[card_free] = true;
-                self.card_assigned_slot_scratch[i] = card_free;
-                card_free += 1;
-            }
-        }
-
-        self.visible_topics_scratch.clear();
-        self.visible_topics_scratch.resize(n_card_slots, None);
-        for (i, entry) in self.pending_cards_scratch.iter().enumerate() {
-            self.visible_topics_scratch[self.card_assigned_slot_scratch[i]] = Some(entry.topic);
+            self.visible_topics_scratch[slot_idx] = Some(entry.topic);
         }
 
         flash.reconcile_slots(
@@ -1129,221 +1137,118 @@ impl GridViewDom {
             &mut self.flash_actions_scratch,
         );
 
-        let can_reorder_global = engine.config.sort.is_none() && !engine.has_active_filter();
-        let is_zh = lang.current() == Locale::ZhCn;
-        let scheme_u8: u8 = match scheme {
-            MarketColorScheme::International => 0,
-            MarketColorScheme::Asia => 1,
-        };
-        self.spark_slots_scratch.clear();
-        let mut chart_sig = 0xcbf29ce484222325u64;
-        chart_sig = fnv_mix(chart_sig, scheme_u8 as u64);
-        chart_sig = fnv_mix(chart_sig, color_key_u64(ctx.theme.palette.market_up));
-        chart_sig = fnv_mix(chart_sig, color_key_u64(ctx.theme.palette.market_down));
-        chart_sig = fnv_mix(chart_sig, color_key_u64(ctx.theme.palette.text_muted));
-
-        let chart_w = (card_w - 20.0).max(4.0);
-        let bands = &engine.projection().bands;
-        for (i, &entry) in self.pending_cards_scratch.iter().enumerate() {
-            let slot_idx = self.card_assigned_slot_scratch[i];
-            let can_drag = can_reorder_global
-                && bands
-                    .get(entry.band_idx)
-                    .is_some_and(|b| b.end.saturating_sub(b.start) >= 2);
-            let flash_action = self
-                .flash_actions_scratch
-                .get(slot_idx)
-                .copied()
-                .unwrap_or(SlotFlashAction::EnsureOff);
-            let slot = &mut self.card_slots[slot_idx];
-            if slot.hidden || slot.bound_topic.get() != Some(entry.topic) {
-                slots_dirty = true;
-            }
-            let local_y = entry.y - scroll_px;
-            sync_card_slot(
-                ctx.window,
-                &ctx.theme,
-                lang,
-                is_zh,
-                engine,
-                slot,
-                entry,
-                card_w,
-                local_y,
-                can_drag,
-                flash_action,
-            );
-            let ox = entry.x + CHART_REL_X;
-            let oy = local_y + CHART_REL_Y;
-            let cw = chart_w;
-            let ch = CHART_REL_H;
-            let (qver, iver) = engine.topic(entry.topic).map_or((0, 0), |r| {
-                (r.quote.map_or(0, |q| q.version), r.intraday.version)
-            });
-            chart_sig = fnv_mix(chart_sig, entry.topic.0 as u64);
-            chart_sig = fnv_mix(chart_sig, qver);
-            chart_sig = fnv_mix(chart_sig, iver);
-            chart_sig = fnv_mix(chart_sig, ox.to_bits() as u64);
-            chart_sig = fnv_mix(chart_sig, oy.to_bits() as u64);
-            chart_sig = fnv_mix(chart_sig, cw.to_bits() as u64);
-            chart_sig = fnv_mix(chart_sig, ch.to_bits() as u64);
-            self.spark_slots_scratch.push(SparklineSlot {
-                topic: entry.topic,
-                chart_origin: LogicalPoint::new(px(ox), px(oy)),
-                chart_size: LogicalSize::new(px(cw), px(ch)),
-            });
-        }
-
-        for (slot_idx, &used) in self.header_slot_used_scratch.iter().enumerate() {
-            if !used {
-                let slot = &mut self.header_slots[slot_idx];
-                if !slot.hidden || slot.bound_cat.get().is_some() {
-                    slots_dirty = true;
-                }
-                hide_header_slot(ctx.window, slot);
-            }
-        }
-        for (slot_idx, &used) in self.card_slot_used_scratch.iter().enumerate() {
-            if !used {
-                let slot = &mut self.card_slots[slot_idx];
-                if !slot.hidden || slot.bound_topic.get().is_some() {
-                    slots_dirty = true;
-                }
-                hide_card_slot(ctx.window, slot);
+        for (slot_idx, card) in self.card_slots.iter_mut().enumerate() {
+            if !card.hidden {
+                let action = self
+                    .flash_actions_scratch
+                    .get(slot_idx)
+                    .copied()
+                    .unwrap_or(SlotFlashAction::EnsureOff);
+                apply_card_flash(ctx.window, &ctx.theme, card, action);
             }
         }
 
-        let mut chart_rebuilt = false;
-        if self.spark_slots_scratch.is_empty() {
-            if self.chart_has_content {
-                ctx.window
-                    .set_chart(self.grid_chart_canvas, ChartContent::new());
-                self.chart_has_content = false;
-                self.last_chart_sig = 0;
-                self.last_unit_sparks_resamples = u64::MAX;
-                chart_rebuilt = true;
-            }
-        } else if !self.chart_has_content || self.last_chart_sig != chart_sig {
-            scene.build_viewport_batch_into(
-                engine.topics(),
-                &self.spark_slots_scratch,
-                &ctx.theme.palette,
-                scheme,
-                &mut self.chart_content_scratch,
-            );
-            self.chart_version = self.chart_version.wrapping_add(1).max(1);
-            let mut content = std::mem::take(&mut self.chart_content_scratch);
-            content.version = self.chart_version;
-            ctx.window.set_chart(self.grid_chart_canvas, content);
-            self.chart_has_content = true;
-            self.last_chart_sig = chart_sig;
-            chart_rebuilt = true;
-        }
-
-        if (self.last_sb_vp_h - vp_h).abs() > 0.1
-            || (self.last_sb_content_h - self.total_content_h).abs() > 0.1
-            || (self.last_sb_scroll_px - scroll_px).abs() > 0.1
-        {
-            self.last_sb_vp_h = vp_h;
-            self.last_sb_content_h = self.total_content_h;
-            self.last_sb_scroll_px = scroll_px;
-            self.scrollbar
-                .sync(ctx.window, vp_h, self.total_content_h, scroll_px);
-        }
+        self.prev_topics_scratch.clear();
+        self.prev_topics_scratch
+            .extend_from_slice(&self.visible_topics_scratch);
 
         {
             let mut st = self.live.borrow_mut();
             st.visible = self.visible;
-            st.vp_size = self.viewport_size;
+            st.vp_size = LogicalSize::new(px(vp_w), px(vp_h));
             st.cols = self.cols;
             st.card_w = self.card_w;
-            st.scroll_px = scroll_px;
-            st.total_content_h = self.total_content_h;
-            st.chart_version = self.chart_version;
-            st.chart_has_content = self.chart_has_content;
+            st.total_content_h = self.list.total_height();
+            st.baked_scroll_y = baked;
+            st.scroll_y = scroll_y;
             st.palette = ctx.theme.palette;
-            st.scheme_u8 = scheme_u8;
-
-            if rebuilt_layout && !live_layout_reused {
+            if rebuilt_layout {
                 let proj = engine.projection();
                 st.projected_rows.clear();
                 st.projected_rows.extend_from_slice(&proj.rows);
                 st.projected_item_count = proj.visible_items.len();
-                st.rows.clear();
-                st.rows.extend_from_slice(&self.layout_rows);
-                st.card_placements.clear();
-                st.card_placements.extend_from_slice(&self.card_placements);
                 st.item_rects.clear();
                 st.item_rects.extend_from_slice(&self.item_rects);
             }
-
-            if slots_dirty {
-                st.header_nodes.clear();
-                st.bound_header_cats.clear();
-                st.header_shown.clear();
-                st.header_geom.clear();
-                for slot in &self.header_slots {
-                    st.header_nodes.push(slot.root);
-                    st.bound_header_cats.push(slot.bound_cat.get());
-                    st.header_shown.push(!slot.hidden);
-                    st.header_geom
-                        .push((slot.last_x, slot.last_y, slot.width_px));
-                }
-
+            st.live_headers.clear();
+            st.live_headers
+                .extend_from_slice(&self.live_headers_scratch);
+            if st.card_nodes.len() != self.card_slots.len()
+                || st.bound_card_topics.as_slice() != self.slot_topics.as_slice()
+            {
                 st.card_nodes.clear();
+                st.card_nodes.extend(self.card_slots.iter().map(|c| c.root));
+                st.card_sparklines.clear();
+                st.card_sparklines
+                    .extend(self.card_slots.iter().map(|c| c.sparkline));
                 st.bound_card_topics.clear();
-                st.card_shown.clear();
-                st.card_geom.clear();
-                for slot in &self.card_slots {
-                    st.card_nodes.push(slot.root);
-                    st.bound_card_topics.push(slot.bound_topic.get());
-                    st.card_shown.push(!slot.hidden);
-                    st.card_geom.push((slot.last_x, slot.last_y, slot.width_px));
-                }
-            } else {
-                st.header_geom
-                    .resize(self.header_slots.len(), (0.0, 0.0, 0.0));
-                for (dst, slot) in st.header_geom.iter_mut().zip(&self.header_slots) {
-                    *dst = (slot.last_x, slot.last_y, slot.width_px);
-                }
-                st.card_geom.resize(self.card_slots.len(), (0.0, 0.0, 0.0));
-                for (dst, slot) in st.card_geom.iter_mut().zip(&self.card_slots) {
-                    *dst = (slot.last_x, slot.last_y, slot.width_px);
-                }
+                st.bound_card_topics
+                    .extend(self.slot_topics.iter().copied());
             }
 
-            if chart_rebuilt || rebuilt_layout {
-                let visible_items = &engine.projection().visible_items;
-                if visible_items.is_empty() {
-                    st.unit_sparks.clear();
-                    self.last_unit_sparks_resamples = u64::MAX;
-                } else {
-                    let resamples = scene.resamples_total();
-                    if rebuilt_layout
-                        || self.last_unit_sparks_resamples != resamples
-                        || st.unit_sparks.is_empty()
-                    {
-                        scene.sync_unit_snapshots(visible_items, &mut st.unit_sparks);
-                        self.last_unit_sparks_resamples = resamples;
+            for &(_, entry) in &self.assigned_entries_scratch {
+                if let Some(rec) = engine.topic(entry.topic) {
+                    let iver = rec.intraday.version;
+                    let qver = if rec.intraday.prices.len() >= 2 {
+                        let pos_bit = u64::from(rec.quote.is_none_or(|q| q.change_pct >= 0.0));
+                        let allow_non_pos = rec.asset_class
+                            == kytrix_model::domains::MarketIndexAssetClass::BondYield;
+                        let intra_ref_ok = rec.intraday.prev_close_price.is_finite()
+                            && (allow_non_pos || rec.intraday.prev_close_price > 0.0);
+                        let ref_bits = if intra_ref_ok {
+                            0u64
+                        } else {
+                            rec.quote.map_or(0, |q| q.prev_close_price.to_bits())
+                        };
+                        (ref_bits & !1u64) | pos_bit
+                    } else {
+                        rec.quote.map_or(0, |q| q.version)
+                    };
+                    let up_to_date = st.topic_sparks.get(&entry.topic).is_some_and(|s| {
+                        s.intraday_ver == iver
+                            && s.quote_ver == qver
+                            && s.palette_hash == palette_hash
+                    });
+                    if !up_to_date {
+                        let sp = resolve_topic_sparkline(rec, &ctx.theme.palette);
+                        if sp.is_empty() {
+                            st.topic_sparks.remove(&entry.topic);
+                        } else if let Some(existing) = st.topic_sparks.get_mut(&entry.topic) {
+                            existing.intraday_ver = iver;
+                            existing.quote_ver = qver;
+                            existing.palette_hash = palette_hash;
+                            existing.prices.clear();
+                            existing.prices.extend_from_slice(sp.values());
+                            existing.reference = sp.reference;
+                            existing.style = sp.style;
+                        } else {
+                            st.topic_sparks.insert(
+                                entry.topic,
+                                LiveSparkSnapshot {
+                                    intraday_ver: iver,
+                                    quote_ver: qver,
+                                    palette_hash,
+                                    prices: sp.values().to_vec(),
+                                    reference: sp.reference,
+                                    style: sp.style,
+                                },
+                            );
+                        }
                     }
                 }
             }
         }
 
-        if opts.dragging.is_some() || self.drag_indicator_visible {
-            let drag_tuple = opts.dragging.map(|(topic, band_idx, src_pos, tgt_pos)| {
-                (topic, band_idx, src_pos, tgt_pos, scroll_px)
-            });
-            self.sync_drag_indicator(ctx.window, Some(engine), drag_tuple);
-        }
-
         self.last_data_ver = engine.data_version();
         self.last_sync_locale = Some(lang.current());
         self.last_sync_scheme = Some(scheme);
-        self.any_card_flash_or_dim = self
-            .card_slots
-            .iter()
-            .any(|s| s.flash_active || s.last_source_dimmed);
+
+        if opts.dragging.is_some() || self.drag_indicator_visible {
+            let drag_tuple = opts.dragging.map(|(topic, band_idx, src_pos, tgt_pos)| {
+                (topic, band_idx, src_pos, tgt_pos, scroll_y)
+            });
+            self.sync_drag_indicator(ctx.window, Some(engine), drag_tuple);
+        }
     }
 
     pub fn on_theme_or_locale(
@@ -1355,9 +1260,50 @@ impl GridViewDom {
         {
             let mut st = self.live.borrow_mut();
             st.palette = ctx.theme.palette;
-            st.unit_sparks.clear();
+            st.topic_sparks.clear();
         }
-        self.scrollbar.sync_theme(ctx.window, &ctx.theme);
+        self.list.sync_theme(ctx.window, &ctx.theme);
+        for hdr in &mut self.header_slots {
+            ctx.window
+                .set_state_style(hdr.root, cat_header_state_style(&ctx.theme));
+            hdr.last_collapsed = None;
+            hdr.last_title = SmolStr::new_static("");
+            hdr.last_count = usize::MAX;
+        }
+        let p = ctx.theme.palette;
+        for card in &mut self.card_slots {
+            ctx.window
+                .set_state_style(card.root, card_state_style(&ctx.theme));
+            card.pin_btn.sync_theme(ctx.window, &ctx.theme);
+            Icon::new(IconName::DotsSixVertical)
+                .icon_size(IconSize::Xs)
+                .color(p.text_muted)
+                .update_node(ctx.window, card.drag_icon, p.text_muted);
+            let _ = ctx.window.set_visual_style(
+                card.compare_dot,
+                VisualStyle::default()
+                    .with_background(p.accent)
+                    .with_radius(ctx.theme.radius.pill),
+            );
+            card.code_lbl
+                .sync_theme(ctx.window, &ctx.theme, p.text_primary);
+            card.pct_lbl
+                .sync_theme(ctx.window, &ctx.theme, p.text_muted);
+            card.delta_lbl
+                .sync_theme(ctx.window, &ctx.theme, p.text_muted);
+            card.last_name = SmolStr::new_static("");
+            card.last_price = SmolStr::new_static("");
+            card.last_price_color = None;
+            card.last_pct_color = None;
+            card.last_delta_color = None;
+            card.last_session = None;
+            card.last_pinned = None;
+            card.last_compare = None;
+            card.last_overflow = None;
+            card.last_quote_ver = u64::MAX;
+            card.last_scheme = None;
+            card.last_spark_key = None;
+        }
         let _ = ctx.window.set_visual_style(
             self.drag_indicator,
             VisualStyle::default().with_background(ctx.theme.palette.accent),
@@ -1365,51 +1311,6 @@ impl GridViewDom {
         let empty_msg = lang.text("widget.market_indices.empty_no_matches");
         self.last_empty_text = empty_msg.clone();
         ctx.set_text(self.empty_title_node, empty_msg);
-
-        for slot in &mut self.header_slots {
-            ctx.window
-                .set_state_style(slot.root, cat_header_state_style(&ctx.theme));
-            slot.last_collapsed = None;
-            slot.last_title = SmolStr::new_static("");
-            slot.last_count = usize::MAX;
-        }
-        let p = ctx.theme.palette;
-        for slot in &mut self.card_slots {
-            ctx.window
-                .set_state_style(slot.root, card_state_style(&ctx.theme));
-            slot.pin_btn.sync_theme(ctx.window, &ctx.theme);
-            Icon::new(IconName::DotsSixVertical)
-                .icon_size(IconSize::Xs)
-                .color(p.text_muted)
-                .update_node(ctx.window, slot.drag_icon, p.text_muted);
-            let _ = ctx.window.set_visual_style(
-                slot.compare_dot,
-                VisualStyle::default()
-                    .with_background(p.accent)
-                    .with_radius(ctx.theme.radius.pill),
-            );
-            slot.last_name = SmolStr::new_static("");
-            slot.last_code = SmolStr::new_static("");
-            slot.last_price = SmolStr::new_static("");
-            slot.last_pct = SmolStr::new_static("");
-            slot.last_delta = SmolStr::new_static("");
-            slot.last_price_color = None;
-            slot.last_pct_color = None;
-            slot.last_delta_color = None;
-            slot.last_session = None;
-            slot.last_pinned = None;
-            slot.last_compare = None;
-            slot.last_overflow = None;
-            slot.last_quote_ver = u64::MAX;
-            slot.last_scheme = None;
-        }
-        self.last_chart_sig = 0;
-        self.last_unit_sparks_resamples = u64::MAX;
-        self.last_sb_vp_h = -1.0;
-        self.last_sb_content_h = -1.0;
-        self.last_sb_scroll_px = -1.0;
-        self.last_sync_locale = None;
-        self.last_sync_scheme = None;
         let _ = engine;
     }
 }
@@ -1437,212 +1338,149 @@ fn handle_viewport_layout_change(
     }
 
     let inner_w = (vp_w - PAD_PX * 2.0).max(120.0);
-    let (cols, card_w) = solve_grid_columns(inner_w, st.cols);
+    let (new_cols, new_card_w) = solve_grid_columns(inner_w, st.cols);
     st.vp_size = LogicalSize::new(px(vp_w), px(vp_h));
-    st.cols = cols;
-    st.card_w = card_w;
+    st.cols = new_cols;
+    st.card_w = new_card_w;
 
     let st_ref: &mut GridLiveLayout = &mut st;
     let total_content_h = rebuild_grid_layout(
         &st_ref.projected_rows,
         st_ref.projected_item_count,
-        cols,
-        card_w,
-        &mut st_ref.rows,
-        &mut st_ref.card_placements,
-        &mut st_ref.item_rects,
+        new_cols,
+        new_card_w,
+        &mut GridLayoutOut {
+            rows: &mut st_ref.rows_scratch,
+            keys: &mut st_ref.keys_scratch,
+            heights: &mut st_ref.heights_scratch,
+            placements: &mut st_ref.placements_scratch,
+            item_rects: &mut st_ref.item_rects,
+        },
     );
     st_ref.total_content_h = total_content_h;
+    let new_scroll = clamp_f32(st_ref.scroll_y, 0.0, (total_content_h - vp_h).max(0.0));
+    if (new_scroll - st_ref.scroll_y).abs() > 0.01 {
+        st_ref.scroll_y = new_scroll;
+        if win.is_alive(st_ref.rows_layer) {
+            win.set_motion_scalar(
+                st_ref.rows_layer,
+                PropertyKind::TranslateY,
+                -(new_scroll - st_ref.baked_scroll_y),
+            );
+        }
+    }
 
-    let max_scroll = (total_content_h - vp_h).max(0.0);
-    let scroll_px = clamp_f32(st_ref.scroll_px, 0.0, max_scroll);
-    st_ref.scroll_px = scroll_px;
-    st_ref.scroll_px_cell.set(scroll_px);
-    st_ref.max_scroll_cell.set(max_scroll);
-
-    let vis_top = scroll_px;
-    let vis_bot = scroll_px + vp_h;
-    let mut first_row_idx = st_ref.rows.partition_point(|r| row_bottom_y(r) < vis_top);
-    first_row_idx = first_row_idx.saturating_sub(CARD_POOL_OVERSCAN_ROWS);
-    let mut last_row_idx = st_ref.rows.partition_point(|r| row_top_y(r) <= vis_bot);
-    last_row_idx = (last_row_idx + CARD_POOL_OVERSCAN_ROWS).min(st_ref.rows.len());
-
-    let hdr_len = st_ref
-        .header_nodes
-        .len()
-        .min(st_ref.bound_header_cats.len());
-    let card_len = st_ref.card_nodes.len().min(st_ref.bound_card_topics.len());
+    let vis_top = new_scroll;
+    let vis_bot = new_scroll + vp_h;
+    let hdr_len = st_ref.live_headers.len();
     st_ref.matched_headers_scratch.clear();
     st_ref.matched_headers_scratch.resize(hdr_len, false);
+    st_ref.header_geom_scratch.clear();
+    st_ref
+        .header_geom_scratch
+        .resize(hdr_len, (-1.0e9, -1.0e9, -1.0));
+    let card_len = st_ref
+        .card_nodes
+        .len()
+        .min(st_ref.bound_card_topics.len())
+        .min(st_ref.card_sparklines.len());
     st_ref.matched_cards_scratch.clear();
     st_ref.matched_cards_scratch.resize(card_len, false);
-    st_ref.header_shown.resize(hdr_len, false);
-    st_ref.header_geom.resize(hdr_len, (-1.0e9, -1.0e9, -1.0));
-    st_ref.card_shown.resize(card_len, false);
-    st_ref.card_geom.resize(card_len, (-1.0e9, -1.0e9, -1.0));
-    st_ref.matched_sparks_scratch.clear();
+    st_ref.card_geom_scratch.clear();
+    st_ref
+        .card_geom_scratch
+        .resize(card_len, (-1.0e9, -1.0e9, -1.0));
 
-    let mut all_matched = true;
-    let mut hdr_hint = 0usize;
-    let mut card_hint = 0usize;
-    for row in &st_ref.rows[first_row_idx..last_row_idx] {
-        match *row {
-            GridLayoutRow::CategoryHeader { category, y, .. } => {
-                let matched_idx = if hdr_hint < hdr_len
-                    && !st_ref.matched_headers_scratch[hdr_hint]
-                    && st_ref.bound_header_cats[hdr_hint] == Some(category)
-                {
-                    Some(hdr_hint)
-                } else {
-                    (0..hdr_len).find(|&i| {
-                        !st_ref.matched_headers_scratch[i]
-                            && st_ref.bound_header_cats[i] == Some(category)
-                    })
-                };
-                hdr_hint += 1;
-                if let Some(slot_idx) = matched_idx {
-                    st_ref.matched_headers_scratch[slot_idx] = true;
-                    let node = st_ref.header_nodes[slot_idx];
-                    let local_y = y - scroll_px;
-                    let (gx, gy, gw) = st_ref.header_geom[slot_idx];
-                    if !st_ref.header_shown[slot_idx]
-                        || (gx - PAD_PX).abs() > 0.25
-                        || (gy - local_y).abs() > 0.25
-                        || (gw - inner_w).abs() > 0.5
-                    {
-                        let _ =
-                            win.set_layout_style(node, cat_header_layout(PAD_PX, local_y, inner_w));
-                        st_ref.header_geom[slot_idx] = (PAD_PX, local_y, inner_w);
-                    }
-                    if !st_ref.header_shown[slot_idx] {
-                        win.set_a11y_hidden(node, false);
-                        st_ref.header_shown[slot_idx] = true;
-                    }
-                } else {
-                    all_matched = false;
-                }
+    for row in &st_ref.rows_scratch {
+        if let GridLayoutRow::CategoryHeader { category, y, .. } = *row {
+            if y + CAT_HEADER_HEIGHT_PX < vis_top - (CARD_HEIGHT_PX + CARD_GAP_PX)
+                || y > vis_bot + (CARD_HEIGHT_PX + CARD_GAP_PX)
+            {
+                continue;
             }
-            GridLayoutRow::CardRow { y, start, count } => {
-                let end = start
-                    .saturating_add(count)
-                    .min(st_ref.card_placements.len());
-                for entry in &st_ref.card_placements[start..end] {
-                    let matched_idx = if card_hint < card_len
-                        && !st_ref.matched_cards_scratch[card_hint]
-                        && st_ref.bound_card_topics[card_hint] == Some(entry.topic)
-                    {
-                        Some(card_hint)
-                    } else {
-                        (0..card_len).find(|&i| {
-                            !st_ref.matched_cards_scratch[i]
-                                && st_ref.bound_card_topics[i] == Some(entry.topic)
-                        })
-                    };
-                    card_hint += 1;
-                    if let Some(slot_idx) = matched_idx {
-                        st_ref.matched_cards_scratch[slot_idx] = true;
-                        let node = st_ref.card_nodes[slot_idx];
-                        let local_y = y - scroll_px;
-                        let (gx, gy, gw) = st_ref.card_geom[slot_idx];
-                        if !st_ref.card_shown[slot_idx]
-                            || (gx - entry.x).abs() > 0.25
-                            || (gy - local_y).abs() > 0.25
-                            || (gw - card_w).abs() > 0.5
-                        {
-                            let _ =
-                                win.set_layout_style(node, card_layout(entry.x, local_y, card_w));
-                            st_ref.card_geom[slot_idx] = (entry.x, local_y, card_w);
-                        }
-                        if !st_ref.card_shown[slot_idx] {
-                            win.set_a11y_hidden(node, false);
-                            st_ref.card_shown[slot_idx] = true;
-                        }
-                        if st_ref.unit_sparks.contains_key(&entry.topic) {
-                            st_ref.matched_sparks_scratch.push((
-                                entry.topic,
-                                entry.x + CHART_REL_X,
-                                local_y + CHART_REL_Y,
-                            ));
-                        } else {
-                            all_matched = false;
-                        }
-                    } else {
-                        all_matched = false;
-                    }
+            if let Some(pos) = (0..hdr_len).find(|&i| {
+                !st_ref.matched_headers_scratch[i] && st_ref.live_headers[i].2 == category
+            }) {
+                st_ref.matched_headers_scratch[pos] = true;
+                let hdr_node = st_ref.live_headers[pos].1;
+                if win.is_alive(hdr_node) {
+                    let local_y = y - st_ref.baked_scroll_y;
+                    st_ref.header_geom_scratch[pos] = (PAD_PX, local_y, inner_w);
+                    let _ =
+                        win.set_layout_style(hdr_node, cat_header_layout(PAD_PX, local_y, inner_w));
+                    win.set_a11y_hidden(hdr_node, false);
                 }
             }
         }
     }
+    for (idx, &matched) in st_ref.matched_headers_scratch.iter().enumerate() {
+        if !matched {
+            let hdr_node = st_ref.live_headers[idx].1;
+            if win.is_alive(hdr_node) {
+                let _ = win.set_layout_style(hdr_node, LayoutStyle::default().display_none());
+                win.set_a11y_hidden(hdr_node, true);
+            }
+        }
+    }
 
-    for (slot_idx, &matched) in st_ref.matched_headers_scratch.iter().enumerate() {
-        if !matched && st_ref.header_shown[slot_idx] {
-            let node = st_ref.header_nodes[slot_idx];
-            let _ = win.set_layout_style(node, LayoutStyle::default().display_none());
-            win.set_a11y_hidden(node, true);
-            st_ref.header_shown[slot_idx] = false;
-            st_ref.bound_header_cats[slot_idx] = None;
-            st_ref.header_geom[slot_idx] = (-1.0e9, -1.0e9, -1.0);
+    let chart_w = (new_card_w - 20.0).max(4.0);
+    let fallback_style = SparklineStyle::line(st_ref.palette.text_muted);
+    let mut card_hint = 0usize;
+    for entry in &st_ref.placements_scratch {
+        if entry.y + CARD_HEIGHT_PX < vis_top - (CARD_HEIGHT_PX + CARD_GAP_PX)
+            || entry.y > vis_bot + (CARD_HEIGHT_PX + CARD_GAP_PX)
+        {
+            continue;
+        }
+        let matched = if card_hint < card_len
+            && !st_ref.matched_cards_scratch[card_hint]
+            && st_ref.bound_card_topics[card_hint] == Some(entry.topic)
+        {
+            Some(card_hint)
+        } else {
+            (0..card_len).find(|&i| {
+                !st_ref.matched_cards_scratch[i] && st_ref.bound_card_topics[i] == Some(entry.topic)
+            })
+        };
+        card_hint = card_hint.saturating_add(1);
+        if let Some(slot_idx) = matched {
+            st_ref.matched_cards_scratch[slot_idx] = true;
+            let card_node = st_ref.card_nodes[slot_idx];
+            if win.is_alive(card_node) {
+                let local_y = entry.y - st_ref.baked_scroll_y;
+                st_ref.card_geom_scratch[slot_idx] = (entry.x, local_y, new_card_w);
+                let _ = win.set_layout_style(card_node, card_layout(entry.x, local_y, new_card_w));
+                win.set_a11y_hidden(card_node, false);
+                if let Some(snap) = st_ref.topic_sparks.get(&entry.topic) {
+                    let data = SparklineData::new(&snap.prices).reference(snap.reference);
+                    st_ref.card_sparklines[slot_idx].set_width_paint_only(
+                        win,
+                        px(chart_w),
+                        data,
+                        snap.style,
+                    );
+                } else {
+                    st_ref.card_sparklines[slot_idx].set_width_paint_only(
+                        win,
+                        px(chart_w),
+                        SparklineData::new(&[]),
+                        fallback_style,
+                    );
+                }
+            }
         }
     }
 
     for (slot_idx, &matched) in st_ref.matched_cards_scratch.iter().enumerate() {
-        if !matched && st_ref.card_shown[slot_idx] {
-            let node = st_ref.card_nodes[slot_idx];
-            let _ = win.set_layout_style(node, LayoutStyle::default().display_none());
-            win.set_a11y_hidden(node, true);
-            st_ref.card_shown[slot_idx] = false;
-            st_ref.bound_card_topics[slot_idx] = None;
-            st_ref.card_geom[slot_idx] = (-1.0e9, -1.0e9, -1.0);
-        }
-    }
-
-    let mut chart_sig = 0xcbf29ce484222325u64;
-    if st_ref.matched_sparks_scratch.is_empty() {
-        if st_ref.chart_has_content {
-            win.set_chart(st_ref.grid_chart_canvas, ChartContent::new());
-            st_ref.chart_has_content = false;
-            st_ref.chart_version = st_ref.chart_version.wrapping_add(1).max(1);
-        }
-        st_ref.chart_sig = 0;
-    } else {
-        let chart_w = (card_w - 20.0).max(4.0);
-        chart_sig = fnv_mix(chart_sig, st_ref.scheme_u8 as u64);
-        chart_sig = fnv_mix(chart_sig, color_key_u64(st_ref.palette.market_up));
-        chart_sig = fnv_mix(chart_sig, color_key_u64(st_ref.palette.market_down));
-        chart_sig = fnv_mix(chart_sig, color_key_u64(st_ref.palette.text_muted));
-        let mut snap_slots: Vec<(LogicalPoint, LogicalSize, &UnitSparkSnapshot)> =
-            Vec::with_capacity(st_ref.matched_sparks_scratch.len());
-        for &(topic, ox, oy) in &st_ref.matched_sparks_scratch {
-            if let Some(snap) = st_ref.unit_sparks.get(&topic) {
-                chart_sig = fnv_mix(chart_sig, topic.0 as u64);
-                chart_sig = fnv_mix(chart_sig, snap.quote_ver);
-                chart_sig = fnv_mix(chart_sig, snap.intraday_ver);
-                chart_sig = fnv_mix(chart_sig, ox.to_bits() as u64);
-                chart_sig = fnv_mix(chart_sig, oy.to_bits() as u64);
-                chart_sig = fnv_mix(chart_sig, chart_w.to_bits() as u64);
-                chart_sig = fnv_mix(chart_sig, CHART_REL_H.to_bits() as u64);
-                snap_slots.push((
-                    LogicalPoint::new(px(ox), px(oy)),
-                    LogicalSize::new(px(chart_w), px(CHART_REL_H)),
-                    snap,
-                ));
+        if !matched {
+            let card_node = st_ref.card_nodes[slot_idx];
+            if win.is_alive(card_node) {
+                let _ = win.set_layout_style(card_node, LayoutStyle::default().display_none());
+                win.set_a11y_hidden(card_node, true);
             }
         }
-        batch_from_unit_snapshots(
-            &snap_slots,
-            &st_ref.palette,
-            &mut st_ref.chart_content_scratch,
-        );
-        drop(snap_slots);
-        st_ref.chart_version = st_ref.chart_version.wrapping_add(1).max(1);
-        let mut content = std::mem::take(&mut st_ref.chart_content_scratch);
-        content.version = st_ref.chart_version;
-        win.set_chart(st_ref.grid_chart_canvas, content);
-        st_ref.chart_has_content = true;
-        st_ref.chart_sig = chart_sig;
     }
 
-    st_ref.matched_all_visible = all_matched;
     st_ref.last_layout_win_vp = win.viewport();
     st_ref.relayout_applied = true;
     push_action(
@@ -1657,26 +1495,29 @@ fn rebuild_grid_layout(
     visible_item_count: usize,
     cols: usize,
     card_w: f32,
-    rows_out: &mut Vec<GridLayoutRow>,
-    placements_out: &mut Vec<GridItemPlacement>,
-    item_rects_out: &mut Vec<LogicalRect>,
+    out: &mut GridLayoutOut<'_>,
 ) -> f32 {
-    rows_out.clear();
-    placements_out.clear();
-    item_rects_out.clear();
-    item_rects_out.resize(visible_item_count, LogicalRect::ZERO);
+    out.rows.clear();
+    out.keys.clear();
+    out.heights.clear();
+    out.placements.clear();
+    out.item_rects.clear();
+    out.item_rects.resize(visible_item_count, LogicalRect::ZERO);
 
     let cols = cols.max(1);
     let mut y = PAD_PX;
     let mut row_start = 0usize;
     let mut row_count = 0usize;
+    let mut card_row_seq = 0usize;
 
     let flush_cards = |rows: &mut Vec<GridLayoutRow>,
+                       keys: &mut Vec<GridBandKey>,
                        placements: &mut [GridItemPlacement],
                        item_rects: &mut [LogicalRect],
                        y: &mut f32,
                        row_start: &mut usize,
-                       row_count: &mut usize| {
+                       row_count: &mut usize,
+                       card_row_seq: &mut usize| {
         if *row_count == 0 {
             return;
         }
@@ -1689,10 +1530,11 @@ fn rebuild_grid_layout(
             }
         }
         rows.push(GridLayoutRow::CardRow {
-            y: row_y,
             start: *row_start,
             count: *row_count,
         });
+        keys.push(GridBandKey::CardRow(*card_row_seq));
+        *card_row_seq += 1;
         *row_start = end;
         *row_count = 0;
         *y += CARD_HEIGHT_PX + CARD_GAP_PX;
@@ -1706,19 +1548,22 @@ fn rebuild_grid_layout(
                 collapsed,
             } => {
                 flush_cards(
-                    rows_out,
-                    placements_out,
-                    item_rects_out,
+                    out.rows,
+                    out.keys,
+                    out.placements,
+                    out.item_rects,
                     &mut y,
                     &mut row_start,
                     &mut row_count,
+                    &mut card_row_seq,
                 );
-                rows_out.push(GridLayoutRow::CategoryHeader {
+                out.rows.push(GridLayoutRow::CategoryHeader {
                     category,
                     count,
                     collapsed,
                     y,
                 });
+                out.keys.push(GridBandKey::CategoryHeader(category));
                 y += CAT_HEADER_HEIGHT_PX + CAT_HEADER_GAP_PX;
             }
             ProjectedRow::Item {
@@ -1728,7 +1573,7 @@ fn rebuild_grid_layout(
             } => {
                 let col_idx = row_count;
                 let x = PAD_PX + col_idx as f32 * (card_w + CARD_GAP_PX);
-                placements_out.push(GridItemPlacement {
+                out.placements.push(GridItemPlacement {
                     topic,
                     band_idx,
                     visible_pos,
@@ -1738,52 +1583,53 @@ fn rebuild_grid_layout(
                 row_count += 1;
                 if row_count >= cols {
                     flush_cards(
-                        rows_out,
-                        placements_out,
-                        item_rects_out,
+                        out.rows,
+                        out.keys,
+                        out.placements,
+                        out.item_rects,
                         &mut y,
                         &mut row_start,
                         &mut row_count,
+                        &mut card_row_seq,
                     );
                 }
             }
         }
     }
     flush_cards(
-        rows_out,
-        placements_out,
-        item_rects_out,
+        out.rows,
+        out.keys,
+        out.placements,
+        out.item_rects,
         &mut y,
         &mut row_start,
         &mut row_count,
+        &mut card_row_seq,
     );
 
-    if rows_out.is_empty() {
-        0.0
-    } else {
-        (y - CARD_GAP_PX + PAD_PX).max(PAD_PX)
+    let total_rows = out.rows.len();
+    let mut total_h = 0.0_f32;
+    for (idx, row) in out.rows.iter().enumerate() {
+        let top_pad = if idx == 0 { PAD_PX } else { 0.0 };
+        let is_last = idx + 1 == total_rows;
+        let h = match row {
+            GridLayoutRow::CategoryHeader { .. } => {
+                top_pad + CAT_HEADER_HEIGHT_PX + if is_last { PAD_PX } else { CAT_HEADER_GAP_PX }
+            }
+            GridLayoutRow::CardRow { .. } => {
+                top_pad + CARD_HEIGHT_PX + if is_last { PAD_PX } else { CARD_GAP_PX }
+            }
+        };
+        out.heights.push(h);
+        total_h += h;
     }
+    total_h
 }
 
-fn row_top_y(row: &GridLayoutRow) -> f32 {
-    match row {
-        GridLayoutRow::CategoryHeader { y, .. } | GridLayoutRow::CardRow { y, .. } => *y,
-    }
-}
-
-fn row_bottom_y(row: &GridLayoutRow) -> f32 {
-    match row {
-        GridLayoutRow::CategoryHeader { y, .. } => *y + CAT_HEADER_HEIGHT_PX,
-        GridLayoutRow::CardRow { y, .. } => *y + CARD_HEIGHT_PX,
-    }
-}
-
-fn wire_viewport_events(
+fn wire_viewport_drag_events(
     ctx: &mut UiContext<'_>,
     viewport: NodeId,
     shared: Rc<RefCell<GridSharedInteraction>>,
-    scroll_px_cell: Rc<Cell<f32>>,
-    max_scroll_cell: Rc<Cell<f32>>,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) {
@@ -1829,14 +1675,10 @@ fn wire_viewport_events(
     let sh_up = Rc::clone(&shared);
     let a_up = Rc::clone(actions);
     let d_up = dispatcher.clone();
-    let sp_b = Rc::clone(&scroll_px_cell);
-    let ms_b = Rc::clone(&max_scroll_cell);
     for phase in [EventPhase::Capture, EventPhase::Target] {
         let sh = Rc::clone(&sh_up);
         let a = Rc::clone(&a_up);
         let d = d_up.clone();
-        let sp_p = Rc::clone(&sp_b);
-        let ms_p = Rc::clone(&ms_b);
         ctx.window
             .on_event(viewport, phase, move |ev, win| match ev.event {
                 RoutedEvent::PointerUp {
@@ -1884,54 +1726,26 @@ fn wire_viewport_events(
                     }
                     Propagation::Continue
                 }
-                RoutedEvent::Scroll { delta_y, .. } if phase == EventPhase::Target => {
-                    if delta_y.is_finite() && delta_y.abs() > 0.01 {
-                        let next = clamp_f32(sp_p.get() + delta_y, 0.0, ms_p.get());
-                        sp_p.set(next);
-                        push_action(&a, &d, ViewAction::ScrollGridPx(next));
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
-                }
                 _ => Propagation::Continue,
             });
     }
-
-    let a_wh = Rc::clone(actions);
-    let d_wh = dispatcher.clone();
-    let sp_t = Rc::clone(&scroll_px_cell);
-    let ms_t = Rc::clone(&max_scroll_cell);
-    ctx.window
-        .on_event(viewport, EventPhase::Bubble, move |ev, _| {
-            if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                && delta_y.is_finite()
-                && delta_y.abs() > 0.01
-            {
-                let next = clamp_f32(sp_t.get() + delta_y, 0.0, ms_t.get());
-                sp_t.set(next);
-                push_action(&a_wh, &d_wh, ViewAction::ScrollGridPx(next));
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        });
 }
 
 fn mount_category_header_slot(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
-    width_px: f32,
-    actions: &ActionSink,
-    dispatcher: &Dispatcher,
+    action_ctx: &Rc<RefCell<Option<GridActionCtx>>>,
 ) -> CategoryHeaderSlot {
     let p = ctx.theme.palette;
     let root = ctx.mount_box(
         parent,
-        cat_header_layout(0.0, 0.0, width_px),
+        LayoutStyle::default().display_none(),
         VisualStyle::default().with_radius(ctx.theme.radius.base),
     );
     ctx.set_cursor(root, Cursor::Pointer);
     ctx.set_focusable(root, FocusPolicy::TabStop);
     ctx.set_a11y(root, accesskit::Role::Button, "", None);
+    ctx.set_a11y_hidden(root, true);
     ctx.window
         .set_state_style(root, cat_header_state_style(&ctx.theme));
 
@@ -1959,8 +1773,7 @@ fn mount_category_header_slot(
 
     let bound_cat: Rc<Cell<Option<CategoryIdx>>> = Rc::new(Cell::new(None));
     let bc = Rc::clone(&bound_cat);
-    let a = Rc::clone(actions);
-    let d = dispatcher.clone();
+    let act = Rc::clone(action_ctx);
     ctx.window.on_event(root, EventPhase::Target, move |ev, _| {
         if matches!(
             ev.event,
@@ -1972,8 +1785,13 @@ fn mount_category_header_slot(
                 ..
             }
         ) && let Some(cat) = bc.get()
+            && let Some(g) = act.borrow().as_ref()
         {
-            push_action(&a, &d, ViewAction::ToggleCategoryCollapse(cat));
+            push_action(
+                &g.actions,
+                &g.dispatcher,
+                ViewAction::ToggleCategoryCollapse(cat),
+            );
             return Propagation::Stop;
         }
         Propagation::Continue
@@ -1985,10 +1803,10 @@ fn mount_category_header_slot(
         title_lbl,
         count_lbl,
         bound_cat,
-        hidden: false,
-        width_px,
-        last_x: 0.0,
-        last_y: 0.0,
+        hidden: true,
+        width_px: -1.0,
+        last_x: -1.0e9,
+        last_y: -1.0e9,
         last_collapsed: None,
         last_title: SmolStr::new_static(""),
         last_count: usize::MAX,
@@ -1998,35 +1816,32 @@ fn mount_category_header_slot(
 fn sync_header_slot(
     window: &mut Window,
     theme: &Theme,
-    lang: &LanguageState,
-    engine: &MarketIndicesEngine,
     slot: &mut CategoryHeaderSlot,
-    category: CategoryIdx,
-    count: usize,
-    collapsed: bool,
-    width_px: f32,
-    tx: f32,
-    ty: f32,
+    params: &HeaderSyncParams<'_>,
 ) {
     let p = theme.palette;
-    slot.bound_cat.set(Some(category));
+    slot.bound_cat.set(Some(params.category));
 
-    if slot.hidden
-        || (slot.width_px - width_px).abs() > 0.5
-        || (slot.last_x - tx).abs() > 0.25
-        || (slot.last_y - ty).abs() > 0.25
+    if params.force_layout
+        || slot.hidden
+        || (slot.width_px - params.width_px).abs() > 0.5
+        || (slot.last_x - params.tx).abs() > 0.25
+        || (slot.last_y - params.ty).abs() > 0.25
     {
         slot.hidden = false;
-        slot.width_px = width_px;
-        slot.last_x = tx;
-        slot.last_y = ty;
-        let _ = window.set_layout_style(slot.root, cat_header_layout(tx, ty, width_px));
+        slot.width_px = params.width_px;
+        slot.last_x = params.tx;
+        slot.last_y = params.ty;
+        let _ = window.set_layout_style(
+            slot.root,
+            cat_header_layout(params.tx, params.ty, params.width_px),
+        );
         window.set_a11y_hidden(slot.root, false);
     }
 
-    if slot.last_collapsed != Some(collapsed) {
-        slot.last_collapsed = Some(collapsed);
-        let icon = if collapsed {
+    if slot.last_collapsed != Some(params.collapsed) {
+        slot.last_collapsed = Some(params.collapsed);
+        let icon = if params.collapsed {
             IconName::ChevronRight
         } else {
             IconName::ChevronDown
@@ -2035,31 +1850,31 @@ fn sync_header_slot(
             .icon_size(IconSize::Xs)
             .color(p.text_muted)
             .update_node(window, slot.chevron_icon, p.text_muted);
-        window.set_a11y_expanded(slot.root, Some(!collapsed));
+        window.set_a11y_expanded(slot.root, Some(!params.collapsed));
     }
 
-    let title = engine.category(category).map_or("", |c| {
-        if lang.current() == Locale::ZhCn && !c.name.zh.is_empty() {
+    let title = params.engine.category(params.category).map_or("", |c| {
+        if params.lang.current() == Locale::ZhCn && !c.name.zh.is_empty() {
             c.name.zh.as_str()
         } else {
             c.name.en.as_str()
         }
     });
 
-    if slot.last_title.as_str() != title || slot.last_count != count {
+    if slot.last_title.as_str() != title || slot.last_count != params.count {
         let title_smol = SmolStr::new(title);
         slot.last_title = title_smol.clone();
-        slot.last_count = count;
+        slot.last_count = params.count;
         window.set_text_content(
             slot.title_lbl,
             TextContent::styled(title_smol, cat_title_style(theme, p.text_secondary)),
         );
-        let cnt_txt = format_smolstr!("({count})");
+        let cnt_txt = format_smolstr!("({})", params.count);
         window.set_text_content(
             slot.count_lbl,
             TextContent::styled(cnt_txt, cat_count_style(theme, p.text_muted)),
         );
-        window.set_a11y_label(slot.root, format_smolstr!("{title} ({count})"));
+        window.set_a11y_label(slot.root, format_smolstr!("{title} ({})", params.count));
     }
 }
 
@@ -2075,12 +1890,7 @@ fn hide_header_slot(window: &mut Window, slot: &mut CategoryHeaderSlot) {
 fn mount_card_slot(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
-    viewport: NodeId,
-    _slot_idx: usize,
-    card_w: f32,
-    shared: &Rc<RefCell<GridSharedInteraction>>,
-    actions: &ActionSink,
-    dispatcher: &Dispatcher,
+    action_ctx: &Rc<RefCell<Option<GridActionCtx>>>,
 ) -> GridCardSlot {
     let p = ctx.theme.palette;
     let sp = ctx.theme.spacing;
@@ -2088,11 +1898,12 @@ fn mount_card_slot(
     let root = ctx.mount_surface(
         parent,
         SurfaceRole::SectionCard,
-        card_layout(0.0, 0.0, card_w),
+        LayoutStyle::default().display_none(),
     );
     ctx.set_cursor(root, Cursor::Pointer);
     ctx.set_focusable(root, FocusPolicy::TabStop);
     ctx.set_a11y(root, accesskit::Role::Button, "", None);
+    ctx.set_a11y_hidden(root, true);
     ctx.window
         .set_state_style(root, card_state_style(&ctx.theme));
 
@@ -2149,13 +1960,18 @@ fn mount_card_slot(
         .mount(ctx, drag_handle);
     ctx.window.set_pointer_transparent(drag_icon, true);
 
-    let code_lbl = ctx.mount_text_styled(
-        top_left,
-        SmolStr::new_static(""),
-        card_code_style(&ctx.theme, p.text_primary),
-        LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)),
-    );
-    ctx.window.set_pointer_transparent(code_lbl, true);
+    let code_lbl = RetainedText::new(
+        RetainedTextMode::IntrinsicTabularSans,
+        TextRole::ControlLabel,
+        p.text_primary,
+    )
+    .tabular(false)
+    .wrap(TextWrap::NoWrap)
+    .overflow(TextOverflow::Ellipsis)
+    .max_lines(Some(1))
+    .pointer_transparent(true)
+    .layout(LayoutStyle::default().flex_shrink(1.0).min_width(px(0.0)))
+    .mount(ctx, top_left, "");
 
     let compare_dot = ctx.mount_box(
         top_left,
@@ -2189,16 +2005,17 @@ fn mount_card_slot(
     let can_drag_cell: Rc<Cell<bool>> = Rc::new(Cell::new(false));
 
     let bt_pin = Rc::clone(&bound_topic);
-    let a_pin = Rc::clone(actions);
-    let d_pin = dispatcher.clone();
+    let act_pin = Rc::clone(action_ctx);
     let pin_btn = Button::icon(IconName::Pin, "Pin")
         .style(ButtonStyle::TintOnly)
         .size(ControlSize::Xs)
         .icon_size(IconSize::Xs.px())
         .tint_colors(ButtonTintColors::muted(&ctx.theme))
         .mount_with(ctx, top_right, move || {
-            if let Some(topic) = bt_pin.get() {
-                push_action(&a_pin, &d_pin, ViewAction::TogglePin(topic));
+            if let Some(topic) = bt_pin.get()
+                && let Some(g) = act_pin.borrow().as_ref()
+            {
+                push_action(&g.actions, &g.dispatcher, ViewAction::TogglePin(topic));
             }
         });
     ctx.window
@@ -2285,38 +2102,42 @@ fn mount_card_slot(
     );
     ctx.window.set_pointer_transparent(change_col, true);
 
-    let pct_lbl = ctx.mount_text_styled(
-        change_col,
-        SmolStr::new_static("--"),
-        card_pct_style(&ctx.theme, p.text_muted),
-        LayoutStyle::default().flex_shrink(0.0),
-    );
-    ctx.window.set_pointer_transparent(pct_lbl, true);
+    let pct_lbl = RetainedText::new(
+        RetainedTextMode::IntrinsicTabularSans,
+        TextRole::NumericCompact,
+        p.text_muted,
+    )
+    .tabular(true)
+    .align(TextAlign::End)
+    .wrap(TextWrap::NoWrap)
+    .overflow(TextOverflow::Clip)
+    .max_lines(Some(1))
+    .pointer_transparent(true)
+    .layout(LayoutStyle::default().flex_shrink(0.0))
+    .mount(ctx, change_col, "--");
 
-    let delta_lbl = ctx.mount_text_styled(
-        change_col,
-        SmolStr::new_static("--"),
-        card_delta_style(&ctx.theme, p.text_muted),
-        LayoutStyle::default().flex_shrink(0.0),
-    );
-    ctx.window.set_pointer_transparent(delta_lbl, true);
+    let delta_lbl = RetainedText::new(
+        RetainedTextMode::IntrinsicTabularSans,
+        TextRole::Meta,
+        p.text_muted,
+    )
+    .tabular(true)
+    .align(TextAlign::End)
+    .wrap(TextWrap::NoWrap)
+    .overflow(TextOverflow::Clip)
+    .max_lines(Some(1))
+    .pointer_transparent(true)
+    .layout(LayoutStyle::default().flex_shrink(0.0))
+    .mount(ctx, change_col, "--");
 
-    let chart_box = ctx.mount_box(
-        root,
-        LayoutStyle::default()
-            .width_percent(1.0)
-            .height(px(CHART_REL_H))
-            .flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-    ctx.window.set_pointer_transparent(chart_box, true);
-    ctx.set_a11y_hidden(chart_box, true);
+    let init_spark_w = (IDEAL_CARD_WIDTH_PX - 20.0).max(4.0);
+    let sparkline = Sparkline::new(px(init_spark_w), px(CHART_REL_H), p.text_muted)
+        .fill_width(true)
+        .mount(ctx, root, SparklineData::new(&[]));
 
     let bt_dh = Rc::clone(&bound_topic);
     let cd_dh = Rc::clone(&can_drag_cell);
-    let sh_dh = Rc::clone(shared);
-    let a_dh = Rc::clone(actions);
-    let d_dh = dispatcher.clone();
+    let act_dh = Rc::clone(action_ctx);
     ctx.window
         .on_event(drag_handle, EventPhase::Target, move |ev, win| {
             if let RoutedEvent::PointerDown {
@@ -2326,17 +2147,18 @@ fn mount_card_slot(
             } = ev.event
                 && cd_dh.get()
                 && let Some(topic) = bt_dh.get()
+                && let Some(g) = act_dh.borrow().as_ref()
             {
                 {
-                    let mut st = sh_dh.borrow_mut();
+                    let mut st = g.shared.borrow_mut();
                     st.pending_press = None;
                     st.active_drag = true;
                     st.dragging_flag.set(true);
                 }
-                win.capture_pointer_with_cursor(viewport, Cursor::Grabbing);
+                win.capture_pointer_with_cursor(g.viewport, Cursor::Grabbing);
                 push_action(
-                    &a_dh,
-                    &d_dh,
+                    &g.actions,
+                    &g.dispatcher,
                     ViewAction::BeginDrag {
                         source: topic,
                         target_kind: DragSurfaceKind::Grid,
@@ -2350,22 +2172,24 @@ fn mount_card_slot(
 
     let bt_card = Rc::clone(&bound_topic);
     let cd_card = Rc::clone(&can_drag_cell);
-    let sh_card = Rc::clone(shared);
-    let a_card = Rc::clone(actions);
-    let d_card = dispatcher.clone();
+    let act_card = Rc::clone(action_ctx);
     ctx.window
         .on_event(root, EventPhase::Target, move |ev, _| match ev.event {
             RoutedEvent::PointerEnter { .. } => {
+                let borrow = act_card.borrow();
+                let Some(g) = borrow.as_ref() else {
+                    return Propagation::Continue;
+                };
                 {
-                    let st = sh_card.borrow();
+                    let st = g.shared.borrow();
                     if st.dragging_flag.get() || st.pending_press.is_some() {
                         return Propagation::Continue;
                     }
                 }
                 if let Some(topic) = bt_card.get() {
                     push_action(
-                        &a_card,
-                        &d_card,
+                        &g.actions,
+                        &g.dispatcher,
                         ViewAction::HoverTopic {
                             topic: Some(topic),
                             anchor: Some(root),
@@ -2377,10 +2201,12 @@ fn mount_card_slot(
                 Propagation::Continue
             }
             RoutedEvent::PointerLeave => {
-                if !sh_card.borrow().dragging_flag.get() {
+                if let Some(g) = act_card.borrow().as_ref()
+                    && !g.shared.borrow().dragging_flag.get()
+                {
                     push_action(
-                        &a_card,
-                        &d_card,
+                        &g.actions,
+                        &g.dispatcher,
                         ViewAction::HoverTopic {
                             topic: None,
                             anchor: None,
@@ -2396,8 +2222,10 @@ fn mount_card_slot(
                 position,
                 ..
             } => {
-                if let Some(topic) = bt_card.get() {
-                    sh_card.borrow_mut().pending_press = Some(PendingCardPress {
+                if let Some(topic) = bt_card.get()
+                    && let Some(g) = act_card.borrow().as_ref()
+                {
+                    g.shared.borrow_mut().pending_press = Some(PendingCardPress {
                         topic,
                         can_drag: cd_card.get(),
                         start_pos: position,
@@ -2410,10 +2238,12 @@ fn mount_card_slot(
                 position,
                 ..
             } => {
-                if let Some(topic) = bt_card.get() {
+                if let Some(topic) = bt_card.get()
+                    && let Some(g) = act_card.borrow().as_ref()
+                {
                     push_action(
-                        &a_card,
-                        &d_card,
+                        &g.actions,
+                        &g.dispatcher,
                         ViewAction::OpenContextMenu {
                             topic,
                             pos: position,
@@ -2427,8 +2257,10 @@ fn mount_card_slot(
                 key: KeyCode::Enter | KeyCode::Space,
                 ..
             } => {
-                if let Some(topic) = bt_card.get() {
-                    push_action(&a_card, &d_card, ViewAction::InspectTopic(topic));
+                if let Some(topic) = bt_card.get()
+                    && let Some(g) = act_card.borrow().as_ref()
+                {
+                    push_action(&g.actions, &g.dispatcher, ViewAction::InspectTopic(topic));
                     return Propagation::Stop;
                 }
                 Propagation::Continue
@@ -2451,18 +2283,16 @@ fn mount_card_slot(
         price_lbl,
         pct_lbl,
         delta_lbl,
+        sparkline,
         bound_topic,
         can_drag_cell,
-        hidden: false,
-        width_px: card_w,
-        last_x: 0.0,
-        last_y: 0.0,
+        hidden: true,
+        width_px: -1.0,
+        last_x: -1.0e9,
+        last_y: -1.0e9,
         drag_handle_visible: false,
         last_name: SmolStr::new_static(""),
-        last_code: SmolStr::new_static(""),
         last_price: SmolStr::new_static("--"),
-        last_pct: SmolStr::new_static("--"),
-        last_delta: SmolStr::new_static("--"),
         last_price_color: None,
         last_pct_color: None,
         last_delta_color: None,
@@ -2472,6 +2302,9 @@ fn mount_card_slot(
         last_overflow: None,
         last_quote_ver: u64::MAX,
         last_scheme: None,
+        last_spark_key: None,
+        last_spark_w: init_spark_w,
+        spark_has_content: false,
         last_is_zh: false,
         last_source_dimmed: false,
         flash_active: false,
@@ -2481,45 +2314,42 @@ fn mount_card_slot(
 fn sync_card_slot(
     window: &mut Window,
     theme: &Theme,
-    lang: &LanguageState,
-    is_zh: bool,
-    engine: &MarketIndicesEngine,
     slot: &mut GridCardSlot,
-    entry: GridItemPlacement,
-    card_w: f32,
-    local_y: f32,
-    can_drag: bool,
-    flash_action: SlotFlashAction,
-) {
-    let Some(rec) = engine.topic(entry.topic) else {
+    params: &CardSyncParams<'_>,
+) -> bool {
+    let Some(rec) = params.engine.topic(params.entry.topic) else {
         hide_card_slot(window, slot);
-        return;
+        return false;
     };
 
     let p = theme.palette;
-    let rebind = slot.hidden || slot.bound_topic.get() != Some(entry.topic);
-    slot.bound_topic.set(Some(entry.topic));
-    slot.can_drag_cell.set(can_drag);
+    let rebind = slot.hidden || slot.bound_topic.get() != Some(params.entry.topic);
+    slot.bound_topic.set(Some(params.entry.topic));
+    slot.can_drag_cell.set(params.can_drag);
 
-    if slot.hidden
-        || (slot.width_px - card_w).abs() > 0.5
-        || (slot.last_x - entry.x).abs() > 0.25
-        || (slot.last_y - local_y).abs() > 0.25
+    if params.force_layout
+        || slot.hidden
+        || (slot.width_px - params.card_w).abs() > 0.5
+        || (slot.last_x - params.entry.x).abs() > 0.25
+        || (slot.last_y - params.local_y).abs() > 0.25
     {
         slot.hidden = false;
-        slot.width_px = card_w;
-        slot.last_x = entry.x;
-        slot.last_y = local_y;
-        let _ = window.set_layout_style(slot.root, card_layout(entry.x, local_y, card_w));
+        slot.width_px = params.card_w;
+        slot.last_x = params.entry.x;
+        slot.last_y = params.local_y;
+        let _ = window.set_layout_style(
+            slot.root,
+            card_layout(params.entry.x, params.local_y, params.card_w),
+        );
         window.set_a11y_hidden(slot.root, false);
     }
 
-    if slot.drag_handle_visible != can_drag {
-        slot.drag_handle_visible = can_drag;
-        window.set_pointer_transparent(slot.drag_handle, !can_drag);
+    if slot.drag_handle_visible != params.can_drag {
+        slot.drag_handle_visible = params.can_drag;
+        window.set_pointer_transparent(slot.drag_handle, !params.can_drag);
         let _ = window.set_layout_style(
             slot.drag_handle,
-            if can_drag {
+            if params.can_drag {
                 drag_handle_layout()
             } else {
                 LayoutStyle::default().display_none()
@@ -2528,23 +2358,13 @@ fn sync_card_slot(
     }
 
     let mut a11y_needs_update = false;
-    let force_code_style = slot.last_code.is_empty();
-    if (force_code_style || slot.last_code != rec.code)
-        && set_text_content_shape_aware(
-            window,
-            slot.code_lbl,
-            &mut slot.last_code,
-            rec.code.clone(),
-            card_code_style(theme, p.text_primary),
-            force_code_style,
-        )
-    {
+    if slot.code_lbl.set_text(window, rec.code.as_str()) != RetainedTextUpdate::Unchanged {
         a11y_needs_update = true;
     }
 
-    if rebind || slot.last_is_zh != is_zh || slot.last_name.is_empty() {
-        slot.last_is_zh = is_zh;
-        let name = SmolStr::new(rec.localized_name(is_zh));
+    if rebind || slot.last_is_zh != params.is_zh || slot.last_name.is_empty() {
+        slot.last_is_zh = params.is_zh;
+        let name = SmolStr::new(rec.localized_name(params.is_zh));
         if slot.last_name != name {
             slot.last_name = name.clone();
             let _ = window.set_text_content_paint_only(
@@ -2558,7 +2378,7 @@ fn sync_card_slot(
     if a11y_needs_update {
         window.set_a11y_label(
             slot.root,
-            format_smolstr!("{} ({})", slot.last_name, slot.last_code),
+            format_smolstr!("{} ({})", slot.last_name, slot.code_lbl.last_text()),
         );
     }
 
@@ -2576,7 +2396,7 @@ fn sync_card_slot(
         );
     }
 
-    let locale = lang.current();
+    let locale = params.lang.current();
     let pin_key = (rec.pinned, locale);
     if slot.last_pinned != Some(pin_key) {
         slot.last_pinned = Some(pin_key);
@@ -2586,7 +2406,7 @@ fn sync_card_slot(
         } else {
             IconName::Pin
         };
-        let pin_tip = lang.text(if rec.pinned {
+        let pin_tip = params.lang.text(if rec.pinned {
             "widget.market_indices.context.unpin"
         } else {
             "widget.market_indices.context.pin"
@@ -2610,7 +2430,7 @@ fn sync_card_slot(
         slot.last_session = Some(session_key);
         slot.session_badge.set_content(
             window,
-            format_session_state(lang, rec.session.status),
+            format_session_state(params.lang, rec.session.status),
             session_badge_tone(rec.session.status),
             theme,
         );
@@ -2630,7 +2450,9 @@ fn sync_card_slot(
             }
             slot.overflow_badge.set_content(
                 window,
-                lang.text("widget.market_indices.quota_overflow_badge"),
+                params
+                    .lang
+                    .text("widget.market_indices.quota_overflow_badge"),
                 BadgeTone::Warning,
                 theme,
             );
@@ -2691,34 +2513,75 @@ fn sync_card_slot(
 
         if slot.last_pct_color != Some(delta_col) {
             slot.last_pct_color = Some(delta_col);
-            let _ = set_text_content_shape_aware(
-                window,
-                slot.pct_lbl,
-                &mut slot.last_pct,
-                pct_txt,
-                card_pct_style(theme, delta_col),
-                true,
-            );
+            let _ = slot
+                .pct_lbl
+                .set_text_and_color(window, pct_txt.as_str(), delta_col);
         } else {
-            let _ = set_text_shape_aware(window, slot.pct_lbl, &mut slot.last_pct, pct_txt);
+            let _ = slot.pct_lbl.set_text(window, pct_txt.as_str());
         }
 
         if slot.last_delta_color != Some(delta_col) {
             slot.last_delta_color = Some(delta_col);
-            let _ = set_text_content_shape_aware(
-                window,
-                slot.delta_lbl,
-                &mut slot.last_delta,
-                delta_txt,
-                card_delta_style(theme, delta_col),
-                true,
-            );
+            let _ = slot
+                .delta_lbl
+                .set_text_and_color(window, delta_txt.as_str(), delta_col);
         } else {
-            let _ = set_text_shape_aware(window, slot.delta_lbl, &mut slot.last_delta, delta_txt);
+            let _ = slot.delta_lbl.set_text(window, delta_txt.as_str());
         }
     }
 
-    apply_card_flash(window, theme, slot, flash_action);
+    let chart_w = (params.card_w - 20.0).max(4.0);
+    let spark_quote_sig = if rec.intraday.prices.len() >= 2 {
+        let pos_bit = u64::from(rec.quote.is_none_or(|q| q.change_pct >= 0.0));
+        let allow_non_pos =
+            rec.asset_class == kytrix_model::domains::MarketIndexAssetClass::BondYield;
+        let intra_ref_ok = rec.intraday.prev_close_price.is_finite()
+            && (allow_non_pos || rec.intraday.prev_close_price > 0.0);
+        let ref_bits = if intra_ref_ok {
+            0u64
+        } else {
+            rec.quote.map_or(0, |q| q.prev_close_price.to_bits())
+        };
+        (ref_bits & !1u64) | pos_bit
+    } else {
+        quote_ver
+    };
+    let spark_key = (
+        rec.intraday.version,
+        spark_quote_sig,
+        scheme,
+        params.palette_hash,
+    );
+    let width_changed = (slot.last_spark_w - chart_w).abs() > 0.1;
+    let data_changed = rebind || slot.last_spark_key != Some(spark_key);
+    if width_changed || data_changed {
+        let sp = resolve_topic_sparkline(rec, &p);
+        if sp.is_empty() {
+            if width_changed {
+                slot.sparkline.set_width_paint_only(
+                    window,
+                    px(chart_w),
+                    SparklineData::new(&[]),
+                    sp.style,
+                );
+            } else if slot.spark_has_content {
+                slot.sparkline.clear(window);
+            }
+            slot.spark_has_content = false;
+        } else {
+            if width_changed {
+                slot.sparkline
+                    .set_width_paint_only(window, px(chart_w), sp.data(), sp.style);
+            } else {
+                slot.sparkline.update(window, sp.data(), sp.style);
+            }
+            slot.spark_has_content = true;
+        }
+        slot.last_spark_w = chart_w;
+        slot.last_spark_key = Some(spark_key);
+        return true;
+    }
+    false
 }
 
 fn hide_card_slot(window: &mut Window, slot: &mut GridCardSlot) {
@@ -2889,14 +2752,6 @@ fn cat_count_style(theme: &Theme, color: Color) -> TextStyle {
     ts
 }
 
-fn card_code_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::ControlLabel, color);
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
 fn card_name_style(theme: &Theme, color: Color) -> TextStyle {
     let mut ts = theme.text_style(TextRole::Meta, color);
     ts.wrap = TextWrap::NoWrap;
@@ -2913,25 +2768,6 @@ fn card_price_style(theme: &Theme, color: Color) -> TextStyle {
     ts
 }
 
-fn card_pct_style(theme: &Theme, color: Color) -> TextStyle {
-    theme
-        .text_style(TextRole::NumericCompact, color)
-        .with_align(TextAlign::End)
-        .with_wrap(TextWrap::NoWrap)
-        .with_overflow(TextOverflow::Clip)
-        .with_max_lines(Some(1))
-}
-
-fn card_delta_style(theme: &Theme, color: Color) -> TextStyle {
-    theme
-        .text_style(TextRole::Meta, color)
-        .tabular()
-        .with_align(TextAlign::End)
-        .with_wrap(TextWrap::NoWrap)
-        .with_overflow(TextOverflow::Clip)
-        .with_max_lines(Some(1))
-}
-
 #[inline(always)]
 fn fnv_mix(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(0x100000001b3)
@@ -2940,4 +2776,18 @@ fn fnv_mix(hash: u64, value: u64) -> u64 {
 #[inline(always)]
 fn color_key_u64(color: Color) -> u64 {
     u32::from_le_bytes(color.to_srgb_u8()) as u64
+}
+
+#[inline(always)]
+fn palette_spark_hash(p: &TerminalPalette, scheme: MarketColorScheme) -> u64 {
+    let scheme_u8: u64 = match scheme {
+        MarketColorScheme::International => 0,
+        MarketColorScheme::Asia => 1,
+    };
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv_mix(h, scheme_u8);
+    h = fnv_mix(h, color_key_u64(p.market_up));
+    h = fnv_mix(h, color_key_u64(p.market_down));
+    h = fnv_mix(h, color_key_u64(p.text_muted));
+    fnv_mix(h, color_key_u64(p.divider))
 }

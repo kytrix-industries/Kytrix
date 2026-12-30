@@ -6,19 +6,12 @@ use ui::{
         PropertyKind, RepeatMode, SpringConfig, TransitionCurve, compose_with_parent,
     },
     app::{App, Window},
-    color::Color,
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         button::{Button, SegmentedControl, SegmentedOption},
         feedback::Spinner,
     },
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{
-        context::UiContext,
-        interactive::{
-            attach_button_motion, attach_input_motion, attach_row_motion, wire_click_handler,
-        },
-        surface::CanvasRoot,
-    },
     math::{Affine2D, LogicalSize, ScaleFactor, Vec2, px},
     reactive::ReactiveRuntime,
     style::{LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
@@ -112,7 +105,7 @@ fn spring_motion_table_slots_state_styles_and_hidden_spinner_idle() {
     let spinner_wrap = {
         let w = headless.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let btn = Button::new("Hover").mount(&mut ctx, root);
         let box_n = ctx.mount_box(
             root,
@@ -120,17 +113,6 @@ fn spring_motion_table_slots_state_styles_and_hidden_spinner_idle() {
             VisualStyle::default(),
         );
         ctx.window.set_focus_policy(box_n, FocusPolicy::TabStop);
-        attach_button_motion(&mut ctx, box_n, Color::TRANSPARENT, None, false);
-        attach_row_motion(&mut ctx, box_n, Color::TRANSPARENT, false);
-        attach_input_motion(
-            &mut ctx,
-            box_n,
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            false,
-            false,
-        );
-        wire_click_handler(&mut ctx, box_n, false, || {});
         let st = NodeStateStyle::default().with_hover(StateStyleTarget::default().with_scale(1.0));
         ctx.window.set_state_style(btn.root(), st);
 

@@ -44,11 +44,11 @@ use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
     color::Color,
-    event::{CanvasBackdropMode, InputKind, KeyCode, Modifiers},
-    kit::icon::IconName,
+    controls::icon::IconName,
+    event::{InputKind, KeyCode, Modifiers, WindowBackdropMode},
     math::{LogicalPoint, px},
     style::{Clip, FontFamilyRole},
-    theme::{CANVAS_RAW_BLUR_ALPHA, FLOATING_BACKDROP_BLUR_PX, MODAL_BACKDROP_BLUR_PX},
+    theme::{FLOATING_BACKDROP_BLUR_PX, MODAL_BACKDROP_BLUR_PX, WINDOW_BACKDROP_RAW_BLUR_ALPHA},
     tree::{FocusPolicy, NodeId},
 };
 use url::Url;
@@ -64,7 +64,7 @@ fn subtree_chart_count(win: &Window, root: NodeId) -> usize {
     let mut stack = vec![root];
     let mut count = 0usize;
     while let Some(node) = stack.pop() {
-        if win.chart_content(node).is_some() {
+        if win.canvas_content(node).is_some() {
             count += 1;
         }
         stack.extend(win.children(node));
@@ -937,7 +937,7 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             .expect("window");
         h.shell.host().current_theme(reactive)
     };
-    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.76);
+    assert_eq!(WINDOW_BACKDROP_RAW_BLUR_ALPHA, 0.76);
     assert_eq!(FLOATING_BACKDROP_BLUR_PX, 32.0);
     assert_eq!(MODAL_BACKDROP_BLUR_PX, 36.0);
     let tip_style = shell_theme.tooltip_style();
@@ -950,8 +950,8 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
     {
         let expected_shell_bar = ui::style::VisualStyle::default();
         let win = h.headless.window(h.win_id).expect("win");
-        assert_eq!(win.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
-        assert_eq!(win.clear_color(), shell_theme.palette.canvas);
+        assert_eq!(win.window_backdrop_mode(), WindowBackdropMode::Opaque);
+        assert_eq!(win.clear_color(), shell_theme.palette.window_backdrop);
 
         let tb_root = h.shell.titlebar().root_node();
         let sb_root = h.shell.statusbar().root_node();
@@ -1064,7 +1064,7 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
 
     {
         let win = h.headless.window_mut(h.win_id).expect("win");
-        win.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        win.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
         assert_eq!(win.clear_color(), Color::TRANSPARENT);
     }
     h.step_ms(16.0);
@@ -1089,12 +1089,15 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
 
     {
         let win = h.headless.window_mut(h.win_id).expect("win");
-        win.set_canvas_backdrop_mode(CanvasBackdropMode::RawBlur);
-        assert_eq!(win.clear_color(), shell_theme.palette.canvas_raw_blur);
+        win.set_window_backdrop_mode(WindowBackdropMode::RawBlur);
+        assert_eq!(
+            win.clear_color(),
+            shell_theme.palette.window_backdrop_raw_blur
+        );
     }
     h.step_ms(16.0);
     let img_raw_blur = h.headless.readback(h.win_id).expect("raw blur readback");
-    let expected_canvas_rgb = shell_theme.palette.canvas.to_srgb_u8();
+    let expected_canvas_rgb = shell_theme.palette.window_backdrop.to_srgb_u8();
     for (x, y) in [(512, 2), (512, 636)] {
         let px_rgba = img_raw_blur.pixel_at(x, y);
         assert!(
@@ -1111,39 +1114,42 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
             .headless
             .window_and_reactive_mut(h.win_id)
             .expect("window");
-        win.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        win.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
         let _ = h.shell.handle_input(
             win,
             reactive,
             &InputKind::WindowFocusChanged { focused: false },
         );
         assert_eq!(
-            win.canvas_backdrop_mode(),
-            CanvasBackdropMode::PreTintedMaterial
+            win.window_backdrop_mode(),
+            WindowBackdropMode::PreTintedMaterial
         );
         assert_eq!(win.clear_color(), Color::TRANSPARENT);
 
-        win.set_canvas_backdrop_mode(CanvasBackdropMode::Opaque);
+        win.set_window_backdrop_mode(WindowBackdropMode::Opaque);
         let _ = h.shell.handle_input(
             win,
             reactive,
-            &InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::Opaque),
+            &InputKind::WindowBackdropModeChanged(WindowBackdropMode::Opaque),
         );
-        assert_eq!(win.clear_color(), shell_theme.palette.canvas);
+        assert_eq!(win.clear_color(), shell_theme.palette.window_backdrop);
 
-        win.set_canvas_backdrop_mode(CanvasBackdropMode::RawBlur);
+        win.set_window_backdrop_mode(WindowBackdropMode::RawBlur);
         let _ = h.shell.handle_input(
             win,
             reactive,
-            &InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::RawBlur),
+            &InputKind::WindowBackdropModeChanged(WindowBackdropMode::RawBlur),
         );
-        assert_eq!(win.clear_color(), shell_theme.palette.canvas_raw_blur);
+        assert_eq!(
+            win.clear_color(),
+            shell_theme.palette.window_backdrop_raw_blur
+        );
 
-        win.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+        win.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
         let _ = h.shell.handle_input(
             win,
             reactive,
-            &InputKind::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial),
+            &InputKind::WindowBackdropModeChanged(WindowBackdropMode::PreTintedMaterial),
         );
         assert_eq!(win.clear_color(), Color::TRANSPARENT);
     }
@@ -1153,8 +1159,8 @@ fn frosted_backdrop_shell_and_zero_idle_wakeup_invariants() {
     {
         let win = h.headless.window(h.win_id).expect("win");
         assert_eq!(
-            win.canvas_backdrop_mode(),
-            CanvasBackdropMode::PreTintedMaterial
+            win.window_backdrop_mode(),
+            WindowBackdropMode::PreTintedMaterial
         );
         assert_eq!(win.clear_color(), Color::TRANSPARENT);
         let ws_slot_vis = win
@@ -1563,7 +1569,10 @@ fn macos_shell_renders_with_metal_backend_and_readback() {
     );
     let img = h.headless.readback(h.win_id).expect("shell readback");
     assert!(img.width > 0 && img.height > 0);
-    let bg = ui::theme::Theme::dark().palette.canvas.to_srgb_u8();
+    let bg = ui::theme::Theme::dark()
+        .palette
+        .window_backdrop
+        .to_srgb_u8();
     let stats = img.region_stats(0, 0, img.width, img.height, bg, 6);
     assert!(
         stats.non_bg_ratio() > 0.01,

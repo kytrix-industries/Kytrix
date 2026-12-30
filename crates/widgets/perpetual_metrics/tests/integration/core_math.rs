@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use time::UtcOffset;
 use ui::{
     color::Color,
-    finance::plot_frame::PlotRect,
+    controls::plot::scale::PlotRect,
     math::{LogicalPoint, px},
     reactive::ReactiveRuntime,
     theme::Theme,

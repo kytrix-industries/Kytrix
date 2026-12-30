@@ -53,9 +53,9 @@ use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
 use ui::{
     app::Window,
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{DomDumpNode, HeadlessBackend, dump_dom_nodes, node_text_style},
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, clamp_f32, px},
     style::Clip,
     text::shaper::{TextOverflow, TextShaper, TextWrap},
@@ -1796,28 +1796,31 @@ fn layer_partition(
 pub fn assert_no_feed_content_under_sticky_header(h: &WidgetHarness) {
     let window = h.window();
     let view = widget_ref(h).view().expect("view");
-    let clip_host = view.rows_clip_host();
-    let sparkline_canvas = view.sparkline_canvas();
+    let rows_viewport = view.rows_viewport();
     let rows_layer = view.rows_layer();
     let sticky_root = view.sticky_header_node();
 
     assert!(
-        is_descendant(window, sparkline_canvas, clip_host),
-        "sparkline_canvas must be inside rows_clip_host subtree"
-    );
-    assert!(
-        is_descendant(window, rows_layer, clip_host),
-        "rows_layer must be inside rows_clip_host subtree"
+        is_descendant(window, rows_layer, rows_viewport),
+        "rows_layer must be inside rows_viewport subtree"
     );
     assert!(
         matches!(
-            window.layout_style(clip_host).map(|ls| ls.clip),
+            window.layout_style(rows_layer).map(|ls| ls.clip),
             Some(Clip::Bounds)
         ),
-        "rows_clip_host must have Clip::Bounds"
+        "rows_layer must have Clip::Bounds"
     );
+    for idx in 0..view.row_slot_count() {
+        if let Some(canvas) = view.row_slot_sparkline_canvas(idx) {
+            assert!(
+                is_descendant(window, canvas, rows_layer),
+                "row sparkline canvas must be inside rows_layer subtree"
+            );
+        }
+    }
 
-    let vp_rect = painted_unclipped_rect(window, view.rows_viewport());
+    let vp_rect = painted_unclipped_rect(window, rows_viewport);
     let sticky_rect = painted_unclipped_rect(window, sticky_root);
     let sticky_screen_bottom = sticky_rect[3];
     let sticky_bottom = sticky_screen_bottom - vp_rect[1];
@@ -1825,15 +1828,28 @@ pub fn assert_no_feed_content_under_sticky_header(h: &WidgetHarness) {
         return;
     }
 
-    let clip_rect = painted_unclipped_rect(window, clip_host);
+    let all_nodes = dump_dom_nodes(window);
+    let sticky_z = all_nodes
+        .iter()
+        .find(|n| n.id == sticky_root)
+        .map_or(0, |n| n.z_index);
+    let rows_z = all_nodes
+        .iter()
+        .find(|n| n.id == rows_layer)
+        .map_or(0, |n| n.z_index);
     assert!(
-        clip_rect[1] >= sticky_screen_bottom - 0.5,
-        "rows_clip_host top {:.2} bleeds above sticky bottom {:.2}",
-        clip_rect[1],
-        sticky_screen_bottom
+        sticky_z > rows_z,
+        "sticky header z_index ({sticky_z}) must sit above rows_layer ({rows_z})"
+    );
+    assert!(
+        sticky_rect[1] <= vp_rect[1] + 0.5
+            && sticky_screen_bottom <= vp_rect[1] + widget_x_feed::text::DAY_HEADER_HEIGHT_PX + 0.5,
+        "sticky header bounds {:?} outside top of viewport {:?}",
+        sticky_rect,
+        vp_rect
     );
 
-    for dn in dump_dom_nodes(window) {
+    for dn in &all_nodes {
         if !dn.visible
             || !is_descendant(window, dn.id, rows_layer)
             || !is_motion_visible(window, dn.id)
@@ -1854,14 +1870,13 @@ pub fn assert_no_feed_content_under_sticky_header(h: &WidgetHarness) {
             continue;
         };
         assert!(
-            clipped[1] >= sticky_screen_bottom - 0.5,
-            "feed {} node {:?} ({:?}) bleeds under sticky header: clipped_top={:.2} < sticky_screen_bottom={:.2} (clipped={:?})",
+            clipped[1] >= vp_rect[1] - 0.5 && clipped[3] <= vp_rect[3] + 0.5,
+            "feed {} node {:?} ({:?}) escapes viewport bounds: clipped={:?} vp={:?}",
             dn.kind,
             dn.id,
             dn.text,
-            clipped[1],
-            sticky_screen_bottom,
-            clipped
+            clipped,
+            vp_rect
         );
     }
 }

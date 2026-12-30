@@ -37,8 +37,8 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::watch;
 use ui::{
+    controls::plot::scale::PlotRect,
     event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
-    finance::plot_frame::PlotRect,
     headless::{HeadlessBackend, node_effective_screen_rect},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,

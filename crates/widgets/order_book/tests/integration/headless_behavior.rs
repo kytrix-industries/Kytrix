@@ -38,7 +38,7 @@ use market_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::ChartLayer,
+    canvas::CanvasLayer,
     event::Modifiers,
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, ScaleFactor, px},
@@ -553,19 +553,24 @@ fn visible_listbox_option_labels(harness: &WidgetHarness) -> Vec<String> {
         .collect()
 }
 
-fn drag_ob_scrollbar(
-    harness: &mut WidgetHarness,
-    sb: &ui::controls::scrollbar::OverlayScrollbarHandle,
-    dy: f32,
-) {
-    let dpr = harness.window().scale().value().max(1.0);
+fn drag_ob_scrollbar(harness: &mut WidgetHarness, viewport_node: ui::tree::NodeId, dy: f32) {
     let hit_ov = harness
         .window()
-        .node_motion(sb.hit_target())
-        .rect_override()
+        .children(viewport_node)
+        .into_iter()
+        .find_map(|c| {
+            if harness.window().is_pointer_transparent(c) {
+                return None;
+            }
+            let r = harness.window().node_motion(c).rect_override()?;
+            ((r[2] - ui::controls::scroll_area::ScrollbarMetrics::HIT_TARGET_THICKNESS_PX).abs()
+                < 0.5
+                && r[3] > 1.0)
+                .then_some(r)
+        })
         .expect("hit target rect");
-    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
-    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+    let cx = hit_ov[0] + hit_ov[2] * 0.5;
+    let cy = hit_ov[1] + hit_ov[3] * 0.5;
     let start = ui::math::LogicalPoint::new(px(cx), px(cy));
     let end = ui::math::LogicalPoint::new(px(cx), px(cy + dy));
     harness.headless.inject_input(
@@ -1204,9 +1209,9 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
         harness.rect_of(both_glyph).size,
         LogicalSize::new(px(16.0), px(16.0))
     );
-    let ChartLayer::Bars(both_bars_init) = &harness
+    let CanvasLayer::Bars(both_bars_init) = &harness
         .window()
-        .chart_content(both_glyph)
+        .canvas_content(both_glyph)
         .expect("both glyph chart")
         .layers[0]
     else {
@@ -1240,9 +1245,9 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
             bids_r.size.height.0,
         ])
     );
-    let ChartLayer::Bars(bids_bars) = &harness
+    let CanvasLayer::Bars(bids_bars) = &harness
         .window()
-        .chart_content(bids_glyph)
+        .canvas_content(bids_glyph)
         .expect("bids glyph chart")
         .layers[0]
     else {
@@ -1252,9 +1257,9 @@ fn body_top_toolbar_per_tab_isolation_and_display_modes() {
         bids_bars[0].body_color,
         theme.market_color(true).with_opacity(1.0)
     );
-    let ChartLayer::Bars(both_bars_inactive) = &harness
+    let CanvasLayer::Bars(both_bars_inactive) = &harness
         .window()
-        .chart_content(both_glyph)
+        .canvas_content(both_glyph)
         .expect("both glyph chart")
         .layers[0]
     else {
@@ -2625,10 +2630,15 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
             if let (Some(row_node), Some(bar_node)) = (
                 order_book_view(&harness).side_row_node(BookSide::Ask, slot),
                 order_book_view(&harness).side_bar_node(BookSide::Ask, slot),
-            ) && harness.window().visual_style(row_node).unwrap().opacity > 0.5
+            ) && harness
+                .window()
+                .node_motion(row_node)
+                .opacity
+                .unwrap_or(1.0)
+                > 0.5
             {
                 ask_count = slot + 1;
-                let row_r = harness.window().node_screen_rect(row_node);
+                let row_r = harness.window().node_visual_rect(row_node);
                 let bar_r = harness
                     .window()
                     .node_motion(bar_node)
@@ -2650,10 +2660,15 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
             if let (Some(row_node), Some(bar_node)) = (
                 order_book_view(&harness).side_row_node(BookSide::Bid, slot),
                 order_book_view(&harness).side_bar_node(BookSide::Bid, slot),
-            ) && harness.window().visual_style(row_node).unwrap().opacity > 0.5
+            ) && harness
+                .window()
+                .node_motion(row_node)
+                .opacity
+                .unwrap_or(1.0)
+                > 0.5
             {
                 bid_count = slot + 1;
-                let row_r = harness.window().node_screen_rect(row_node);
+                let row_r = harness.window().node_visual_rect(row_node);
                 let bar_r = harness
                     .window()
                     .node_motion(bar_node)
@@ -2678,22 +2693,22 @@ fn fractional_dpi_depth_bars_and_hover_align_with_text_rows_across_all_ranks() {
         );
 
         let target_slot = ask_count.min(bid_count) - 1;
-        let bid_row_0 = harness.window().node_screen_rect(
+        let bid_row_0 = harness.window().node_visual_rect(
             order_book_view(&harness)
                 .side_row_node(BookSide::Bid, 0)
                 .unwrap(),
         );
-        let bid_row_last = harness.window().node_screen_rect(
+        let bid_row_last = harness.window().node_visual_rect(
             order_book_view(&harness)
                 .side_row_node(BookSide::Bid, target_slot)
                 .unwrap(),
         );
-        let ask_row_0 = harness.window().node_screen_rect(
+        let ask_row_0 = harness.window().node_visual_rect(
             order_book_view(&harness)
                 .side_row_node(BookSide::Ask, 0)
                 .unwrap(),
         );
-        let ask_row_last = harness.window().node_screen_rect(
+        let ask_row_last = harness.window().node_visual_rect(
             order_book_view(&harness)
                 .side_row_node(BookSide::Ask, target_slot)
                 .unwrap(),
@@ -2917,9 +2932,9 @@ fn pane_resize_maximize_and_mode_switches_keep_asks_bids_and_mid_bar_symmetric()
                 if let (Some(row_node), Some(bar_node)) = (
                     order_book_view(h).side_row_node(side, slot),
                     order_book_view(h).side_bar_node(side, slot),
-                ) && h.window().visual_style(row_node).unwrap().opacity > 0.5
+                ) && h.window().node_motion(row_node).opacity.unwrap_or(1.0) > 0.5
                 {
-                    let row_r = h.window().node_screen_rect(row_node);
+                    let row_r = h.window().node_visual_rect(row_node);
                     let bar_r = h
                         .window()
                         .node_motion(bar_node)
@@ -4255,21 +4270,21 @@ fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
     });
     harness.pump_until_idle(60);
 
-    let (asks_sb, bids_sb) = {
+    let (asks_vp, bids_vp) = {
         let w = harness
             .manager
             .stage()
             .pane_widget_ref::<OrderBookWidget>(&harness.primary_pane)
             .expect("ob");
+        assert!(w.is_side_scrollbar_visible(BookSide::Ask));
+        assert!(w.is_side_scrollbar_visible(BookSide::Bid));
         (
-            w.side_scrollbar(BookSide::Ask).clone(),
-            w.side_scrollbar(BookSide::Bid).clone(),
+            w.side_viewport_node(BookSide::Ask),
+            w.side_viewport_node(BookSide::Bid),
         )
     };
-    assert!(asks_sb.is_visible());
-    assert!(bids_sb.is_visible());
 
-    drag_ob_scrollbar(&mut harness, &asks_sb, -500.0);
+    drag_ob_scrollbar(&mut harness, asks_vp, -500.0);
     {
         let w = harness
             .manager
@@ -4280,7 +4295,7 @@ fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
     }
     assert_contains_text(harness.window(), "100.50");
 
-    drag_ob_scrollbar(&mut harness, &asks_sb, 500.0);
+    drag_ob_scrollbar(&mut harness, asks_vp, 500.0);
     {
         let w = harness
             .manager
@@ -4291,7 +4306,7 @@ fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
     }
     assert_contains_text(harness.window(), "100.01");
 
-    drag_ob_scrollbar(&mut harness, &bids_sb, 500.0);
+    drag_ob_scrollbar(&mut harness, bids_vp, 500.0);
     {
         let w = harness
             .manager
@@ -4302,7 +4317,7 @@ fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
     }
     assert_contains_text(harness.window(), "99.50");
 
-    drag_ob_scrollbar(&mut harness, &bids_sb, -500.0);
+    drag_ob_scrollbar(&mut harness, bids_vp, -500.0);
     {
         let w = harness
             .manager
@@ -4320,8 +4335,11 @@ fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
         .mode_button_node(OrderBookDisplayMode::AsksOnly);
     harness.click_node(asks_mode_btn);
     harness.pump_until_idle(60);
-    assert!(asks_sb.is_visible());
-    assert!(!bids_sb.is_visible());
+    {
+        let w = order_book_view(&harness);
+        assert!(w.is_side_scrollbar_visible(BookSide::Ask));
+        assert!(!w.is_side_scrollbar_visible(BookSide::Bid));
+    }
 
     let both_mode_btn = harness
         .manager
@@ -4331,8 +4349,11 @@ fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
         .mode_button_node(OrderBookDisplayMode::Both);
     harness.click_node(both_mode_btn);
     harness.pump_until_idle(60);
-    assert!(asks_sb.is_visible());
-    assert!(bids_sb.is_visible());
+    {
+        let w = order_book_view(&harness);
+        assert!(w.is_side_scrollbar_visible(BookSide::Ask));
+        assert!(w.is_side_scrollbar_visible(BookSide::Bid));
+    }
 
     let thin = make_linear_snapshot(btc_key.clone(), 2, 100.0, 0.01, 3, 2);
     let _ = producer_slot
@@ -4354,8 +4375,11 @@ fn floating_scrollbars_reversed_asks_drag_and_last_row_reachability() {
         !h.visible_texts().iter().any(|t| t.contains("100.10"))
     });
     harness.pump_until_idle(60);
-    assert!(!asks_sb.is_visible());
-    assert!(!bids_sb.is_visible());
+    {
+        let w = order_book_view(&harness);
+        assert!(!w.is_side_scrollbar_visible(BookSide::Ask));
+        assert!(!w.is_side_scrollbar_visible(BookSide::Bid));
+    }
 }
 
 #[test]

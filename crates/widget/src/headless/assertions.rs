@@ -471,9 +471,9 @@ fn region_mean_luma(img: &RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 
     if count == 0 { 0.0 } else { sum / count as f32 }
 }
 
-pub fn assert_no_zero_size_charts(window: &Window) {
+pub fn assert_no_zero_size_canvases(window: &Window) {
     for node in dump_dom_nodes(window) {
-        if !node.visible || node.kind != "Chart" {
+        if !node.visible || node.kind != "Canvas" {
             continue;
         }
         if effective_opacity(window, node.id) <= 0.001 {

@@ -1,13 +1,16 @@
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    chart::{BarInstance, ChartContent, ColoredMesh, DiscInstance, PolylineLayer},
-    finance::plot_frame::{PlotRect, compute_nice_scale, push_horizontal_grid},
+    canvas::{BarInstance, CanvasContent, ColoredMesh, DiscInstance, PolylineLayer},
+    controls::plot::{
+        scale::{AxisScale, PlotRect, compute_nice_scale},
+        series::push_horizontal_grid,
+    },
     math::{LogicalPoint, clamp_f32, px},
 };
 
 use super::common::{
-    BaseSceneInput, BuiltBaseScene, HoverEvalInput, HoverFrameData, HudSnapshot, HudToken,
-    MetricAux, SceneScratch, YAxisGeometry, compute_padded_scale, compute_x_ticks,
+    BaseSceneInput, BuiltBaseScene, HoverCursor, HoverEvalInput, HoverFrameData, HudSnapshot,
+    HudToken, MetricAux, SceneScratch, YAxisGeometry, compute_padded_scale, compute_x_ticks,
     push_horizontal_line, push_price_overlay_layer, scale_ticks, unit_text, value_to_y_band,
     y_to_value_band,
 };
@@ -19,6 +22,24 @@ use crate::{
     },
     viewport::{StatsXProjection, VisibleRange},
 };
+
+#[derive(Clone, Copy, Debug)]
+pub struct OpenInterestHoverCtx {
+    pub unit: OpenInterestUnit,
+    pub delta_max_abs: f64,
+    pub range_change_pct: Option<f64>,
+}
+
+struct OpenInterestHudCtx<'a> {
+    unit: OpenInterestUnit,
+    idx: usize,
+    range_change_pct: Option<f64>,
+    effective_show_price: bool,
+    prices: Option<&'a crate::model::AlignedPriceSeries>,
+    meta: Option<&'a crate::model::ListingMeta>,
+    time_zone: time::UtcOffset,
+    has_time: bool,
+}
 
 pub const fn effective_unit(requested: OpenInterestUnit, has_notional: bool) -> OpenInterestUnit {
     if has_notional {
@@ -87,7 +108,7 @@ pub fn build_scene(
     let right_scale = if valid_count > 0 {
         compute_padded_scale(min_oi, max_oi, true, 5)
     } else {
-        compute_nice_scale(0.0, 1.0, 5)
+        compute_nice_scale(0.0, 1.0, 5, AxisScale::Linear)
     };
     let delta_max_abs = if raw_max_abs > 0.0 && raw_max_abs.is_finite() {
         raw_max_abs.max(1e-6)
@@ -102,7 +123,7 @@ pub fn build_scene(
     let theme = input.theme;
     let col_oi = theme.palette.chart_series[0];
     let glow = theme.palette.glow;
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
 
     for &tick_val in &right_scale.ticks {
         scratch.grid_ys.push(value_to_y_band(
@@ -115,6 +136,7 @@ pub fn build_scene(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         theme.palette.grid_line,
@@ -165,6 +187,7 @@ pub fn build_scene(
     let zero_y = (delta_top + delta_bottom) * 0.5;
     push_horizontal_line(
         &mut content,
+        &mut scratch.layer_pool,
         plot.x,
         plot.x + plot.width,
         zero_y,
@@ -172,7 +195,7 @@ pub fn build_scene(
         None,
     );
 
-    let bar_w = (proj.step_px as f32 * 0.62).clamp(1.0, 18.0);
+    let bar_w = clamp_f32(proj.step_px as f32 * 0.62, 1.0, 18.0);
     for (offset, &d) in delta_vals[start..end].iter().enumerate() {
         let i = start + offset;
         if d.is_finite() {
@@ -228,14 +251,16 @@ pub fn build_scene(
     let rest_idx = end.saturating_sub(1);
     let rest_hud = build_hud(
         oi,
-        unit,
-        rest_idx,
-        range_change_pct,
-        effective_show_price,
-        input.prices,
-        input.meta,
-        input.time_zone,
-        false,
+        OpenInterestHudCtx {
+            unit,
+            idx: rest_idx,
+            range_change_pct,
+            effective_show_price,
+            prices: input.prices,
+            meta: input.meta,
+            time_zone: input.time_zone,
+            has_time: false,
+        },
         theme,
         input.lang,
     );
@@ -262,7 +287,7 @@ pub fn build_scene(
 }
 
 fn flush_oi_segment(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     pts: &mut Vec<LogicalPoint>,
     base_y: f32,
     color: ui::color::Color,
@@ -285,17 +310,22 @@ fn flush_oi_segment(
     pts.clear();
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_hover(
     oi: &OpenInterestStore,
-    unit: OpenInterestUnit,
-    delta_max_abs: f64,
-    range_change_pct: Option<f64>,
-    hovered_index: usize,
-    snapped_x: f32,
-    crosshair_y: f32,
+    ctx: OpenInterestHoverCtx,
+    cursor: HoverCursor,
     input: &HoverEvalInput<'_>,
 ) -> HoverFrameData {
+    let OpenInterestHoverCtx {
+        unit,
+        delta_max_abs,
+        range_change_pct,
+    } = ctx;
+    let HoverCursor {
+        hovered_index,
+        snapped_x,
+        crosshair_y,
+    } = cursor;
     let base = input.base;
     let theme = input.theme;
     let glow = theme.palette.glow;
@@ -307,7 +337,7 @@ pub fn evaluate_hover(
         OpenInterestUnit::Usd => &oi.notional_f64,
     };
 
-    let mut hover_content = ChartContent::new();
+    let mut hover_content = CanvasContent::new();
     let mut beacons = Vec::with_capacity(2);
     if let Some(&val) = main_vals.get(hovered_index)
         && val.is_finite()
@@ -392,14 +422,16 @@ pub fn evaluate_hover(
     );
     let hud = build_hud(
         oi,
-        unit,
-        hovered_index,
-        range_change_pct,
-        base.effective_show_price,
-        input.prices,
-        input.meta,
-        input.time_zone,
-        true,
+        OpenInterestHudCtx {
+            unit,
+            idx: hovered_index,
+            range_change_pct,
+            effective_show_price: base.effective_show_price,
+            prices: input.prices,
+            meta: input.meta,
+            time_zone: input.time_zone,
+            has_time: true,
+        },
         theme,
         input.lang,
     );
@@ -416,20 +448,22 @@ pub fn evaluate_hover(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_hud(
     oi: &OpenInterestStore,
-    unit: OpenInterestUnit,
-    idx: usize,
-    range_change_pct: Option<f64>,
-    effective_show_price: bool,
-    prices: Option<&crate::model::AlignedPriceSeries>,
-    meta: Option<&crate::model::ListingMeta>,
-    time_zone: time::UtcOffset,
-    has_time: bool,
+    ctx: OpenInterestHudCtx<'_>,
     theme: &ui::theme::Theme,
     lang: &widget::services::LanguageState,
 ) -> HudSnapshot {
+    let OpenInterestHudCtx {
+        unit,
+        idx,
+        range_change_pct,
+        effective_show_price,
+        prices,
+        meta,
+        time_zone,
+        has_time,
+    } = ctx;
     let mut hud = HudSnapshot {
         has_time,
         time_label: if has_time {

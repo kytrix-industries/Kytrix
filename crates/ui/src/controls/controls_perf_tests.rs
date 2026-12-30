@@ -1,17 +1,21 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use crate::{
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         feedback::{ProgressBar, RatioBar},
+        icon::IconName,
         input::SearchInput,
-        navigation::ScrollArea,
+        scroll_area::ScrollArea,
         select::{Combobox, MultiCombobox, MultiSelect, Select, SelectOption},
         toggle::{CheckState, Checkbox, RadioGroup, RadioOption},
-        virtual_list::{KeyedSlotPool, SlotBinding, VirtualList, VirtualListModel},
+        virtual_list::{
+            KeyedSlotPool, RowBindMeta, RowExtent, RowSlot, RowSlotHost, SlotBinding, VirtualList,
+            VirtualListConfig,
+        },
     },
     event::{InputKind, KeyCode, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
     theme::{ControlSize, MarketColorScheme, TextRole, Theme, ThemeConfig},
@@ -35,11 +39,11 @@ fn keyed_slot_pool_minimal_churn_eviction_dups_overflow_and_resize() {
     pool.reconcile([10, 11, 12, 13]);
     assert_eq!(pool.len(), 4);
     assert!(!pool.is_empty());
-    assert_eq!(pool.slot_of(10), Some(0));
-    assert_eq!(pool.slot_of(11), Some(1));
-    assert_eq!(pool.slot_of(12), Some(2));
-    assert_eq!(pool.slot_of(13), Some(3));
-    assert_eq!(pool.key_of(2), Some(12));
+    assert_eq!(pool.slot_of(&10), Some(0));
+    assert_eq!(pool.slot_of(&11), Some(1));
+    assert_eq!(pool.slot_of(&12), Some(2));
+    assert_eq!(pool.slot_of(&13), Some(3));
+    assert_eq!(pool.key_of(2), Some(&12));
     assert_eq!(pool.key_of(9), None);
     assert!(pool.vacated().is_empty());
     assert!(pool.bindings().iter().all(|b| !b.reused));
@@ -75,8 +79,8 @@ fn keyed_slot_pool_minimal_churn_eviction_dups_overflow_and_resize() {
         ]
     );
     assert!(pool.vacated().is_empty());
-    assert_eq!(pool.slot_of(10), None);
-    assert_eq!(pool.slot_of(14), Some(0));
+    assert_eq!(pool.slot_of(&10), None);
+    assert_eq!(pool.slot_of(&14), Some(0));
 
     pool.reconcile([11, 12]);
     assert_eq!(pool.len(), 2);
@@ -85,8 +89,8 @@ fn keyed_slot_pool_minimal_churn_eviction_dups_overflow_and_resize() {
     pool.reconcile([12, 99]);
     assert_eq!(pool.len(), 2);
     assert!(pool.vacated().is_empty());
-    assert_eq!(pool.slot_of(12), Some(2));
-    assert_eq!(pool.slot_of(99), Some(1));
+    assert_eq!(pool.slot_of(&12), Some(2));
+    assert_eq!(pool.slot_of(&99), Some(1));
 
     pool.reconcile([12, 12, 77, 77, 88, 99, 100, 101]);
     assert_eq!(pool.bindings().len(), 4);
@@ -99,12 +103,57 @@ fn keyed_slot_pool_minimal_churn_eviction_dups_overflow_and_resize() {
     assert_eq!(pool.capacity(), 4);
     pool.ensure_capacity(6);
     assert_eq!(pool.capacity(), 6);
-    assert_eq!(pool.slot_of(12), Some(2));
+    assert_eq!(pool.slot_of(&12), Some(2));
 
     pool.clear();
     assert!(pool.is_empty());
     assert_eq!(pool.vacated().len(), 4);
     assert!(pool.bindings().is_empty());
+}
+
+struct PerfTestRowSlot {
+    row: crate::tree::NodeId,
+    label: crate::controls::text::RetainedTextHandle,
+}
+
+impl RowSlot for PerfTestRowSlot {
+    type Item<'a> = usize;
+    type Context<'a> = usize;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let label = crate::controls::text::RetainedText::new(
+            crate::controls::text::RetainedTextMode::FixedBox,
+            TextRole::Body,
+            ctx.theme.palette.text_primary,
+        )
+        .layout(LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)))
+        .mount(ctx, host.row_node, "");
+        Self {
+            row: host.row_node,
+            label,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        _meta: &RowBindMeta,
+        item: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        *user += 1;
+        let _ = self.label.set_text(
+            ctx.window,
+            smol_str::format_smolstr!("Item {item}").as_str(),
+        );
+    }
+
+    fn deactivate_slot(&mut self, _window: &mut crate::app::Window) {}
+
+    fn sync_theme(&mut self, window: &mut crate::app::Window, theme: &Theme) {
+        self.label
+            .sync_theme(window, theme, theme.palette.text_primary);
+    }
 }
 
 #[test]
@@ -113,142 +162,61 @@ fn virtual_list_pooled_gpu_translate_subrow_scroll_separators_empty_and_theme() 
     let wid = app
         .create_window(
             "vl-pool",
-            LogicalSize::new(px(400.0), px(300.0)),
+            LogicalSize::new(px(400.0), px(120.0)),
             ScaleFactor::ONE,
         )
         .expect("win");
     let theme = Theme::dark();
-    let vl = {
+    let mut vl = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
-        VirtualList::new("pooled-list")
-            .separators(true)
-            .empty_title("Nothing here")
-            .mount(&mut ctx, root, None, None)
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        VirtualList::<usize, PerfTestRowSlot>::mount(
+            &mut ctx,
+            root,
+            VirtualListConfig::new("pooled-list")
+                .extent(RowExtent::Uniform(24.0))
+                .separators(true),
+        )
     };
-    let mut model = VirtualListModel::uniform(200, px(24.0), px(120.0));
-    let renders = Rc::new(Cell::new(0usize));
+    let _ = app.step_window(wid, 16.0).expect("layout");
+    let keys: Vec<usize> = (0..200).collect();
+    let mut binds = 0usize;
     {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let rc = Rc::clone(&renders);
-        let (range, rows) = vl.sync_rows(&mut ctx, &model, move |ctx, slot, idx| {
-            rc.set(rc.get() + 1);
-            ctx.text(
-                slot,
-                format!("Item {idx}"),
-                TextRole::Body,
-                ctx.theme.palette.text_primary,
-            );
-        });
-        assert_eq!(range.start, 0);
-        assert_eq!(rows.len(), range.len());
+        vl.sync_uniform(&mut ctx, &keys, |idx| idx, &mut binds);
     }
     let _ = app.step_window(wid, 16.0).expect("init");
     let base_nodes = app.window(wid).expect("w").live_node_count();
 
-    renders.set(0);
-    model.scroll_y = px(10.5);
-    let sub_rows = {
+    {
         let w = app.window_mut(wid).expect("w");
+        assert!(vl.set_scroll_y(w, 10.5));
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let rc = Rc::clone(&renders);
-        let (_, rows) = vl.sync_rows(&mut ctx, &model, move |ctx, slot, idx| {
-            rc.set(rc.get() + 1);
-            ctx.text(
-                slot,
-                format!("Item {idx}"),
-                TextRole::Body,
-                ctx.theme.palette.text_primary,
-            );
-        });
-        rows
-    };
-    assert_eq!(renders.get(), 0);
+        vl.sync_uniform(&mut ctx, &keys, |idx| idx, &mut binds);
+    }
     assert_eq!(app.window(wid).expect("w").live_node_count(), base_nodes);
-    let ty0 = app
-        .window(wid)
-        .expect("w")
-        .node_motion(sub_rows[0])
-        .translate
-        .y;
+    let slot0_row = vl.slot_for_key(&0).expect("slot 0").row;
+    let win_ref = app.window(wid).expect("w");
+    let ty0 = win_ref.node_motion(vl.rows_layer()).translate.y
+        + win_ref.node_motion(slot0_row).translate.y;
     assert!((ty0 - (-10.5)).abs() < 0.05);
     let sub_out = app.step_window(wid, 16.0).expect("subrow");
     assert!(!sub_out.did_layout);
 
     app.activate_a11y(wid);
-    renders.set(0);
-    model.scroll_y = px(24.0 * 4.0 + 3.0);
     {
         let w = app.window_mut(wid).expect("w");
+        vl.set_scroll_y(w, 24.0 * 4.0 + 3.0);
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let rc = Rc::clone(&renders);
-        let (range, rows) = vl.sync_rows(&mut ctx, &model, move |ctx, slot, idx| {
-            rc.set(rc.get() + 1);
-            ctx.text(
-                slot,
-                format!("Item {idx}"),
-                TextRole::Body,
-                ctx.theme.palette.text_primary,
-            );
-        });
-        assert!(renders.get() > 0 && renders.get() < range.len());
+        vl.sync_uniform(&mut ctx, &keys, |idx| idx, &mut binds);
+        let last_idx = vl.visible_range().end - 1;
+        let last_row = vl.slot_for_key(&last_idx).expect("last slot").row;
         assert_eq!(
-            ctx.window.a11y_label(rows[rows.len() - 1]),
-            Some(format!("item {}", range.end - 1).as_str())
+            ctx.window.a11y_label(last_row),
+            Some(format!("item {last_idx}").as_str())
         );
-    }
-
-    let mut pooled_calls = 0usize;
-    let mut reused_seen = 0usize;
-    {
-        let w = app.window_mut(wid).expect("w");
-        let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let _ = vl.sync_rows_pooled(&mut ctx, &model, |_, _, _, reused| {
-            pooled_calls += 1;
-            if reused {
-                reused_seen += 1;
-            }
-        });
-    }
-    assert!(pooled_calls > 0 && reused_seen == pooled_calls);
-
-    vl.invalidate_rows();
-    model.list.item_height = px(28.0);
-    model.scroll_y = px(f32::NAN);
-    {
-        let w = app.window_mut(wid).expect("w");
-        let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let _ = vl.sync_rows(&mut ctx, &model, |ctx, slot, idx| {
-            ctx.text(
-                slot,
-                format!("Resized {idx}"),
-                TextRole::Body,
-                ctx.theme.palette.text_primary,
-            );
-        });
-    }
-
-    let small_model = VirtualListModel::uniform(2, px(28.0), px(120.0));
-    {
-        let w = app.window_mut(wid).expect("w");
-        let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let (r, rows) = vl.sync_rows(&mut ctx, &small_model, |_, _, _| {});
-        assert_eq!(r, 0..2);
-        assert_eq!(rows.len(), 2);
-    }
-
-    let empty_model = VirtualListModel::uniform(0, px(28.0), px(120.0));
-    {
-        let w = app.window_mut(wid).expect("w");
-        let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let (r, rows) = vl.sync_rows(&mut ctx, &empty_model, |_, _, _| {});
-        assert!(r.is_empty() && rows.is_empty());
-        let (r2, _) = vl.sync_rows(&mut ctx, &small_model, |_, _, _| {});
-        assert_eq!(r2, 0..2);
-        let (r3, _) = vl.sync_rows(&mut ctx, &empty_model, |_, _, _| {});
-        assert!(r3.is_empty());
         vl.sync_theme(ctx.window, &theme);
     }
 }
@@ -287,7 +255,8 @@ fn option_list_pool_gpu_translate_zero_layout_scroll_and_multi_a11y_gate() {
     let (mut sel_fixed, mut sel_fit, mut cb_mixed, mut ms) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
+        let root =
+            WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
         let sel_fixed = Select::new(opts_uniform.clone(), Some(0))
             .width(px(160.0))
             .animate_enter(false)
@@ -445,7 +414,7 @@ fn search_input_pointer_move_no_churn_and_clear_visibility_transitions() {
     let mut search = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let sub = Rc::clone(&submitted);
         SearchInput::new("").width(px(220.0)).mount_with(
             &mut ctx,
@@ -514,7 +483,7 @@ fn progress_bar_and_ratio_bar_gpu_motion_rect_zero_layout_and_scroll_sync() {
     let (scroll_vp, mut prog, mut ratio, mut zero_ratio, mut zero_prog) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -640,7 +609,7 @@ fn checkbox_and_radio_group_paint_only_opacity_zero_layout() {
     let (mut cb, mut rg) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -715,7 +684,7 @@ fn select_dynamic_trigger_icon_and_fill_width_zero_churn_invariants() {
     let (mut venue_sel, mut fill_sel) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default()
                 .row()

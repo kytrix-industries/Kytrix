@@ -8,7 +8,7 @@ use ui::{
 };
 use widget::headless::assertions::{
     ColAlign, assert_column_headers_aligned, assert_column_right_ink_aligned, assert_contains_text,
-    assert_no_zero_size_charts, assert_not_blank, assert_not_contains_text,
+    assert_no_zero_size_canvases, assert_not_blank, assert_not_contains_text,
     assert_region_non_uniform,
 };
 use widget_hyperliquid_wallet::{
@@ -658,7 +658,7 @@ fn lock_d6_analytics_4_real_axis_charts_drawdown_market_down_cursor_hover_and_co
         );
     }
 
-    assert_no_zero_size_charts(env.harness.window());
+    assert_no_zero_size_canvases(env.harness.window());
     let img = env.harness.readback();
     assert_not_blank(&img);
     let eq_rect = node_effective_screen_rect(env.harness.window(), eq_host).expect("eq rect");
@@ -668,7 +668,7 @@ fn lock_d6_analytics_4_real_axis_charts_drawdown_market_down_cursor_hover_and_co
 
     let dd_chart_node = descendants_of(env.harness.window(), dd_host)
         .into_iter()
-        .find(|n| n.visible && n.kind == "Chart")
+        .find(|n| n.visible && n.kind == "Canvas")
         .map(|n| n.id)
         .expect("drawdown chart node");
     let intl_down = env
@@ -680,10 +680,10 @@ fn lock_d6_analytics_4_real_axis_charts_drawdown_market_down_cursor_hover_and_co
     let intl_stroke = env
         .harness
         .window()
-        .chart_content(dd_chart_node)
+        .canvas_content(dd_chart_node)
         .and_then(|c| {
             c.layers.iter().find_map(|layer| match layer {
-                ui::chart::ChartLayer::Polyline(pl) => Some(pl.color),
+                ui::canvas::CanvasLayer::Polyline(pl) => Some(pl.color),
                 _ => None,
             })
         })
@@ -705,10 +705,10 @@ fn lock_d6_analytics_4_real_axis_charts_drawdown_market_down_cursor_hover_and_co
     let asia_stroke = env
         .harness
         .window()
-        .chart_content(dd_chart_node)
+        .canvas_content(dd_chart_node)
         .and_then(|c| {
             c.layers.iter().find_map(|layer| match layer {
-                ui::chart::ChartLayer::Polyline(pl) => Some(pl.color),
+                ui::canvas::CanvasLayer::Polyline(pl) => Some(pl.color),
                 _ => None,
             })
         })
@@ -881,7 +881,7 @@ fn lock_d9_three_tier_responsive_table_alignment_and_standard_ui_gates() {
         WidthTier::Medium
     );
     env.harness.assert_rendered_text_integrity();
-    assert_no_zero_size_charts(env.harness.window());
+    assert_no_zero_size_canvases(env.harness.window());
 
     env.harness.resize(420.0, 340.0);
     env.harness.pump_until_idle(30);
@@ -918,7 +918,7 @@ fn lock_d9_three_tier_responsive_table_alignment_and_standard_ui_gates() {
         );
     }
     env.harness.assert_rendered_text_integrity();
-    assert_no_zero_size_charts(env.harness.window());
+    assert_no_zero_size_canvases(env.harness.window());
 
     env.harness.resize(1280.0, 800.0);
     env.harness.pump_until_idle(30);

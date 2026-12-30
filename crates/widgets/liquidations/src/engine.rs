@@ -9,7 +9,7 @@ use market_model::{
 };
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
-use ui::kit::icon::IconName;
+use ui::controls::icon::IconName;
 
 use crate::{
     config::{LiquidationsConfig, MinNotionalFilter, StatsTimeWindow},

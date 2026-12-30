@@ -3,40 +3,51 @@ use std::{cell::RefCell, env, path::PathBuf, rc::Rc, sync::Arc};
 use smol_str::format_smolstr;
 use ui::{
     app::Window,
-    chart::{BarInstance, ChartContent, PolylineLayer},
+    canvas::{BarInstance, CanvasContent, PolylineLayer},
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         button::{Button, ButtonStyle, ButtonTone, SegmentedControl, SegmentedOption},
+        card::{ActionCard, SectionCard, StatCard},
+        chip::Chip,
+        color_swatch::{ColorSwatch, ColorSwatchShape},
         feedback::{
             AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, ProgressBar, RatioBar, Spinner,
             ToastHost, ToastItem, ToastTone,
         },
-        forms::{FormField, Kbd, SectionCard, SettingRow},
+        floating_notice::{FloatingNotice, FloatingNoticeAnchor},
+        forms::{FormField, Kbd, SettingRow},
+        gauge::ArcGauge,
+        icon::{Icon, IconName},
         input::{NumberInput, SearchInput, SecretInput, TextInput},
+        key_value::{KeyValueList, KeyValueRow},
+        list_item::ListItem,
         menu::{DropdownMenu, MenuEntry, MenuItem},
-        navigation::ScrollArea,
         overlay::{ConfirmDialog, HoverCard, ModalPreset, ModalShell, Popover},
         pane::{FloatingCanvasToolbar, PaneFooter, PaneHeader, PaneToolbar},
+        plot::frame::{PlotFrame, PlotFrameConfig},
+        range_bar::RangeBar,
+        scroll_area::ScrollArea,
         select::{Combobox, MultiCombobox, MultiSelect, Select, SelectOption},
         slider::Slider,
+        sparkline::{Sparkline, SparklineData, SparklineStyle},
+        stacked_bar_glyph::{StackedBarGlyph, StackedBarRow, StackedBarSplit},
+        surface::GlassPanel,
+        table::{
+            grid::TableConfig,
+            simple::{SimpleCell, SimpleTable},
+            spec::{ColumnAlign, ColumnSpec},
+        },
         tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, RadioCard, RadioGroup, RadioOption, Switch},
         tooltip::Tooltip,
-        virtual_list::{VirtualList, VirtualListModel},
+        treemap::{TreemapColorValue, TreemapItem, TreemapView},
+        virtual_list::{
+            RowBindMeta, RowExtent, RowSlot, RowSlotHost, VirtualList, VirtualListConfig,
+        },
     },
     event::InputKind,
-    finance::{
-        depth_bar::{DepthRow, DepthSide},
-        metric::{FeedStatus, FeedStatusPill},
-        mode_glyph::{MarketModeGlyph, MarketModeGlyphKind},
-        numeric::NumericText,
-    },
     headless::{HeadlessApp, HeadlessBackend},
     interaction::PopupSide,
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{CanvasRoot, GlassPanel},
-    },
     math::{LogicalEdges, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     runtime::{
@@ -44,11 +55,11 @@ use ui::{
         types::{ChromeRegions, HostCommand, RuntimeContext, WindowConfig, WindowDelegate},
     },
     style::{Cursor, LayoutStyle, VisualStyle},
-    theme::{ControlSize, IconSize, MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig},
+    theme::{ControlSize, IconSize, MarketColorScheme, TextRole, Theme, ThemeConfig},
     tree::NodeId,
 };
 
-const ATLAS_WIDTH: f32 = 1880.0;
+const ATLAS_WIDTH: f32 = 2320.0;
 const ATLAS_HEIGHT: f32 = 1040.0;
 const ATLAS_SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -232,7 +243,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let (p, sp, ch) = (ctx.theme.palette, ctx.theme.spacing, ctx.theme.chrome);
 
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
 
         let titlebar = plain(
             &mut ctx,
@@ -503,23 +514,19 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             &mut ctx,
             btn_r4,
             &[
-                (
-                    "book_both",
-                    "Order Book",
-                    MarketModeGlyphKind::OrderBookBoth,
-                ),
-                ("book_bids", "Bids Only", MarketModeGlyphKind::UpOnly),
-                ("book_asks", "Asks Only", MarketModeGlyphKind::DownOnly),
+                ("book_both", "Order Book", 0u8),
+                ("book_bids", "Bids Only", 3u8),
+                ("book_asks", "Asks Only", 4u8),
             ],
         );
         mount_showroom_mode_seg(
             &mut ctx,
             btn_r4,
             &[
-                ("stream_uni", "Unified", MarketModeGlyphKind::StreamUnified),
-                ("stream_split", "Split", MarketModeGlyphKind::StreamSplit),
-                ("stream_up", "Buys Only", MarketModeGlyphKind::UpOnly),
-                ("stream_down", "Sells Only", MarketModeGlyphKind::DownOnly),
+                ("stream_uni", "Unified", 1u8),
+                ("stream_split", "Split", 2u8),
+                ("stream_up", "Buys Only", 3u8),
+                ("stream_down", "Sells Only", 4u8),
             ],
         );
 
@@ -775,11 +782,10 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             .title("Typography, Feedback & Overlay Scrollbars")
             .icon(IconName::Activity)
             .mount(&mut ctx, col2);
-        FeedStatusPill::new(FeedStatus::Connected {
-            latency_ms: 6,
-            hz: 144,
-        })
-        .mount(&mut ctx, c2_hdr_r);
+        Badge::new("WS 6ms · 144Hz")
+            .tone(BadgeTone::Success)
+            .live_dot(true)
+            .mount(&mut ctx, c2_hdr_r);
 
         let c2_body = plain(
             &mut ctx,
@@ -853,19 +859,31 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .width(px(176.0))
                 .gap(px(0.0), sp.xxs),
         );
-        NumericText::raw("94,284.50")
-            .role(TextRole::DisplayKpi)
-            .unit("USDT")
-            .mount(&mut ctx, type_r, LayoutStyle::default().width_percent(1.0));
+        let ts_kpi = ctx
+            .theme
+            .text_style(TextRole::DisplayKpi, p.text_primary)
+            .with_align(ui::text::shaper::TextAlign::End);
+        ctx.mount_text_styled(
+            type_r,
+            "94,284.50 USDT",
+            ts_kpi,
+            LayoutStyle::default().width_percent(1.0),
+        );
         for (val, col) in [
             ("64,102.05", p.market_up),
             ("03,891.12", p.market_down),
             ("00,412.80", p.text_primary),
         ] {
-            NumericText::raw(val)
-                .role(TextRole::Numeric)
-                .color(col)
-                .mount(&mut ctx, type_r, LayoutStyle::default().width_percent(1.0));
+            let ts_num = ctx
+                .theme
+                .text_style(TextRole::Numeric, col)
+                .with_align(ui::text::shaper::TextAlign::End);
+            ctx.mount_text_styled(
+                type_r,
+                val,
+                ts_num,
+                LayoutStyle::default().width_percent(1.0),
+            );
         }
         let ts_nc = ctx
             .theme
@@ -985,9 +1003,8 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         );
         let sa_vp = ScrollArea::new().mount(&mut ctx, sa_box).viewport();
         for i in 1..=8 {
-            let row = ctx.mount_surface(
+            let row = ctx.mount_box(
                 sa_vp,
-                SurfaceRole::FlatRow,
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
@@ -996,6 +1013,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                     .align_center()
                     .justify_between()
                     .flex_shrink(0.0),
+                VisualStyle::default().with_radius(ctx.theme.radius.base),
             );
             ctx.mount_text(
                 row,
@@ -1013,6 +1031,92 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             );
         }
 
+        struct ShowroomDepthSlot {
+            price: ui::controls::text::RetainedTextHandle,
+            size: ui::controls::text::RetainedTextHandle,
+            total: ui::controls::text::RetainedTextHandle,
+            fill: ui::controls::row_fill::RowFillHandle,
+        }
+        impl RowSlot for ShowroomDepthSlot {
+            type Item<'a> = usize;
+            type Context<'a> = ();
+
+            fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+                let p = ctx.theme.palette;
+                let fill = ui::controls::row_fill::RowFill::new(p.market_up_soft)
+                    .anchor(ui::controls::row_fill::RowFillAnchor::Trailing)
+                    .mount(ctx, host.backdrop_slot.fill_host);
+                let price = ui::controls::text::RetainedText::new(
+                    ui::controls::text::RetainedTextMode::FixedBox,
+                    TextRole::NumericCompact,
+                    p.market_up,
+                )
+                .layout(LayoutStyle::default().flex_grow(1.0))
+                .mount(ctx, host.row_node, "");
+                let size = ui::controls::text::RetainedText::new(
+                    ui::controls::text::RetainedTextMode::FixedBox,
+                    TextRole::NumericCompact,
+                    p.text_primary,
+                )
+                .layout(LayoutStyle::default().flex_grow(1.0))
+                .mount(ctx, host.row_node, "");
+                let total = ui::controls::text::RetainedText::new(
+                    ui::controls::text::RetainedTextMode::FixedBox,
+                    TextRole::NumericCompact,
+                    p.text_secondary,
+                )
+                .layout(LayoutStyle::default().flex_grow(1.0))
+                .mount(ctx, host.row_node, "");
+                Self {
+                    price,
+                    size,
+                    total,
+                    fill,
+                }
+            }
+
+            fn bind_slot(
+                &mut self,
+                ctx: &mut UiContext<'_>,
+                _meta: &RowBindMeta,
+                idx: Self::Item<'_>,
+                _user: &mut Self::Context<'_>,
+            ) {
+                let p = ctx.theme.palette;
+                let is_bid = idx % 2 == 0;
+                let col = if is_bid { p.market_up } else { p.market_down };
+                let soft = if is_bid {
+                    p.market_up_soft
+                } else {
+                    p.market_down_soft
+                };
+                self.fill.set_color(ctx.window, soft);
+                let _ = self.price.set_color(ctx.window, col);
+                let _ = self.price.set_text(
+                    ctx.window,
+                    format_smolstr!("{:.1}", 94280.0 - idx as f64 * 0.5).as_str(),
+                );
+                let _ = self.size.set_text(
+                    ctx.window,
+                    format_smolstr!("{:.2}", 1.2 + (idx % 7) as f64 * 0.4).as_str(),
+                );
+                let _ = self.total.set_text(
+                    ctx.window,
+                    format_smolstr!("{:.2}", 10.0 + idx as f64 * 1.1).as_str(),
+                );
+            }
+
+            fn deactivate_slot(&mut self, window: &mut ui::app::Window) {
+                self.fill.hide(window);
+            }
+
+            fn sync_theme(&mut self, window: &mut ui::app::Window, theme: &Theme) {
+                self.size
+                    .sync_theme(window, theme, theme.palette.text_primary);
+                self.total
+                    .sync_theme(window, theme, theme.palette.text_secondary);
+            }
+        }
         let vl_box = plain(
             &mut ctx,
             sc_cols,
@@ -1021,24 +1125,14 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .flex_grow(1.0)
                 .height(px(120.0)),
         );
-        let mut vl_model = VirtualListModel::uniform(200, ch.compact_row_height, px(120.0));
-        vl_model.scroll_by(120.0);
-        let vl = VirtualList::new("depth list").mount(&mut ctx, vl_box, None, None);
-        vl.sync_rows(&mut ctx, &vl_model, |c, slot, idx| {
-            let is_bid = idx % 2 == 0;
-            DepthRow::new(
-                format_smolstr!("{:.1}", 94280.0 - idx as f64 * 0.5),
-                format_smolstr!("{:.2}", 1.2 + (idx % 7) as f64 * 0.4),
-                format_smolstr!("{:.2}", 10.0 + idx as f64 * 1.1),
-                ((idx % 9) as f32 + 1.0) / 10.0,
-                if is_bid {
-                    DepthSide::Bid
-                } else {
-                    DepthSide::Ask
-                },
-            )
-            .mount(c, slot);
-        });
+        let mut vl = VirtualList::<usize, ShowroomDepthSlot>::mount(
+            &mut ctx,
+            vl_box,
+            VirtualListConfig::new("depth list")
+                .extent(RowExtent::Uniform(ch.compact_row_height.0)),
+        );
+        let vl_keys: Vec<usize> = (0..200).collect();
+        vl.sync_uniform(&mut ctx, &vl_keys, |i| i, &mut ());
 
         let (_, c2_ft_l, c2_ft_r) = PaneFooter::new().mount(&mut ctx, col2);
         ctx.mount_text(
@@ -1141,7 +1235,7 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .with_radius(ctx.theme.radius.base)
                 .with_border(px(1.0), p.divider),
         );
-        let mut chart = ChartContent::new();
+        let mut chart = CanvasContent::new();
         let mut candles = Vec::with_capacity(28);
         let mut pts = Vec::with_capacity(28);
         let mut price = 92.0f32;
@@ -1166,7 +1260,17 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
         }
         chart.push_bars(candles);
         chart.push_polyline(PolylineLayer::new(pts, px(1.5), p.chart_series[0]));
-        ctx.mount_chart(chart_box, chart, LayoutStyle::default().fill());
+        let mut chart_frame = PlotFrame::mount(
+            &mut ctx,
+            chart_box,
+            PlotFrameConfig::new("Demo Candlestick")
+                .left_axis_width(None)
+                .right_axis_width(None)
+                .x_axis_height(0.0)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false),
+        );
+        chart_frame.set_base_canvas(ctx.window, chart);
 
         let hud_bar = FloatingCanvasToolbar::new()
             .inset_x(sp.sm)
@@ -1540,6 +1644,261 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
             tip_anchor: c4_tip_btn.root(),
         };
 
+        let col5 = GlassPanel::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .width(px(440.0))
+                    .height_percent(1.0)
+                    .min_height(px(0.0)),
+            )
+            .mount(&mut ctx, workspace);
+        let (_, _, c5_hdr_r) = PaneHeader::new()
+            .title("Standard Controls & Viz Library")
+            .icon(IconName::Sliders)
+            .mount(&mut ctx, col5);
+        Badge::new("ui::controls")
+            .tone(BadgeTone::Accent)
+            .mount(&mut ctx, c5_hdr_r);
+
+        let c5_body = plain(
+            &mut ctx,
+            col5,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0)
+                .min_height(px(0.0))
+                .padding(LogicalEdges::all(sp.md))
+                .gap(px(0.0), sp.sm),
+        );
+
+        let sec_c5_atoms = SectionCard::new()
+            .title("Chip, ColorSwatch, StatCard, ActionCard & ListItem")
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xs)
+            .mount(&mut ctx, c5_body);
+        let chip_row = row_wrap(&mut ctx, sec_c5_atoms, sp.xs.0, sp.xs.0);
+        Chip::new("BTC-PERP").active(true).mount(&mut ctx, chip_row);
+        Chip::new("Funding +0.01%")
+            .tone(BadgeTone::Up)
+            .mount(&mut ctx, chip_row);
+        Chip::new("Whale")
+            .tone(BadgeTone::Warning)
+            .removable(true)
+            .mount_removable(&mut ctx, chip_row, None, || {});
+        for (i, &col) in p.chart_series.iter().take(5).enumerate() {
+            ColorSwatch::new(col)
+                .shape(if i % 2 == 0 {
+                    ColorSwatchShape::Square
+                } else {
+                    ColorSwatchShape::Dot
+                })
+                .selected(i == 0)
+                .mount(&mut ctx, chip_row);
+        }
+        let cards_row = plain(
+            &mut ctx,
+            sec_c5_atoms,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .gap(sp.xs, px(0.0)),
+        );
+        StatCard::new("24h Volume", "$4.82B")
+            .subtitle("+12.4% vs 7d")
+            .value_color(p.market_up)
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .padding(LogicalEdges::all(sp.sm))
+                    .gap(px(0.0), sp.xxs),
+            )
+            .mount(&mut ctx, cards_row);
+        let ac = ActionCard::new("Switch Route")
+            .selected(true)
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .padding(LogicalEdges::all(sp.sm))
+                    .gap(px(0.0), sp.xxs),
+            )
+            .mount_with(&mut ctx, cards_row, || {});
+        ctx.mount_text(
+            ac.root(),
+            "ActionCard (Selected)",
+            TextRole::ControlLabel,
+            p.accent,
+            LayoutStyle::default(),
+        );
+        ctx.mount_text(
+            ac.root(),
+            "Primary execution desk",
+            TextRole::Meta,
+            p.text_muted,
+            LayoutStyle::default(),
+        );
+        ListItem::new("Binance Spot & Futures")
+            .leading_icon(IconName::Globe)
+            .meta("12ms")
+            .selected(true)
+            .mount_with(&mut ctx, sec_c5_atoms, || {});
+        ListItem::new("Hyperliquid Perp DEX")
+            .leading_icon(IconName::Activity)
+            .meta("28ms")
+            .mount_with(&mut ctx, sec_c5_atoms, || {});
+
+        let sec_c5_tbl = SectionCard::new()
+            .title("SimpleTable, Sparkline, RangeBar & KeyValueList")
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xs)
+            .mount(&mut ctx, c5_body);
+        let tbl_host = plain(
+            &mut ctx,
+            sec_c5_tbl,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .height(px(124.0)),
+        );
+        let tbl_cols = vec![
+            ColumnSpec::flex("sym", "Asset", 1.1),
+            ColumnSpec::flex("px", "Price", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("st", "State", 0.9).align(ColumnAlign::End),
+        ];
+        let tbl_keys = [0usize, 1, 2];
+        let tbl_rows = [
+            vec![
+                SimpleCell::text("BTC/USDT"),
+                SimpleCell::numeric_colored("94,284.50", p.market_up, true),
+                SimpleCell::badge("LIVE", BadgeTone::Success),
+            ],
+            vec![
+                SimpleCell::text("ETH/USDT"),
+                SimpleCell::numeric_colored("3,412.80", p.market_up, true),
+                SimpleCell::badge("LIVE", BadgeTone::Success),
+            ],
+            vec![
+                SimpleCell::text("SOL/USDT"),
+                SimpleCell::numeric_colored("184.25", p.market_down, true),
+                SimpleCell::badge("WARN", BadgeTone::Warning),
+            ],
+        ];
+        let mut stbl = SimpleTable::<usize>::mount(
+            &mut ctx,
+            tbl_host,
+            TableConfig::new("showroom-simple-table", tbl_cols)
+                .row_height(24.0)
+                .header_height(24.0),
+        );
+        stbl.sync_rows(&mut ctx, &tbl_keys, |i| tbl_rows[i].as_slice());
+
+        let micro_row = plain(
+            &mut ctx,
+            sec_c5_tbl,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between()
+                .gap(sp.sm, px(0.0)),
+        );
+        let spark_pts = [92.0, 93.4, 92.8, 94.1, 95.6, 94.9, 96.2, 97.5, 96.8, 98.4];
+        Sparkline::new(px(128.0), px(24.0), p.market_up)
+            .style(SparklineStyle::line(p.market_up))
+            .mount(&mut ctx, micro_row, SparklineData::new(&spark_pts));
+        RangeBar::new(0.72)
+            .width(px(112.0))
+            .height(px(8.0))
+            .fill_color(p.accent)
+            .mount(&mut ctx, micro_row);
+        let mut kv = KeyValueList::new()
+            .initial_capacity(2)
+            .mount(&mut ctx, sec_c5_tbl);
+        kv.sync(
+            ctx.window,
+            &ctx.theme,
+            &[
+                KeyValueRow::new("Open Interest", "$18.42B").value_color(p.text_primary),
+                KeyValueRow::new("24h Net Flow", "+$461.2M")
+                    .value_color(p.market_up)
+                    .divider_before(true),
+            ],
+            Some("Updated 14:22 UTC"),
+        );
+
+        let sec_c5_viz = SectionCard::new()
+            .title("ArcGauge, Treemap & FloatingNotice")
+            .padding(LogicalEdges::all(sp.sm))
+            .gap(sp.xs)
+            .mount(&mut ctx, c5_body);
+        let viz_box = plain(
+            &mut ctx,
+            sec_c5_viz,
+            LayoutStyle::default()
+                .row()
+                .relative()
+                .width_percent(1.0)
+                .height(px(148.0))
+                .align_center()
+                .gap(sp.sm, px(0.0)),
+        );
+        ArcGauge::new(72.0, "Greed")
+            .size(px(172.0), px(136.0))
+            .reference_value(Some(64.0))
+            .mount(&mut ctx, viz_box);
+        let tm_items = [
+            TreemapItem {
+                id: "btc".into(),
+                title: "BTC".into(),
+                subtitle: "+3.2%".into(),
+                detail: "".into(),
+                weight: 48.0,
+                color: TreemapColorValue::positive(0.85),
+                highlighted: false,
+                dimmed: false,
+            },
+            TreemapItem {
+                id: "eth".into(),
+                title: "ETH".into(),
+                subtitle: "+1.8%".into(),
+                detail: "".into(),
+                weight: 26.0,
+                color: TreemapColorValue::positive(0.5),
+                highlighted: false,
+                dimmed: false,
+            },
+            TreemapItem {
+                id: "sol".into(),
+                title: "SOL".into(),
+                subtitle: "-1.1%".into(),
+                detail: "".into(),
+                weight: 16.0,
+                color: TreemapColorValue::negative(0.55),
+                highlighted: false,
+                dimmed: false,
+            },
+            TreemapItem {
+                id: "hype".into(),
+                title: "HYPE".into(),
+                subtitle: "+5.4%".into(),
+                detail: "".into(),
+                weight: 10.0,
+                color: TreemapColorValue::positive(1.0),
+                highlighted: false,
+                dimmed: false,
+            },
+        ];
+        TreemapView::new(&tm_items, LogicalSize::new(px(214.0), px(136.0)))
+            .mount(&mut ctx, viz_box, None);
+        FloatingNotice::new("3 new updates")
+            .anchor(FloatingNoticeAnchor::BottomRight)
+            .leading_icon(IconName::ArrowUp)
+            .visible(true)
+            .mount_with(&mut ctx, viz_box, || {});
+
         let statusbar = plain(
             &mut ctx,
             root,
@@ -1560,11 +1919,10 @@ fn mount_showroom(window: &mut Window, theme: &Arc<Theme>, _export_mode: bool) -
                 .align_center()
                 .gap(sp.sm, px(0.0)),
         );
-        FeedStatusPill::new(FeedStatus::Connected {
-            latency_ms: 4,
-            hz: 240,
-        })
-        .mount(&mut ctx, sb_l);
+        Badge::new("WS 4ms · 240Hz")
+            .tone(BadgeTone::Success)
+            .live_dot(true)
+            .mount(&mut ctx, sb_l);
         ctx.mount_text(
             sb_l,
             "StatusBar 24px · Transparent · Dark-Only Constitution",
@@ -1734,11 +2092,7 @@ fn open_export_overlays(window: &mut Window, theme: &Arc<Theme>, state: &mut Sho
     }
 }
 
-fn mount_showroom_mode_seg(
-    ctx: &mut UiContext<'_>,
-    parent: NodeId,
-    items: &[(&str, &str, MarketModeGlyphKind)],
-) {
+fn mount_showroom_mode_seg(ctx: &mut UiContext<'_>, parent: NodeId, items: &[(&str, &str, u8)]) {
     let options: Vec<SegmentedOption> = items
         .iter()
         .map(|&(id, lbl, _)| SegmentedOption::new(id, lbl).tooltip(lbl))
@@ -1746,9 +2100,44 @@ fn mount_showroom_mode_seg(
     let _ = SegmentedControl::new(options, 0)
         .size(ControlSize::Xs)
         .mount_custom(ctx, parent, |c, btn, idx, active| {
-            MarketModeGlyph::new(items[idx].2)
-                .active(active)
-                .mount(c, btn)
+            let alpha = if active { 1.0 } else { 0.65 };
+            let up = c.theme.market_color(true).with_opacity(alpha);
+            let down = c.theme.market_color(false).with_opacity(alpha);
+            let neu = if active {
+                c.theme.palette.text_secondary
+            } else {
+                c.theme.palette.text_dim
+            };
+            let (rows, split) = match items[idx].2 {
+                0 => (
+                    [
+                        StackedBarRow::new(down, neu),
+                        StackedBarRow::new(down, neu),
+                        StackedBarRow::new(up, neu),
+                        StackedBarRow::new(up, neu),
+                    ],
+                    StackedBarSplit::Asymmetric,
+                ),
+                1 => (
+                    [
+                        StackedBarRow::new(up, neu),
+                        StackedBarRow::new(down, neu),
+                        StackedBarRow::new(up, neu),
+                        StackedBarRow::new(down, neu),
+                    ],
+                    StackedBarSplit::Asymmetric,
+                ),
+                2 => ([StackedBarRow::new(up, down); 4], StackedBarSplit::Equal),
+                3 => (
+                    [StackedBarRow::new(up, neu); 4],
+                    StackedBarSplit::Asymmetric,
+                ),
+                _ => (
+                    [StackedBarRow::new(down, neu); 4],
+                    StackedBarSplit::Asymmetric,
+                ),
+            };
+            StackedBarGlyph::new(rows).split(split).mount(c, btn)
         });
 }
 

@@ -4,8 +4,11 @@ use i18n::locale::Locale;
 use time::UtcOffset;
 use ui::{
     app::Window,
-    controls::menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
-    kit::{context::UiContext, icon::IconName},
+    context::UiContext,
+    controls::{
+        icon::IconName,
+        menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
+    },
     math::{LogicalPoint, LogicalSize, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -18,7 +21,6 @@ use crate::{
     engine::{MarketIndicesEngine, SelectorDraft},
     flash::TickFlashTracker,
     model::TopicIdx,
-    scene::SparklineCache,
     view::{
         actions::{ActionSink, DragSurfaceKind, ViewAction, push_action},
         chrome::ChromeDom,
@@ -483,7 +485,6 @@ impl MarketIndicesRootView {
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
         engine: &mut MarketIndicesEngine,
-        scene: &mut SparklineCache,
         flash: &mut TickFlashTracker,
         offset: UtcOffset,
         now_s: f64,
@@ -516,7 +517,6 @@ impl MarketIndicesRootView {
                     ctx,
                     lang,
                     engine,
-                    scene,
                     flash,
                     GridSyncOptions {
                         scroll_px: self.grid_scroll_px,
@@ -534,7 +534,6 @@ impl MarketIndicesRootView {
                     ctx,
                     lang,
                     engine,
-                    scene,
                     flash,
                     TableSyncOptions {
                         scroll_px: self.table_scroll_px,
@@ -582,7 +581,6 @@ impl MarketIndicesRootView {
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
         engine: &mut MarketIndicesEngine,
-        scene: &mut SparklineCache,
         flash: &mut TickFlashTracker,
         inspected: InspectorPresentation,
         draft: Option<&SelectorDraft>,
@@ -594,16 +592,7 @@ impl MarketIndicesRootView {
         self.chrome.sync(ctx, lang, engine, self.body_w);
         self.inspector
             .sync(ctx, lang, engine, inspected, offset, now_sec);
-        self.sync_visible_view_only(
-            ctx,
-            lang,
-            engine,
-            scene,
-            flash,
-            offset,
-            now_s,
-            reduce_motion,
-        );
+        self.sync_visible_view_only(ctx, lang, engine, flash, offset, now_s, reduce_motion);
         if let (Some(sel), Some(dr)) = (&mut self.selector, draft) {
             sel.sync(ctx, lang, engine, dr);
         }
@@ -616,7 +605,6 @@ impl MarketIndicesRootView {
         ctx: &mut UiContext<'_>,
         lang: &LanguageState,
         engine: &mut MarketIndicesEngine,
-        scene: &mut SparklineCache,
         flash: &mut TickFlashTracker,
         inspected: InspectorPresentation,
         draft: Option<&SelectorDraft>,
@@ -626,7 +614,6 @@ impl MarketIndicesRootView {
         reduce_motion: bool,
     ) {
         self.close_context_menu(ctx.window);
-        scene.clear();
         self.chrome
             .on_theme_or_locale(ctx, lang, engine, self.body_w);
         self.grid.on_theme_or_locale(ctx, lang, engine);
@@ -651,7 +638,6 @@ impl MarketIndicesRootView {
             ctx,
             lang,
             engine,
-            scene,
             flash,
             inspected,
             draft,

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use market_model::instrument::InstrumentSelection;
 use smol_str::SmolStr;
-use ui::{color::Color, kit::icon::IconName, theme::Theme};
+use ui::{color::Color, controls::icon::IconName, theme::Theme};
 
 use crate::persistence::{FollowGroup, PaneId};
 

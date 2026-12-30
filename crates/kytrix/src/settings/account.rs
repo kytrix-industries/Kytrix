@@ -6,19 +6,20 @@ use kytrix_model::session::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    chart::{ChartContent, ChartLayer, PolylineLayer},
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
+        card::SectionCard,
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
-        forms::SectionCard,
+        icon::{Icon, IconName},
         overlay::{ConfirmDialog, ModalHandle},
+        surface::Separator,
     },
-    kit::{context::UiContext, icon::IconName, surface::Separator},
-    math::{LogicalEdges, LogicalPoint, clamp_f32, px},
+    math::{LogicalEdges, px},
     resources::{ImageContent, ImageFit},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, TextRole},
+    theme::{ControlSize, IconSize, TextRole},
     tree::NodeId,
 };
 
@@ -72,44 +73,6 @@ pub(super) fn plan_badge(plan: PlanCode) -> (SmolStr, BadgeTone) {
         PlanCode::Plus => (SmolStr::new_static("Plus"), BadgeTone::Info),
         PlanCode::Pro => (SmolStr::new_static("Pro"), BadgeTone::Accent),
     }
-}
-
-pub(super) fn mount_user_silhouette(ui: &mut UiContext<'_>, parent: NodeId, size: f32) -> NodeId {
-    let s = size.max(12.0);
-    let color = ui.theme.palette.text_secondary;
-    let sw = px(clamp_f32(1.4 * (s / 16.0), 1.1, 2.0));
-    let mut content = ChartContent::default();
-
-    let mut head = Vec::with_capacity(14);
-    for i in 0..14 {
-        let a = (i as f32 / 14.0) * std::f32::consts::TAU;
-        head.push(LogicalPoint::new(
-            px((0.50 + 0.17 * a.cos()) * s),
-            px((0.34 + 0.17 * a.sin()) * s),
-        ));
-    }
-    content.layers.push(ChartLayer::Polyline(
-        PolylineLayer::new(head, sw, color).closed(true),
-    ));
-
-    let mut shoulders = Vec::with_capacity(11);
-    for i in 0..=10 {
-        let t = i as f32 / 10.0;
-        let angle = std::f32::consts::PI + t * std::f32::consts::PI;
-        shoulders.push(LogicalPoint::new(
-            px((0.50 + 0.30 * angle.cos()) * s),
-            px((0.84 + 0.22 * angle.sin()) * s),
-        ));
-    }
-    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        shoulders, sw, color,
-    )));
-
-    ui.mount_chart(
-        parent,
-        content,
-        LayoutStyle::default().size(px(s), px(s)).flex_shrink(0.0),
-    )
 }
 
 pub(super) fn mount_avatar_circle(
@@ -270,7 +233,10 @@ fn mount_signed_out_panel(
             .with_background(ui.theme.palette.control)
             .with_radius(ui.theme.radius.pill),
     );
-    mount_user_silhouette(ui, icon_ring, 24.0);
+    Icon::new(IconName::User)
+        .icon_size(IconSize::Lg)
+        .color(ui.theme.palette.text_secondary)
+        .mount(ui, icon_ring);
 
     ui.mount_text(
         content,

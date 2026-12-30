@@ -5,14 +5,16 @@ use i18n::locale::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
+        card::SectionCard,
         feedback::{Badge, BadgeTone},
-        forms::{SectionCard, SettingRow},
+        forms::SettingRow,
         select::{Select, SelectHandle, SelectOption},
+        surface::Separator,
         toggle::{Switch, SwitchHandle},
     },
-    kit::{context::UiContext, surface::Separator},
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},

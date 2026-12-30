@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     rc::Rc,
+    sync::Arc,
 };
 
 use data_core::{decimal::Decimal, time::UnixMillis};
@@ -10,34 +11,39 @@ use market_model::market::TradeSide;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
-    app::{LocalLayer, Window},
+    animation::{PropertyKind, SpringConfig, TransitionCurve},
+    app::Window,
     color::Color,
+    context::UiContext,
     controls::{
-        button::{SegmentedControl, SegmentedControlHandle, SegmentedOption},
+        button::{
+            Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
+            SegmentedOption,
+        },
+        floating_notice::{FloatingNotice, FloatingNoticeAnchor, FloatingNoticeHandle},
+        icon::IconName,
         overlay::{HoverCard, PersistentHoverCardHandle},
         pane::{PaneFooter, PaneToolbar},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        row_fill::{RowFill, RowFillAnchor, RowFillHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
         select::{Select, SelectOption},
-        virtual_list::KeyedSlotPool,
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowExtent, RowSlot, RowSlotHost, StackDirection,
+            VirtualList, VirtualListConfig, VirtualListHandle,
+        },
     },
-    finance::mode_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
-    interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::wire_click_handler,
-    },
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px, scale_logical_length, snap_hairline_px},
-    style::{
-        Cursor, GradientKind, GradientStyle, LayoutStyle, NodeStateStyle, StateStyleTarget,
-        VisualStyle,
-    },
-    text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
+    interaction::{PopupAlign, PopupSide},
+    math::{LogicalEdges, LogicalRect, clamp_f32, px, scale_logical_length, snap_hairline_px},
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
+    theme::{ControlSize, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
-use widget::services::LanguageState;
+use widget::{
+    market_glyph::{MarketModeGlyph, MarketModeGlyphHandle, MarketModeGlyphKind},
+    services::LanguageState,
+};
 
 use crate::{
     config::{MarketTradesDisplayMode, MarketTradesTabConfig, MinNotionalFilter},
@@ -53,17 +59,20 @@ pub const TOP_TOOLBAR_HEIGHT_PX: f32 = 32.0;
 pub const HEADER_HEIGHT_PX: f32 = 24.0;
 pub const PRESSURE_BAR_HEIGHT_PX: f32 = 32.0;
 pub const SPLIT_TIME_BREAKPOINT_PX: f32 = 420.0;
+
+thread_local! {
+    static SPLIT_MOUNT_SHOW_TIME: Cell<bool> = const { Cell::new(false) };
+}
 const FIXED_BODY_CHROME_PX: f32 =
     TOP_TOOLBAR_HEIGHT_PX + 1.0 + HEADER_HEIGHT_PX + 1.0 + 1.0 + PRESSURE_BAR_HEIGHT_PX;
 const BANNER_ALLOWANCE_PX: f32 = 44.0;
 const WHALE_ACCENT_WIDTH_PX: f32 = 2.0;
+const NORMAL_VOL_OPACITY_SCALE: f32 = 0.57;
 const HOVER_CARD_WIDTH_PX: f32 = 236.0;
 const PRESSURE_BAR_HEIGHT_INNER_PX: f32 = 6.0;
 const PRESSURE_GAP_PX: f32 = 1.5;
 const PRESSURE_LABEL_WIDTH_PX: f32 = 44.0;
 const PRESSURE_SPRING_STIFFNESS: f64 = 300.0;
-const HOVER_ROW_OPACITY: f32 = 0.032;
-const HOVER_EDGE_LINE_OPACITY: f32 = 0.45;
 
 fn pixel_spring(stiffness: f64) -> TransitionCurve {
     let mut cfg = SpringConfig::critical(stiffness, 1.0);
@@ -76,8 +85,8 @@ fn pixel_spring(stiffness: f64) -> TransitionCurve {
 pub struct SyncLaneParams {
     pub lane: StreamLane,
     pub scroll_offset: usize,
+    pub scroll_y_override: Option<f32>,
     pub missed_live_count: usize,
-    pub cap: usize,
     pub precision: Option<ListingPrecision>,
     pub tz_offset: UtcOffset,
     pub scale: ScaleMetrics,
@@ -90,11 +99,9 @@ pub enum ViewAction {
     SelectDisplayMode(MarketTradesDisplayMode),
     ToggleAggregate,
     SelectMinNotional(usize),
-    Scroll(StreamLane, f32),
-    SetScroll(StreamLane, usize),
+    SetScrollPx(StreamLane, f32),
     JumpToLatest(StreamLane),
-    HoverMove(StreamLane, LogicalPoint),
-    HoverLeave(StreamLane),
+    HoverRow(StreamLane, Option<(usize, u64)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,76 +112,417 @@ pub struct HoverTarget {
     pub row_key: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HoverOverlayDom {
-    row_veil: NodeId,
-    edge_line: NodeId,
-    visible: bool,
-    last_side: Option<TradeSide>,
+struct TradeRowContext<'a> {
+    theme: &'a Theme,
+    precision: Option<ListingPrecision>,
+    tz_offset: UtcOffset,
+    scale: ScaleMetrics,
+    show_time: bool,
+    force_styles: bool,
+    bar_inset: f32,
+    range_start: usize,
+    flash_actions: &'a [SlotFlashAction],
 }
 
-#[derive(Clone, Debug)]
-struct JumpPillDom {
-    button: NodeId,
-    icon: NodeId,
-    label: NodeId,
-    visible: bool,
-    last_text: SmolStr,
-}
-
-struct RowSlotDom {
-    volume_bar: NodeId,
-    flash_bar: NodeId,
-    whale_accent: NodeId,
+struct TradeRowSlot<const SPLIT: bool> {
+    volume_fill: RowFillHandle,
+    whale_accent: RowFillHandle,
+    flash: RowFlashHandle,
     row_node: NodeId,
-    price_node: NodeId,
-    amount_node: NodeId,
-    time_node: NodeId,
-    active: bool,
-    bound_key: Option<u64>,
+    price: RetainedTextHandle,
+    amount: RetainedTextHandle,
+    time: RetainedTextHandle,
     last_price: Option<Decimal>,
     last_qty: Option<Decimal>,
     last_side: Option<TradeSide>,
     last_ts: Option<UnixMillis>,
-    last_whale: bool,
     last_price_places: Option<u32>,
     last_qty_places: Option<u32>,
     last_tz_secs: i32,
-    last_compact_time: bool,
     last_bar_side: Option<TradeSide>,
     last_bar_whale: bool,
-    last_flash_side: Option<bool>,
-    flash_active: bool,
     whale_visible: bool,
-    bar_initialized: bool,
-    last_y: f32,
-    last_h: f32,
-    last_bar_x: f32,
-    last_bar_w: f32,
-    last_flash_x: f32,
-    last_flash_w: f32,
-    last_translate_y: f32,
+    flash_active: bool,
     last_a11y_index: Option<usize>,
+    time_shown: bool,
 }
 
-struct StreamPool {
+impl<const SPLIT: bool> RowSlot for TradeRowSlot<SPLIT> {
+    type Item<'a> = DisplayRow;
+    type Context<'a> = TradeRowContext<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let side_col = ctx.theme.market_color(true);
+        let bar_inset = row_inset_logical(ctx.window);
+
+        let volume_fill = RowFill::new(side_col.with_opacity(NORMAL_VOL_OPACITY_SCALE))
+            .anchor(RowFillAnchor::Trailing)
+            .inset_y(px(bar_inset))
+            .min_width(2.0)
+            .gradient(true)
+            .gradient_opacities(Some((0.07, 0.28)))
+            .mount(ctx, host.backdrop_slot.fill_host);
+
+        let whale_accent = RowFill::new(side_col)
+            .anchor(RowFillAnchor::Leading)
+            .inset_y(px(bar_inset))
+            .min_width(WHALE_ACCENT_WIDTH_PX)
+            .mount(ctx, host.backdrop_slot.fill_host);
+        ctx.window
+            .set_motion_scalar(whale_accent.node(), PropertyKind::Opacity, 0.0);
+
+        let flash = RowFlashHandle::mount_overlay(ctx, host.backdrop_slot.flash_host, side_col);
+
+        ctx.set_a11y(
+            host.row_node,
+            accesskit::Role::Row,
+            SmolStr::new_static(""),
+            None,
+        );
+
+        let pad_x = if SPLIT { 6.0 } else { 8.0 };
+        let content_box = ctx.mount_box(
+            host.row_node,
+            LayoutStyle::default()
+                .row()
+                .fill()
+                .padding(LogicalEdges::xy(px(pad_x), px(0.0)))
+                .align_center()
+                .gap(px(4.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(content_box, true);
+        ctx.set_a11y_hidden(content_box, true);
+
+        let initial_show_time = if SPLIT {
+            SPLIT_MOUNT_SHOW_TIME.with(Cell::get)
+        } else {
+            true
+        };
+
+        let (price_lay, amount_lay, time_lay) = if SPLIT {
+            (
+                split_price_col_layout(),
+                split_amount_col_layout(),
+                split_time_col_layout(initial_show_time),
+            )
+        } else {
+            (
+                single_price_col_layout(),
+                single_amount_col_layout(),
+                single_time_col_layout(),
+            )
+        };
+
+        let price = RetainedText::new(RetainedTextMode::FixedBox, TextRole::Numeric, side_col)
+            .align(TextAlign::Start)
+            .tabular(true)
+            .wrap(TextWrap::NoWrap)
+            .overflow(TextOverflow::Clip)
+            .pointer_transparent(true)
+            .a11y_hidden(true)
+            .layout(price_lay)
+            .mount(ctx, content_box, " ");
+
+        let amount = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            ctx.theme.palette.text_primary,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .pointer_transparent(true)
+        .a11y_hidden(true)
+        .layout(amount_lay)
+        .mount(ctx, content_box, " ");
+
+        let time = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            ctx.theme.palette.text_secondary,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .pointer_transparent(true)
+        .a11y_hidden(true)
+        .layout(time_lay)
+        .mount(ctx, content_box, " ");
+
+        Self {
+            volume_fill,
+            whale_accent,
+            flash,
+            row_node: host.row_node,
+            price,
+            amount,
+            time,
+            last_price: None,
+            last_qty: None,
+            last_side: None,
+            last_ts: None,
+            last_price_places: None,
+            last_qty_places: None,
+            last_tz_secs: i32::MIN,
+            last_bar_side: None,
+            last_bar_whale: false,
+            whale_visible: false,
+            flash_active: false,
+            last_a11y_index: None,
+            time_shown: initial_show_time,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        row: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if SPLIT && self.time_shown != user.show_time {
+            let _ = ctx
+                .window
+                .set_layout_style(self.time.node(), split_time_col_layout(user.show_time));
+            self.time_shown = user.show_time;
+            self.last_ts = None;
+        }
+
+        let is_buy = row.side == TradeSide::Buy;
+        let side_col = user.theme.market_color(is_buy);
+        let is_whale = user.scale.is_whale(row.qty_f64);
+        let volume_ratio = user.scale.volume_ratio(row.qty_f64);
+        let price_places = user.precision.map(|p| p.price_decimals);
+        let qty_places = user.precision.map(|p| p.qty_decimals);
+        let tz_secs = user.tz_offset.whole_seconds();
+        let show_time = !SPLIT || self.time_shown;
+
+        let side_dirty = user.force_styles || self.last_side != Some(row.side);
+        let price_dirty = user.force_styles
+            || self.last_price != Some(row.price)
+            || self.last_price_places != price_places;
+        let amount_dirty = user.force_styles
+            || self.last_qty != Some(row.quantity)
+            || self.last_qty_places != qty_places;
+        let time_dirty = show_time
+            && (user.force_styles
+                || self.last_ts != Some(row.timestamp)
+                || self.last_tz_secs != tz_secs);
+
+        if side_dirty {
+            let _ = self.price.set_color(ctx.window, side_col);
+        }
+        if price_dirty {
+            let text = format_trade_price(row.price, user.precision);
+            let _ = self.price.set_text(ctx.window, text.as_str());
+            self.last_price = Some(row.price);
+            self.last_price_places = price_places;
+        }
+        if amount_dirty {
+            let text = format_trade_amount(row.quantity, user.precision);
+            let _ = self.amount.set_dimmed_decimal(
+                ctx.window,
+                text.as_str(),
+                user.theme.palette.text_primary,
+                user.theme.palette.text_dim,
+            );
+            self.last_qty = Some(row.quantity);
+            self.last_qty_places = qty_places;
+        }
+        if time_dirty {
+            let text = if SPLIT {
+                format_trade_time_sec(row.timestamp, user.tz_offset)
+            } else {
+                format_trade_time_ms(row.timestamp, user.tz_offset)
+            };
+            let _ = self.time.set_text(ctx.window, text.as_str());
+            self.last_ts = Some(row.timestamp);
+            self.last_tz_secs = tz_secs;
+        }
+
+        if !meta.slot_reused || self.last_a11y_index != Some(meta.row_index) {
+            ctx.window
+                .set_a11y_label(self.row_node, format_smolstr!("row {}", meta.row_index));
+            self.last_a11y_index = Some(meta.row_index);
+        }
+
+        self.last_side = Some(row.side);
+
+        let rw = meta.row_rect[2];
+        let rh = meta.row_rect[3];
+        if rw.is_finite() && rw > 1.0 && rh.is_finite() && rh > 1.0 {
+            if user.force_styles
+                || self.last_bar_side != Some(row.side)
+                || self.last_bar_whale != is_whale
+            {
+                let vol_col = if is_whale {
+                    side_col
+                } else {
+                    side_col.with_opacity(NORMAL_VOL_OPACITY_SCALE)
+                };
+                self.volume_fill.set_color(ctx.window, vol_col);
+                self.last_bar_side = Some(row.side);
+                self.last_bar_whale = is_whale;
+            }
+
+            self.volume_fill.set_inset_y(user.bar_inset);
+            let clamped_ratio = if volume_ratio.is_finite() && volume_ratio > 0.002 {
+                clamp_f32(volume_ratio, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            if clamped_ratio > 0.002 {
+                self.volume_fill
+                    .sync_geometry(ctx.window, meta.row_rect, clamped_ratio, false);
+            } else {
+                self.volume_fill.hide(ctx.window);
+            }
+
+            if is_whale {
+                self.whale_accent.set_color(ctx.window, side_col);
+                self.whale_accent.set_inset_y(user.bar_inset);
+                let accent_ratio = clamp_f32(WHALE_ACCENT_WIDTH_PX / rw, 0.0011, 1.0);
+                self.whale_accent
+                    .sync_geometry(ctx.window, meta.row_rect, accent_ratio, false);
+                if !self.whale_visible {
+                    ctx.window.set_motion_scalar(
+                        self.whale_accent.node(),
+                        PropertyKind::Opacity,
+                        1.0,
+                    );
+                    self.whale_visible = true;
+                }
+            } else {
+                self.whale_accent.hide(ctx.window);
+                if self.whale_visible {
+                    ctx.window.set_motion_scalar(
+                        self.whale_accent.node(),
+                        PropertyKind::Opacity,
+                        0.0,
+                    );
+                    self.whale_visible = false;
+                }
+            }
+
+            let flash_idx = meta.row_index.saturating_sub(user.range_start);
+            let action = user
+                .flash_actions
+                .get(flash_idx)
+                .copied()
+                .unwrap_or(SlotFlashAction::EnsureOff);
+            match action {
+                SlotFlashAction::TriggerFresh {
+                    is_buy: flash_buy,
+                    peak_opacity,
+                    duration_s,
+                } => {
+                    let col = user.theme.market_color(flash_buy);
+                    self.flash.trigger(
+                        ctx.window,
+                        Some(col),
+                        RowFlashSpec {
+                            peak_opacity,
+                            rest_opacity: 0.0,
+                            duration_s,
+                        },
+                    );
+                    self.flash_active = true;
+                }
+                SlotFlashAction::KeepRunning => {
+                    self.flash_active = true;
+                }
+                SlotFlashAction::TransferRemaining {
+                    is_buy: flash_buy,
+                    from_opacity,
+                    remaining_s,
+                } => {
+                    if from_opacity > 0.004 && remaining_s > 0.01 {
+                        let col = user.theme.market_color(flash_buy);
+                        self.flash.trigger(
+                            ctx.window,
+                            Some(col),
+                            RowFlashSpec {
+                                peak_opacity: from_opacity,
+                                rest_opacity: 0.0,
+                                duration_s: remaining_s,
+                            },
+                        );
+                        self.flash_active = true;
+                    } else if self.flash_active {
+                        self.flash.reset(ctx.window, 0.0);
+                        self.flash_active = false;
+                    }
+                }
+                SlotFlashAction::EnsureOff => {
+                    if self.flash_active {
+                        self.flash.reset(ctx.window, 0.0);
+                        self.flash_active = false;
+                    }
+                }
+            }
+        } else {
+            self.volume_fill.hide(ctx.window);
+            self.whale_accent.hide(ctx.window);
+            if self.whale_visible {
+                ctx.window
+                    .set_motion_scalar(self.whale_accent.node(), PropertyKind::Opacity, 0.0);
+                self.whale_visible = false;
+            }
+            if self.flash_active {
+                self.flash.reset(ctx.window, 0.0);
+                self.flash_active = false;
+            }
+        }
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        self.volume_fill.hide(window);
+        self.whale_accent.hide(window);
+        if self.whale_visible {
+            window.set_motion_scalar(self.whale_accent.node(), PropertyKind::Opacity, 0.0);
+            self.whale_visible = false;
+        }
+        if self.flash_active {
+            self.flash.reset(window, 0.0);
+            self.flash_active = false;
+        }
+        self.last_price = None;
+        self.last_qty = None;
+        self.last_side = None;
+        self.last_ts = None;
+        self.last_bar_side = None;
+        self.last_a11y_index = None;
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let is_buy = self.last_side != Some(TradeSide::Sell);
+        let side_col = theme.market_color(is_buy);
+        self.price.sync_theme(window, theme, side_col);
+        self.amount
+            .sync_theme(window, theme, theme.palette.text_primary);
+        if !SPLIT || self.time_shown {
+            self.time
+                .sync_theme(window, theme, theme.palette.text_secondary);
+        }
+        self.last_bar_side = None;
+        self.last_side = None;
+    }
+}
+
+struct TradeLane<const SPLIT: bool> {
     lane: StreamLane,
-    split_mode: bool,
     slot: NodeId,
-    bars_layer: NodeId,
-    hover: HoverOverlayDom,
-    rows_layer: NodeId,
-    jump_pill: JumpPillDom,
-    scrollbar: OverlayScrollbarHandle,
-    row_h_cell: Rc<Cell<f32>>,
-    rows: Vec<RowSlotDom>,
-    keyed: KeyedSlotPool<u64>,
-    visible_count: usize,
+    list: VirtualListHandle<u64, TradeRowSlot<SPLIT>>,
+    jump_pill: FloatingNoticeHandle,
     last_rect: LogicalRect,
     last_logical_row_h: f32,
     last_eff_row_h: f32,
-    show_time: bool,
     shown: bool,
+    keys_scratch: Vec<u64>,
     prev_keys_scratch: Vec<Option<u64>>,
     visible_scratch: Vec<DisplayRow>,
     flash_scratch: Vec<SlotFlashAction>,
@@ -190,8 +538,7 @@ struct ToolbarSignature {
 pub struct MarketTradesView {
     body_root: NodeId,
     top_toolbar: NodeId,
-    agg_button: NodeId,
-    agg_label: NodeId,
+    agg_button: ButtonHandle,
     filter_slot: NodeId,
     single_header_row: NodeId,
     single_header_price: NodeId,
@@ -206,11 +553,11 @@ pub struct MarketTradesView {
     split_sell_header_amount: NodeId,
     split_sell_header_time: NodeId,
     header_divider: NodeId,
-    primary: StreamPool,
+    primary: TradeLane<false>,
     split_container: NodeId,
-    split_buy: StreamPool,
+    split_buy: TradeLane<true>,
     split_divider: NodeId,
-    split_sell: StreamPool,
+    split_sell: TradeLane<true>,
     pressure_bar: NodeId,
     buy_pct_node: NodeId,
     pressure_track: NodeId,
@@ -289,53 +636,23 @@ impl MarketTradesView {
 
         let agg_text = lang.text("widget.market_trades.aggregate_short");
         let agg_tip = lang.text("widget.market_trades.aggregate_tooltip");
-        let agg_button = ui.mount_box(
-            top_right,
-            LayoutStyle::default()
-                .row()
-                .height(ControlSize::Xs.height())
-                .padding(LogicalEdges::xy(px(6.0), px(0.0)))
-                .flex_shrink(0.0)
-                .align_center()
-                .justify_center()
-                .overflow_hidden(),
-            VisualStyle::default().with_radius(ui.theme.radius.base),
-        );
+        let act_agg = Rc::clone(&actions);
+        let agg_button = Button::new(agg_text.clone())
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .padding_x_px(6.0)
+            .active(false)
+            .tooltip(agg_tip.clone())
+            .mount_with(ui, top_right, move || {
+                act_agg.borrow_mut().push(ViewAction::ToggleAggregate);
+            });
         ui.set_a11y(
-            agg_button,
+            agg_button.root(),
             accesskit::Role::Switch,
-            agg_tip.clone(),
+            agg_tip,
             Some(agg_text.clone()),
         );
-        ui.set_a11y_toggled(agg_button, Some(accesskit::Toggled::False));
-        ui.set_focusable(agg_button, FocusPolicy::TabStop);
-        ui.set_cursor(agg_button, Cursor::Pointer);
-        ui.window.set_tooltip(agg_button, Some(agg_tip));
-        let act_agg = Rc::clone(&actions);
-        wire_click_handler(ui, agg_button, false, move || {
-            act_agg.borrow_mut().push(ViewAction::ToggleAggregate);
-        });
-        let agg_label = ui.mount_text_styled(
-            agg_button,
-            agg_text.clone(),
-            header_text_style(
-                &ui.theme,
-                ui.theme.palette.text_secondary,
-                TextAlign::Center,
-            ),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
-        ui.window.set_pointer_transparent(agg_label, true);
-        ui.set_a11y_hidden(agg_label, true);
-        let init_theme = ui.theme.clone();
-        apply_agg_button_style(
-            ui.window,
-            &init_theme,
-            agg_button,
-            agg_label,
-            &agg_text,
-            false,
-        );
+        ui.set_a11y_toggled(agg_button.root(), Some(accesskit::Toggled::False));
 
         let filter_slot = ui.mount_box(
             top_right,
@@ -505,11 +822,10 @@ impl MarketTradesView {
             VisualStyle::default(),
         );
 
-        let primary = mount_stream_pool(
+        let primary = mount_trade_lane::<false>(
             ui,
             body_stage,
             StreamLane::Primary,
-            false,
             true,
             lang,
             Rc::clone(&actions),
@@ -520,11 +836,10 @@ impl MarketTradesView {
             split_container_layout(false),
             VisualStyle::default(),
         );
-        let split_buy = mount_stream_pool(
+        let split_buy = mount_trade_lane::<true>(
             ui,
             split_container,
             StreamLane::SplitBuy,
-            true,
             false,
             lang,
             Rc::clone(&actions),
@@ -537,11 +852,10 @@ impl MarketTradesView {
                 .flex_shrink(0.0),
             VisualStyle::default().with_background(divider_color),
         );
-        let split_sell = mount_stream_pool(
+        let split_sell = mount_trade_lane::<true>(
             ui,
             split_container,
             StreamLane::SplitSell,
-            true,
             false,
             lang,
             Rc::clone(&actions),
@@ -603,7 +917,6 @@ impl MarketTradesView {
             body_root,
             top_toolbar,
             agg_button,
-            agg_label,
             filter_slot,
             single_header_row,
             single_header_price,
@@ -675,7 +988,7 @@ impl MarketTradesView {
     }
 
     pub const fn agg_button(&self) -> NodeId {
-        self.agg_button
+        self.agg_button.root()
     }
 
     pub const fn pressure_bars(&self) -> (NodeId, NodeId) {
@@ -711,23 +1024,59 @@ impl MarketTradesView {
     }
 
     pub fn lane_slot(&self, lane: StreamLane) -> NodeId {
-        self.pool(lane).slot
+        match lane {
+            StreamLane::Primary => self.primary.slot,
+            StreamLane::SplitBuy => self.split_buy.slot,
+            StreamLane::SplitSell => self.split_sell.slot,
+        }
+    }
+
+    pub fn lane_viewport_node(&self, lane: StreamLane) -> NodeId {
+        match lane {
+            StreamLane::Primary => self.primary.list.root(),
+            StreamLane::SplitBuy => self.split_buy.list.root(),
+            StreamLane::SplitSell => self.split_sell.list.root(),
+        }
+    }
+
+    pub fn is_lane_scrollbar_visible(&self, lane: StreamLane) -> bool {
+        match lane {
+            StreamLane::Primary => self.primary.list.is_scrollbar_visible(),
+            StreamLane::SplitBuy => self.split_buy.list.is_scrollbar_visible(),
+            StreamLane::SplitSell => self.split_sell.list.is_scrollbar_visible(),
+        }
     }
 
     pub fn lane_jump_pill(&self, lane: StreamLane) -> NodeId {
-        self.pool(lane).jump_pill.button
-    }
-
-    pub fn lane_scrollbar(&self, lane: StreamLane) -> &OverlayScrollbarHandle {
-        &self.pool(lane).scrollbar
-    }
-
-    fn bound_row(&self, lane: StreamLane, slot: usize) -> Option<&RowSlotDom> {
-        let pool = self.pool(lane);
-        if let Some(binding) = pool.keyed.bindings().get(slot) {
-            return pool.rows.get(binding.slot);
+        match lane {
+            StreamLane::Primary => self.primary.jump_pill.root(),
+            StreamLane::SplitBuy => self.split_buy.jump_pill.root(),
+            StreamLane::SplitSell => self.split_sell.jump_pill.root(),
         }
-        pool.rows.get(slot)
+    }
+
+    pub fn lane_scroll_y(&self, lane: StreamLane) -> f32 {
+        match lane {
+            StreamLane::Primary => self.primary.list.scroll_y(),
+            StreamLane::SplitBuy => self.split_buy.list.scroll_y(),
+            StreamLane::SplitSell => self.split_sell.list.scroll_y(),
+        }
+    }
+
+    pub fn lane_eff_row_height(&self, lane: StreamLane) -> f32 {
+        match lane {
+            StreamLane::Primary => self.primary.list.effective_row_height(),
+            StreamLane::SplitBuy => self.split_buy.list.effective_row_height(),
+            StreamLane::SplitSell => self.split_sell.list.effective_row_height(),
+        }
+    }
+
+    pub fn lane_visible_range(&self, lane: StreamLane) -> std::ops::Range<usize> {
+        match lane {
+            StreamLane::Primary => self.primary.list.visible_range(),
+            StreamLane::SplitBuy => self.split_buy.list.visible_range(),
+            StreamLane::SplitSell => self.split_sell.list.visible_range(),
+        }
     }
 
     pub fn lane_row_cells(
@@ -735,24 +1084,99 @@ impl MarketTradesView {
         lane: StreamLane,
         slot: usize,
     ) -> Option<(NodeId, NodeId, NodeId)> {
-        self.bound_row(lane, slot)
-            .map(|r| (r.price_node, r.amount_node, r.time_node))
+        match lane {
+            StreamLane::Primary => self
+                .primary
+                .list
+                .slot_for_visible(slot)
+                .map(|r| (r.price.node(), r.amount.node(), r.time.node())),
+            StreamLane::SplitBuy => self
+                .split_buy
+                .list
+                .slot_for_visible(slot)
+                .map(|r| (r.price.node(), r.amount.node(), r.time.node())),
+            StreamLane::SplitSell => self
+                .split_sell
+                .list
+                .slot_for_visible(slot)
+                .map(|r| (r.price.node(), r.amount.node(), r.time.node())),
+        }
     }
 
     pub fn lane_row_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.pool(lane).rows.get(slot).map(|r| r.row_node)
+        match lane {
+            StreamLane::Primary => self.primary.list.row_node_for_visible(slot),
+            StreamLane::SplitBuy => self.split_buy.list.row_node_for_visible(slot),
+            StreamLane::SplitSell => self.split_sell.list.row_node_for_visible(slot),
+        }
+    }
+
+    pub fn lane_row_node_for_key(&self, lane: StreamLane, key: u64) -> Option<NodeId> {
+        match lane {
+            StreamLane::Primary => self.primary.list.row_node_for_key(&key),
+            StreamLane::SplitBuy => self.split_buy.list.row_node_for_key(&key),
+            StreamLane::SplitSell => self.split_sell.list.row_node_for_key(&key),
+        }
     }
 
     pub fn lane_flash_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.bound_row(lane, slot).map(|r| r.flash_bar)
+        match lane {
+            StreamLane::Primary => self
+                .primary
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.flash.node()),
+            StreamLane::SplitBuy => self
+                .split_buy
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.flash.node()),
+            StreamLane::SplitSell => self
+                .split_sell
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.flash.node()),
+        }
     }
 
     pub fn lane_volume_bar_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.bound_row(lane, slot).map(|r| r.volume_bar)
+        match lane {
+            StreamLane::Primary => self
+                .primary
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.volume_fill.node()),
+            StreamLane::SplitBuy => self
+                .split_buy
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.volume_fill.node()),
+            StreamLane::SplitSell => self
+                .split_sell
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.volume_fill.node()),
+        }
     }
 
     pub fn lane_whale_accent_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
-        self.bound_row(lane, slot).map(|r| r.whale_accent)
+        match lane {
+            StreamLane::Primary => self
+                .primary
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.whale_accent.node()),
+            StreamLane::SplitBuy => self
+                .split_buy
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.whale_accent.node()),
+            StreamLane::SplitSell => self
+                .split_sell
+                .list
+                .slot_for_visible(slot)
+                .map(|r| r.whale_accent.node()),
+        }
     }
 
     pub const fn mode_segmented_node(&self) -> NodeId {
@@ -768,20 +1192,10 @@ impl MarketTradesView {
         self.mode_glyphs[mode_index(mode)].node()
     }
 
-    fn pool(&self, lane: StreamLane) -> &StreamPool {
-        match lane {
-            StreamLane::Primary => &self.primary,
-            StreamLane::SplitBuy => &self.split_buy,
-            StreamLane::SplitSell => &self.split_sell,
-        }
-    }
-
-    fn pool_mut(&mut self, lane: StreamLane) -> &mut StreamPool {
-        match lane {
-            StreamLane::Primary => &mut self.primary,
-            StreamLane::SplitBuy => &mut self.split_buy,
-            StreamLane::SplitSell => &mut self.split_sell,
-        }
+    pub fn clear_hover(&mut self, window: &mut Window) {
+        self.primary.list.set_hover_index(window, None, 0.0);
+        self.split_buy.list.set_hover_index(window, None, 0.0);
+        self.split_sell.list.set_hover_index(window, None, 0.0);
     }
 
     pub fn set_display_mode(
@@ -811,22 +1225,19 @@ impl MarketTradesView {
         self.split_buy.shown = is_split;
         self.split_sell.shown = is_split;
         if is_split {
-            hide_hover_overlay(window, &mut self.primary.hover);
-            hide_jump_pill(window, theme, &mut self.primary.jump_pill);
-            self.primary.scrollbar.sync(window, 0.0, 0.0, 0.0);
+            self.primary.jump_pill.hide(window);
+            self.primary.list.clear_content(window);
         } else {
-            hide_hover_overlay(window, &mut self.split_buy.hover);
-            hide_hover_overlay(window, &mut self.split_sell.hover);
-            hide_jump_pill(window, theme, &mut self.split_buy.jump_pill);
-            hide_jump_pill(window, theme, &mut self.split_sell.jump_pill);
-            self.split_buy.scrollbar.sync(window, 0.0, 0.0, 0.0);
-            self.split_sell.scrollbar.sync(window, 0.0, 0.0, 0.0);
+            self.split_buy.jump_pill.hide(window);
+            self.split_sell.jump_pill.hide(window);
+            self.split_buy.list.clear_content(window);
+            self.split_sell.list.clear_content(window);
         }
     }
 
     pub fn sync_split_time_visibility(&mut self, window: &mut Window) -> bool {
         let measured_w = window.node_screen_rect(self.body_root).size.width.value();
-        let effective_w = if measured_w > 1.0 {
+        let effective_w = if measured_w.is_finite() && measured_w > 1.0 {
             measured_w
         } else {
             window.viewport().width.value()
@@ -839,14 +1250,20 @@ impl MarketTradesView {
         let col_lay = split_time_col_layout(next);
         let _ = window.set_layout_style(self.split_buy_header_time, col_lay.clone());
         let _ = window.set_layout_style(self.split_sell_header_time, col_lay.clone());
-        self.split_buy.show_time = next;
-        self.split_sell.show_time = next;
-        for slot in &self.split_buy.rows {
-            let _ = window.set_layout_style(slot.time_node, col_lay.clone());
-        }
-        for slot in &self.split_sell.rows {
-            let _ = window.set_layout_style(slot.time_node, col_lay.clone());
-        }
+        self.split_buy.list.for_each_slot_mut(|slot| {
+            if slot.time_shown != next {
+                let _ = window.set_layout_style(slot.time.node(), col_lay.clone());
+                slot.time_shown = next;
+                slot.last_ts = None;
+            }
+        });
+        self.split_sell.list.for_each_slot_mut(|slot| {
+            if slot.time_shown != next {
+                let _ = window.set_layout_style(slot.time.node(), col_lay.clone());
+                slot.time_shown = next;
+                slot.last_ts = None;
+            }
+        });
         true
     }
 
@@ -867,23 +1284,28 @@ impl MarketTradesView {
             || self.last_agg_text != agg_text
         {
             self.aggregate_active = config.aggregate_trades;
-            self.last_agg_text = agg_text.clone();
-            let theme = ui.theme.clone();
-            apply_agg_button_style(
-                ui.window,
-                &theme,
-                self.agg_button,
-                self.agg_label,
-                &agg_text,
-                config.aggregate_trades,
-            );
+            if self.last_agg_text != agg_text {
+                self.last_agg_text = agg_text.clone();
+                let _ = self.agg_button.set_label(ui.window, agg_text.clone());
+            }
+            let _ = self
+                .agg_button
+                .set_active(ui.window, config.aggregate_trades, &ui.theme);
             ui.set_a11y(
-                self.agg_button,
+                self.agg_button.root(),
                 accesskit::Role::Switch,
                 agg_tip.clone(),
                 Some(agg_text),
             );
-            ui.window.set_tooltip(self.agg_button, Some(agg_tip));
+            ui.set_a11y_toggled(
+                self.agg_button.root(),
+                Some(if config.aggregate_trades {
+                    accesskit::Toggled::True
+                } else {
+                    accesskit::Toggled::False
+                }),
+            );
+            ui.window.set_tooltip(self.agg_button.root(), Some(agg_tip));
         }
 
         let sig = ToolbarSignature {
@@ -1076,7 +1498,7 @@ impl MarketTradesView {
         lang: &LanguageState,
         meta: Option<&ListingDisplayMeta>,
     ) {
-        let theme = ui.theme.clone();
+        let theme = Arc::clone(&ui.theme);
         let divider_color = theme.palette.divider;
         ui.set_a11y(
             self.body_root,
@@ -1119,20 +1541,43 @@ impl MarketTradesView {
         );
         self.mode_seg = mode_seg;
         self.mode_glyphs = mode_glyphs;
+
         let agg_text = lang.text("widget.market_trades.aggregate_short");
+        let agg_tip = lang.text("widget.market_trades.aggregate_tooltip");
         self.last_agg_text = agg_text.clone();
-        apply_agg_button_style(
+        let _ = self.agg_button.set_label(ui.window, agg_text.clone());
+        self.agg_button.sync_theme(ui.window, &theme);
+        ui.set_a11y(
+            self.agg_button.root(),
+            accesskit::Role::Switch,
+            agg_tip.clone(),
+            Some(agg_text),
+        );
+        ui.set_a11y_toggled(
+            self.agg_button.root(),
+            Some(if self.aggregate_active {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            }),
+        );
+        ui.window.set_tooltip(self.agg_button.root(), Some(agg_tip));
+
+        let jump_default = lang.text("widget.market_trades.jump_latest");
+        restyle_trade_lane(ui.window, &theme, &mut self.primary, jump_default.as_str());
+        restyle_trade_lane(
             ui.window,
             &theme,
-            self.agg_button,
-            self.agg_label,
-            &agg_text,
-            self.aggregate_active,
+            &mut self.split_buy,
+            jump_default.as_str(),
         );
-        let row_h = logical_row_height(&theme);
-        restyle_stream_pool(ui.window, &theme, &mut self.primary, row_h);
-        restyle_stream_pool(ui.window, &theme, &mut self.split_buy, row_h);
-        restyle_stream_pool(ui.window, &theme, &mut self.split_sell, row_h);
+        restyle_trade_lane(
+            ui.window,
+            &theme,
+            &mut self.split_sell,
+            jump_default.as_str(),
+        );
+
         self.last_ratio_tenths = None;
         self.sync_header(ui.window, &theme, lang, meta, true);
         ui.window.set_text_content_paint_only(
@@ -1173,11 +1618,11 @@ impl MarketTradesView {
         let row_phys_h = scale_logical_length(logical_h, dpr).max(1.0);
         let eff_row_h = row_phys_h / dpr;
         let slot_h = window
-            .node_screen_rect(self.pool(lane).slot)
+            .node_screen_rect(self.lane_viewport_node(lane))
             .size
             .height
             .value();
-        if slot_h > 1.0 {
+        if slot_h.is_finite() && slot_h > 1.0 {
             let phys_h = (slot_h * dpr).round();
             return ((phys_h / row_phys_h).floor() as usize).max(1);
         }
@@ -1192,13 +1637,12 @@ impl MarketTradesView {
     pub fn geometry_changed(&self, window: &Window, theme: &Theme) -> bool {
         let logical_h = logical_row_height(theme);
         let eff_row_h = effective_row_height(window, theme);
-        let inset = row_inset_logical(window);
         let pressure_rect = window.node_screen_rect(self.pressure_track);
         let active_changed = if self.active_mode.is_split() {
-            pool_geometry_changed(window, &self.split_buy, logical_h, eff_row_h, inset)
-                || pool_geometry_changed(window, &self.split_sell, logical_h, eff_row_h, inset)
+            lane_geometry_changed(window, &self.split_buy, logical_h, eff_row_h)
+                || lane_geometry_changed(window, &self.split_sell, logical_h, eff_row_h)
         } else {
-            pool_geometry_changed(window, &self.primary, logical_h, eff_row_h, inset)
+            lane_geometry_changed(window, &self.primary, logical_h, eff_row_h)
         };
         active_changed || !rects_close(pressure_rect, self.last_pressure_rect)
     }
@@ -1212,7 +1656,7 @@ impl MarketTradesView {
         flash: &mut TradeFlashTracker,
         candidates: &[FlashCandidate],
     ) {
-        let theme = ui.theme.clone();
+        let theme = Arc::clone(&ui.theme);
         let now_s = ui.window.clock_s();
         let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
         let side_filter = match params.lane {
@@ -1220,25 +1664,57 @@ impl MarketTradesView {
             StreamLane::SplitBuy => Some(true),
             StreamLane::SplitSell => Some(false),
         };
-        let split_show_time = self.split_show_time;
-        let pool = self.pool_mut(params.lane);
-        if pool.split_mode {
-            pool.show_time = split_show_time;
-        }
         let flash_flags = FlashReconcileFlags {
             now_s,
             allow_trigger: params.allow_flash && params.scroll_offset == 0,
             reduce_motion,
             side_filter,
         };
-        let ctx = PoolSyncContext {
-            theme: &theme,
-            lang,
-            params,
-            flash_flags,
-            candidates,
-        };
-        sync_stream_pool(ui, pool, rows, flash, ctx);
+        let split_show_time = self.split_show_time;
+        match params.lane {
+            StreamLane::Primary => sync_trade_lane(
+                ui,
+                &mut self.primary,
+                rows,
+                flash,
+                LaneSyncArgs {
+                    theme: &theme,
+                    lang,
+                    params,
+                    flash_flags,
+                    candidates,
+                    show_time: true,
+                },
+            ),
+            StreamLane::SplitBuy => sync_trade_lane(
+                ui,
+                &mut self.split_buy,
+                rows,
+                flash,
+                LaneSyncArgs {
+                    theme: &theme,
+                    lang,
+                    params,
+                    flash_flags,
+                    candidates,
+                    show_time: split_show_time,
+                },
+            ),
+            StreamLane::SplitSell => sync_trade_lane(
+                ui,
+                &mut self.split_sell,
+                rows,
+                flash,
+                LaneSyncArgs {
+                    theme: &theme,
+                    lang,
+                    params,
+                    flash_flags,
+                    candidates,
+                    show_time: split_show_time,
+                },
+            ),
+        }
     }
 
     pub fn sync_pressure_bar(
@@ -1251,12 +1727,12 @@ impl MarketTradesView {
         snap: bool,
     ) {
         let buy_tenths = if buy_ratio.is_finite() {
-            (buy_ratio.clamp(0.0, 1.0) * 1000.0).round() as i32
+            (clamp_f32(buy_ratio, 0.0, 1.0) * 1000.0).round() as i32
         } else {
             500
         };
         let sell_tenths = if sell_ratio.is_finite() {
-            (sell_ratio.clamp(0.0, 1.0) * 1000.0).round() as i32
+            (clamp_f32(sell_ratio, 0.0, 1.0) * 1000.0).round() as i32
         } else {
             500
         };
@@ -1301,14 +1777,14 @@ impl MarketTradesView {
         self.last_pressure_rect = track_rect;
         let tw = track_rect.size.width.value();
         let th = track_rect.size.height.value();
-        if tw <= 1.0 || th <= 1.0 {
+        if !(tw.is_finite() && tw > 1.0 && th.is_finite() && th > 1.0) {
             window.set_motion_scalar(self.pressure_buy_bar, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.pressure_sell_bar, PropertyKind::Opacity, 0.0);
             self.pressure_initialized = false;
             return;
         }
 
-        let r = buy_ratio.clamp(0.0, 1.0);
+        let r = clamp_f32(buy_ratio, 0.0, 1.0);
         let gap = if r > 0.002 && r < 0.998 && tw > 4.0 {
             PRESSURE_GAP_PX
         } else {
@@ -1374,355 +1850,260 @@ impl MarketTradesView {
     }
 
     pub fn clear_content(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
-        clear_stream_pool(window, theme, &mut self.primary);
-        clear_stream_pool(window, theme, &mut self.split_buy);
-        clear_stream_pool(window, theme, &mut self.split_sell);
+        self.primary.jump_pill.hide(window);
+        self.primary.list.clear_content(window);
+        self.split_buy.jump_pill.hide(window);
+        self.split_buy.list.clear_content(window);
+        self.split_sell.jump_pill.hide(window);
+        self.split_sell.list.clear_content(window);
         self.sync_pressure_bar(window, theme, lang, 0.5, 0.5, true);
-    }
-
-    pub fn hit_test_hover(
-        &self,
-        window: &Window,
-        theme: &Theme,
-        lane: StreamLane,
-        position: LogicalPoint,
-        scroll_offset: usize,
-        rows: &VecDeque<DisplayRow>,
-    ) -> Option<(HoverTarget, LogicalRect)> {
-        let pool = self.pool(lane);
-        if !pool.shown || pool.visible_count == 0 {
-            return None;
-        }
-        let rect = window.node_screen_rect(pool.slot);
-        if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-            return None;
-        }
-        let px_x = position.x.value();
-        let px_y = position.y.value();
-        if px_x < rect.origin.x.value()
-            || px_x > rect.origin.x.value() + rect.size.width.value()
-            || px_y < rect.origin.y.value()
-            || px_y > rect.origin.y.value() + rect.size.height.value()
-        {
-            return None;
-        }
-        let eff_row_h = effective_row_height(window, theme);
-        let slot_f = (px_y - rect.origin.y.value()) / eff_row_h;
-        if slot_f < 0.0 {
-            return None;
-        }
-        let mut visible_slot = slot_f.floor() as usize;
-        if visible_slot >= pool.visible_count {
-            return None;
-        }
-        if let Some(slot) = pool.rows.get(visible_slot) {
-            let r = window.node_screen_rect(slot.row_node);
-            if r.size.height.value() > 1.0 {
-                let top = r.origin.y.value();
-                let bot = top + r.size.height.value();
-                if px_y >= bot && visible_slot + 1 < pool.visible_count {
-                    visible_slot += 1;
-                } else if px_y < top && visible_slot > 0 {
-                    visible_slot -= 1;
-                }
-            }
-        }
-        let index = scroll_offset + visible_slot;
-        let row = rows.get(index)?;
-        let (y, h) = row_node_vertical_span(
-            window,
-            pool.rows.get(visible_slot).map(|s| s.row_node),
-            rect,
-            eff_row_h,
-            visible_slot,
-        );
-        let row_rect = LogicalRect::new(rect.origin.x, px(y), rect.size.width, px(h));
-        Some((
-            HoverTarget {
-                lane,
-                index,
-                visible_slot,
-                row_key: row.key,
-            },
-            row_rect,
-        ))
-    }
-
-    pub fn sync_hover_overlays(
-        &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        target: Option<(HoverTarget, TradeSide)>,
-    ) {
-        let eff_row_h = effective_row_height(window, theme);
-        let hairline = row_inset_logical(window);
-        sync_lane_hover_overlay(
-            window,
-            theme,
-            &mut self.primary,
-            target,
-            eff_row_h,
-            hairline,
-        );
-        sync_lane_hover_overlay(
-            window,
-            theme,
-            &mut self.split_buy,
-            target,
-            eff_row_h,
-            hairline,
-        );
-        sync_lane_hover_overlay(
-            window,
-            theme,
-            &mut self.split_sell,
-            target,
-            eff_row_h,
-            hairline,
-        );
     }
 }
 
-fn mount_stream_pool(
+struct LaneSyncArgs<'a> {
+    theme: &'a Theme,
+    lang: &'a LanguageState,
+    params: SyncLaneParams,
+    flash_flags: FlashReconcileFlags,
+    candidates: &'a [FlashCandidate],
+    show_time: bool,
+}
+
+fn mount_trade_lane<const SPLIT: bool>(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     lane: StreamLane,
-    split_mode: bool,
     shown: bool,
     lang: &LanguageState,
     actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> StreamPool {
+) -> TradeLane<SPLIT> {
     let slot = ui.mount_box(
         parent,
-        if split_mode {
+        if SPLIT {
             split_lane_slot_layout()
         } else {
             stream_slot_layout(shown)
         },
         VisualStyle::default(),
     );
-    ui.set_a11y(
-        slot,
-        accesskit::Role::List,
-        match lane {
-            StreamLane::Primary => lang.text("widget.market_trades.table"),
-            StreamLane::SplitBuy => lang.text("widget.market_trades.buys_stream"),
-            StreamLane::SplitSell => lang.text("widget.market_trades.sells_stream"),
-        },
-        None,
-    );
 
-    let act_target = Rc::clone(&actions);
-    ui.window
-        .on_event(slot, EventPhase::Target, move |ev, _| match ev.event {
-            RoutedEvent::PointerMove { position, .. }
-            | RoutedEvent::PointerEnter { position, .. } => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::HoverMove(lane, position));
-                Propagation::Continue
-            }
-            RoutedEvent::PointerLeave => {
-                act_target.borrow_mut().push(ViewAction::HoverLeave(lane));
-                Propagation::Continue
-            }
-            RoutedEvent::Scroll { delta_y, .. } if delta_y.is_finite() && delta_y != 0.0 => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::Scroll(lane, delta_y));
-                Propagation::Stop
-            }
-            _ => Propagation::Continue,
-        });
-    let act_bubble = Rc::clone(&actions);
-    ui.window.on_event(slot, EventPhase::Bubble, move |ev, _| {
-        if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-            && delta_y.is_finite()
-            && delta_y != 0.0
-        {
-            act_bubble
-                .borrow_mut()
-                .push(ViewAction::Scroll(lane, delta_y));
-            return Propagation::Stop;
-        }
-        Propagation::Continue
-    });
-
-    let bars_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(bars_layer, true);
-    ui.set_a11y_hidden(bars_layer, true);
-
-    let hover_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(hover_layer, true);
-    ui.set_a11y_hidden(hover_layer, true);
-    let hover = mount_hover_overlay(ui, hover_layer);
-
-    let rows_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(rows_layer, true);
-
-    let jump_pill = mount_jump_pill(ui, slot, lane, split_mode, lang, Rc::clone(&actions));
-
+    let a11y_label = match lane {
+        StreamLane::Primary => lang.text("widget.market_trades.table"),
+        StreamLane::SplitBuy => lang.text("widget.market_trades.buys_stream"),
+        StreamLane::SplitSell => lang.text("widget.market_trades.sells_stream"),
+    };
+    let logical_h = logical_row_height(&ui.theme);
     let eff_row_h = effective_row_height(ui.window, &ui.theme);
-    let row_h_cell = Rc::new(Cell::new(eff_row_h));
-    let row_h_cb = Rc::clone(&row_h_cell);
-    let act_scroll = actions;
-    let scrollbar = OverlayScrollbar::vertical().mount(ui, slot, move |next_off| {
-        let row_h = row_h_cb.get().max(1.0);
-        let row_idx = (next_off / row_h).round().max(0.0) as usize;
-        act_scroll
-            .borrow_mut()
-            .push(ViewAction::SetScroll(lane, row_idx));
-    });
 
-    StreamPool {
-        lane,
-        split_mode,
+    let act_scroll = Rc::clone(&actions);
+    let act_hover = Rc::clone(&actions);
+    let list = VirtualList::<u64, TradeRowSlot<SPLIT>>::mount(
+        ui,
         slot,
-        bars_layer,
-        hover,
-        rows_layer,
+        VirtualListConfig::new(a11y_label)
+            .direction(StackDirection::TopDown)
+            .extent(RowExtent::Uniform(logical_h))
+            .overscan(0)
+            .hover_overlay(HoverOverlay::SingleRow)
+            .on_scroll(move |scroll_y| {
+                act_scroll
+                    .borrow_mut()
+                    .push(ViewAction::SetScrollPx(lane, scroll_y));
+            })
+            .on_hover(move |hovered| {
+                let target = hovered.map(|(&key, idx, _rect)| (idx, key));
+                act_hover
+                    .borrow_mut()
+                    .push(ViewAction::HoverRow(lane, target));
+            }),
+    );
+    ui.set_focusable(list.root(), FocusPolicy::None);
+
+    let act_jump = actions;
+    let jump_pill = FloatingNotice::new(lang.text("widget.market_trades.jump_latest"))
+        .anchor(FloatingNoticeAnchor::TopCenter)
+        .margin(px(6.0))
+        .leading_icon(IconName::ArrowLineUp)
+        .visible(false)
+        .mount_with(ui, slot, move || {
+            act_jump.borrow_mut().push(ViewAction::JumpToLatest(lane));
+        });
+
+    TradeLane {
+        lane,
+        slot,
+        list,
         jump_pill,
-        scrollbar,
-        row_h_cell,
-        rows: Vec::with_capacity(32),
-        keyed: KeyedSlotPool::with_capacity(0),
-        visible_count: 0,
         last_rect: LogicalRect::ZERO,
-        last_logical_row_h: logical_row_height(&ui.theme),
+        last_logical_row_h: logical_h,
         last_eff_row_h: eff_row_h,
-        show_time: !split_mode,
         shown,
-        prev_keys_scratch: Vec::with_capacity(32),
-        visible_scratch: Vec::with_capacity(32),
-        flash_scratch: Vec::with_capacity(32),
+        keys_scratch: Vec::with_capacity(256),
+        prev_keys_scratch: Vec::with_capacity(64),
+        visible_scratch: Vec::with_capacity(64),
+        flash_scratch: Vec::with_capacity(64),
     }
 }
 
-fn mount_jump_pill(
+fn sync_trade_lane<const SPLIT: bool>(
     ui: &mut UiContext<'_>,
-    parent: NodeId,
-    lane: StreamLane,
-    split_mode: bool,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> JumpPillDom {
-    let wrap = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .column()
-            .align_center()
-            .padding(LogicalEdges::xy(px(0.0), px(6.0)))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.set_local_layer(wrap, LocalLayer::Hud);
-    ui.window.set_pointer_transparent(wrap, true);
-    ui.set_a11y_hidden(wrap, true);
+    lane: &mut TradeLane<SPLIT>,
+    rows: &VecDeque<DisplayRow>,
+    flash: &mut TradeFlashTracker,
+    args: LaneSyncArgs<'_>,
+) {
+    let LaneSyncArgs {
+        theme,
+        lang,
+        params,
+        flash_flags,
+        candidates,
+        show_time,
+    } = args;
 
-    let pill_w = if split_mode { 104.0 } else { 124.0 };
-    let button = ui.mount_box(
-        wrap,
-        LayoutStyle::default()
-            .row()
-            .width(px(pill_w))
-            .height(ControlSize::Xs.height())
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .gap(px(4.0), px(0.0))
-            .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-            .overflow_hidden(),
-        jump_pill_visual(&ui.theme, false),
-    );
-    ui.set_local_layer(button, LocalLayer::Hud);
-    ui.set_cursor(button, Cursor::Pointer);
-    ui.set_focusable(button, FocusPolicy::TabStop);
-    ui.window.set_pointer_transparent(button, true);
-    ui.set_a11y(
-        button,
-        accesskit::Role::Button,
-        lang.text("widget.market_trades.jump_latest"),
-        None,
-    );
-    ui.set_a11y_hidden(button, true);
-    wire_click_handler(ui, button, false, move || {
-        actions.borrow_mut().push(ViewAction::JumpToLatest(lane));
-    });
+    let logical_h = logical_row_height(theme);
+    let eff_row_h = effective_row_height(ui.window, theme);
+    let bar_inset = row_inset_logical(ui.window);
+    lane.list.set_row_extent(RowExtent::Uniform(logical_h));
+    if let Some(target_y) = params.scroll_y_override {
+        let _ = lane.list.set_scroll_y(ui.window, target_y);
+    }
 
-    let icon = Icon::new(IconName::ArrowLineUp)
-        .size(IconSize::Xs.px())
-        .color(ui.theme.palette.accent)
-        .mount(ui, button);
-    ui.window.set_pointer_transparent(icon, true);
-    ui.set_a11y_hidden(icon, true);
-
-    let label = ui.mount_text_styled(
-        button,
-        SmolStr::new_static(""),
-        header_text_style(&ui.theme, ui.theme.palette.text_primary, TextAlign::Center),
-        LayoutStyle::default()
-            .flex_grow(1.0)
-            .flex_basis(px(0.0))
-            .min_width(px(0.0))
-            .overflow_hidden(),
+    let vp_rect = lane.list.viewport_rect(ui.window);
+    let measured_h = vp_rect.size.height.value();
+    let vp_h = if measured_h.is_finite() && measured_h > 0.5 {
+        measured_h
+    } else {
+        let fallback = ui.window.viewport().height.value();
+        if fallback.is_finite() && fallback > 0.5 {
+            fallback
+        } else {
+            0.0
+        }
+    };
+    let total_h = (rows.len() as f32 * eff_row_h).max(0.0);
+    let max_scroll = (total_h - vp_h).max(0.0);
+    let effective_scroll_y = clamp_f32(
+        params
+            .scroll_y_override
+            .unwrap_or_else(|| lane.list.scroll_y()),
+        0.0,
+        max_scroll,
     );
-    ui.window.set_pointer_transparent(label, true);
-    ui.set_a11y_hidden(label, true);
+    let (range_start, range_end) = if rows.is_empty() || !(vp_h.is_finite() && vp_h > 0.0) {
+        (0, 0)
+    } else {
+        let h = eff_row_h.max(1.0);
+        let first = (effective_scroll_y / h).floor().max(0.0) as usize;
+        let last = ((effective_scroll_y + vp_h) / h).ceil().max(0.0) as usize;
+        (first.min(rows.len()), last.min(rows.len()))
+    };
 
-    JumpPillDom {
-        button,
-        icon,
-        label,
-        visible: false,
-        last_text: SmolStr::new_static(""),
+    lane.keys_scratch.clear();
+    lane.keys_scratch.extend(rows.iter().map(|r| r.key));
+
+    lane.visible_scratch.clear();
+    lane.prev_keys_scratch.clear();
+    for idx in range_start..range_end {
+        if let Some(&row) = rows.get(idx) {
+            lane.visible_scratch.push(row);
+            let reused = lane.list.slot_for_key(&row.key).is_some();
+            lane.prev_keys_scratch
+                .push(if reused { Some(row.key) } else { None });
+        }
+    }
+
+    flash.reconcile_lane(
+        lane.lane,
+        &lane.visible_scratch,
+        &lane.prev_keys_scratch,
+        candidates,
+        flash_flags,
+        &mut lane.flash_scratch,
+    );
+
+    let mut row_ctx = TradeRowContext {
+        theme,
+        precision: params.precision,
+        tz_offset: params.tz_offset,
+        scale: params.scale,
+        show_time,
+        force_styles: params.force_styles,
+        bar_inset,
+        range_start,
+        flash_actions: &lane.flash_scratch,
+    };
+    if SPLIT {
+        SPLIT_MOUNT_SHOW_TIME.with(|c| c.set(show_time));
+    }
+    lane.list
+        .sync_uniform(ui, &lane.keys_scratch, |idx| rows[idx], &mut row_ctx);
+
+    if let Some(target_y) = params.scroll_y_override
+        && (lane.list.scroll_y() - target_y).abs() > 0.5
+        && lane.list.set_scroll_y(ui.window, target_y)
+    {
+        let final_start = lane.list.visible_range().start;
+        let mut resync_ctx = TradeRowContext {
+            theme,
+            precision: params.precision,
+            tz_offset: params.tz_offset,
+            scale: params.scale,
+            show_time,
+            force_styles: params.force_styles,
+            bar_inset,
+            range_start: final_start,
+            flash_actions: &[],
+        };
+        lane.list
+            .sync_uniform(ui, &lane.keys_scratch, |idx| rows[idx], &mut resync_ctx);
+    }
+
+    let should_show_jump = params.scroll_offset > 0 && !rows.is_empty();
+    if should_show_jump {
+        let text = if params.missed_live_count > 0 {
+            let display_count = params.missed_live_count.min(999);
+            t!(
+                lang.translate(),
+                "widget.market_trades.jump_latest_count",
+                count = display_count
+            )
+        } else {
+            lang.text("widget.market_trades.jump_latest")
+        };
+        lane.jump_pill.show(ui.window, text.as_str());
+    } else {
+        lane.jump_pill.hide(ui.window);
+    }
+
+    lane.last_rect = lane.list.viewport_rect(ui.window);
+    lane.last_logical_row_h = logical_h;
+    lane.last_eff_row_h = eff_row_h;
+}
+
+fn restyle_trade_lane<const SPLIT: bool>(
+    window: &mut Window,
+    theme: &Arc<Theme>,
+    lane: &mut TradeLane<SPLIT>,
+    jump_default_text: &str,
+) {
+    lane.list.sync_theme(window, theme);
+    lane.jump_pill.sync_theme(window, theme);
+    if !lane.jump_pill.is_visible() {
+        lane.jump_pill.set_text(window, jump_default_text);
     }
 }
 
-fn mount_hover_overlay(ui: &mut UiContext<'_>, parent: NodeId) -> HoverOverlayDom {
-    let row_veil = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(Color::WHITE.with_opacity(HOVER_ROW_OPACITY)),
-    );
-    let edge_line = mount_motion_quad(
-        ui,
-        parent,
-        VisualStyle::default().with_background(
-            ui.theme
-                .market_color(true)
-                .with_opacity(HOVER_EDGE_LINE_OPACITY),
-        ),
-    );
-    HoverOverlayDom {
-        row_veil,
-        edge_line,
-        visible: false,
-        last_side: None,
-    }
+fn lane_geometry_changed<const SPLIT: bool>(
+    window: &Window,
+    lane: &TradeLane<SPLIT>,
+    logical_h: f32,
+    eff_row_h: f32,
+) -> bool {
+    let rect = lane.list.viewport_rect(window);
+    !rects_close(rect, lane.last_rect)
+        || (logical_h - lane.last_logical_row_h).abs() > 0.05
+        || (eff_row_h - lane.last_eff_row_h).abs() > 0.01
 }
 
 fn mount_motion_quad(ui: &mut UiContext<'_>, parent: NodeId, vis: VisualStyle) -> NodeId {
@@ -1753,768 +2134,6 @@ fn mount_pressure_segment(ui: &mut UiContext<'_>, parent: NodeId, color: Color) 
             .with_background(color)
             .with_radius(ui.theme.radius.base),
     )
-}
-
-fn ensure_pool_capacity(
-    ui: &mut UiContext<'_>,
-    theme: &Theme,
-    pool: &mut StreamPool,
-    required: usize,
-    row_h: f32,
-) {
-    if pool.rows.len() >= required {
-        return;
-    }
-    let default_side = match pool.lane {
-        StreamLane::SplitSell => TradeSide::Sell,
-        StreamLane::Primary | StreamLane::SplitBuy => TradeSide::Buy,
-    };
-    let side_col = theme.market_color(default_side == TradeSide::Buy);
-    let bar_vis = volume_bar_visual(side_col, false);
-    let flash_vis = VisualStyle::default().with_background(side_col);
-    let whale_vis = VisualStyle::default().with_background(side_col);
-    let price_ts = numeric_text_style(theme, side_col, TextAlign::Start);
-    let amount_ts = numeric_text_style(theme, theme.palette.text_primary, TextAlign::End);
-    let time_ts = numeric_text_style(theme, theme.palette.text_secondary, TextAlign::End);
-    let (price_lay, amount_lay, time_lay) = if pool.split_mode {
-        (
-            split_price_col_layout(),
-            split_amount_col_layout(),
-            split_time_col_layout(pool.show_time),
-        )
-    } else {
-        (
-            single_price_col_layout(),
-            single_amount_col_layout(),
-            single_time_col_layout(),
-        )
-    };
-    let row_lay = data_row_layout(row_h, pool.split_mode);
-
-    while pool.rows.len() < required {
-        let slot_idx = pool.rows.len();
-        let volume_bar = mount_motion_quad(ui, pool.bars_layer, bar_vis.clone());
-        let flash_bar = mount_motion_quad(ui, pool.bars_layer, flash_vis.clone());
-        let whale_accent = mount_motion_quad(ui, pool.bars_layer, whale_vis.clone());
-
-        let row_node = ui.mount_box(
-            pool.rows_layer,
-            row_lay.clone(),
-            VisualStyle::default().with_opacity(0.0),
-        );
-        ui.window.set_pointer_transparent(row_node, true);
-        ui.set_a11y(
-            row_node,
-            accesskit::Role::Row,
-            format_smolstr!("row {slot_idx}"),
-            None,
-        );
-        ui.set_a11y_hidden(row_node, true);
-
-        let price_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            price_ts.clone(),
-            price_lay.clone(),
-        );
-        ui.window.set_pointer_transparent(price_node, true);
-        ui.set_a11y_hidden(price_node, true);
-
-        let amount_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            amount_ts.clone(),
-            amount_lay.clone(),
-        );
-        ui.window.set_pointer_transparent(amount_node, true);
-        ui.set_a11y_hidden(amount_node, true);
-
-        let time_node = ui.mount_text_styled(
-            row_node,
-            SmolStr::new_static(""),
-            time_ts.clone(),
-            time_lay.clone(),
-        );
-        ui.window.set_pointer_transparent(time_node, true);
-        ui.set_a11y_hidden(time_node, true);
-
-        pool.rows.push(RowSlotDom {
-            volume_bar,
-            flash_bar,
-            whale_accent,
-            row_node,
-            price_node,
-            amount_node,
-            time_node,
-            active: false,
-            bound_key: None,
-            last_price: None,
-            last_qty: None,
-            last_side: None,
-            last_ts: None,
-            last_whale: false,
-            last_price_places: None,
-            last_qty_places: None,
-            last_tz_secs: i32::MIN,
-            last_compact_time: pool.split_mode,
-            last_bar_side: Some(default_side),
-            last_bar_whale: false,
-            last_flash_side: Some(default_side == TradeSide::Buy),
-            flash_active: false,
-            whale_visible: false,
-            bar_initialized: false,
-            last_y: 0.0,
-            last_h: 0.0,
-            last_bar_x: 0.0,
-            last_bar_w: 0.0,
-            last_flash_x: 0.0,
-            last_flash_w: 0.0,
-            last_translate_y: 0.0,
-            last_a11y_index: Some(slot_idx),
-        });
-    }
-    pool.keyed.ensure_capacity(pool.rows.len());
-}
-
-struct PoolSyncContext<'a> {
-    theme: &'a Theme,
-    lang: &'a LanguageState,
-    params: SyncLaneParams,
-    flash_flags: FlashReconcileFlags,
-    candidates: &'a [FlashCandidate],
-}
-
-fn sync_stream_pool(
-    ui: &mut UiContext<'_>,
-    pool: &mut StreamPool,
-    rows: &VecDeque<DisplayRow>,
-    flash: &mut TradeFlashTracker,
-    ctx: PoolSyncContext<'_>,
-) {
-    let PoolSyncContext {
-        theme,
-        lang,
-        params,
-        flash_flags,
-        candidates,
-    } = ctx;
-    let SyncLaneParams {
-        scroll_offset,
-        missed_live_count,
-        cap,
-        precision,
-        tz_offset,
-        scale,
-        force_styles,
-        ..
-    } = params;
-    let logical_h = logical_row_height(theme);
-    let eff_row_h = effective_row_height(ui.window, theme);
-    pool.row_h_cell.set(eff_row_h);
-    let bar_inset = row_inset_logical(ui.window);
-    ensure_pool_capacity(ui, theme, pool, cap, logical_h);
-
-    let slot_rect = ui.window.node_screen_rect(pool.slot);
-    let logical_h_changed = (logical_h - pool.last_logical_row_h).abs() > 0.05;
-    pool.last_rect = slot_rect;
-    pool.last_logical_row_h = logical_h;
-    pool.last_eff_row_h = eff_row_h;
-
-    if logical_h_changed {
-        let lay = data_row_layout(logical_h, pool.split_mode);
-        for slot in &pool.rows {
-            let _ = ui.window.set_layout_style(slot.row_node, lay.clone());
-        }
-    }
-
-    let visible_end = (scroll_offset.saturating_add(cap)).min(rows.len());
-    pool.visible_scratch.clear();
-    if scroll_offset < visible_end {
-        for idx in scroll_offset..visible_end {
-            if let Some(&row) = rows.get(idx) {
-                pool.visible_scratch.push(row);
-            }
-        }
-    }
-
-    pool.keyed
-        .reconcile(pool.visible_scratch.iter().map(|r| r.key));
-    for &vac_slot in pool.keyed.vacated() {
-        deactivate_row_slot(ui.window, &mut pool.rows[vac_slot]);
-    }
-
-    pool.prev_keys_scratch.clear();
-    for binding in pool.keyed.bindings() {
-        pool.prev_keys_scratch.push(if binding.reused {
-            Some(binding.key)
-        } else {
-            None
-        });
-    }
-
-    flash.reconcile_lane(
-        pool.lane,
-        &pool.visible_scratch,
-        &pool.prev_keys_scratch,
-        candidates,
-        flash_flags,
-        &mut pool.flash_scratch,
-    );
-
-    let buy_col = theme.market_color(true);
-    let sell_col = theme.market_color(false);
-    let buy_price_ts = numeric_text_style(theme, buy_col, TextAlign::Start);
-    let sell_price_ts = numeric_text_style(theme, sell_col, TextAlign::Start);
-    let amount_ts = numeric_text_style(theme, theme.palette.text_primary, TextAlign::End);
-    let time_ts = numeric_text_style(theme, theme.palette.text_secondary, TextAlign::End);
-    let dim_col = theme.palette.text_dim;
-    let a11y_active = ui.window.is_a11y_active();
-
-    let price_places = precision.map(|p| p.price_decimals);
-    let qty_places = precision.map(|p| p.qty_decimals);
-    let tz_secs = tz_offset.whole_seconds();
-    let compact_time = pool.split_mode;
-    let show_time = pool.show_time;
-
-    let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
-    let left_edge = slot_rect.origin.x.value();
-    let slot_w = slot_rect.size.width.value();
-    let right_edge = left_edge + slot_w;
-
-    pool.visible_count = pool.visible_scratch.len();
-
-    let binding_count = pool.keyed.bindings().len().min(pool.visible_scratch.len());
-    for bind_i in 0..binding_count {
-        let binding = pool.keyed.bindings()[bind_i];
-        let phys_slot = binding.slot;
-        let vis_idx = binding.visible_index;
-        let row = pool.visible_scratch[vis_idx];
-        let is_buy = row.side == TradeSide::Buy;
-        let is_whale = scale.is_whale(row.qty_f64);
-        let volume_ratio = scale.volume_ratio(row.qty_f64);
-
-        let (vis_y, vis_h) = row_node_vertical_span(
-            ui.window,
-            pool.rows.get(vis_idx).map(|s| s.row_node),
-            slot_rect,
-            eff_row_h,
-            vis_idx,
-        );
-        let (phys_y, _) = row_node_vertical_span(
-            ui.window,
-            pool.rows.get(phys_slot).map(|s| s.row_node),
-            slot_rect,
-            eff_row_h,
-            phys_slot,
-        );
-        let translate_y = if has_rect { vis_y - phys_y } else { 0.0 };
-
-        let slot = &mut pool.rows[phys_slot];
-        let was_inactive = !slot.active;
-        if was_inactive {
-            slot.active = true;
-            let _ = ui
-                .window
-                .set_visual_style(slot.row_node, VisualStyle::default());
-            ui.window.set_a11y_hidden(slot.row_node, false);
-        }
-        if was_inactive || (slot.last_translate_y - translate_y).abs() > 0.05 {
-            if translate_y.abs() <= 0.05 {
-                ui.window
-                    .clear_motion_property(slot.row_node, PropertyKind::TranslateY);
-                slot.last_translate_y = 0.0;
-            } else {
-                ui.window
-                    .set_motion_scalar(slot.row_node, PropertyKind::TranslateY, translate_y);
-                slot.last_translate_y = translate_y;
-            }
-        }
-
-        let price_dirty = force_styles
-            || slot.last_price != Some(row.price)
-            || slot.last_side != Some(row.side)
-            || slot.last_price_places != price_places;
-        let amount_dirty = force_styles
-            || slot.last_qty != Some(row.quantity)
-            || slot.last_qty_places != qty_places;
-        let time_dirty = show_time
-            && (force_styles
-                || slot.last_ts != Some(row.timestamp)
-                || slot.last_tz_secs != tz_secs
-                || slot.last_compact_time != compact_time);
-
-        if price_dirty {
-            let text = format_trade_price(row.price, precision);
-            let ts = if is_buy {
-                buy_price_ts.clone()
-            } else {
-                sell_price_ts.clone()
-            };
-            ui.window
-                .set_text_content_paint_only(slot.price_node, TextContent::styled(text, ts));
-            slot.last_price = Some(row.price);
-            slot.last_price_places = price_places;
-        }
-        if amount_dirty {
-            let text = format_trade_amount(row.quantity, precision);
-            let spans = trailing_zero_spans(&text, dim_col);
-            ui.window.set_text_content_paint_only(
-                slot.amount_node,
-                TextContent {
-                    text,
-                    spans,
-                    style_override: Some(amount_ts.clone()),
-                    version: 1,
-                },
-            );
-            slot.last_qty = Some(row.quantity);
-            slot.last_qty_places = qty_places;
-        }
-        if time_dirty {
-            let text = if compact_time {
-                format_trade_time_sec(row.timestamp, tz_offset)
-            } else {
-                format_trade_time_ms(row.timestamp, tz_offset)
-            };
-            ui.window.set_text_content_paint_only(
-                slot.time_node,
-                TextContent::styled(text, time_ts.clone()),
-            );
-            slot.last_ts = Some(row.timestamp);
-            slot.last_tz_secs = tz_secs;
-            slot.last_compact_time = compact_time;
-        }
-
-        let row_a11y_idx = scroll_offset + vis_idx;
-        if a11y_active && slot.last_a11y_index != Some(row_a11y_idx) {
-            ui.window.set_a11y(
-                slot.row_node,
-                accesskit::Role::Row,
-                format_smolstr!("row {row_a11y_idx}"),
-                None,
-            );
-            slot.last_a11y_index = Some(row_a11y_idx);
-        }
-
-        slot.bound_key = Some(row.key);
-        slot.last_side = Some(row.side);
-        slot.last_whale = is_whale;
-
-        if has_rect {
-            let bar_y = vis_y + bar_inset;
-            let bar_h = (vis_h - bar_inset * 2.0).max(2.0);
-            let target_w = if volume_ratio > 0.002 {
-                (slot_w * volume_ratio.clamp(0.0, 1.0)).max(2.0)
-            } else {
-                0.0
-            };
-            let target_x = right_edge - target_w;
-            let side_col = if is_buy { buy_col } else { sell_col };
-
-            if force_styles
-                || slot.last_bar_side != Some(row.side)
-                || slot.last_bar_whale != is_whale
-            {
-                let _ = ui
-                    .window
-                    .set_visual_style(slot.volume_bar, volume_bar_visual(side_col, is_whale));
-                let _ = ui.window.set_visual_style(
-                    slot.whale_accent,
-                    VisualStyle::default().with_background(side_col),
-                );
-                slot.last_bar_side = Some(row.side);
-                slot.last_bar_whale = is_whale;
-            }
-
-            let y_changed = (slot.last_y - bar_y).abs() > 0.05 || !slot.bar_initialized;
-            let h_changed = (slot.last_h - bar_h).abs() > 0.05 || !slot.bar_initialized;
-
-            if y_changed {
-                ui.window
-                    .set_motion_scalar(slot.volume_bar, PropertyKind::RectY, bar_y);
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectY, bar_y);
-                ui.window
-                    .set_motion_scalar(slot.whale_accent, PropertyKind::RectY, bar_y);
-                slot.last_y = bar_y;
-            }
-            if h_changed {
-                ui.window
-                    .set_motion_scalar(slot.volume_bar, PropertyKind::RectH, bar_h);
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectH, bar_h);
-                ui.window
-                    .set_motion_scalar(slot.whale_accent, PropertyKind::RectH, bar_h);
-                slot.last_h = bar_h;
-            }
-
-            if !slot.bar_initialized
-                || (slot.last_bar_x - target_x).abs() > 0.25
-                || (slot.last_bar_w - target_w).abs() > 0.25
-            {
-                ui.window
-                    .set_motion_scalar(slot.volume_bar, PropertyKind::RectX, target_x);
-                ui.window
-                    .set_motion_scalar(slot.volume_bar, PropertyKind::RectW, target_w);
-                ui.window.set_motion_scalar(
-                    slot.volume_bar,
-                    PropertyKind::Opacity,
-                    if target_w > 0.0 { 1.0 } else { 0.0 },
-                );
-                slot.last_bar_x = target_x;
-                slot.last_bar_w = target_w;
-            }
-
-            if !slot.bar_initialized
-                || (slot.last_flash_x - left_edge).abs() > 0.05
-                || (slot.last_flash_w - slot_w).abs() > 0.05
-            {
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
-                ui.window
-                    .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
-                slot.last_flash_x = left_edge;
-                slot.last_flash_w = slot_w;
-            }
-
-            if is_whale {
-                if !slot.whale_visible
-                    || !slot.bar_initialized
-                    || (slot.last_flash_x - left_edge).abs() > 0.05
-                {
-                    ui.window
-                        .set_motion_scalar(slot.whale_accent, PropertyKind::RectX, left_edge);
-                    ui.window.set_motion_scalar(
-                        slot.whale_accent,
-                        PropertyKind::RectW,
-                        WHALE_ACCENT_WIDTH_PX,
-                    );
-                    ui.window
-                        .set_motion_scalar(slot.whale_accent, PropertyKind::Opacity, 1.0);
-                    slot.whale_visible = true;
-                }
-            } else if slot.whale_visible || !slot.bar_initialized {
-                ui.window
-                    .set_motion_scalar(slot.whale_accent, PropertyKind::Opacity, 0.0);
-                ui.window
-                    .set_motion_scalar(slot.whale_accent, PropertyKind::RectW, 0.0);
-                slot.whale_visible = false;
-            }
-
-            slot.bar_initialized = true;
-
-            let action = pool
-                .flash_scratch
-                .get(vis_idx)
-                .copied()
-                .unwrap_or(SlotFlashAction::EnsureOff);
-            apply_slot_flash(ui.window, theme, slot, action, force_styles);
-        } else {
-            ui.window
-                .set_motion_scalar(slot.volume_bar, PropertyKind::RectW, 0.0);
-            ui.window
-                .set_motion_scalar(slot.volume_bar, PropertyKind::Opacity, 0.0);
-            ui.window
-                .set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-            ui.window
-                .set_motion_scalar(slot.whale_accent, PropertyKind::Opacity, 0.0);
-            slot.bar_initialized = false;
-            slot.flash_active = false;
-            slot.whale_visible = false;
-        }
-    }
-
-    sync_jump_pill(
-        ui.window,
-        theme,
-        lang,
-        &mut pool.jump_pill,
-        scroll_offset > 0 && !rows.is_empty(),
-        missed_live_count,
-        force_styles,
-    );
-
-    let slot_h = slot_rect.size.height.value();
-    if !pool.shown || slot_h <= 0.5 {
-        pool.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
-    } else {
-        let effective_vp_len = if cap > 0 {
-            cap as f32 * eff_row_h
-        } else {
-            slot_h
-        };
-        pool.scrollbar.sync(
-            ui.window,
-            effective_vp_len,
-            rows.len() as f32 * eff_row_h,
-            scroll_offset as f32 * eff_row_h,
-        );
-    }
-}
-
-fn apply_slot_flash(
-    window: &mut Window,
-    theme: &Theme,
-    slot: &mut RowSlotDom,
-    action: SlotFlashAction,
-    force_styles: bool,
-) {
-    match action {
-        SlotFlashAction::TriggerFresh {
-            is_buy,
-            peak_opacity,
-            duration_s,
-        } => {
-            if force_styles || slot.last_flash_side != Some(is_buy) {
-                let col = theme.market_color(is_buy);
-                let _ = window
-                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
-                slot.last_flash_side = Some(is_buy);
-            }
-            window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
-            window.animate_scalar(
-                Some(slot.flash_bar),
-                PropertyKind::Opacity,
-                peak_opacity,
-                0.0,
-                TransitionCurve::Timed {
-                    duration_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-            slot.flash_active = true;
-        }
-        SlotFlashAction::KeepRunning => {
-            slot.flash_active = true;
-        }
-        SlotFlashAction::TransferRemaining {
-            is_buy,
-            from_opacity,
-            remaining_s,
-        } => {
-            if force_styles || slot.last_flash_side != Some(is_buy) {
-                let col = theme.market_color(is_buy);
-                let _ = window
-                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
-                slot.last_flash_side = Some(is_buy);
-            }
-            window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
-            window.animate_scalar(
-                Some(slot.flash_bar),
-                PropertyKind::Opacity,
-                from_opacity,
-                0.0,
-                TransitionCurve::Timed {
-                    duration_s: remaining_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-            slot.flash_active = true;
-        }
-        SlotFlashAction::EnsureOff => {
-            if slot.flash_active {
-                window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-                slot.flash_active = false;
-            }
-        }
-    }
-}
-
-fn sync_jump_pill(
-    window: &mut Window,
-    theme: &Theme,
-    lang: &LanguageState,
-    pill: &mut JumpPillDom,
-    should_show: bool,
-    missed_count: usize,
-    force_styles: bool,
-) {
-    if !should_show {
-        hide_jump_pill(window, theme, pill);
-        return;
-    }
-    let text = if missed_count > 0 {
-        let display_count = missed_count.min(999);
-        t!(
-            lang.translate(),
-            "widget.market_trades.jump_latest_count",
-            count = display_count
-        )
-    } else {
-        lang.text("widget.market_trades.jump_latest")
-    };
-    if !pill.visible || force_styles {
-        pill.visible = true;
-        let _ = window.set_visual_style(pill.button, jump_pill_visual(theme, true));
-        window.set_pointer_transparent(pill.button, false);
-        window.set_a11y_hidden(pill.button, false);
-        Icon::new(IconName::ArrowLineUp)
-            .size(px(11.0))
-            .color(theme.palette.accent)
-            .update_node(window, pill.icon, theme.palette.accent);
-    }
-    if force_styles || pill.last_text != text {
-        pill.last_text = text.clone();
-        window.set_text_content_paint_only(
-            pill.label,
-            TextContent::styled(
-                text.clone(),
-                header_text_style(theme, theme.palette.text_primary, TextAlign::Center),
-            ),
-        );
-        window.set_a11y(pill.button, accesskit::Role::Button, text, None);
-    }
-}
-
-fn hide_jump_pill(window: &mut Window, theme: &Theme, pill: &mut JumpPillDom) {
-    if !pill.visible {
-        return;
-    }
-    pill.visible = false;
-    pill.last_text = SmolStr::new_static("");
-    let _ = window.set_visual_style(pill.button, jump_pill_visual(theme, false));
-    window.set_pointer_transparent(pill.button, true);
-    window.set_a11y_hidden(pill.button, true);
-    window.set_text_paint_only(pill.label, "");
-}
-
-fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
-    if !slot.active && !slot.bar_initialized {
-        return;
-    }
-    slot.active = false;
-    slot.bound_key = None;
-    slot.last_price = None;
-    slot.last_qty = None;
-    slot.last_side = None;
-    slot.last_ts = None;
-    slot.last_whale = false;
-    slot.bar_initialized = false;
-    slot.flash_active = false;
-    slot.whale_visible = false;
-    slot.last_bar_w = 0.0;
-    slot.last_translate_y = 0.0;
-    let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
-    window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
-    window.set_a11y_hidden(slot.row_node, true);
-    window.set_text_paint_only(slot.price_node, "");
-    window.set_text_paint_only(slot.amount_node, "");
-    window.set_text_paint_only(slot.time_node, "");
-    window.set_motion_scalar(slot.volume_bar, PropertyKind::RectW, 0.0);
-    window.set_motion_scalar(slot.volume_bar, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(slot.whale_accent, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(slot.whale_accent, PropertyKind::RectW, 0.0);
-}
-
-fn clear_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool) {
-    pool.visible_count = 0;
-    pool.keyed.clear();
-    for slot in &mut pool.rows {
-        deactivate_row_slot(window, slot);
-    }
-    hide_hover_overlay(window, &mut pool.hover);
-    hide_jump_pill(window, theme, &mut pool.jump_pill);
-    pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
-}
-
-fn restyle_stream_pool(window: &mut Window, theme: &Theme, pool: &mut StreamPool, row_h: f32) {
-    pool.row_h_cell.set(effective_row_height(window, theme));
-    pool.scrollbar.sync_theme(window, theme);
-    let lay = data_row_layout(row_h, pool.split_mode);
-    for slot in &mut pool.rows {
-        let _ = window.set_layout_style(slot.row_node, lay.clone());
-        slot.last_bar_side = None;
-        slot.last_flash_side = None;
-    }
-    pool.hover.last_side = None;
-    if pool.jump_pill.visible {
-        let _ = window.set_visual_style(pool.jump_pill.button, jump_pill_visual(theme, true));
-        Icon::new(IconName::ArrowLineUp)
-            .size(px(11.0))
-            .color(theme.palette.accent)
-            .update_node(window, pool.jump_pill.icon, theme.palette.accent);
-    }
-}
-
-fn sync_lane_hover_overlay(
-    window: &mut Window,
-    theme: &Theme,
-    pool: &mut StreamPool,
-    target: Option<(HoverTarget, TradeSide)>,
-    eff_row_h: f32,
-    hairline: f32,
-) {
-    let Some((t, side)) = target.filter(|(t, _)| t.lane == pool.lane) else {
-        hide_hover_overlay(window, &mut pool.hover);
-        return;
-    };
-    if !pool.shown || pool.visible_count == 0 || t.visible_slot >= pool.visible_count {
-        hide_hover_overlay(window, &mut pool.hover);
-        return;
-    }
-    let rect = window.node_screen_rect(pool.slot);
-    if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-        hide_hover_overlay(window, &mut pool.hover);
-        return;
-    }
-
-    let (row_y, row_h) = row_node_vertical_span(
-        window,
-        pool.rows.get(t.visible_slot).map(|s| s.row_node),
-        rect,
-        eff_row_h,
-        t.visible_slot,
-    );
-    if pool.hover.last_side != Some(side) {
-        let col = theme.market_color(side == TradeSide::Buy);
-        let _ = window.set_visual_style(
-            pool.hover.edge_line,
-            VisualStyle::default().with_background(col.with_opacity(HOVER_EDGE_LINE_OPACITY)),
-        );
-        pool.hover.last_side = Some(side);
-    }
-    set_motion_rect(
-        window,
-        pool.hover.row_veil,
-        rect.origin.x.value(),
-        row_y,
-        rect.size.width.value(),
-        row_h,
-    );
-    window.set_motion_scalar(pool.hover.row_veil, PropertyKind::Opacity, 1.0);
-    set_motion_rect(
-        window,
-        pool.hover.edge_line,
-        rect.origin.x.value(),
-        row_y + row_h - hairline,
-        rect.size.width.value(),
-        hairline,
-    );
-    window.set_motion_scalar(pool.hover.edge_line, PropertyKind::Opacity, 1.0);
-    pool.hover.visible = true;
-}
-
-fn hide_hover_overlay(window: &mut Window, hover: &mut HoverOverlayDom) {
-    if !hover.visible {
-        return;
-    }
-    hover.visible = false;
-    window.set_motion_scalar(hover.row_veil, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(hover.row_veil, PropertyKind::RectW, 0.0);
-    window.set_motion_scalar(hover.edge_line, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(hover.edge_line, PropertyKind::RectW, 0.0);
-}
-
-fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h: f32) {
-    window.set_motion_scalar(node, PropertyKind::RectX, x);
-    window.set_motion_scalar(node, PropertyKind::RectY, y);
-    window.set_motion_scalar(node, PropertyKind::RectW, w);
-    window.set_motion_scalar(node, PropertyKind::RectH, h);
 }
 
 const fn mode_index(mode: MarketTradesDisplayMode) -> usize {
@@ -2579,116 +2198,6 @@ fn mount_mode_segmented(
     (handle, glyphs)
 }
 
-fn apply_agg_button_style(
-    window: &mut Window,
-    theme: &Theme,
-    button: NodeId,
-    label: NodeId,
-    text: &SmolStr,
-    active: bool,
-) {
-    let p = theme.palette;
-    let (bg, hover_bg, press_bg, fg) = if active {
-        (
-            p.accent_soft,
-            p.accent_soft_hover,
-            p.accent_soft_press,
-            p.accent,
-        )
-    } else {
-        (p.control, p.control_hover, p.control_press, p.text_primary)
-    };
-    let _ = window.set_visual_style(
-        button,
-        VisualStyle::default()
-            .with_background(bg)
-            .with_radius(theme.radius.base),
-    );
-    window.set_a11y_toggled(
-        button,
-        Some(if active {
-            accesskit::Toggled::True
-        } else {
-            accesskit::Toggled::False
-        }),
-    );
-    window.set_text_content_paint_only(
-        label,
-        TextContent::styled(
-            text.clone(),
-            header_text_style(theme, fg, TextAlign::Center),
-        ),
-    );
-    let st = NodeStateStyle::default()
-        .with_rest(StateStyleTarget::default().with_fill(bg))
-        .with_hover(StateStyleTarget::default().with_fill(hover_bg))
-        .with_pressed(StateStyleTarget::default().with_fill(press_bg))
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s);
-    window.set_state_style(button, st);
-}
-
-fn pool_geometry_changed(
-    window: &Window,
-    pool: &StreamPool,
-    logical_h: f32,
-    eff_row_h: f32,
-    inset: f32,
-) -> bool {
-    let rect = window.node_screen_rect(pool.slot);
-    !rects_close(rect, pool.last_rect)
-        || (logical_h - pool.last_logical_row_h).abs() > 0.05
-        || (eff_row_h - pool.last_eff_row_h).abs() > 0.01
-        || pool_bar_alignment_stale(window, pool, inset)
-}
-
-fn pool_bar_alignment_stale(window: &Window, pool: &StreamPool, inset: f32) -> bool {
-    if !pool.shown || pool.visible_count == 0 {
-        return false;
-    }
-    let check = |vis_idx: usize| {
-        let Some(binding) = pool.keyed.bindings().get(vis_idx) else {
-            return false;
-        };
-        let Some(slot) = pool.rows.get(binding.slot) else {
-            return false;
-        };
-        if !slot.bar_initialized {
-            return false;
-        }
-        let Some(layout_row) = pool.rows.get(vis_idx) else {
-            return false;
-        };
-        let r = window.node_screen_rect(layout_row.row_node);
-        if r.size.height.value() <= 1.0 {
-            return false;
-        }
-        let expected_y = r.origin.y.value() + inset;
-        let expected_h = (r.size.height.value() - inset * 2.0).max(2.0);
-        (slot.last_y - expected_y).abs() > 0.05 || (slot.last_h - expected_h).abs() > 0.05
-    };
-    check(0) || check(pool.visible_count - 1)
-}
-
-fn row_node_vertical_span(
-    window: &Window,
-    row_node: Option<NodeId>,
-    slot_rect: LogicalRect,
-    eff_row_h: f32,
-    slot_idx: usize,
-) -> (f32, f32) {
-    if let Some(node) = row_node {
-        let r = window.node_screen_rect(node);
-        if r.size.height.value() > 1.0 {
-            return (r.origin.y.value(), r.size.height.value());
-        }
-    }
-    (
-        slot_rect.origin.y.value() + slot_idx as f32 * eff_row_h,
-        eff_row_h,
-    )
-}
-
 pub fn effective_row_height(window: &Window, theme: &Theme) -> f32 {
     let logical_h = logical_row_height(theme);
     let dpr = window.scale().value().max(1.0);
@@ -2702,24 +2211,6 @@ fn logical_row_height(theme: &Theme) -> f32 {
 fn row_inset_logical(window: &Window) -> f32 {
     let dpr = window.scale().value().max(1.0);
     snap_hairline_px(1.0, dpr) / dpr
-}
-
-fn volume_bar_visual(side_col: Color, is_whale: bool) -> VisualStyle {
-    let (start_alpha, end_alpha) = if is_whale { (0.07, 0.28) } else { (0.03, 0.16) };
-    VisualStyle::default().with_gradient(GradientStyle {
-        kind: GradientKind::Horizontal,
-        start: side_col.with_opacity(start_alpha),
-        end: side_col.with_opacity(end_alpha),
-    })
-}
-
-fn jump_pill_visual(theme: &Theme, visible: bool) -> VisualStyle {
-    let p = theme.palette;
-    VisualStyle::default()
-        .with_background(blend_over(p.glass_floating, p.canvas))
-        .with_radius(theme.radius.base)
-        .with_shadow(p.shadow_floating)
-        .with_opacity(if visible { 1.0 } else { 0.0 })
 }
 
 fn single_header_row_layout(shown: bool) -> LayoutStyle {
@@ -2793,19 +2284,6 @@ fn split_lane_slot_layout() -> LayoutStyle {
         .overflow_hidden()
 }
 
-fn data_row_layout(row_h: f32, split_mode: bool) -> LayoutStyle {
-    let pad_x = if split_mode { 6.0 } else { 8.0 };
-    LayoutStyle::default()
-        .row()
-        .width_percent(1.0)
-        .height(px(row_h))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(pad_x), px(0.0)))
-        .align_center()
-        .gap(px(4.0), px(0.0))
-        .overflow_hidden()
-}
-
 fn single_price_col_layout() -> LayoutStyle {
     LayoutStyle::default()
         .flex_grow(1.1)
@@ -2863,41 +2341,12 @@ fn header_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle
     ts
 }
 
-fn numeric_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Numeric, color);
-    ts.align = align;
-    ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
-    ts
-}
-
 fn pressure_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
     let mut ts = theme.text_style(TextRole::NumericCompact, color);
     ts.align = align;
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Clip;
     ts
-}
-
-fn trailing_zero_spans(text: &str, dim_color: Color) -> Vec<TextSpan> {
-    let Some(dot) = text.find('.') else {
-        return Vec::new();
-    };
-    let frac = &text[dot + 1..];
-    let trimmed = frac.trim_end_matches('0').len();
-    if trimmed < frac.len() {
-        vec![TextSpan {
-            start: dot + 1 + trimmed,
-            end: text.len(),
-            color: Some(dim_color),
-            font_weight: None,
-            font_slant: None,
-            underline: None,
-        }]
-    } else {
-        Vec::new()
-    }
 }
 
 pub fn price_column_label(meta: Option<&ListingDisplayMeta>, lang: &LanguageState) -> SmolStr {

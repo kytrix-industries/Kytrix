@@ -26,8 +26,8 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     color::Color,
+    controls::icon::IconName,
     event::{KeyCode, Modifiers},
-    kit::icon::IconName,
     resources::ResourceId,
     tree::NodeId,
 };
@@ -93,7 +93,7 @@ fn subtree_chart_count(win: &Window, root: NodeId) -> usize {
     let mut stack = vec![root];
     let mut count = 0usize;
     while let Some(node) = stack.pop() {
-        if win.chart_content(node).is_some() {
+        if win.canvas_content(node).is_some() {
             count += 1;
         }
         stack.extend(win.children(node));
@@ -203,7 +203,7 @@ fn statusbar_unified_button_zero_beacons_network_summary_and_hysteresis() {
         assert_eq!(
             subtree_chart_count(win, right_slot),
             0,
-            "StatusBar right_slot must contain zero StatusBeacon/ChartContent nodes"
+            "StatusBar right_slot must contain zero StatusBeacon/CanvasContent nodes"
         );
         assert!(h.shell.statusbar().right_slot_chip_nodes().is_empty());
         assert!(h.shell.statusbar().right_slot_divider_node().is_none());
@@ -718,7 +718,7 @@ fn connection_center_venue_cards_layout_all_states_icons_tooltips_and_error_bann
             assert_eq!(
                 subtree_chart_count(win, card),
                 0,
-                "Connection Center popover must contain zero StatusBeacon/ChartContent nodes"
+                "Connection Center popover must contain zero StatusBeacon/CanvasContent nodes"
             );
 
             for (idx, &venue) in VenueId::ALL.iter().enumerate() {

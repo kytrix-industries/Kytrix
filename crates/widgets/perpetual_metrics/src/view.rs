@@ -9,19 +9,20 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::PropertyKind,
     app::{LocalLayer, Window},
-    chart::ChartContent,
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
+        icon::IconName,
         pane::PaneToolbar,
+        plot::frame::{PlotAxisTick, PlotFrame, PlotFrameConfig, PlotFrameHandle, PlotFrameSync},
         select::{Select, SelectHandle, SelectOption},
     },
     event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextStyle, TextWrap},
@@ -142,10 +143,7 @@ pub struct StatsView<M: PerpetualMetric> {
     last_hover_left_label: SmolStr,
     last_hover_left_y: f32,
 
-    plot_canvas_box: NodeId,
-    base_chart_node: NodeId,
-    hover_chart_node: NodeId,
-    hover_chart_non_empty: bool,
+    plot_frame: PlotFrameHandle,
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     crosshair_shown: bool,
@@ -166,11 +164,6 @@ pub struct StatsView<M: PerpetualMetric> {
     jump_latest_btn: ButtonHandle,
     jump_latest_visible: bool,
 
-    right_axis_divider: NodeId,
-    right_y_ticks: [NodeId; RIGHT_Y_TICK_POOL],
-    right_y_tick_y: [f32; RIGHT_Y_TICK_POOL],
-    right_y_tick_occluded: [bool; RIGHT_Y_TICK_POOL],
-    right_y_tick_labels: [SmolStr; RIGHT_Y_TICK_POOL],
     latest_right_badge: NodeId,
     latest_right_text: NodeId,
     latest_right_shown: bool,
@@ -394,40 +387,29 @@ impl<M: PerpetualMetric> StatsView<M> {
             VisualStyle::default().with_background(p.divider),
         );
 
-        let plot_canvas_box = ui.mount_box(
+        let plot_frame_slot = ui.mount_box(
             plot_row,
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
                 .height_percent(1.0)
                 .min_size(px(0.0), px(0.0))
-                .relative()
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        ui.set_cursor(plot_canvas_box, Cursor::Crosshair);
-        ui.set_a11y(
-            plot_canvas_box,
-            accesskit::Role::Canvas,
-            lang.text("widget.perpetual_metrics.chart"),
-            None,
+        let plot_frame = PlotFrame::mount(
+            ui,
+            plot_frame_slot,
+            PlotFrameConfig::new(lang.text("widget.perpetual_metrics.chart"))
+                .left_axis_width(None)
+                .right_axis_width(Some(RIGHT_AXIS_WIDTH_PX))
+                .x_axis_height(0.0)
+                .max_y_ticks(RIGHT_Y_TICK_POOL)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false),
         );
-
-        let base_chart_node = ui.mount_chart(
-            plot_canvas_box,
-            ChartContent::default(),
-            LayoutStyle::default().fill(),
-        );
-        ui.set_local_layer(base_chart_node, LocalLayer::Base);
-        ui.window.set_pointer_transparent(base_chart_node, true);
-
-        let hover_chart_node = ui.mount_chart(
-            plot_canvas_box,
-            ChartContent::default(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)),
-        );
-        ui.set_local_layer(hover_chart_node, LocalLayer::Overlay);
-        ui.window.set_pointer_transparent(hover_chart_node, true);
+        let plot_canvas_box = plot_frame.plot_host();
+        let right_axis_col = plot_frame.right_axis_node().expect("right axis");
 
         let ch_vis = VisualStyle::default().with_background(p.text_muted.with_opacity(0.45));
         let crosshair_v = ui.mount_box(
@@ -563,38 +545,6 @@ impl<M: PerpetualMetric> StatsView<M> {
             });
         ui.window
             .set_tooltip(jump_latest_btn.root(), Some(jump_label));
-
-        let right_axis_divider = ui.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .width(px(1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(p.divider),
-        );
-
-        let right_axis_col = ui.mount_box(
-            plot_row,
-            LayoutStyle::default()
-                .column()
-                .width(px(RIGHT_AXIS_WIDTH_PX))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let right_y_tick_style = compact_numeric_style(&theme, p.text_secondary, TextAlign::Start);
-        let right_y_ticks = std::array::from_fn(|_| {
-            let n = ui.mount_text_styled(
-                right_axis_col,
-                "",
-                right_y_tick_style.clone(),
-                LayoutStyle::default().display_none(),
-            );
-            ui.window.set_pointer_transparent(n, true);
-            n
-        });
 
         let latest_right_badge = ui.mount_box(
             right_axis_col,
@@ -738,10 +688,7 @@ impl<M: PerpetualMetric> StatsView<M> {
             hover_left_shown: false,
             last_hover_left_label: SmolStr::new_static(""),
             last_hover_left_y: f32::NAN,
-            plot_canvas_box,
-            base_chart_node,
-            hover_chart_node,
-            hover_chart_non_empty: false,
+            plot_frame,
             crosshair_v,
             crosshair_h,
             crosshair_shown: false,
@@ -759,11 +706,6 @@ impl<M: PerpetualMetric> StatsView<M> {
             jump_latest_panel,
             jump_latest_btn,
             jump_latest_visible: false,
-            right_axis_divider,
-            right_y_ticks,
-            right_y_tick_y: [f32::NAN; RIGHT_Y_TICK_POOL],
-            right_y_tick_occluded: [false; RIGHT_Y_TICK_POOL],
-            right_y_tick_labels: std::array::from_fn(|_| SmolStr::new_static("")),
             latest_right_badge,
             latest_right_text,
             latest_right_shown: false,
@@ -800,11 +742,11 @@ impl<M: PerpetualMetric> StatsView<M> {
     }
 
     pub const fn base_chart_node(&self) -> NodeId {
-        self.base_chart_node
+        self.plot_frame.base_canvas_node()
     }
 
     pub const fn hover_chart_node(&self) -> NodeId {
-        self.hover_chart_node
+        self.plot_frame.hover_canvas_node()
     }
 
     pub const fn jump_latest_node(&self) -> NodeId {
@@ -820,7 +762,7 @@ impl<M: PerpetualMetric> StatsView<M> {
     }
 
     pub const fn plot_canvas_box(&self) -> NodeId {
-        self.plot_canvas_box
+        self.plot_frame.plot_host()
     }
 
     pub const fn x_axis_row(&self) -> NodeId {
@@ -852,10 +794,10 @@ impl<M: PerpetualMetric> StatsView<M> {
     }
 
     pub fn measure_plot_size(&self, window: &Window) -> Option<LogicalSize> {
-        let geom = window.node_geometry(self.plot_canvas_box)?;
+        let geom = window.node_geometry(self.plot_frame.plot_host())?;
         let w = geom.world_rect.size.width.value();
         let h = geom.world_rect.size.height.value();
-        (w > 10.0 && h > 10.0).then_some(geom.world_rect.size)
+        (w.is_finite() && h.is_finite() && w > 10.0 && h > 10.0).then_some(geom.world_rect.size)
     }
 
     pub fn estimate_plot_size(&self, window: &Window) -> LogicalSize {
@@ -872,9 +814,13 @@ impl<M: PerpetualMetric> StatsView<M> {
     }
 
     pub fn to_canvas_local(&self, window: &Window, screen: LogicalPoint) -> Option<(f32, f32)> {
-        let geom = window.node_geometry(self.plot_canvas_box)?;
+        let geom = window.node_geometry(self.plot_frame.plot_host())?;
         let rect = geom.world_rect;
-        if rect.size.width.value() <= 10.0 || rect.size.height.value() <= 10.0 {
+        if !(rect.size.width.value().is_finite()
+            && rect.size.height.value().is_finite()
+            && rect.size.width.value() > 10.0
+            && rect.size.height.value() > 10.0)
+        {
             return None;
         }
         Some((
@@ -988,9 +934,9 @@ impl<M: PerpetualMetric> StatsView<M> {
         let r = theme.radius.base;
 
         ctx.set_visual_style(self.body_root, VisualStyle::default());
+        self.plot_frame.sync_theme(ctx.window, &theme);
         let div_vis = VisualStyle::default().with_background(p.divider);
         ctx.set_visual_style(self.left_axis_divider, div_vis.clone());
-        ctx.set_visual_style(self.right_axis_divider, div_vis.clone());
         ctx.set_visual_style(self.x_axis_divider, div_vis);
 
         let ch_vis = VisualStyle::default().with_background(p.text_muted.with_opacity(0.45));
@@ -1014,9 +960,6 @@ impl<M: PerpetualMetric> StatsView<M> {
         self.latest_right_bg = None;
         self.left_y_tick_color = None;
 
-        for &n in &self.right_y_ticks {
-            ctx.window.set_text_color(n, p.text_secondary);
-        }
         for &n in &self.x_ticks {
             ctx.window.set_text_color(n, p.text_muted);
         }
@@ -1078,7 +1021,7 @@ impl<M: PerpetualMetric> StatsView<M> {
                 lang.text("widget.perpetual_metrics.countdown"),
             );
             ctx.window.set_a11y_label(
-                self.plot_canvas_box,
+                self.plot_frame.plot_host(),
                 lang.text("widget.perpetual_metrics.chart"),
             );
         } else {
@@ -1174,11 +1117,9 @@ impl<M: PerpetualMetric> StatsView<M> {
     }
 
     pub fn clear_chart_surface(&mut self, window: &mut Window) {
-        window.set_chart(self.base_chart_node, ChartContent::default());
-        if self.hover_chart_non_empty {
-            self.hover_chart_non_empty = false;
-            window.set_chart(self.hover_chart_node, ChartContent::default());
-        }
+        self.plot_frame.clear_base_canvas(window);
+        self.plot_frame.clear_hover_canvas(window);
+        self.plot_frame.sync_data(window, PlotFrameSync::default());
         self.set_left_axis_visible(window, false);
         self.hide_crosshair_and_pills(window);
         self.hide_hud(window);
@@ -1196,8 +1137,6 @@ impl<M: PerpetualMetric> StatsView<M> {
         canvas_h: f32,
         show_jump_latest: bool,
     ) {
-        window.set_chart(self.base_chart_node, std::mem::take(&mut scene.content));
-
         self.set_left_axis_visible(window, scene.left_axis.is_some());
         if let Some(left) = &scene.left_axis {
             self.sync_left_axis_ticks(window, left, canvas_h);
@@ -1212,7 +1151,44 @@ impl<M: PerpetualMetric> StatsView<M> {
             scene.latest_right_badge.as_ref(),
             canvas_h,
         );
-        self.sync_right_axis_ticks(window, &scene.right_axis, canvas_h, badge_span);
+        let max_y = (canvas_h - Y_TICK_HEIGHT_PX).max(0.0);
+        let mut right_ticks_buf = [PlotAxisTick {
+            pos_px: f32::NAN,
+            label: "",
+        }; RIGHT_Y_TICK_POOL];
+        let mut right_ticks_len = 0usize;
+        let mut last_bot = f32::NEG_INFINITY;
+        for tick in &scene.right_axis.ticks {
+            if right_ticks_len >= RIGHT_Y_TICK_POOL {
+                break;
+            }
+            let ty = clamp_f32(tick.y - Y_TICK_HEIGHT_PX * 0.5, 0.0, max_y).round();
+            if ty < last_bot + 2.0 {
+                continue;
+            }
+            last_bot = ty + Y_TICK_HEIGHT_PX;
+            let occ = badge_span
+                .is_some_and(|(b_top, b_bot)| ty < b_bot && (ty + Y_TICK_HEIGHT_PX) > b_top);
+            if occ {
+                continue;
+            }
+            right_ticks_buf[right_ticks_len] = PlotAxisTick {
+                pos_px: ty + Y_TICK_HEIGHT_PX * 0.5,
+                label: tick.label.as_str(),
+            };
+            right_ticks_len += 1;
+        }
+        self.plot_frame.sync_data(
+            window,
+            PlotFrameSync {
+                base_canvas: Some(std::mem::take(&mut scene.content)),
+                hover_canvas: None,
+                left_ticks: &[],
+                right_ticks: &right_ticks_buf[..right_ticks_len],
+                x_ticks: &[],
+                show_back_to_latest: false,
+            },
+        );
         self.sync_x_ticks(window, &scene.x_ticks, canvas_w);
         if !self.last_hud_canvas_w.is_finite() || (canvas_w - self.last_hud_canvas_w).abs() > 0.5 {
             self.last_hud_canvas_w = canvas_w;
@@ -1235,10 +1211,7 @@ impl<M: PerpetualMetric> StatsView<M> {
         canvas_h: f32,
     ) {
         let Some(frame) = hover else {
-            if self.hover_chart_non_empty {
-                self.hover_chart_non_empty = false;
-                window.set_chart(self.hover_chart_node, ChartContent::default());
-            }
+            self.plot_frame.clear_hover_canvas(window);
             self.hide_crosshair_and_pills(window);
             if let Some(hud) = rest_hud {
                 self.sync_hud(window, theme, hud);
@@ -1246,8 +1219,8 @@ impl<M: PerpetualMetric> StatsView<M> {
             return;
         };
 
-        self.hover_chart_non_empty = true;
-        window.set_chart(self.hover_chart_node, frame.hover_content);
+        self.plot_frame
+            .set_hover_canvas(window, frame.hover_content);
         let dpr = window.scale().value().max(1.0);
         let vx = snap_physical(frame.snapped_x, dpr);
         let cy = snap_physical(frame.crosshair_y, dpr);
@@ -1467,71 +1440,6 @@ impl<M: PerpetualMetric> StatsView<M> {
                 let _ = window
                     .set_layout_style(self.left_y_ticks[i], LayoutStyle::default().display_none());
                 window.set_text_paint_only(self.left_y_ticks[i], "");
-            }
-        }
-    }
-
-    fn sync_right_axis_ticks(
-        &mut self,
-        window: &mut Window,
-        axis: &YAxisGeometry,
-        canvas_h: f32,
-        badge_span: Option<(f32, f32)>,
-    ) {
-        let max_y = (canvas_h - Y_TICK_HEIGHT_PX).max(0.0);
-        let mut used = 0usize;
-        let mut last_bot = f32::NEG_INFINITY;
-        for tick in &axis.ticks {
-            if used >= RIGHT_Y_TICK_POOL {
-                break;
-            }
-            let ty = clamp_f32(tick.y - Y_TICK_HEIGHT_PX * 0.5, 0.0, max_y).round();
-            if ty < last_bot + 2.0 {
-                continue;
-            }
-            last_bot = ty + Y_TICK_HEIGHT_PX;
-            let occ = badge_span
-                .is_some_and(|(b_top, b_bot)| ty < b_bot && (ty + Y_TICK_HEIGHT_PX) > b_top);
-            let node = self.right_y_ticks[used];
-            if occ {
-                if self.right_y_tick_y[used].is_finite() || !self.right_y_tick_occluded[used] {
-                    self.right_y_tick_y[used] = ty;
-                    self.right_y_tick_occluded[used] = true;
-                    let _ = window.set_layout_style(node, LayoutStyle::default().display_none());
-                    if !self.right_y_tick_labels[used].is_empty() {
-                        self.right_y_tick_labels[used] = SmolStr::new_static("");
-                        window.set_text_paint_only(node, "");
-                    }
-                }
-            } else {
-                if self.right_y_tick_labels[used] != tick.label {
-                    self.right_y_tick_labels[used] = tick.label.clone();
-                    window.set_text_paint_only(node, tick.label.clone());
-                }
-                if self.right_y_tick_y[used] != ty || self.right_y_tick_occluded[used] {
-                    self.right_y_tick_y[used] = ty;
-                    self.right_y_tick_occluded[used] = false;
-                    let _ = window.set_layout_style(
-                        node,
-                        LayoutStyle::default()
-                            .absolute()
-                            .inset_xy(px(6.0), px(ty))
-                            .width(px(RIGHT_AXIS_WIDTH_PX - 8.0)),
-                    );
-                }
-            }
-            used += 1;
-        }
-        for i in used..RIGHT_Y_TICK_POOL {
-            if self.right_y_tick_y[i].is_finite() || self.right_y_tick_occluded[i] {
-                self.right_y_tick_y[i] = f32::NAN;
-                self.right_y_tick_occluded[i] = false;
-                let _ = window
-                    .set_layout_style(self.right_y_ticks[i], LayoutStyle::default().display_none());
-                if !self.right_y_tick_labels[i].is_empty() {
-                    self.right_y_tick_labels[i] = SmolStr::new_static("");
-                    window.set_text_paint_only(self.right_y_ticks[i], "");
-                }
             }
         }
     }
@@ -1888,18 +1796,6 @@ impl<M: PerpetualMetric> StatsView<M> {
 
     fn hide_all_ticks(&mut self, window: &mut Window) {
         self.hide_left_ticks(window);
-        for i in 0..RIGHT_Y_TICK_POOL {
-            if self.right_y_tick_y[i].is_finite() || self.right_y_tick_occluded[i] {
-                self.right_y_tick_y[i] = f32::NAN;
-                self.right_y_tick_occluded[i] = false;
-                let _ = window
-                    .set_layout_style(self.right_y_ticks[i], LayoutStyle::default().display_none());
-                if !self.right_y_tick_labels[i].is_empty() {
-                    self.right_y_tick_labels[i] = SmolStr::new_static("");
-                    window.set_text_paint_only(self.right_y_ticks[i], "");
-                }
-            }
-        }
         for i in 0..X_TICK_POOL {
             if self.x_tick_x[i].is_finite() {
                 self.x_tick_x[i] = f32::NAN;
@@ -2060,7 +1956,7 @@ fn hud_label_style(theme: &Theme, color: Color) -> TextStyle {
 fn jump_panel_visual(theme: &Theme) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
-        .with_background(blend_over(p.glass_floating, p.canvas))
+        .with_background(blend_over(p.glass_floating, p.window_backdrop))
         .with_radius(theme.radius.base)
         .with_shadow(p.shadow_tooltip)
 }

@@ -11,7 +11,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
-use ui::{kit::icon::IconName, math::LogicalPoint};
+use ui::controls::icon::IconName;
 use widget::services::{LanguageState, WidgetHost};
 
 use crate::{
@@ -246,13 +246,11 @@ pub struct CachedEntryFormat {
     pub hover_details: Option<Box<HoverTickerDetails>>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct CachedSparkGeom {
-    pub spark_ver: u64,
-    pub x0_q: i32,
-    pub w_q: i32,
-    pub origin_y: f32,
-    pub pts: Vec<LogicalPoint>,
+pub struct MergedListPayload {
+    pub group: WatchlistGroupConfig,
+    pub insert_at: Option<usize>,
+    pub snapshots: AHashMap<ListingKey, Ticker>,
+    pub sparklines: AHashMap<ListingKey, SparklineRing>,
 }
 
 #[derive(Clone, Debug)]
@@ -275,7 +273,6 @@ pub struct UniverseEntry {
     pub metrics: Option<NumericTickerMetrics>,
     pub data_version: u64,
     pub format_cache: CachedEntryFormat,
-    pub spark_cache: CachedSparkGeom,
     pub sparkline: SparklineRing,
     pub health: StreamHealth,
     pub stream_generation: u64,
@@ -326,7 +323,6 @@ impl UniverseEntry {
             metrics,
             data_version,
             format_cache: CachedEntryFormat::default(),
-            spark_cache: CachedSparkGeom::default(),
             sparkline,
             health: StreamHealth::Unloaded,
             stream_generation: 0,
@@ -1157,17 +1153,19 @@ impl WatchlistEngine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn insert_merged_list(
         &mut self,
-        mut group: WatchlistGroupConfig,
-        insert_at: Option<usize>,
-        snapshots: AHashMap<ListingKey, Ticker>,
-        sparklines: AHashMap<ListingKey, SparklineRing>,
+        payload: MergedListPayload,
         snapshot: Option<&CatalogSnapshot>,
         host: &WidgetHost,
         now_s: f64,
     ) -> Result<Vec<(ListingKey, u64)>, WatchlistError> {
+        let MergedListPayload {
+            mut group,
+            insert_at,
+            snapshots,
+            sparklines,
+        } = payload;
         if self.lists.len() >= MAX_WATCHLISTS {
             return Err(WatchlistError::ListCapacityExceeded {
                 maximum: MAX_WATCHLISTS,

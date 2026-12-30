@@ -10,8 +10,7 @@ use market_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    controls::overlay::PopoverHandle,
-    kit::{icon::IconName, surface::EmptyState},
+    controls::{icon::IconName, overlay::PopoverHandle, surface::EmptyState},
     math::{LogicalSize, px},
     style::{LayoutStyle, VisualStyle},
     theme::MarketColorScheme,

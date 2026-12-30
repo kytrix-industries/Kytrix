@@ -1,6 +1,6 @@
 use smol_str::SmolStr;
 
-use crate::{app::Window, kit::context::UiContext, tooltip::TooltipContent, tree::NodeId};
+use crate::{app::Window, context::UiContext, tooltip::TooltipContent, tree::NodeId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tooltip {

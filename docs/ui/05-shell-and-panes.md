@@ -2,7 +2,7 @@
 
 ## 1. Desktop Application Shell (`crates/kytrix`)
 
-The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color resolved via `Theme::resolved_canvas_color(window.canvas_backdrop_mode())`: `Color::TRANSPARENT` over `PreTintedMaterial` OS dark glass, `canvas_raw_blur` `#141418 @ 0.76` over Wayland `RawBlur`, or opaque `canvas` `#141418` fallback) with transparent `TitleBar` (`36px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
+The desktop shell sits directly on `SurfaceRole::WindowBackdrop` (hardware clear color resolved via `Theme::resolved_window_backdrop_color(window.window_backdrop_mode())`: `Color::TRANSPARENT` over `PreTintedMaterial` OS dark glass, `window_backdrop_raw_blur` `#141418 @ 0.76` over Wayland `RawBlur`, or opaque `window_backdrop` `#141418` fallback) with transparent `TitleBar` (`36px`) and `StatusBar` (`24px`) bars (`VisualStyle::default()`, zero fill, blur, or hairline border):
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -20,7 +20,7 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color r
 
 ### 1.1 `TitleBar` (`36px`), `WorkspacePopover` & `KytrixPopover`
 
-- **Surface**: Transparent `VisualStyle::default()` directly over `Canvas` (`SurfaceRole::ShellBar` deleted).
+- **Surface**: Transparent `VisualStyle::default()` directly over `WindowBackdrop` (`SurfaceRole::ShellBar` deleted).
 - **Height & Insets**: `theme.chrome.titlebar` (`36px`, `TITLEBAR_HEIGHT = 36.0`), `TITLEBAR_INSET_X_PX = 4px` (aligned with `WORKSPACE_INSET_X_PX = 4px`).
 - **Symmetric Side-Wing Flexbox**:
   - **`left_wing`**: `flex_grow(1.0)`, `flex_basis(0px)`, `min_width(left_safe)` (`4px` Win/Linux; `max(inset, 72px)` macOS) containing `left_drag_spacer`.
@@ -40,10 +40,10 @@ The desktop shell sits directly on `SurfaceRole::Canvas` (hardware clear color r
 
 ### 1.2 `StatusBar` (`24px`) & `ConnectionCenter`
 
-- **Surface**: Transparent `VisualStyle::default()` directly over `Canvas`.
+- **Surface**: Transparent `VisualStyle::default()` directly over `WindowBackdrop`.
 - **Height**: `theme.chrome.status_bar` (`24px`).
 - **Typography**: `TextRole::CompactLabel` (`UI Sans 11px`) for labels and `TextRole::NumericCompact` (`Mono 11px .tabular()`) for live latency/countdown figures.
-- **Health/Connection Status**: Uses `ui::finance::metric::FeedStatusPill` / `BadgeTone::Success` (`p.success`) / `Warning` / `Danger` (and `health_color` for RTT text) — NEVER `BadgeTone::Up` / `market_up`.
+- **Health/Connection Status**: Uses `BadgeTone::Success` (`p.success`) / `Warning` / `Danger` (and `health_color` for RTT text) — NEVER `BadgeTone::Up` / `market_up`. (Legacy `ui::finance::metric::FeedStatusPill` is deleted; candlestick's live feed status state lives privately in `widget_candlestick::status::FeedStatus`.)
 - **Right-Slot Connection Center Trigger (Unified Interactive Trigger, 2 Responsive Tiers)**:
   - The entire `right_slot` is a single unified transparent interactive trigger (`VisualStyle::default()` + `theme.radius.base` at rest, `hover_veil` on hover, `active_veil` on press, and `accent_soft` across the full trigger while the `ConnectionCenter` popover is open; inner chip and summary wrappers stay transparent with `pointer_transparent = true`).
   - Tracks `root` width and `left_slot` width budget with an `8px` (`COMPACT_HYSTERESIS_PX = 8.0`) hysteresis band (`compact_mode: bool`).
@@ -91,7 +91,7 @@ Each docked pane renders inside `SurfaceRole::GlassPanel` (`rgba(22, 22, 28, 0.5
 | --- | --- | --- | --- | --- |
 | **Header** | `PaneHeader` | `theme.chrome.pane_header` (`32px` row + `1px` divider = `33px` total, `4px` `sp.xs` horizontal padding & gap) | `ControlSize::Xs` (`24px`) + Glass-Native `Default` (`TintOnly` chrome) | Flush-bottom `PaneTabStrip` (shared `ui::controls::tabs` Underline Tab primitive, `2px accent` bar flush on `1px` bottom divider), follow-group badge (`theme.palette.follow_groups`), `Xs`+Glass-Native `Default` `header_slot` widget controls, `TintOnly` pane actions (`DropdownMenu`, maximize, close) |
 | **Toolbar** *(optional)* | `PaneToolbar` | `theme.chrome.pane_toolbar` (`32px` row + `1px` divider = `33px` total, `4px` `sp.xs` horizontal padding & gap) | `ControlSize::Xs` (`24px`) + Glass-Native `Default` | Search/filter inputs, `SegmentedControl` (`Xs`, view/filter mode only), `Button` (`Xs` + `ButtonTone::Default`; error-retry actions use `ButtonTone::Default` + `palette.danger` icon or `ButtonTone::Danger`), and unified borderless frosted `Select`/`Combobox` |
-| **Body** | Widget content | Flexible (`min_size(0, 0)`) | `Sm`/`Xs` | Data grid, orderbook, list (`ScrollArea`/`VirtualList`/`DataGrid`/`OverlayScrollbar` with `3px -> 6px` floating overlay scrollbar, zero right-side gutter), or `SectionCard` (`12px` padding / `8px` gap) groups |
+| **Body** | Widget content | Flexible (`min_size(0, 0)`) | `Sm`/`Xs` | `Table` / `SimpleTable`, orderbook, `VirtualList`, `ScrollArea` (with internal `3px -> 6px` floating overlay scrollbars, zero right-side gutter), `PlotFrame`, `Treemap`, `ArcGauge`, or `SectionCard` (`12px` padding / `8px` gap) groups |
 | **Footer** *(optional)* | `PaneFooter` | `theme.chrome.pane_footer` (`32px` row + `1px` divider = `33px` total, `4px` `sp.xs` horizontal padding & gap) | `ControlSize::Xs` (`24px`) | Summary counters, sync timestamp (`NumericCompact`), pagination |
 
 ### 2.2 Cross-Splitter Header & Toolbar Alignment & `PaneTabStrip` Overflow
@@ -107,8 +107,8 @@ Adjacent split panes MUST align cleanly at identical `32px` header (`pane_header
 
 Pure canvas widgets (such as `candlestick`) that maximize uninterrupted plot area use `FloatingCanvasToolbar`:
 
-- Styled with borderless `GlassFloating` aesthetics (`rgba(26, 26, 33, 0.80)`, `radius.base 4px`, `shadow_floating`, `0px` outer border), compact `ControlSize::Xs` (`24px`) + Glass-Native `Default` (`ButtonTone::Default` + unified borderless frosted `Select`/`Combobox`) controls, and `LocalLayer::Hud` intra-pane stacking.
-- Widget floating HUD surfaces (`candlestick` floating action/auto-Y HUDs, and `liquidations`/`market_trades` floating `jump_pill`) are likewise borderless (`0px` outer border) with `radius.base` (`4px`) and `shadow_tooltip` / `shadow_floating`.
+- Mounted via `OverlaySurfaceRole::GlassFloating` (`rgba(26, 26, 33, 0.80)`, `32px` Dual-Kawase blur, `1px` `border_glass_rim_floating`, `radius.base 4px`, `shadow_floating`), compact `ControlSize::Xs` (`24px`) + Glass-Native `Default` (`ButtonTone::Default` + unified borderless frosted `Select`/`Combobox`) controls, and `LocalLayer::Hud` intra-pane stacking.
+- Widget floating HUD surfaces (`candlestick` floating action/auto-Y HUDs) remain borderless (`0px` outer border) with `radius.base` (`4px`) and `shadow_tooltip` / `shadow_floating`, while standard `FloatingNotice` pills (e.g., new-items jump notice / back-to-latest) inherit `OverlaySurfaceRole::GlassFloating`.
 - Internal overlays triggered from `FloatingCanvasToolbar` (e.g., Go-To-Date `Popover`, Indicator `ModalShell` `SplitPicker`) still route through `OverlayPortal` rather than `LocalLayer`.
 
 ---
@@ -148,8 +148,8 @@ When non-floating siblings must overlap inside a single clipped pane or chart ca
 
 ## 5. Icon & SVG Asset Sourcing Rules
 
-1. **Single Icon Gateway (`ui::kit::icon::IconName`)**: All UI icons in `crates/ui`, `crates/widget`, `crates/widgets/*`, and `crates/kytrix` must be rendered via `Icon::new(IconName::...)` (never raw SVG strings or external icon crates).
-2. **Permitted Asset Directories** (loaded solely in `crates/ui/src/kit/icon.rs`):
+1. **Single Icon Gateway (`ui::controls::icon::IconName`)**: All UI icons in `crates/ui`, `crates/widget`, `crates/widgets/*`, and `crates/kytrix` must be rendered via `Icon::new(IconName::...)` (including `IconName::User` for signed-out account silhouettes; never raw SVG strings, hand-drawn user silhouettes, or external icon crates).
+2. **Permitted Asset Directories** (loaded solely in `crates/ui/src/controls/icon.rs`):
    - `crates/ui/assets/phosphor-icons/assets/regular/*.svg` (all standard UI icons)
    - `crates/ui/assets/phosphor-icons/assets/fill/*.svg` (filled active/pinned icon states such as `StarFill`)
    - `crates/ui/assets/chart/*.svg` (chart series style glyphs)

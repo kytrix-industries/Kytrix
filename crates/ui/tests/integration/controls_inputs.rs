@@ -3,37 +3,29 @@ use std::{cell::Cell, rc::Rc};
 use smol_str::format_smolstr;
 use ui::{
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         button::{
             Button, ButtonStyle, ButtonTintColors, ButtonTone, SegmentedControl, SegmentedOption,
         },
+        card::SectionCard,
         feedback::{
             AlertBanner, AlertTone, Badge, BadgeTone, BrandLoader, ProgressBar, RatioBar, Spinner,
         },
-        forms::{FormField, Kbd, SectionCard, SettingRow},
+        forms::{FormField, Kbd, SettingRow},
+        icon::{Icon, IconName},
         input::{NumberInput, SearchInput, SecretInput, TextInput},
-        navigation::ScrollArea,
+        overlay::{OverlayDirection, OverlayTransition},
         pane::{FloatingCanvasToolbar, PaneFooter, PaneHeader, PaneToolbar},
+        scroll_area::ScrollArea,
         slider::Slider,
+        stacked_bar_glyph::{StackedBarGlyph, StackedBarRow, StackedBarSplit},
         tabs::{TabBar, TabItem},
         toggle::{CheckState, Checkbox, RadioCard, RadioGroup, RadioOption, Switch},
     },
     error::NodeError,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
-    finance::{
-        metric::{FeedStatus, FeedStatusPill},
-        mode_glyph::{MarketModeGlyph, MarketModeGlyphKind},
-    },
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::{
-            OverlayDirection, OverlayTransition, attach_input_motion, attach_row_motion,
-            wire_click_handler,
-        },
-        surface::CanvasRoot,
-    },
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     style::{FontFamilyRole, LayoutStyle, VisualStyle},
     theme::{ControlSize, MarketColorScheme, Theme, ThemeConfig},
@@ -57,7 +49,7 @@ fn button_icon_button_checkbox_switch_radio_controls_exhaustive() {
     let (mut buy_btn, mut disabled_btn, mut cb, mut sw, mut rg, rc, mut ib, mut ib_tint) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(6.0)),
         );
@@ -280,7 +272,7 @@ fn segmented_tab_bar_display_badges_forms_pane_glyph_and_brand_loader() {
     ) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(6.0)),
         );
@@ -392,31 +384,19 @@ fn segmented_tab_bar_display_badges_forms_pane_glyph_and_brand_loader() {
             });
         let _ = (field.root(), field.slot());
 
-        for st in [
-            FeedStatus::Connected {
-                latency_ms: 12,
-                hz: 60,
-            },
-            FeedStatus::Reconnecting { attempt: 1, max: 5 },
-            FeedStatus::Stale,
-            FeedStatus::Disconnected,
-        ] {
-            FeedStatusPill::new(st).mount(&mut ctx, root);
-        }
-
-        let glyph = MarketModeGlyph::new(MarketModeGlyphKind::OrderBookBoth)
-            .active(true)
+        let p = ctx.theme.palette;
+        let glyph_rows = [
+            StackedBarRow::new(p.market_down, p.text_secondary),
+            StackedBarRow::new(p.market_down, p.text_secondary),
+            StackedBarRow::new(p.market_up, p.text_secondary),
+            StackedBarRow::new(p.market_up, p.text_secondary),
+        ];
+        let glyph = StackedBarGlyph::new(glyph_rows)
+            .split(StackedBarSplit::Asymmetric)
             .mount(&mut ctx, root);
-        for kind in [
-            MarketModeGlyphKind::StreamUnified,
-            MarketModeGlyphKind::StreamSplit,
-            MarketModeGlyphKind::UpOnly,
-            MarketModeGlyphKind::DownOnly,
-        ] {
-            MarketModeGlyph::new(kind)
-                .active(false)
-                .mount(&mut ctx, root);
-        }
+        StackedBarGlyph::new([StackedBarRow::new(p.market_up, p.market_down); 4])
+            .split(StackedBarSplit::Equal)
+            .mount(&mut ctx, root);
 
         let loader = BrandLoader::new(px(10.0)).mount(&mut ctx, root);
         assert!(matches!(
@@ -435,8 +415,7 @@ fn segmented_tab_bar_display_badges_forms_pane_glyph_and_brand_loader() {
         assert_eq!(w.node_rect(seg_sm.root()).expect("sm").size.height.0, 28.0);
         assert_eq!(w.node_rect(seg_md.root()).expect("md").size.height.0, 32.0);
         assert!(w.node_rect(loader).expect("loader").size.width.0 >= 16.0);
-        assert_eq!(glyph.kind(), MarketModeGlyphKind::OrderBookBoth);
-        assert!(glyph.active());
+        assert_eq!(glyph.split(), StackedBarSplit::Asymmetric);
         assert_eq!(field.error(), Some("Err text"));
     }
 
@@ -446,23 +425,6 @@ fn segmented_tab_bar_display_badges_forms_pane_glyph_and_brand_loader() {
         assert_eq!(seg_md.buttons().len(), 3);
         let _ = w.focus_node(seg_md.buttons()[0], true);
         let mut ictx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let interactive_box = ictx.mount_box(
-            ictx.root(),
-            LayoutStyle::default().size(px(20.0), px(20.0)),
-            Default::default(),
-        );
-        attach_row_motion(&mut ictx, interactive_box, Color::TRANSPARENT, false);
-        attach_row_motion(&mut ictx, interactive_box, Color::hex(0x111111), true);
-        attach_input_motion(
-            &mut ictx,
-            interactive_box,
-            Color::hex(0x111111),
-            Color::hex(0x222222),
-            true,
-            true,
-        );
-        wire_click_handler(&mut ictx, interactive_box, true, || {});
-        wire_click_handler(&mut ictx, interactive_box, false, || {});
         let ov_box = ictx.mount_box(
             ictx.root(),
             LayoutStyle::default().size(px(20.0), px(20.0)),
@@ -510,7 +472,11 @@ fn segmented_tab_bar_display_badges_forms_pane_glyph_and_brand_loader() {
         field.set_error(w, None, &theme);
         field.set_helper(w, Some("Updated".into()), &theme);
         field.set_helper(w, None, &theme);
-        assert!(glyph.sync(w, &theme, false));
+        assert!(glyph.set_rows(
+            w,
+            [StackedBarRow::new(theme.palette.market_up, theme.palette.market_down); 4],
+            StackedBarSplit::Equal
+        ));
         let _ = glyph.node();
     }
     app.key_tap(wid, KeyCode::ArrowRight, Modifiers::empty());
@@ -534,7 +500,7 @@ fn kbd_handle_updates_active_keys_and_theme_in_place() {
     let mut handle = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row());
         Kbd::new("Shift").mount_handle(&mut ctx, root)
     };
     let _ = app.step_window(wid, 16.0).expect("init");
@@ -622,7 +588,7 @@ fn slider_pointer_drag_keyboard_a11y_scroll_and_handle_updates() {
     let (mut sl_main, mut sl_xs, sl_cont, sl_dis, mut sl_scroll, scroll_vp) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -879,7 +845,7 @@ fn slider_boundary_cases_min_eq_max_negative_fractional_cancel_and_mid_drag_disa
     let (mut sl_eq, mut sl_neg, sl_frac, mut sl_mid_dis, mut sl_scroll, scroll_vp) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -1090,7 +1056,8 @@ fn badge_leading_icon_mount_and_in_place_updates() {
     let (mut pin_badge, plain_badge, mut mono_badge) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
+        let root =
+            WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
         let pin_badge = Badge::new("4/5")
             .leading_icon(IconName::Pin)
             .tone(BadgeTone::Neutral)
@@ -1227,7 +1194,7 @@ fn badge_truncate_ellipsis_and_conditional_tooltip() {
     let (short_badge, mut long_badge, sibling_node) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let canvas = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let canvas = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let root = ctx.mount_box(
             canvas,
             LayoutStyle::default()
@@ -1377,7 +1344,7 @@ fn button_tint_only_text_and_icon_states_and_layout() {
     ) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -1581,7 +1548,7 @@ fn input_hover_focus_invalid_colors_for_prefix_suffix_and_placeholder() {
     let (mut txt, mut srch, mut sec, mut num) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default()
                 .column()
@@ -1901,7 +1868,8 @@ fn button_tone_success_visuals_motion_and_new_icon_variants() {
     let (succ_btn, succ_tint) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
+        let root =
+            WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
         let succ_btn = Button::new("New version: v1.2.3")
             .tone(ButtonTone::Success)
             .size(ControlSize::Xs)
@@ -1991,7 +1959,7 @@ fn chrome_well_text_and_search_inputs_subtractive_hover_and_focus() {
     let (mut text_cw, mut search_cw, standard_search) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -2112,7 +2080,7 @@ fn button_icon_inline_label_toggles_layout_and_preserves_state() {
     let (mut filter_btn, mut tint_btn, plain_btn) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -2269,7 +2237,7 @@ fn button_icon_inline_label_empty_320px_multidigit_and_folded_style_theme_transi
     let (mut empty_btn, mut style_btn) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default()
                 .column()
@@ -2456,7 +2424,7 @@ fn button_inline_label_tabular_zero_layout_fast_path_and_pane_footer_centering()
     let (mut tab_btn, mut nontab_btn, footer_left, footer_right, footer_l_child, footer_r_child) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default()
                 .column()
@@ -2622,7 +2590,7 @@ fn switch_re_enable_and_setting_row_disabled_tooltip() {
     let (row, mut sw) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default()
                 .column()
@@ -2712,7 +2680,8 @@ fn badge_set_content_noop_and_paint_only_fast_paths() {
     let (mut dot_badge, mut plain_badge, mut market_badge) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
+        let root =
+            WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(0.0)));
         let dot_badge = Badge::new("LIVE")
             .tone(BadgeTone::Success)
             .live_dot(true)

@@ -9,12 +9,13 @@ use crate::{
     animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::Window,
     color::Color,
+    context::UiContext,
+    controls::icon::{Icon, IconName},
     event::KeyCode,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::{UiContext, bg_vis, col_g, ls, row_c},
-        icon::{Icon, IconName},
-        interactive::{is_activate, st_bg},
+    internal::{
+        interactive::{build_surface_card_state_style, is_activate, st_bg},
+        layout_helpers::{bg_vis, col_g, ls, row_c},
     },
     math::{LogicalEdges, LogicalPx, px, scale_logical_length},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
@@ -618,18 +619,7 @@ fn radio_ring_palette(theme: &Theme, selected: bool) -> (Color, Color, Color) {
 }
 
 fn radio_card_state_style(theme: &Theme, selected: bool) -> NodeStateStyle {
-    let (p, m) = (theme.palette, theme.motion);
-    let (rest, hover, press) = if selected {
-        (p.accent_soft, p.accent_soft_hover, p.accent_soft_press)
-    } else {
-        (p.section_card, p.control, p.section_card)
-    };
-    NodeStateStyle::default()
-        .with_rest(st_bg(rest))
-        .with_hover(st_bg(hover))
-        .with_pressed(st_bg(press))
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(m.hover_duration_s, m.press_duration_s)
+    build_surface_card_state_style(theme, selected)
 }
 
 widget_struct! {

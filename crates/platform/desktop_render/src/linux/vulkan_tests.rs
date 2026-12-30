@@ -58,9 +58,9 @@ use crate::{
         renderer::{VulkanRenderer, backdrop_world_rect, expand_rect_over_backdrops},
     },
     packet::{
-        AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, ChartDrawItem,
-        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuChartGlow, GpuChartVertex,
-        GpuClipEntry, GpuMotionSlot, RenderBatch, RenderDamage, ResourceId, TessellatedChart,
+        AtlasDirtyRectRef, AtlasKind, AtlasPageRef, AtlasSource, BackdropBlurItem, CanvasDrawItem,
+        DecodedImage, EffectQuad, FramePacket, GpuBrandLoader, GpuCanvasGlow, GpuCanvasVertex,
+        GpuClipEntry, GpuMotionSlot, RenderBatch, RenderDamage, ResourceId, TessellatedCanvas,
         TexQuad, TexSource,
     },
 };
@@ -1700,35 +1700,40 @@ fn vulkan_renderer_all_9_pipelines_readback_caches_damage_and_faults() {
             meta: [0, 1, TexQuad::MODE_IMAGE, 0],
         },
     ];
-    let chart = ChartDrawItem {
+    let chart = CanvasDrawItem {
         clip_id: 0,
         motion_id: 0,
-        tess: Arc::new(TessellatedChart {
+        bounds: [120.0, 20.0, 40.0, 40.0],
+        tess: Arc::new(TessellatedCanvas {
             vertices: vec![
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [120.0, 20.0],
                     color: [0.2, 0.9, 0.4, 1.0],
                     aa_coord: 0.0,
                     aa_feather: 1.0,
+                    meta_idx: 0,
                 },
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [160.0, 20.0],
                     color: [0.2, 0.9, 0.4, 1.0],
                     aa_coord: 0.0,
                     aa_feather: 1.0,
+                    meta_idx: 0,
                 },
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [140.0, 60.0],
                     color: [0.2, 0.9, 0.4, 1.0],
                     aa_coord: 0.0,
                     aa_feather: 1.0,
+                    meta_idx: 0,
                 },
             ],
             indices: vec![0, 1, 2],
             glows: Vec::new(),
+            bounds: [120.0, 20.0, 40.0, 40.0],
         }),
     };
-    let chart_glows = [GpuChartGlow {
+    let canvas_glows = [GpuCanvasGlow {
         bounds: [130.0, 30.0, 150.0, 50.0],
         color: [0.2, 0.9, 0.4, 0.8],
         geom_a: [140.0, 40.0, 0.0, 0.0],
@@ -1813,7 +1818,7 @@ fn vulkan_renderer_all_9_pipelines_readback_caches_damage_and_faults() {
             count: 1,
             source: TexSource::Atlas(m_page),
         },
-        RenderBatch::Chart(0),
+        RenderBatch::Canvas(0),
         RenderBatch::BackdropBlur(1),
         RenderBatch::BackdropBlur(2),
         RenderBatch::PopLayer,
@@ -1826,8 +1831,8 @@ fn vulkan_renderer_all_9_pipelines_readback_caches_damage_and_faults() {
         },
         RenderBatch::Quads { start: 0, count: 1 },
         RenderBatch::PopLayer,
-        RenderBatch::Chart(0),
-        RenderBatch::ChartGlows { start: 0, count: 1 },
+        RenderBatch::Canvas(0),
+        RenderBatch::CanvasGlows { start: 0, count: 1 },
         RenderBatch::BrandLoaders { start: 0, count: 1 },
         RenderBatch::BackdropBlur(1),
     ];
@@ -1840,8 +1845,8 @@ fn vulkan_renderer_all_9_pipelines_readback_caches_damage_and_faults() {
         motion_slots: &motions,
         quads: &quads,
         tex_quads: &tex_quads,
-        charts: &[chart],
-        chart_glows: &chart_glows,
+        canvases: &[chart],
+        canvas_glows: &canvas_glows,
         brand_loaders: &brand_loaders,
         backdrop_blurs: &backdrops,
         images: &images,
@@ -2409,8 +2414,8 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
             meta: [0, 0, TexQuad::MODE_MASK, 0],
         },
     ];
-    let chart_glows = [
-        GpuChartGlow {
+    let canvas_glows = [
+        GpuCanvasGlow {
             bounds: [4.0, 4.0, 20.0, 20.0],
             color: [0.2, 0.8, 0.5, 0.8],
             geom_a: [12.0, 12.0, 0.0, 0.0],
@@ -2420,7 +2425,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
             max_r: 4.0,
             ..Default::default()
         },
-        GpuChartGlow {
+        GpuCanvasGlow {
             bounds: [170.0, 150.0, 190.0, 170.0],
             color: [0.2, 0.8, 0.5, 0.8],
             geom_a: [180.0, 160.0, 0.0, 0.0],
@@ -2430,7 +2435,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
             max_r: 4.0,
             ..Default::default()
         },
-        GpuChartGlow {
+        GpuCanvasGlow {
             bounds: [100.0, 100.0, 120.0, 120.0],
             color: [0.2, 0.8, 0.5, 0.8],
             geom_a: [110.0, 110.0, 0.0, 0.0],
@@ -2440,7 +2445,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
             max_r: 4.0,
             ..Default::default()
         },
-        GpuChartGlow {
+        GpuCanvasGlow {
             bounds: [140.0, 140.0, 160.0, 160.0],
             color: [0.2, 0.8, 0.5, 0.8],
             geom_a: [150.0, 150.0, 0.0, 0.0],
@@ -2450,7 +2455,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
             max_r: 4.0,
             ..Default::default()
         },
-        GpuChartGlow {
+        GpuCanvasGlow {
             bounds: [6.0, 6.0, 18.0, 18.0],
             color: [0.2, 0.8, 0.5, 0.8],
             geom_a: [12.0, 12.0, 0.0, 0.0],
@@ -2538,7 +2543,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
             source: TexSource::Image(0),
         },
         RenderBatch::BackdropBlur(1),
-        RenderBatch::ChartGlows { start: 0, count: 1 },
+        RenderBatch::CanvasGlows { start: 0, count: 1 },
         RenderBatch::BackdropBlur(2),
     ];
 
@@ -2552,7 +2557,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
             motion_slots: &motions,
             quads: &quads,
             tex_quads: &tex_quads,
-            chart_glows: &chart_glows,
+            canvas_glows: &canvas_glows,
             brand_loaders: &loaders,
             backdrop_blurs: &bds,
             images: &images,
@@ -2571,7 +2576,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
         motion_slots: &motions,
         quads: &quads,
         tex_quads: &tex_quads,
-        chart_glows: &chart_glows,
+        canvas_glows: &canvas_glows,
         brand_loaders: &loaders,
         backdrop_blurs: &bds,
         images: &images,
@@ -2610,7 +2615,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
             count: 5,
             source: TexSource::Atlas(m_page),
         },
-        RenderBatch::ChartGlows { start: 0, count: 5 },
+        RenderBatch::CanvasGlows { start: 0, count: 5 },
         RenderBatch::BrandLoaders { start: 0, count: 5 },
     ];
     let pkt_sparse_opaque = FramePacket {
@@ -2621,7 +2626,7 @@ fn vulkan_renderer_partial_damage_culling_caches_and_edge_paths() {
         motion_slots: &motions,
         quads: &quads,
         tex_quads: &tex_quads,
-        chart_glows: &chart_glows,
+        canvas_glows: &canvas_glows,
         brand_loaders: &loaders,
         images: &images,
         items: &sparse_items,

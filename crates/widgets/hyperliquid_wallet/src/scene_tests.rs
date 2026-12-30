@@ -1,7 +1,7 @@
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::ChartLayer,
+    canvas::CanvasLayer,
     theme::{MarketColorScheme, TerminalPalette},
 };
 
@@ -45,13 +45,13 @@ fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
         eq.content
             .layers
             .iter()
-            .any(|l| matches!(l, ChartLayer::Mesh(_)))
+            .any(|l| matches!(l, CanvasLayer::Mesh(_)))
     );
     assert!(
         eq.content
             .layers
             .iter()
-            .any(|l| matches!(l, ChartLayer::Polyline(_)))
+            .any(|l| matches!(l, CanvasLayer::Polyline(_)))
     );
 
     let eq_priv = build_equity_pnl_chart(
@@ -148,7 +148,7 @@ fn all_four_charts_and_compact_curve_produce_real_axes_and_layers() {
             .content
             .layers
             .iter()
-            .any(|l| matches!(l, ChartLayer::Bars(_)))
+            .any(|l| matches!(l, CanvasLayer::Bars(_)))
     );
     assert!(!d_chart.axes.y_ticks.is_empty());
     assert!(!d_chart.axes.x_ticks.is_empty());

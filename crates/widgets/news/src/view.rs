@@ -10,24 +10,30 @@ use kytrix_model::domains::NewsKind;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     controls::{
-        button::{Button, ButtonHandle, ButtonTone},
+        button::{Button, ButtonTone},
+        floating_notice::{FloatingNotice, FloatingNoticeAnchor, FloatingNoticeHandle},
+        icon::IconName,
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
+        surface::EmptyState,
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowClickKind, RowExtent, RowSlot, RowSlotHost,
+            StackDirection, StickyGroupSpan, VirtualList, VirtualListConfig, VirtualListHandle,
+        },
     },
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
     style::{
         Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget,
         VisualStyle,
     },
     text::shaper::{TextAlign, TextContent, TextOverflow, TextShaper, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, Theme, blend_over},
+    theme::{ControlSize, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -37,8 +43,8 @@ use crate::{
     },
     config::{NewsConfig, NewsViewMode},
     engine::{
-        DisplayRow, ExactHeightKey, IndexedNewsItem, NewsEngine, RowSlotKey, locale_hash,
-        quantize_width_px,
+        DisplayRow, ExactHeightKey, IndexedNewsItem, NewsEngine, RowSlotKey, is_item_row_key,
+        locale_hash, quantize_width_px,
     },
     flash::{NewsFlashTracker, NewsSlotFlashAction},
     inspector::{
@@ -55,8 +61,14 @@ use crate::{
 };
 
 const MAX_SLOT_POOL: usize = 40;
-const PARK_OFFSCREEN_Y: f32 = -10_000.0;
+const LIST_OVERSCAN_ROWS: usize = OVERSCAN_ROWS;
 const HEADLINES_V_GAP_PX: f32 = 5.0;
+const DEFAULT_BADGE_WIDTH_PX: f32 = 48.0;
+const DEFAULT_TR_PILL_WIDTH_PX: f32 = 28.0;
+
+thread_local! {
+    static MOUNT_SLOT_WIDTHS: Cell<(f32, f32)> = const { Cell::new((DEFAULT_BADGE_WIDTH_PX, DEFAULT_TR_PILL_WIDTH_PX)) };
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NewsRenderCounters {
@@ -118,17 +130,18 @@ pub enum NewsUiAction {
     ToggleAutoTranslate,
     SelectRow(SmolStr),
     OpenRowDetail(SmolStr),
+    OpenRowDetailAt(usize),
     ToggleRowTranslation(SmolStr),
     CopyRow(SmolStr),
     JumpToNew,
     ScrollTo(f32),
-    ScrollDelta(f32),
     KeyArrowUp,
     KeyArrowDown,
     KeyEnter,
     KeyEscape,
     FocusSearch,
     ContextMenu { wire_id: SmolStr, pos: LogicalPoint },
+    ContextMenuAt { row_idx: usize, pos: LogicalPoint },
     ContextMenuClosed(PopupId),
     Inspector(InspectorAction),
     UpgradePlans,
@@ -205,11 +218,36 @@ struct SlotBinding {
     day_text: SmolStr,
     badge_text: SmolStr,
     theme_rev: u64,
+    binding_rev: u64,
 }
 
-struct FeedRowSlot {
-    root: NodeId,
-    flash_overlay: NodeId,
+struct NewsRowItem<'a> {
+    row: &'a DisplayRow,
+    shape: RowShapeKey,
+}
+
+struct NewsBindContext<'a> {
+    engine: &'a NewsEngine,
+    config: &'a NewsConfig,
+    translation: &'a NewsTranslationController,
+    tr: &'a Translate,
+    locale: Locale,
+    selected_wire_id: Option<&'a str>,
+    search_needle_lower: &'a str,
+    now_ms: UnixMillis,
+    today: LocalDate,
+    time_changed: bool,
+    has_any_tr: bool,
+    theme_rev: u64,
+    binding_rev: u64,
+    badge_width_px: f32,
+    tr_pill_width_px: f32,
+    emit: &'a Rc<dyn Fn(NewsUiAction)>,
+}
+
+struct NewsRowSlot {
+    row_node: NodeId,
+    flash: RowFlashHandle,
     day_header_wrap: NodeId,
     day_header_text: NodeId,
     item_wrap: NodeId,
@@ -224,53 +262,206 @@ struct FeedRowSlot {
     tr_toggle_label: NodeId,
     row_divider: NodeId,
     current_shape: Option<RowShapeKey>,
-    is_day_header_mode: bool,
     last_mode_day: Option<bool>,
     last_state_selected: Option<bool>,
     last_state_theme_rev: u64,
-    active_row_key: Option<RowSlotKey>,
+    last_badge_width_px: f32,
+    last_tr_pill_width_px: f32,
+    active_row_key: Option<u64>,
+    active_day_date: Option<LocalDate>,
     binding: Option<SlotBinding>,
     bound_wire_id: Rc<RefCell<Option<SmolStr>>>,
-    last_top_y: f32,
-    parked: bool,
+    slot_emit: Rc<RefCell<Option<Rc<dyn Fn(NewsUiAction)>>>>,
+    deactivated: bool,
 }
 
-impl FeedRowSlot {
-    fn mount(
-        ui: &mut UiContext<'_>,
-        parent: NodeId,
-        badge_width_px: f32,
-        tr_pill_width_px: f32,
-        emit: &Rc<dyn Fn(NewsUiAction)>,
-    ) -> Self {
+impl NewsRowSlot {
+    fn wire_id(&self) -> Option<&SmolStr> {
+        if self.deactivated {
+            return None;
+        }
+        self.binding.as_ref().and_then(|b| b.wire_id.as_ref())
+    }
+
+    fn apply_badge_width(&mut self, window: &mut Window, badge_width_px: f32) {
+        if (self.last_badge_width_px - badge_width_px).abs() <= 0.1 {
+            return;
+        }
+        self.last_badge_width_px = badge_width_px;
+        let _ = window.set_layout_style(
+            self.category_badge,
+            row_c(0.0)
+                .justify_center()
+                .width(px(badge_width_px))
+                .height(px(BADGE_HEIGHT_PX))
+                .flex_shrink(0.0),
+        );
+    }
+
+    fn apply_tr_pill_width(&mut self, window: &mut Window, tr_pill_width_px: f32) {
+        if (self.last_tr_pill_width_px - tr_pill_width_px).abs() <= 0.1 {
+            return;
+        }
+        self.last_tr_pill_width_px = tr_pill_width_px;
+        let _ = window.set_layout_style(
+            self.tr_toggle_btn,
+            row_c(0.0)
+                .justify_end()
+                .width(px(tr_pill_width_px))
+                .height(px(META_ROW_HEIGHT_PX))
+                .padding(LogicalEdges::xy(px(4.0), px(0.0)))
+                .flex_shrink(0.0),
+        );
+    }
+
+    fn apply_shape(&mut self, window: &mut Window, shape: RowShapeKey, theme: &Theme) {
+        let prev = self.current_shape;
+        if prev == Some(shape) {
+            return;
+        }
+        bump_counter(|c| c.slot_layout_mutations += 1);
+        self.current_shape = Some(shape);
+        let p = theme.palette;
+        match shape {
+            RowShapeKey::DayHeader => {}
+            RowShapeKey::HeadlinesItem => {
+                let _ = window.set_layout_style(
+                    self.item_wrap,
+                    col_w(HEADLINES_V_GAP_PX)
+                        .width_percent(1.0)
+                        .flex_grow(1.0)
+                        .min_height(px(0.0))
+                        .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(ROW_PAD_Y_PX)))
+                        .overflow_hidden(),
+                );
+                let _ = window.set_layout_style(
+                    self.headline_row,
+                    row_c(HEADLINE_GAP_PX)
+                        .width_percent(1.0)
+                        .height(px(BADGE_HEIGHT_PX)),
+                );
+                let _ = window.set_layout_style(
+                    self.primary_text,
+                    ls().flex_basis(px(0.0))
+                        .flex_grow(1.0)
+                        .min_width(px(0.0))
+                        .height(px(BADGE_HEIGHT_PX)),
+                );
+                let _ = window.set_layout_style(self.body_label, ls().display_none());
+                if let Some(mut tc) = window.text_content(self.primary_text).cloned() {
+                    tc.style_override = Some(
+                        theme
+                            .text_style(TextRole::ControlLabel, p.text_primary)
+                            .with_wrap(TextWrap::NoWrap)
+                            .with_max_lines(Some(1))
+                            .with_overflow(TextOverflow::Ellipsis),
+                    );
+                    tc.version = tc.version.wrapping_add(1);
+                    window.set_text_content_paint_only(self.primary_text, tc);
+                }
+            }
+            RowShapeKey::FeedItem {
+                has_title,
+                primary_h_px,
+                body_h_px,
+            } => {
+                let (prev_is_feed, prev_primary_h, prev_has_title, prev_body) = match prev {
+                    Some(RowShapeKey::FeedItem {
+                        has_title: ht,
+                        primary_h_px: ph,
+                        body_h_px: bh,
+                    }) => (true, Some(ph), Some(ht), Some((ht, bh))),
+                    _ => (false, None, None, None),
+                };
+                let primary_h = primary_h_px as f32;
+                let body_h = body_h_px as f32;
+                if !prev_is_feed {
+                    let _ = window.set_layout_style(
+                        self.item_wrap,
+                        col_w(ROW_V_GAP_PX)
+                            .width_percent(1.0)
+                            .flex_grow(1.0)
+                            .min_height(px(0.0))
+                            .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(ROW_PAD_Y_PX)))
+                            .overflow_hidden(),
+                    );
+                }
+                if prev_primary_h != Some(primary_h_px) || !prev_is_feed {
+                    let _ = window.set_layout_style(
+                        self.headline_row,
+                        ls().row()
+                            .gap(px(HEADLINE_GAP_PX), px(0.0))
+                            .width_percent(1.0)
+                            .height(px(primary_h)),
+                    );
+                    let _ = window.set_layout_style(
+                        self.primary_text,
+                        ls().flex_basis(px(0.0))
+                            .flex_grow(1.0)
+                            .min_width(px(0.0))
+                            .height(px(primary_h)),
+                    );
+                }
+                if prev_body != Some((has_title, body_h_px)) {
+                    if has_title {
+                        let _ = window.set_layout_style(
+                            self.body_label,
+                            ls().width_percent(1.0)
+                                .min_width(px(0.0))
+                                .height(px(body_h)),
+                        );
+                    } else {
+                        let _ = window.set_layout_style(self.body_label, ls().display_none());
+                    }
+                }
+                if prev_has_title != Some(has_title)
+                    && let Some(mut tc) = window.text_content(self.primary_text).cloned()
+                {
+                    let (role, max_lines) = if has_title {
+                        (TextRole::PanelTitle, Some(2))
+                    } else {
+                        (TextRole::Body, Some(4))
+                    };
+                    tc.style_override = Some(
+                        theme
+                            .text_style(role, p.text_primary)
+                            .with_wrap(TextWrap::Word)
+                            .with_max_lines(max_lines)
+                            .with_overflow(TextOverflow::Ellipsis),
+                    );
+                    tc.version = tc.version.wrapping_add(1);
+                    window.set_text_content_paint_only(self.primary_text, tc);
+                }
+            }
+        }
+    }
+}
+
+impl RowSlot for NewsRowSlot {
+    type Item<'a> = NewsRowItem<'a>;
+    type Context<'a> = NewsBindContext<'a>;
+
+    fn mount_slot(ui: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        bump_counter(|c| c.slot_pool_rebuilds += 1);
+        let (init_badge_w, init_tr_pill_w) = MOUNT_SLOT_WIDTHS.with(Cell::get);
         let p = ui.theme.palette;
         let bound_wire_id: Rc<RefCell<Option<SmolStr>>> = Rc::new(RefCell::new(None));
+        let slot_emit: Rc<RefCell<Option<Rc<dyn Fn(NewsUiAction)>>>> = Rc::new(RefCell::new(None));
 
-        let root = ui.mount_box(
-            parent,
+        let flash = RowFlashHandle::mount_overlay(ui, host.backdrop_slot.flash_host, p.accent_soft);
+
+        let inner = ui.mount_box(
+            host.row_node,
             ls().column_reverse()
-                .absolute()
-                .inset_xy(px(0.0), px(0.0))
+                .relative()
                 .width_percent(1.0)
-                .height(px(HEADLINES_ITEM_HEIGHT_PX))
-                .overflow_hidden(),
-            VisualStyle::default().with_opacity(0.0),
+                .height_percent(1.0),
+            VisualStyle::default(),
         );
-        set_pointer_transparent(ui.window, root, true);
-        ui.window
-            .set_motion_scalar(root, PropertyKind::TranslateY, PARK_OFFSCREEN_Y);
-
-        let flash_overlay = ui.mount_box(
-            root,
-            ls().absolute().inset_all(px(0.0)),
-            VisualStyle::default()
-                .with_background(p.accent_soft)
-                .with_opacity(0.0),
-        );
-        set_pointer_transparent(ui.window, flash_overlay, true);
+        set_pointer_transparent(ui.window, inner, true);
 
         let day_header_wrap = ui.mount_box(
-            root,
+            inner,
             ls().absolute()
                 .inset_all(px(0.0))
                 .row()
@@ -299,7 +490,7 @@ impl FeedRowSlot {
         set_pointer_transparent(ui.window, day_header_text, true);
 
         let row_divider = ui.mount_box(
-            root,
+            inner,
             ls().width_percent(1.0)
                 .height(px(ROW_DIVIDER_PX))
                 .flex_shrink(0.0),
@@ -308,7 +499,7 @@ impl FeedRowSlot {
         set_pointer_transparent(ui.window, row_divider, true);
 
         let item_wrap = ui.mount_box(
-            root,
+            inner,
             col_w(HEADLINES_V_GAP_PX)
                 .width_percent(1.0)
                 .flex_grow(1.0)
@@ -324,8 +515,7 @@ impl FeedRowSlot {
             item_wrap,
             row_c(HEADLINE_GAP_PX)
                 .width_percent(1.0)
-                .height(px(BADGE_HEIGHT_PX))
-                .overflow_hidden(),
+                .height(px(BADGE_HEIGHT_PX)),
         );
         set_pointer_transparent(ui.window, headline_row, true);
 
@@ -333,7 +523,7 @@ impl FeedRowSlot {
             headline_row,
             row_c(0.0)
                 .justify_center()
-                .width(px(badge_width_px))
+                .width(px(init_badge_w))
                 .height(px(BADGE_HEIGHT_PX))
                 .flex_shrink(0.0),
             bg_vis(p.control, ui.theme.radius.base),
@@ -387,8 +577,7 @@ impl FeedRowSlot {
             row_c(HEADLINE_GAP_PX)
                 .justify_between()
                 .width_percent(1.0)
-                .height(px(META_ROW_HEIGHT_PX))
-                .overflow_hidden(),
+                .height(px(META_ROW_HEIGHT_PX)),
         );
         set_pointer_transparent(ui.window, meta_row, true);
 
@@ -413,7 +602,7 @@ impl FeedRowSlot {
             meta_row,
             row_c(0.0)
                 .justify_end()
-                .width(px(tr_pill_width_px))
+                .width(px(init_tr_pill_w))
                 .height(px(META_ROW_HEIGHT_PX))
                 .padding(LogicalEdges::xy(px(4.0), px(0.0)))
                 .flex_shrink(0.0),
@@ -433,53 +622,23 @@ impl FeedRowSlot {
         let tr_toggle_label = mount_text_content(ui, tr_toggle_btn, tr_tc, ls().width_percent(1.0));
         set_pointer_transparent(ui.window, tr_toggle_label, true);
 
-        let wid_root = Rc::clone(&bound_wire_id);
-        let emit_root = Rc::clone(emit);
-        let root_handler = Rc::new(move |event: &RoutedEvent| -> Propagation {
-            let Some(wid) = wid_root.borrow().clone() else {
-                return Propagation::Continue;
-            };
-            if is_activate(event) {
-                emit_root(NewsUiAction::OpenRowDetail(wid));
-                return Propagation::Stop;
-            }
-            if let RoutedEvent::PointerDown {
-                button: PointerButton::Secondary,
-                position,
-                ..
-            } = *event
-            {
-                emit_root(NewsUiAction::ContextMenu {
-                    wire_id: wid,
-                    pos: position,
-                });
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        });
-        let rh_t = Rc::clone(&root_handler);
-        ui.window
-            .on_event(root, EventPhase::Target, move |ev, _| rh_t(&ev.event));
-        ui.window.on_event(root, EventPhase::Bubble, move |ev, _| {
-            root_handler(&ev.event)
-        });
-
         let wid_tr = Rc::clone(&bound_wire_id);
-        let emit_tr = Rc::clone(emit);
+        let emit_tr = Rc::clone(&slot_emit);
         ui.window
             .on_event(tr_toggle_btn, EventPhase::Target, move |ev, _| {
                 if is_activate(&ev.event)
                     && let Some(wid) = wid_tr.borrow().clone()
+                    && let Some(cb) = emit_tr.borrow().as_ref()
                 {
-                    emit_tr(NewsUiAction::ToggleRowTranslation(wid));
+                    cb(NewsUiAction::ToggleRowTranslation(wid));
                     return Propagation::Stop;
                 }
                 Propagation::Continue
             });
 
         Self {
-            root,
-            flash_overlay,
+            row_node: host.row_node,
+            flash,
             day_header_wrap,
             day_header_text,
             item_wrap,
@@ -494,227 +653,389 @@ impl FeedRowSlot {
             tr_toggle_label,
             row_divider,
             current_shape: Some(RowShapeKey::HeadlinesItem),
-            is_day_header_mode: false,
             last_mode_day: None,
             last_state_selected: None,
             last_state_theme_rev: 0,
+            last_badge_width_px: init_badge_w,
+            last_tr_pill_width_px: init_tr_pill_w,
             active_row_key: None,
+            active_day_date: None,
             binding: None,
             bound_wire_id,
-            last_top_y: PARK_OFFSCREEN_Y,
-            parked: true,
+            slot_emit,
+            deactivated: true,
         }
     }
 
-    fn park(&mut self, window: &mut Window) {
-        if self.parked {
-            return;
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        item: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if self.slot_emit.borrow().is_none() {
+            *self.slot_emit.borrow_mut() = Some(Rc::clone(user.emit));
         }
-        self.parked = true;
+        self.apply_badge_width(ctx.window, user.badge_width_px);
+        self.apply_tr_pill_width(ctx.window, user.tr_pill_width_px);
+
+        let NewsRowItem { row, shape } = item;
+
+        let window = &mut *ctx.window;
+        let theme = &*ctx.theme;
+        let p = theme.palette;
+        let was_deactivated = self.deactivated;
+        self.deactivated = false;
+
+        self.active_row_key = user.engine.row_keys.get(meta.row_index).copied();
+        self.active_day_date = match row {
+            DisplayRow::DayHeader { date, .. } => Some(*date),
+            DisplayRow::Item { .. } => None,
+        };
+        self.apply_shape(window, shape, theme);
+
+        match row {
+            DisplayRow::DayHeader { date, count } => {
+                let day_text = format_day_header(*date, user.today, *count, user.tr);
+                let mode_changed = self.last_mode_day != Some(true);
+                let theme_changed = self
+                    .binding
+                    .as_ref()
+                    .is_none_or(|b| b.theme_rev != user.theme_rev);
+                let rev_changed = self
+                    .binding
+                    .as_ref()
+                    .is_none_or(|b| b.binding_rev != user.binding_rev);
+                self.last_mode_day = Some(true);
+
+                if was_deactivated || mode_changed || theme_changed || rev_changed {
+                    set_pointer_transparent(window, self.row_node, true);
+                    set_pointer_transparent(window, self.tr_toggle_btn, true);
+                }
+                if mode_changed || theme_changed || rev_changed {
+                    *self.bound_wire_id.borrow_mut() = None;
+                    set_cursor(window, self.row_node, Cursor::Default);
+                    window.set_state_style(self.row_node, NodeStateStyle::default());
+                    self.last_state_selected = None;
+                    self.last_state_theme_rev = user.theme_rev;
+                    let _ = window.set_visual_style(
+                        self.day_header_wrap,
+                        VisualStyle::default()
+                            .with_background(p.section_card)
+                            .with_opacity(1.0),
+                    );
+                    let _ = window
+                        .set_visual_style(self.item_wrap, VisualStyle::default().with_opacity(0.0));
+                    let _ = window.set_visual_style(
+                        self.row_divider,
+                        VisualStyle::default().with_opacity(0.0),
+                    );
+                    let _ = window.set_visual_style(
+                        self.tr_toggle_btn,
+                        VisualStyle::default().with_opacity(0.0),
+                    );
+                    window.set_text_paint_only(self.primary_text, SmolStr::new_static(""));
+                    window.set_text_paint_only(self.body_label, SmolStr::new_static(""));
+                    window.set_text_paint_only(self.time_label, SmolStr::new_static(""));
+                    window.set_text_paint_only(self.tr_toggle_label, SmolStr::new_static(""));
+                }
+                let text_changed = self.binding.as_ref().is_none_or(|b| b.day_text != day_text);
+                if text_changed {
+                    bump_counter(|c| c.slot_content_updates += 1);
+                    window.set_text_paint_only(self.day_header_text, day_text.clone());
+                }
+                self.binding = Some(SlotBinding {
+                    wire_id: None,
+                    kind: None,
+                    selected: false,
+                    tr_rev: 0,
+                    tr_btn_state: 0,
+                    search_needle: SmolStr::new_static(""),
+                    primary_text: SmolStr::new_static(""),
+                    body_text: SmolStr::new_static(""),
+                    time_text: SmolStr::new_static(""),
+                    day_text,
+                    badge_text: SmolStr::new_static(""),
+                    theme_rev: user.theme_rev,
+                    binding_rev: user.binding_rev,
+                });
+            }
+            DisplayRow::Item { wire_id } => {
+                let Some(item) = user.engine.get_by_id(wire_id) else {
+                    return;
+                };
+                let selected = user.selected_wire_id == Some(wire_id.as_str());
+                let (tr_state, show_tr, tr_rev) = if user.has_any_tr {
+                    let st = user.translation.peek_state(wire_id, user.locale);
+                    let show = !user.translation.is_showing_original(wire_id);
+                    let rev = if show && matches!(st, TranslationEntryRef::Ready(_)) {
+                        1
+                    } else {
+                        0
+                    };
+                    (st, show, rev)
+                } else {
+                    (TranslationEntryRef::Idle, true, 0)
+                };
+                let tr_btn_state = match tr_state {
+                    TranslationEntryRef::Ready(_) => {
+                        if show_tr {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    }
+                    TranslationEntryRef::Pending => 3u8,
+                    TranslationEntryRef::Failed(_) => 4u8,
+                    TranslationEntryRef::Idle => 0u8,
+                };
+
+                if !was_deactivated
+                    && self.last_mode_day == Some(false)
+                    && let Some(b) = self.binding.as_mut()
+                    && b.wire_id.as_deref() == Some(wire_id.as_str())
+                    && b.theme_rev == user.theme_rev
+                    && b.binding_rev == user.binding_rev
+                    && b.selected == selected
+                    && b.tr_rev == tr_rev
+                    && b.tr_btn_state == tr_btn_state
+                    && b.search_needle.as_str() == user.search_needle_lower
+                {
+                    if user.time_changed {
+                        let next_time = format_smart_time_cached(
+                            item.local_date,
+                            item.hms,
+                            item.raw.published_at_ms,
+                            user.now_ms,
+                            user.today,
+                            user.tr,
+                        );
+                        if b.time_text != next_time {
+                            window.set_text_paint_only(self.time_label, next_time.clone());
+                            b.time_text = next_time;
+                            bump_counter(|c| c.slot_content_updates += 1);
+                        }
+                    }
+                    return;
+                }
+
+                let (tr_btn_text, tr_btn_clickable, tr_btn_color) = match tr_btn_state {
+                    1 => (
+                        user.tr.text("widget.news.translate_original_badge"),
+                        true,
+                        p.accent,
+                    ),
+                    2 => (
+                        user.tr.text("widget.news.translate_show_translated"),
+                        true,
+                        p.text_secondary,
+                    ),
+                    3 => (
+                        user.tr.text("widget.news.translate_pending"),
+                        false,
+                        p.text_muted,
+                    ),
+                    4 => (
+                        user.tr.text("widget.news.translate_failed"),
+                        true,
+                        p.warning,
+                    ),
+                    _ => (SmolStr::new_static(""), false, p.text_muted),
+                };
+
+                let (title_opt, content_smol) = displayed_smol_texts(item, tr_state, show_tr);
+                let has_title = title_opt.is_some();
+                let next_primary = match title_opt {
+                    Some(t) => t.clone(),
+                    None => content_smol.clone(),
+                };
+                let next_body = if user.config.view_mode == NewsViewMode::Feed && has_title {
+                    content_smol.clone()
+                } else {
+                    SmolStr::new_static("")
+                };
+                let next_time = format_smart_time_cached(
+                    item.local_date,
+                    item.hms,
+                    item.raw.published_at_ms,
+                    user.now_ms,
+                    user.today,
+                    user.tr,
+                );
+                let badge_text = category_label_text(item.raw.kind, user.tr);
+
+                let prev = self.binding.as_ref();
+                let mode_changed = self.last_mode_day != Some(false);
+                let theme_changed = prev.is_none_or(|b| b.theme_rev != user.theme_rev);
+                let rev_changed = prev.is_none_or(|b| b.binding_rev != user.binding_rev);
+                let state_style_changed = self.last_state_theme_rev != user.theme_rev
+                    || self.last_state_selected != Some(selected)
+                    || rev_changed;
+
+                self.last_mode_day = Some(false);
+
+                if was_deactivated || mode_changed || theme_changed || rev_changed {
+                    set_pointer_transparent(window, self.row_node, false);
+                }
+                if mode_changed || rev_changed {
+                    set_cursor(window, self.row_node, Cursor::Pointer);
+                }
+                if mode_changed || state_style_changed {
+                    self.last_state_selected = Some(selected);
+                    self.last_state_theme_rev = user.theme_rev;
+                    window.set_state_style(self.row_node, row_item_state_style(theme, selected));
+                }
+                if mode_changed || theme_changed || rev_changed {
+                    let _ = window.set_visual_style(
+                        self.day_header_wrap,
+                        VisualStyle::default().with_opacity(0.0),
+                    );
+                    if prev.is_none_or(|b| !b.day_text.is_empty()) {
+                        window.set_text_paint_only(self.day_header_text, SmolStr::new_static(""));
+                    }
+                    let _ = window
+                        .set_visual_style(self.item_wrap, VisualStyle::default().with_opacity(1.0));
+                    let _ = window.set_visual_style(
+                        self.row_divider,
+                        VisualStyle::default().with_background(p.divider),
+                    );
+                }
+
+                *self.bound_wire_id.borrow_mut() = Some(wire_id.clone());
+
+                if mode_changed
+                    || theme_changed
+                    || rev_changed
+                    || prev
+                        .is_none_or(|b| b.kind != Some(item.raw.kind) || b.badge_text != badge_text)
+                {
+                    let (fg, bg) = category_pill_colors(theme, item.raw.kind);
+                    let _ =
+                        window.set_visual_style(self.category_badge, bg_vis(bg, theme.radius.base));
+                    set_paint_text_style_and_text(
+                        window,
+                        self.category_badge_label,
+                        badge_text.clone(),
+                        theme
+                            .text_style(TextRole::CompactLabel, fg)
+                            .with_wrap(TextWrap::NoWrap)
+                            .with_overflow(TextOverflow::Ellipsis)
+                            .with_max_lines(Some(1)),
+                    );
+                }
+
+                let search_changed =
+                    prev.is_none_or(|b| b.search_needle.as_str() != user.search_needle_lower);
+                let primary_changed = prev.is_none_or(|b| b.primary_text != next_primary);
+                let body_changed = prev.is_none_or(|b| b.body_text != next_body);
+
+                if mode_changed || theme_changed || rev_changed || search_changed || primary_changed
+                {
+                    bump_counter(|c| c.slot_content_updates += 1);
+                    set_paint_text_with_highlights(
+                        window,
+                        self.primary_text,
+                        next_primary.clone(),
+                        user.search_needle_lower,
+                        p.accent,
+                    );
+                }
+                if (mode_changed || theme_changed || rev_changed || search_changed || body_changed)
+                    && (!next_body.is_empty() || mode_changed || body_changed)
+                {
+                    set_paint_text_with_highlights(
+                        window,
+                        self.body_label,
+                        next_body.clone(),
+                        user.search_needle_lower,
+                        p.accent,
+                    );
+                }
+
+                if mode_changed || rev_changed || prev.is_none_or(|b| b.time_text != next_time) {
+                    window.set_text_paint_only(self.time_label, next_time.clone());
+                }
+
+                let tr_changed = mode_changed
+                    || theme_changed
+                    || rev_changed
+                    || prev.is_none_or(|b| b.tr_btn_state != tr_btn_state);
+                if tr_changed {
+                    if tr_btn_state == 0 {
+                        let _ = window.set_visual_style(
+                            self.tr_toggle_btn,
+                            VisualStyle::default().with_opacity(0.0),
+                        );
+                        set_pointer_transparent(window, self.tr_toggle_btn, true);
+                        set_cursor(window, self.tr_toggle_btn, Cursor::Default);
+                        if prev.is_none_or(|b| b.tr_btn_state != 0) {
+                            window
+                                .set_text_paint_only(self.tr_toggle_label, SmolStr::new_static(""));
+                        }
+                    } else {
+                        let _ = window.set_visual_style(
+                            self.tr_toggle_btn,
+                            VisualStyle::default().with_opacity(1.0),
+                        );
+                        set_pointer_transparent(window, self.tr_toggle_btn, !tr_btn_clickable);
+                        set_cursor(
+                            window,
+                            self.tr_toggle_btn,
+                            if tr_btn_clickable {
+                                Cursor::Pointer
+                            } else {
+                                Cursor::Default
+                            },
+                        );
+                        set_paint_text_style_and_text(
+                            window,
+                            self.tr_toggle_label,
+                            tr_btn_text,
+                            theme
+                                .text_style(TextRole::Meta, tr_btn_color)
+                                .with_align(TextAlign::End)
+                                .with_wrap(TextWrap::NoWrap)
+                                .with_overflow(TextOverflow::Clip)
+                                .with_max_lines(Some(1)),
+                        );
+                    }
+                } else if was_deactivated && tr_btn_state != 0 {
+                    set_pointer_transparent(window, self.tr_toggle_btn, !tr_btn_clickable);
+                }
+
+                self.binding = Some(SlotBinding {
+                    wire_id: Some(wire_id.clone()),
+                    kind: Some(item.raw.kind),
+                    selected,
+                    tr_rev,
+                    tr_btn_state,
+                    search_needle: SmolStr::new(user.search_needle_lower),
+                    primary_text: next_primary,
+                    body_text: next_body,
+                    time_text: next_time,
+                    day_text: SmolStr::new_static(""),
+                    badge_text,
+                    theme_rev: user.theme_rev,
+                    binding_rev: user.binding_rev,
+                });
+            }
+        }
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        self.deactivated = true;
         self.active_row_key = None;
+        self.active_day_date = None;
         *self.bound_wire_id.borrow_mut() = None;
-        self.last_top_y = PARK_OFFSCREEN_Y;
-        window.set_motion_scalar(self.root, PropertyKind::TranslateY, PARK_OFFSCREEN_Y);
-        window.set_motion_scalar(self.flash_overlay, PropertyKind::Opacity, 0.0);
-        let _ = window.set_visual_style(self.root, VisualStyle::default().with_opacity(0.0));
-        set_pointer_transparent(window, self.root, true);
+        self.flash.reset(window, 0.0);
         set_pointer_transparent(window, self.tr_toggle_btn, true);
     }
 
-    fn set_top_y(&mut self, window: &mut Window, top_y: f32) {
-        if (self.last_top_y - top_y).abs() > 0.05 {
-            self.last_top_y = top_y;
-            window.set_motion_scalar(self.root, PropertyKind::TranslateY, top_y);
-        }
-    }
-
-    fn apply_badge_width(&self, window: &mut Window, badge_width_px: f32) {
-        let _ = window.set_layout_style(
-            self.category_badge,
-            row_c(0.0)
-                .justify_center()
-                .width(px(badge_width_px))
-                .height(px(BADGE_HEIGHT_PX))
-                .flex_shrink(0.0),
-        );
-    }
-
-    fn apply_tr_pill_width(&self, window: &mut Window, tr_pill_width_px: f32) {
-        let _ = window.set_layout_style(
-            self.tr_toggle_btn,
-            row_c(0.0)
-                .justify_end()
-                .width(px(tr_pill_width_px))
-                .height(px(META_ROW_HEIGHT_PX))
-                .padding(LogicalEdges::xy(px(4.0), px(0.0)))
-                .flex_shrink(0.0),
-        );
-    }
-
-    fn apply_shape(
-        &mut self,
-        window: &mut Window,
-        shape: RowShapeKey,
-        total_h: f32,
-        theme: &Theme,
-    ) {
-        let prev = self.current_shape;
-        if prev == Some(shape) {
-            return;
-        }
-        bump_counter(|c| c.slot_layout_mutations += 1);
-        self.current_shape = Some(shape);
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
         let p = theme.palette;
-        match shape {
-            RowShapeKey::DayHeader => {
-                let _ = window.set_layout_style(
-                    self.root,
-                    ls().column_reverse()
-                        .absolute()
-                        .inset_xy(px(0.0), px(0.0))
-                        .width_percent(1.0)
-                        .height(px(DAY_HEADER_HEIGHT_PX))
-                        .overflow_hidden(),
-                );
-            }
-            RowShapeKey::HeadlinesItem => {
-                let _ = window.set_layout_style(
-                    self.root,
-                    ls().column_reverse()
-                        .absolute()
-                        .inset_xy(px(0.0), px(0.0))
-                        .width_percent(1.0)
-                        .height(px(HEADLINES_ITEM_HEIGHT_PX))
-                        .overflow_hidden(),
-                );
-                let _ = window.set_layout_style(
-                    self.item_wrap,
-                    col_w(HEADLINES_V_GAP_PX)
-                        .width_percent(1.0)
-                        .flex_grow(1.0)
-                        .min_height(px(0.0))
-                        .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(ROW_PAD_Y_PX)))
-                        .overflow_hidden(),
-                );
-                let _ = window.set_layout_style(
-                    self.headline_row,
-                    row_c(HEADLINE_GAP_PX)
-                        .width_percent(1.0)
-                        .height(px(BADGE_HEIGHT_PX))
-                        .overflow_hidden(),
-                );
-                let _ = window.set_layout_style(
-                    self.primary_text,
-                    ls().flex_basis(px(0.0))
-                        .flex_grow(1.0)
-                        .min_width(px(0.0))
-                        .height(px(BADGE_HEIGHT_PX)),
-                );
-                let _ = window.set_layout_style(self.body_label, ls().display_none());
-                if let Some(mut tc) = window.text_content(self.primary_text).cloned() {
-                    tc.style_override = Some(
-                        theme
-                            .text_style(TextRole::ControlLabel, p.text_primary)
-                            .with_wrap(TextWrap::NoWrap)
-                            .with_max_lines(Some(1))
-                            .with_overflow(TextOverflow::Ellipsis),
-                    );
-                    tc.version = tc.version.wrapping_add(1);
-                    window.set_text_content_paint_only(self.primary_text, tc);
-                }
-            }
-            RowShapeKey::FeedItem {
-                has_title,
-                primary_h_px,
-                body_h_px,
-            } => {
-                let (prev_is_feed, prev_primary_h, prev_has_title, prev_body) = match prev {
-                    Some(RowShapeKey::FeedItem {
-                        has_title: ht,
-                        primary_h_px: ph,
-                        body_h_px: bh,
-                    }) => (true, Some(ph), Some(ht), Some((ht, bh))),
-                    _ => (false, None, None, None),
-                };
-                let primary_h = primary_h_px as f32;
-                let body_h = body_h_px as f32;
-                let _ = window.set_layout_style(
-                    self.root,
-                    ls().column_reverse()
-                        .absolute()
-                        .inset_xy(px(0.0), px(0.0))
-                        .width_percent(1.0)
-                        .height(px(total_h))
-                        .overflow_hidden(),
-                );
-                if !prev_is_feed {
-                    let _ = window.set_layout_style(
-                        self.item_wrap,
-                        col_w(ROW_V_GAP_PX)
-                            .width_percent(1.0)
-                            .flex_grow(1.0)
-                            .min_height(px(0.0))
-                            .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(ROW_PAD_Y_PX)))
-                            .overflow_hidden(),
-                    );
-                }
-                if prev_primary_h != Some(primary_h_px) || !prev_is_feed {
-                    let _ = window.set_layout_style(
-                        self.headline_row,
-                        ls().row()
-                            .gap(px(HEADLINE_GAP_PX), px(0.0))
-                            .width_percent(1.0)
-                            .height(px(primary_h))
-                            .overflow_hidden(),
-                    );
-                    let _ = window.set_layout_style(
-                        self.primary_text,
-                        ls().flex_basis(px(0.0))
-                            .flex_grow(1.0)
-                            .min_width(px(0.0))
-                            .height(px(primary_h)),
-                    );
-                }
-                if prev_body != Some((has_title, body_h_px)) {
-                    if has_title {
-                        let _ = window.set_layout_style(
-                            self.body_label,
-                            ls().width_percent(1.0)
-                                .min_width(px(0.0))
-                                .height(px(body_h)),
-                        );
-                    } else {
-                        let _ = window.set_layout_style(self.body_label, ls().display_none());
-                    }
-                }
-                if prev_has_title != Some(has_title)
-                    && let Some(mut tc) = window.text_content(self.primary_text).cloned()
-                {
-                    let (role, max_lines) = if has_title {
-                        (TextRole::PanelTitle, Some(2))
-                    } else {
-                        (TextRole::Body, Some(4))
-                    };
-                    tc.style_override = Some(
-                        theme
-                            .text_style(role, p.text_primary)
-                            .with_wrap(TextWrap::Word)
-                            .with_max_lines(max_lines)
-                            .with_overflow(TextOverflow::Ellipsis),
-                    );
-                    tc.version = tc.version.wrapping_add(1);
-                    window.set_text_content_paint_only(self.primary_text, tc);
-                }
-            }
-        }
-    }
-
-    fn sync_theme_styles(&self, window: &mut Window, theme: &Theme) {
-        let p = theme.palette;
-        let _ = window.set_visual_style(
-            self.flash_overlay,
-            VisualStyle::default().with_background(p.accent_soft),
-        );
+        let _ =
+            window.set_visual_style(self.flash.node(), bg_vis(p.accent_soft, theme.radius.base));
         if let Some(mut tc) = window.text_content(self.day_header_text).cloned() {
             tc.style_override = Some(
                 theme
@@ -775,10 +1096,8 @@ impl FeedRowSlot {
             tc.version = tc.version.wrapping_add(1);
             window.set_text_content_paint_only(self.time_label, tc);
         }
-        let _ = (self.meta_row, self.badge_unused_guard());
+        let _ = self.meta_row;
     }
-
-    fn badge_unused_guard(&self) {}
 }
 
 fn set_cursor(window: &mut Window, node: NodeId, cursor: Cursor) {
@@ -911,13 +1230,10 @@ pub struct NewsViewDom {
     body_root: NodeId,
     content_row: NodeId,
     feed_pane: NodeId,
-    rows_viewport: NodeId,
-    rows_layer: NodeId,
-    sticky_root: NodeId,
-    sticky_text: NodeId,
-    scrollbar: OverlayScrollbarHandle,
-    jump_pill_wrap: NodeId,
-    jump_pill: ButtonHandle,
+    rows_host: NodeId,
+    list: VirtualListHandle<u64, NewsRowSlot>,
+    sticky_host: NodeId,
+    jump_pill: FloatingNoticeHandle,
     empty_wrap: NodeId,
     empty_state_root: Option<NodeId>,
     dock_divider: NodeId,
@@ -925,12 +1241,16 @@ pub struct NewsViewDom {
     docked_inspector: Option<NewsInspectorBodyDom>,
     modal_inspector: Option<NewsModalInspectorDom>,
     context_menu: Option<MenuHandle>,
-    slots: Vec<FeedRowSlot>,
+    sticky_groups: Vec<StickyGroupSpan>,
+    last_sticky_groups_rev: u64,
+    last_sticky_groups_today: Option<LocalDate>,
+    last_sticky_groups_locale: Locale,
+    last_active_sticky_date: Option<LocalDate>,
+    slot_nodes: Vec<NodeId>,
     slot_wire_ids: Vec<Option<SmolStr>>,
     prev_slot_wire_ids: Vec<Option<SmolStr>>,
+    slot_keys_scratch: Vec<Option<u64>>,
     flash_actions: Vec<NewsSlotFlashAction>,
-    active_pairs_scratch: Vec<(usize, usize)>,
-    rendered_pairs: Vec<(usize, usize)>,
     rendered_range: std::ops::Range<usize>,
     rendered_start_y: f32,
     rendered_end_y: f32,
@@ -938,7 +1258,6 @@ pub struct NewsViewDom {
     had_active_flashes: bool,
     last_rendered_vp_h: f32,
     last_rendered_mode: Option<NewsViewMode>,
-    last_rendered_scroll_gt_zero: bool,
     last_rendered_selected: Option<SmolStr>,
     last_rendered_search: SmolStr,
     last_rendered_theme_rev: u64,
@@ -948,10 +1267,7 @@ pub struct NewsViewDom {
     badge_width_px: f32,
     tr_pill_width_px: f32,
     theme_rev: u64,
-    last_sticky_visible: bool,
-    last_sticky_text: Option<SmolStr>,
-    last_sticky_key: Option<(LocalDate, LocalDate, usize, Locale)>,
-    last_sticky_push_y: f32,
+    binding_rev: u64,
     last_empty_kind: EmptyViewKind,
     last_jump_count: usize,
     last_presentation: InspectorPresentation,
@@ -1002,86 +1318,55 @@ impl NewsViewDom {
                 .height_percent(1.0),
         );
 
-        let rows_viewport = mount_box_plain(
+        let rows_host = mount_box_plain(
             ui,
             feed_pane,
             ls().relative()
                 .width_percent(1.0)
                 .flex_grow(1.0)
-                .min_height(px(0.0))
-                .overflow_hidden(),
+                .min_height(px(0.0)),
         );
 
-        let rows_layer = mount_box_plain(
+        let emit_click = Rc::clone(&emit);
+        let emit_ctx = Rc::clone(&emit);
+        let emit_scroll = Rc::clone(&emit);
+        let list = VirtualList::<u64, NewsRowSlot>::mount(
             ui,
-            rows_viewport,
-            ls().absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height(px(0.0)),
+            rows_host,
+            VirtualListConfig::new(tr.text("widget.names.news"))
+                .direction(StackDirection::TopDown)
+                .extent(RowExtent::Variable)
+                .overscan(0)
+                .separators(false)
+                .hover_overlay(HoverOverlay::None)
+                .sticky_header_height(DAY_HEADER_HEIGHT_PX)
+                .on_click(move |&key, idx, kind| {
+                    if matches!(kind, RowClickKind::Primary | RowClickKind::DoubleClick)
+                        && is_item_row_key(key)
+                    {
+                        emit_click(NewsUiAction::OpenRowDetailAt(idx));
+                    }
+                })
+                .on_context_menu(move |&key, idx, pos| {
+                    if is_item_row_key(key) {
+                        emit_ctx(NewsUiAction::ContextMenuAt { row_idx: idx, pos });
+                    }
+                })
+                .on_scroll(move |offset| {
+                    emit_scroll(NewsUiAction::ScrollTo(offset));
+                }),
         );
 
-        let sticky_bg = blend_over(p.glass_panel, p.canvas);
-        let sticky_root = ui.mount_box(
-            rows_viewport,
-            ls().absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height(px(DAY_HEADER_HEIGHT_PX))
-                .row()
-                .align_center()
-                .padding(LogicalEdges::xy(px(ROW_PAD_X_PX), px(0.0))),
-            VisualStyle::default()
-                .with_background(sticky_bg)
-                .with_opacity(0.0),
-        );
-        ui.window.set_local_layer(sticky_root, LocalLayer::Raised);
-        set_pointer_transparent(ui.window, sticky_root, true);
-        ui.window
-            .set_motion_scalar(sticky_root, PropertyKind::TranslateY, PARK_OFFSCREEN_Y);
-
-        let mut st_tc = TextContent::plain(SmolStr::new_static(""));
-        st_tc.style_override = Some(
-            ui.theme
-                .text_style(TextRole::CompactLabel, p.text_primary)
-                .with_wrap(TextWrap::NoWrap)
-                .with_overflow(TextOverflow::Ellipsis)
-                .with_max_lines(Some(1)),
-        );
-        let sticky_text = mount_text_content(
-            ui,
-            sticky_root,
-            st_tc,
-            ls().flex_grow(1.0).min_width(px(0.0)),
-        );
-        set_pointer_transparent(ui.window, sticky_text, true);
-
-        let emit_sb = Rc::clone(&emit);
-        let scrollbar = OverlayScrollbar::vertical().mount(ui, rows_viewport, move |offset| {
-            emit_sb(NewsUiAction::ScrollTo(offset))
-        });
-
-        let jump_pill_wrap = mount_box_plain(
-            ui,
-            rows_viewport,
-            ls().absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .width_percent(1.0)
-                .height_percent(1.0)
-                .column()
-                .justify_end()
-                .align_center()
-                .padding(LogicalEdges::all(sp.md))
-                .display_none(),
-        );
-        set_pointer_transparent(ui.window, jump_pill_wrap, true);
+        let sticky_host = list.sticky_header_node();
+        ui.window.set_local_layer(sticky_host, LocalLayer::Raised);
 
         let emit_jmp = Rc::clone(&emit);
-        let jump_pill = Button::new("")
-            .tone(ButtonTone::Primary)
-            .size(ControlSize::Xs)
+        let jump_pill = FloatingNotice::new("")
+            .anchor(FloatingNoticeAnchor::BottomCenter)
+            .margin(sp.md)
             .leading_icon(IconName::ArrowUp)
-            .mount_with(ui, jump_pill_wrap, move || {
+            .visible(false)
+            .mount_with(ui, rows_host, move || {
                 emit_jmp(NewsUiAction::JumpToNew);
             });
 
@@ -1103,15 +1388,27 @@ impl NewsViewDom {
         );
         let inspector_slot = mount_box_plain(ui, content_row, ls().display_none());
 
-        let emit_scroll = Rc::clone(&emit);
+        let emit_cap = Rc::clone(&emit);
         ui.window
-            .on_event(rows_viewport, EventPhase::Bubble, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y.abs() > 0.0
+            .on_event(feed_pane, EventPhase::Capture, move |ev, win| {
+                if let RoutedEvent::KeyDown { key, .. } = ev.event
+                    && win.focused_editor_ime_snapshot().is_none()
                 {
-                    emit_scroll(NewsUiAction::ScrollDelta(delta_y));
-                    return Propagation::Stop;
+                    match key {
+                        KeyCode::ArrowUp => {
+                            emit_cap(NewsUiAction::KeyArrowUp);
+                            return Propagation::Stop;
+                        }
+                        KeyCode::ArrowDown => {
+                            emit_cap(NewsUiAction::KeyArrowDown);
+                            return Propagation::Stop;
+                        }
+                        KeyCode::Enter => {
+                            emit_cap(NewsUiAction::KeyEnter);
+                            return Propagation::Stop;
+                        }
+                        _ => {}
+                    }
                 }
                 Propagation::Continue
             });
@@ -1162,12 +1459,9 @@ impl NewsViewDom {
             body_root,
             content_row,
             feed_pane,
-            rows_viewport,
-            rows_layer,
-            sticky_root,
-            sticky_text,
-            scrollbar,
-            jump_pill_wrap,
+            rows_host,
+            list,
+            sticky_host,
             jump_pill,
             empty_wrap,
             empty_state_root: None,
@@ -1176,12 +1470,16 @@ impl NewsViewDom {
             docked_inspector: None,
             modal_inspector: None,
             context_menu: None,
-            slots: Vec::new(),
+            sticky_groups: Vec::new(),
+            last_sticky_groups_rev: u64::MAX,
+            last_sticky_groups_today: None,
+            last_sticky_groups_locale: locale,
+            last_active_sticky_date: None,
+            slot_nodes: Vec::new(),
             slot_wire_ids: Vec::new(),
             prev_slot_wire_ids: Vec::new(),
+            slot_keys_scratch: Vec::new(),
             flash_actions: Vec::new(),
-            active_pairs_scratch: Vec::new(),
-            rendered_pairs: Vec::new(),
             rendered_range: 0..0,
             rendered_start_y: 0.0,
             rendered_end_y: 0.0,
@@ -1189,7 +1487,6 @@ impl NewsViewDom {
             had_active_flashes: false,
             last_rendered_vp_h: -1.0,
             last_rendered_mode: None,
-            last_rendered_scroll_gt_zero: false,
             last_rendered_selected: None,
             last_rendered_search: SmolStr::new_static(""),
             last_rendered_theme_rev: 0,
@@ -1199,10 +1496,7 @@ impl NewsViewDom {
             badge_width_px,
             tr_pill_width_px,
             theme_rev: 1,
-            last_sticky_visible: false,
-            last_sticky_text: None,
-            last_sticky_key: None,
-            last_sticky_push_y: PARK_OFFSCREEN_Y,
+            binding_rev: 1,
             last_empty_kind: EmptyViewKind::None,
             last_jump_count: 0,
             last_presentation: InspectorPresentation::Closed,
@@ -1221,19 +1515,27 @@ impl NewsViewDom {
     }
 
     pub fn rows_viewport(&self) -> NodeId {
-        self.rows_viewport
+        self.list.root()
     }
 
     pub fn rows_layer(&self) -> NodeId {
-        self.rows_layer
+        self.list.rows_layer()
     }
 
     pub fn jump_pill_node(&self) -> NodeId {
         self.jump_pill.root()
     }
 
+    pub fn is_jump_pill_visible(&self) -> bool {
+        self.jump_pill.is_visible()
+    }
+
+    pub fn is_scrollbar_visible(&self) -> bool {
+        self.list.is_scrollbar_visible()
+    }
+
     pub fn sticky_header_node(&self) -> NodeId {
-        self.sticky_root
+        self.sticky_host
     }
 
     pub fn dock_divider_node(&self) -> NodeId {
@@ -1319,25 +1621,26 @@ impl NewsViewDom {
     }
 
     pub fn row_slot_count(&self) -> usize {
-        self.slots.len()
+        self.list.stats().slot_mounts as usize
     }
 
     pub fn row_slot_root(&self, idx: usize) -> Option<NodeId> {
-        self.slots.get(idx).map(|s| s.root)
+        self.list.row_node_for_visible(idx)
     }
 
     pub fn row_slot_key(&self, idx: usize) -> Option<RowSlotKey> {
-        self.slots.get(idx).and_then(|s| s.active_row_key.clone())
+        let slot = self.list.slot_for_visible(idx)?;
+        if let Some(date) = slot.active_day_date {
+            Some(RowSlotKey::DayHeader(date))
+        } else {
+            slot.wire_id().cloned().map(RowSlotKey::Item)
+        }
     }
 
     pub fn row_slot_wire_id(&self, idx: usize) -> Option<SmolStr> {
-        self.slots.get(idx).and_then(|s| {
-            if s.parked {
-                None
-            } else {
-                s.binding.as_ref().and_then(|b| b.wire_id.clone())
-            }
-        })
+        self.list
+            .slot_for_visible(idx)
+            .and_then(|s| s.wire_id().cloned())
     }
 
     pub fn compute_expected_feed_w(
@@ -1362,7 +1665,7 @@ impl NewsViewDom {
     }
 
     pub fn rows_viewport_size(&self, window: &Window) -> (f32, f32) {
-        let sz = window.node_screen_rect(self.rows_viewport).size;
+        let sz = window.node_screen_rect(self.rows_host).size;
         (sz.width.0, sz.height.0)
     }
 
@@ -1379,16 +1682,20 @@ impl NewsViewDom {
     }
 
     pub fn invalidate_slot_bindings(&mut self) {
-        for slot in &mut self.slots {
-            slot.active_row_key = None;
-            slot.binding = None;
-            slot.last_mode_day = None;
-            slot.last_state_selected = None;
-        }
+        self.binding_rev = self.binding_rev.wrapping_add(1).max(1);
         self.window_dirty = true;
-        self.last_sticky_text = None;
-        self.last_sticky_key = None;
+        self.last_sticky_groups_today = None;
+        self.last_active_sticky_date = None;
         self.last_empty_kind = EmptyViewKind::None;
+    }
+
+    pub fn clear_list_content(&mut self, window: &mut Window) {
+        self.list.clear_content(window);
+        self.sticky_groups.clear();
+        self.last_sticky_groups_rev = u64::MAX;
+        self.rendered_range = 0..0;
+        self.last_active_sticky_date = None;
+        self.window_dirty = true;
     }
 
     pub fn focus_search(&self, window: &mut Window) -> bool {
@@ -1420,39 +1727,12 @@ impl NewsViewDom {
         self.tr_pill_width_px = measure_tr_pill_width(&mut self.shaper, theme, tr);
 
         let p = theme.palette;
-        let sticky_bg = blend_over(p.glass_panel, p.canvas);
-        let _ = window.set_visual_style(
-            self.sticky_root,
-            VisualStyle::default()
-                .with_background(sticky_bg)
-                .with_opacity(if self.last_sticky_visible { 1.0 } else { 0.0 }),
-        );
-        if let Some(mut tc) = window.text_content(self.sticky_text).cloned() {
-            tc.style_override = Some(
-                theme
-                    .text_style(TextRole::CompactLabel, p.text_primary)
-                    .with_wrap(TextWrap::NoWrap)
-                    .with_overflow(TextOverflow::Ellipsis)
-                    .with_max_lines(Some(1)),
-            );
-            tc.version = tc.version.wrapping_add(1);
-            window.set_text_content_paint_only(self.sticky_text, tc);
-        }
         let _ = window.set_visual_style(
             self.dock_divider,
             VisualStyle::default().with_background(p.divider),
         );
-        self.scrollbar.sync_theme(window, theme);
-
-        for slot in &mut self.slots {
-            slot.sync_theme_styles(window, theme);
-            if (self.badge_width_px - prev_badge_w).abs() > 0.1 {
-                slot.apply_badge_width(window, self.badge_width_px);
-            }
-            if (self.tr_pill_width_px - prev_tr_pill_w).abs() > 0.1 {
-                slot.apply_tr_pill_width(window, self.tr_pill_width_px);
-            }
-        }
+        self.list.sync_theme(window, theme);
+        self.jump_pill.sync_theme(window, theme);
         if let Some(insp) = &self.docked_inspector {
             insp.sync_theme(window, theme);
         }
@@ -1460,9 +1740,12 @@ impl NewsViewDom {
             modal.sync_theme(window, theme);
         }
         self.last_empty_kind = EmptyViewKind::None;
-        self.last_sticky_key = None;
+        self.last_sticky_groups_today = None;
+        self.last_active_sticky_date = None;
         self.window_dirty = true;
-        locale_changed || (self.badge_width_px - prev_badge_w).abs() > 0.1
+        locale_changed
+            || (self.badge_width_px - prev_badge_w).abs() > 0.1
+            || (self.tr_pill_width_px - prev_tr_pill_w).abs() > 0.1
     }
 
     pub fn sync_toolbar(
@@ -1716,7 +1999,7 @@ impl NewsViewDom {
             *scroll_y = clamp_f32(*scroll_y, 0.0, max_scroll);
             return;
         }
-        let approx_range = engine.visible_window(*scroll_y, vp_h, OVERSCAN_ROWS);
+        let approx_range = engine.visible_window(*scroll_y, vp_h, LIST_OVERSCAN_ROWS);
         if approx_range.is_empty() {
             let max_scroll = (engine.total_height - vp_h.max(0.0)).max(0.0);
             *scroll_y = clamp_f32(*scroll_y, 0.0, max_scroll);
@@ -1853,7 +2136,6 @@ impl NewsViewDom {
         vp_h: f32,
         locale: Locale,
     ) -> bool {
-        let scroll_gt_zero = scroll_y > 0.5;
         self.window_dirty
             || (engine.rows.is_empty() != self.rendered_range.is_empty())
             || self.rendered_range.end > engine.rows.len()
@@ -1863,10 +2145,56 @@ impl NewsViewDom {
             || self.last_rendered_locale != locale
             || self.last_rendered_selected.as_deref() != selected_wire_id
             || self.last_rendered_search.as_str() != search_needle_lower
-            || (!self.last_rendered_scroll_gt_zero && scroll_gt_zero)
             || (self.rendered_range.start > 0 && scroll_y < self.rendered_start_y)
             || (self.rendered_range.end < engine.rows.len()
                 && scroll_y + vp_h > self.rendered_end_y)
+    }
+
+    fn prewarm_slots_if_needed(&mut self, ctx: &mut UiContext<'_>, vp_h: f32) {
+        if !(vp_h.is_finite() && vp_h > 1.0) {
+            return;
+        }
+        let vis = (vp_h / HEADLINES_ITEM_HEIGHT_PX).ceil() as usize + 1;
+        let steady = vis
+            .saturating_add(LIST_OVERSCAN_ROWS.saturating_mul(2))
+            .saturating_add(2)
+            .clamp(16, MAX_SLOT_POOL);
+        if (self.list.stats().slot_mounts as usize) >= steady {
+            return;
+        }
+        self.list
+            .prewarm_slots(ctx, steady, HEADLINES_ITEM_HEIGHT_PX);
+    }
+
+    fn sync_sticky_groups(
+        &mut self,
+        engine: &NewsEngine,
+        today: LocalDate,
+        locale: Locale,
+        tr: &Translate,
+    ) {
+        let rows_rev = engine.rows_rev();
+        if self.last_sticky_groups_rev != rows_rev
+            || self.last_sticky_groups_today != Some(today)
+            || self.last_sticky_groups_locale != locale
+            || self.sticky_groups.len() != engine.day_headers.len()
+        {
+            self.sticky_groups.clear();
+            self.sticky_groups.reserve(engine.day_headers.len());
+            for &(row_idx, date) in &engine.day_headers {
+                let count = match engine.rows.get(row_idx) {
+                    Some(DisplayRow::DayHeader { count, .. }) => *count,
+                    _ => 0,
+                };
+                self.sticky_groups.push(StickyGroupSpan {
+                    start_row: row_idx,
+                    label: format_day_header(date, today, count, tr),
+                });
+            }
+            self.last_sticky_groups_rev = rows_rev;
+            self.last_sticky_groups_today = Some(today);
+            self.last_sticky_groups_locale = locale;
+        }
     }
 
     pub fn sync_feed_view(
@@ -1891,308 +2219,107 @@ impl NewsViewDom {
         self.sync_empty_state(window, theme, tr, empty_kind);
         self.sync_jump_pill(window, tr, unseen_above);
 
-        let p = theme.palette;
         let today = local_today(now_ms, tz_offset);
+        let safe_scroll_y = if scroll_y.is_finite() && scroll_y > 0.0 {
+            scroll_y
+        } else {
+            0.0
+        };
 
-        self.scrollbar.sync(
-            window,
-            vp_h.max(0.0),
-            engine.total_height.max(0.0),
-            scroll_y,
-        );
-        self.sync_sticky_header(window, tr, engine, scroll_y, today);
-
-        if !engine.rows.is_empty() {
-            let needed_pool = ((vp_h.max(200.0) / HEADLINES_ITEM_HEIGHT_PX).ceil() as usize
-                + OVERSCAN_ROWS * 2
-                + 4)
-            .clamp(16, MAX_SLOT_POOL);
-            while self.slots.len() < needed_pool {
-                bump_counter(|c| c.slot_pool_rebuilds += 1);
-                let mut ui = UiContext::new(window, Arc::clone(theme));
-                let slot = FeedRowSlot::mount(
-                    &mut ui,
-                    self.rows_layer,
-                    self.badge_width_px,
-                    self.tr_pill_width_px,
-                    &self.emit,
-                );
-                self.slots.push(slot);
+        if empty_kind != EmptyViewKind::None || engine.rows.is_empty() {
+            if !self.rendered_range.is_empty() || self.list.row_count() > 0 {
+                self.list.clear_content(window);
+                self.rendered_range = 0..0;
+                self.rendered_start_y = 0.0;
+                self.rendered_end_y = 0.0;
             }
+            self.last_active_sticky_date = None;
+            self.window_dirty = false;
+            return;
         }
 
-        let scroll_gt_zero = scroll_y > 0.5;
+        let prev_counters = news_render_counters();
+        let time_changed = now_ms.as_i64() != self.last_rendered_now_ms;
+        let has_any_tr = translation.has_any_state_for_locale(locale);
+
         let need_recompute_window = self.needs_window_recompute(
             engine,
             config.view_mode,
             selected_wire_id,
             search_needle_lower,
-            scroll_y,
+            safe_scroll_y,
             vp_h,
             locale,
         );
 
-        if !need_recompute_window {
-            let time_changed = now_ms.as_i64() != self.last_rendered_now_ms;
-            self.last_rendered_now_ms = now_ms.as_i64();
-            let mut time_updates = 0u64;
-            for &(row_idx, slot_idx) in &self.rendered_pairs {
-                let slot = &mut self.slots[slot_idx];
-                let top_y = engine.row_offsets[row_idx] - scroll_y;
-                slot.set_top_y(window, top_y);
-                if time_changed
-                    && let DisplayRow::Item { ref wire_id } = engine.rows[row_idx]
-                    && let Some(item) = engine.get_by_id(wire_id)
-                    && let Some(b) = slot.binding.as_mut()
-                {
-                    let next_time = format_smart_time_cached(
-                        item.local_date,
-                        item.hms,
-                        item.raw.published_at_ms,
-                        now_ms,
-                        today,
-                        tr,
-                    );
-                    if b.time_text != next_time {
-                        window.set_text_paint_only(slot.time_label, next_time.clone());
-                        b.time_text = next_time;
-                        time_updates += 1;
-                    }
-                }
+        let data_clean_ignoring_selected = !self.window_dirty
+            && self.last_rendered_mode == Some(config.view_mode)
+            && (self.last_rendered_vp_h - vp_h).abs() <= 0.5
+            && self.last_rendered_theme_rev == self.theme_rev
+            && self.last_rendered_locale == locale
+            && self.last_rendered_search.as_str() == search_needle_lower
+            && self.last_sticky_groups_today == Some(today)
+            && self.list.row_count() == engine.rows.len()
+            && engine.row_keys.len() == engine.rows.len();
+        let selected_changed = self.last_rendered_selected.as_deref() != selected_wire_id;
+        let data_clean_for_scroll = data_clean_ignoring_selected && !selected_changed;
+
+        if data_clean_ignoring_selected
+            && (!need_recompute_window
+                || (selected_changed
+                    && (self.rendered_range.start == 0 || safe_scroll_y >= self.rendered_start_y)
+                    && (self.rendered_range.end >= engine.rows.len()
+                        || safe_scroll_y + vp_h <= self.rendered_end_y)))
+        {
+            if (self.list.scroll_y() - safe_scroll_y).abs() > 0.01 {
+                let _ = self.list.set_scroll_y(window, safe_scroll_y);
             }
-            if time_updates > 0 {
-                bump_counter(|c| c.slot_content_updates += time_updates);
-            } else if !self.slots.is_empty() {
-                bump_counter(|c| c.motion_only_frames += 1);
-            }
-            let now_s = window.clock_s();
-            let reduce_motion = theme.config.reduce_motion || window.reduce_motion();
-            let flash_active = flashes.has_active(now_s, reduce_motion);
-            if self.had_active_flashes || flash_active {
-                self.had_active_flashes = flash_active;
-                self.sync_flashes(window, theme, flashes);
-            }
-            return;
-        }
-
-        let time_changed = now_ms.as_i64() != self.last_rendered_now_ms;
-        let has_any_tr = translation.has_any_state_for_locale(locale);
-        let prev_counters = news_render_counters();
-
-        self.window_dirty = false;
-        self.last_rendered_vp_h = vp_h;
-        self.last_rendered_mode = Some(config.view_mode);
-        self.last_rendered_scroll_gt_zero |= scroll_gt_zero;
-        if self.last_rendered_selected.as_deref() != selected_wire_id {
-            self.last_rendered_selected = selected_wire_id.map(SmolStr::new);
-        }
-        if self.last_rendered_search.as_str() != search_needle_lower {
-            self.last_rendered_search = SmolStr::new(search_needle_lower);
-        }
-        self.last_rendered_theme_rev = self.theme_rev;
-        self.last_rendered_locale = locale;
-        self.last_rendered_now_ms = now_ms.as_i64();
-
-        let mut active_pairs = std::mem::take(&mut self.active_pairs_scratch);
-        active_pairs.clear();
-        let dom_overscan = if scroll_gt_zero { OVERSCAN_ROWS } else { 0 };
-        let vis_range = engine.visible_window(scroll_y, vp_h, dom_overscan);
-        let vis_len = vis_range.len().min(self.slots.len()).min(MAX_SLOT_POOL);
-        let actual_end = vis_range.start + vis_len;
-        self.rendered_range = vis_range.start..actual_end;
-        self.rendered_start_y = if vis_range.start == 0 || vis_len == 0 {
-            0.0
-        } else {
-            engine.row_offsets[vis_range.start]
-        };
-        self.rendered_end_y = if actual_end >= engine.rows.len() || vis_len == 0 {
-            f32::MAX
-        } else {
-            engine.row_offsets[actual_end - 1] + engine.row_heights[actual_end - 1]
-        };
-
-        let mut row_to_slot: [Option<usize>; MAX_SLOT_POOL] = [None; MAX_SLOT_POOL];
-        let mut slot_taken: [bool; MAX_SLOT_POOL] = [false; MAX_SLOT_POOL];
-
-        for (rel_idx, row_idx) in vis_range.clone().take(vis_len).enumerate() {
-            let row = &engine.rows[row_idx];
-            if let Some((slot_idx, _)) = self.slots.iter().enumerate().find(|(s_idx, s)| {
-                !slot_taken[*s_idx]
-                    && s.active_row_key
-                        .as_ref()
-                        .is_some_and(|key| display_row_matches_key(row, key))
-            }) {
-                row_to_slot[rel_idx] = Some(slot_idx);
-                slot_taken[slot_idx] = true;
-            }
-        }
-
-        for (rel_idx, row_idx) in vis_range.clone().take(vis_len).enumerate() {
-            if row_to_slot[rel_idx].is_some() {
-                continue;
-            }
-            let target_shape = engine.row_shapes[row_idx];
-            if let Some((slot_idx, _)) = self
-                .slots
-                .iter()
-                .enumerate()
-                .find(|(s_idx, s)| !slot_taken[*s_idx] && s.current_shape == Some(target_shape))
+            if self
+                .list
+                .sync_scroll_motion_only(window, &self.sticky_groups)
             {
-                row_to_slot[rel_idx] = Some(slot_idx);
-                slot_taken[slot_idx] = true;
-            }
-        }
-
-        for (rel_idx, _) in vis_range.clone().take(vis_len).enumerate() {
-            if row_to_slot[rel_idx].is_some() {
-                continue;
-            }
-            if let Some(slot_idx) = slot_taken[..self.slots.len()]
-                .iter()
-                .position(|&taken| !taken)
-            {
-                row_to_slot[rel_idx] = Some(slot_idx);
-                slot_taken[slot_idx] = true;
-            }
-        }
-
-        for (slot_idx, slot) in self.slots.iter_mut().enumerate() {
-            if !slot_taken[slot_idx] {
-                slot.park(window);
-            }
-        }
-
-        for (rel_idx, row_idx) in vis_range.take(vis_len).enumerate() {
-            if let Some(slot_idx) = row_to_slot[rel_idx] {
-                active_pairs.push((row_idx, slot_idx));
-            }
-        }
-
-        for &(row_idx, slot_idx) in &active_pairs {
-            let top_y = engine.row_offsets[row_idx] - scroll_y;
-            let row = &engine.rows[row_idx];
-            let shape = engine.row_shapes[row_idx];
-            let total_h = engine.row_heights[row_idx];
-
-            let slot = &mut self.slots[slot_idx];
-            let was_parked = slot.parked;
-            slot.parked = false;
-            if !slot
-                .active_row_key
-                .as_ref()
-                .is_some_and(|key| display_row_matches_key(row, key))
-            {
-                slot.active_row_key = Some(row.slot_key());
-            }
-            slot.set_top_y(window, top_y);
-            slot.apply_shape(window, shape, total_h, theme);
-
-            match &engine.rows[row_idx] {
-                DisplayRow::DayHeader { date, count } => {
-                    let day_text = format_day_header(*date, today, *count, tr);
-                    let mode_changed = slot.last_mode_day != Some(true);
-                    let theme_changed = slot
-                        .binding
-                        .as_ref()
-                        .is_none_or(|b| b.theme_rev != self.theme_rev);
-                    slot.is_day_header_mode = true;
-                    slot.last_mode_day = Some(true);
-                    if was_parked || mode_changed || theme_changed {
-                        let _ = window
-                            .set_visual_style(slot.root, VisualStyle::default().with_opacity(1.0));
-                        set_pointer_transparent(window, slot.root, true);
-                        set_pointer_transparent(window, slot.tr_toggle_btn, true);
-                    }
-                    if mode_changed || theme_changed {
-                        *slot.bound_wire_id.borrow_mut() = None;
-                        set_cursor(window, slot.root, Cursor::Default);
-                        window.set_state_style(slot.root, NodeStateStyle::default());
-                        slot.last_state_selected = None;
-                        slot.last_state_theme_rev = self.theme_rev;
-                        let _ = window.set_visual_style(
-                            slot.day_header_wrap,
-                            VisualStyle::default()
-                                .with_background(p.section_card)
-                                .with_opacity(1.0),
-                        );
-                        let _ = window.set_visual_style(
-                            slot.item_wrap,
-                            VisualStyle::default().with_opacity(0.0),
-                        );
-                        let _ = window.set_visual_style(
-                            slot.row_divider,
-                            VisualStyle::default().with_opacity(0.0),
-                        );
-                        let _ = window.set_visual_style(
-                            slot.tr_toggle_btn,
-                            VisualStyle::default().with_opacity(0.0),
-                        );
-                        window.set_text_paint_only(slot.primary_text, SmolStr::new_static(""));
-                        window.set_text_paint_only(slot.body_label, SmolStr::new_static(""));
-                        window.set_text_paint_only(slot.time_label, SmolStr::new_static(""));
-                        window.set_text_paint_only(slot.tr_toggle_label, SmolStr::new_static(""));
-                    }
-                    let text_changed = slot.binding.as_ref().is_none_or(|b| b.day_text != day_text);
-                    if text_changed {
-                        bump_counter(|c| c.slot_content_updates += 1);
-                        window.set_text_paint_only(slot.day_header_text, day_text.clone());
-                    }
-                    slot.binding = Some(SlotBinding {
-                        wire_id: None,
-                        kind: None,
-                        selected: false,
-                        tr_rev: 0,
-                        tr_btn_state: 0,
-                        search_needle: SmolStr::new_static(""),
-                        primary_text: SmolStr::new_static(""),
-                        body_text: SmolStr::new_static(""),
-                        time_text: SmolStr::new_static(""),
-                        day_text,
-                        badge_text: SmolStr::new_static(""),
-                        theme_rev: self.theme_rev,
-                    });
-                }
-                DisplayRow::Item { wire_id } => {
-                    let Some(item) = engine.get_by_id(wire_id) else {
-                        continue;
-                    };
-                    let selected = selected_wire_id == Some(wire_id.as_str());
-                    let (tr_state, show_tr, tr_rev) = if has_any_tr {
-                        let st = translation.peek_state(wire_id, locale);
-                        let show = !translation.is_showing_original(wire_id);
-                        let rev = if show && matches!(st, TranslationEntryRef::Ready(_)) {
-                            1
-                        } else {
-                            0
-                        };
-                        (st, show, rev)
-                    } else {
-                        (TranslationEntryRef::Idle, true, 0)
-                    };
-                    let tr_btn_state = match tr_state {
-                        TranslationEntryRef::Ready(_) => {
-                            if show_tr {
-                                1u8
-                            } else {
-                                2u8
-                            }
-                        }
-                        TranslationEntryRef::Pending => 3u8,
-                        TranslationEntryRef::Failed(_) => 4u8,
-                        TranslationEntryRef::Idle => 0u8,
-                    };
-
-                    if !was_parked
-                        && slot.last_mode_day == Some(false)
-                        && let Some(b) = slot.binding.as_mut()
-                        && b.wire_id.as_deref() == Some(wire_id.as_str())
-                        && b.theme_rev == self.theme_rev
-                        && b.selected == selected
-                        && b.tr_rev == tr_rev
-                        && b.tr_btn_state == tr_btn_state
-                        && b.search_needle.as_str() == search_needle_lower
+                if selected_changed {
+                    let prev_sel = self.last_rendered_selected.take();
+                    if let Some(old_id) = prev_sel
+                        && let Some(old_key) = engine.row_key_for_wire_id(old_id.as_str())
+                        && let Some(slot) = self.list.slot_for_key_mut(&old_key)
                     {
-                        if time_changed {
+                        slot.last_state_selected = Some(false);
+                        slot.last_state_theme_rev = self.theme_rev;
+                        window.set_state_style(slot.row_node, row_item_state_style(theme, false));
+                        if let Some(b) = slot.binding.as_mut() {
+                            b.selected = false;
+                        }
+                    }
+                    let next_key = selected_wire_id.and_then(|id| engine.row_key_for_wire_id(id));
+                    if let Some(k) = &next_key
+                        && let Some(slot) = self.list.slot_for_key_mut(k)
+                    {
+                        slot.last_state_selected = Some(true);
+                        slot.last_state_theme_rev = self.theme_rev;
+                        window.set_state_style(slot.row_node, row_item_state_style(theme, true));
+                        if let Some(b) = slot.binding.as_mut() {
+                            b.selected = true;
+                        }
+                    }
+                    self.list.set_active_key(window, next_key);
+                    self.last_rendered_selected = selected_wire_id.map(SmolStr::new);
+                }
+                self.last_rendered_now_ms = now_ms.as_i64();
+                let sticky_date = engine.sticky_day_header_at(safe_scroll_y).map(|st| st.date);
+                if self.last_active_sticky_date != sticky_date {
+                    if sticky_date.is_some() {
+                        bump_counter(|c| c.sticky_header_rebuilds += 1);
+                    }
+                    self.last_active_sticky_date = sticky_date;
+                }
+                let mut time_updates = 0u64;
+                if time_changed {
+                    self.list.for_each_visible_slot_mut(|row_idx, slot| {
+                        if let Some(DisplayRow::Item { wire_id }) = engine.rows.get(row_idx)
+                            && let Some(item) = engine.get_by_id(wire_id.as_str())
+                            && let Some(b) = slot.binding.as_mut()
+                        {
                             let next_time = format_smart_time_cached(
                                 item.local_date,
                                 item.hms,
@@ -2204,223 +2331,140 @@ impl NewsViewDom {
                             if b.time_text != next_time {
                                 window.set_text_paint_only(slot.time_label, next_time.clone());
                                 b.time_text = next_time;
+                                time_updates += 1;
                             }
                         }
-                        continue;
-                    }
-
-                    let (tr_btn_text, tr_btn_clickable, tr_btn_color) = match tr_btn_state {
-                        1 => (
-                            tr.text("widget.news.translate_original_badge"),
-                            true,
-                            p.accent,
-                        ),
-                        2 => (
-                            tr.text("widget.news.translate_show_translated"),
-                            true,
-                            p.text_secondary,
-                        ),
-                        3 => (
-                            tr.text("widget.news.translate_pending"),
-                            false,
-                            p.text_muted,
-                        ),
-                        4 => (tr.text("widget.news.translate_failed"), true, p.warning),
-                        _ => (SmolStr::new_static(""), false, p.text_muted),
-                    };
-
-                    let (title_opt, content_smol) = displayed_smol_texts(item, tr_state, show_tr);
-                    let has_title = title_opt.is_some();
-                    let next_primary = match title_opt {
-                        Some(t) => t.clone(),
-                        None => content_smol.clone(),
-                    };
-                    let next_body = if config.view_mode == NewsViewMode::Feed && has_title {
-                        content_smol.clone()
-                    } else {
-                        SmolStr::new_static("")
-                    };
-                    let next_time = format_smart_time_cached(
-                        item.local_date,
-                        item.hms,
-                        item.raw.published_at_ms,
-                        now_ms,
-                        today,
-                        tr,
-                    );
-                    let badge_text = category_label_text(item.raw.kind, tr);
-
-                    let prev = slot.binding.as_ref();
-                    let mode_changed = slot.last_mode_day != Some(false);
-                    let theme_changed = prev.is_none_or(|b| b.theme_rev != self.theme_rev);
-                    let state_style_changed = slot.last_state_theme_rev != self.theme_rev
-                        || slot.last_state_selected != Some(selected);
-
-                    slot.is_day_header_mode = false;
-                    slot.last_mode_day = Some(false);
-
-                    if was_parked || mode_changed || theme_changed {
-                        let _ = window
-                            .set_visual_style(slot.root, VisualStyle::default().with_opacity(1.0));
-                        set_pointer_transparent(window, slot.root, false);
-                    }
-                    if mode_changed {
-                        set_cursor(window, slot.root, Cursor::Pointer);
-                    }
-                    if mode_changed || state_style_changed {
-                        slot.last_state_selected = Some(selected);
-                        slot.last_state_theme_rev = self.theme_rev;
-                        window.set_state_style(slot.root, row_item_state_style(theme, selected));
-                    }
-                    if mode_changed || theme_changed {
-                        let _ = window.set_visual_style(
-                            slot.day_header_wrap,
-                            VisualStyle::default().with_opacity(0.0),
-                        );
-                        if prev.is_none_or(|b| !b.day_text.is_empty()) {
-                            window
-                                .set_text_paint_only(slot.day_header_text, SmolStr::new_static(""));
-                        }
-                        let _ = window.set_visual_style(
-                            slot.item_wrap,
-                            VisualStyle::default().with_opacity(1.0),
-                        );
-                        let _ = window.set_visual_style(
-                            slot.row_divider,
-                            VisualStyle::default().with_background(p.divider),
-                        );
-                    }
-
-                    *slot.bound_wire_id.borrow_mut() = Some(wire_id.clone());
-
-                    if mode_changed
-                        || theme_changed
-                        || prev.is_none_or(|b| {
-                            b.kind != Some(item.raw.kind) || b.badge_text != badge_text
-                        })
-                    {
-                        let (fg, bg) = category_pill_colors(theme, item.raw.kind);
-                        let _ = window
-                            .set_visual_style(slot.category_badge, bg_vis(bg, theme.radius.base));
-                        set_paint_text_style_and_text(
-                            window,
-                            slot.category_badge_label,
-                            badge_text.clone(),
-                            theme
-                                .text_style(TextRole::CompactLabel, fg)
-                                .with_wrap(TextWrap::NoWrap)
-                                .with_overflow(TextOverflow::Ellipsis)
-                                .with_max_lines(Some(1)),
-                        );
-                    }
-
-                    let search_changed =
-                        prev.is_none_or(|b| b.search_needle.as_str() != search_needle_lower);
-                    let primary_changed = prev.is_none_or(|b| b.primary_text != next_primary);
-                    let body_changed = prev.is_none_or(|b| b.body_text != next_body);
-
-                    if mode_changed || theme_changed || search_changed || primary_changed {
-                        bump_counter(|c| c.slot_content_updates += 1);
-                        set_paint_text_with_highlights(
-                            window,
-                            slot.primary_text,
-                            next_primary.clone(),
-                            search_needle_lower,
-                            p.accent,
-                        );
-                    }
-                    if (mode_changed || theme_changed || search_changed || body_changed)
-                        && (!next_body.is_empty() || mode_changed || body_changed)
-                    {
-                        set_paint_text_with_highlights(
-                            window,
-                            slot.body_label,
-                            next_body.clone(),
-                            search_needle_lower,
-                            p.accent,
-                        );
-                    }
-
-                    if mode_changed || prev.is_none_or(|b| b.time_text != next_time) {
-                        window.set_text_paint_only(slot.time_label, next_time.clone());
-                    }
-
-                    let tr_changed = mode_changed
-                        || theme_changed
-                        || prev.is_none_or(|b| b.tr_btn_state != tr_btn_state);
-                    if tr_changed {
-                        if tr_btn_state == 0 {
-                            let _ = window.set_visual_style(
-                                slot.tr_toggle_btn,
-                                VisualStyle::default().with_opacity(0.0),
-                            );
-                            set_pointer_transparent(window, slot.tr_toggle_btn, true);
-                            set_cursor(window, slot.tr_toggle_btn, Cursor::Default);
-                            if prev.is_none_or(|b| b.tr_btn_state != 0) {
-                                window.set_text_paint_only(
-                                    slot.tr_toggle_label,
-                                    SmolStr::new_static(""),
-                                );
-                            }
-                        } else {
-                            let _ = window.set_visual_style(
-                                slot.tr_toggle_btn,
-                                VisualStyle::default().with_opacity(1.0),
-                            );
-                            set_pointer_transparent(window, slot.tr_toggle_btn, !tr_btn_clickable);
-                            set_cursor(
-                                window,
-                                slot.tr_toggle_btn,
-                                if tr_btn_clickable {
-                                    Cursor::Pointer
-                                } else {
-                                    Cursor::Default
-                                },
-                            );
-                            set_paint_text_style_and_text(
-                                window,
-                                slot.tr_toggle_label,
-                                tr_btn_text,
-                                theme
-                                    .text_style(TextRole::Meta, tr_btn_color)
-                                    .with_align(TextAlign::End)
-                                    .with_wrap(TextWrap::NoWrap)
-                                    .with_overflow(TextOverflow::Clip)
-                                    .with_max_lines(Some(1)),
-                            );
-                        }
-                    } else if was_parked && tr_btn_state != 0 {
-                        set_pointer_transparent(window, slot.tr_toggle_btn, !tr_btn_clickable);
-                    }
-
-                    slot.binding = Some(SlotBinding {
-                        wire_id: Some(wire_id.clone()),
-                        kind: Some(item.raw.kind),
-                        selected,
-                        tr_rev,
-                        tr_btn_state,
-                        search_needle: SmolStr::new(search_needle_lower),
-                        primary_text: next_primary,
-                        body_text: next_body,
-                        time_text: next_time,
-                        day_text: SmolStr::new_static(""),
-                        badge_text,
-                        theme_rev: self.theme_rev,
                     });
+                }
+                if time_updates == 0 && !selected_changed && self.list.stats().slot_mounts > 0 {
+                    bump_counter(|c| c.motion_only_frames += 1);
+                }
+                let now_s = window.clock_s();
+                let reduce_motion = theme.config.reduce_motion || window.reduce_motion();
+                let flash_active = flashes.has_active(now_s, reduce_motion);
+                if self.had_active_flashes || flash_active {
+                    self.had_active_flashes = flash_active;
+                    self.sync_flashes(window, theme, flashes);
+                }
+                return;
+            }
+        }
+
+        self.sync_sticky_groups(engine, today, locale, tr);
+
+        let sticky_date = engine.sticky_day_header_at(safe_scroll_y).map(|st| st.date);
+        if self.last_active_sticky_date != sticky_date {
+            if sticky_date.is_some() {
+                bump_counter(|c| c.sticky_header_rebuilds += 1);
+            }
+            self.last_active_sticky_date = sticky_date;
+        }
+
+        let selected_key = selected_wire_id.and_then(|id| engine.row_key_for_wire_id(id));
+        self.list.set_active_key(window, selected_key);
+
+        let emit = Rc::clone(&self.emit);
+        let mut bind_ctx = NewsBindContext {
+            engine,
+            config,
+            translation,
+            tr,
+            locale,
+            selected_wire_id,
+            search_needle_lower,
+            now_ms,
+            today,
+            time_changed,
+            has_any_tr,
+            theme_rev: self.theme_rev,
+            binding_rev: self.binding_rev,
+            badge_width_px: self.badge_width_px,
+            tr_pill_width_px: self.tr_pill_width_px,
+            emit: &emit,
+        };
+
+        MOUNT_SLOT_WIDTHS.with(|c| c.set((self.badge_width_px, self.tr_pill_width_px)));
+        {
+            let dom_overscan = if safe_scroll_y > 0.5 {
+                LIST_OVERSCAN_ROWS
+            } else {
+                0
+            };
+            self.list.set_overscan(dom_overscan);
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            self.prewarm_slots_if_needed(&mut ctx, vp_h);
+            if (self.list.scroll_y() - safe_scroll_y).abs() > 0.01 {
+                let _ = self.list.set_scroll_y(ctx.window, safe_scroll_y);
+            }
+            if data_clean_for_scroll && !time_changed {
+                let _ = self.list.sync_scroll(
+                    &mut ctx,
+                    &self.sticky_groups,
+                    |idx| NewsRowItem {
+                        row: &engine.rows[idx],
+                        shape: engine.row_shapes[idx],
+                    },
+                    &mut bind_ctx,
+                );
+            } else {
+                self.list.sync_variable(
+                    &mut ctx,
+                    &engine.row_keys,
+                    &engine.row_heights,
+                    &self.sticky_groups,
+                    |idx| NewsRowItem {
+                        row: &engine.rows[idx],
+                        shape: engine.row_shapes[idx],
+                    },
+                    &mut bind_ctx,
+                );
+                let target_clamped = clamp_f32(safe_scroll_y, 0.0, self.list.max_scroll());
+                if (self.list.scroll_y() - target_clamped).abs() > 0.05 {
+                    let _ = self.list.set_scroll_y(ctx.window, target_clamped);
+                    let _ = self.list.sync_scroll(
+                        &mut ctx,
+                        &self.sticky_groups,
+                        |idx| NewsRowItem {
+                            row: &engine.rows[idx],
+                            shape: engine.row_shapes[idx],
+                        },
+                        &mut bind_ctx,
+                    );
                 }
             }
         }
 
-        self.rendered_pairs.clear();
-        self.rendered_pairs.extend_from_slice(&active_pairs);
-        active_pairs.clear();
-        self.active_pairs_scratch = active_pairs;
+        let vis = self.list.visible_range();
+        self.rendered_range = vis.clone();
+        self.rendered_start_y = if vis.start == 0 || vis.is_empty() {
+            0.0
+        } else {
+            engine.row_offsets[vis.start]
+        };
+        self.rendered_end_y = if vis.end >= engine.rows.len() || vis.is_empty() {
+            f32::MAX
+        } else {
+            engine.row_offsets[vis.end - 1] + engine.row_heights[vis.end - 1]
+        };
+
+        self.window_dirty = false;
+        self.last_rendered_vp_h = vp_h;
+        self.last_rendered_mode = Some(config.view_mode);
+        if self.last_rendered_selected.as_deref() != selected_wire_id {
+            self.last_rendered_selected = selected_wire_id.map(SmolStr::new);
+        }
+        if self.last_rendered_search.as_str() != search_needle_lower {
+            self.last_rendered_search = SmolStr::new(search_needle_lower);
+        }
+        self.last_rendered_theme_rev = self.theme_rev;
+        self.last_rendered_locale = locale;
+        self.last_rendered_now_ms = now_ms.as_i64();
 
         let after_counters = news_render_counters();
         if after_counters.slot_pool_rebuilds == prev_counters.slot_pool_rebuilds
             && after_counters.slot_layout_mutations == prev_counters.slot_layout_mutations
             && after_counters.slot_content_updates == prev_counters.slot_content_updates
-            && !self.slots.is_empty()
+            && self.list.stats().slot_mounts > 0
         {
             bump_counter(|c| c.motion_only_frames += 1);
         }
@@ -2434,22 +2478,43 @@ impl NewsViewDom {
         }
     }
 
+    fn slot_index_for_node(&mut self, node: NodeId) -> usize {
+        if let Some(pos) = self.slot_nodes.iter().position(|&n| n == node) {
+            pos
+        } else {
+            let pos = self.slot_nodes.len();
+            self.slot_nodes.push(node);
+            pos
+        }
+    }
+
     fn sync_flashes(&mut self, window: &mut Window, theme: &Theme, flashes: &mut NewsFlashTracker) {
-        self.slot_wire_ids.clear();
-        self.slot_wire_ids.extend(self.slots.iter().map(|slot| {
-            if slot.parked {
-                None
-            } else {
-                slot.binding.as_ref().and_then(|b| b.wire_id.clone())
+        let vis_len = self.list.visible_range().len();
+        for vis_idx in 0..vis_len {
+            if let Some(node) = self.list.row_node_for_visible(vis_idx) {
+                let _ = self.slot_index_for_node(node);
             }
-        }));
-        if self.prev_slot_wire_ids.len() < self.slot_wire_ids.len() {
-            self.prev_slot_wire_ids
-                .resize(self.slot_wire_ids.len(), None);
+        }
+        let n_slots = self.slot_nodes.len().min(MAX_SLOT_POOL);
+        self.slot_wire_ids.clear();
+        self.slot_wire_ids.resize(n_slots, None);
+        self.slot_keys_scratch.clear();
+        self.slot_keys_scratch.resize(n_slots, None);
+        for vis_idx in 0..vis_len {
+            if let Some(node) = self.list.row_node_for_visible(vis_idx)
+                && let Some(slot_idx) = self.slot_nodes.iter().position(|&n| n == node)
+                && slot_idx < n_slots
+                && let Some(slot) = self.list.slot_for_visible(vis_idx)
+            {
+                self.slot_wire_ids[slot_idx] = slot.wire_id().cloned();
+                self.slot_keys_scratch[slot_idx] = slot.active_row_key;
+            }
+        }
+        if self.prev_slot_wire_ids.len() < n_slots {
+            self.prev_slot_wire_ids.resize(n_slots, None);
         }
         let now_s = window.clock_s();
         let reduce_motion = theme.config.reduce_motion || window.reduce_motion();
-        let n_slots = self.slot_wire_ids.len().min(MAX_SLOT_POOL);
         let mut visible_refs: [Option<&str>; MAX_SLOT_POOL] = [None; MAX_SLOT_POOL];
         for (i, w) in self.slot_wire_ids[..n_slots].iter().enumerate() {
             visible_refs[i] = w.as_deref();
@@ -2461,8 +2526,16 @@ impl NewsViewDom {
             reduce_motion,
             &mut self.flash_actions,
         );
+        let flash_color = theme.palette.accent_soft;
         for (slot_idx, action) in self.flash_actions.iter().copied().enumerate() {
-            let Some(slot) = self.slots.get(slot_idx) else {
+            let Some(key) = self
+                .slot_keys_scratch
+                .get(slot_idx)
+                .and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            let Some(slot) = self.list.slot_for_key_mut(key) else {
                 continue;
             };
             match action {
@@ -2470,17 +2543,14 @@ impl NewsViewDom {
                     peak_opacity,
                     duration_s,
                 } => {
-                    window.animate_scalar(
-                        Some(slot.flash_overlay),
-                        PropertyKind::Opacity,
-                        peak_opacity,
-                        0.0,
-                        TransitionCurve::Timed {
+                    slot.flash.trigger(
+                        window,
+                        Some(flash_color),
+                        RowFlashSpec {
+                            peak_opacity,
+                            rest_opacity: 0.0,
                             duration_s,
-                            easing: Easing::EaseOut,
-                            repeat: RepeatMode::Once,
                         },
-                        0.0,
                     );
                 }
                 NewsSlotFlashAction::KeepRunning => {}
@@ -2488,21 +2558,18 @@ impl NewsViewDom {
                     from_opacity,
                     remaining_s,
                 } => {
-                    window.animate_scalar(
-                        Some(slot.flash_overlay),
-                        PropertyKind::Opacity,
-                        from_opacity,
-                        0.0,
-                        TransitionCurve::Timed {
+                    slot.flash.trigger(
+                        window,
+                        Some(flash_color),
+                        RowFlashSpec {
+                            peak_opacity: from_opacity,
+                            rest_opacity: 0.0,
                             duration_s: remaining_s,
-                            easing: Easing::EaseOut,
-                            repeat: RepeatMode::Once,
                         },
-                        0.0,
                     );
                 }
                 NewsSlotFlashAction::EnsureOff => {
-                    window.set_motion_scalar(slot.flash_overlay, PropertyKind::Opacity, 0.0);
+                    slot.flash.reset(window, 0.0);
                 }
             }
         }
@@ -2511,77 +2578,16 @@ impl NewsViewDom {
             .extend(self.slot_wire_ids.iter().cloned());
     }
 
-    fn sync_sticky_header(
-        &mut self,
-        window: &mut Window,
-        tr: &Translate,
-        engine: &NewsEngine,
-        scroll_y: f32,
-        today: LocalDate,
-    ) {
-        let Some(sticky) = engine.sticky_day_header_at(scroll_y) else {
-            if self.last_sticky_visible {
-                self.last_sticky_visible = false;
-                self.last_sticky_key = None;
-                self.last_sticky_push_y = PARK_OFFSCREEN_Y;
-                window.set_motion_scalar(
-                    self.sticky_root,
-                    PropertyKind::TranslateY,
-                    PARK_OFFSCREEN_Y,
-                );
-                if let Some(mut vis) = window.visual_style(self.sticky_root) {
-                    vis = vis.with_opacity(0.0);
-                    let _ = window.set_visual_style(self.sticky_root, vis);
-                }
-            }
-            return;
-        };
-
-        let sticky_key = (sticky.date, today, sticky.count, self.last_locale);
-        if !self.last_sticky_visible {
-            self.last_sticky_visible = true;
-            if let Some(mut vis) = window.visual_style(self.sticky_root) {
-                vis = vis.with_opacity(1.0);
-                let _ = window.set_visual_style(self.sticky_root, vis);
-            }
-        }
-        if (self.last_sticky_push_y - sticky.push_y).abs() > 0.05 {
-            self.last_sticky_push_y = sticky.push_y;
-            window.set_motion_scalar(self.sticky_root, PropertyKind::TranslateY, sticky.push_y);
-        }
-        if self.last_sticky_key != Some(sticky_key) || self.last_sticky_text.is_none() {
-            self.last_sticky_key = Some(sticky_key);
-            let text = format_day_header(sticky.date, today, sticky.count, tr);
-            if self.last_sticky_text.as_ref() != Some(&text) {
-                bump_counter(|c| c.sticky_header_rebuilds += 1);
-                self.last_sticky_text = Some(text.clone());
-                window.set_text_paint_only(self.sticky_text, text);
-            }
-        }
-    }
-
     fn sync_jump_pill(&mut self, window: &mut Window, tr: &Translate, unseen_above: usize) {
         if self.last_jump_count == unseen_above {
             return;
         }
         self.last_jump_count = unseen_above;
         if unseen_above == 0 {
-            let _ = window.set_layout_style(self.jump_pill_wrap, ls().display_none());
+            self.jump_pill.hide(window);
         } else {
-            let sp = px(12.0);
-            let _ = window.set_layout_style(
-                self.jump_pill_wrap,
-                ls().absolute()
-                    .inset_xy(px(0.0), px(0.0))
-                    .width_percent(1.0)
-                    .height_percent(1.0)
-                    .column()
-                    .justify_end()
-                    .align_center()
-                    .padding(LogicalEdges::all(sp)),
-            );
             let label = t!(tr, "widget.news.jump_new_items", count = unseen_above);
-            self.jump_pill.set_label(window, label);
+            self.jump_pill.show(window, label.as_str());
         }
     }
 
@@ -2599,8 +2605,9 @@ impl NewsViewDom {
         if empty_kind == EmptyViewKind::None {
             let _ = window.set_layout_style(self.empty_wrap, ls().display_none());
             let _ = window.set_layout_style(
-                self.rows_viewport,
-                ls().width_percent(1.0)
+                self.rows_host,
+                ls().relative()
+                    .width_percent(1.0)
                     .flex_grow(1.0)
                     .min_height(px(0.0))
                     .overflow_hidden(),
@@ -2608,7 +2615,7 @@ impl NewsViewDom {
             return;
         }
 
-        let _ = window.set_layout_style(self.rows_viewport, ls().display_none());
+        let _ = window.set_layout_style(self.rows_host, ls().display_none());
         let _ = window.set_layout_style(
             self.empty_wrap,
             col_w(0.0)
@@ -2661,14 +2668,6 @@ impl NewsViewDom {
 
     pub fn format_inspector_timestamp(ts: UnixMillis, tz: UtcOffset) -> SmolStr {
         format_full_timestamp(ts, tz)
-    }
-}
-
-fn display_row_matches_key(row: &DisplayRow, key: &RowSlotKey) -> bool {
-    match (row, key) {
-        (DisplayRow::DayHeader { date: a, .. }, RowSlotKey::DayHeader(b)) => a == b,
-        (DisplayRow::Item { wire_id: a }, RowSlotKey::Item(b)) => a == b,
-        _ => false,
     }
 }
 

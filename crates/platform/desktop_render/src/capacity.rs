@@ -2,7 +2,7 @@ use std::sync::{Arc, Weak};
 
 use crate::{
     error::RenderError,
-    packet::{ChartDrawItem, GpuChartGlow, RenderDamage, TessellatedChart},
+    packet::{CanvasDrawItem, GpuCanvasGlow, RenderDamage, TessellatedCanvas},
 };
 
 #[cfg(any(test, target_os = "windows"))]
@@ -216,53 +216,90 @@ pub(crate) fn scale_scissor_down2(rect: [u32; 4], dst_active: (u32, u32)) -> [u3
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ChartUploadDelta {
-    pub geom_dirty: bool,
+pub(crate) struct CanvasUploadDelta {
+    pub standalone_geom_dirty: bool,
+    pub micro_geom_dirty: bool,
     pub meta_dirty: bool,
     pub glows_dirty: bool,
 }
 
-impl ChartUploadDelta {
+impl CanvasUploadDelta {
     pub(crate) const fn any(self) -> bool {
-        self.geom_dirty || self.meta_dirty || self.glows_dirty
+        self.standalone_geom_dirty || self.micro_geom_dirty || self.meta_dirty || self.glows_dirty
     }
 }
 
 #[derive(Default)]
-pub(crate) struct ChartUploadState {
+pub(crate) struct CanvasUploadState {
     initialized: bool,
-    tess: Vec<Weak<TessellatedChart>>,
+    standalone_tess: Vec<(u32, Weak<TessellatedCanvas>)>,
+    micro_tess: Vec<(u32, Weak<TessellatedCanvas>)>,
     metas: Vec<(u32, u32)>,
-    glows: Vec<GpuChartGlow>,
+    glows: Vec<GpuCanvasGlow>,
 }
 
-impl ChartUploadState {
+impl CanvasUploadState {
     pub(crate) fn check(
         &self,
-        charts: &[ChartDrawItem],
-        chart_glows: &[GpuChartGlow],
-    ) -> ChartUploadDelta {
+        canvases: &[CanvasDrawItem],
+        canvas_order: &[u32],
+        canvas_glows: &[GpuCanvasGlow],
+    ) -> CanvasUploadDelta {
         if !self.initialized {
-            return ChartUploadDelta {
-                geom_dirty: true,
+            return CanvasUploadDelta {
+                standalone_geom_dirty: true,
+                micro_geom_dirty: true,
                 meta_dirty: true,
                 glows_dirty: true,
             };
         }
-        let geom_same = self.tess.len() == charts.len()
-            && self.tess.iter().zip(charts).all(|(w, ch)| {
-                w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(&ch.tess))
-            });
-        let meta_same = self.metas.len() == charts.len()
+        let mut standalone_count = 0usize;
+        let mut standalone_same = true;
+        for (idx, ch) in canvases.iter().enumerate() {
+            if ch.tess.is_micro_batchable() {
+                continue;
+            }
+            if let Some(&(prev_idx, ref w)) = self.standalone_tess.get(standalone_count) {
+                if prev_idx != idx as u32
+                    || w.strong_count() == 0
+                    || !std::ptr::eq(w.as_ptr(), Arc::as_ptr(&ch.tess))
+                {
+                    standalone_same = false;
+                    break;
+                }
+            } else {
+                standalone_same = false;
+                break;
+            }
+            standalone_count += 1;
+        }
+        if standalone_count != self.standalone_tess.len() {
+            standalone_same = false;
+        }
+
+        let micro_same =
+            self.micro_tess.len() == canvas_order.len()
+                && self.micro_tess.iter().zip(canvas_order).all(
+                    |(&(prev_idx, ref w), &cur_idx)| {
+                        prev_idx == cur_idx
+                            && w.strong_count() > 0
+                            && canvases
+                                .get(cur_idx as usize)
+                                .is_some_and(|ch| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&ch.tess)))
+                    },
+                );
+
+        let meta_same = self.metas.len() == canvases.len()
             && self
                 .metas
                 .iter()
-                .zip(charts)
+                .zip(canvases)
                 .all(|(&(cid, mid), ch)| cid == ch.clip_id && mid == ch.motion_id);
-        let glows_same = bytemuck::cast_slice::<GpuChartGlow, u8>(&self.glows)
-            == bytemuck::cast_slice::<GpuChartGlow, u8>(chart_glows);
-        ChartUploadDelta {
-            geom_dirty: !geom_same,
+        let glows_same = bytemuck::cast_slice::<GpuCanvasGlow, u8>(&self.glows)
+            == bytemuck::cast_slice::<GpuCanvasGlow, u8>(canvas_glows);
+        CanvasUploadDelta {
+            standalone_geom_dirty: !standalone_same,
+            micro_geom_dirty: !micro_same,
             meta_dirty: !meta_same,
             glows_dirty: !glows_same,
         }
@@ -272,15 +309,30 @@ impl ChartUploadState {
         self.initialized = false;
     }
 
-    pub(crate) fn record(&mut self, charts: &[ChartDrawItem], chart_glows: &[GpuChartGlow]) {
-        self.tess.clear();
-        self.tess
-            .extend(charts.iter().map(|ch| Arc::downgrade(&ch.tess)));
+    pub(crate) fn record(
+        &mut self,
+        canvases: &[CanvasDrawItem],
+        canvas_order: &[u32],
+        canvas_glows: &[GpuCanvasGlow],
+    ) {
+        self.standalone_tess.clear();
+        for (idx, ch) in canvases.iter().enumerate() {
+            if !ch.tess.is_micro_batchable() {
+                self.standalone_tess
+                    .push((idx as u32, Arc::downgrade(&ch.tess)));
+            }
+        }
+        self.micro_tess.clear();
+        for &idx in canvas_order {
+            if let Some(ch) = canvases.get(idx as usize) {
+                self.micro_tess.push((idx, Arc::downgrade(&ch.tess)));
+            }
+        }
         self.metas.clear();
         self.metas
-            .extend(charts.iter().map(|ch| (ch.clip_id, ch.motion_id)));
+            .extend(canvases.iter().map(|ch| (ch.clip_id, ch.motion_id)));
         self.glows.clear();
-        self.glows.extend_from_slice(chart_glows);
+        self.glows.extend_from_slice(canvas_glows);
         self.initialized = true;
     }
 }

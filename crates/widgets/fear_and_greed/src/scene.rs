@@ -1,12 +1,18 @@
 use kytrix_model::domains::CnnIndicatorKind;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    chart::{
-        ActiveBarGlow, ActiveBarGlowShape, ChartContent, ColoredMesh, ColoredVertex, DiscInstance,
+    canvas::{
+        ActiveBarGlow, ActiveBarGlowShape, CanvasContent, ColoredMesh, ColoredVertex, DiscInstance,
         PolylineLayer,
     },
     color::Color,
-    finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale, push_horizontal_grid},
+    controls::{
+        plot::{
+            scale::{AxisScale, NiceScale, PlotRect, compute_nice_scale},
+            series::{LayerPool, push_horizontal_grid},
+        },
+        sparkline::{SparklineData, SparklineStyle, build_sparkline_canvas},
+    },
     math::{LogicalPoint, clamp_f32, clamp_f64, px},
     theme::Theme,
 };
@@ -40,6 +46,7 @@ pub struct SentimentSceneScratch {
     pub grid_ys: Vec<f32>,
     pub mesh_vertices: Vec<ColoredVertex>,
     pub mesh_indices: Vec<u32>,
+    pub layer_pool: LayerPool,
 }
 
 impl SentimentSceneScratch {
@@ -123,7 +130,7 @@ pub type FactorLegend = ChartLegend<MAX_FACTOR_LEGEND_ITEMS>;
 
 #[derive(Clone, Debug)]
 pub struct OverviewBaseScene {
-    pub content: ChartContent,
+    pub content: CanvasContent,
     pub right_axis: YAxisGeometry,
     pub left_axis: Option<YAxisGeometry>,
     pub x_ticks: Vec<XTick>,
@@ -167,7 +174,7 @@ pub struct OverviewHoverFrame {
     pub cursor_x: f32,
     pub cursor_y: f32,
     pub crosshair_y: f32,
-    pub hover_content: ChartContent,
+    pub hover_content: CanvasContent,
     pub right_pill: (f32, SmolStr, Color),
     pub left_pill: Option<(f32, SmolStr, Color)>,
     pub x_pill: (f32, SmolStr),
@@ -176,7 +183,7 @@ pub struct OverviewHoverFrame {
 
 #[derive(Clone, Debug)]
 pub struct FactorBaseScene {
-    pub content: ChartContent,
+    pub content: CanvasContent,
     pub right_axis: YAxisGeometry,
     pub x_ticks: Vec<XTick>,
     pub latest_right_badge: Option<(f32, SmolStr, Color)>,
@@ -202,7 +209,7 @@ pub struct FactorHoverFrame {
     pub cursor_x: f32,
     pub cursor_y: f32,
     pub crosshair_y: f32,
-    pub hover_content: ChartContent,
+    pub hover_content: CanvasContent,
     pub right_pill: (f32, SmolStr, Color),
     pub x_pill: (f32, SmolStr),
     pub payload: FactorHoverPayload,
@@ -219,7 +226,7 @@ pub fn level_color(level: SentimentLevel, theme: &Theme) -> Color {
 }
 
 pub fn score_to_y(score: f64, plot: PlotRect) -> f32 {
-    plot.value_to_y(clamp_f64(score, 0.0, 100.0), 0.0, 100.0)
+    plot.value_to_y_linear(clamp_f64(score, 0.0, 100.0), 0.0, 100.0)
 }
 
 pub fn y_to_score(y: f32, plot: PlotRect) -> f64 {
@@ -278,7 +285,7 @@ pub fn build_overview_base_scene(
     let (vis_start, vis_end) = proj.visible_slice_bounds();
     let thresholds = store.market.thresholds();
 
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
 
     if show_zone_bands {
         let edges = [
@@ -328,6 +335,7 @@ pub fn build_overview_base_scene(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         palette.divider.with_opacity(0.42),
@@ -370,7 +378,7 @@ pub fn build_overview_base_scene(
             .iter()
             .rev()
             .map(|&v| AxisTick {
-                y: plot.value_to_y(v, scale.min, scale.max),
+                y: plot.value_to_y_linear(v, scale.min, scale.max),
                 label: if price_log_scale {
                     format_price_tick(v.exp())
                 } else {
@@ -394,7 +402,7 @@ pub fn build_overview_base_scene(
             for idx in vis_start..vis_end {
                 if let Some(val) = values.get(idx).and_then(|v| *v) {
                     let x = proj.index_to_x(idx as f64);
-                    let y = plot.value_to_y(val, scale.min, scale.max);
+                    let y = plot.value_to_y_linear(val, scale.min, scale.max);
                     scratch.points_b.push(LogicalPoint::new(px(x), px(y)));
                 } else {
                     flush_polyline(
@@ -565,7 +573,7 @@ pub fn build_overview_base_scene(
                 .copied()
                 .map(|close| {
                     let mapped = if price_log_scale { close.ln() } else { close };
-                    let y = plot.value_to_y(mapped, scale.min, scale.max);
+                    let y = plot.value_to_y_linear(mapped, scale.min, scale.max);
                     (y, format_price_tick(close), price_color)
                 }),
             _ => None,
@@ -720,7 +728,7 @@ pub fn evaluate_overview_hover(
         evaluate_overview_cursor_y(base, store.market, local_y, theme);
     let score_y = score_to_y(score_bps_to_f64(bps), base.plot);
 
-    let mut hover_content = ChartContent::new();
+    let mut hover_content = CanvasContent::new();
     let active_col = level_color(level, theme);
     let mut discs = vec![
         DiscInstance::new(
@@ -764,7 +772,7 @@ pub fn evaluate_overview_hover(
                 let ret_opt = series.daily_returns_pct.get(idx).and_then(|v| *v);
                 if let Some(close) = close_opt {
                     let mapped = if log_scale { close.ln() } else { close };
-                    let py = base.plot.value_to_y(mapped, scale.min, scale.max);
+                    let py = base.plot.value_to_y_linear(mapped, scale.min, scale.max);
                     discs.push(DiscInstance::new(
                         LogicalPoint::new(px(snapped_x), px(py)),
                         3.0,
@@ -850,15 +858,16 @@ pub fn build_factor_base_scene(
 
     let (min_v, max_v) = factor.value_bounds().unwrap_or((0.0, 1.0));
     let scale = compute_padded_scale(min_v, max_v, false, 5);
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
 
     for &tick in &scale.ticks {
         scratch
             .grid_ys
-            .push(plot.value_to_y(tick, scale.min, scale.max));
+            .push(plot.value_to_y_linear(tick, scale.min, scale.max));
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         palette.divider.with_opacity(0.42),
@@ -871,7 +880,7 @@ pub fn build_factor_base_scene(
         if let Some(ref_v) = ref_opt {
             has_ref = true;
             let x = proj.index_to_x(idx as f64);
-            let y = plot.value_to_y(*ref_v, scale.min, scale.max);
+            let y = plot.value_to_y_linear(*ref_v, scale.min, scale.max);
             scratch.points_b.push(LogicalPoint::new(px(x), px(y)));
         } else {
             flush_polyline(
@@ -894,7 +903,7 @@ pub fn build_factor_base_scene(
     let main_color = level_color(factor.level(), theme);
     for (idx, &val) in factor.values.iter().enumerate() {
         let x = proj.index_to_x(idx as f64);
-        let y = plot.value_to_y(val, scale.min, scale.max);
+        let y = plot.value_to_y_linear(val, scale.min, scale.max);
         scratch.points_a.push(LogicalPoint::new(px(x), px(y)));
     }
     if scratch.points_a.len() >= 2 {
@@ -911,7 +920,7 @@ pub fn build_factor_base_scene(
         let last_i = len - 1;
         let tip = LogicalPoint::new(
             px(proj.index_to_x(last_i as f64)),
-            px(plot.value_to_y(last_val, scale.min, scale.max)),
+            px(plot.value_to_y_linear(last_val, scale.min, scale.max)),
         );
         content.push_discs(vec![DiscInstance::new(tip, 3.5, main_color)]);
     }
@@ -921,7 +930,7 @@ pub fn build_factor_base_scene(
         .iter()
         .rev()
         .map(|&v| AxisTick {
-            y: plot.value_to_y(v, scale.min, scale.max),
+            y: plot.value_to_y_linear(v, scale.min, scale.max),
             label: format_indicator_value(factor.kind, v),
         })
         .collect();
@@ -932,7 +941,7 @@ pub fn build_factor_base_scene(
 
     let latest_right_badge = factor.values.last().map(|&val| {
         (
-            plot.value_to_y(val, scale.min, scale.max),
+            plot.value_to_y_linear(val, scale.min, scale.max),
             format_indicator_value(factor.kind, val),
             main_color,
         )
@@ -1026,17 +1035,21 @@ pub fn evaluate_factor_hover(
         (base.plot.x + base.plot.width.max(0.0)).max(base.plot.x),
     );
     let (cursor_y, right_pill) = evaluate_factor_cursor_y(base, factor.kind, local_y, theme);
-    let y = base.plot.value_to_y(value, base.scale.min, base.scale.max);
+    let y = base
+        .plot
+        .value_to_y_linear(value, base.scale.min, base.scale.max);
     let active_col = level_color(factor.level(), theme);
 
-    let mut hover_content = ChartContent::new();
+    let mut hover_content = CanvasContent::new();
     let mut discs = vec![
         DiscInstance::new(LogicalPoint::new(px(snapped_x), px(y)), 4.0, active_col)
             .with_glow(4.0, 0.35),
     ];
     let ref_val = factor.references.get(idx).and_then(|r| *r);
     if let Some(rv) = ref_val {
-        let ry = base.plot.value_to_y(rv, base.scale.min, base.scale.max);
+        let ry = base
+            .plot
+            .value_to_y_linear(rv, base.scale.min, base.scale.max);
         discs.push(DiscInstance::new(
             LogicalPoint::new(px(snapped_x), px(ry)),
             3.0,
@@ -1077,57 +1090,25 @@ pub fn evaluate_factor_hover(
     })
 }
 
+pub fn factor_sparkline_style(factor: &CnnFactorStore, theme: &Theme) -> SparklineStyle {
+    let mut style = SparklineStyle::line(level_color(factor.level(), theme));
+    style.stroke_width = 1.4;
+    style.area_top_alpha = 0.16;
+    style
+}
+
 pub fn build_factor_sparkline(
     factor: &CnnFactorStore,
     width: f32,
     height: f32,
     theme: &Theme,
-) -> ChartContent {
-    let mut content = ChartContent::new();
-    let len = factor.len();
-    if len == 0 || !(width.is_finite() && width > 4.0) || !(height.is_finite() && height > 4.0) {
-        return content;
-    }
-    let (min_v, max_v) = factor.value_bounds().unwrap_or((0.0, 1.0));
-    let span = (max_v - min_v).abs().max(1e-9);
-    let pad_x = 2.0_f32;
-    let pad_y = 3.0_f32;
-    let w = (width - pad_x * 2.0).max(1.0);
-    let h = (height - pad_y * 2.0).max(1.0);
-    let max_cols = (w.ceil() as usize * 2).max(16);
-    let step = (len / max_cols).max(1);
-
-    let mut points = Vec::with_capacity(len.min(max_cols) + 2);
-    for (idx, &val) in factor.values.iter().enumerate() {
-        if idx != 0 && idx + 1 != len && idx % step != 0 {
-            continue;
-        }
-        let tx = if len <= 1 {
-            0.5
-        } else {
-            idx as f32 / (len - 1) as f32
-        };
-        let ty = clamp_f64((val - min_v) / span, 0.0, 1.0) as f32;
-        points.push(LogicalPoint::new(
-            px(pad_x + tx * w),
-            px(pad_y + (1.0 - ty) * h),
-        ));
-    }
-
-    let line_color = level_color(factor.level(), theme);
-    if let Some(last) = points.last().copied() {
-        if points.len() >= 2 {
-            content.push_mesh(ColoredMesh::area_strip(
-                &points,
-                pad_y + h,
-                line_color.with_opacity(0.16),
-                line_color.with_opacity(0.01),
-            ));
-            content.push_polyline(PolylineLayer::new(points, px(1.4), line_color));
-        }
-        content.push_discs(vec![DiscInstance::new(last, 2.4, line_color)]);
-    }
-    content
+) -> CanvasContent {
+    build_sparkline_canvas(
+        width,
+        height,
+        SparklineData::new(&factor.values),
+        factor_sparkline_style(factor, theme),
+    )
 }
 
 pub fn build_decimated_primary_points(
@@ -1232,7 +1213,7 @@ fn push_threshold_colored_curve(
     plot: PlotRect,
     theme: &Theme,
     run_points: &mut Vec<LogicalPoint>,
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
 ) {
     if points.len() < 2 {
         return;
@@ -1335,7 +1316,7 @@ fn push_threshold_colored_curve(
 }
 
 fn flush_polyline(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     points: &mut Vec<LogicalPoint>,
     stroke_width: f32,
     color: Color,
@@ -1358,7 +1339,7 @@ pub fn compute_padded_scale(
     max_ticks: usize,
 ) -> NiceScale {
     if !min_v.is_finite() || !max_v.is_finite() {
-        return compute_nice_scale(0.0, 1.0, max_ticks);
+        return compute_nice_scale(0.0, 1.0, max_ticks, AxisScale::Linear);
     }
     let span = (max_v - min_v).abs();
     let pad = if span < 1e-9 {
@@ -1372,7 +1353,7 @@ pub fn compute_padded_scale(
         min_v - pad
     };
     let hi = max_v + pad;
-    compute_nice_scale(lo, hi, max_ticks)
+    compute_nice_scale(lo, hi, max_ticks, AxisScale::Linear)
 }
 
 pub fn format_price_tick(value: f64) -> SmolStr {

@@ -47,9 +47,9 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use ui::{
     app::LocalLayer,
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::dump_dom_nodes,
-    kit::icon::IconName,
     math::{LogicalPoint, px},
     resources::ParsedSvg,
     style::Cursor,
@@ -122,7 +122,8 @@ fn workspace_popover_anchor_crud_escape_and_mutual_exclusion() {
             if win.a11y_label(node) == Some("Rename") {
                 saw_rename_pencil = win.children(node).iter().any(|&ch| {
                     win.image_content(ch).is_some_and(|img| {
-                        img.resource_id == ui::kit::icon::IconName::PencilSimpleLine.resource_id()
+                        img.resource_id
+                            == ui::controls::icon::IconName::PencilSimpleLine.resource_id()
                     })
                 });
                 break;
@@ -931,7 +932,7 @@ fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_bl
             let max_icon = win.children(max_btn)[0];
             assert_eq!(
                 win.image_content(max_icon).expect("tb max").resource_id,
-                ui::kit::icon::IconName::Maximize.resource_id()
+                ui::controls::icon::IconName::Maximize.resource_id()
             );
         }
         (handle_rect.center(), slot_rect.center())

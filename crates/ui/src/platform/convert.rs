@@ -160,7 +160,7 @@ pub(crate) fn window_event_to_input(event: WindowEvent) -> InputKind {
         },
         WindowEvent::WindowFocusChanged { focused } => InputKind::WindowFocusChanged { focused },
         WindowEvent::AppearanceChanged(app) => InputKind::AppearanceChanged(app),
-        WindowEvent::CanvasBackdropModeChanged(mode) => InputKind::CanvasBackdropModeChanged(mode),
+        WindowEvent::WindowBackdropModeChanged(mode) => InputKind::WindowBackdropModeChanged(mode),
         WindowEvent::CloseRequested => InputKind::CloseRequested,
     }
 }

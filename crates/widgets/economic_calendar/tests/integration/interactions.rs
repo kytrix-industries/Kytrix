@@ -22,11 +22,11 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::sync::{oneshot, watch};
 use ui::{
-    chart::{ActiveBarGlowShape, ChartLayer},
+    canvas::{ActiveBarGlowShape, CanvasLayer},
     color::Color,
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::HeadlessBackend,
-    kit::icon::IconName,
     math::{CornerRadii, LogicalPoint, LogicalSize, px},
     style::VisualStyle,
     theme::{MarketColorScheme, blend_over},
@@ -155,14 +155,11 @@ fn has_separator_box(h: &WidgetHarness, root: NodeId) -> bool {
     })
 }
 
-fn visual_rect_in_slot(h: &WidgetHarness, slot_idx: usize, node: NodeId) -> (f32, f32, f32, f32) {
-    let view = widget_ref(h).view();
-    let slot_root = view.row_slot_root(slot_idx).expect("slot root");
-    let ty = h.window().node_motion(slot_root).translate.y + view.list_motion_offset_y(h.window());
-    let r = h.rect_of(node);
+fn visual_rect_in_slot(h: &WidgetHarness, _slot_idx: usize, node: NodeId) -> (f32, f32, f32, f32) {
+    let r = h.visual_rect_of(node);
     (
         r.origin.x.value(),
-        r.origin.y.value() + ty,
+        r.origin.y.value(),
         r.size.width.value(),
         r.size.height.value(),
     )
@@ -462,7 +459,10 @@ fn all_day_pinned_top_sticky_header_past_dimming_and_imminent_badge() {
     );
     assert!(w.engine().row_event(1).expect("row 1").all_day);
 
-    let (_, sticky_text) = w.view().sticky_header_nodes();
+    let (_, sticky_text) = w
+        .view()
+        .sticky_header_nodes(h.window())
+        .expect("sticky header");
     let sticky_str = h
         .window()
         .text_content(sticky_text)
@@ -530,7 +530,10 @@ fn all_day_pinned_top_sticky_header_past_dimming_and_imminent_badge() {
 
     wheel_over_first_event_slot(&mut h, 8, 120.0);
     h.pump_until_idle(160);
-    let (_, sticky_text_after) = widget_ref(&h).view().sticky_header_nodes();
+    let (_, sticky_text_after) = widget_ref(&h)
+        .view()
+        .sticky_header_nodes(h.window())
+        .expect("sticky header");
     let after_str = h
         .window()
         .text_content(sticky_text_after)
@@ -2138,7 +2141,7 @@ fn find_modal_chart_and_plot(h: &WidgetHarness, modal_panel: NodeId) -> (NodeId,
     let chart_node = h
         .dom_nodes()
         .into_iter()
-        .find(|n| n.visible && n.kind == "Chart" && is_descendant(h.window(), n.id, modal_panel))
+        .find(|n| n.visible && n.kind == "Canvas" && is_descendant(h.window(), n.id, modal_panel))
         .expect("modal chart node")
         .id;
     let plot_box = h.window().parent(chart_node).expect("modal plot_box");
@@ -2146,12 +2149,12 @@ fn find_modal_chart_and_plot(h: &WidgetHarness, modal_panel: NodeId) -> (NodeId,
 }
 
 fn chart_grid_end_and_last_disc_x(window: &ui::app::Window, chart_node: NodeId) -> (f32, f32) {
-    let content = window.chart_content(chart_node).expect("chart content");
+    let content = window.canvas_content(chart_node).expect("chart content");
     let grid_end_x = content
         .layers
         .iter()
         .find_map(|layer| match layer {
-            ChartLayer::Polyline(p) if p.points.len() == 2 => Some(p.points[1].x.0),
+            CanvasLayer::Polyline(p) if p.points.len() == 2 => Some(p.points[1].x.0),
             _ => None,
         })
         .expect("horizontal gridline");
@@ -2159,7 +2162,7 @@ fn chart_grid_end_and_last_disc_x(window: &ui::app::Window, chart_node: NodeId) 
         .layers
         .iter()
         .filter_map(|layer| match layer {
-            ChartLayer::Discs(discs) => discs.last().map(|d| d.center.x.0),
+            CanvasLayer::Discs(discs) => discs.last().map(|d| d.center.x.0),
             _ => None,
         })
         .next_back()
@@ -2221,7 +2224,10 @@ fn sticky_header_centered_matches_day_row_and_clips_underneath() {
 
     let theme = current_theme(&mut h);
     let w = widget_ref(&h);
-    let (sticky_root, sticky_text) = w.view().sticky_header_nodes();
+    let (sticky_root, sticky_text) = w
+        .view()
+        .sticky_header_nodes(h.window())
+        .expect("sticky header");
     let sticky_r = h.rect_of(sticky_root);
     let text_r = h.rect_of(sticky_text);
     let sticky_cy = sticky_r.origin.y.value() + sticky_r.size.height.value() * 0.5;
@@ -2232,7 +2238,7 @@ fn sticky_header_centered_matches_day_row_and_clips_underneath() {
     );
     assert_eq!(
         h.window().visual_style(sticky_root).unwrap().background,
-        theme.palette.section_card
+        theme.palette.glass_panel
     );
 
     let tmr_header_slot = (0..w.view().row_slot_count())
@@ -2249,18 +2255,14 @@ fn sticky_header_centered_matches_day_row_and_clips_underneath() {
         .children(tmr_slot_root)
         .into_iter()
         .filter_map(|c| h.window().visual_style(c))
-        .find(|v| v.background == theme.palette.section_card);
+        .find(|v| v.background == theme.palette.glass_panel);
     assert!(day_box_bg.is_some());
 
-    let clip_host = w.view().rows_clip_host_node();
-    let rows_layer = w.view().rows_layer_node();
-    let clip_ty = h.window().node_motion(clip_host).translate.y;
-    let rows_ty = h.window().node_motion(rows_layer).translate.y;
-    assert!((clip_ty - 28.0).abs() <= 0.1);
-    let scroll_y = w.scroll_y();
-    let vis_start = w.engine().visible_window(scroll_y, 400.0, 2).start;
-    let frac = scroll_y - w.engine().row_offsets[vis_start];
-    assert!(((clip_ty + rows_ty) + frac).abs() <= 0.2);
+    assert!((h.window().node_motion(sticky_root).translate.y).abs() <= 0.1);
+    assert_eq!(
+        h.window().node_motion(sticky_root).opacity.unwrap_or(1.0),
+        1.0
+    );
 
     let list_r = h.rect_of(w.view().list_stage_node());
     let probe_x = list_r.origin.x.value() + list_r.size.width.value() * 0.5;
@@ -2292,16 +2294,20 @@ fn sticky_header_centered_matches_day_row_and_clips_underneath() {
         .sticky_day_header_at(widget_ref(&h).scroll_y())
         .expect("sticky push state");
     assert!(push_state.push_up_offset_y < 0.0);
-    let expected_bottom = (28.0 + push_state.push_up_offset_y).max(0.0);
-    assert!((h.window().node_motion(clip_host).translate.y - expected_bottom).abs() <= 0.2);
+    assert!(
+        (h.window().node_motion(sticky_root).translate.y - push_state.push_up_offset_y).abs()
+            <= 0.2
+    );
 
     let search_node = widget_ref(&h).view().search_input().text_node();
     h.click_node(search_node);
     h.pump_frames(2, 16.6);
     h.type_text("zzzz_no_match");
     h.pump_until_idle(40);
-    assert!((h.window().node_motion(sticky_root).translate.y + 28.0).abs() <= 0.1);
-    assert!((h.window().node_motion(clip_host).translate.y).abs() <= 0.1);
+    assert_eq!(
+        h.window().node_motion(sticky_root).opacity.unwrap_or(1.0),
+        0.0
+    );
 }
 
 #[test]
@@ -2372,7 +2378,10 @@ fn jump_pill_top_center_liquidations_style_and_direction_icon() {
     assert!((pill_cx - list_cx).abs() <= 1.5);
 
     let vis = h.window().visual_style(jump_btn).expect("jump visual");
-    assert_eq!(vis.background, blend_over(p.glass_floating, p.canvas));
+    assert_eq!(
+        vis.background,
+        blend_over(p.glass_floating, p.window_backdrop)
+    );
     assert_eq!(vis.corner_radius, CornerRadii::all(theme.radius.base));
     assert_eq!(vis.shadow, Some(p.shadow_floating));
     assert_eq!(
@@ -3955,7 +3964,7 @@ fn event_row_hover_motion_on_events_only_and_clean_recycling() {
         Some(p.accent_soft_hover)
     );
 
-    wheel_over_first_event_slot(&mut h, 10, 80.0);
+    wheel_over_first_event_slot(&mut h, 3, 80.0);
     h.pump_until_idle(80);
     let recycled_non_event = (0..widget_ref(&h).view().row_slot_count())
         .find(|&idx| widget_ref(&h).view().row_slot_event_id(idx).is_none())
@@ -5126,13 +5135,13 @@ fn chart_hover_glow_zero_clipping_at_top_and_side_extrema() {
         h.pump_until_idle(20);
         let content = h
             .window()
-            .chart_content(crosshair_chart_node)
+            .canvas_content(crosshair_chart_node)
             .expect("crosshair content");
         let glow = content
             .layers
             .iter()
             .find_map(|l| match l {
-                ChartLayer::ActiveGlow(g) => Some(g),
+                CanvasLayer::ActiveGlow(g) => Some(g),
                 _ => None,
             })
             .expect("active glow layer");
@@ -5478,7 +5487,7 @@ fn inspector_hides_chart_and_table_on_empty_history_with_lightweight_loading_err
     let modal_has_chart = h.dom_nodes().into_iter().any(|n| {
         n.visible
             && is_descendant(h.window(), n.id, modal_panel)
-            && (n.kind == "Chart"
+            && (n.kind == "Canvas"
                 || n.text
                     .as_deref()
                     .is_some_and(|t| t == "Past releases" || t == "Loading details..."))
@@ -5503,7 +5512,7 @@ fn inspector_hides_chart_and_table_on_empty_history_with_lightweight_loading_err
     });
     let modal_err_panel = widget_ref(&h).modal_root_node().expect("modal err panel");
     assert!(!h.dom_nodes().into_iter().any(|n| {
-        n.visible && is_descendant(h.window(), n.id, modal_err_panel) && n.kind == "Chart"
+        n.visible && is_descendant(h.window(), n.id, modal_err_panel) && n.kind == "Canvas"
     }));
 }
 
@@ -5584,13 +5593,13 @@ fn inspector_chart_hover_card_follows_cursor_xy_right_flip_modal_and_scroll_clea
 
     let crosshair_1 = h
         .window()
-        .chart_content(crosshair_node)
+        .canvas_content(crosshair_node)
         .expect("crosshair 1");
     assert!(
         crosshair_1
             .layers
             .iter()
-            .any(|l| matches!(l, ChartLayer::ActiveGlow(_)))
+            .any(|l| matches!(l, CanvasLayer::ActiveGlow(_)))
     );
 
     let x2 = x1 + 1.5;
@@ -5636,7 +5645,7 @@ fn inspector_chart_hover_card_follows_cursor_xy_right_flip_modal_and_scroll_clea
     h.pump_until_idle(80);
     let cleared_crosshair = h
         .window()
-        .chart_content(crosshair_node)
+        .canvas_content(crosshair_node)
         .expect("cleared crosshair");
     assert!(cleared_crosshair.layers.is_empty());
 
@@ -5714,7 +5723,7 @@ fn inspector_chart_hover_card_follows_cursor_xy_right_flip_modal_and_scroll_clea
     let modal_plot = h
         .dom_nodes()
         .into_iter()
-        .find(|n| n.visible && n.kind == "Chart" && is_descendant(h.window(), n.id, modal_panel))
+        .find(|n| n.visible && n.kind == "Canvas" && is_descendant(h.window(), n.id, modal_panel))
         .and_then(|n| h.window().parent(n.id))
         .expect("modal plot_box");
     let modal_crosshair = h.window().children(modal_plot)[1];
@@ -5762,7 +5771,7 @@ fn inspector_chart_hover_card_follows_cursor_xy_right_flip_modal_and_scroll_clea
     );
     assert!(
         h.window()
-            .chart_content(modal_crosshair)
+            .canvas_content(modal_crosshair)
             .expect("modal crosshair")
             .layers
             .is_empty()

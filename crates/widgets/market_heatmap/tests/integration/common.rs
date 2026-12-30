@@ -46,8 +46,8 @@ use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
 use tokio::sync::watch;
 use ui::{
+    controls::treemap::{TILE_PAD_X, TILE_PAD_Y},
     event::{InputKind, Modifiers, PointerButton},
-    finance::treemap::{TILE_PAD_X, TILE_PAD_Y},
     headless::{DomDumpNode, HeadlessBackend},
     math::{LogicalPoint, LogicalSize, px},
     text::shaper::TextShaper,

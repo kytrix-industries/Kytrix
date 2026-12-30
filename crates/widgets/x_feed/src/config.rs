@@ -3,7 +3,7 @@ use kytrix_model::domains::{XPost, XSelection, XUserProfile};
 use market_model::venue::{BINANCE_SPOT, HYPERLIQUID_CORE_SPOT, OKX_SPOT, VenueId, VenueRoute};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use ui::kit::icon::IconName;
+use ui::controls::icon::IconName;
 use widget::persistence::{WidgetConfig, WidgetConfigSchemaVersion};
 
 use crate::{text::fold_lowercase, translation::TranslatedPost};

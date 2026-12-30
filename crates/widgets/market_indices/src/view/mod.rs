@@ -8,4 +8,3 @@ pub mod preview_card;
 pub mod root;
 pub mod selector;
 pub mod table;
-pub mod text_sync;

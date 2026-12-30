@@ -2,47 +2,12 @@ use smol_str::SmolStr;
 
 use crate::{
     app::Window,
-    kit::context::{UiContext, bg_vis, col_g, col_w, ls, row_c, row_w},
+    context::UiContext,
+    internal::layout_helpers::{bg_vis, col_g, ls, row_c, row_w},
     math::{LogicalEdges, LogicalPx, px},
-    theme::{SurfaceRole, TextRole, Theme},
+    theme::{TextRole, Theme},
     tree::NodeId,
 };
-
-widget_struct! {
-    #[derive(Clone, Debug, Default)]
-    pub struct SectionCard {
-        title: Option<SmolStr> = None,
-        description: Option<SmolStr> = None,
-        padding: Option<LogicalEdges> = None,
-        gap: Option<LogicalPx> = None,
-    }
-    new()
-    setters {
-        into_some title: SmolStr;
-        into_some description: SmolStr;
-        const_some padding: LogicalEdges;
-        const_some gap: LogicalPx;
-    }
-}
-
-impl SectionCard {
-    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        let (p, sp) = (ctx.theme.palette, ctx.theme.spacing);
-        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.md));
-        let gap = self.gap.unwrap_or(sp.sm);
-        let card = ctx.mount_surface(parent, SurfaceRole::SectionCard, col_w(gap.0).padding(pad));
-        if self.title.is_some() || self.description.is_some() {
-            let hdr = ctx.mount_box_plain(card, col_g(sp.xxs.0).width_percent(1.0));
-            if let Some(t) = &self.title {
-                ctx.text(hdr, t.clone(), TextRole::SectionTitle, p.text_primary);
-            }
-            if let Some(d) = &self.description {
-                ctx.text(hdr, d.clone(), TextRole::Meta, p.text_muted);
-            }
-        }
-        card
-    }
-}
 
 widget_struct! {
     #[derive(Clone, Debug)]

@@ -20,7 +20,7 @@ use ui::{
     tree::NodeId,
 };
 use widget::{
-    headless::assertions::{assert_no_zero_size_charts, assert_not_blank},
+    headless::assertions::{assert_no_zero_size_canvases, assert_not_blank},
     instrument_tabs::InstrumentTabsConfig,
 };
 use widget_prediction_market::{
@@ -108,7 +108,7 @@ fn extreme_narrow_resize_storm_and_dpr_switches() {
         h.pump_until_idle(25);
         assert_not_blank(&h.readback());
         h.assert_rendered_text_integrity();
-        assert_no_zero_size_charts(h.window());
+        assert_no_zero_size_canvases(h.window());
     }
 }
 
@@ -581,7 +581,7 @@ fn series_loading_error_empty_and_single_point_states() {
     });
     h.pump_until_idle(20);
     assert_not_blank(&h.readback());
-    assert_no_zero_size_charts(h.window());
+    assert_no_zero_size_canvases(h.window());
 
     let plot_r = h.rect_of(
         pm_widget(&h, &h.primary_pane)
@@ -1060,7 +1060,7 @@ fn r3_probe_rapid_splitter_drag_with_pointer_cancel_and_tab_switch_on_book_depth
     assert!(!h.window().has_active_animations());
     assert_eq!(h.window().pointer_capture(), None);
     assert_not_blank(&h.readback());
-    assert_no_zero_size_charts(h.window());
+    assert_no_zero_size_canvases(h.window());
     h.assert_rendered_text_integrity();
 }
 
@@ -1331,6 +1331,6 @@ fn r3_probe_rapid_range_outcome_leg_thrash_dual_leg_and_stale_rpc_cancel() {
         PredictionRange::All
     );
     assert!(!h.window().has_active_animations());
-    assert_no_zero_size_charts(h.window());
+    assert_no_zero_size_canvases(h.window());
     h.assert_rendered_text_integrity();
 }

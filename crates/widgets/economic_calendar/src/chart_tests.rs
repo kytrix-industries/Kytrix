@@ -3,7 +3,7 @@ use kytrix_model::domains::{
 };
 use smol_str::SmolStr;
 use ui::{
-    chart::{ActiveBarGlowShape, ChartLayer},
+    canvas::{ActiveBarGlowShape, CanvasLayer},
     theme::{MarketColorScheme, Theme, ThemeConfig},
 };
 
@@ -90,17 +90,17 @@ fn chart_builds_dual_layers_and_caches_geometry() {
         .base_content
         .layers
         .iter()
-        .any(|l| matches!(l, ChartLayer::Bars(b) if b.len() == 12));
+        .any(|l| matches!(l, CanvasLayer::Bars(b) if b.len() == 12));
     let has_discs = geom
         .base_content
         .layers
         .iter()
-        .any(|l| matches!(l, ChartLayer::Discs(d) if d.len() == 12));
+        .any(|l| matches!(l, CanvasLayer::Discs(d) if d.len() == 12));
     let polyline_count = geom
         .base_content
         .layers
         .iter()
-        .filter(|l| matches!(l, ChartLayer::Polyline(_)))
+        .filter(|l| matches!(l, CanvasLayer::Polyline(_)))
         .count();
     assert!(has_bars);
     assert!(has_discs);
@@ -345,7 +345,7 @@ fn chart_hover_glow_zero_clipping_math_invariant() {
             .layers
             .iter()
             .find_map(|layer| match layer {
-                ChartLayer::ActiveGlow(g) => Some(g),
+                CanvasLayer::ActiveGlow(g) => Some(g),
                 _ => None,
             })
             .expect("hover crosshair emits active glow");
@@ -361,7 +361,7 @@ fn chart_hover_glow_zero_clipping_math_invariant() {
         let has_matching_disc = overlay.layers.iter().any(|layer| {
             matches!(
                 layer,
-                ChartLayer::Discs(discs)
+                CanvasLayer::Discs(discs)
                     if discs.iter().any(|d| d.center == tip && d.radius == HOVER_TIP_RADIUS_PX)
             )
         });

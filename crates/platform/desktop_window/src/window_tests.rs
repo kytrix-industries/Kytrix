@@ -18,10 +18,10 @@ use crate::{
         normalize_win32_wheel,
     },
     types::{
-        Appearance, CanvasBackdropMode, ChromeLayout, CursorBitmap, CursorKind, Dispatcher,
-        EditorImeSnapshot, ImeClause, ImeClauseKind, ImeEvent, ImePreedit, KeyCode, KeyState,
-        MacOsSurfaceHandle, Modifiers, PointF, PointerButton, RectF, ScrollDelta, ScrollPhase,
-        SizeF, WaylandSurfaceHandle, Win32SurfaceHandle, WindowConfig, WindowEvent,
+        Appearance, ChromeLayout, CursorBitmap, CursorKind, Dispatcher, EditorImeSnapshot,
+        ImeClause, ImeClauseKind, ImeEvent, ImePreedit, KeyCode, KeyState, MacOsSurfaceHandle,
+        Modifiers, PointF, PointerButton, RectF, ScrollDelta, ScrollPhase, SizeF,
+        WaylandSurfaceHandle, Win32SurfaceHandle, WindowBackdropMode, WindowConfig, WindowEvent,
         normalize_scale,
     },
 };
@@ -179,7 +179,7 @@ fn modifiers_surface_handles_and_event_types() {
         modifiers: Modifiers::empty(),
     };
     let app_ev = WindowEvent::AppearanceChanged(Appearance::Dark);
-    let blur_ev = WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial);
+    let blur_ev = WindowEvent::WindowBackdropModeChanged(WindowBackdropMode::PreTintedMaterial);
     assert!(matches!(key_ev, WindowEvent::Key { .. }));
     assert!(matches!(scroll_ev, WindowEvent::Scroll { .. }));
     assert!(matches!(btn_ev, WindowEvent::PointerDown { .. }));
@@ -189,28 +189,28 @@ fn modifiers_surface_handles_and_event_types() {
     ));
     assert!(matches!(
         blur_ev,
-        WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial)
+        WindowEvent::WindowBackdropModeChanged(WindowBackdropMode::PreTintedMaterial)
     ));
 
-    assert_eq!(CanvasBackdropMode::default(), CanvasBackdropMode::Opaque);
-    assert_ne!(CanvasBackdropMode::Opaque, CanvasBackdropMode::RawBlur);
+    assert_eq!(WindowBackdropMode::default(), WindowBackdropMode::Opaque);
+    assert_ne!(WindowBackdropMode::Opaque, WindowBackdropMode::RawBlur);
     assert_ne!(
-        CanvasBackdropMode::RawBlur,
-        CanvasBackdropMode::PreTintedMaterial
+        WindowBackdropMode::RawBlur,
+        WindowBackdropMode::PreTintedMaterial
     );
     let mut mode_set = HashSet::new();
     for mode in [
-        CanvasBackdropMode::Opaque,
-        CanvasBackdropMode::RawBlur,
-        CanvasBackdropMode::PreTintedMaterial,
+        WindowBackdropMode::Opaque,
+        WindowBackdropMode::RawBlur,
+        WindowBackdropMode::PreTintedMaterial,
     ] {
-        assert_eq!(CanvasBackdropMode::from_u8(mode.to_u8()), mode);
+        assert_eq!(WindowBackdropMode::from_u8(mode.to_u8()), mode);
         assert!(mode_set.insert(mode));
     }
-    assert_eq!(CanvasBackdropMode::from_u8(99), CanvasBackdropMode::Opaque);
-    assert!(!CanvasBackdropMode::Opaque.is_translucent());
-    assert!(CanvasBackdropMode::RawBlur.is_translucent());
-    assert!(CanvasBackdropMode::PreTintedMaterial.is_translucent());
+    assert_eq!(WindowBackdropMode::from_u8(99), WindowBackdropMode::Opaque);
+    assert!(!WindowBackdropMode::Opaque.is_translucent());
+    assert!(WindowBackdropMode::RawBlur.is_translucent());
+    assert!(WindowBackdropMode::PreTintedMaterial.is_translucent());
 
     fn noop_flush() {}
     let win32_handle = Win32SurfaceHandle {
@@ -228,13 +228,13 @@ fn modifiers_surface_handles_and_event_types() {
         display_link_attached: Arc::new(AtomicBool::new(false)),
         take_drawable: Arc::new(|| None),
         frosted_backdrop: true,
-        initial_backdrop_mode: CanvasBackdropMode::PreTintedMaterial,
+        initial_backdrop_mode: WindowBackdropMode::PreTintedMaterial,
     };
     assert!((macos_handle.take_drawable)().is_none());
     assert!(macos_handle.frosted_backdrop);
     assert_eq!(
         macos_handle.initial_backdrop_mode,
-        CanvasBackdropMode::PreTintedMaterial
+        WindowBackdropMode::PreTintedMaterial
     );
 
     let wayland_handle = WaylandSurfaceHandle {

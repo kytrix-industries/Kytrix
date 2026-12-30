@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -480,6 +481,10 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     check_frosted_backdrop_invariants(root, &mut violations)?;
     check_data_hot_parser_invariants(root, &mut violations)?;
     check_foundation_data_hygiene_invariants(root, &mut violations)?;
+    check_ban_legacy_canvas_backdrop(root, &mut violations)?;
+    check_macos_metal_entry_parity(root, &mut violations)?;
+    check_ban_deleted_ui_namespaces(root, &mut violations)?;
+    check_ban_upper_duplicated_primitives(root, &mut violations)?;
 
     violations.sort_by(|a, b| {
         a.check
@@ -491,7 +496,7 @@ pub fn run(root: &Path) -> Result<(), AuditError> {
     });
 
     if violations.is_empty() {
-        println!("[PASS] audit: 0 violation(s) across all 20 zero-allowlist checks");
+        println!("[PASS] audit: 0 violation(s) across all 24 zero-allowlist checks");
         return Ok(());
     }
 
@@ -622,7 +627,7 @@ fn check_workspace_zero_comments_and_svgs(
     }
     rs_files.sort();
 
-    let icon_rs = root.join("crates/ui/src/kit/icon.rs");
+    let icon_rs = root.join("crates/ui/src/controls/icon.rs");
     let brand_rs = root.join("crates/kytrix/src/brand.rs");
 
     for path in rs_files {
@@ -4503,6 +4508,10 @@ fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mu
         PatternAtom::Ident("fn"),
         PatternAtom::Ident("build_surfaces"),
     ];
+    let build_control_surfaces_atoms = [
+        PatternAtom::Ident("fn"),
+        PatternAtom::Ident("build_control_surfaces"),
+    ];
     let with_blur_atoms = [
         PatternAtom::Dot,
         PatternAtom::Ident("with_backdrop_blur"),
@@ -4516,8 +4525,15 @@ fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mu
     ];
 
     for idx in 0..tokens.len() {
-        if matches_pattern(&tokens[idx..], &build_surfaces_atoms) {
-            let mut brace_idx = idx + build_surfaces_atoms.len();
+        let matched_fn = if matches_pattern(&tokens[idx..], &build_surfaces_atoms) {
+            Some((build_surfaces_atoms.len(), false))
+        } else if matches_pattern(&tokens[idx..], &build_control_surfaces_atoms) {
+            Some((build_control_surfaces_atoms.len(), true))
+        } else {
+            None
+        };
+        if let Some((prefix_len, is_control_surfaces)) = matched_fn {
+            let mut brace_idx = idx + prefix_len;
             let mut paren_depth = 0usize;
             let mut bracket_depth = 0usize;
             while brace_idx < tokens.len() {
@@ -4542,6 +4558,11 @@ fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mu
                     PatternAtom::Ident("with_border"),
                     PatternAtom::LParen,
                 ];
+                let fn_label = if is_control_surfaces {
+                    "build_control_surfaces"
+                } else {
+                    "build_surfaces"
+                };
                 for k in 0..body.len() {
                     if matches_pattern(&body[k..], &with_blur_atoms) {
                         let tok = &body[k + 1];
@@ -4550,7 +4571,9 @@ fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mu
                             path: path.to_path_buf(),
                             line: tok.line,
                             col: tok.col,
-                            detail: "forbidden `.with_backdrop_blur(` in `build_surfaces` (`SurfaceRole::GlassPanel` must have zero Kawase blur)".to_owned(),
+                            detail: format!(
+                                "forbidden `.with_backdrop_blur(` in `{fn_label}` (`SurfaceRole` and `ControlSurfaceRole` must have zero Kawase blur)"
+                            ),
                         });
                     }
                 }
@@ -4574,13 +4597,14 @@ fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mu
                         if is_split {
                             let elem = &arr_inner[elem_start..j];
                             if !elem.is_empty() {
-                                let is_macro_glass = elem.iter().any(|t| {
-                                    matches!(
-                                        &t.kind,
-                                        TokenKind::Ident(id)
-                                            if id == "glass_panel" || id == "chrome_well"
-                                    )
-                                });
+                                let is_macro_glass = !is_control_surfaces
+                                    && elem.iter().any(|t| {
+                                        matches!(
+                                            &t.kind,
+                                            TokenKind::Ident(id)
+                                                if id == "glass_panel" || id == "chrome_well"
+                                        )
+                                    });
                                 if !is_macro_glass {
                                     for m in 0..elem.len() {
                                         if matches_pattern(&elem[m..], &with_border_atoms) {
@@ -4590,7 +4614,9 @@ fn scan_theme_glass_panel_no_blur(path: &Path, tokens: &[Token], violations: &mu
                                                 path: path.to_path_buf(),
                                                 line: tok.line,
                                                 col: tok.col,
-                                                detail: "forbidden `.with_border(` on micro surface in `build_surfaces` (only `GlassPanel` and `ChromeWell` may carry 1px glass rim)".to_owned(),
+                                                detail: format!(
+                                                    "forbidden `.with_border(` on micro surface in `{fn_label}` (only `GlassPanel` and `ChromeWell` may carry 1px glass rim)"
+                                                ),
                                             });
                                         }
                                     }
@@ -5327,4 +5353,437 @@ fn scan_std_sync_lock_after_sync(
         }
         _ => {}
     }
+}
+
+const BANNED_LEGACY_CANVAS_BACKDROP_SYMBOLS: &[&str] = &[
+    "CanvasBackdropMode",
+    "CanvasBackdropModeChanged",
+    "CanvasRoot",
+    "resolved_canvas_color",
+    "CANVAS_RAW_BLUR_ALPHA",
+    "canvas_raw_blur",
+    "apply_canvas_theme",
+    "canvas_backdrop_mode",
+    "set_canvas_backdrop_mode",
+    "canvas_background_rgb",
+];
+
+fn check_ban_legacy_canvas_backdrop(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let mut rs_files = Vec::new();
+    for dir_name in ["crates", "xtask"] {
+        let dir = root.join(dir_name);
+        if dir.is_dir() {
+            collect_rs_files(
+                &dir,
+                &|p| skip_target_dir(p) || is_excluded_submodule(root, p),
+                &mut rs_files,
+            )?;
+        }
+    }
+    rs_files.sort();
+
+    let surface_role_canvas_atoms = [
+        PatternAtom::Ident("SurfaceRole"),
+        PatternAtom::ColonColon,
+        PatternAtom::Ident("Canvas"),
+    ];
+
+    for path in rs_files {
+        let rel_norm = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel_norm == "xtask/src/audit.rs" || rel_norm == "xtask/src/audit_tests.rs" {
+            continue;
+        }
+        let content = read_utf8(&path)?;
+        let lexed = lex_rust(&content);
+        let tokens = &lexed.tokens;
+        for idx in 0..tokens.len() {
+            if matches_pattern(&tokens[idx..], &surface_role_canvas_atoms) {
+                let tok = &tokens[idx];
+                violations.push(Violation {
+                    check: "ban-legacy-canvas-backdrop",
+                    path: path.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail:
+                        "forbidden legacy `SurfaceRole::Canvas` (use `SurfaceRole::WindowBackdrop`)"
+                            .to_owned(),
+                });
+            }
+            if let TokenKind::Ident(id) = &tokens[idx].kind
+                && BANNED_LEGACY_CANVAS_BACKDROP_SYMBOLS.contains(&id.as_str())
+            {
+                let tok = &tokens[idx];
+                violations.push(Violation {
+                    check: "ban-legacy-canvas-backdrop",
+                    path: path.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: format!(
+                        "forbidden legacy window backdrop symbol `{id}` (use `WindowBackdrop*` equivalents)"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_metal_entry_points(
+    shaders_dir: &Path,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), AuditError> {
+    let mut vertex_entries = BTreeSet::new();
+    let mut fragment_entries = BTreeSet::new();
+    if !shaders_dir.is_dir() {
+        return Ok((vertex_entries, fragment_entries));
+    }
+    for entry in read_dir_sorted(shaders_dir)? {
+        if !entry.is_file() || entry.extension().and_then(|e| e.to_str()) != Some("metal") {
+            continue;
+        }
+        let content = read_utf8(&entry)?;
+        let lexed = lex_rust(&content);
+        let tokens = &lexed.tokens;
+        for idx in 0..tokens.len() {
+            let stage = match &tokens[idx].kind {
+                TokenKind::Ident(id) if id == "vertex" => Some(0u8),
+                TokenKind::Ident(id) if id == "fragment" => Some(1u8),
+                _ => None,
+            };
+            let Some(stage) = stage else {
+                continue;
+            };
+            if let (
+                Some(Token {
+                    kind: TokenKind::Ident(_),
+                    ..
+                }),
+                Some(Token {
+                    kind: TokenKind::Ident(name),
+                    ..
+                }),
+                Some(Token {
+                    kind: TokenKind::LParen,
+                    ..
+                }),
+            ) = (
+                tokens.get(idx + 1),
+                tokens.get(idx + 2),
+                tokens.get(idx + 3),
+            ) {
+                if stage == 0 {
+                    vertex_entries.insert(name.clone());
+                } else {
+                    fragment_entries.insert(name.clone());
+                }
+            }
+        }
+    }
+    Ok((vertex_entries, fragment_entries))
+}
+
+fn check_macos_metal_entry_parity(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let pipeline_rs = root.join("crates/platform/desktop_render/src/macos/pipeline.rs");
+    if !pipeline_rs.is_file() {
+        return Ok(());
+    }
+    let shaders_dir = root.join("crates/platform/desktop_render/src/macos/shaders");
+    let (vertex_entries, fragment_entries) = collect_metal_entry_points(&shaders_dir)?;
+
+    let content = read_utf8(&pipeline_rs)?;
+    let lexed = lex_rust(&content);
+    let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+    let pso_specs_atoms = [PatternAtom::Ident("const"), PatternAtom::Ident("PSO_SPECS")];
+
+    let mut found_specs = false;
+    for idx in 0..prod_tokens.len() {
+        if !matches_pattern(&prod_tokens[idx..], &pso_specs_atoms) {
+            continue;
+        }
+        let Some(eq_idx) = prod_tokens[idx..]
+            .iter()
+            .position(|t| matches!(t.kind, TokenKind::Eq))
+            .map(|o| idx + o)
+        else {
+            continue;
+        };
+        let Some(arr_open) = prod_tokens[eq_idx..]
+            .iter()
+            .position(|t| matches!(t.kind, TokenKind::LBracket))
+            .map(|o| eq_idx + o)
+        else {
+            continue;
+        };
+        let Some(arr_close) = find_matching_bracket(&prod_tokens, arr_open) else {
+            continue;
+        };
+        found_specs = true;
+        let inner = &prod_tokens[arr_open + 1..arr_close];
+        for elem in split_top_level_commas(inner) {
+            if !matches!(elem.first().map(|t| &t.kind), Some(TokenKind::LParen)) {
+                continue;
+            }
+            let Some(tuple_close) = find_matching_paren(elem, 0) else {
+                continue;
+            };
+            let fields = split_top_level_commas(&elem[1..tuple_close]);
+            if let Some(vs_tok) = fields.first().and_then(|f| f.first())
+                && let TokenKind::StringLit(vs_name) = &vs_tok.kind
+                && !vertex_entries.contains(vs_name)
+            {
+                violations.push(Violation {
+                    check: "macos-metal-entry-parity",
+                    path: pipeline_rs.clone(),
+                    line: vs_tok.line,
+                    col: vs_tok.col,
+                    detail: format!(
+                        "macOS `PSO_SPECS` vertex entry `{vs_name}` not found in `macos/shaders/*.metal`"
+                    ),
+                });
+            }
+            if let Some(fs_tok) = fields.get(1).and_then(|f| f.first())
+                && let TokenKind::StringLit(fs_name) = &fs_tok.kind
+                && !fragment_entries.contains(fs_name)
+            {
+                violations.push(Violation {
+                    check: "macos-metal-entry-parity",
+                    path: pipeline_rs.clone(),
+                    line: fs_tok.line,
+                    col: fs_tok.col,
+                    detail: format!(
+                        "macOS `PSO_SPECS` fragment entry `{fs_name}` not found in `macos/shaders/*.metal`"
+                    ),
+                });
+            }
+        }
+        break;
+    }
+
+    if !found_specs {
+        violations.push(Violation {
+            check: "macos-metal-entry-parity",
+            path: pipeline_rs,
+            line: 1,
+            col: 1,
+            detail: "missing `const PSO_SPECS` in macOS `pipeline.rs`".to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+fn check_ban_deleted_ui_namespaces(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    for rel in ["crates/ui/src/kit", "crates/ui/src/finance"] {
+        let dir = root.join(rel);
+        if dir.exists() {
+            violations.push(Violation {
+                check: "ban-deleted-ui-namespaces",
+                path: dir,
+                line: 1,
+                col: 1,
+                detail: format!("forbidden deleted directory `{rel}`"),
+            });
+        }
+    }
+
+    let mut rs_files = Vec::new();
+    for dir_name in ["crates", "xtask"] {
+        let dir = root.join(dir_name);
+        if dir.is_dir() {
+            collect_rs_files(
+                &dir,
+                &|p| skip_target_dir(p) || is_excluded_submodule(root, p),
+                &mut rs_files,
+            )?;
+        }
+    }
+    rs_files.sort();
+
+    let kit_path_atoms = [PatternAtom::Ident("kit"), PatternAtom::ColonColon];
+    let mod_kit_atoms = [PatternAtom::Ident("mod"), PatternAtom::Ident("kit")];
+    let finance_path_atoms = [PatternAtom::Ident("finance"), PatternAtom::ColonColon];
+    let mod_finance_atoms = [PatternAtom::Ident("mod"), PatternAtom::Ident("finance")];
+
+    for path in rs_files {
+        let rel_norm = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel_norm == "xtask/src/audit.rs" || rel_norm == "xtask/src/audit_tests.rs" {
+            continue;
+        }
+        let content = read_utf8(&path)?;
+        let lexed = lex_rust(&content);
+        let tokens = &lexed.tokens;
+        for idx in 0..tokens.len() {
+            if matches_pattern(&tokens[idx..], &kit_path_atoms)
+                || matches_pattern(&tokens[idx..], &mod_kit_atoms)
+            {
+                let tok = &tokens[idx];
+                violations.push(Violation {
+                    check: "ban-deleted-ui-namespaces",
+                    path: path.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: "forbidden deleted `ui::kit` namespace (use `ui::context`, `ui::format`, or `ui::controls::*`)".to_owned(),
+                });
+            } else if matches_pattern(&tokens[idx..], &finance_path_atoms)
+                || matches_pattern(&tokens[idx..], &mod_finance_atoms)
+            {
+                let tok = &tokens[idx];
+                violations.push(Violation {
+                    check: "ban-deleted-ui-namespaces",
+                    path: path.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: "forbidden deleted `ui::finance` namespace (use `ui::controls::*`)"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+const BANNED_UPPER_DUPLICATED_IDENTS: &[&str] =
+    &["FixedBoxText", "PARK_OFFSCREEN_Y", "mount_user_silhouette"];
+
+const CANVAS_CAPABILITY_ALLOWED_FILES: &[&str] = &[
+    "crates/kytrix/src/app/desktop.rs",
+    "crates/widget/src/headless/harness.rs",
+];
+
+const REGISTER_CANVAS_WIDGET_ALLOWED_FILES: &[&str] = &[
+    "crates/widget/src/registry.rs",
+    "crates/widget/src/headless/harness.rs",
+    "crates/widget_registry/src/catalogue.rs",
+];
+
+const KYTRIX_BANNED_CANVAS_IDENTS: &[&str] = &[
+    "mount_canvas",
+    "create_canvas",
+    "set_canvas",
+    "CanvasContent",
+];
+
+fn skip_upper_prod_src_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(name, "tests" | "benches" | "examples" | "target")
+}
+
+fn check_ban_upper_duplicated_primitives(
+    root: &Path,
+    violations: &mut Vec<Violation>,
+) -> Result<(), AuditError> {
+    let mut src_roots = Vec::new();
+    for fixed in [
+        root.join("crates/widget/src"),
+        root.join("crates/widget_registry/src"),
+        root.join("crates/kytrix/src"),
+    ] {
+        if fixed.is_dir() {
+            src_roots.push(fixed);
+        }
+    }
+
+    let widgets_dir = root.join("crates/widgets");
+    if widgets_dir.is_dir() {
+        for entry in read_dir_sorted(&widgets_dir)? {
+            if entry.is_dir() {
+                let widget_src = entry.join("src");
+                if widget_src.is_dir() {
+                    src_roots.push(widget_src);
+                }
+            }
+        }
+    }
+
+    let mut rs_files = Vec::new();
+    for dir in src_roots {
+        collect_rs_files(&dir, &skip_upper_prod_src_dir, &mut rs_files)?;
+    }
+    rs_files.sort();
+
+    for path in rs_files {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+            continue;
+        }
+        let rel_norm = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_kytrix_src = rel_norm.starts_with("crates/kytrix/src/");
+        let allow_canvas_cap = CANVAS_CAPABILITY_ALLOWED_FILES.contains(&rel_norm.as_str());
+        let allow_register_canvas =
+            REGISTER_CANVAS_WIDGET_ALLOWED_FILES.contains(&rel_norm.as_str());
+
+        let content = read_utf8(&path)?;
+        let lexed = lex_rust(&content);
+        let prod_tokens = strip_cfg_test_items(&lexed.tokens);
+        for tok in &prod_tokens {
+            let TokenKind::Ident(id) = &tok.kind else {
+                continue;
+            };
+            if BANNED_UPPER_DUPLICATED_IDENTS.contains(&id.as_str()) {
+                violations.push(Violation {
+                    check: "ban-upper-duplicated-primitives",
+                    path: path.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: format!(
+                        "forbidden duplicated upper primitive `{id}` (use `ui::controls::*`)"
+                    ),
+                });
+            } else if id == "canvas_capability" && !allow_canvas_cap {
+                violations.push(Violation {
+                    check: "ban-upper-duplicated-primitives",
+                    path: path.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: "unauthorized `canvas_capability` outside `desktop.rs` / `harness.rs`"
+                        .to_owned(),
+                });
+            } else if id == "register_canvas_widget" && !allow_register_canvas {
+                violations.push(Violation {
+                    check: "ban-upper-duplicated-primitives",
+                    path: path.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: "unauthorized `register_canvas_widget` outside `registry.rs` / `harness.rs` / `catalogue.rs`"
+                        .to_owned(),
+                });
+            } else if is_kytrix_src && KYTRIX_BANNED_CANVAS_IDENTS.contains(&id.as_str()) {
+                violations.push(Violation {
+                    check: "ban-upper-duplicated-primitives",
+                    path: path.clone(),
+                    line: tok.line,
+                    col: tok.col,
+                    detail: format!(
+                        "forbidden raw canvas primitive `{id}` in `crates/kytrix/src/`"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }

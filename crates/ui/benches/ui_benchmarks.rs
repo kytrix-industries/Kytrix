@@ -5,27 +5,27 @@ use smol_str::SmolStr;
 use ui::{
     animation::{AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
     app::{App, Window},
-    chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
+    canvas::{BarInstance, CanvasContent, CanvasLayer, PolylineLayer},
     color::{Color, linear_to_srgb_u8, srgb_f32_to_linear, srgb_u8_to_linear},
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         feedback::BrandLoader,
         select::{MultiCombobox, MultiSelect, SelectOption},
+        table::{
+            grid::{Table, TableConfig},
+            spec::{ColumnAlign, ColumnSpec},
+            text_cells::{NumericCell, NumericCellHandle, TextCell, TextCellHandle},
+        },
+        treemap::{
+            TREEMAP_GUTTER, TreemapColorValue, TreemapItem, compute_treemap_layout,
+            fit_treemap_top_k,
+        },
+        virtual_list::{RowBindMeta, RowSlot, RowSlotHost},
     },
     event::{KeyCode, Modifiers},
-    finance::{
-        data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
-        numeric::NumericText,
-        treemap::{
-            TREEMAP_GUTTER, TreemapColor, TreemapItem, compute_treemap_layout, fit_treemap_top_k,
-        },
-    },
+    format::{format_compact_volume, format_price, format_signed_delta},
     headless::{HeadlessApp, HeadlessBackend},
     interaction::{EventPhase, Propagation},
-    kit::{
-        context::UiContext,
-        format::{format_compact_volume, format_price, format_signed_delta},
-        surface::CanvasRoot,
-    },
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     style::{Clip, LayoutStyle, VisualStyle},
@@ -209,7 +209,7 @@ fn bench_layout_and_scene(c: &mut Criterion) {
         let leaf = {
             let w = headless.window_mut(win).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             for i in 0..300 {
                 let row = ctx.mount_box(
                     root,
@@ -508,11 +508,12 @@ fn bench_render_and_finance(c: &mut Criterion) {
                 ScaleFactor::ONE,
             )
             .expect("win");
+        let cap = headless.canvas_capability();
         {
             let w = headless.window_mut(win).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
             let root = ctx.root();
-            let mut content = ChartContent::default();
+            let mut content = CanvasContent::default();
             let mut bars = Vec::with_capacity(2000);
             let mut pts = Vec::with_capacity(1000);
             for i in 0..2000 {
@@ -539,16 +540,19 @@ fn bench_render_and_finance(c: &mut Criterion) {
                     ));
                 }
             }
-            content.layers.push(ChartLayer::Bars(bars));
-            content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-                pts,
-                px(1.5),
-                Color::hex(0x58A6FF),
-            )));
-            ctx.mount_chart(
+            content.layers.push(CanvasLayer::Bars(bars));
+            content
+                .layers
+                .push(CanvasLayer::Polyline(PolylineLayer::new(
+                    pts,
+                    px(1.5),
+                    Color::hex(0x58A6FF),
+                )));
+            ctx.mount_canvas(
                 root,
                 content,
                 LayoutStyle::default().width(px(1200.0)).height(px(640.0)),
+                cap,
             );
         }
         let _ = headless.step_window(win, 16.0).expect("init");
@@ -556,7 +560,7 @@ fn bench_render_and_finance(c: &mut Criterion) {
             b.iter(|| {
                 headless.window_mut(win).expect("w").mark_scene_dirty();
                 let out = headless.step_window(win, 16.0).expect("step");
-                black_box(out.render_stats.chart_triangles);
+                black_box(out.render_stats.canvas_triangles);
             });
         });
     }
@@ -584,9 +588,9 @@ fn bench_render_and_finance(c: &mut Criterion) {
                 detail: SmolStr::new_static(""),
                 weight: 1_000_000.0 / ((i as f64) + 1.0).powf(1.35),
                 color: match i % 3 {
-                    0 => TreemapColor::up(1.0),
-                    1 => TreemapColor::down(1.0),
-                    _ => TreemapColor::Neutral,
+                    0 => TreemapColorValue::positive(1.0),
+                    1 => TreemapColorValue::negative(1.0),
+                    _ => TreemapColorValue::Neutral,
                 },
                 highlighted: false,
                 dimmed: false,
@@ -641,46 +645,89 @@ fn bench_render_and_finance(c: &mut Criterion) {
             )
             .expect("win");
         let theme = Theme::dark();
+        struct CritGridRow {
+            sym: TextCellHandle,
+            vals: [NumericCellHandle; 7],
+        }
+        impl RowSlot for CritGridRow {
+            type Item<'a> = usize;
+            type Context<'a> = ();
+
+            fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+                let p = ctx.theme.palette;
+                let inner = ctx.mount_box(
+                    host.row_node,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height_percent(1.0)
+                        .align_center(),
+                    VisualStyle::default(),
+                );
+                let sym = TextCell::new(TextRole::ControlLabel, p.text_primary)
+                    .layout(LayoutStyle::default().flex_grow(1.2).flex_basis(px(0.0)))
+                    .mount(ctx, inner, "");
+                let vals = std::array::from_fn(|_| {
+                    NumericCell::new(p.text_primary)
+                        .layout(LayoutStyle::default().flex_grow(1.0).flex_basis(px(0.0)))
+                        .mount(ctx, inner, "")
+                });
+                Self { sym, vals }
+            }
+
+            fn bind_slot(
+                &mut self,
+                ctx: &mut UiContext<'_>,
+                _meta: &RowBindMeta,
+                item: Self::Item<'_>,
+                _user: &mut Self::Context<'_>,
+            ) {
+                let _ = self.sym.set_text(ctx.window, "BTC-USDT");
+                let txt = format_price(98_000.0 + (item % 500) as f64 * 0.25, 2);
+                let main_c = ctx.theme.palette.text_primary;
+                let dim_c = ctx.theme.palette.text_muted;
+                for cell in &mut self.vals {
+                    let _ = cell.set_dimmed_decimal(ctx.window, txt.as_str(), main_c, dim_c);
+                }
+            }
+
+            fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+            fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+                self.sym
+                    .sync_theme(window, theme, theme.palette.text_primary);
+                for cell in &mut self.vals {
+                    cell.sync_theme(window, theme, theme.palette.text_primary);
+                }
+            }
+        }
+
         let cols = vec![
-            GridColumn::new("c0", "Sym", 1.2),
-            GridColumn::new("c1", "Last", 1.0).numeric(),
-            GridColumn::new("c2", "Chg", 1.0).numeric(),
-            GridColumn::new("c3", "High", 1.0).numeric(),
-            GridColumn::new("c4", "Low", 1.0).numeric(),
-            GridColumn::new("c5", "Vol", 1.1).numeric(),
-            GridColumn::new("c6", "Funding", 0.9).numeric(),
-            GridColumn::new("c7", "OI", 1.0).numeric(),
+            ColumnSpec::flex("c0", "Sym", 1.2),
+            ColumnSpec::flex("c1", "Last", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("c2", "Chg", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("c3", "High", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("c4", "Low", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("c5", "Vol", 1.1).align(ColumnAlign::End),
+            ColumnSpec::flex("c6", "Funding", 0.9).align(ColumnAlign::End),
+            ColumnSpec::flex("c7", "OI", 1.0).align(ColumnAlign::End),
         ];
-        let mut model = DataGridModel::uniform(50_000, theme.chrome.row_height, px(840.0));
-        model.scroll_to(px(500_000.0));
+        let keys: Vec<usize> = (0..50_000).collect();
+        let row_h = theme.chrome.row_height.0.max(1.0);
         g.bench_function("data_grid_virtual_mount_50k", |b| {
             b.iter(|| {
                 let w = headless.window_mut(win).expect("w");
                 let root = w.root();
                 w.clear_children(root);
                 let mut ctx = UiContext::new(w, theme.clone());
-                let grid = DataGrid::new(cols.clone()).mount(&mut ctx, root);
-                let (range, rows) = grid.sync_rows(
+                let mut grid = Table::<usize, CritGridRow>::mount(
                     &mut ctx,
-                    &model,
-                    |_| DataGridRowKind::Cells,
-                    |ctx, cell, r, c, _| {
-                        if c == 0 {
-                            ctx.mount_text(
-                                cell,
-                                "BTC-USDT",
-                                TextRole::ControlLabel,
-                                ctx.theme.palette.text_primary,
-                                LayoutStyle::default(),
-                            );
-                        } else {
-                            NumericText::raw(format_price(98_000.0 + (r % 500) as f64 * 0.25, 2))
-                                .dim_trailing_zeros(true)
-                                .mount(ctx, cell, LayoutStyle::default().width_percent(1.0));
-                        }
-                    },
+                    root,
+                    TableConfig::new("crit-grid", cols.clone()).row_height(row_h),
                 );
-                black_box((range, rows.len()));
+                let _ = grid.set_scroll_y(ctx.window, 500_000.0);
+                grid.sync_rows(&mut ctx, &keys, |idx| idx, &mut ());
+                black_box(grid.visible_range());
             });
         });
     }
@@ -701,7 +748,7 @@ fn bench_gpu_pipeline(c: &mut Criterion) {
     let (quote_node, anim_node) = {
         let w = headless.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let header = ctx.mount_box(
             root,
             LayoutStyle::default()
@@ -812,7 +859,7 @@ fn bench_select_and_multiselect(c: &mut Criterion) {
     let (mut mc, mut ms) = {
         let w = headless.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let mc_h = MultiCombobox::new(opts_2k.clone(), vec![0, 1])
             .animate_enter(false)
             .mount(&mut ctx, root);
@@ -951,7 +998,7 @@ fn bench_brand_loader_motion_step(c: &mut Criterion) {
     {
         let w = headless.window_mut(win).expect("w");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         BrandLoader::new(px(36.0)).mount(&mut ctx, root);
         let row = ctx.mount_box(
             root,

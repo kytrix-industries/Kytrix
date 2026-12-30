@@ -23,19 +23,20 @@ use kytrix_model::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    chart::ChartContent,
-    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
-    finance::{
-        plot_frame::PlotRect,
+    canvas::CanvasContent,
+    controls::{
+        plot::scale::PlotRect,
+        sparkline::{SparklineData, SparklineStyle, build_sparkline_canvas_into},
         treemap::{
-            TreemapColor, TreemapFitMode, TreemapFittedGroup, TreemapFittedTile, TreemapGroup,
+            TreemapColorValue, TreemapFitMode, TreemapFittedGroup, TreemapFittedTile, TreemapGroup,
             TreemapGroupedScratch, TreemapItem, fit_grouped_treemap_with_scratch,
         },
     },
+    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
-    theme::{MarketColorScheme, Theme},
+    theme::Theme,
 };
 use widget::{
     contract::Widget,
@@ -55,8 +56,8 @@ use widget_market_indices::{
     engine::MarketIndicesEngine,
     flash::TickFlashTracker,
     scene::{
-        ComparePlotData, CompareSeriesInput, InspectorPlotData, SparklineCache, SparklineSlot,
-        build_compare_base_into, build_inspector_base_into,
+        ComparePlotData, CompareSeriesInput, InspectorPlotData, build_compare_base_into,
+        build_inspector_base_into,
     },
     view::table::TableViewDom,
     widget::MarketIndicesWidget,
@@ -470,40 +471,23 @@ fn main() {
             black_box(engine.projection().visible_items.len());
         });
 
-        let mut spark_engine = MarketIndicesEngine::new(
-            MarketIndicesConfig {
-                selection: vec![SelectedIndexEntry {
-                    code: SmolStr::new_static("IDX0000"),
-                    name: catalog_256.indices[0].name.clone(),
-                }],
-                ..MarketIndicesConfig::default()
-            },
-            256,
-        );
-        let _ = spark_engine.set_catalog(catalog_256.clone());
-        let _ = spark_engine.ingest_intraday(MarketIndexIntradaySeries {
-            code: SmolStr::new_static("IDX0000"),
-            prev_close_price: fin(1000.0),
-            is_previous_session: false,
-            points: make_240_points(1000.0, 2.5),
-        });
-        let _ = spark_engine.ingest_quote(make_quote("IDX0000", 0, 5), 1.0, false, &mut flash);
-        let mut spark_cache = SparklineCache::new();
-        let mut spark_out = ChartContent::new();
+        let spark_prices: Vec<f64> = make_240_points(1000.0, 2.5)
+            .into_iter()
+            .map(|p| p.price.get())
+            .collect();
+        let mut spark_out = CanvasContent::new();
         let theme = Theme::dark();
-        let mut y_shift = 0.0f32;
+        let mut spark_style = SparklineStyle::line(theme.palette.market_up);
+        spark_style.stroke_width = 1.4;
+        spark_style.area_top_alpha = 0.16;
+        spark_style.baseline_color = Some(theme.palette.divider);
+        spark_style.show_end_dot = true;
         suite.measure_batched_us("market_indices_sparkline_240_us", 5, 51, 15.0, || {
-            y_shift = (y_shift + 12.0) % 240.0;
-            let slot = [SparklineSlot {
-                topic: widget_market_indices::model::TopicIdx(0),
-                chart_origin: LogicalPoint::new(px(10.0), px(y_shift)),
-                chart_size: LogicalSize::new(px(140.0), px(28.0)),
-            }];
-            spark_cache.build_viewport_batch_into(
-                spark_engine.topics(),
-                &slot,
-                &theme.palette,
-                MarketColorScheme::International,
+            build_sparkline_canvas_into(
+                140.0,
+                28.0,
+                SparklineData::new(&spark_prices).reference(Some(1000.0)),
+                spark_style,
                 &mut spark_out,
             );
             black_box(spark_out.layers.len());
@@ -527,7 +511,7 @@ fn main() {
                 session_window_ms: None,
             })
             .collect();
-        let mut cmp_chart = ChartContent::new();
+        let mut cmp_chart = CanvasContent::new();
         let mut cmp_data = ComparePlotData::default();
         let cmp_plot = PlotRect::new(0.0, 0.0, 720.0, 160.0);
         suite.measure_batched_us("market_indices_compare_6x240_us", 5, 41, 400.0, || {
@@ -544,7 +528,7 @@ fn main() {
         });
 
         let insp_pts = make_240_points(5500.0, 2.0);
-        let mut insp_chart = ChartContent::new();
+        let mut insp_chart = CanvasContent::new();
         let mut insp_data = InspectorPlotData::default();
         let insp_plot = PlotRect::new(0.0, 0.0, 260.0, 156.0);
         suite.measure_batched_us("market_indices_inspector_240_us", 5, 41, 180.0, || {
@@ -571,7 +555,7 @@ fn main() {
                 subtitle: SmolStr::new_static("+1.20%"),
                 detail: SmolStr::new_static("1,020.00"),
                 weight: 1.0 + (i % 7) as f64 * 0.4,
-                color: TreemapColor::market_delta(((i % 7) as f64 - 3.0) * 1.1, 4.0),
+                color: TreemapColorValue::diverging(((i % 7) as f64 - 3.0) * 1.1, 4.0),
                 highlighted: false,
                 dimmed: false,
             })
@@ -581,7 +565,7 @@ fn main() {
                 id: format_smolstr!("g{g}"),
                 title: format_smolstr!("Group {g}"),
                 meta: SmolStr::new_static("+0.50%"),
-                color: TreemapColor::market_delta(0.5, 4.0),
+                color: TreemapColorValue::diverging(0.5, 4.0),
                 weight: 64.0,
                 items_range: (g * 64)..((g + 1) * 64),
             })

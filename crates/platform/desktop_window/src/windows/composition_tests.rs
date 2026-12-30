@@ -67,7 +67,7 @@ use super::{
         should_sync_monitor_change, to_wide,
     },
 };
-use crate::types::{CanvasBackdropMode, Dispatcher, SizeF, WindowConfig, WindowEvent};
+use crate::types::{Dispatcher, SizeF, WindowBackdropMode, WindowConfig, WindowEvent};
 
 fn frosted_cfg(frosted_backdrop: bool, borderless_chrome: bool) -> WindowConfig {
     WindowConfig {
@@ -689,9 +689,9 @@ fn win32_frosted_availability_backdrop_mode_and_monitor_debounce() {
         for comp_active in [false, true] {
             for transparency in [false, true] {
                 let expected = if requested && comp_active && transparency {
-                    CanvasBackdropMode::PreTintedMaterial
+                    WindowBackdropMode::PreTintedMaterial
                 } else {
-                    CanvasBackdropMode::Opaque
+                    WindowBackdropMode::Opaque
                 };
                 assert_eq!(
                     resolve_win32_backdrop_mode(requested, comp_active, transparency),
@@ -724,7 +724,7 @@ fn win32_frosted_window_ex_style_visual_tree_profile_and_focus_invariance() {
         Win32Window::create_hidden(&frosted_cfg(false, true), Dispatcher::new()).expect("plain");
     let plain_ex = unsafe { GetWindowLongPtrW(plain_win.hwnd(), GWL_EXSTYLE) } as u32;
     assert_eq!(plain_ex & WS_EX_NOREDIRECTIONBITMAP.0, 0);
-    assert_eq!(plain_win.canvas_backdrop_mode(), CanvasBackdropMode::Opaque);
+    assert_eq!(plain_win.window_backdrop_mode(), WindowBackdropMode::Opaque);
     assert!(!plain_win.has_frosted_composition());
     assert!(plain_win.frosted_color_profile().is_none());
     drop(plain_win);
@@ -740,7 +740,7 @@ fn win32_frosted_window_ex_style_visual_tree_profile_and_focus_invariance() {
         );
         let expected_mode =
             resolve_win32_backdrop_mode(true, true, is_win32_frosted_blur_available());
-        assert_eq!(win.canvas_backdrop_mode(), expected_mode);
+        assert_eq!(win.window_backdrop_mode(), expected_mode);
         assert!(win.has_frosted_composition());
         assert!(win.frosted_color_profile().is_some());
         let initial_mon = win.last_monitor_raw();
@@ -750,7 +750,7 @@ fn win32_frosted_window_ex_style_visual_tree_profile_and_focus_invariance() {
             let _ = SendMessageW(win.hwnd(), WM_KILLFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
             let _ = SendMessageW(win.hwnd(), WM_SETFOCUS, Some(WPARAM(0)), Some(LPARAM(0)));
         }
-        assert_eq!(win.canvas_backdrop_mode(), expected_mode);
+        assert_eq!(win.window_backdrop_mode(), expected_mode);
 
         let wp = WINDOWPOS {
             hwnd: win.hwnd(),
@@ -783,14 +783,14 @@ fn win32_frosted_window_ex_style_visual_tree_profile_and_focus_invariance() {
             );
         }
         assert_eq!(win.last_monitor_raw(), initial_mon);
-        assert_eq!(win.canvas_backdrop_mode(), expected_mode);
+        assert_eq!(win.window_backdrop_mode(), expected_mode);
 
         let non_borderless =
             Win32Window::create_hidden(&frosted_cfg(true, false), Dispatcher::new())
                 .expect("non-borderless frosted");
         assert_eq!(
-            non_borderless.canvas_backdrop_mode(),
-            CanvasBackdropMode::Opaque
+            non_borderless.window_backdrop_mode(),
+            WindowBackdropMode::Opaque
         );
         drop(non_borderless);
         drop(win);
@@ -876,8 +876,8 @@ fn win32_frosted_window_ex_style_visual_tree_profile_and_focus_invariance() {
         assert_eq!(
             evs,
             vec![
-                WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::PreTintedMaterial),
-                WindowEvent::CanvasBackdropModeChanged(CanvasBackdropMode::Opaque),
+                WindowEvent::WindowBackdropModeChanged(WindowBackdropMode::PreTintedMaterial),
+                WindowEvent::WindowBackdropModeChanged(WindowBackdropMode::Opaque),
             ]
         );
 
@@ -898,7 +898,7 @@ fn win32_frosted_host_bind_swapchain_dead_bridge_and_destroy_drain() {
         .bind_frosted_swapchain
         .expect("frosted host exposes bind_frosted_swapchain");
     assert_eq!(
-        host.canvas_backdrop_mode(),
+        host.window_backdrop_mode(),
         resolve_win32_backdrop_mode(true, true, is_win32_frosted_blur_available())
     );
     bind_fn(None).expect("unbind none on live frosted host");

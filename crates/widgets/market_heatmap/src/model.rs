@@ -26,8 +26,11 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use ui::{
-    finance::treemap::{TreemapColor, TreemapColorScale},
-    kit::icon::IconName,
+    controls::{
+        icon::IconName,
+        treemap::{TreemapColorResolver, TreemapColorValue, TreemapScaleKind},
+    },
+    theme::Theme,
 };
 use widget::services::LanguageState;
 
@@ -242,6 +245,37 @@ pub enum TilePayload {
     Equity(EquityTileData),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeatmapColorScale {
+    MarketDelta,
+    FundingApr,
+    RelativeVolume,
+}
+
+impl HeatmapColorScale {
+    pub const fn scale_kind(self) -> TreemapScaleKind {
+        match self {
+            Self::MarketDelta | Self::FundingApr => TreemapScaleKind::Diverging,
+            Self::RelativeVolume => TreemapScaleKind::Sequential,
+        }
+    }
+
+    pub fn color_resolver(self, theme: &Theme) -> TreemapColorResolver {
+        let p = &theme.palette;
+        let base = TreemapColorResolver::default_for_theme(theme);
+        match self {
+            Self::MarketDelta => base,
+            Self::FundingApr => base.with_neutral(p.section_card).with_diverging(
+                p.chart_series[0].lerp(p.warning, 0.25),
+                p.chart_series[1].lerp(p.chart_series[3], 0.45),
+            ),
+            Self::RelativeVolume => base
+                .with_neutral(p.section_card)
+                .with_sequential(p.accent, p.chart_series[0]),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeatmapTile {
     pub id: SmolStr,
@@ -251,7 +285,7 @@ pub struct HeatmapTile {
     pub detail: SmolStr,
     pub search_text: SmolStr,
     pub weight: f64,
-    pub color: TreemapColor,
+    pub color: TreemapColorValue,
     pub primary_listing: ListingKey,
     pub group: Option<UsGroupId>,
     pub payload: TilePayload,
@@ -262,7 +296,7 @@ pub struct HeatmapGroupMeta {
     pub group_id: UsGroupId,
     pub title_key: &'static str,
     pub meta_label: SmolStr,
-    pub color: TreemapColor,
+    pub color: TreemapColorValue,
     pub weight: f64,
     pub items_range: Range<usize>,
 }
@@ -272,7 +306,7 @@ pub struct HeatmapSceneData {
     pub tiles: Arc<[HeatmapTile]>,
     pub groups: Arc<[HeatmapGroupMeta]>,
     pub breadth: MarketBreadth,
-    pub color_scale: TreemapColorScale,
+    pub color_scale: HeatmapColorScale,
     pub legend_min_label: SmolStr,
     pub legend_mid_label: SmolStr,
     pub legend_max_label: SmolStr,
@@ -280,16 +314,16 @@ pub struct HeatmapSceneData {
 
 impl Default for HeatmapSceneData {
     fn default() -> Self {
-        Self::empty(TreemapColorScale::MarketDelta)
+        Self::empty(HeatmapColorScale::MarketDelta)
     }
 }
 
 impl HeatmapSceneData {
-    pub fn empty(color_scale: TreemapColorScale) -> Self {
+    pub fn empty(color_scale: HeatmapColorScale) -> Self {
         let (min_l, mid_l, max_l) = match color_scale {
-            TreemapColorScale::MarketDelta => ("-10%", "0%", "+10%"),
-            TreemapColorScale::FundingApr => ("-50%", "0%", "+50%"),
-            TreemapColorScale::RelativeVolume => ("0x", "1.5x", "3x+"),
+            HeatmapColorScale::MarketDelta => ("-10%", "0%", "+10%"),
+            HeatmapColorScale::FundingApr => ("-50%", "0%", "+50%"),
+            HeatmapColorScale::RelativeVolume => ("0x", "1.5x", "3x+"),
         };
         Self {
             tiles: Arc::from([]),
@@ -804,7 +838,7 @@ pub fn combine_spot_snapshots(
     }
     let tile_limit = options.tile_limit.max(1);
     if unique_venues.is_empty() {
-        return Ok(HeatmapSceneData::empty(TreemapColorScale::MarketDelta));
+        return Ok(HeatmapSceneData::empty(HeatmapColorScale::MarketDelta));
     }
 
     let est_bases = snapshots.iter().map(|s| s.entries.len()).max().unwrap_or(0);
@@ -900,7 +934,7 @@ pub fn combine_spot_snapshots(
 
     accums.retain(|a| !a.total_notional.is_zero());
     if accums.is_empty() {
-        return Ok(HeatmapSceneData::empty(TreemapColorScale::MarketDelta));
+        return Ok(HeatmapSceneData::empty(HeatmapColorScale::MarketDelta));
     }
 
     if accums.len() > tile_limit {
@@ -989,8 +1023,8 @@ pub fn combine_spot_snapshots(
             continue;
         };
 
-        let color = change_24h_pct.map_or(TreemapColor::Neutral, |pct| {
-            TreemapColor::market_delta(pct, SPOT_CHANGE_CLAMP_PCT)
+        let color = change_24h_pct.map_or(TreemapColorValue::Neutral, |pct| {
+            TreemapColorValue::diverging(pct, SPOT_CHANGE_CLAMP_PCT)
         });
         let base_label = SmolStr::new(accum.base);
         let notional_label = format_usd_compact(accum.total_notional);
@@ -1027,7 +1061,7 @@ pub fn combine_spot_snapshots(
         tiles: tiles.into(),
         groups: Arc::from([]),
         breadth,
-        color_scale: TreemapColorScale::MarketDelta,
+        color_scale: HeatmapColorScale::MarketDelta,
         legend_min_label: SmolStr::new_static("-10%"),
         legend_mid_label: SmolStr::new_static("0%"),
         legend_max_label: SmolStr::new_static("+10%"),
@@ -1243,8 +1277,8 @@ pub fn combine_perp_snapshots(
     options: PerpBuildOptions,
 ) -> Result<HeatmapSceneData, MarketHeatmapError> {
     let color_scale = match options.color_metric {
-        PerpColorMetric::Change24h => TreemapColorScale::MarketDelta,
-        PerpColorMetric::FundingApr => TreemapColorScale::FundingApr,
+        PerpColorMetric::Change24h => HeatmapColorScale::MarketDelta,
+        PerpColorMetric::FundingApr => HeatmapColorScale::FundingApr,
     };
     let mut unique_venues: SmallVec<[VenueId; MAX_VENUE_SLOTS]> = SmallVec::new();
     for &v in selected_venues {
@@ -1463,14 +1497,14 @@ pub fn combine_perp_snapshots(
 
         let (color, subtitle) = match options.color_metric {
             PerpColorMetric::Change24h => (
-                change_24h_pct.map_or(TreemapColor::Neutral, |pct| {
-                    TreemapColor::market_delta(pct, PERP_CHANGE_CLAMP_PCT)
+                change_24h_pct.map_or(TreemapColorValue::Neutral, |pct| {
+                    TreemapColorValue::diverging(pct, PERP_CHANGE_CLAMP_PCT)
                 }),
                 change_label.clone(),
             ),
             PerpColorMetric::FundingApr => (
-                funding_apr_pct.map_or(TreemapColor::Neutral, |apr| {
-                    TreemapColor::funding_apr(apr, PERP_FUNDING_CLAMP_APR_PCT)
+                funding_apr_pct.map_or(TreemapColorValue::Neutral, |apr| {
+                    TreemapColorValue::diverging(apr, PERP_FUNDING_CLAMP_APR_PCT)
                 }),
                 funding_apr_label.clone(),
             ),
@@ -1628,9 +1662,9 @@ pub fn build_equity_scene(
 ) -> HeatmapSceneData {
     let color_scale = match options.color_metric {
         EquityColorMetric::Change1d | EquityColorMetric::ExtendedHours => {
-            TreemapColorScale::MarketDelta
+            HeatmapColorScale::MarketDelta
         }
-        EquityColorMetric::RelativeVolume => TreemapColorScale::RelativeVolume,
+        EquityColorMetric::RelativeVolume => HeatmapColorScale::RelativeVolume,
     };
     let tile_limit = options.tile_limit.max(1);
     if snapshots.is_empty() {
@@ -1755,20 +1789,21 @@ pub fn build_equity_scene(
 
         let (color, subtitle) = match options.color_metric {
             EquityColorMetric::Change1d => (
-                item.change_1d_pct.map_or(TreemapColor::Neutral, |pct| {
-                    TreemapColor::market_delta(pct, EQUITY_CHANGE_CLAMP_PCT)
-                }),
+                item.change_1d_pct
+                    .map_or(TreemapColorValue::Neutral, |pct| {
+                        TreemapColorValue::diverging(pct, EQUITY_CHANGE_CLAMP_PCT)
+                    }),
                 change_1d_label.clone(),
             ),
             EquityColorMetric::ExtendedHours => (
-                item.extended_pct.map_or(TreemapColor::Neutral, |pct| {
-                    TreemapColor::market_delta(pct, EQUITY_CHANGE_CLAMP_PCT)
+                item.extended_pct.map_or(TreemapColorValue::Neutral, |pct| {
+                    TreemapColorValue::diverging(pct, EQUITY_CHANGE_CLAMP_PCT)
                 }),
                 extended_label.clone(),
             ),
             EquityColorMetric::RelativeVolume => (
-                item.volume_ratio.map_or(TreemapColor::Neutral, |rv| {
-                    TreemapColor::relative_volume(rv, EQUITY_RVOL_CLAMP)
+                item.volume_ratio.map_or(TreemapColorValue::Neutral, |rv| {
+                    TreemapColorValue::sequential(rv, EQUITY_RVOL_CLAMP)
                 }),
                 rvol_label.clone(),
             ),
@@ -1881,14 +1916,14 @@ pub fn build_equity_scene(
             let end = flat_tiles.len();
             let (g_color, meta_label) = match options.color_metric {
                 EquityColorMetric::Change1d | EquityColorMetric::ExtendedHours => (
-                    avg_metric.map_or(TreemapColor::Neutral, |pct| {
-                        TreemapColor::market_delta(pct, EQUITY_CHANGE_CLAMP_PCT)
+                    avg_metric.map_or(TreemapColorValue::Neutral, |pct| {
+                        TreemapColorValue::diverging(pct, EQUITY_CHANGE_CLAMP_PCT)
                     }),
                     format_signed_pct(avg_metric),
                 ),
                 EquityColorMetric::RelativeVolume => (
-                    avg_metric.map_or(TreemapColor::Neutral, |rv| {
-                        TreemapColor::relative_volume(rv, EQUITY_RVOL_CLAMP)
+                    avg_metric.map_or(TreemapColorValue::Neutral, |rv| {
+                        TreemapColorValue::sequential(rv, EQUITY_RVOL_CLAMP)
                     }),
                     format_rvol(avg_metric),
                 ),

@@ -3,8 +3,8 @@ use market_model::{
     venue::{CapabilityId, VenueId, VenueRoute},
 };
 use ui::{
+    controls::icon::IconName,
     event::{InputKind, Modifiers, PointerButton},
-    kit::icon::IconName,
     math::{LogicalPoint, px},
 };
 

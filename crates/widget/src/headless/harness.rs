@@ -10,9 +10,10 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
     app::FrameOutcome,
+    canvas::CanvasCapability,
+    context::{UiContext, WindowBackdropRoot},
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::{DomDumpNode, HeadlessApp, HeadlessBackend, RgbaImage},
-    kit::{context::UiContext, surface::CanvasRoot},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     theme::{MarketColorScheme, ThemeConfig, ThemeSignal},
@@ -28,7 +29,7 @@ use crate::{
         PaneContentSpec, PaneId, PaneSpec, VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION,
         WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
     },
-    registry::WidgetRegistry,
+    registry::{WidgetRegistry, WidgetRegistryError},
     services::{PickerHandle, ServiceMap, WidgetHost},
 };
 
@@ -44,7 +45,7 @@ pub struct WidgetHarness {
 }
 
 impl WidgetHarness {
-    pub fn for_widget<W: Widget>(
+    pub fn for_widget<W: Widget<()>>(
         catalog: Arc<i18n::catalog::I18n>,
         config: W::Config,
         setup_services: impl FnOnce(&tokio::runtime::Handle, &ServiceMap, &mut WidgetHost),
@@ -84,9 +85,67 @@ impl WidgetHarness {
         )
     }
 
+    pub fn for_canvas_widget<W: Widget<CanvasCapability>>(
+        catalog: Arc<i18n::catalog::I18n>,
+        config: W::Config,
+        setup_services: impl FnOnce(&tokio::runtime::Handle, &ServiceMap, &mut WidgetHost),
+    ) -> Self {
+        let encoded = VersionedWidgetConfig::encode(&config).expect("encode widget config");
+        let pane_id = PaneId::generate();
+        let pane = PaneSpec {
+            id: pane_id,
+            content: PaneContentSpec::Widget {
+                widget_id: SmolStr::new(W::DESCRIPTOR.id.as_str()),
+                config: Some(encoded),
+            },
+            follow_group: None,
+        };
+        let ws_id = WorkspaceId::generate();
+        let doc = WorkspacesDocument {
+            schema_version: WORKSPACES_SCHEMA_VERSION,
+            active: Some(ws_id.clone()),
+            entries: vec![WorkspaceEntry {
+                id: ws_id,
+                name: SmolStr::new_static("Test"),
+                layout: WorkspaceLayout::Pane { pane },
+            }],
+            widget_defaults: Default::default(),
+        };
+        Self::for_workspace_with_registry(
+            catalog,
+            |cap| {
+                let mut registry = WidgetRegistry::new();
+                registry.register_canvas_widget::<W>(cap)?;
+                Ok(registry)
+            },
+            doc,
+            LogicalSize::new(px(1280.0), px(800.0)),
+            HeadlessBackend::Auto,
+            setup_services,
+        )
+    }
+
     pub fn for_workspace(
         catalog: Arc<i18n::catalog::I18n>,
         registry: WidgetRegistry,
+        document: WorkspacesDocument,
+        size: LogicalSize,
+        backend: HeadlessBackend,
+        setup_services: impl FnOnce(&tokio::runtime::Handle, &ServiceMap, &mut WidgetHost),
+    ) -> Self {
+        Self::for_workspace_with_registry(
+            catalog,
+            move |_| Ok(registry),
+            document,
+            size,
+            backend,
+            setup_services,
+        )
+    }
+
+    pub fn for_workspace_with_registry(
+        catalog: Arc<i18n::catalog::I18n>,
+        build_registry: impl FnOnce(CanvasCapability) -> Result<WidgetRegistry, WidgetRegistryError>,
         document: WorkspacesDocument,
         size: LogicalSize,
         backend: HeadlessBackend,
@@ -98,6 +157,7 @@ impl WidgetHarness {
             .build()
             .expect("tokio runtime");
         let mut headless = HeadlessApp::new(backend);
+        let registry = build_registry(headless.canvas_capability()).expect("build widget registry");
         let win = headless
             .create_window("widget-test", size, ScaleFactor::ONE)
             .expect("headless window");
@@ -140,7 +200,10 @@ impl WidgetHarness {
             let theme = host.current_theme(reactive);
             let canvas = {
                 let mut ui = UiContext::new(window, theme);
-                CanvasRoot::mount(&mut ui, ui::style::LayoutStyle::default().column().fill())
+                WindowBackdropRoot::mount(
+                    &mut ui,
+                    ui::style::LayoutStyle::default().column().fill(),
+                )
             };
             WorkspaceManager::mount(
                 window,
@@ -516,7 +579,7 @@ impl WidgetHarness {
         let dark_img = self.readback();
         assertions::assert_not_blank(&dark_img);
         assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
-        assertions::assert_no_zero_size_charts(self.window());
+        assertions::assert_no_zero_size_canvases(self.window());
         if let Some(container) = self.manager.stage().pane_container(&self.primary_pane) {
             assertions::assert_non_zero_area(self.window(), container);
         }
@@ -525,14 +588,14 @@ impl WidgetHarness {
         let asia_img = self.readback();
         assertions::assert_not_blank(&asia_img);
         assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
-        assertions::assert_no_zero_size_charts(self.window());
+        assertions::assert_no_zero_size_canvases(self.window());
         self.set_market_scheme(MarketColorScheme::International);
 
         self.set_language(Locale::ZhCn);
         let zh_img = self.readback();
         assertions::assert_not_blank(&zh_img);
         assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
-        assertions::assert_no_zero_size_charts(self.window());
+        assertions::assert_no_zero_size_canvases(self.window());
         self.set_language(Locale::En);
 
         self.resize(420.0, 340.0);
@@ -540,7 +603,7 @@ impl WidgetHarness {
         let narrow = self.readback();
         assertions::assert_not_blank(&narrow);
         assertions::assert_rendered_text_integrity(&mut self.headless, self.win);
-        assertions::assert_no_zero_size_charts(self.window());
+        assertions::assert_no_zero_size_canvases(self.window());
         self.resize(1280.0, 800.0);
         self.pump_frame(16.6);
     }

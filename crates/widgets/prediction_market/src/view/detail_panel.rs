@@ -5,21 +5,24 @@ use market_model::prediction::PredictionMarket;
 use smol_str::SmolStr;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonStyle, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
+        icon::IconName,
         overlay::{ModalHandle, ModalPreset, ModalShell},
         select::{Select, SelectHandle, SelectOption},
+        surface::Separator,
         tabs::{TabBar, TabBarHandle, TabItem},
+        text::{RetainedTextHandle, RetainedTextMode, RetainedTextUpdate},
     },
     interaction::{PopupAlign, PopupId, PopupSide},
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme},
     tree::{NodeId, ScrollAxes},
 };
@@ -33,7 +36,6 @@ use crate::{
         chart_surface::ChartSurface,
         depth::DepthView,
         subpanel::split_toggle_target,
-        text_sync::{FixedBoxText, TextSyncOutcome},
         trades::TradesView,
     },
     viewport::DetailHostMode,
@@ -54,7 +56,7 @@ enum DetailLegControl {
 
 struct DetailHeaderDom {
     root: NodeId,
-    title_text: FixedBoxText,
+    title_text: RetainedTextHandle,
     dock_toggle_slot: NodeId,
     dock_toggle_btn: ButtonHandle,
     dock_toggle_visible: bool,
@@ -173,7 +175,13 @@ impl DetailPanelDom {
             Separator::horizontal().mount(ui, hdr_root);
             DetailHeaderDom {
                 root: hdr_root,
-                title_text: FixedBoxText::new(title_node, SmolStr::new_static(""), &title_ts),
+                title_text: RetainedTextHandle::adopt(
+                    title_node,
+                    RetainedTextMode::FixedBox,
+                    TextRole::PanelTitle,
+                    SmolStr::new_static(""),
+                    title_ts,
+                ),
                 dock_toggle_slot,
                 dock_toggle_btn,
                 dock_toggle_visible: false,
@@ -474,12 +482,11 @@ impl DetailPanelDom {
                 (_, Some(m)) => m.label.clone(),
                 _ => SmolStr::new_static(""),
             };
-            let outcome = hdr.title_text.sync_styled(
+            let outcome = hdr.title_text.set_text_content(
                 ui.window,
-                title.clone(),
-                detail_header_title_ts(&theme),
+                TextContent::styled(title.clone(), detail_header_title_ts(&theme)),
             );
-            if outcome != TextSyncOutcome::Unchanged {
+            if outcome != RetainedTextUpdate::Unchanged {
                 ui.window.set_tooltip_when_truncated(
                     hdr.title_text.node(),
                     hdr.title_text.node(),

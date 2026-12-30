@@ -11,6 +11,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
@@ -18,18 +19,20 @@ use ui::{
         },
         feedback::{AlertBanner, AlertBannerHandle, AlertTone, Badge, BadgeHandle, BadgeTone},
         forms::SettingRow,
+        icon::IconName,
         input::{SearchInput, SearchInputHandle},
         overlay::{Popover, PopoverHandle},
         pane::PaneToolbar,
         select::{Select, SelectHandle, SelectOption},
+        surface::Separator,
+        text::{RetainedTextHandle, RetainedTextMode, RetainedTextUpdate},
         toggle::{Switch, SwitchHandle},
     },
     interaction::{PopupAlign, PopupId, PopupSide},
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme},
     tree::NodeId,
 };
@@ -45,10 +48,7 @@ use crate::{
         format_overround_pct,
     },
     quant::{HeadlinePrice, ImpliedApy, OverroundMetrics, format_apy},
-    view::{
-        actions::{ActionSink, ViewAction, push_action, record_toolbar_rebuild},
-        text_sync::{FixedBoxText, IntrinsicText, TextSyncOutcome},
-    },
+    view::actions::{ActionSink, ViewAction, push_action, record_toolbar_rebuild},
     viewport::{BreakpointTier, effective_subpanel_dock},
 };
 
@@ -109,8 +109,8 @@ struct OracleBannerSig {
 
 struct SummaryKpiSlot {
     slot: NodeId,
-    label: IntrinsicText,
-    value: IntrinsicText,
+    label: RetainedTextHandle,
+    value: RetainedTextHandle,
     shown: bool,
 }
 
@@ -177,7 +177,7 @@ struct MonitorChrome {
     summary_row: NodeId,
     summary_badge: BadgeHandle,
     last_badge_sig: Option<(SmolStr, BadgeTone)>,
-    summary_title: FixedBoxText,
+    summary_title: RetainedTextHandle,
     summary_kpis: [SummaryKpiSlot; SUMMARY_KPI_COUNT],
     summary_wide_slot: NodeId,
     summary_wide_badge: Option<BadgeHandle>,
@@ -846,10 +846,11 @@ impl ChromeView {
             m.last_badge_sig = Some(next_badge_sig);
         }
 
-        let title_outcome =
-            m.summary_title
-                .sync_styled(window, data.title.clone(), summary_title_ts(&theme));
-        if title_outcome != TextSyncOutcome::Unchanged {
+        let title_outcome = m.summary_title.set_text_content(
+            window,
+            TextContent::styled(data.title.clone(), summary_title_ts(&theme)),
+        );
+        if title_outcome != RetainedTextUpdate::Unchanged {
             window.set_tooltip_when_truncated(
                 m.summary_title.node(),
                 m.summary_title.node(),
@@ -986,12 +987,16 @@ impl ChromeView {
                     window.set_layout_style(slot.slot, summary_kpi_slot_layout(shown[i], sp.xxs));
             }
             if shown[i] {
-                slot.label
-                    .sync_styled(window, labels[i].clone(), lbl_ts.clone());
-                slot.value.sync_styled(
+                slot.label.set_text_content(
                     window,
-                    values[i].clone(),
-                    summary_kpi_val_ts(&theme, val_colors[i], i == 0),
+                    TextContent::styled(labels[i].clone(), lbl_ts.clone()),
+                );
+                slot.value.set_text_content(
+                    window,
+                    TextContent::styled(
+                        values[i].clone(),
+                        summary_kpi_val_ts(&theme, val_colors[i], i == 0),
+                    ),
                 );
             }
         }
@@ -1059,10 +1064,12 @@ impl ChromeView {
             && let Some(end_ms) = end_time_ms
         {
             let cd = format_countdown_localized(now_ms, end_ms, lang);
-            m.summary_kpis[4].value.sync_styled(
+            m.summary_kpis[4].value.set_text_content(
                 window,
-                cd,
-                summary_kpi_val_ts(theme, theme.palette.text_secondary, false),
+                TextContent::styled(
+                    cd,
+                    summary_kpi_val_ts(theme, theme.palette.text_secondary, false),
+                ),
             );
         }
     }
@@ -2273,7 +2280,13 @@ fn mount_monitor_chrome(
         summary_row,
         summary_badge,
         last_badge_sig: Some((init_badge_lbl, BadgeTone::Success)),
-        summary_title: FixedBoxText::new(sum_title_n, SmolStr::new_static(""), &title_ts),
+        summary_title: RetainedTextHandle::adopt(
+            sum_title_n,
+            RetainedTextMode::FixedBox,
+            TextRole::PanelTitle,
+            SmolStr::new_static(""),
+            title_ts,
+        ),
         summary_kpis,
         summary_wide_slot,
         summary_wide_badge: None,
@@ -2322,8 +2335,20 @@ fn mount_summary_kpi_slot(
     );
     SummaryKpiSlot {
         slot,
-        label: IntrinsicText::new(lbl_n, SmolStr::new_static(""), &lbl_ts),
-        value: IntrinsicText::new(val_n, SmolStr::new_static(""), &val_ts),
+        label: RetainedTextHandle::adopt(
+            lbl_n,
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::Meta,
+            SmolStr::new_static(""),
+            lbl_ts,
+        ),
+        value: RetainedTextHandle::adopt(
+            val_n,
+            RetainedTextMode::IntrinsicMono,
+            TextRole::NumericCompact,
+            SmolStr::new_static(""),
+            val_ts,
+        ),
         shown: false,
     }
 }

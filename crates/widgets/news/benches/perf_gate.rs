@@ -23,9 +23,9 @@ use time::UtcOffset;
 use ui::{
     app::Window,
     color::Color,
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, px},
     perf::PerfSuite,
     theme::Theme,
@@ -272,7 +272,6 @@ fn first_visible_slot_center(h: &WidgetHarness, pane_id: &PaneId) -> LogicalPoin
     let vp_rect = h.rect_of(view.rows_viewport());
     let vp_top = vp_rect.origin.y.value();
     let vp_bottom = vp_top + vp_rect.size.height.value();
-    let layer_ty = h.window().node_motion(view.rows_layer()).translate.y;
     for idx in 0..view.row_slot_count() {
         if view.row_slot_wire_id(idx).is_none() {
             continue;
@@ -280,11 +279,10 @@ fn first_visible_slot_center(h: &WidgetHarness, pane_id: &PaneId) -> LogicalPoin
         let Some(root) = view.row_slot_root(idx) else {
             continue;
         };
-        let slot_ty = h.window().node_motion(root).translate.y;
-        let r = h.rect_of(root);
-        let top = r.origin.y.value() + layer_ty + slot_ty;
+        let r = h.visual_rect_of(root);
+        let top = r.origin.y.value();
         let cy = top + r.size.height.value() * 0.5;
-        if top >= vp_top - 1.0 && cy > vp_top && cy < vp_bottom {
+        if top >= vp_top + 24.0 && cy > vp_top + 24.0 && cy < vp_bottom {
             return LogicalPoint::new(px(r.origin.x.value() + r.size.width.value() * 0.5), px(cy));
         }
     }
@@ -296,7 +294,6 @@ fn visible_slot_hover_targets(h: &WidgetHarness, pane_id: &PaneId) -> Vec<Logica
     let vp_rect = h.rect_of(view.rows_viewport());
     let vp_top = vp_rect.origin.y.value();
     let vp_bottom = vp_top + vp_rect.size.height.value();
-    let layer_ty = h.window().node_motion(view.rows_layer()).translate.y;
     let mut targets = Vec::new();
     for idx in 0..view.row_slot_count() {
         if view.row_slot_wire_id(idx).is_none() {
@@ -305,10 +302,8 @@ fn visible_slot_hover_targets(h: &WidgetHarness, pane_id: &PaneId) -> Vec<Logica
         let Some(root) = view.row_slot_root(idx) else {
             continue;
         };
-        let slot_ty = h.window().node_motion(root).translate.y;
-        let r = h.rect_of(root);
-        let top = r.origin.y.value() + layer_ty + slot_ty;
-        let cy = top + r.size.height.value() * 0.5;
+        let r = h.visual_rect_of(root);
+        let cy = r.origin.y.value() + r.size.height.value() * 0.5;
         if cy > vp_top + 32.0 && cy < vp_bottom - 4.0 {
             targets.push(LogicalPoint::new(
                 px(r.origin.x.value() + r.size.width.value() * 0.5),
@@ -545,11 +540,9 @@ fn main() {
 
     harness.resize(960.0, 720.0);
     harness.pump_until_idle(60);
-    let jump_btn = widget_ref(&harness, &pane_id)
-        .view()
-        .expect("view")
-        .jump_pill_node();
-    if harness.rect_of(jump_btn).size.width.value() > 0.0 {
+    let view = widget_ref(&harness, &pane_id).view().expect("view");
+    let jump_btn = view.jump_pill_node();
+    if view.is_jump_pill_visible() {
         harness.click_node(jump_btn);
         harness.pump_until_idle(60);
     }

@@ -1,18 +1,18 @@
-use std::sync::Arc;
-
-use ahash::AHashMap;
 use kytrix_model::domains::{MarketIndexAssetClass, MarketIndexIntradayPoint};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    chart::{
-        BarInstance, ChartContent, ChartLayer, ColoredMesh, ColoredVertex, DiscInstance,
-        PolylineLayer,
-    },
+    canvas::{CanvasContent, CanvasLayer, ColoredMesh, ColoredVertex, DiscInstance, PolylineLayer},
     color::Color,
-    finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale, push_vertical_crosshair},
-    math::{LogicalPoint, LogicalSize, clamp_f32, clamp_f64, px},
-    theme::{MarketColorScheme, TerminalPalette},
+    controls::{
+        plot::{
+            scale::{AxisScale, NiceScale, PlotRect, compute_nice_scale},
+            series::{LayerPool, push_horizontal_grid, push_vertical_crosshair},
+        },
+        sparkline::{SparklineData, SparklineStyle},
+    },
+    math::{LogicalPoint, clamp_f32, clamp_f64, px},
+    theme::TerminalPalette,
 };
 
 use crate::{
@@ -22,85 +22,101 @@ use crate::{
     model::{TopicIdx, TopicRecord},
 };
 
-const SPARKLINE_SAMPLES_COMPACT: usize = 24;
-const SPARKLINE_SAMPLES_WIDE: usize = 48;
 const INSPECTOR_MAX_SAMPLES: usize = 96;
 const INSPECTOR_X_LABEL_EST_W: f32 = 40.0;
 
-#[derive(Clone, Debug, Default)]
-struct LayerPool {
-    meshes: Vec<ColoredMesh>,
-    polylines: Vec<Vec<LogicalPoint>>,
-    discs: Vec<Vec<DiscInstance>>,
-    bars: Vec<Vec<BarInstance>>,
+#[derive(Clone, Copy, Debug)]
+pub struct TopicSparkline<'a> {
+    intraday: &'a [f64],
+    fallback: [f64; 2],
+    has_fallback: bool,
+    pub reference: Option<f64>,
+    pub style: SparklineStyle,
 }
 
-impl LayerPool {
-    fn drain_from(&mut self, layers: &mut Vec<ChartLayer>) {
-        for layer in layers.drain(..) {
-            match layer {
-                ChartLayer::Mesh(mut mesh) => {
-                    mesh.vertices.clear();
-                    mesh.indices.clear();
-                    self.meshes.push(mesh);
-                }
-                ChartLayer::Polyline(mut line) => {
-                    line.points.clear();
-                    self.polylines.push(line.points);
-                }
-                ChartLayer::Discs(mut discs) => {
-                    discs.clear();
-                    self.discs.push(discs);
-                }
-                ChartLayer::Bars(mut bars) => {
-                    bars.clear();
-                    self.bars.push(bars);
-                }
-                ChartLayer::Arc(_) | ChartLayer::ActiveGlow(_) => {}
-            }
+impl<'a> TopicSparkline<'a> {
+    pub const fn is_empty(&self) -> bool {
+        self.intraday.len() < 2 && !self.has_fallback
+    }
+
+    pub fn values(&self) -> &[f64] {
+        if self.intraday.len() >= 2 {
+            self.intraday
+        } else if self.has_fallback {
+            &self.fallback
+        } else {
+            &[]
         }
     }
 
-    fn take_mesh(&mut self) -> ColoredMesh {
-        self.meshes.pop().unwrap_or_default()
-    }
-
-    fn take_polyline_pts(&mut self) -> Vec<LogicalPoint> {
-        self.polylines.pop().unwrap_or_default()
-    }
-
-    fn take_discs(&mut self) -> Vec<DiscInstance> {
-        self.discs.pop().unwrap_or_default()
-    }
-
-    fn take_bars(&mut self) -> Vec<BarInstance> {
-        self.bars.pop().unwrap_or_default()
+    pub fn data(&self) -> SparklineData<'_> {
+        SparklineData::new(self.values()).reference(self.reference)
     }
 }
 
-fn append_area_strip(
-    top: &[LogicalPoint],
-    base_y: f32,
-    top_col: Color,
-    bot_col: Color,
-    mesh: &mut ColoredMesh,
-) {
-    if top.len() < 2 {
-        return;
+pub fn resolve_topic_sparkline<'a>(
+    rec: &'a TopicRecord,
+    palette: &TerminalPalette,
+) -> TopicSparkline<'a> {
+    let positive = rec.quote.is_none_or(|q| q.change_pct >= 0.0);
+    let is_prev_session = rec.intraday.is_previous_session;
+    let line_col = if is_prev_session {
+        palette.text_muted
+    } else if positive {
+        palette.market_up
+    } else {
+        palette.market_down
+    };
+    let mut style = SparklineStyle::line(line_col);
+    style.stroke_width = 1.4;
+    style.area_top_alpha = if is_prev_session { 0.08 } else { 0.16 };
+    style.baseline_color = Some(palette.divider);
+    style.show_end_dot = true;
+
+    let allow_non_pos = rec.asset_class == MarketIndexAssetClass::BondYield;
+    let valid_ref = |v: f64| v.is_finite() && (allow_non_pos || v > 0.0);
+
+    if rec.intraday.prices.len() >= 2 {
+        let prev_close = if valid_ref(rec.intraday.prev_close_price) {
+            Some(rec.intraday.prev_close_price)
+        } else {
+            rec.quote
+                .map(|q| q.prev_close_price)
+                .filter(|&v| valid_ref(v))
+        };
+        return TopicSparkline {
+            intraday: &rec.intraday.prices,
+            fallback: [0.0; 2],
+            has_fallback: false,
+            reference: prev_close,
+            style,
+        };
     }
-    let base_v = mesh.vertices.len() as u32;
-    mesh.vertices.reserve(top.len() * 2);
-    mesh.indices.reserve((top.len() - 1) * 6);
-    for p in top {
-        mesh.vertices
-            .push(ColoredVertex::new(p.x.0, p.y.0, top_col));
-        mesh.vertices
-            .push(ColoredVertex::new(p.x.0, base_y, bot_col));
+
+    if let Some(q) = rec.quote {
+        let p0 = if valid_ref(q.prev_close_price) {
+            q.prev_close_price
+        } else {
+            q.last_price
+        };
+        let p1 = q.last_price;
+        if p0.is_finite() && p1.is_finite() {
+            return TopicSparkline {
+                intraday: &[],
+                fallback: [p0, p1],
+                has_fallback: true,
+                reference: Some(p0),
+                style,
+            };
+        }
     }
-    for i in 0..top.len() - 1 {
-        let b = base_v + (i * 2) as u32;
-        mesh.indices
-            .extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
+
+    TopicSparkline {
+        intraday: &[],
+        fallback: [0.0; 2],
+        has_fallback: false,
+        reference: None,
+        style,
     }
 }
 
@@ -113,466 +129,22 @@ fn fill_area_strip(
 ) {
     mesh.vertices.clear();
     mesh.indices.clear();
-    append_area_strip(top, base_y, top_col, bot_col, mesh);
-}
-
-fn push_horizontal_grid_pooled(
-    out: &mut ChartContent,
-    pool: &mut LayerPool,
-    plot: PlotRect,
-    tick_ys: &[f32],
-    color: Color,
-) {
-    for &y in tick_ys {
-        let mut pts = pool.take_polyline_pts();
-        pts.push(LogicalPoint::new(px(plot.x), px(y)));
-        pts.push(LogicalPoint::new(px(plot.x + plot.width), px(y)));
-        out.layers.push(ChartLayer::Polyline(
-            PolylineLayer::new(pts, px(1.0), color).with_dash(2.0, 3.0),
-        ));
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct SparklineKey {
-    intraday_ver: u64,
-    quote_ver: u64,
-    sample_cap: u8,
-    scheme: u8,
-}
-
-#[derive(Clone, Debug)]
-struct CachedSparkline {
-    key: SparklineKey,
-    unit_pts: Arc<[[f32; 2]]>,
-    prev_close_unit_y: f32,
-    positive: bool,
-    is_prev_session: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct UnitSparkSnapshot {
-    pub intraday_ver: u64,
-    pub quote_ver: u64,
-    pub unit_pts: Arc<[[f32; 2]]>,
-    pub prev_close_unit_y: f32,
-    pub positive: bool,
-    pub is_prev_session: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct SparklineSlot {
-    pub topic: TopicIdx,
-    pub chart_origin: LogicalPoint,
-    pub chart_size: LogicalSize,
-}
-
-#[derive(Default)]
-pub struct SparklineCache {
-    entries: AHashMap<TopicIdx, CachedSparkline>,
-    pool: LayerPool,
-    pts_scratch: Vec<[f32; 2]>,
-    discs_scratch: Vec<DiscInstance>,
-    bars_scratch: Vec<BarInstance>,
-    resamples_total: u64,
-    cache_hits_total: u64,
-}
-
-impl SparklineCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub const fn resamples_total(&self) -> u64 {
-        self.resamples_total
-    }
-
-    pub const fn cache_hits_total(&self) -> u64 {
-        self.cache_hits_total
-    }
-
-    pub fn sync_unit_snapshots(
-        &self,
-        topics: &[TopicIdx],
-        out: &mut AHashMap<TopicIdx, UnitSparkSnapshot>,
-    ) {
-        for &topic in topics {
-            let Some(cached) = self.entries.get(&topic) else {
-                continue;
-            };
-            if out.get(&topic).is_some_and(|s| {
-                s.intraday_ver == cached.key.intraday_ver && s.quote_ver == cached.key.quote_ver
-            }) {
-                continue;
-            }
-            out.insert(
-                topic,
-                UnitSparkSnapshot {
-                    intraday_ver: cached.key.intraday_ver,
-                    quote_ver: cached.key.quote_ver,
-                    unit_pts: Arc::clone(&cached.unit_pts),
-                    prev_close_unit_y: cached.prev_close_unit_y,
-                    positive: cached.positive,
-                    is_prev_session: cached.is_prev_session,
-                },
-            );
-        }
-    }
-
-    pub fn build_viewport_batch_into(
-        &mut self,
-        topics: &[TopicRecord],
-        slots: &[SparklineSlot],
-        palette: &TerminalPalette,
-        scheme: MarketColorScheme,
-        out: &mut ChartContent,
-    ) {
-        self.pool.drain_from(&mut out.layers);
-        out.version = out.version.wrapping_add(1).max(1);
-        let scheme_u8 = match scheme {
-            MarketColorScheme::International => 0,
-            MarketColorScheme::Asia => 1,
-        };
-
-        self.discs_scratch.clear();
-        self.bars_scratch.clear();
-        let mut area_mesh = self.pool.take_mesh();
-
-        for slot in slots {
-            let Some(rec) = topics.get(slot.topic.0 as usize) else {
-                continue;
-            };
-            let w = slot.chart_size.width.0;
-            let h = slot.chart_size.height.0;
-            if !(w.is_finite() && h.is_finite() && w > 2.0 && h > 2.0) {
-                continue;
-            }
-            let sample_cap = if w < 100.0 {
-                SPARKLINE_SAMPLES_COMPACT as u8
-            } else {
-                SPARKLINE_SAMPLES_WIDE as u8
-            };
-            let key = SparklineKey {
-                intraday_ver: rec.intraday.version,
-                quote_ver: rec.quote.map_or(0, |q| q.version),
-                sample_cap,
-                scheme: scheme_u8,
-            };
-
-            let cached = match self.entries.get_mut(&slot.topic) {
-                Some(existing) if existing.key == key => {
-                    self.cache_hits_total += 1;
-                    existing
-                }
-                Some(existing) => {
-                    update_cached_sparkline(rec, key, &mut self.pts_scratch, existing);
-                    self.resamples_total += 1;
-                    existing
-                }
-                None => {
-                    let mut created = CachedSparkline {
-                        key,
-                        unit_pts: Arc::from([]),
-                        prev_close_unit_y: 0.5,
-                        positive: true,
-                        is_prev_session: false,
-                    };
-                    update_cached_sparkline(rec, key, &mut self.pts_scratch, &mut created);
-                    self.resamples_total += 1;
-                    self.entries.entry(slot.topic).or_insert(created)
-                }
-            };
-
-            let ox = slot.chart_origin.x.0;
-            let oy = slot.chart_origin.y.0;
-            if !(ox.is_finite() && oy.is_finite()) {
-                continue;
-            }
-
-            project_unit_sparkline(
-                SparkProjTarget {
-                    ox,
-                    oy,
-                    w,
-                    h,
-                    unit_pts: &cached.unit_pts,
-                    prev_close_unit_y: cached.prev_close_unit_y,
-                    positive: cached.positive,
-                    is_prev_session: cached.is_prev_session,
-                },
-                palette,
-                &mut self.pool,
-                &mut area_mesh,
-                &mut self.bars_scratch,
-                &mut self.discs_scratch,
-                out,
-            );
-        }
-
-        if !area_mesh.vertices.is_empty() {
-            out.layers.insert(0, ChartLayer::Mesh(area_mesh));
-        } else {
-            self.pool.meshes.push(area_mesh);
-        }
-        if !self.bars_scratch.is_empty() {
-            let mut bars = self.pool.take_bars();
-            bars.extend_from_slice(&self.bars_scratch);
-            out.layers.push(ChartLayer::Bars(bars));
-        }
-        if !self.discs_scratch.is_empty() {
-            let mut discs = self.pool.take_discs();
-            discs.extend_from_slice(&self.discs_scratch);
-            out.layers.push(ChartLayer::Discs(discs));
-        }
-    }
-}
-
-struct SparkProjTarget<'a> {
-    ox: f32,
-    oy: f32,
-    w: f32,
-    h: f32,
-    unit_pts: &'a [[f32; 2]],
-    prev_close_unit_y: f32,
-    positive: bool,
-    is_prev_session: bool,
-}
-
-fn project_unit_sparkline(
-    target: SparkProjTarget<'_>,
-    palette: &TerminalPalette,
-    pool: &mut LayerPool,
-    area_mesh: &mut ColoredMesh,
-    bars_scratch: &mut Vec<BarInstance>,
-    discs_scratch: &mut Vec<DiscInstance>,
-    out: &mut ChartContent,
-) {
-    let SparkProjTarget {
-        ox,
-        oy,
-        w,
-        h,
-        unit_pts,
-        prev_close_unit_y,
-        positive,
-        is_prev_session,
-    } = target;
-    if unit_pts.len() < 2
-        || !(ox.is_finite()
-            && oy.is_finite()
-            && w.is_finite()
-            && h.is_finite()
-            && w > 2.0
-            && h > 2.0)
-    {
+    if top.len() < 2 {
         return;
     }
-
-    let pad_y = 2.0_f32.min(h * 0.25);
-    let usable_h = (h - pad_y * 2.0).max(1.0);
-
-    let mut pts = pool.take_polyline_pts();
-    pts.reserve(unit_pts.len());
-    for &[u, v] in unit_pts {
-        let cu = clamp_f32(u, 0.0, 1.0);
-        let cv = clamp_f32(v, 0.0, 1.0);
-        pts.push(LogicalPoint::new(
-            px(ox + cu * w),
-            px(oy + pad_y + cv * usable_h),
-        ));
+    mesh.vertices.reserve(top.len() * 2);
+    mesh.indices.reserve((top.len() - 1) * 6);
+    for p in top {
+        mesh.vertices
+            .push(ColoredVertex::new(p.x.0, p.y.0, top_col));
+        mesh.vertices
+            .push(ColoredVertex::new(p.x.0, base_y, bot_col));
     }
-
-    let line_col = if is_prev_session {
-        palette.text_muted
-    } else if positive {
-        palette.market_up
-    } else {
-        palette.market_down
-    };
-
-    let base_y = oy + h;
-    let top_alpha = if is_prev_session { 0.08 } else { 0.16 };
-    append_area_strip(
-        &pts,
-        base_y,
-        line_col.with_opacity(top_alpha),
-        line_col.with_opacity(0.0),
-        area_mesh,
-    );
-
-    let prev_v = clamp_f32(prev_close_unit_y, 0.0, 1.0);
-    let prev_y = oy + pad_y + prev_v * usable_h;
-    let dash_count = if w < 90.0 { 4usize } else { 6usize };
-    let pitch = w / dash_count as f32;
-    let dash_w = (pitch * 0.5).max(1.5);
-    let top_y = prev_y - 0.5;
-    let bot_y = prev_y + 0.5;
-    for d in 0..dash_count {
-        let cx = ox + (d as f32 + 0.5) * pitch;
-        bars_scratch.push(BarInstance::volume_bar(
-            cx,
-            dash_w,
-            top_y,
-            bot_y,
-            palette.divider,
-        ));
+    for i in 0..top.len() - 1 {
+        let b = (i * 2) as u32;
+        mesh.indices
+            .extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
     }
-
-    if let Some(&end_pt) = pts.last() {
-        discs_scratch.push(DiscInstance::new(end_pt, 2.0, line_col));
-    }
-    out.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        pts,
-        px(1.4),
-        line_col,
-    )));
-}
-
-pub fn batch_from_unit_snapshots(
-    slots: &[(LogicalPoint, LogicalSize, &UnitSparkSnapshot)],
-    palette: &TerminalPalette,
-    out: &mut ChartContent,
-) {
-    let mut pool = LayerPool::default();
-    pool.drain_from(&mut out.layers);
-    out.version = out.version.wrapping_add(1).max(1);
-
-    let mut area_mesh = pool.take_mesh();
-    let mut bars_scratch = pool.take_bars();
-    let mut discs_scratch = pool.take_discs();
-
-    for &(origin, size, snap) in slots {
-        project_unit_sparkline(
-            SparkProjTarget {
-                ox: origin.x.0,
-                oy: origin.y.0,
-                w: size.width.0,
-                h: size.height.0,
-                unit_pts: &snap.unit_pts,
-                prev_close_unit_y: snap.prev_close_unit_y,
-                positive: snap.positive,
-                is_prev_session: snap.is_prev_session,
-            },
-            palette,
-            &mut pool,
-            &mut area_mesh,
-            &mut bars_scratch,
-            &mut discs_scratch,
-            out,
-        );
-    }
-
-    if !area_mesh.vertices.is_empty() {
-        out.layers.insert(0, ChartLayer::Mesh(area_mesh));
-    }
-    if !bars_scratch.is_empty() {
-        out.layers.push(ChartLayer::Bars(bars_scratch));
-    }
-    if !discs_scratch.is_empty() {
-        out.layers.push(ChartLayer::Discs(discs_scratch));
-    }
-}
-
-fn update_cached_sparkline(
-    rec: &TopicRecord,
-    key: SparklineKey,
-    pts_scratch: &mut Vec<[f32; 2]>,
-    out: &mut CachedSparkline,
-) {
-    out.key = key;
-    pts_scratch.clear();
-    out.positive = rec.quote.is_none_or(|q| q.change_pct >= 0.0);
-    out.is_prev_session = rec.intraday.is_previous_session;
-
-    let allow_non_pos = rec.asset_class == MarketIndexAssetClass::BondYield;
-    let pts = &rec.intraday.points;
-    let prev_close = if rec.intraday.prev_close_price.is_finite()
-        && (allow_non_pos || rec.intraday.prev_close_price > 0.0)
-    {
-        rec.intraday.prev_close_price
-    } else if let Some(q) = rec.quote {
-        q.prev_close_price
-    } else {
-        0.0
-    };
-
-    if pts.len() < 2 {
-        out.prev_close_unit_y = 0.5;
-        if let Some(q) = rec.quote {
-            let p0 =
-                if q.prev_close_price.is_finite() && (allow_non_pos || q.prev_close_price > 0.0) {
-                    q.prev_close_price
-                } else {
-                    q.last_price
-                };
-            let p1 = q.last_price;
-            let lo = p0.min(p1);
-            let hi = p0.max(p1);
-            let pad = (hi - lo).abs().max(p1.abs() * 0.002).max(1e-6);
-            let min_v = lo - pad * 0.2;
-            let max_v = hi + pad * 0.2;
-            let span = (max_v - min_v).max(1e-9);
-            let v0 = (1.0 - clamp_f64((p0 - min_v) / span, 0.0, 1.0)) as f32;
-            let v1 = (1.0 - clamp_f64((p1 - min_v) / span, 0.0, 1.0)) as f32;
-            pts_scratch.push([0.0, v0]);
-            pts_scratch.push([1.0, v1]);
-            out.prev_close_unit_y = v0;
-        }
-        out.unit_pts = Arc::from(pts_scratch.as_slice());
-        return;
-    }
-
-    let mut min_v = rec.intraday.min_price;
-    let mut max_v = rec.intraday.max_price;
-    let has_prev = prev_close.is_finite() && (allow_non_pos || prev_close > 0.0);
-    if has_prev {
-        min_v = min_v.min(prev_close);
-        max_v = max_v.max(prev_close);
-    }
-    if !min_v.is_finite() || !max_v.is_finite() {
-        min_v = 0.0;
-        max_v = 1.0;
-    }
-    let raw_span = (max_v - min_v).abs();
-    let pad = if raw_span <= 1e-9 {
-        max_v.abs().max(1.0) * 0.005
-    } else {
-        raw_span * 0.08
-    };
-    let lo = min_v - pad;
-    let hi = max_v + pad;
-    let span = (hi - lo).max(1e-9);
-
-    let max_samples = (key.sample_cap as usize).max(2);
-    let sample_count = pts.len().min(max_samples);
-    pts_scratch.reserve(sample_count);
-
-    for i in 0..sample_count {
-        let src_idx = if sample_count == pts.len() {
-            i
-        } else {
-            ((i as f64 * (pts.len() - 1) as f64) / (sample_count - 1) as f64).round() as usize
-        };
-        let price = pts[src_idx.min(pts.len() - 1)].price.get();
-        let u = if sample_count <= 1 {
-            0.5
-        } else {
-            i as f32 / (sample_count - 1) as f32
-        };
-        let v = 1.0 - clamp_f64((price - lo) / span, 0.0, 1.0) as f32;
-        pts_scratch.push([u, v]);
-    }
-    out.unit_pts = Arc::from(pts_scratch.as_slice());
-
-    out.prev_close_unit_y = if has_prev {
-        1.0 - clamp_f64((prev_close - lo) / span, 0.0, 1.0) as f32
-    } else {
-        0.5
-    };
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -597,6 +169,7 @@ impl Default for CompareYAxisMode {
                 min: -1.0,
                 max: 1.0,
                 step: 1.0,
+                scale: AxisScale::Linear,
                 ticks: Vec::new(),
             },
         }
@@ -709,7 +282,7 @@ fn normalized_compare_val(
 fn build_zero_aligned_scale(neg_span: f64, pos_span: f64) -> NiceScale {
     let min = -neg_span;
     let max = pos_span;
-    let raw_scale = compute_nice_scale(min, max, 5);
+    let raw_scale = compute_nice_scale(min, max, 5, AxisScale::Linear);
     let step = raw_scale.step.max(1e-6);
     let mut ticks = Vec::with_capacity(9);
     let max_k = (pos_span / step).floor() as i64;
@@ -728,6 +301,7 @@ fn build_zero_aligned_scale(neg_span: f64, pos_span: f64) -> NiceScale {
         min,
         max,
         step,
+        scale: AxisScale::Linear,
         ticks,
     }
 }
@@ -768,13 +342,13 @@ pub fn solve_compare_y_axes(series: &[CompareSeriesInput<'_>]) -> CompareYAxisMo
                 (-1.0, 1.0)
             };
             CompareYAxisMode::PercentOnly {
-                scale: compute_nice_scale(lo, hi, 5),
+                scale: compute_nice_scale(lo, hi, 5, AxisScale::Linear),
             }
         }
         (false, true) => {
             let (lo, hi) = (bps_min.min(0.0), bps_max.max(0.0));
             CompareYAxisMode::BpsOnly {
-                scale: compute_nice_scale(lo, hi, 5),
+                scale: compute_nice_scale(lo, hi, 5, AxisScale::Linear),
             }
         }
         (true, true) => {
@@ -819,7 +393,7 @@ pub fn build_compare_base(
     offset: UtcOffset,
     plot: PlotRect,
     palette: &TerminalPalette,
-    out: &mut ChartContent,
+    out: &mut CanvasContent,
 ) -> ComparePlotData {
     let mut data = ComparePlotData::default();
     build_compare_base_into(series, axis, offset, plot, palette, &mut data, out);
@@ -833,10 +407,12 @@ pub fn build_compare_base_into(
     plot: PlotRect,
     palette: &TerminalPalette,
     out_data: &mut ComparePlotData,
-    out: &mut ChartContent,
+    out: &mut CanvasContent,
 ) {
-    out_data.pool.drain_from(&mut out.layers);
-    out.version = out.version.wrapping_add(1).max(1);
+    let prev_ver = out.version;
+    out_data.pool.recycle(std::mem::take(out));
+    out.layers = out_data.pool.take_layers(series.len() + 8);
+    out.version = prev_ver.wrapping_add(1).max(1);
 
     out_data.plot = plot;
     out_data.axis = axis;
@@ -884,22 +460,23 @@ pub fn build_compare_base_into(
         grid_scale
             .ticks
             .iter()
-            .map(|&v| plot.value_to_y(v, grid_scale.min, grid_scale.max)),
+            .map(|&v| plot.value_to_y_linear(v, grid_scale.min, grid_scale.max)),
     );
-    push_horizontal_grid_pooled(
+    push_horizontal_grid(
         out,
         &mut out_data.pool,
         plot,
         &out_data.tick_ys_scratch,
         palette.grid_line,
+        true,
     );
 
     if grid_scale.min <= 0.0 && grid_scale.max >= 0.0 {
-        let zy = plot.value_to_y(0.0, grid_scale.min, grid_scale.max);
-        let mut pts = out_data.pool.take_polyline_pts();
+        let zy = plot.value_to_y_linear(0.0, grid_scale.min, grid_scale.max);
+        let mut pts = out_data.pool.take_points(2);
         pts.push(LogicalPoint::new(px(plot.x), px(zy)));
         pts.push(LogicalPoint::new(px(plot.x + plot.width), px(zy)));
-        out.layers.push(ChartLayer::Polyline(
+        out.layers.push(CanvasLayer::Polyline(
             PolylineLayer::new(pts, px(1.0), palette.divider).with_dash(4.0, 3.0),
         ));
     }
@@ -963,16 +540,16 @@ pub fn build_compare_base_into(
                 }
             };
             let sx = plot.x + (norm_x as f32) * plot.width;
-            let sy = plot.value_to_y(val, y_scale.min, y_scale.max);
+            let sy = plot.value_to_y_linear(val, y_scale.min, y_scale.max);
             slot.screen_pts.push(LogicalPoint::new(px(sx), px(sy)));
             slot.timestamps_ms.push(ms);
             slot.values.push(val);
         }
 
         if slot.screen_pts.len() >= 2 {
-            let mut pts = out_data.pool.take_polyline_pts();
+            let mut pts = out_data.pool.take_points(slot.screen_pts.len());
             pts.extend_from_slice(&slot.screen_pts);
-            out.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+            out.layers.push(CanvasLayer::Polyline(PolylineLayer::new(
                 pts,
                 px(1.6),
                 s.color,
@@ -986,16 +563,16 @@ pub fn build_compare_base_into(
     }
 
     if !out_data.end_discs_scratch.is_empty() {
-        let mut discs = out_data.pool.take_discs();
+        let mut discs = out_data.pool.take_discs(out_data.end_discs_scratch.len());
         discs.extend_from_slice(&out_data.end_discs_scratch);
-        out.layers.push(ChartLayer::Discs(discs));
+        out.layers.push(CanvasLayer::Discs(discs));
     }
 
     match &out_data.axis_mode {
         CompareYAxisMode::PercentOnly { scale } => {
             for &v in &scale.ticks {
                 out_data.left_y_labels.push((
-                    plot.value_to_y(v, scale.min, scale.max),
+                    plot.value_to_y_linear(v, scale.min, scale.max),
                     format_compare_value(v, MarketIndexAssetClass::EquityIndex),
                 ));
             }
@@ -1007,13 +584,13 @@ pub fn build_compare_base_into(
         } => {
             for &v in &left_pct.ticks {
                 out_data.left_y_labels.push((
-                    plot.value_to_y(v, left_pct.min, left_pct.max),
+                    plot.value_to_y_linear(v, left_pct.min, left_pct.max),
                     format_compare_value(v, MarketIndexAssetClass::EquityIndex),
                 ));
             }
             for &v in &right_bps.ticks {
                 out_data.right_y_labels.push((
-                    plot.value_to_y(v, right_bps.min, right_bps.max),
+                    plot.value_to_y_linear(v, right_bps.min, right_bps.max),
                     format_compare_value(v, MarketIndexAssetClass::BondYield),
                 ));
             }
@@ -1021,7 +598,7 @@ pub fn build_compare_base_into(
         CompareYAxisMode::BpsOnly { scale } => {
             for &v in &scale.ticks {
                 out_data.right_y_labels.push((
-                    plot.value_to_y(v, scale.min, scale.max),
+                    plot.value_to_y_linear(v, scale.min, scale.max),
                     format_compare_value(v, MarketIndexAssetClass::BondYield),
                 ));
             }
@@ -1032,26 +609,14 @@ pub fn build_compare_base_into(
         CompareAxis::Clock => {
             for frac in [0.0f32, 0.5, 1.0] {
                 let ts = t_min + ((clock_span * f64::from(frac)).round() as i64);
-                let raw_x = plot.x + frac * plot.width;
-                let clamped_x = clamp_f32(
-                    raw_x - INSPECTOR_X_LABEL_EST_W * frac,
-                    plot.x,
-                    plot.x + (plot.width - INSPECTOR_X_LABEL_EST_W).max(0.0),
-                );
-                out_data.x_labels.push((clamped_x, format_hhmm(ts, offset)));
+                let pos_x = plot.x + frac * plot.width;
+                out_data.x_labels.push((pos_x, format_hhmm(ts, offset)));
             }
         }
         CompareAxis::SessionProgress => {
             for (frac, label) in [(0.0f32, "0%"), (0.5, "50%"), (1.0, "100%")] {
-                let raw_x = plot.x + frac * plot.width;
-                let clamped_x = clamp_f32(
-                    raw_x - INSPECTOR_X_LABEL_EST_W * frac,
-                    plot.x,
-                    plot.x + (plot.width - INSPECTOR_X_LABEL_EST_W).max(0.0),
-                );
-                out_data
-                    .x_labels
-                    .push((clamped_x, SmolStr::new_static(label)));
+                let pos_x = plot.x + frac * plot.width;
+                out_data.x_labels.push((pos_x, SmolStr::new_static(label)));
             }
         }
     }
@@ -1062,7 +627,7 @@ pub fn build_compare_hover(
     hover_x: f32,
     offset: UtcOffset,
     palette: &TerminalPalette,
-    out: &mut ChartContent,
+    out: &mut CanvasContent,
 ) -> Option<CompareHoverSnapshot> {
     out.version = out.version.wrapping_add(1).max(1);
 
@@ -1082,10 +647,10 @@ pub fn build_compare_hover(
     let mut ref_ts = None;
 
     let mut reusable_discs = if out.layers.len() == 2
-        && matches!(out.layers[0], ChartLayer::Polyline(_))
-        && matches!(out.layers[1], ChartLayer::Discs(_))
+        && matches!(out.layers[0], CanvasLayer::Polyline(_))
+        && matches!(out.layers[1], CanvasLayer::Discs(_))
     {
-        if let Some(ChartLayer::Discs(mut d)) = out.layers.pop() {
+        if let Some(CanvasLayer::Discs(mut d)) = out.layers.pop() {
             d.clear();
             Some(d)
         } else {
@@ -1138,7 +703,7 @@ pub fn build_compare_hover(
     }
 
     let clamped_x = clamp_f32(best_x, data.plot.x, data.plot.x + data.plot.width);
-    if let Some(ChartLayer::Polyline(line)) = out.layers.first_mut() {
+    if let Some(CanvasLayer::Polyline(line)) = out.layers.first_mut() {
         line.points.clear();
         line.points
             .push(LogicalPoint::new(px(clamped_x), px(data.plot.y)));
@@ -1148,9 +713,10 @@ pub fn build_compare_hover(
         ));
         line.color = palette.text_muted;
     } else {
-        push_vertical_crosshair(out, data.plot, clamped_x, palette.text_muted);
+        let mut pool = LayerPool::default();
+        push_vertical_crosshair(out, &mut pool, data.plot, clamped_x, palette.text_muted);
     }
-    out.layers.push(ChartLayer::Discs(discs));
+    out.layers.push(CanvasLayer::Discs(discs));
 
     let x_label = match data.axis {
         CompareAxis::Clock => ref_ts
@@ -1211,6 +777,7 @@ impl Default for InspectorPlotData {
                 min: 0.0,
                 max: 1.0,
                 step: 1.0,
+                scale: AxisScale::Linear,
                 ticks: Vec::new(),
             },
             y_labels: Vec::new(),
@@ -1242,7 +809,7 @@ pub fn build_inspector_base(
     offset: UtcOffset,
     plot: PlotRect,
     palette: &TerminalPalette,
-    out: &mut ChartContent,
+    out: &mut CanvasContent,
 ) -> InspectorPlotData {
     let mut data = InspectorPlotData::default();
     build_inspector_base_into(
@@ -1272,10 +839,12 @@ pub fn build_inspector_base_into(
     plot: PlotRect,
     palette: &TerminalPalette,
     out_data: &mut InspectorPlotData,
-    out: &mut ChartContent,
+    out: &mut CanvasContent,
 ) {
-    out_data.pool.drain_from(&mut out.layers);
-    out.version = out.version.wrapping_add(1).max(1);
+    let prev_ver = out.version;
+    out_data.pool.recycle(std::mem::take(out));
+    out.layers = out_data.pool.take_layers(10);
+    out.version = prev_ver.wrapping_add(1).max(1);
 
     out_data.plot = plot;
     out_data.screen_pts.clear();
@@ -1291,7 +860,7 @@ pub fn build_inspector_base_into(
         out_data.y_labels.clear();
         out_data.x_labels.clear();
         out_data.label_key = None;
-        out_data.y_scale = compute_nice_scale(0.0, 1.0, 4);
+        out_data.y_scale = compute_nice_scale(0.0, 1.0, 4, AxisScale::Linear);
         return;
     }
 
@@ -1314,26 +883,27 @@ pub fn build_inspector_base_into(
         max_p = 1.0;
     }
 
-    let y_scale = compute_nice_scale(min_p, max_p, 4);
+    let y_scale = compute_nice_scale(min_p, max_p, 4, AxisScale::Linear);
     let mut tick_ys = [0.0f32; 24];
     let tick_len = y_scale.ticks.len().min(tick_ys.len());
     for (dst, &v) in tick_ys[..tick_len].iter_mut().zip(y_scale.ticks.iter()) {
-        *dst = plot.value_to_y(v, y_scale.min, y_scale.max);
+        *dst = plot.value_to_y_linear(v, y_scale.min, y_scale.max);
     }
-    push_horizontal_grid_pooled(
+    push_horizontal_grid(
         out,
         &mut out_data.pool,
         plot,
         &tick_ys[..tick_len],
         palette.grid_line,
+        true,
     );
 
     if has_prev && prev_close >= y_scale.min && prev_close <= y_scale.max {
-        let prev_y = plot.value_to_y(prev_close, y_scale.min, y_scale.max);
-        let mut pts = out_data.pool.take_polyline_pts();
+        let prev_y = plot.value_to_y_linear(prev_close, y_scale.min, y_scale.max);
+        let mut pts = out_data.pool.take_points(2);
         pts.push(LogicalPoint::new(px(plot.x), px(prev_y)));
         pts.push(LogicalPoint::new(px(plot.x + plot.width), px(prev_y)));
-        out.layers.push(ChartLayer::Polyline(
+        out.layers.push(CanvasLayer::Polyline(
             PolylineLayer::new(pts, px(1.0), palette.divider).with_dash(3.0, 3.0),
         ));
     }
@@ -1363,7 +933,7 @@ pub fn build_inspector_base_into(
         } else {
             plot.index_to_x(i, sample_count)
         };
-        let sy = plot.value_to_y(price, y_scale.min, y_scale.max);
+        let sy = plot.value_to_y_linear(price, y_scale.min, y_scale.max);
         out_data.screen_pts.push(LogicalPoint::new(px(sx), px(sy)));
         out_data.timestamps_ms.push(ms);
         out_data.prices.push(price);
@@ -1378,7 +948,10 @@ pub fn build_inspector_base_into(
     };
 
     if out_data.screen_pts.len() >= 2 {
-        let mut mesh = out_data.pool.take_mesh();
+        let mut mesh = out_data.pool.take_mesh(
+            out_data.screen_pts.len() * 2,
+            (out_data.screen_pts.len() - 1) * 6,
+        );
         fill_area_strip(
             &out_data.screen_pts,
             plot.y + plot.height,
@@ -1386,20 +959,20 @@ pub fn build_inspector_base_into(
             line_col.with_opacity(0.0),
             &mut mesh,
         );
-        out.layers.push(ChartLayer::Mesh(mesh));
+        out.layers.push(CanvasLayer::Mesh(mesh));
 
-        let mut pts = out_data.pool.take_polyline_pts();
+        let mut pts = out_data.pool.take_points(out_data.screen_pts.len());
         pts.extend_from_slice(&out_data.screen_pts);
-        out.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+        out.layers.push(CanvasLayer::Polyline(PolylineLayer::new(
             pts,
             px(1.6),
             line_col,
         )));
     }
     if let Some(&last_pt) = out_data.screen_pts.last() {
-        let mut discs = out_data.pool.take_discs();
+        let mut discs = out_data.pool.take_discs(1);
         discs.push(DiscInstance::new(last_pt, 2.5, line_col));
-        out.layers.push(ChartLayer::Discs(discs));
+        out.layers.push(CanvasLayer::Discs(discs));
     }
 
     let next_label_key = InspectorLabelKey {
@@ -1423,7 +996,7 @@ pub fn build_inspector_base_into(
             let y = if idx < tick_len {
                 tick_ys[idx]
             } else {
-                plot.value_to_y(v, y_scale.min, y_scale.max)
+                plot.value_to_y_linear(v, y_scale.min, y_scale.max)
             };
             out_data
                 .y_labels
@@ -1456,7 +1029,7 @@ pub fn build_inspector_hover(
     hover_x: f32,
     positive: bool,
     palette: &TerminalPalette,
-    out: &mut ChartContent,
+    out: &mut CanvasContent,
 ) -> Option<InspectorHoverPoint> {
     out.version = out.version.wrapping_add(1).max(1);
 
@@ -1490,10 +1063,10 @@ pub fn build_inspector_hover(
     };
 
     if out.layers.len() == 2
-        && matches!(out.layers[0], ChartLayer::Polyline(_))
-        && matches!(out.layers[1], ChartLayer::Discs(_))
+        && matches!(out.layers[0], CanvasLayer::Polyline(_))
+        && matches!(out.layers[1], CanvasLayer::Discs(_))
     {
-        if let ChartLayer::Polyline(line) = &mut out.layers[0] {
+        if let CanvasLayer::Polyline(line) = &mut out.layers[0] {
             line.points.clear();
             line.points
                 .push(LogicalPoint::new(px(pt.x.0), px(data.plot.y)));
@@ -1503,15 +1076,16 @@ pub fn build_inspector_hover(
             ));
             line.color = palette.text_muted;
         }
-        if let ChartLayer::Discs(discs) = &mut out.layers[1] {
+        if let CanvasLayer::Discs(discs) = &mut out.layers[1] {
             discs.clear();
             discs.push(DiscInstance::new(pt, 3.5, color));
         }
     } else {
         out.layers.clear();
-        push_vertical_crosshair(out, data.plot, pt.x.0, palette.text_muted);
+        let mut pool = LayerPool::default();
+        push_vertical_crosshair(out, &mut pool, data.plot, pt.x.0, palette.text_muted);
         out.layers
-            .push(ChartLayer::Discs(vec![DiscInstance::new(pt, 3.5, color)]));
+            .push(CanvasLayer::Discs(vec![DiscInstance::new(pt, 3.5, color)]));
     }
 
     Some(InspectorHoverPoint {

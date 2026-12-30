@@ -4,11 +4,13 @@ use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
     app::Window,
+    context::UiContext,
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::{UiContext, bg_vis, ls, row_c},
+    internal::{
         interactive::st_bg,
+        layout_helpers::{bg_vis, ls, row_c},
+        motion_rect_sync::bind_motion_rect_sync,
     },
     math::{LogicalPx, clamp_f32, px},
     style::{Cursor, InheritValue, InheritedPatch, NodeStateStyle, VisualStyle},
@@ -566,24 +568,10 @@ impl Slider {
             on_commit,
         }));
 
-        let rt_lay = Rc::clone(&rt);
-        ctx.window.on_layout_change(track_node, move |_, win| {
-            rt_lay.borrow().sync_motion_rects(win);
+        let rt_sync = Rc::clone(&rt);
+        bind_motion_rect_sync(ctx.window, root, track_node, move |win| {
+            rt_sync.borrow().sync_motion_rects(win);
         });
-
-        let scroll_ancs: Vec<NodeId> =
-            std::iter::successors(ctx.window.parent(track_node), |&n| ctx.window.parent(n))
-                .filter(|&n| ctx.window.scroll().get(n).is_some())
-                .collect();
-        for anc in scroll_ancs {
-            let rt_sc = Rc::clone(&rt);
-            ctx.window.on_scroll_change_owned(anc, root, move |_, win| {
-                if !win.is_alive(root) || !win.is_alive(track_node) {
-                    return;
-                }
-                rt_sc.borrow().sync_motion_rects(win);
-            });
-        }
 
         let rt_ev = Rc::clone(&rt);
         ctx.window

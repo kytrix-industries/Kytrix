@@ -10,13 +10,12 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
-    finance::metric::FeedStatus,
-    kit::{
-        context::UiContext,
-        format::{format_compact_volume, format_percent, format_price, format_signed_delta},
+    context::UiContext,
+    controls::{
         icon::{Icon, IconName},
         surface::StatusBeacon,
     },
+    format::{format_compact_volume, format_percent, format_price, format_signed_delta},
     math::px,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextSpan, TextStyle, TextWrap},
@@ -25,6 +24,8 @@ use ui::{
     tree::NodeId,
 };
 use widget::services::LanguageState;
+
+use crate::status::FeedStatus;
 
 const TICKER_ICON_PX: f32 = 12.0;
 const TICKER_ITEM_HEIGHT_PX: f32 = 22.0;

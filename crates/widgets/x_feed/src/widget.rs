@@ -20,8 +20,11 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    controls::feedback::{ToastItem, ToastTone},
-    kit::{context::UiContext, icon::IconName},
+    context::UiContext,
+    controls::{
+        feedback::{ToastItem, ToastTone},
+        icon::IconName,
+    },
     math::clamp_f32,
     theme::MarketColorScheme,
     tree::NodeId,
@@ -57,7 +60,6 @@ use crate::{
         CUE_X_FEED_KEYWORD, CUE_X_FEED_POST, CUE_X_FEED_STARRED, X_FEED_SOUND_CUES,
         XFeedSoundThrottle,
     },
-    sparkline::SparklineCache,
     text::{INSPECTOR_DOCK_BREAKPOINT_PX, normalize_search_lower, post_display_parts, post_x_url},
     toolbar::{ToolbarSyncCtx, XFeedToolbarDom, active_filter_count, is_toolbar_narrow},
     translation::{TranslationEntryRef, XFeedTranslationController},
@@ -109,7 +111,6 @@ pub struct XFeedWidget {
     service: XFeedService,
     market: MarketFeedController,
     media: MediaController,
-    sparklines: SparklineCache,
     alerts: XFeedAlertEngine,
     sound_throttle: XFeedSoundThrottle,
     flash_tracker: XFeedFlashTracker,
@@ -188,10 +189,6 @@ impl XFeedWidget {
 
     pub const fn media(&self) -> &MediaController {
         &self.media
-    }
-
-    pub const fn sparklines(&self) -> &SparklineCache {
-        &self.sparklines
     }
 
     pub const fn translations(&self) -> &XFeedTranslationController {
@@ -306,7 +303,6 @@ impl XFeedWidget {
         self.service.stop_all();
         self.market.clear();
         self.media.clear();
-        self.sparklines.clear();
         self.engine.clear();
         self.flash_tracker.clear();
         self.had_active_flash = false;
@@ -341,6 +337,7 @@ impl XFeedWidget {
         }
         if let Some(view) = &mut self.view {
             view.sync_dock_layout(ctx.ui.window, InspectorPresentation::Closed, 0.0);
+            view.clear_list_content(ctx.ui.window);
             view.invalidate_slot_bindings();
         }
 
@@ -1329,9 +1326,6 @@ impl XFeedWidget {
                 }
                 XFeedUiAction::ScrollTo(offset) => {
                     self.set_scroll_y(offset, ctx.ui.window);
-                }
-                XFeedUiAction::ScrollDelta(delta) => {
-                    self.set_scroll_y(self.scroll_y + delta, ctx.ui.window);
                 }
                 XFeedUiAction::KeyArrowUp => {
                     self.step_selection(-1, ctx.ui.window);
@@ -2453,7 +2447,6 @@ impl Widget for XFeedWidget {
             service: XFeedService::new(runtime.clone(), dispatcher.clone()),
             market: MarketFeedController::new(runtime.clone(), dispatcher.clone()),
             media: MediaController::new(runtime, dispatcher),
-            sparklines: SparklineCache::new(),
             alerts: XFeedAlertEngine::new(),
             sound_throttle: XFeedSoundThrottle::new(),
             flash_tracker: XFeedFlashTracker::new(),
@@ -2887,12 +2880,7 @@ impl Widget for XFeedWidget {
                     unseen_above_count: self.engine.unseen_above_count,
                     unseen_starred_count: self.engine.unseen_starred_count,
                 };
-                view.sync_feed_view(
-                    ctx.ui.window,
-                    &sync_args,
-                    &mut self.flash_tracker,
-                    &mut self.sparklines,
-                );
+                view.sync_feed_view(ctx.ui.window, &sync_args, &mut self.flash_tracker);
             }
 
             if recomputed {

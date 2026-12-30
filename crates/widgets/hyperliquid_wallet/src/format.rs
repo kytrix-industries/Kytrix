@@ -110,6 +110,48 @@ fn trim_trailing_zeros_str(raw: &str, min_decimals: usize) -> SmolStr {
     }
 }
 
+struct StackFmtBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackFmtBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for StackFmtBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        if bytes.len() > avail {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+fn format_fixed_trimmed(val: f64, dp: usize, min_decimals: usize) -> SmolStr {
+    use std::fmt::Write as _;
+    let mut stack = StackFmtBuf::new();
+    if write!(stack, "{val:.dp$}").is_ok() {
+        trim_trailing_zeros_str(stack.as_str(), min_decimals)
+    } else {
+        let raw = format!("{val:.dp$}");
+        trim_trailing_zeros_str(&raw, min_decimals)
+    }
+}
+
 pub fn format_price_with_tick(price: f64, price_tick: Option<Decimal>) -> SmolStr {
     if !price.is_finite() {
         return SmolStr::new_static(DASH_PLACEHOLDER);
@@ -120,18 +162,13 @@ pub fn format_price_with_tick(price: f64, price_tick: Option<Decimal>) -> SmolSt
     {
         if abs > 0.0 && abs < 10f64.powi(-(places as i32)) {
             let dp = adaptive_price_decimals(abs);
-            let raw = format!("{price:.dp$}");
-            return trim_trailing_zeros_str(&raw, 2);
+            return format_fixed_trimmed(price, dp, 2);
         }
         return format_smolstr!("{price:.places$}");
     }
     let dp = adaptive_price_decimals(abs);
-    let raw = format!("{price:.dp$}");
-    if abs >= 1.0 || abs == 0.0 {
-        trim_trailing_zeros_str(&raw, 2)
-    } else {
-        trim_trailing_zeros_str(&raw, 0)
-    }
+    let min_dp = if abs >= 1.0 || abs == 0.0 { 2 } else { 0 };
+    format_fixed_trimmed(price, dp, min_dp)
 }
 
 pub fn format_qty_with_step(qty: f64, qty_step: Option<Decimal>) -> SmolStr {
@@ -144,14 +181,12 @@ pub fn format_qty_with_step(qty: f64, qty_step: Option<Decimal>) -> SmolStr {
     {
         if abs > 0.0 && abs < 10f64.powi(-(places as i32)) {
             let dp = adaptive_qty_decimals(abs);
-            let raw = format!("{qty:.dp$}");
-            return trim_trailing_zeros_str(&raw, 0);
+            return format_fixed_trimmed(qty, dp, 0);
         }
         return format_smolstr!("{qty:.places$}");
     }
     let dp = adaptive_qty_decimals(abs);
-    let raw = format!("{qty:.dp$}");
-    trim_trailing_zeros_str(&raw, 0)
+    format_fixed_trimmed(qty, dp, 0)
 }
 
 fn format_with_commas(abs_val: f64, decimals: usize) -> String {

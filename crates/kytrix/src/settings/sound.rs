@@ -8,17 +8,16 @@ use config::schema::{AppConfig, AudioSettings};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
-        forms::{SectionCard, SettingRow},
+        card::SectionCard,
+        forms::SettingRow,
+        icon::{Icon, IconName},
         select::{Combobox, ComboboxHandle, Select, SelectHandle, SelectOption},
         slider::{Slider, SliderHandle},
-        toggle::{Switch, SwitchHandle},
-    },
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
         surface::Separator,
+        toggle::{Switch, SwitchHandle},
     },
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},

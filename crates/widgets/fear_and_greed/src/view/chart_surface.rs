@@ -4,12 +4,16 @@ use smol_str::SmolStr;
 use ui::{
     animation::PropertyKind,
     app::{LocalLayer, Window},
-    chart::ChartContent,
+    canvas::CanvasContent,
     color::Color,
-    controls::button::{Button, ButtonHandle, ButtonTone},
+    context::UiContext,
+    controls::{
+        button::{Button, ButtonHandle, ButtonTone},
+        icon::IconName,
+        plot::frame::{PlotFrame, PlotFrameConfig, PlotFrameHandle},
+    },
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextStyle, TextWrap},
@@ -48,7 +52,7 @@ pub enum ChartSurfaceMode {
 pub struct ChartHoverSync {
     pub snapped_x: f32,
     pub crosshair_y: f32,
-    pub hover_content: ChartContent,
+    pub hover_content: CanvasContent,
     pub right_pill: (f32, SmolStr, Color),
     pub left_pill: Option<(f32, SmolStr, Color)>,
     pub x_pill: (f32, SmolStr),
@@ -87,10 +91,7 @@ pub struct ChartSurface {
     hover_left_shown: bool,
     last_hover_left: SmolStr,
 
-    plot_host: NodeId,
-    base_chart_node: NodeId,
-    hover_chart_node: NodeId,
-    hover_chart_non_empty: bool,
+    plot_frame: PlotFrameHandle,
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     crosshair_shown: bool,
@@ -202,7 +203,7 @@ impl ChartSurface {
         ctx.window.set_pointer_transparent(latest_left_text, true);
 
         let pill_vis = VisualStyle::default()
-            .with_background(blend_over(p.glass_floating, p.canvas))
+            .with_background(blend_over(p.glass_floating, p.window_backdrop))
             .with_radius(theme.radius.base);
         let hover_left_pill = ctx.mount_box(
             left_axis_col,
@@ -227,8 +228,18 @@ impl ChartSurface {
             VisualStyle::default().with_background(p.divider),
         );
 
-        let plot_host = ctx.mount_box(
+        let plot_frame = PlotFrame::mount(
+            ctx,
             plot_row,
+            PlotFrameConfig::new(lang.text("widget.names.fear_and_greed"))
+                .left_axis_width(None)
+                .right_axis_width(None)
+                .x_axis_height(0.0)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false),
+        );
+        ctx.set_layout_style(
+            plot_frame.root(),
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
@@ -236,32 +247,9 @@ impl ChartSurface {
                 .min_size(px(0.0), px(0.0))
                 .relative()
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
-        ctx.set_cursor(plot_host, Cursor::Crosshair);
+        let plot_host = plot_frame.plot_host();
         ctx.set_focusable(plot_host, FocusPolicy::None);
-        ctx.set_a11y(
-            plot_host,
-            accesskit::Role::Canvas,
-            lang.text("widget.names.fear_and_greed"),
-            None,
-        );
-
-        let base_chart_node = ctx.mount_chart(
-            plot_host,
-            ChartContent::default(),
-            LayoutStyle::default().fill(),
-        );
-        ctx.set_local_layer(base_chart_node, LocalLayer::Base);
-        ctx.window.set_pointer_transparent(base_chart_node, true);
-
-        let hover_chart_node = ctx.mount_chart(
-            plot_host,
-            ChartContent::default(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)),
-        );
-        ctx.set_local_layer(hover_chart_node, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(hover_chart_node, true);
 
         let ch_vis = VisualStyle::default().with_background(p.text_muted.with_opacity(0.45));
         let crosshair_v = ctx.mount_box(
@@ -571,10 +559,7 @@ impl ChartSurface {
             hover_left_text,
             hover_left_shown: false,
             last_hover_left: SmolStr::new_static(""),
-            plot_host,
-            base_chart_node,
-            hover_chart_node,
-            hover_chart_non_empty: false,
+            plot_frame,
             crosshair_v,
             crosshair_h,
             crosshair_shown: false,
@@ -619,7 +604,7 @@ impl ChartSurface {
     }
 
     pub const fn plot_host(&self) -> NodeId {
-        self.plot_host
+        self.plot_frame.plot_host()
     }
 
     pub const fn left_axis_col(&self) -> NodeId {
@@ -647,11 +632,11 @@ impl ChartSurface {
     }
 
     pub const fn base_chart_node(&self) -> NodeId {
-        self.base_chart_node
+        self.plot_frame.base_canvas_node()
     }
 
     pub const fn hover_chart_node(&self) -> NodeId {
-        self.hover_chart_node
+        self.plot_frame.hover_canvas_node()
     }
 
     pub const fn crosshair_v(&self) -> NodeId {
@@ -696,7 +681,7 @@ impl ChartSurface {
 
     pub fn plot_size(&self, window: &Window) -> (f32, f32) {
         window
-            .node_geometry(self.plot_host)
+            .node_geometry(self.plot_frame.plot_host())
             .map_or((0.0, 0.0), |g| {
                 (
                     g.local_rect.size.width.0.max(0.0),
@@ -724,7 +709,7 @@ impl ChartSurface {
         let _ = window.set_visual_style(self.crosshair_h, ch_vis);
 
         let pill_vis = VisualStyle::default()
-            .with_background(blend_over(p.glass_floating, p.canvas))
+            .with_background(blend_over(p.glass_floating, p.window_backdrop))
             .with_radius(r);
         let _ = window.set_visual_style(self.hover_left_pill, pill_vis.clone());
         let _ = window.set_visual_style(self.hover_right_pill, pill_vis.clone());
@@ -767,8 +752,12 @@ impl ChartSurface {
                 btn.sync_theme(window, theme);
             }
         }
+        self.plot_frame.sync_theme(window, theme);
         if locale_changed {
-            window.set_a11y_label(self.plot_host, lang.text("widget.names.fear_and_greed"));
+            window.set_a11y_label(
+                self.plot_frame.plot_host(),
+                lang.text("widget.names.fear_and_greed"),
+            );
         }
     }
 
@@ -782,7 +771,7 @@ impl ChartSurface {
         show_jump_latest: bool,
     ) {
         let content = std::mem::take(&mut scene.content);
-        window.set_chart(self.base_chart_node, content);
+        self.plot_frame.set_base_canvas(window, content);
 
         self.set_left_axis_visible(window, scene.left_axis.is_some());
         if let Some(left) = &scene.left_axis {
@@ -820,7 +809,7 @@ impl ChartSurface {
         canvas_h: f32,
     ) {
         let content = std::mem::take(&mut scene.content);
-        window.set_chart(self.base_chart_node, content);
+        self.plot_frame.set_base_canvas(window, content);
 
         self.set_left_axis_visible(window, false);
         self.hide_latest_left_badge(window);
@@ -847,16 +836,13 @@ impl ChartSurface {
         canvas_h: f32,
     ) {
         let Some(frame) = hover else {
-            if self.hover_chart_non_empty {
-                self.hover_chart_non_empty = false;
-                window.set_chart(self.hover_chart_node, ChartContent::default());
-            }
+            self.plot_frame.clear_hover_canvas(window);
             self.hide_crosshair_and_pills(window);
             return;
         };
 
-        self.hover_chart_non_empty = true;
-        window.set_chart(self.hover_chart_node, frame.hover_content);
+        self.plot_frame
+            .set_hover_canvas(window, frame.hover_content);
         let dpr = window.scale().value().max(1.0);
         let vx = snap_physical(frame.snapped_x, dpr);
         let cy = snap_physical(frame.crosshair_y, dpr);
@@ -970,11 +956,8 @@ impl ChartSurface {
     }
 
     pub fn clear(&mut self, window: &mut Window) {
-        window.set_chart(self.base_chart_node, ChartContent::default());
-        if self.hover_chart_non_empty {
-            self.hover_chart_non_empty = false;
-            window.set_chart(self.hover_chart_node, ChartContent::default());
-        }
+        self.plot_frame.clear_base_canvas(window);
+        self.plot_frame.clear_hover_canvas(window);
         self.set_left_axis_visible(window, false);
         self.hide_crosshair_and_pills(window);
         self.hide_legend(window);
@@ -1762,7 +1745,7 @@ fn legend_label_style(theme: &Theme, color: Color) -> TextStyle {
 fn jump_panel_visual(theme: &Theme) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
-        .with_background(blend_over(p.glass_floating, p.canvas))
+        .with_background(blend_over(p.glass_floating, p.window_backdrop))
         .with_radius(theme.radius.base)
         .with_shadow(p.shadow_tooltip)
 }

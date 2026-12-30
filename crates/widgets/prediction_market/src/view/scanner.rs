@@ -12,27 +12,27 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    animation::PropertyKind,
     app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone, BrandLoader},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
-        virtual_list::KeyedSlotPool,
-    },
-    event::{Modifiers, PointerButton},
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
         icon::{Icon, IconName},
         surface::EmptyState,
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowClickKind, RowExtent, RowSlot, RowSlotHost,
+            StackDirection, VirtualList, VirtualListConfig, VirtualListHandle,
+        },
     },
-    math::{LogicalEdges, LogicalRect, clamp_f32, px},
+    event::PointerButton,
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    math::{LogicalEdges, LogicalRect, px},
     runtime::types::Dispatcher,
-    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
+    style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme},
+    theme::{ControlSize, IconSize, TextRole, Theme},
     tree::NodeId,
 };
 use widget::{
@@ -44,18 +44,12 @@ use crate::{
     config::{OddsUnit, PREDICTION_VENUES, ScannerFilterConfig},
     math::{format_compact_usd, format_countdown_localized, format_delta_pp, format_odds},
     quant::format_apy,
-    store::{ScannerStore, TranslationCache, VenueScannerStatus},
-    view::{
-        actions::{ActionSink, ViewAction, push_action, record_scanner_mount},
-        text_sync::{
-            FixedBoxText, MAX_VIRTUAL_POOL_SLOTS, compute_visible_pool_count, effective_row_height,
-        },
-    },
+    store::{ScannerEntry, ScannerStore, TranslationCache, VenueScannerStatus},
+    view::actions::{ActionSink, ViewAction, push_action, record_scanner_mount},
 };
 
 const SCANNER_ROW_H_PX: f32 = 34.0;
 const SCANNER_HEADER_H_PX: f32 = 24.0;
-const DOUBLE_CLICK_S: f64 = 0.35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScannerColumns {
@@ -68,6 +62,15 @@ struct ScannerColumns {
 }
 
 impl ScannerColumns {
+    const ALL: Self = Self {
+        show_change: true,
+        show_vol: true,
+        show_ends: true,
+        show_liq: true,
+        show_spread: true,
+        show_apy: true,
+    };
+
     fn from_width(w: f32) -> Self {
         Self {
             show_change: w >= 440.0,
@@ -96,48 +99,309 @@ enum ScannerEmptyKind {
     NoMatches,
 }
 
+struct ScannerBindCtx<'a> {
+    lang: &'a LanguageState,
+    locale: i18n::locale::Locale,
+    cols: ScannerColumns,
+    ai_translate_enabled: bool,
+    translations: &'a TranslationCache,
+    now_ms: i64,
+}
+
 struct ScannerRowSlot {
-    row_node: NodeId,
     event_cell: NodeId,
     venue_icon: NodeId,
-    title_text: FixedBoxText,
+    last_venue: Option<VenueId>,
+    title_text: RetainedTextHandle,
     oracle_badge: BadgeHandle,
     oracle_shown: bool,
-    prob_text: FixedBoxText,
-    change_text: FixedBoxText,
-    vol_text: FixedBoxText,
-    ends_text: FixedBoxText,
-    liq_text: FixedBoxText,
-    spread_text: FixedBoxText,
-    apy_text: FixedBoxText,
-    bound_event: Rc<RefCell<Option<(PredictionEventRef, SmolStr)>>>,
-    last_click_s: Rc<Cell<f64>>,
-    active: bool,
-    last_y: f32,
+    prob_text: RetainedTextHandle,
+    change_text: RetainedTextHandle,
+    vol_text: RetainedTextHandle,
+    ends_text: RetainedTextHandle,
+    liq_text: RetainedTextHandle,
+    spread_text: RetainedTextHandle,
+    apy_text: RetainedTextHandle,
+    applied_cols: ScannerColumns,
+}
+
+impl RowSlot for ScannerRowSlot {
+    type Item<'a> = &'a ScannerEntry;
+    type Context<'a> = ScannerBindCtx<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let p = ctx.theme.palette;
+        ctx.set_cursor(host.row_node, Cursor::Pointer);
+        let inner = ctx.mount_box(
+            host.row_node,
+            scanner_row_inner_layout(),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(inner, true);
+
+        let event_cell = ctx.mount_box(inner, event_col_layout(), VisualStyle::default());
+        ctx.window.set_pointer_transparent(event_cell, true);
+
+        let venue_icon = Icon::new(IconName::BrandPolymarket)
+            .icon_size(IconSize::Xs)
+            .color(p.text_secondary)
+            .mount(ctx, event_cell);
+        ctx.window.set_pointer_transparent(venue_icon, true);
+
+        let title_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::ControlLabel,
+            p.text_primary,
+        )
+        .align(TextAlign::Start)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0))
+                .overflow_hidden(),
+        )
+        .mount(ctx, event_cell, "");
+
+        let oracle_badge = Badge::new("")
+            .tone(BadgeTone::Warning)
+            .mount(ctx, event_cell);
+        let _ = ctx
+            .window
+            .set_layout_style(oracle_badge.root(), LayoutStyle::default().display_none());
+        ctx.window
+            .set_pointer_transparent(oracle_badge.root(), true);
+
+        let prob_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::NumericCompact,
+            p.text_primary,
+        )
+        .font_weight(600)
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .pointer_transparent(true)
+        .layout(prob_col_layout())
+        .mount(ctx, inner, "");
+
+        let mk_num = |c: &mut UiContext<'_>, col: Color, lay: LayoutStyle| {
+            RetainedText::new(RetainedTextMode::FixedBox, TextRole::NumericCompact, col)
+                .align(TextAlign::End)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Clip)
+                .pointer_transparent(true)
+                .layout(lay)
+                .mount(c, inner, "")
+        };
+
+        let change_text = mk_num(ctx, p.text_secondary, change_col_layout(true));
+        let vol_text = mk_num(ctx, p.text_secondary, vol_col_layout(true));
+        let ends_text = mk_num(ctx, p.text_muted, ends_col_layout(true));
+        let liq_text = mk_num(ctx, p.text_muted, liq_col_layout(true));
+        let spread_text = mk_num(ctx, p.text_muted, spread_col_layout(true));
+        let apy_text = mk_num(ctx, p.text_muted, apy_col_layout(true));
+
+        Self {
+            event_cell,
+            venue_icon,
+            last_venue: None,
+            title_text,
+            oracle_badge,
+            oracle_shown: false,
+            prob_text,
+            change_text,
+            vol_text,
+            ends_text,
+            liq_text,
+            spread_text,
+            apy_text,
+            applied_cols: ScannerColumns::ALL,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        _meta: &RowBindMeta,
+        entry: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if self.applied_cols != user.cols {
+            self.applied_cols = user.cols;
+            let _ = ctx.window.set_layout_style(
+                self.change_text.node(),
+                change_col_layout(user.cols.show_change),
+            );
+            let _ = ctx
+                .window
+                .set_layout_style(self.vol_text.node(), vol_col_layout(user.cols.show_vol));
+            let _ = ctx
+                .window
+                .set_layout_style(self.ends_text.node(), ends_col_layout(user.cols.show_ends));
+            let _ = ctx
+                .window
+                .set_layout_style(self.liq_text.node(), liq_col_layout(user.cols.show_liq));
+            let _ = ctx.window.set_layout_style(
+                self.spread_text.node(),
+                spread_col_layout(user.cols.show_spread),
+            );
+            let _ = ctx
+                .window
+                .set_layout_style(self.apy_text.node(), apy_col_layout(user.cols.show_apy));
+        }
+
+        let theme = ctx.theme.clone();
+        let p = theme.palette;
+        let card = &entry.card;
+        let venue = card.event.route.venue;
+        if self.last_venue != Some(venue) {
+            self.last_venue = Some(venue);
+            Icon::new(venue_brand_icon(venue))
+                .icon_size(IconSize::Xs)
+                .color(p.text_secondary)
+                .update_node(ctx.window, self.venue_icon, p.text_secondary);
+        }
+
+        let title = if user.ai_translate_enabled {
+            let key = format_smolstr!("ev:{}", card.event.event_id);
+            user.translations
+                .get(user.locale, key.as_str())
+                .map(SmolStr::new)
+                .unwrap_or_else(|| card.title.clone())
+        } else {
+            card.title.clone()
+        };
+        self.title_text.set_text(ctx.window, title.as_str());
+
+        let oracle_info = match card.oracle_status {
+            PredictionOracleStatus::Disputed => Some((
+                user.lang.text("widget.prediction_market.oracle.disputed"),
+                BadgeTone::Danger,
+            )),
+            PredictionOracleStatus::Proposed => Some((
+                user.lang.text("widget.prediction_market.oracle.proposed"),
+                BadgeTone::Warning,
+            )),
+            PredictionOracleStatus::Resolved => Some((
+                user.lang.text("widget.prediction_market.oracle.resolved"),
+                BadgeTone::Neutral,
+            )),
+            PredictionOracleStatus::Active => None,
+        };
+        match oracle_info {
+            Some((lbl, tone)) => {
+                self.oracle_badge.set_content(ctx.window, lbl, tone, &theme);
+                if !self.oracle_shown {
+                    self.oracle_shown = true;
+                    let _ = ctx.window.set_layout_style(
+                        self.oracle_badge.root(),
+                        LayoutStyle::default()
+                            .row()
+                            .align_center()
+                            .height(px(18.0))
+                            .padding(LogicalEdges::xy(px(5.0), px(0.0)))
+                            .flex_shrink(0.0),
+                    );
+                }
+            }
+            None => {
+                if self.oracle_shown {
+                    self.oracle_shown = false;
+                    let _ = ctx.window.set_layout_style(
+                        self.oracle_badge.root(),
+                        LayoutStyle::default().display_none(),
+                    );
+                }
+            }
+        }
+
+        let prob_txt = entry.top_prob.map_or_else(
+            || SmolStr::new_static("--"),
+            |pr| format_odds(pr, OddsUnit::Percent),
+        );
+        self.prob_text.set_text(ctx.window, prob_txt.as_str());
+
+        let raw_chg = card
+            .change_24h
+            .and_then(|d| rust_decimal::prelude::ToPrimitive::to_f64(&d))
+            .filter(|v| v.is_finite());
+        let (chg_txt, chg_col) = match raw_chg {
+            Some(d) => (format_delta_pp(d), theme.market_color(d >= 0.0)),
+            None => (SmolStr::new_static("--"), p.text_dim),
+        };
+        self.change_text
+            .set_text_and_color(ctx.window, chg_txt.as_str(), chg_col);
+
+        let vol_txt = format_compact_usd(entry.volume_24h_key);
+        self.vol_text.set_text(ctx.window, vol_txt.as_str());
+
+        let ends_txt = match entry.end_time_ms {
+            Some(end_ms) => format_countdown_localized(user.now_ms, end_ms, user.lang),
+            None => SmolStr::new_static("--"),
+        };
+        self.ends_text.set_text(ctx.window, ends_txt.as_str());
+
+        let liq_txt = format_compact_usd(entry.liquidity_key);
+        self.liq_text.set_text(ctx.window, liq_txt.as_str());
+
+        let spr_txt = if entry.spread_key.is_finite() {
+            format_odds(entry.spread_key, OddsUnit::Percent)
+        } else {
+            SmolStr::new_static("--")
+        };
+        self.spread_text.set_text(ctx.window, spr_txt.as_str());
+
+        let apy_col = if entry.carry_eligible {
+            p.accent
+        } else {
+            p.text_muted
+        };
+        let apy_txt = format_apy(entry.implied_apy_key);
+        self.apy_text
+            .set_text_and_color(ctx.window, apy_txt.as_str(), apy_col);
+    }
+
+    fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let p = theme.palette;
+        self.last_venue = None;
+        self.title_text.sync_theme(window, theme, p.text_primary);
+        self.prob_text.sync_theme(window, theme, p.text_primary);
+        self.change_text.sync_theme(window, theme, p.text_secondary);
+        self.vol_text.sync_theme(window, theme, p.text_secondary);
+        self.ends_text.sync_theme(window, theme, p.text_muted);
+        self.liq_text.sync_theme(window, theme, p.text_muted);
+        self.spread_text.sync_theme(window, theme, p.text_muted);
+        self.apy_text.sync_theme(window, theme, p.text_muted);
+    }
 }
 
 pub struct ScannerView {
     root: NodeId,
     cta_banner_slot: NodeId,
     last_banner_sig: Option<VenueBannerSig>,
-    hdr_event: FixedBoxText,
-    hdr_prob: FixedBoxText,
-    hdr_change: FixedBoxText,
-    hdr_vol: FixedBoxText,
-    hdr_ends: FixedBoxText,
-    hdr_liq: FixedBoxText,
-    hdr_spread: FixedBoxText,
-    hdr_apy: FixedBoxText,
+    hdr_event: RetainedTextHandle,
+    hdr_prob: RetainedTextHandle,
+    hdr_change: RetainedTextHandle,
+    hdr_vol: RetainedTextHandle,
+    hdr_ends: RetainedTextHandle,
+    hdr_liq: RetainedTextHandle,
+    hdr_spread: RetainedTextHandle,
+    hdr_apy: RetainedTextHandle,
     list_slot: NodeId,
-    rows_layer: NodeId,
+    list: VirtualListHandle<u64, ScannerRowSlot>,
+    keys_scratch: Vec<u64>,
+    last_scanner_ver: u64,
+    last_sync_sig: Option<(u64, u64, ScannerColumns, bool, i18n::locale::Locale, i64)>,
+    row_events: Rc<RefCell<Vec<PredictionEventRef>>>,
     empty_slot: NodeId,
     last_empty: Option<ScannerEmptyKind>,
-    slots: Vec<ScannerRowSlot>,
-    pool: KeyedSlotPool<u64>,
-    scrollbar: OverlayScrollbarHandle,
-    last_sb_state: (f32, f32, f32),
-    scroll_y: f32,
-    row_h_cell: Rc<Cell<f32>>,
     is_linked_follow: Rc<Cell<bool>>,
     last_cols: ScannerColumns,
     last_rect: LogicalRect,
@@ -285,44 +549,65 @@ impl ScannerView {
             }
         });
 
-        let a_sc_t = Rc::clone(&actions);
-        let d_sc_t = dispatcher.clone();
-        ui.window
-            .on_event(list_slot, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y != 0.0
-                {
-                    push_action(&a_sc_t, &d_sc_t, ViewAction::ScannerScrollBy(delta_y));
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-        let a_sc_b = Rc::clone(&actions);
-        let d_sc_b = dispatcher.clone();
-        ui.window
-            .on_event(list_slot, EventPhase::Bubble, move |ev, _| {
-                if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-                    && delta_y.is_finite()
-                    && delta_y != 0.0
-                {
-                    push_action(&a_sc_b, &d_sc_b, ViewAction::ScannerScrollBy(delta_y));
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
+        let row_events: Rc<RefCell<Vec<PredictionEventRef>>> = Rc::new(RefCell::new(Vec::new()));
+        let is_linked_follow = Rc::new(Cell::new(false));
 
-        let rows_layer = ui.mount_box(
+        let re_click = Rc::clone(&row_events);
+        let linked_click = Rc::clone(&is_linked_follow);
+        let a_click = Rc::clone(&actions);
+        let d_click = dispatcher.clone();
+
+        let re_act = Rc::clone(&row_events);
+        let linked_act = Rc::clone(&is_linked_follow);
+        let a_act = Rc::clone(&actions);
+        let d_act = dispatcher.clone();
+
+        let a_scroll = Rc::clone(&actions);
+        let d_scroll = dispatcher.clone();
+
+        let list = VirtualList::<u64, ScannerRowSlot>::mount(
+            ui,
             list_slot,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
+            VirtualListConfig::<u64>::new(lang.text("widget.prediction_market.scanner.title"))
+                .direction(StackDirection::TopDown)
+                .extent(RowExtent::Uniform(SCANNER_ROW_H_PX))
+                .overscan(2)
+                .hover_overlay(HoverOverlay::SingleRow)
+                .on_scroll(move |next_off| {
+                    push_action(&a_scroll, &d_scroll, ViewAction::ScannerSetScroll(next_off));
+                })
+                .on_click(move |_key, row_idx, kind| {
+                    if let Some(event) = re_click.borrow().get(row_idx).cloned() {
+                        let (new_tab, force_local) = match kind {
+                            RowClickKind::Middle | RowClickKind::CtrlPrimary => (true, false),
+                            RowClickKind::DoubleClick => (false, true),
+                            RowClickKind::Primary => (false, !linked_click.get()),
+                        };
+                        push_action(
+                            &a_click,
+                            &d_click,
+                            ViewAction::ScannerOpenEvent {
+                                event,
+                                new_tab,
+                                force_local,
+                            },
+                        );
+                    }
+                })
+                .on_activate(move |_key, row_idx| {
+                    if let Some(event) = re_act.borrow().get(row_idx).cloned() {
+                        push_action(
+                            &a_act,
+                            &d_act,
+                            ViewAction::ScannerOpenEvent {
+                                event,
+                                new_tab: false,
+                                force_local: !linked_act.get(),
+                            },
+                        );
+                    }
+                }),
         );
-        ui.window.set_pointer_transparent(rows_layer, true);
 
         let empty_slot = ui.mount_box(
             list_slot,
@@ -331,259 +616,80 @@ impl ScannerView {
         );
         ui.set_local_layer(empty_slot, LocalLayer::Hud);
 
-        let eff_h = effective_row_height(SCANNER_ROW_H_PX, ui.window.scale().value());
-        let row_h_cell = Rc::new(Cell::new(eff_h));
-        let a_sb = Rc::clone(&actions);
-        let d_sb = dispatcher.clone();
-        let scrollbar = OverlayScrollbar::vertical().mount(ui, list_slot, move |next_off| {
-            push_action(&a_sb, &d_sb, ViewAction::ScannerSetScroll(next_off));
-        });
-
-        let is_linked_follow = Rc::new(Cell::new(false));
-
         Self {
             root,
             cta_banner_slot,
             last_banner_sig: None,
-            hdr_event: FixedBoxText::new(he, ev_lbl, &h_start),
-            hdr_prob: FixedBoxText::new(hp, pr_lbl, &h_end),
-            hdr_change: FixedBoxText::new(hc, ch_lbl, &h_end),
-            hdr_vol: FixedBoxText::new(hv, vo_lbl, &h_end),
-            hdr_ends: FixedBoxText::new(hen, en_lbl, &h_end),
-            hdr_liq: FixedBoxText::new(hl, lq_lbl, &h_end),
-            hdr_spread: FixedBoxText::new(hs, sp_lbl, &h_end),
-            hdr_apy: FixedBoxText::new(ha, ap_lbl, &h_end),
+            hdr_event: RetainedTextHandle::adopt(
+                he,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                ev_lbl,
+                h_start,
+            ),
+            hdr_prob: RetainedTextHandle::adopt(
+                hp,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                pr_lbl,
+                h_end.clone(),
+            ),
+            hdr_change: RetainedTextHandle::adopt(
+                hc,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                ch_lbl,
+                h_end.clone(),
+            ),
+            hdr_vol: RetainedTextHandle::adopt(
+                hv,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                vo_lbl,
+                h_end.clone(),
+            ),
+            hdr_ends: RetainedTextHandle::adopt(
+                hen,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                en_lbl,
+                h_end.clone(),
+            ),
+            hdr_liq: RetainedTextHandle::adopt(
+                hl,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                lq_lbl,
+                h_end.clone(),
+            ),
+            hdr_spread: RetainedTextHandle::adopt(
+                hs,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                sp_lbl,
+                h_end.clone(),
+            ),
+            hdr_apy: RetainedTextHandle::adopt(
+                ha,
+                RetainedTextMode::FixedBox,
+                TextRole::Meta,
+                ap_lbl,
+                h_end,
+            ),
             list_slot,
-            rows_layer,
+            list,
+            keys_scratch: Vec::new(),
+            last_scanner_ver: u64::MAX,
+            last_sync_sig: None,
+            row_events,
             empty_slot,
             last_empty: None,
-            slots: Vec::new(),
-            pool: KeyedSlotPool::with_capacity(0),
-            scrollbar,
-            last_sb_state: (f32::NAN, f32::NAN, f32::NAN),
-            scroll_y: 0.0,
-            row_h_cell,
             is_linked_follow,
-            last_cols: ScannerColumns {
-                show_change: true,
-                show_vol: true,
-                show_ends: true,
-                show_liq: true,
-                show_spread: true,
-                show_apy: true,
-            },
+            last_cols: ScannerColumns::ALL,
             last_rect: LogicalRect::ZERO,
             actions,
             dispatcher,
         }
-    }
-
-    fn ensure_slots(&mut self, ui: &mut UiContext<'_>, needed: usize) {
-        let target = needed.min(MAX_VIRTUAL_POOL_SLOTS);
-        if self.slots.len() >= target {
-            return;
-        }
-        let theme = ui.theme.clone();
-        let p = theme.palette;
-        let cols = self.last_cols;
-        let title_ts = title_ts(&theme);
-        let prob_ts = num_ts(&theme, p.text_primary, true);
-        let muted_ts = num_ts(&theme, p.text_secondary, false);
-
-        while self.slots.len() < target {
-            let bound_event: Rc<RefCell<Option<(PredictionEventRef, SmolStr)>>> =
-                Rc::new(RefCell::new(None));
-            let last_click_s = Rc::new(Cell::new(-10.0f64));
-
-            let row_node = ui.mount_surface(
-                self.rows_layer,
-                SurfaceRole::FlatRow,
-                scanner_row_layout(SCANNER_ROW_H_PX),
-            );
-            ui.set_cursor(row_node, Cursor::Pointer);
-            ui.window.set_state_style(
-                row_node,
-                NodeStateStyle::default()
-                    .with_rest(StateStyleTarget {
-                        fill: Some(Color::TRANSPARENT),
-                        ..Default::default()
-                    })
-                    .with_hover(StateStyleTarget {
-                        fill: Some(p.hover_veil),
-                        ..Default::default()
-                    })
-                    .with_pressed(StateStyleTarget {
-                        fill: Some(p.active_veil),
-                        ..Default::default()
-                    })
-                    .with_durations(theme.motion.hover_duration_s, theme.motion.press_duration_s),
-            );
-            ui.window
-                .set_motion_scalar(row_node, PropertyKind::Opacity, 0.0);
-            ui.window.set_pointer_transparent(row_node, true);
-            ui.set_a11y_hidden(row_node, true);
-
-            let be = Rc::clone(&bound_event);
-            let lc = Rc::clone(&last_click_s);
-            let linked = Rc::clone(&self.is_linked_follow);
-            let a_row = Rc::clone(&self.actions);
-            let d_row = self.dispatcher.clone();
-            ui.window
-                .on_event(row_node, EventPhase::Target, move |ev, win| {
-                    match ev.event {
-                        RoutedEvent::PointerDown {
-                            button: PointerButton::Middle,
-                            ..
-                        } => {
-                            if let Some((event, _)) = be.borrow().clone() {
-                                push_action(
-                                    &a_row,
-                                    &d_row,
-                                    ViewAction::ScannerOpenEvent {
-                                        event,
-                                        new_tab: true,
-                                        force_local: false,
-                                    },
-                                );
-                            }
-                            Propagation::Stop
-                        }
-                        RoutedEvent::PointerDown {
-                            button: PointerButton::Primary,
-                            modifiers,
-                            ..
-                        } => {
-                            if let Some((event, _)) = be.borrow().clone() {
-                                if modifiers.contains(Modifiers::CTRL)
-                                    || modifiers.contains(Modifiers::META)
-                                {
-                                    push_action(
-                                        &a_row,
-                                        &d_row,
-                                        ViewAction::ScannerOpenEvent {
-                                            event,
-                                            new_tab: true,
-                                            force_local: false,
-                                        },
-                                    );
-                                } else {
-                                    let now_s = win.clock_s();
-                                    let prev_s = lc.replace(now_s);
-                                    let is_dbl = now_s - prev_s <= DOUBLE_CLICK_S;
-                                    if is_dbl {
-                                        lc.set(-10.0);
-                                    }
-                                    let force_local = !linked.get() || is_dbl;
-                                    push_action(
-                                        &a_row,
-                                        &d_row,
-                                        ViewAction::ScannerOpenEvent {
-                                            event,
-                                            new_tab: false,
-                                            force_local,
-                                        },
-                                    );
-                                }
-                            }
-                            Propagation::Stop
-                        }
-                        _ => Propagation::Continue,
-                    }
-                });
-
-            let event_cell = ui.mount_box(row_node, event_col_layout(), VisualStyle::default());
-            ui.window.set_pointer_transparent(event_cell, true);
-            let venue_icon = Icon::new(IconName::BrandPolymarket)
-                .icon_size(IconSize::Xs)
-                .color(p.text_secondary)
-                .mount(ui, event_cell);
-            ui.window.set_pointer_transparent(venue_icon, true);
-            let title_n = ui.mount_text_styled(
-                event_cell,
-                SmolStr::new_static(""),
-                title_ts.clone(),
-                LayoutStyle::default()
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .min_width(px(0.0))
-                    .overflow_hidden(),
-            );
-            ui.window.set_pointer_transparent(title_n, true);
-            let oracle_badge = Badge::new("")
-                .tone(BadgeTone::Warning)
-                .mount(ui, event_cell);
-            let _ = ui
-                .window
-                .set_layout_style(oracle_badge.root(), LayoutStyle::default().display_none());
-            ui.window.set_pointer_transparent(oracle_badge.root(), true);
-
-            let pn = ui.mount_text_styled(
-                row_node,
-                SmolStr::new_static(""),
-                prob_ts.clone(),
-                prob_col_layout(),
-            );
-            let cn = ui.mount_text_styled(
-                row_node,
-                SmolStr::new_static(""),
-                muted_ts.clone(),
-                change_col_layout(cols.show_change),
-            );
-            let vn = ui.mount_text_styled(
-                row_node,
-                SmolStr::new_static(""),
-                muted_ts.clone(),
-                vol_col_layout(cols.show_vol),
-            );
-            let en = ui.mount_text_styled(
-                row_node,
-                SmolStr::new_static(""),
-                muted_ts.clone(),
-                ends_col_layout(cols.show_ends),
-            );
-            let ln = ui.mount_text_styled(
-                row_node,
-                SmolStr::new_static(""),
-                muted_ts.clone(),
-                liq_col_layout(cols.show_liq),
-            );
-            let sn = ui.mount_text_styled(
-                row_node,
-                SmolStr::new_static(""),
-                muted_ts.clone(),
-                spread_col_layout(cols.show_spread),
-            );
-            let an = ui.mount_text_styled(
-                row_node,
-                SmolStr::new_static(""),
-                muted_ts.clone(),
-                apy_col_layout(cols.show_apy),
-            );
-            for cell_n in [pn, cn, vn, en, ln, sn, an] {
-                ui.window.set_pointer_transparent(cell_n, true);
-            }
-
-            self.slots.push(ScannerRowSlot {
-                row_node,
-                event_cell,
-                venue_icon,
-                title_text: FixedBoxText::new(title_n, SmolStr::new_static(""), &title_ts),
-                oracle_badge,
-                oracle_shown: false,
-                prob_text: FixedBoxText::new(pn, SmolStr::new_static(""), &prob_ts),
-                change_text: FixedBoxText::new(cn, SmolStr::new_static(""), &muted_ts),
-                vol_text: FixedBoxText::new(vn, SmolStr::new_static(""), &muted_ts),
-                ends_text: FixedBoxText::new(en, SmolStr::new_static(""), &muted_ts),
-                liq_text: FixedBoxText::new(ln, SmolStr::new_static(""), &muted_ts),
-                spread_text: FixedBoxText::new(sn, SmolStr::new_static(""), &muted_ts),
-                apy_text: FixedBoxText::new(an, SmolStr::new_static(""), &muted_ts),
-                bound_event,
-                last_click_s,
-                active: false,
-                last_y: f32::NAN,
-            });
-        }
-        self.pool.ensure_capacity(self.slots.len());
     }
 
     pub const fn root(&self) -> NodeId {
@@ -595,13 +701,9 @@ impl ScannerView {
     }
 
     pub fn visible_row_nodes(&self) -> Vec<NodeId> {
-        self.pool
-            .bindings()
-            .iter()
-            .filter_map(|b| {
-                let s = self.slots.get(b.slot)?;
-                s.active.then_some(s.row_node)
-            })
+        let len = self.list.visible_range().len();
+        (0..len)
+            .filter_map(|vi| self.list.row_node_for_visible(vi))
             .collect()
     }
 
@@ -641,14 +743,10 @@ impl ScannerView {
     }
 
     pub fn visible_row_cells(&self) -> Vec<Vec<NodeId>> {
-        self.pool
-            .bindings()
-            .iter()
-            .filter_map(|b| {
-                let s = self.slots.get(b.slot)?;
-                if !s.active {
-                    return None;
-                }
+        let len = self.list.visible_range().len();
+        (0..len)
+            .filter_map(|vi| {
+                let s = self.list.slot_for_visible(vi)?;
                 let mut cells = vec![s.event_cell, s.prob_text.node()];
                 if self.last_cols.show_change {
                     cells.push(s.change_text.node());
@@ -674,57 +772,44 @@ impl ScannerView {
     }
 
     pub fn first_visible_row(&self) -> Option<NodeId> {
-        let b = self.pool.bindings().first()?;
-        let s = self.slots.get(b.slot)?;
-        s.active.then_some(s.row_node)
+        let range = self.list.visible_range();
+        if range.is_empty() {
+            return None;
+        }
+        let eff_h = self.list.effective_row_height().max(1.0);
+        let first_idx = (self.list.scroll_y() / eff_h).floor().max(0.0) as usize;
+        let vis_idx = first_idx.saturating_sub(range.start);
+        self.list
+            .row_node_for_visible(vis_idx)
+            .or_else(|| self.list.row_node_for_visible(0))
     }
 
-    pub const fn scrollbar(&self) -> &OverlayScrollbarHandle {
-        &self.scrollbar
+    pub fn is_scrollbar_visible(&self) -> bool {
+        self.list.is_scrollbar_visible()
     }
 
-    pub fn scroll_by(&mut self, delta_y: f32, total_rows: usize, window: &Window) {
-        let vp_h = window
-            .node_screen_rect(self.list_slot)
-            .size
-            .height
-            .0
-            .max(0.0);
-        let eff_h = self.row_h_cell.get().max(1.0);
-        let max_y = (total_rows as f32 * eff_h - vp_h).max(0.0);
-        self.scroll_y = clamp_f32(self.scroll_y + delta_y, 0.0, max_y);
+    pub fn scroll_y(&self) -> f32 {
+        self.list.scroll_y()
     }
 
-    pub fn set_scroll_y(&mut self, offset: f32, total_rows: usize, window: &Window) {
-        let vp_h = window
-            .node_screen_rect(self.list_slot)
-            .size
-            .height
-            .0
-            .max(0.0);
-        let eff_h = self.row_h_cell.get().max(1.0);
-        let max_y = (total_rows as f32 * eff_h - vp_h).max(0.0);
-        self.scroll_y = clamp_f32(offset, 0.0, max_y);
+    pub fn total_height(&self) -> f32 {
+        self.list.total_height()
     }
 
-    pub fn visible_row_range(&self, window: &Window, total_rows: usize) -> std::ops::Range<usize> {
+    pub fn set_scroll_y(&mut self, offset: f32, _total_rows: usize, window: &mut Window) {
+        self.list.set_scroll_y(window, offset);
+    }
+
+    pub fn visible_row_range(&self, _window: &Window, total_rows: usize) -> std::ops::Range<usize> {
         if total_rows == 0 {
             return 0..0;
         }
-        let eff_h = effective_row_height(SCANNER_ROW_H_PX, window.scale().value()).max(1.0);
-        let vp_h = window
-            .node_screen_rect(self.list_slot)
-            .size
-            .height
-            .0
-            .max(0.0);
-        let total_h = total_rows as f32 * eff_h;
-        let max_scroll = (total_h - vp_h).max(0.0);
-        let clamped_scroll = clamp_f32(self.scroll_y, 0.0, max_scroll);
-        let first_idx = ((clamped_scroll / eff_h).floor().max(0.0) as usize).min(total_rows);
-        let vis_count = compute_visible_pool_count(vp_h, eff_h, 2, 16);
-        let end_idx = (first_idx + vis_count).min(total_rows);
-        first_idx..end_idx
+        let r = self.list.visible_range();
+        if r.is_empty() {
+            0..total_rows.min(16)
+        } else {
+            r.start.min(total_rows)..r.end.min(total_rows)
+        }
     }
 
     pub fn suspend_loading(&mut self, window: &mut Window) {
@@ -737,7 +822,12 @@ impl ScannerView {
 
     pub fn apply_theme_or_locale(&mut self, ui: &mut UiContext<'_>, lang: &LanguageState) {
         let theme = ui.theme.clone();
-        self.scrollbar.sync_theme(ui.window, &theme);
+        let muted = theme.palette.text_muted;
+        self.list.sync_theme(ui.window, &theme);
+        ui.window.set_a11y_label(
+            self.list.root(),
+            lang.text("widget.prediction_market.scanner.title"),
+        );
         self.last_banner_sig = None;
         if self.last_empty.take().is_some() {
             ui.window.clear_children(self.empty_slot);
@@ -745,66 +835,52 @@ impl ScannerView {
                 .window
                 .set_layout_style(self.empty_slot, LayoutStyle::default().display_none());
         }
-        let h_start = header_ts(&theme, TextAlign::Start);
-        let h_end = header_ts(&theme, TextAlign::End);
-        self.hdr_event.invalidate_style();
-        self.hdr_prob.invalidate_style();
-        self.hdr_change.invalidate_style();
-        self.hdr_vol.invalidate_style();
-        self.hdr_ends.invalidate_style();
-        self.hdr_liq.invalidate_style();
-        self.hdr_spread.invalidate_style();
-        self.hdr_apy.invalidate_style();
-        self.hdr_event.sync_styled(
+        self.hdr_event.sync_theme(ui.window, &theme, muted);
+        self.hdr_prob.sync_theme(ui.window, &theme, muted);
+        self.hdr_change.sync_theme(ui.window, &theme, muted);
+        self.hdr_vol.sync_theme(ui.window, &theme, muted);
+        self.hdr_ends.sync_theme(ui.window, &theme, muted);
+        self.hdr_liq.sync_theme(ui.window, &theme, muted);
+        self.hdr_spread.sync_theme(ui.window, &theme, muted);
+        self.hdr_apy.sync_theme(ui.window, &theme, muted);
+        self.hdr_event.set_text(
             ui.window,
-            lang.text("widget.prediction_market.scanner.col_market"),
-            h_start,
+            lang.text("widget.prediction_market.scanner.col_market")
+                .as_str(),
         );
-        self.hdr_prob.sync_styled(
+        self.hdr_prob.set_text(
             ui.window,
-            lang.text("widget.prediction_market.outcomes_prob"),
-            h_end.clone(),
+            lang.text("widget.prediction_market.outcomes_prob").as_str(),
         );
-        self.hdr_change.sync_styled(
+        self.hdr_change.set_text(
             ui.window,
-            lang.text("widget.prediction_market.scanner.change_24h"),
-            h_end.clone(),
+            lang.text("widget.prediction_market.scanner.change_24h")
+                .as_str(),
         );
-        self.hdr_vol.sync_styled(
+        self.hdr_vol.set_text(
             ui.window,
-            lang.text("widget.prediction_market.volume_24h"),
-            h_end.clone(),
+            lang.text("widget.prediction_market.volume_24h").as_str(),
         );
-        self.hdr_ends.sync_styled(
+        self.hdr_ends.set_text(
             ui.window,
-            lang.text("widget.prediction_market.scanner.sort_end_time"),
-            h_end.clone(),
+            lang.text("widget.prediction_market.scanner.sort_end_time")
+                .as_str(),
         );
-        self.hdr_liq.sync_styled(
+        self.hdr_liq.set_text(
             ui.window,
-            lang.text("widget.prediction_market.liquidity"),
-            h_end.clone(),
+            lang.text("widget.prediction_market.liquidity").as_str(),
         );
-        self.hdr_spread.sync_styled(
+        self.hdr_spread.set_text(
             ui.window,
-            lang.text("widget.prediction_market.scanner.spread"),
-            h_end.clone(),
+            lang.text("widget.prediction_market.scanner.spread")
+                .as_str(),
         );
-        self.hdr_apy.sync_styled(
+        self.hdr_apy.set_text(
             ui.window,
-            lang.text("widget.prediction_market.scanner.implied_apy"),
-            h_end,
+            lang.text("widget.prediction_market.scanner.implied_apy")
+                .as_str(),
         );
-        for s in &mut self.slots {
-            s.title_text.invalidate_style();
-            s.prob_text.invalidate_style();
-            s.change_text.invalidate_style();
-            s.vol_text.invalidate_style();
-            s.ends_text.invalidate_style();
-            s.liq_text.invalidate_style();
-            s.spread_text.invalidate_style();
-            s.apy_text.invalidate_style();
-        }
+        self.last_sync_sig = None;
     }
 
     pub fn sync(
@@ -828,16 +904,16 @@ impl ScannerView {
         });
         if cols != self.last_cols {
             self.last_cols = cols;
-            self.apply_column_visibility(ui.window, cols);
+            self.apply_header_column_visibility(ui.window, cols);
         }
 
         let total_rows = scanner.visible_len();
         if total_rows == 0 {
-            self.pool.clear();
-            for s in &mut self.slots {
-                deactivate_scanner_slot(ui.window, s);
-            }
-            self.sync_scrollbar_cached(ui.window, 0.0, 0.0, 0.0);
+            self.keys_scratch.clear();
+            self.last_scanner_ver = u64::MAX;
+            self.last_sync_sig = None;
+            self.row_events.borrow_mut().clear();
+            self.list.clear_content(ui.window);
             let any_loading = PREDICTION_VENUES.iter().any(|&v| {
                 filter.matches_venue(v)
                     && (matches!(scanner.venue_status(v), VenueScannerStatus::Loading)
@@ -887,192 +963,58 @@ impl ScannerView {
 
         self.sync_empty_state(ui, lang, ScannerEmptyKind::None, venue_states);
 
-        let eff_h = effective_row_height(SCANNER_ROW_H_PX, ui.window.scale().value());
-        self.row_h_cell.set(eff_h);
-        let vp_h = slot_rect.size.height.0.max(0.0);
-        let total_h = total_rows as f32 * eff_h;
-        let max_scroll = (total_h - vp_h).max(0.0);
-        self.scroll_y = clamp_f32(self.scroll_y, 0.0, max_scroll);
-
-        let first_idx = ((self.scroll_y / eff_h).floor().max(0.0) as usize).min(total_rows);
-        let vis_count = compute_visible_pool_count(vp_h, eff_h, 2, 16);
-        let end_idx = (first_idx + vis_count).min(total_rows);
-        self.ensure_slots(ui, total_rows.min(vis_count));
-
-        self.pool.reconcile((first_idx..end_idx).filter_map(|ri| {
-            scanner
-                .visible_entry(ri)
-                .map(|e| hash_event_key(&e.card.event))
-        }));
-
-        for &vac in self.pool.vacated() {
-            deactivate_scanner_slot(ui.window, &mut self.slots[vac]);
+        let sc_ver = scanner.version();
+        let keys_dirty = self.last_scanner_ver != sc_ver || self.keys_scratch.len() != total_rows;
+        if keys_dirty {
+            self.last_scanner_ver = sc_ver;
+            self.keys_scratch.clear();
+            let mut evs = self.row_events.borrow_mut();
+            evs.clear();
+            self.keys_scratch.reserve(total_rows);
+            evs.reserve(total_rows);
+            for ri in 0..total_rows {
+                if let Some(entry) = scanner.visible_entry(ri) {
+                    self.keys_scratch.push(hash_event_key(&entry.card.event));
+                    evs.push(entry.card.event.clone());
+                }
+            }
         }
 
-        let theme = ui.theme.clone();
-        let p = theme.palette;
-        let locale = lang.current();
-        let title_style = title_ts(&theme);
-        let prob_style = num_ts(&theme, p.text_primary, true);
-        let vol_style = num_ts(&theme, p.text_secondary, false);
-        let muted_style = num_ts(&theme, p.text_muted, false);
-
-        let bindings_len = self.pool.bindings().len();
-        for bi in 0..bindings_len {
-            let binding = self.pool.bindings()[bi];
-            let row_idx = first_idx + binding.visible_index;
-            let Some(entry) = scanner.visible_entry(row_idx) else {
-                continue;
-            };
-            let card = &entry.card;
-            let slot = &mut self.slots[binding.slot];
-            let local_y = row_idx as f32 * eff_h - self.scroll_y;
-
-            if !slot.active || (slot.last_y - local_y).abs() > 0.05 {
-                ui.window
-                    .set_motion_scalar(slot.row_node, PropertyKind::TranslateY, local_y);
-                slot.last_y = local_y;
-            }
-            if !slot.active {
-                slot.active = true;
-                ui.window
-                    .set_motion_scalar(slot.row_node, PropertyKind::Opacity, 1.0);
-                ui.window.set_pointer_transparent(slot.row_node, false);
-                ui.window.set_a11y_hidden(slot.row_node, false);
-            }
-
-            let title = if filter.ai_translate_enabled {
-                let key = format_smolstr!("ev:{}", card.event.event_id);
-                translations
-                    .get(locale, key.as_str())
-                    .map(SmolStr::new)
-                    .unwrap_or_else(|| card.title.clone())
-            } else {
-                card.title.clone()
-            };
-            {
-                let mut bound = slot.bound_event.borrow_mut();
-                if bound.as_ref().is_none_or(|(ev, _)| ev != &card.event) {
-                    *bound = Some((card.event.clone(), card.title.clone()));
-                    slot.last_click_s.set(-10.0);
-                }
-            }
-
-            Icon::new(venue_brand_icon(card.event.route.venue))
-                .icon_size(IconSize::Xs)
-                .color(p.text_secondary)
-                .update_node(ui.window, slot.venue_icon, p.text_secondary);
-
-            slot.title_text
-                .sync_styled(ui.window, title, title_style.clone());
-
-            let oracle_info = match card.oracle_status {
-                PredictionOracleStatus::Disputed => Some((
-                    lang.text("widget.prediction_market.oracle.disputed"),
-                    BadgeTone::Danger,
-                )),
-                PredictionOracleStatus::Proposed => Some((
-                    lang.text("widget.prediction_market.oracle.proposed"),
-                    BadgeTone::Warning,
-                )),
-                PredictionOracleStatus::Resolved => Some((
-                    lang.text("widget.prediction_market.oracle.resolved"),
-                    BadgeTone::Neutral,
-                )),
-                PredictionOracleStatus::Active => None,
-            };
-            match oracle_info {
-                Some((lbl, tone)) => {
-                    slot.oracle_badge.set_content(ui.window, lbl, tone, &theme);
-                    if !slot.oracle_shown {
-                        slot.oracle_shown = true;
-                        let _ = ui.window.set_layout_style(
-                            slot.oracle_badge.root(),
-                            LayoutStyle::default()
-                                .row()
-                                .align_center()
-                                .height(px(18.0))
-                                .padding(LogicalEdges::xy(px(5.0), px(0.0)))
-                                .flex_shrink(0.0),
-                        );
-                    }
-                }
-                None => {
-                    if slot.oracle_shown {
-                        slot.oracle_shown = false;
-                        let _ = ui.window.set_layout_style(
-                            slot.oracle_badge.root(),
-                            LayoutStyle::default().display_none(),
-                        );
-                    }
-                }
-            }
-
-            let prob_txt = entry.top_prob.map_or_else(
-                || SmolStr::new_static("--"),
-                |pr| format_odds(pr, OddsUnit::Percent),
-            );
-            slot.prob_text
-                .sync_styled(ui.window, prob_txt, prob_style.clone());
-
-            let raw_chg = card
-                .change_24h
-                .and_then(|d| rust_decimal::prelude::ToPrimitive::to_f64(&d))
-                .filter(|v| v.is_finite());
-            let (chg_txt, chg_col) = match raw_chg {
-                Some(d) => (format_delta_pp(d), theme.market_color(d >= 0.0)),
-                None => (SmolStr::new_static("--"), p.text_dim),
-            };
-            slot.change_text
-                .sync_styled(ui.window, chg_txt, num_ts(&theme, chg_col, false));
-
-            slot.vol_text.sync_styled(
-                ui.window,
-                format_compact_usd(entry.volume_24h_key),
-                vol_style.clone(),
-            );
-            let ends_txt = match entry.end_time_ms {
-                Some(end_ms) => format_countdown_localized(now_ms, end_ms, lang),
-                None => SmolStr::new_static("--"),
-            };
-            slot.ends_text
-                .sync_styled(ui.window, ends_txt, muted_style.clone());
-            slot.liq_text.sync_styled(
-                ui.window,
-                format_compact_usd(entry.liquidity_key),
-                muted_style.clone(),
-            );
-            let spr_txt = if entry.spread_key.is_finite() {
-                format_odds(entry.spread_key, OddsUnit::Percent)
-            } else {
-                SmolStr::new_static("--")
-            };
-            slot.spread_text
-                .sync_styled(ui.window, spr_txt, muted_style.clone());
-            let apy_col = if entry.carry_eligible {
-                p.accent
-            } else {
-                p.text_muted
-            };
-            slot.apy_text.sync_styled(
-                ui.window,
-                format_apy(entry.implied_apy_key),
-                num_ts(&theme, apy_col, false),
-            );
-        }
-
-        self.sync_scrollbar_cached(ui.window, vp_h, total_h, self.scroll_y);
-    }
-
-    fn sync_scrollbar_cached(&mut self, window: &mut Window, vp: f32, content: f32, offset: f32) {
-        if (self.last_sb_state.0 - vp).abs() <= 0.25
-            && (self.last_sb_state.1 - content).abs() <= 0.25
-            && (self.last_sb_state.2 - offset).abs() <= 0.25
+        let sync_sig = (
+            sc_ver,
+            translations.version(),
+            cols,
+            filter.ai_translate_enabled,
+            lang.current(),
+            now_ms / 60_000,
+        );
+        let mut bind_ctx = ScannerBindCtx {
+            lang,
+            locale: lang.current(),
+            cols,
+            ai_translate_enabled: filter.ai_translate_enabled,
+            translations,
+            now_ms,
+        };
+        if !keys_dirty
+            && self.last_sync_sig == Some(sync_sig)
+            && self.list.row_count() == self.keys_scratch.len()
         {
-            return;
+            let _ = self.list.sync_scroll(
+                ui,
+                &[],
+                |row_idx| scanner.visible_entry(row_idx).expect("scanner entry"),
+                &mut bind_ctx,
+            );
+        } else {
+            self.last_sync_sig = Some(sync_sig);
+            self.list.sync_uniform(
+                ui,
+                &self.keys_scratch,
+                |row_idx| scanner.visible_entry(row_idx).expect("scanner entry"),
+                &mut bind_ctx,
+            );
         }
-        self.last_sb_state = (vp, content, offset);
-        self.scrollbar.sync(window, vp, content, offset);
     }
 
     fn sync_venue_cta_banner(
@@ -1320,7 +1262,7 @@ impl ScannerView {
         }
     }
 
-    fn apply_column_visibility(&mut self, window: &mut Window, cols: ScannerColumns) {
+    fn apply_header_column_visibility(&mut self, window: &mut Window, cols: ScannerColumns) {
         let _ =
             window.set_layout_style(self.hdr_change.node(), change_col_layout(cols.show_change));
         let _ = window.set_layout_style(self.hdr_vol.node(), vol_col_layout(cols.show_vol));
@@ -1329,29 +1271,7 @@ impl ScannerView {
         let _ =
             window.set_layout_style(self.hdr_spread.node(), spread_col_layout(cols.show_spread));
         let _ = window.set_layout_style(self.hdr_apy.node(), apy_col_layout(cols.show_apy));
-        for s in &self.slots {
-            let _ =
-                window.set_layout_style(s.change_text.node(), change_col_layout(cols.show_change));
-            let _ = window.set_layout_style(s.vol_text.node(), vol_col_layout(cols.show_vol));
-            let _ = window.set_layout_style(s.ends_text.node(), ends_col_layout(cols.show_ends));
-            let _ = window.set_layout_style(s.liq_text.node(), liq_col_layout(cols.show_liq));
-            let _ =
-                window.set_layout_style(s.spread_text.node(), spread_col_layout(cols.show_spread));
-            let _ = window.set_layout_style(s.apy_text.node(), apy_col_layout(cols.show_apy));
-        }
     }
-}
-
-fn deactivate_scanner_slot(window: &mut Window, slot: &mut ScannerRowSlot) {
-    if !slot.active {
-        return;
-    }
-    slot.active = false;
-    slot.last_y = f32::NAN;
-    *slot.bound_event.borrow_mut() = None;
-    window.set_motion_scalar(slot.row_node, PropertyKind::Opacity, 0.0);
-    window.set_pointer_transparent(slot.row_node, true);
-    window.set_a11y_hidden(slot.row_node, true);
 }
 
 fn venue_state_code(v: VenueId, tracker: &VenueStateTracker) -> (VenueId, u8, bool) {
@@ -1412,13 +1332,10 @@ fn scanner_header_layout() -> LayoutStyle {
         .overflow_hidden()
 }
 
-fn scanner_row_layout(h: f32) -> LayoutStyle {
+fn scanner_row_inner_layout() -> LayoutStyle {
     LayoutStyle::default()
         .row()
-        .absolute()
-        .inset_xy(px(0.0), px(0.0))
-        .width_percent(1.0)
-        .height(px(h))
+        .fill()
         .padding(LogicalEdges::xy(px(8.0), px(0.0)))
         .align_center()
         .gap(px(6.0), px(0.0))
@@ -1497,25 +1414,5 @@ fn header_ts(theme: &Theme, align: TextAlign) -> TextStyle {
     ts.wrap = TextWrap::NoWrap;
     ts.overflow = TextOverflow::Ellipsis;
     ts.max_lines = Some(1);
-    ts
-}
-
-fn title_ts(theme: &Theme) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::ControlLabel, theme.palette.text_primary);
-    ts.align = TextAlign::Start;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn num_ts(theme: &Theme, color: Color, bold: bool) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::NumericCompact, color);
-    if bold {
-        ts.font_weight = 600;
-    }
-    ts.align = TextAlign::End;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
     ts
 }

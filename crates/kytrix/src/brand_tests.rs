@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
 use ui::{
+    context::UiContext,
+    controls::icon::IconName,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalSize, ScaleFactor, px},
     theme::Theme,
 };

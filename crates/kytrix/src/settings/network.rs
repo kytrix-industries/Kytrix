@@ -8,21 +8,20 @@ use i18n::locale::Locale;
 use kytrix_client::endpoints::ROUTE_X_MEDIA;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
+        card::SectionCard,
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
-        forms::{FormField, SectionCard, SettingRow},
+        forms::{FormField, SettingRow},
+        icon::IconName,
         input::SecretInput,
         overlay::{ConfirmDialog, ModalHandle, ModalPreset, ModalShell},
         select::{Combobox, Select, SelectOption},
+        surface::{EmptyState, Separator},
         toggle::{RadioGroup, RadioOption, Switch},
     },
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        surface::{EmptyState, Separator},
-    },
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},

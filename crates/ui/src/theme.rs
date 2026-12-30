@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     animation::{Easing, RepeatMode, TransitionCurve},
     color::Color,
-    event::CanvasBackdropMode,
+    event::WindowBackdropMode,
     math::{LogicalPoint, LogicalPx, fin_f32, px},
     reactive::{ReactiveRuntime, Signal},
     style::{FocusRingStyle, FontFamilyRole, ShadowStyle, VisualStyle},
@@ -11,7 +11,7 @@ use crate::{
     tooltip::TooltipStyle,
 };
 
-pub const CANVAS_RAW_BLUR_ALPHA: f32 = 0.76;
+pub const WINDOW_BACKDROP_RAW_BLUR_ALPHA: f32 = 0.76;
 pub const FLOATING_BACKDROP_BLUR_PX: f32 = 32.0;
 pub const MODAL_BACKDROP_BLUR_PX: f32 = 36.0;
 
@@ -98,13 +98,17 @@ impl IconSize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SurfaceRole {
-    Canvas = 0,
+    WindowBackdrop = 0,
     GlassPanel = 1,
     SectionCard = 2,
-    InputWell = 3,
-    Control = 4,
-    FlatRow = 5,
-    ChromeWell = 6,
+    ChromeWell = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ControlSurfaceRole {
+    InputWell = 0,
+    Control = 1,
+    FlatRow = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -269,8 +273,8 @@ macro_rules! define_palette {
 }
 
 define_palette! { |up, down, success, warning, danger, info, accent| {
-    canvas: Color = h(0x141418),
-    canvas_raw_blur: Color = rgba(20, 20, 24, CANVAS_RAW_BLUR_ALPHA),
+    window_backdrop: Color = h(0x141418),
+    window_backdrop_raw_blur: Color = rgba(20, 20, 24, WINDOW_BACKDROP_RAW_BLUR_ALPHA),
     glass_panel: Color = rgba(22, 22, 28, 0.54),
     chrome_well: Color = rgba(10, 10, 14, 0.28),
     chrome_well_hover: Color = rgba(10, 10, 14, 0.36),
@@ -387,11 +391,12 @@ pub struct Theme {
     pub chrome: ChromeHeights,
     pub control_geom: ControlGeometryTokens,
     pub motion: MotionTokens,
-    surfaces: [Arc<VisualStyle>; 7],
+    surfaces: [Arc<VisualStyle>; 4],
+    control_surfaces: [Arc<VisualStyle>; 3],
     overlay_surfaces: [Arc<VisualStyle>; 2],
 }
 
-fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 7] {
+fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 4] {
     let v = || VisualStyle::default();
     [
         Arc::new(v()),
@@ -401,14 +406,20 @@ fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 7
                 .with_border(px(1.0), p.border_glass_rim),
         ),
         Arc::new(v().with_background(p.section_card).with_radius(r.base)),
-        Arc::new(v().with_background(p.input_well).with_radius(r.base)),
-        Arc::new(v().with_background(p.control).with_radius(r.base)),
-        Arc::new(v().with_radius(r.base)),
         Arc::new(
             v().with_background(p.chrome_well)
                 .with_radius(r.base)
                 .with_border(px(1.0), p.border_glass_rim),
         ),
+    ]
+}
+
+fn build_control_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 3] {
+    let v = || VisualStyle::default();
+    [
+        Arc::new(v().with_background(p.input_well).with_radius(r.base)),
+        Arc::new(v().with_background(p.control).with_radius(r.base)),
+        Arc::new(v().with_radius(r.base)),
     ]
 }
 
@@ -439,6 +450,7 @@ impl Theme {
             RadiusTokens::default(),
         );
         let surfaces = build_surfaces(&palette, &radius);
+        let control_surfaces = build_control_surfaces(&palette, &radius);
         let overlay_surfaces = build_overlay_surfaces(&palette, &radius);
         Arc::new(Self {
             config,
@@ -449,6 +461,7 @@ impl Theme {
             control_geom: ControlGeometryTokens::default(),
             motion: MotionTokens::default(),
             surfaces,
+            control_surfaces,
             overlay_surfaces,
         })
     }
@@ -474,15 +487,27 @@ impl Theme {
             backdrop_blur: px(FLOATING_BACKDROP_BLUR_PX),
         }
     }
+    #[inline]
     pub(crate) fn surface_visual_arc(&self, role: SurfaceRole) -> Arc<VisualStyle> {
         Arc::clone(&self.surfaces[role as usize])
     }
+    #[inline]
     pub fn surface_visual(&self, role: SurfaceRole) -> VisualStyle {
         (*self.surfaces[role as usize]).clone()
     }
+    #[inline]
+    pub(crate) fn control_surface_visual_arc(&self, role: ControlSurfaceRole) -> Arc<VisualStyle> {
+        Arc::clone(&self.control_surfaces[role as usize])
+    }
+    #[inline]
+    pub(crate) fn control_surface_visual(&self, role: ControlSurfaceRole) -> VisualStyle {
+        (*self.control_surfaces[role as usize]).clone()
+    }
+    #[inline]
     pub(crate) fn overlay_surface_visual_arc(&self, role: OverlaySurfaceRole) -> Arc<VisualStyle> {
         Arc::clone(&self.overlay_surfaces[role as usize])
     }
+    #[inline]
     pub(crate) fn overlay_surface_visual(&self, role: OverlaySurfaceRole) -> VisualStyle {
         (*self.overlay_surfaces[role as usize]).clone()
     }
@@ -513,11 +538,11 @@ impl Theme {
         }
         ts
     }
-    pub const fn resolved_canvas_color(&self, mode: CanvasBackdropMode) -> Color {
+    pub const fn resolved_window_backdrop_color(&self, mode: WindowBackdropMode) -> Color {
         match mode {
-            CanvasBackdropMode::Opaque => self.palette.canvas,
-            CanvasBackdropMode::RawBlur => self.palette.canvas_raw_blur,
-            CanvasBackdropMode::PreTintedMaterial => Color::TRANSPARENT,
+            WindowBackdropMode::Opaque => self.palette.window_backdrop,
+            WindowBackdropMode::RawBlur => self.palette.window_backdrop_raw_blur,
+            WindowBackdropMode::PreTintedMaterial => Color::TRANSPARENT,
         }
     }
     pub fn market_color(&self, positive: bool) -> Color {

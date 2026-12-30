@@ -58,7 +58,7 @@ use windows::{
 use crate::{
     capacity::{MAX_IN_FLIGHT_FRAMES, surface_err},
     error::RenderError,
-    packet::{EffectQuad, GpuBrandLoader, GpuChartGlow, GpuChartVertex, GpuClipEntry, TexQuad},
+    packet::{EffectQuad, GpuBrandLoader, GpuCanvasGlow, GpuCanvasVertex, GpuClipEntry, TexQuad},
 };
 
 pub(crate) const FRAME_RING_SLOTS: usize = MAX_IN_FLIGHT_FRAMES;
@@ -1029,10 +1029,12 @@ pub(crate) struct SceneGpuBuffers {
     pub clips: DefaultBuffer,
     pub quads: DefaultBuffer,
     pub tex_quads: DefaultBuffer,
-    pub chart_vb: DefaultBuffer,
-    pub chart_ib: DefaultBuffer,
-    pub chart_metas: DefaultBuffer,
-    pub chart_glows: DefaultBuffer,
+    pub standalone_canvas_vb: DefaultBuffer,
+    pub standalone_canvas_ib: DefaultBuffer,
+    pub micro_canvas_vb: DefaultBuffer,
+    pub micro_canvas_ib: DefaultBuffer,
+    pub canvas_metas: DefaultBuffer,
+    pub canvas_glows: DefaultBuffer,
     pub brand_loaders: DefaultBuffer,
 }
 
@@ -1064,16 +1066,23 @@ impl SceneGpuBuffers {
                 srv_state,
             ),
             (
-                256 * size_of::<GpuChartVertex>() as u64,
-                size_of::<GpuChartVertex>() as u32,
+                256 * size_of::<GpuCanvasVertex>() as u64,
+                size_of::<GpuCanvasVertex>() as u32,
+                false,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            ),
+            (512 * 4, 4, false, D3D12_RESOURCE_STATE_INDEX_BUFFER),
+            (
+                256 * size_of::<GpuCanvasVertex>() as u64,
+                size_of::<GpuCanvasVertex>() as u32,
                 false,
                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
             ),
             (512 * 4, 4, false, D3D12_RESOURCE_STATE_INDEX_BUFFER),
             (16 * 16, 16, true, srv_state),
             (
-                16 * size_of::<GpuChartGlow>() as u64,
-                size_of::<GpuChartGlow>() as u32,
+                16 * size_of::<GpuCanvasGlow>() as u64,
+                size_of::<GpuCanvasGlow>() as u32,
                 true,
                 srv_state,
             ),
@@ -1102,10 +1111,12 @@ impl SceneGpuBuffers {
             clips: next(),
             quads: next(),
             tex_quads: next(),
-            chart_vb: next(),
-            chart_ib: next(),
-            chart_metas: next(),
-            chart_glows: next(),
+            standalone_canvas_vb: next(),
+            standalone_canvas_ib: next(),
+            micro_canvas_vb: next(),
+            micro_canvas_ib: next(),
+            canvas_metas: next(),
+            canvas_glows: next(),
             brand_loaders: next(),
         })
     }

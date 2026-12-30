@@ -6,8 +6,8 @@ use i18n::locale::Locale;
 use kytrix_model::memory::InMemoryKytrixHub;
 use smol_str::SmolStr;
 use ui::{
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, ScrollDelta, ScrollPhase},
-    kit::icon::IconName,
     math::{LogicalPoint, px},
 };
 use widget::headless::{

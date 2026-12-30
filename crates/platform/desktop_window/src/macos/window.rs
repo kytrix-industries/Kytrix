@@ -64,10 +64,10 @@ use crate::{
     error::WindowError,
     scroll::normalize_macos_wheel,
     types::{
-        A11ySyncCallbacks, Appearance, CanvasBackdropMode, ChromeLayout, CursorKind,
-        CursorRasterizer, Dispatcher, EditorImeSnapshot, KeyCode, KeyState, MacOsSurfaceHandle,
-        Modifiers, PointF, PointerButton, RawDrawableTakeFn, ScrollPhase, SizeF, WindowConfig,
-        WindowEvent, normalize_scale,
+        A11ySyncCallbacks, Appearance, ChromeLayout, CursorKind, CursorRasterizer, Dispatcher,
+        EditorImeSnapshot, KeyCode, KeyState, MacOsSurfaceHandle, Modifiers, PointF, PointerButton,
+        RawDrawableTakeFn, ScrollPhase, SizeF, WindowBackdropMode, WindowConfig, WindowEvent,
+        normalize_scale,
     },
 };
 
@@ -478,9 +478,9 @@ impl MacOsWindowShared {
     #[cfg(test)]
     pub(crate) fn new_for_frosted_test(frosted_backdrop: bool) -> Rc<Self> {
         let initial_mode = if frosted_backdrop {
-            CanvasBackdropMode::PreTintedMaterial
+            WindowBackdropMode::PreTintedMaterial
         } else {
-            CanvasBackdropMode::Opaque
+            WindowBackdropMode::Opaque
         };
         let metal_layer = CAMetalLayer::new();
         metal_layer.setOpaque(!initial_mode.is_translucent());
@@ -521,19 +521,19 @@ impl MacOsWindowShared {
         self.metal_layer.isOpaque()
     }
 
-    pub(crate) fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        CanvasBackdropMode::from_u8(self.backdrop_mode.load(Ordering::Acquire))
+    pub(crate) fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        WindowBackdropMode::from_u8(self.backdrop_mode.load(Ordering::Acquire))
     }
 
     pub(crate) fn sync_backdrop_mode(
         &self,
         window: Option<&NSWindow>,
-        next_mode: CanvasBackdropMode,
+        next_mode: WindowBackdropMode,
     ) -> bool {
         if !self.frosted_backdrop {
             return false;
         }
-        let prev = CanvasBackdropMode::from_u8(
+        let prev = WindowBackdropMode::from_u8(
             self.backdrop_mode.swap(next_mode.to_u8(), Ordering::AcqRel),
         );
         let translucent = next_mode.is_translucent();
@@ -547,7 +547,7 @@ impl MacOsWindowShared {
         if prev != next_mode {
             self.pending_inputs
                 .lock()
-                .push(WindowEvent::CanvasBackdropModeChanged(next_mode));
+                .push(WindowEvent::WindowBackdropModeChanged(next_mode));
             true
         } else {
             false
@@ -1243,8 +1243,8 @@ impl MacOsWindow {
             })
     }
 
-    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        self.shared.canvas_backdrop_mode()
+    pub fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        self.shared.window_backdrop_mode()
     }
 
     pub fn surface_handle(&self) -> MacOsSurfaceHandle {
@@ -1262,7 +1262,7 @@ impl MacOsWindow {
             display_link_attached,
             take_drawable,
             frosted_backdrop: self.shared.frosted_backdrop,
-            initial_backdrop_mode: self.shared.canvas_backdrop_mode(),
+            initial_backdrop_mode: self.shared.window_backdrop_mode(),
         }
     }
 
@@ -1364,7 +1364,7 @@ impl MacOsWindow {
 
     pub fn set_dark_mode(&self, dark: bool) {
         self.shared.dark_mode.store(dark, Ordering::Release);
-        update_window_background(&self.window, dark, self.canvas_backdrop_mode());
+        update_window_background(&self.window, dark, self.window_backdrop_mode());
         let name = unsafe {
             if dark {
                 NSAppearanceNameDarkAqua
@@ -1783,8 +1783,8 @@ impl MacOsWindowHost {
         true
     }
 
-    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        self.window.canvas_backdrop_mode()
+    pub fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        self.window.window_backdrop_mode()
     }
 
     pub fn macos_traffic_light_inset(&self) -> f32 {
@@ -1956,8 +1956,8 @@ impl MacOsHost {
         self.window.uses_macos_chrome()
     }
 
-    pub fn canvas_backdrop_mode(&self) -> CanvasBackdropMode {
-        self.window.canvas_backdrop_mode()
+    pub fn window_backdrop_mode(&self) -> WindowBackdropMode {
+        self.window.window_backdrop_mode()
     }
 
     pub fn macos_traffic_light_inset(&self) -> f32 {

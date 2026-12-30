@@ -13,7 +13,7 @@ use proptest::prelude::*;
 use smol_str::SmolStr;
 use time::{Date, Duration, Month, UtcOffset};
 use ui::{
-    chart::ChartLayer, finance::plot_frame::PlotRect, reactive::ReactiveRuntime, theme::Theme,
+    canvas::CanvasLayer, controls::plot::scale::PlotRect, reactive::ReactiveRuntime, theme::Theme,
 };
 use widget::{
     contract::Widget,
@@ -1569,7 +1569,7 @@ fn protocol_max_64x16384_stack_limit_and_scene_bar_bound() {
         .layers
         .iter()
         .filter_map(|layer| match layer {
-            ChartLayer::Bars(bars) => Some(bars.len()),
+            CanvasLayer::Bars(bars) => Some(bars.len()),
             _ => None,
         })
         .sum::<usize>();
@@ -1634,10 +1634,10 @@ fn single_day_total_only_and_negative_zero_scene_edge_cases() {
             .content
             .layers
             .iter()
-            .any(|l| matches!(l, ChartLayer::Bars(b) if b.len() == 1))
+            .any(|l| matches!(l, CanvasLayer::Bars(b) if b.len() == 1))
     );
     assert!(flow_single.content.layers.iter().any(
-        |l| matches!(l, ChartLayer::Discs(d) if d.len() == 1 && (d[0].radius - 3.0).abs() < 1e-6)
+        |l| matches!(l, CanvasLayer::Discs(d) if d.len() == 1 && (d[0].radius - 3.0).abs() < 1e-6)
     ));
 
     let hype_compare = resolve_issuers_compare_set(&hype, &[], 0, 1);
@@ -1655,7 +1655,7 @@ fn single_day_total_only_and_negative_zero_scene_edge_cases() {
     );
     let issuers_single_content = issuers_single.compose_content(None);
     assert!(issuers_single_content.layers.iter().any(
-        |l| matches!(l, ChartLayer::Discs(d) if d.len() == 1 && (d[0].radius - 3.0).abs() < 1e-6)
+        |l| matches!(l, CanvasLayer::Discs(d) if d.len() == 1 && (d[0].radius - 3.0).abs() < 1e-6)
     ));
 
     let sol = parsed.matrix(EtfAsset::Sol);
@@ -2270,11 +2270,11 @@ fn issuers_rebased_curves_compose_content_hover_and_counts_edge_cases() {
     }
 
     let static_len = base.static_layers.layers.len();
-    let collect_polylines = |content: &ui::chart::ChartContent| -> Vec<(f32, f32)> {
+    let collect_polylines = |content: &ui::canvas::CanvasContent| -> Vec<(f32, f32)> {
         content.layers[static_len..]
             .iter()
             .filter_map(|layer| match layer {
-                ChartLayer::Polyline(pl) => Some((pl.stroke_width.value(), pl.color.alpha())),
+                CanvasLayer::Polyline(pl) => Some((pl.stroke_width.value(), pl.color.alpha())),
                 _ => None,
             })
             .collect()

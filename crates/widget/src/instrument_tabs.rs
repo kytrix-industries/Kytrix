@@ -10,8 +10,10 @@ use serde::{
 use smol_str::SmolStr;
 use ui::{
     app::Window,
-    controls::menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
-    kit::icon::IconName,
+    controls::{
+        icon::IconName,
+        menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
+    },
     math::{LogicalPoint, px},
     tree::NodeId,
 };

@@ -16,7 +16,7 @@ use proptest::prelude::*;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::{ActiveBarGlowShape, BarStyle, ChartLayer},
+    canvas::{ActiveBarGlowShape, BarStyle, CanvasLayer},
     color::Color,
     math::{LogicalPoint, px},
     reactive::ReactiveRuntime,
@@ -2517,7 +2517,7 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
         .layers
         .iter()
         .find_map(|l| match l {
-            ChartLayer::Bars(b) => Some(b),
+            CanvasLayer::Bars(b) => Some(b),
             _ => None,
         })
         .expect("hollow base bars");
@@ -2536,13 +2536,13 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
     let live_hollow = main_hollow.live_content.as_ref().expect("live hollow");
     assert!(live_hollow.layers.iter().any(|l| matches!(
         l,
-        ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::HollowCandle { .. }) && g.color == up_col
+        CanvasLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::HollowCandle { .. }) && g.color == up_col
     )));
     assert!(
         !live_hollow
             .layers
             .iter()
-            .any(|l| matches!(l, ChartLayer::Discs(_))),
+            .any(|l| matches!(l, CanvasLayer::Discs(_))),
         "hollow candle must not emit redundant close-edge disc"
     );
 
@@ -2584,13 +2584,13 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
         .unwrap();
     assert!(candle_live.layers.iter().any(|l| matches!(
         l,
-        ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::SolidCandle { .. })
+        CanvasLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::SolidCandle { .. })
     )));
     assert!(
         !candle_live
             .layers
             .iter()
-            .any(|l| matches!(l, ChartLayer::Discs(_))),
+            .any(|l| matches!(l, CanvasLayer::Discs(_))),
         "candles must not emit redundant close-edge disc"
     );
 
@@ -2617,7 +2617,7 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
         .layers
         .iter()
         .find_map(|l| match l {
-            ChartLayer::Bars(b) => Some(b),
+            CanvasLayer::Bars(b) => Some(b),
             _ => None,
         })
         .expect("ohlc base bars");
@@ -2631,7 +2631,7 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
             .iter()
             .any(|l| matches!(
                 l,
-                ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::OhlcBar { .. })
+                CanvasLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::OhlcBar { .. })
             ))
     );
 
@@ -2664,25 +2664,25 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
                 .content
                 .layers
                 .iter()
-                .any(|l| matches!(l, ChartLayer::Mesh(_))),
+                .any(|l| matches!(l, CanvasLayer::Mesh(_))),
             "{line_style:?} must be pure line with zero area fill"
         );
         let base_accent_line = lmain.content.layers.iter().find_map(|l| match l {
-            ChartLayer::Polyline(pl) if pl.color == accent_col => Some(pl),
+            CanvasLayer::Polyline(pl) if pl.color == accent_col => Some(pl),
             _ => None,
         });
         assert!(base_accent_line.is_some());
         let llive = lmain.live_content.as_ref().unwrap();
         assert!(llive.layers.iter().any(|l| matches!(
             l,
-            ChartLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::SegmentTip { .. }) && g.color == accent_col
+            CanvasLayer::ActiveGlow(g) if matches!(g.shape, ActiveBarGlowShape::SegmentTip { .. }) && g.color == accent_col
         )));
         assert!(llive.layers.iter().any(|l| matches!(
             l,
-            ChartLayer::Discs(d) if d.len() == 1 && (d[0].radius - 2.5).abs() < 1e-4 && d[0].color == accent_col
+            CanvasLayer::Discs(d) if d.len() == 1 && (d[0].radius - 2.5).abs() < 1e-4 && d[0].color == accent_col
         )));
         let dashed_price_line = llive.layers.iter().find_map(|l| match l {
-            ChartLayer::Polyline(pl) if pl.dash.is_some() => Some(pl),
+            CanvasLayer::Polyline(pl) if pl.dash.is_some() => Some(pl),
             _ => None,
         });
         assert!(dashed_price_line.is_some());
@@ -2700,7 +2700,7 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
                 .layers
                 .iter()
                 .find_map(|l| match l {
-                    ChartLayer::Polyline(pl) if pl.color == accent_col => Some(pl),
+                    CanvasLayer::Polyline(pl) if pl.color == accent_col => Some(pl),
                     _ => None,
                 })
                 .expect("step live segment");
@@ -2747,7 +2747,7 @@ fn scene_all_five_chart_styles_semantics_glow_and_fast_path_equivalence() {
                 .unwrap()
                 .layers
                 .iter()
-                .any(|l| matches!(l, ChartLayer::ActiveGlow(_))),
+                .any(|l| matches!(l, CanvasLayer::ActiveGlow(_))),
             "historical anchor mode must emit zero live glow for {style:?}"
         );
     }

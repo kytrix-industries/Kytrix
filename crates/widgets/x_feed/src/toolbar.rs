@@ -10,22 +10,20 @@ use market_model::venue::VenueId;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         forms::SettingRow,
+        icon::{Icon, IconName},
         input::{SearchInput, SearchInputHandle, TextInput, TextInputHandle},
-        navigation::ScrollArea,
         overlay::{Popover, PopoverHandle},
         pane::PaneToolbar,
+        scroll_area::ScrollArea,
+        surface::Separator,
         toggle::{RadioGroup, RadioGroupHandle, RadioOption, Switch, SwitchHandle},
     },
     event::KeyCode,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::Separator,
-    },
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextWrap},

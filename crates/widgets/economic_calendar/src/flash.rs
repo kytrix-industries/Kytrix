@@ -8,6 +8,14 @@ pub const CALENDAR_FLASH_PEAK_OPACITY: f32 = 0.32;
 const MAX_TRACKED_FLASHES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveCalendarFlash {
+    pub outcome: BeatOutcome,
+    pub opacity: f32,
+    pub remaining_s: f64,
+    pub trigger_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CalendarSlotFlashAction {
     TriggerFresh {
         outcome: BeatOutcome,
@@ -110,6 +118,27 @@ impl CalendarFlashTracker {
             .get(event_id)
             .filter(|gate| now_s < gate.active_until_s)
             .map(|gate| gate.outcome)
+    }
+
+    pub fn active_gate(
+        &self,
+        event_id: &str,
+        now_s: f64,
+        reduce_motion: bool,
+    ) -> Option<ActiveCalendarFlash> {
+        if reduce_motion || !now_s.is_finite() {
+            return None;
+        }
+        let gate = self.gates.get(event_id).copied()?;
+        if now_s >= gate.active_until_s {
+            return None;
+        }
+        Some(ActiveCalendarFlash {
+            outcome: gate.outcome,
+            opacity: gate.opacity_at(now_s),
+            remaining_s: (gate.active_until_s - now_s).max(0.0),
+            trigger_seq: gate.trigger_seq,
+        })
     }
 
     pub fn has_active(&self, now_s: f64, reduce_motion: bool) -> bool {

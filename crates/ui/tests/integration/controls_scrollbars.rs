@@ -1,14 +1,16 @@
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use ui::{
+    context::{UiContext, WindowBackdropRoot},
     controls::{
-        navigation::ScrollArea,
-        scrollbar::{OverlayScrollbar, WHEEL_HOLD_DELAY_S},
-        virtual_list::{VirtualList, VirtualListModel},
+        scroll_area::{ScrollArea, ScrollbarMetrics},
+        virtual_list::{
+            ListOverlayState, RowBindMeta, RowExtent, RowSlot, RowSlotHost, VirtualList,
+            VirtualListConfig,
+        },
     },
     event::{InputKind, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, surface::CanvasRoot},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::{LayoutStyle, VisualStyle},
     theme::{TextRole, Theme},
@@ -26,10 +28,10 @@ fn overlay_scrollbar_hover_expand_drag_wheel_pulse_and_axes_both() {
         )
         .expect("win");
     let theme = Theme::dark();
-    let (sa_both, sa_h, rev_sb, manual_sb) = {
+    let (sa_both, sa_h) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().row().gap(px(12.0), px(0.0)),
         );
@@ -56,50 +58,15 @@ fn overlay_scrollbar_hover_expand_drag_wheel_pulse_and_axes_both() {
                 .flex_shrink(0.0),
             VisualStyle::default(),
         );
-
-        let rev_host = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .size(px(200.0), px(200.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let rev_sb = OverlayScrollbar::vertical()
-            .reversed(true)
-            .mount(&mut ctx, rev_host, |_| {});
-
-        let host = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .size(px(180.0), px(180.0))
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        let manual_sb = OverlayScrollbar::horizontal().mount(&mut ctx, host, |_| {});
-        (sa_both, sa_h, rev_sb, manual_sb)
+        (sa_both, sa_h)
     };
     let _ = app.step_window(wid, 16.0).expect("init");
     {
         let w = app.window_mut(wid).expect("w");
-        manual_sb.sync(w, 180.0, 1200.0, 0.0);
-        manual_sb.sync(w, 180.0, f32::NAN, 0.0);
-        manual_sb.sync(w, 180.0, 100.5, 0.0);
-        manual_sb.sync(w, 180.0, 100.51, 0.0);
-        manual_sb.sync(w, 180.0, 90.0, 0.0);
-        manual_sb.sync(w, 180.0, 1200.0, 50.0);
-        manual_sb.sync_theme(w, &theme);
-        rev_sb.sync(w, 200.0, 800.0, 100.0);
+        sa_both.sync_theme(w, &theme);
         sa_h.sync_theme(w, &theme);
-        let _ = (
-            manual_sb.thumb(),
-            manual_sb.is_visible(),
-            manual_sb.is_expanded(),
-            manual_sb.is_dragging(),
-        );
     }
-    let _ = app.step_window(wid, 16.0).expect("threshold syncs");
+    let _ = app.step_window(wid, 16.0).expect("theme sync");
 
     let host_r = app
         .window(wid)
@@ -115,20 +82,13 @@ fn overlay_scrollbar_hover_expand_drag_wheel_pulse_and_axes_both() {
             modifiers: Modifiers::empty(),
         },
     );
-    for dt in [16.0, WHEEL_HOLD_DELAY_S * 1000.0 + 20.0, 120.0, 200.0] {
+    for dt in [16.0, 520.0, 120.0, 200.0] {
         let out = app.step_window(wid, dt).expect("wheel");
         assert!(!out.did_layout);
     }
 
-    let sb_v = sa_both.vertical_scrollbar().expect("v sb").clone();
-    let hit_r = app
-        .window(wid)
-        .expect("w")
-        .node_motion(sb_v.hit_target())
-        .rect_override()
-        .expect("hit rect");
-    let hx = hit_r[0] + hit_r[2] * 0.5;
-    let hy = hit_r[1] + hit_r[3] * 0.5;
+    let hx = host_r.origin.x.0 + host_r.size.width.0 - ScrollbarMetrics::EDGE_INSET_PX - 2.0;
+    let hy = host_r.origin.y.0 + 28.0;
 
     app.inject_input(
         wid,
@@ -178,7 +138,46 @@ fn overlay_scrollbar_hover_expand_drag_wheel_pulse_and_axes_both() {
         },
     );
     let _ = app.step_window(wid, 16.0).expect("up");
-    assert!(sa_both.horizontal_scrollbar().is_some());
+    assert!(sa_both.is_vertical_scrollbar_visible());
+    assert!(sa_both.is_horizontal_scrollbar_visible());
+}
+
+struct IntegrationListRow {
+    label: ui::controls::text::RetainedTextHandle,
+}
+
+impl RowSlot for IntegrationListRow {
+    type Item<'a> = usize;
+    type Context<'a> = ();
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let label = ui::controls::text::RetainedText::new(
+            ui::controls::text::RetainedTextMode::FixedBox,
+            TextRole::Body,
+            ctx.theme.palette.text_primary,
+        )
+        .mount(ctx, host.row_node, "");
+        Self { label }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        _meta: &RowBindMeta,
+        item: Self::Item<'_>,
+        _user: &mut Self::Context<'_>,
+    ) {
+        let _ = self
+            .label
+            .set_text(ctx.window, format!("Row {item}").as_str());
+    }
+
+    fn deactivate_slot(&mut self, _window: &mut ui::app::Window) {}
+
+    fn sync_theme(&mut self, window: &mut ui::app::Window, theme: &Theme) {
+        self.label
+            .sync_theme(window, theme, theme.palette.text_primary);
+    }
 }
 
 #[test]
@@ -192,41 +191,47 @@ fn virtual_list_named_scroll_empty_state_callbacks_and_shift_wheel() {
         )
         .expect("win");
     let scrolled = Rc::new(Cell::new(0u32));
-    let (vl, vl_empty) = {
+    let theme = Theme::dark();
+    let (mut vl, mut vl_empty) = {
         let w = app.window_mut(wid).expect("w");
-        let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let sc = Rc::clone(&scrolled);
-        let vl = VirtualList::new("items").separators(false).mount(
+        let vl = VirtualList::<usize, IntegrationListRow>::mount(
             &mut ctx,
             root,
-            Some(Rc::new(std::cell::RefCell::new(move |_| {
-                sc.set(sc.get() + 1)
-            }))),
-            Some(Rc::new(std::cell::RefCell::new(|_| {}))),
+            VirtualListConfig::new("items")
+                .extent(RowExtent::Uniform(28.0))
+                .separators(false)
+                .on_scroll(move |_| sc.set(sc.get() + 1)),
         );
-        let mut model = VirtualListModel::uniform(500, px(28.0), px(240.0));
-        model.scroll_by(f32::NAN);
-        let (range, _rows) = vl.sync_rows(&mut ctx, &model, |ctx, row_box, idx| {
-            ctx.mount_text(
-                row_box,
-                format!("Row {idx}"),
-                TextRole::Body,
-                ctx.theme.palette.text_primary,
-                LayoutStyle::default(),
-            );
-        });
-        assert!(!range.is_empty());
-
-        let vl_empty = VirtualList::default()
-            .empty_title("No rows")
-            .mount(&mut ctx, root, None, None);
-        let empty_model = VirtualListModel::uniform(0, px(28.0), px(120.0));
-        let (er, _) = vl_empty.sync_rows(&mut ctx, &empty_model, |_, _, _| {});
-        assert!(er.is_empty());
-        vl.sync_theme(ctx.window, &ctx.theme.clone());
+        let vl_empty = VirtualList::<usize, IntegrationListRow>::mount(
+            &mut ctx,
+            root,
+            VirtualListConfig::new("empty-items"),
+        );
         (vl, vl_empty)
     };
+    let _ = app.step_window(wid, 16.0).expect("layout");
+    let keys: Vec<usize> = (0..500).collect();
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        vl.scroll_by(ctx.window, f32::NAN);
+        vl.sync_uniform(&mut ctx, &keys, |idx| idx, &mut ());
+        assert!(!vl.visible_range().is_empty());
+
+        vl_empty.set_overlay_state(
+            ctx.window,
+            ListOverlayState::Empty {
+                title: "No rows".into(),
+                detail: "".into(),
+            },
+        );
+        vl_empty.sync_uniform(&mut ctx, &[], |idx| idx, &mut ());
+        assert!(vl_empty.visible_range().is_empty());
+        vl.sync_theme(ctx.window, &theme);
+    }
     let _ = app.step_window(wid, 16.0).expect("step");
     let vlr = app
         .window(wid)
@@ -235,5 +240,6 @@ fn virtual_list_named_scroll_empty_state_callbacks_and_shift_wheel() {
         .expect("vlr");
     app.scroll(wid, vlr.center().x.0, vlr.center().y.0, 0.0, 40.0);
     let _ = app.step_window(wid, 16.0).expect("scroll");
-    let _ = (vl.scrollbar(), vl_empty.root());
+    assert!(scrolled.get() >= 1);
+    let _ = (vl.is_scrollbar_visible(), vl_empty.root());
 }

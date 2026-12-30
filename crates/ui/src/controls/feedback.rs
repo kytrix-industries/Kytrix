@@ -10,13 +10,18 @@ use taffy::style::LengthPercentageAuto;
 use crate::{
     animation::{Easing, PropertyKind},
     app::Window,
-    chart::{ChartContent, ChartLayer, PolylineLayer},
+    canvas::{CanvasContent, CanvasLayer, PolylineLayer},
     color::Color,
-    interaction::{EventPhase, OverlayLayer, Propagation},
-    kit::{
-        context::{UiContext, bg_vis, col_g, ls, row_c, row_w},
+    context::UiContext,
+    controls::{
         icon::{Icon, IconName},
-        interactive::{OverlayDirection, OverlayTransition, is_activate},
+        overlay::{OverlayDirection, OverlayTransition},
+    },
+    interaction::{EventPhase, OverlayLayer, Propagation},
+    internal::{
+        interactive::is_activate,
+        layout_helpers::{bg_vis, col_g, ls, row_c, row_w},
+        motion_rect_sync::bind_motion_rect_sync,
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
     style::{Cursor, LayoutStyle, VisualStyle},
@@ -38,7 +43,7 @@ pub enum BadgeTone {
     Info,
 }
 
-fn badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color) {
+pub(crate) fn badge_tone_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color) {
     let p = theme.palette;
     match tone {
         BadgeTone::Neutral => (p.text_secondary, p.control),
@@ -50,6 +55,10 @@ fn badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color) {
         BadgeTone::Danger => (p.danger, p.danger_soft),
         BadgeTone::Info => (p.info, p.info_soft),
     }
+}
+
+fn badge_colors(theme: &Theme, tone: BadgeTone) -> (Color, Color) {
+    badge_tone_colors(theme, tone)
 }
 
 fn badge_text_style(
@@ -456,12 +465,6 @@ fn sync_ratio_bar_rects(
     win.set_motion_rect(down_node, down_rect);
 }
 
-fn ancestor_scroll_nodes(window: &Window, node: NodeId) -> Vec<NodeId> {
-    std::iter::successors(window.parent(node), |&n| window.parent(n))
-        .filter(|&n| window.scroll().get(n).is_some())
-        .collect()
-}
-
 #[derive(Clone, Debug)]
 pub struct ProgressBarHandle {
     root: NodeId,
@@ -538,17 +541,10 @@ impl ProgressBar {
         ctx.set_a11y_hidden(fill_node, true);
         ctx.window.set_motion_rect(fill_node, [0.0; 4]);
         let value = Rc::new(Cell::new(frac));
-        let val_lay = Rc::clone(&value);
-        ctx.window.on_layout_change(track, move |_, win| {
-            sync_progress_bar_rect(win, track, fill_node, val_lay.get());
+        let val_sync = Rc::clone(&value);
+        bind_motion_rect_sync(ctx.window, track, track, move |win| {
+            sync_progress_bar_rect(win, track, fill_node, val_sync.get());
         });
-        for anc in ancestor_scroll_nodes(ctx.window, track) {
-            let val_sc = Rc::clone(&value);
-            ctx.window
-                .on_scroll_change_owned(anc, track, move |_, win| {
-                    sync_progress_bar_rect(win, track, fill_node, val_sc.get());
-                });
-        }
         ProgressBarHandle {
             root: track,
             fill_node,
@@ -590,31 +586,53 @@ impl RatioBarHandle {
                 let track = self.root;
                 let up_node = self.up_node;
                 let down_node = self.down_node;
-                let ratio_lay = Rc::clone(&cell);
-                window.on_layout_change(track, move |_, win| {
-                    sync_ratio_bar_rects(win, track, up_node, down_node, ratio_lay.get());
+                let ratio_sync = Rc::clone(&cell);
+                bind_motion_rect_sync(window, track, track, move |win| {
+                    sync_ratio_bar_rects(win, track, up_node, down_node, ratio_sync.get());
                 });
-                for anc in ancestor_scroll_nodes(window, track) {
-                    let ratio_sc = Rc::clone(&cell);
-                    window.on_scroll_change_owned(anc, track, move |_, win| {
-                        sync_ratio_bar_rects(win, track, up_node, down_node, ratio_sc.get());
-                    });
-                }
                 self.gpu_ratio = Some(cell);
             }
         }
         sync_ratio_bar_rects(window, self.root, self.up_node, self.down_node, r);
         true
     }
+
+    pub fn set_colors(&mut self, window: &mut Window, leading: Color, trailing: Color) {
+        if !window.is_alive(self.root) {
+            return;
+        }
+        let _ = window.set_visual_style(
+            self.up_node,
+            VisualStyle::default().with_background(leading),
+        );
+        let _ = window.set_visual_style(
+            self.down_node,
+            VisualStyle::default().with_background(trailing),
+        );
+    }
 }
 
 widget_struct! {
-    pub struct RatioBar { height: LogicalPx = px(4.0) }
+    pub struct RatioBar {
+        height: LogicalPx = px(4.0),
+        leading_color: Option<Color> = None,
+        trailing_color: Option<Color> = None,
+    }
     const new(up_ratio: f32 => up_ratio: f32 = up_ratio)
-    setters { const height: LogicalPx; }
+    setters {
+        const height: LogicalPx;
+        const_some leading_color: Color;
+        const_some trailing_color: Color;
+    }
 }
 
 impl RatioBar {
+    pub const fn colors(mut self, leading: Color, trailing: Color) -> Self {
+        self.leading_color = Some(leading);
+        self.trailing_color = Some(trailing);
+        self
+    }
+
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> RatioBarHandle {
         let r = clamp01(self.up_ratio);
         let gap = if r > 0.001 && 1.0 - r > 0.001 {
@@ -638,17 +656,21 @@ impl RatioBar {
                 ls().height_percent(1.0).width(px(0.0)).flex_shrink(0.0)
             }
         };
+        let lead_col = self.leading_color.unwrap_or(ctx.theme.palette.accent);
+        let trail_col = self
+            .trailing_color
+            .unwrap_or(ctx.theme.palette.control_hover);
         let up_node = ctx.mount_box(
             track,
             seg_lay(r),
-            VisualStyle::default().with_background(ctx.theme.palette.market_up),
+            VisualStyle::default().with_background(lead_col),
         );
         ctx.set_pointer_transparent(up_node);
         ctx.set_a11y_hidden(up_node, true);
         let down_node = ctx.mount_box(
             track,
             seg_lay(1.0 - r),
-            VisualStyle::default().with_background(ctx.theme.palette.market_down),
+            VisualStyle::default().with_background(trail_col),
         );
         ctx.set_pointer_transparent(down_node);
         ctx.set_a11y_hidden(down_node, true);
@@ -678,12 +700,12 @@ impl Spinner {
                 LogicalPoint::new(px(c + r * ca), px(c + r * sa))
             })
             .collect();
-        let mut chart = ChartContent::default();
-        chart.layers.push(ChartLayer::Polyline(
+        let mut chart = CanvasContent::default();
+        chart.layers.push(CanvasLayer::Polyline(
             PolylineLayer::new(pts, px(1.8), self.color.unwrap_or(ctx.theme.palette.accent))
                 .with_glow(3.0, 0.28),
         ));
-        let node = ctx.mount_chart(
+        let node = ctx.mount_canvas_internal(
             parent,
             chart,
             ls().size(self.size, self.size).flex_shrink(0.0),

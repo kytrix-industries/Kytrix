@@ -9,25 +9,21 @@ use kytrix_model::session::{AuthSessionState, OAuthProvider, PlanCode, SessionEn
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
-    chart::{ChartContent, ChartLayer, PolylineLayer},
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
+        card::{ActionCard, SectionCard},
         feedback::{Badge, BadgeHandle, BadgeTone},
-        forms::SectionCard,
+        icon::{Icon, IconName},
         overlay::{Popover, PopoverHandle},
     },
     interaction::{PopupAlign, PopupPlacement, PopupSide},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::{attach_row_motion, wire_click_handler},
-    },
-    math::{LogicalEdges, LogicalPoint, LogicalRect, ScaleFactor, clamp_f32, px},
+    math::{LogicalEdges, LogicalRect, ScaleFactor, px},
     resources::{ImageContent, ImageFit, ResourceId},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, IconSize, TextRole, Theme, ThemeConfig},
-    tree::{FocusPolicy, NodeId},
+    tree::NodeId,
 };
 
 use crate::{
@@ -437,30 +433,20 @@ fn mount_kytrix_popover_body(
     let sp = theme.spacing;
     let tr = input.tr;
 
-    let section_node = SectionCard::new()
-        .padding(LogicalEdges::all(sp.md))
-        .gap(sp.xs)
-        .mount(ctx, card);
-
-    let (is_signed_in, signed_in, signed_out) = match input.auth_state {
+    let (section_node, is_signed_in, signed_in, signed_out) = match input.auth_state {
         AuthSessionState::SignedIn(identity) => {
-            ctx.set_cursor(section_node, Cursor::Pointer);
-            ctx.set_focusable(section_node, FocusPolicy::TabStop);
-            ctx.set_a11y(
-                section_node,
-                accesskit::Role::Button,
-                tr.text("shell.settings.account_title"),
-                None,
-            );
-            attach_row_motion(ctx, section_node, p.section_card, false);
             let q_acc = Rc::clone(actions);
             let open_acc = Rc::clone(open_flag);
-            wire_click_handler(ctx, section_node, false, move || {
-                q_acc
-                    .borrow_mut()
-                    .push(KytrixPopoverAction::OpenAccountSettings);
-                open_acc.set(false);
-            });
+            let section_card = ActionCard::new(tr.text("shell.settings.account_title"))
+                .padding(LogicalEdges::all(sp.md))
+                .gap(sp.xs)
+                .mount_with(ctx, card, move || {
+                    q_acc
+                        .borrow_mut()
+                        .push(KytrixPopoverAction::OpenAccountSettings);
+                    open_acc.set(false);
+                });
+            let section_node = section_card.root();
 
             let col = ctx.mount_box(
                 section_node,
@@ -549,6 +535,7 @@ fn mount_kytrix_popover_body(
                 .set_pointer_transparent(channel_handle_node, true);
 
             (
+                section_node,
                 true,
                 Some(SignedInNodes {
                     avatar_node,
@@ -573,6 +560,10 @@ fn mount_kytrix_popover_body(
         AuthSessionState::SignedOut
         | AuthSessionState::Invalidated
         | AuthSessionState::RefreshOutcomeUnknown => {
+            let section_node = SectionCard::new()
+                .padding(LogicalEdges::all(sp.md))
+                .gap(sp.xs)
+                .mount(ctx, card);
             let col = ctx.mount_box(
                 section_node,
                 LayoutStyle::default()
@@ -594,7 +585,10 @@ fn mount_kytrix_popover_body(
                     .with_background(p.control)
                     .with_radius(theme.radius.pill),
             );
-            mount_user_silhouette(ctx, icon_ring, 24.0);
+            Icon::new(IconName::User)
+                .icon_size(IconSize::Lg)
+                .color(p.text_secondary)
+                .mount(ctx, icon_ring);
 
             let title_style = theme
                 .text_style(TextRole::SectionTitle, p.text_primary)
@@ -633,6 +627,7 @@ fn mount_kytrix_popover_body(
                 });
 
             (
+                section_node,
                 false,
                 None,
                 Some(SignedOutNodes {
@@ -896,42 +891,4 @@ fn channel_row_layout(gap_x: ui::math::LogicalPx, visible: bool) -> LayoutStyle 
         .gap(gap_x, px(0.0))
         .max_size(px(KYTRIX_POPOVER_WIDTH - 40.0), px(20.0));
     if visible { base } else { base.display_none() }
-}
-
-fn mount_user_silhouette(ctx: &mut UiContext<'_>, parent: NodeId, size: f32) -> NodeId {
-    let s = size.max(12.0);
-    let color = ctx.theme.palette.text_secondary;
-    let sw = px(clamp_f32(1.4 * (s / 16.0), 1.1, 2.0));
-    let mut content = ChartContent::default();
-
-    let mut head = Vec::with_capacity(14);
-    for i in 0..14 {
-        let a = (i as f32 / 14.0) * std::f32::consts::TAU;
-        head.push(LogicalPoint::new(
-            px((0.50 + 0.17 * a.cos()) * s),
-            px((0.34 + 0.17 * a.sin()) * s),
-        ));
-    }
-    content.layers.push(ChartLayer::Polyline(
-        PolylineLayer::new(head, sw, color).closed(true),
-    ));
-
-    let mut shoulders = Vec::with_capacity(11);
-    for i in 0..=10 {
-        let t = i as f32 / 10.0;
-        let angle = std::f32::consts::PI + t * std::f32::consts::PI;
-        shoulders.push(LogicalPoint::new(
-            px((0.50 + 0.30 * angle.cos()) * s),
-            px((0.84 + 0.22 * angle.sin()) * s),
-        ));
-    }
-    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        shoulders, sw, color,
-    )));
-
-    ctx.mount_chart(
-        parent,
-        content,
-        LayoutStyle::default().size(px(s), px(s)).flex_shrink(0.0),
-    )
 }

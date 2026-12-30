@@ -10,10 +10,12 @@ use kytrix_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::{ChartContent, ChartLayer},
+    canvas::{CanvasContent, CanvasLayer},
+    controls::{
+        icon::IconName,
+        plot::scale::{AxisScale, PlotRect},
+    },
     event::{KeyCode, Modifiers},
-    finance::plot_frame::PlotRect,
-    kit::icon::IconName,
     theme::Theme,
 };
 use widget::{
@@ -28,17 +30,14 @@ use widget_market_indices::{
     engine::DirectionFilter,
     model::TopicIdx,
     scene::{CompareSeriesInput, CompareYAxisMode, build_compare_base, solve_compare_y_axes},
-    view::{
-        table::{TableViewDom, TableWidthTier},
-        text_sync::effective_height,
-    },
+    view::table::{TableViewDom, TableWidthTier},
 };
 
 use crate::fixtures::{
     DEFAULT_NOW_MS, assert_no_overlap, build_custom_calendar_state, cat, click_listbox_option, def,
     entitled_session, find_visible_node_by_a11y_in, find_visible_text_in, is_descendant,
     large_catalog, make_harness, make_intraday, make_intraday_bond_bps, make_quote, right_click,
-    sample_catalog, seed_sample_quotes, selection_from_catalog, switch_view, ts,
+    sample_catalog, seed_sample_quotes, selection_from_catalog, snapped_height, switch_view, ts,
     wait_catalog_ready, wait_quote_ready, widget_ref,
 };
 
@@ -526,8 +525,8 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
             right_bps,
             ..
         } => {
-            let y_pct = plot.value_to_y(0.0, left_pct.min, left_pct.max);
-            let y_bps = plot.value_to_y(0.0, right_bps.min, right_bps.max);
+            let y_pct = plot.value_to_y(0.0, left_pct.min, left_pct.max, AxisScale::Linear);
+            let y_bps = plot.value_to_y(0.0, right_bps.min, right_bps.max, AxisScale::Linear);
             assert!(
                 (y_pct - y_bps).abs() <= 0.01,
                 "zero line mismatch: y_pct={y_pct} y_bps={y_bps}"
@@ -584,8 +583,8 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
             right_bps,
             ..
         } => {
-            let y_pct = plot.value_to_y(0.0, left_pct.min, left_pct.max);
-            let y_bps = plot.value_to_y(0.0, right_bps.min, right_bps.max);
+            let y_pct = plot.value_to_y(0.0, left_pct.min, left_pct.max, AxisScale::Linear);
+            let y_bps = plot.value_to_y(0.0, right_bps.min, right_bps.max, AxisScale::Linear);
             assert!(
                 (y_pct - y_bps).abs() <= 0.01,
                 "reverse zero line mismatch: y_pct={y_pct} y_bps={y_bps}"
@@ -596,7 +595,7 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
         other => panic!("expected DualPercentAndBps, got {other:?}"),
     }
 
-    let mut base = ChartContent::new();
+    let mut base = CanvasContent::new();
     let plot_data = build_compare_base(
         &asym_inputs,
         CompareAxis::Clock,
@@ -790,7 +789,7 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
         .base_chart_node();
     assert!(
         h.window()
-            .chart_content(cmp_base_node)
+            .canvas_content(cmp_base_node)
             .is_some_and(|c| !c.layers.is_empty())
     );
 
@@ -811,7 +810,7 @@ fn boundary_bond_yield_nan_inf_intraday_and_dual_y_alignment() {
     );
     assert!(
         h.window()
-            .chart_content(cmp_base_node)
+            .canvas_content(cmp_base_node)
             .is_some_and(|c| !c.layers.is_empty())
     );
     assert_not_contains_text(h.window(), "No intraday series available yet");
@@ -1171,7 +1170,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
     h.pump_until_idle(20);
     assert!(
         h.window()
-            .chart_content(overlay_node)
+            .canvas_content(overlay_node)
             .is_some_and(|c| !c.layers.is_empty())
     );
 
@@ -1200,7 +1199,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
         assert_eq!(body.base_build_count(), base_builds_0);
         assert!(
             h.window()
-                .chart_content(overlay_node)
+                .canvas_content(overlay_node)
                 .is_some_and(|c| !c.layers.is_empty())
         );
     }
@@ -1234,7 +1233,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
         h.pump_frames(3, 16.6);
         assert!(
             h.window()
-                .chart_content(overlay_node)
+                .canvas_content(overlay_node)
                 .is_some_and(|c| !c.layers.is_empty()),
             "inspector overlay cleared on tick {step}"
         );
@@ -1262,7 +1261,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
     h.pump_until_idle(20);
     assert!(
         h.window()
-            .chart_content(cmp_overlay)
+            .canvas_content(cmp_overlay)
             .is_some_and(|c| !c.layers.is_empty())
     );
 
@@ -1285,7 +1284,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
         );
         assert!(
             h.window()
-                .chart_content(cmp_overlay)
+                .canvas_content(cmp_overlay)
                 .is_some_and(|c| !c.layers.is_empty())
         );
     }
@@ -1319,7 +1318,7 @@ fn inspector_compare_icon_chart_line_and_live_tick_crosshair_persistence() {
         h.pump_frames(3, 16.6);
         assert!(
             h.window()
-                .chart_content(cmp_overlay)
+                .canvas_content(cmp_overlay)
                 .is_some_and(|c| !c.layers.is_empty()),
             "compare overlay cleared on tick {step}"
         );
@@ -1399,7 +1398,7 @@ fn hover_card_geometry_no_clip_no_overlap_across_topic_switches() {
             .preview_card()
             .root()
             .expect("visible preview card");
-        let card_r = harness.rect_of(preview_root);
+        let card_r = harness.visual_rect_of(preview_root);
         let texts: Vec<_> = harness
             .dom_nodes()
             .into_iter()
@@ -1465,8 +1464,8 @@ fn hover_card_geometry_no_clip_no_overlap_across_topic_switches() {
     };
 
     let tbl_slot = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
-    let eff_cat_h = effective_height(TableViewDom::CAT_HEADER_H_PX, 1.0);
-    let eff_row_h = effective_height(TableViewDom::ROW_H_PX, 1.0);
+    let eff_cat_h = snapped_height(TableViewDom::CAT_HEADER_H_PX, 1.0);
+    let eff_row_h = snapped_height(TableViewDom::ROW_H_PX, 1.0);
     h.hover(
         tbl_slot.origin.x.value() + 160.0,
         tbl_slot.origin.y.value() + eff_cat_h + eff_row_h * 0.5,
@@ -1982,7 +1981,7 @@ fn challenger_multihop_tab_switch_resize_hidden_filter_reverse_quote_frame1_pari
         assert_eq!(table.width_tier(), TableWidthTier::Narrow);
         let slot = table.table_slot();
         let slot_r = h.rect_of(slot);
-        let eff_row_h = effective_height(TableViewDom::ROW_H_PX, 1.0);
+        let eff_row_h = snapped_height(TableViewDom::ROW_H_PX, 1.0);
         let expected_rows = ((slot_r.size.height.value() / eff_row_h).floor() as usize).min(15);
         let visible_rows = h
             .dom_nodes()
@@ -1992,7 +1991,7 @@ fn challenger_multihop_tab_switch_resize_hidden_filter_reverse_quote_frame1_pari
                     && n.width > 100.0
                     && (n.height - eff_row_h).abs() <= 1.5
                     && is_descendant(h.window(), n.id, slot)
-                    && n.a11y_role == Some(accesskit::Role::Row)
+                    && n.a11y_role == Some(accesskit::Role::ListItem)
                     && n.y + n.height >= slot_r.origin.y.value()
                     && n.y <= slot_r.origin.y.value() + slot_r.size.height.value() + 1.0
             })
@@ -2036,14 +2035,17 @@ fn challenger_multihop_tab_switch_resize_hidden_filter_reverse_quote_frame1_pari
             })
             .count();
         assert_eq!(card_count, 16);
-        let chart = h
-            .window()
-            .chart_content(grid.grid_chart_node())
-            .expect("grid chart");
-        let sparks = chart
-            .layers
-            .iter()
-            .filter(|l| matches!(l, ChartLayer::Polyline(p) if p.dash.is_none()))
+        let sparks = grid
+            .visible_sparkline_nodes()
+            .into_iter()
+            .filter(|&(_, spark_node)| {
+                h.window().canvas_content(spark_node).is_some_and(|chart| {
+                    chart
+                        .layers
+                        .iter()
+                        .any(|l| matches!(l, CanvasLayer::Polyline(p) if p.dash.is_none() && !p.points.is_empty()))
+                })
+            })
             .count();
         assert_eq!(sparks, 16);
     }

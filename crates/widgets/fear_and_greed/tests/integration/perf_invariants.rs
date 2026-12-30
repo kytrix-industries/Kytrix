@@ -320,11 +320,11 @@ fn twenty_one_zero_churn_structural_invariants() {
                 g.root(),
                 g.arc_node(),
                 g.needle_node(),
-                g.score_node(),
+                g.value_node(),
                 g.label_node(),
             ),
-            w.chart_content(g.arc_node()).map(|c| c.version),
-            w.chart_content(g.needle_node()).map(|c| c.version),
+            w.canvas_content(g.arc_node()).map(|c| c.version),
+            w.canvas_content(g.needle_node()).map(|c| c.version),
         )
     };
     harness.set_reduce_motion(true);
@@ -343,11 +343,11 @@ fn twenty_one_zero_churn_structural_invariants() {
         let g = &widget_ref(&harness).overview_view().expect("ov").gauge;
         let w = harness.window();
         assert_eq!(
-            w.chart_content(g.arc_node()).map(|c| c.version),
+            w.canvas_content(g.arc_node()).map(|c| c.version),
             arc_ver_before
         );
         assert_eq!(
-            w.chart_content(g.needle_node()).map(|c| c.version),
+            w.canvas_content(g.needle_node()).map(|c| c.version),
             needle_ver_before
         );
         assert_eq!(
@@ -377,17 +377,17 @@ fn twenty_one_zero_churn_structural_invariants() {
                 g.root(),
                 g.arc_node(),
                 g.needle_node(),
-                g.score_node(),
+                g.value_node(),
                 g.label_node(),
             ),
             ov_gauge_ids
         );
         assert_ne!(
-            w.chart_content(g.arc_node()).map(|c| c.version),
+            w.canvas_content(g.arc_node()).map(|c| c.version),
             arc_ver_before
         );
         assert_eq!(
-            w.chart_content(g.needle_node()).map(|c| c.version),
+            w.canvas_content(g.needle_node()).map(|c| c.version),
             needle_ver_before
         );
         assert_eq!(
@@ -809,7 +809,7 @@ fn twenty_one_zero_churn_structural_invariants() {
             g.root(),
             g.arc_node(),
             g.needle_node(),
-            g.score_node(),
+            g.value_node(),
             g.label_node(),
         )
     };
@@ -823,7 +823,7 @@ fn twenty_one_zero_churn_structural_invariants() {
             g.root(),
             g.arc_node(),
             g.needle_node(),
-            g.score_node(),
+            g.value_node(),
             g.label_node(),
         )
     };
@@ -838,7 +838,7 @@ fn twenty_one_zero_churn_structural_invariants() {
             g.root(),
             g.arc_node(),
             g.needle_node(),
-            g.score_node(),
+            g.value_node(),
             g.label_node(),
         )
     };
@@ -853,7 +853,7 @@ fn twenty_one_zero_churn_structural_invariants() {
             g.root(),
             g.arc_node(),
             g.needle_node(),
-            g.score_node(),
+            g.value_node(),
             g.label_node(),
         )
     };

@@ -30,9 +30,9 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::Cursor,
     theme::MarketColorScheme,
@@ -852,7 +852,7 @@ fn watchlist_structural_invariants() {
             .expect("wl");
         (
             harness.rect_of(wl.table_slot_node()),
-            harness.rect_of(wl.row_node(0).expect("row 0")),
+            harness.visual_rect_of(wl.row_node(0).expect("row 0")),
         )
     };
     let click_pt = LogicalPoint::new(
@@ -907,8 +907,7 @@ fn watchlist_structural_invariants() {
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&pane_id)
             .expect("wl");
-        let expected_backdrop = 3 + wl.mounted_row_slots();
-        if harness.window().children(wl.backdrop_layer_node()).len() != expected_backdrop {
+        if harness.window().children(wl.backdrop_layer_node()).len() != 3 {
             selection_violations += 1;
         }
     }

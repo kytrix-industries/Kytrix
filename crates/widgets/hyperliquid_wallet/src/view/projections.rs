@@ -1,3 +1,4 @@
+use data_core::address::EvmAddress;
 use i18n::translate::Translate;
 use market_model::{
     hyperliquid::{
@@ -1912,20 +1913,60 @@ pub fn build_live_feed_rows_from_events(
     let h_notional = tr.text("widget.hyperliquid_wallet.activity.notional");
     let h_pnl = tr.text("widget.hyperliquid_wallet.activity.closed_pnl");
     let h_time = tr.text("widget.hyperliquid_wallet.activity.time");
+    let mut last_wallet: Option<(EvmAddress, SmolStr)> = None;
+    let mut last_minute: Option<(i64, SmolStr)> = None;
+    let mut dir_cache: [Option<SmolStr>; 4] = [None, None, None, None];
     filtered
         .into_iter()
         .map(|ev| {
-            let w_lbl = book
-                .wallet(ev.wallet)
-                .map(|w| w.display_name())
-                .unwrap_or_else(|| format_short_address(ev.wallet));
+            let w_lbl = match &last_wallet {
+                Some((addr, lbl)) if *addr == ev.wallet => lbl.clone(),
+                _ => {
+                    let lbl = book
+                        .wallet(ev.wallet)
+                        .map(|w| w.display_name())
+                        .unwrap_or_else(|| format_short_address(ev.wallet));
+                    last_wallet = Some((ev.wallet, lbl.clone()));
+                    lbl
+                }
+            };
             let coin_str = ev.coin.clone().unwrap_or_else(dash);
-            let dir_str = ev
-                .direction
-                .map(|d| fill_dir_label(Some(d), tr))
-                .or_else(|| ev.transfer_direction.map(|d| transfer_dir_label(d, tr)))
-                .unwrap_or_else(|| ev.kind_label.clone());
-            let time_str = format_cross_day_timestamp(ev.timestamp, tz);
+            let dir_str = match ev.direction {
+                Some(HyperliquidFillDirection::OpenLong) => dir_cache[0]
+                    .get_or_insert_with(|| {
+                        fill_dir_label(Some(HyperliquidFillDirection::OpenLong), tr)
+                    })
+                    .clone(),
+                Some(HyperliquidFillDirection::OpenShort) => dir_cache[1]
+                    .get_or_insert_with(|| {
+                        fill_dir_label(Some(HyperliquidFillDirection::OpenShort), tr)
+                    })
+                    .clone(),
+                Some(HyperliquidFillDirection::CloseLong) => dir_cache[2]
+                    .get_or_insert_with(|| {
+                        fill_dir_label(Some(HyperliquidFillDirection::CloseLong), tr)
+                    })
+                    .clone(),
+                Some(HyperliquidFillDirection::CloseShort) => dir_cache[3]
+                    .get_or_insert_with(|| {
+                        fill_dir_label(Some(HyperliquidFillDirection::CloseShort), tr)
+                    })
+                    .clone(),
+                Some(other) => fill_dir_label(Some(other), tr),
+                None => ev
+                    .transfer_direction
+                    .map(|d| transfer_dir_label(d, tr))
+                    .unwrap_or_else(|| ev.kind_label.clone()),
+            };
+            let minute_bucket = ev.timestamp.as_secs().div_euclid(60);
+            let time_str = match &last_minute {
+                Some((m, s)) if *m == minute_bucket => s.clone(),
+                _ => {
+                    let s = format_cross_day_timestamp(ev.timestamp, tz);
+                    last_minute = Some((minute_bucket, s.clone()));
+                    s
+                }
+            };
             let px_str = ev
                 .price
                 .map_or_else(dash, |p| format_price_with_tick(p, None));

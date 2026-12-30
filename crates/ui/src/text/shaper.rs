@@ -27,6 +27,40 @@ use crate::{
     tree::NodeId,
 };
 
+pub fn same_tabular_width_shape(a: &str, b: &str) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && a.len() == b.len()
+        && a.is_ascii()
+        && b.is_ascii()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| (x.is_ascii_digit() && y.is_ascii_digit()) || x == y)
+}
+
+pub fn same_mono_width_shape(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let mut ia = a.chars();
+    let mut ib = b.chars();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                let mono_pair = matches!(ca, ' '..='~') && matches!(cb, ' '..='~');
+                if !mono_pair && ca != cb {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 macro_rules! def_enums {
     ($($name:ident { $($(#[$m:meta])* $v:ident),* $(,)? })*) => {
         $(#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub enum $name { $($(#[$m])* $v,)* })*

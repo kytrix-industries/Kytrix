@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use i18n::{locale::Locale, translate::Translate};
 use ui::{
+    context::UiContext,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::context::UiContext,
     math::{LogicalSize, ScaleFactor, px},
     style::{LayoutStyle, VisualStyle},
     theme::{Theme, ThemeConfig},

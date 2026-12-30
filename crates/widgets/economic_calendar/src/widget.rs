@@ -11,7 +11,7 @@ use kytrix_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    kit::icon::IconName,
+    controls::icon::IconName,
     math::{LogicalPoint, clamp_f32},
     runtime::types::Dispatcher,
     theme::MarketColorScheme,
@@ -91,6 +91,8 @@ pub struct EconomicCalendarWidget {
     detail_loading: bool,
     detail_error: Option<EconomicCalendarError>,
     model_dirty: bool,
+    values_dirty: bool,
+    last_rebuild_minute: i64,
     scroll_dirty: bool,
     styles_dirty: bool,
     toolbar_dirty: bool,
@@ -537,15 +539,25 @@ impl EconomicCalendarWidget {
                     if diff.invalidated_open_detail {
                         self.request_open_detail(true, now_ms);
                     }
+                    let values_only = diff.values_only_incremental
+                        && self.engine.view_rebuild_count() > 0
+                        && self.engine.active_is_live
+                        && !self.model_dirty
+                        && now_ms.as_i64().div_euclid(60_000) == self.last_rebuild_minute;
                     if let Some(acc) = alert_diff.as_mut() {
                         acc.baseline_loaded |= diff.baseline_loaded;
                         acc.invalidated_open_detail |= diff.invalidated_open_detail;
+                        acc.values_only_incremental &= diff.values_only_incremental;
                         acc.landed_events.extend(diff.landed_events);
                     } else {
                         alert_diff = Some(diff);
                     }
                     self.status_dirty = true;
-                    self.model_dirty = true;
+                    if values_only {
+                        self.values_dirty = true;
+                    } else {
+                        self.model_dirty = true;
+                    }
                     self.inspector_dirty = true;
                     self.wake_schedule_dirty = true;
                     self.view.invalidate_row_hover_cache();
@@ -1052,10 +1064,10 @@ impl EconomicCalendarWidget {
                 self.open_inspector_for_selected(ctx);
                 self.model_dirty = true;
             }
-            ViewAction::ScrollDelta(delta_y) => {
+            ViewAction::ScrollBy(dy) => {
                 let (_, vp_h, _) = self.view.measure_list_viewport(ctx.ui.window);
-                let max_y = (self.engine.total_height - vp_h).max(0.0);
-                let next_y = clamp_f32(self.scroll_y + delta_y, 0.0, max_y);
+                let max_y = self.view.max_scroll_y(&self.engine, vp_h);
+                let next_y = clamp_f32(self.scroll_y + dy, 0.0, max_y);
                 if (next_y - self.scroll_y).abs() > 0.01 {
                     self.scroll_y = next_y;
                     self.user_scrolled = true;
@@ -1066,7 +1078,7 @@ impl EconomicCalendarWidget {
             }
             ViewAction::ScrollToY(target_y) => {
                 let (_, vp_h, _) = self.view.measure_list_viewport(ctx.ui.window);
-                let max_y = (self.engine.total_height - vp_h).max(0.0);
+                let max_y = self.view.max_scroll_y(&self.engine, vp_h);
                 let next_y = clamp_f32(target_y, 0.0, max_y);
                 if (next_y - self.scroll_y).abs() > 0.01 {
                     self.scroll_y = next_y;
@@ -1092,17 +1104,13 @@ impl EconomicCalendarWidget {
                     self.wake_schedule_dirty = true;
                 }
             }
-            ViewAction::ClickRow(slot_idx) => {
-                if let Some(eid) = self.view.row_slot_event_id(slot_idx).map(SmolStr::new) {
+            ViewAction::ClickRow(row_idx) => {
+                if let Some(ev) = self.engine.row_event(row_idx) {
+                    let eid = ev.raw.event_id.clone();
                     let theme = ctx.ui.theme.clone();
                     self.view.hide_row_hover(ctx.ui.window, &theme);
                     self.selected_event_id = Some(eid);
                     self.open_inspector_for_selected(ctx);
-                }
-            }
-            ViewAction::TogglePinRow(slot_idx) => {
-                if let Some(eid) = self.view.row_slot_event_id(slot_idx).map(SmolStr::new) {
-                    self.toggle_pin_by_id(eid.as_str(), ctx, now_ms);
                 }
             }
             ViewAction::OpenRowContextMenu(pos) => {
@@ -1476,7 +1484,7 @@ impl EconomicCalendarWidget {
             );
         }
 
-        let was_model_dirty = self.model_dirty;
+        let was_model_dirty = self.model_dirty || self.values_dirty;
         let need_model_sync = self.model_dirty || self.styles_dirty || tier_changed;
         let need_list_sync = need_model_sync || self.scroll_dirty;
         if need_list_sync {
@@ -1491,6 +1499,7 @@ impl EconomicCalendarWidget {
                     now_ms,
                     heights,
                 );
+                self.last_rebuild_minute = now_ms.as_i64().div_euclid(60_000);
                 if !self.auto_now_applied
                     && !self.user_scrolled
                     && self.scroll_y == 0.0
@@ -1527,6 +1536,7 @@ impl EconomicCalendarWidget {
                 now_above,
                 self.styles_dirty || tier_changed,
             );
+            self.scroll_y = self.view.list_scroll_y();
 
             if need_model_sync {
                 let total_in_range = self
@@ -1560,8 +1570,47 @@ impl EconomicCalendarWidget {
             }
 
             self.model_dirty = false;
+            self.values_dirty = false;
             self.scroll_dirty = false;
             self.styles_dirty = false;
+            self.wake_schedule_dirty = true;
+        } else if self.values_dirty {
+            self.values_dirty = false;
+            self.view.rebind_visible_list(
+                &mut ctx.ui,
+                &ctx.host.language,
+                &self.engine,
+                &self.config,
+                &mut self.flash_tracker,
+                self.selected_event_id.as_deref(),
+                self.last_time_zone,
+                now_ms,
+            );
+            let total_in_range = self
+                .engine
+                .active_dataset()
+                .map(|ds| {
+                    ds.events
+                        .iter()
+                        .filter(|ev| {
+                            ev.local_date >= self.active_from && ev.local_date <= self.active_to
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            let synced_at = self
+                .engine
+                .active_dataset()
+                .map_or(now_ms, |ds| ds.updated_at_ms);
+            self.view.sync_footer(
+                ctx.ui.window,
+                &ctx.host.language,
+                self.engine.matched_events,
+                total_in_range,
+                self.engine.active_is_live,
+                synced_at,
+                self.last_time_zone,
+            );
             self.wake_schedule_dirty = true;
         }
 
@@ -1822,6 +1871,8 @@ impl Widget for EconomicCalendarWidget {
             detail_loading: false,
             detail_error: None,
             model_dirty: true,
+            values_dirty: false,
+            last_rebuild_minute: i64::MIN,
             scroll_dirty: false,
             styles_dirty: true,
             toolbar_dirty: false,

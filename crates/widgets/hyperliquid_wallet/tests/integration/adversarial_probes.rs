@@ -7,7 +7,7 @@ use ui::{
     event::{KeyCode, Modifiers},
     math::{LogicalSize, ScaleFactor, px},
 };
-use widget::headless::assertions::{assert_no_zero_size_charts, assert_not_blank};
+use widget::headless::assertions::{assert_no_zero_size_canvases, assert_not_blank};
 use widget_hyperliquid_wallet::{
     address_book::{HyperliquidAddressBookStore, WalletDraft},
     config::{ActiveScope, ActivitySubTab, DomainTab, HyperliquidWalletConfig},
@@ -64,7 +64,7 @@ fn probe_extreme_narrow_and_fractional_dpr_resize_storm_all_tabs() {
             env.harness.pump_until_idle(30);
             assert_not_blank(&env.harness.readback());
             env.harness.assert_rendered_text_integrity();
-            assert_no_zero_size_charts(env.harness.window());
+            assert_no_zero_size_canvases(env.harness.window());
         }
     }
 }
@@ -196,7 +196,7 @@ fn probe_degenerate_analytics_series_empty_single_point_flat_and_all_negative() 
         hydrate_all_seeded_wallets(&mut env, &[addr(1)]);
         assert_not_blank(&env.harness.readback());
         env.harness.assert_rendered_text_integrity();
-        assert_no_zero_size_charts(env.harness.window());
+        assert_no_zero_size_canvases(env.harness.window());
 
         let eq_host = hl_widget(&env.harness, &env.harness.primary_pane)
             .analytics()

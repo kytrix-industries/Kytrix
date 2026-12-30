@@ -8,27 +8,24 @@ use i18n::{locale::Locale, translate::Translate};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
-    color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
+        icon::{Icon, IconName},
         input::TextInput,
-        navigation::ScrollArea,
+        list_item::ListItem,
         overlay::{Popover, PopoverHandle},
+        scroll_area::ScrollArea,
+        surface::Separator,
     },
     event::KeyCode,
     interaction::{EventPhase, PopupAlign, PopupPlacement, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::{attach_row_motion, wire_click_handler},
-        surface::Separator,
-    },
     math::{LogicalEdges, LogicalRect, LogicalSize, clamp_f32, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, ThemeConfig},
-    tree::{FocusPolicy, NodeId},
+    tree::NodeId,
 };
 use widget::{
     persistence::{WorkspaceEntry, WorkspaceId, WorkspaceNameError, validate_workspace_name},
@@ -787,121 +784,114 @@ fn mount_workspace_row(
     let theme = Arc::clone(&ctx.theme);
     let p = theme.palette;
     let sp = theme.spacing;
-    let rest_bg = if is_active {
-        p.accent_soft
-    } else {
-        Color::TRANSPARENT
-    };
-    let visual = VisualStyle::default()
-        .with_background(rest_bg)
-        .with_radius(theme.radius.base);
-    let row = ctx.mount_box(
-        parent,
-        LayoutStyle::default()
-            .row()
-            .width_percent(1.0)
-            .height(px(WORKSPACE_ROW_HEIGHT))
-            .padding(LogicalEdges::xy(sp.xs, px(0.0)))
-            .align_center()
-            .justify_between()
-            .gap(sp.xs, px(0.0))
-            .flex_shrink(0.0),
-        visual,
-    );
-    attach_row_motion(ctx, row, rest_bg, false);
-
-    let select_area = ctx.mount_box(
-        row,
-        LayoutStyle::default()
-            .row()
-            .align_center()
-            .gap(sp.sm, px(0.0))
-            .flex_grow(1.0)
-            .min_width(px(0.0))
-            .height_percent(1.0)
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ctx.set_cursor(select_area, Cursor::Pointer);
-    ctx.set_focusable(select_area, FocusPolicy::TabStop);
     let ev_sw = Rc::clone(events);
     let sw_id = entry.id.clone();
-    wire_click_handler(ctx, select_area, false, move || {
-        ev_sw
-            .borrow_mut()
-            .push(InternalEvent::Switch(sw_id.clone()));
-    });
 
-    if idx < 9 {
-        Icon::new(workspace_icon_for_index(idx))
-            .size(IconSize::Sm.px())
-            .color(if is_active { p.accent } else { p.text_muted })
-            .mount(ctx, select_area);
-    } else {
-        ctx.mount_box(
-            select_area,
-            LayoutStyle::default()
-                .size(IconSize::Sm.px(), IconSize::Sm.px())
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-    }
+    let _ = ListItem::new(entry.name.clone())
+        .height(px(WORKSPACE_ROW_HEIGHT))
+        .padding(LogicalEdges::xy(sp.xs, px(0.0)))
+        .gap(sp.xs)
+        .selected(is_active)
+        .mount_custom_with(
+            ctx,
+            parent,
+            |c, row| {
+                let select_area = c.mount_box(
+                    row,
+                    LayoutStyle::default()
+                        .row()
+                        .align_center()
+                        .gap(sp.sm, px(0.0))
+                        .flex_grow(1.0)
+                        .min_width(px(0.0))
+                        .height_percent(1.0)
+                        .overflow_hidden(),
+                    VisualStyle::default(),
+                );
+                c.window.set_pointer_transparent(select_area, true);
 
-    let name_style = theme
-        .text_style(
-            TextRole::ControlLabel,
-            if is_active {
-                p.text_primary
-            } else {
-                p.text_secondary
+                if idx < 9 {
+                    let ic = Icon::new(workspace_icon_for_index(idx))
+                        .size(IconSize::Sm.px())
+                        .color(if is_active { p.accent } else { p.text_muted })
+                        .mount(c, select_area);
+                    c.window.set_pointer_transparent(ic, true);
+                } else {
+                    let spacer = c.mount_box(
+                        select_area,
+                        LayoutStyle::default()
+                            .size(IconSize::Sm.px(), IconSize::Sm.px())
+                            .flex_shrink(0.0),
+                        VisualStyle::default(),
+                    );
+                    c.window.set_pointer_transparent(spacer, true);
+                }
+
+                let name_style = theme
+                    .text_style(
+                        TextRole::ControlLabel,
+                        if is_active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        },
+                    )
+                    .with_wrap(TextWrap::NoWrap)
+                    .with_overflow(TextOverflow::Ellipsis)
+                    .with_max_lines(Some(1));
+                let name_node = c.mount_text_styled(
+                    select_area,
+                    entry.name.clone(),
+                    name_style,
+                    LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
+                );
+                c.window.set_pointer_transparent(name_node, true);
+
+                let actions_row = c.mount_box(
+                    row,
+                    LayoutStyle::default()
+                        .row()
+                        .align_center()
+                        .gap(sp.xxs, px(0.0))
+                        .flex_shrink(0.0),
+                    VisualStyle::default(),
+                );
+                let ev_ren = Rc::clone(events);
+                let ren_id = entry.id.clone();
+                let ren_name = entry.name.clone();
+                Button::icon(
+                    IconName::PencilSimpleLine,
+                    tr.text("shell.workspace.rename"),
+                )
+                .size(ControlSize::Xs)
+                .tone(ButtonTone::Ghost)
+                .stop_pointer_down_propagation(true)
+                .mount_with(c, actions_row, move || {
+                    ev_ren
+                        .borrow_mut()
+                        .push(InternalEvent::BeginRename(ren_id.clone(), ren_name.clone()));
+                });
+
+                if allow_delete {
+                    let ev_del = Rc::clone(events);
+                    let del_id = entry.id.clone();
+                    Button::icon(IconName::Trash, tr.text("shell.workspace.delete"))
+                        .size(ControlSize::Xs)
+                        .tone(ButtonTone::Ghost)
+                        .stop_pointer_down_propagation(true)
+                        .mount_with(c, actions_row, move || {
+                            ev_del
+                                .borrow_mut()
+                                .push(InternalEvent::BeginDelete(del_id.clone()));
+                        });
+                }
             },
-        )
-        .with_wrap(TextWrap::NoWrap)
-        .with_overflow(TextOverflow::Ellipsis)
-        .with_max_lines(Some(1));
-    ctx.mount_text_styled(
-        select_area,
-        entry.name.clone(),
-        name_style,
-        LayoutStyle::default().flex_grow(1.0).min_width(px(0.0)),
-    );
-
-    let actions_row = ctx.mount_box(
-        row,
-        LayoutStyle::default()
-            .row()
-            .align_center()
-            .gap(sp.xxs, px(0.0))
-            .flex_shrink(0.0),
-        VisualStyle::default(),
-    );
-    let ev_ren = Rc::clone(events);
-    let ren_id = entry.id.clone();
-    let ren_name = entry.name.clone();
-    Button::icon(
-        IconName::PencilSimpleLine,
-        tr.text("shell.workspace.rename"),
-    )
-    .size(ControlSize::Xs)
-    .tone(ButtonTone::Ghost)
-    .mount_with(ctx, actions_row, move || {
-        ev_ren
-            .borrow_mut()
-            .push(InternalEvent::BeginRename(ren_id.clone(), ren_name.clone()));
-    });
-
-    if allow_delete {
-        let ev_del = Rc::clone(events);
-        let del_id = entry.id.clone();
-        Button::icon(IconName::Trash, tr.text("shell.workspace.delete"))
-            .size(ControlSize::Xs)
-            .tone(ButtonTone::Ghost)
-            .mount_with(ctx, actions_row, move || {
-                ev_del
+            move || {
+                ev_sw
                     .borrow_mut()
-                    .push(InternalEvent::BeginDelete(del_id.clone()));
-            });
-    }
+                    .push(InternalEvent::Switch(sw_id.clone()));
+            },
+        );
 }
 
 fn compute_scroll_height(entry_count: usize, viewport_height: f32) -> Option<f32> {

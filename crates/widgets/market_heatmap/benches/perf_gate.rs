@@ -33,10 +33,10 @@ use parking_lot::Mutex;
 use smol_str::SmolStr;
 use tokio::sync::watch;
 use ui::{
+    context::{UiContext, WindowBackdropRoot},
+    controls::treemap::{TREEMAP_GUTTER, TreemapItem, TreemapLayoutRect, fit_treemap_top_k},
     event::{InputKind, Modifiers},
-    finance::treemap::{TREEMAP_GUTTER, TreemapItem, TreemapLayoutRect, fit_treemap_top_k},
     headless::HeadlessBackend,
-    kit::{context::UiContext, surface::CanvasRoot},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
     runtime::types::Dispatcher,
@@ -915,7 +915,7 @@ fn main() {
             .expect("cd window");
         let theme = cd_theme.get_untracked(reactive);
         let mut ui = UiContext::new(window, theme);
-        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        let root = WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column().fill());
         mount_body(
             &mut ui,
             root,
@@ -1060,7 +1060,7 @@ fn main() {
             .expect("search window");
         let theme = search_theme.get_untracked(reactive);
         let mut ui = UiContext::new(window, theme);
-        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        let root = WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column().fill());
         mount_body(
             &mut ui,
             root,

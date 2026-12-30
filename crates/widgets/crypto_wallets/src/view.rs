@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use i18n::t;
@@ -8,38 +9,43 @@ use kytrix_model::domains::{WalletAssetKind, WalletChain, WalletSelection, Walle
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    animation::{Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
+    animation::{PropertyKind, SpringConfig, TransitionCurve},
     app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
+        floating_notice::{FloatingNotice, FloatingNoticeAnchor, FloatingNoticeHandle},
         forms::SettingRow,
+        icon::IconName,
         input::{NumberInput, NumberInputHandle, SearchInput, SearchInputHandle},
         menu::{ContextMenu, MenuEntry, MenuHandle, MenuItem},
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
         pane::{PaneFooter, PaneToolbar},
-        scrollbar::{OverlayScrollbar, OverlayScrollbarHandle},
+        row_fill::{RowFill, RowFillAnchor, RowFillHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
         select::{MultiSelect, MultiSelectHandle, Select, SelectHandle, SelectOption},
+        table::{
+            grid::{Table, TableConfig, TableHandle},
+            spec::TableBreakpoints,
+            text_cells::{NumericCell, NumericCellHandle, TextCell, TextCellHandle},
+        },
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
         toggle::{Switch, SwitchHandle},
-        virtual_list::KeyedSlotPool,
+        virtual_list::{HoverOverlay, RowBindMeta, RowClickKind, RowSlot, RowSlotHost},
     },
-    event::{KeyCode, PointerButton},
+    event::KeyCode,
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::{attach_button_motion, wire_click_handler},
-    },
     math::{
         LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px, scale_logical_length,
         snap_hairline_px,
     },
-    style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, Theme, blend_over},
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
+    theme::{ControlSize, TextRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
@@ -80,12 +86,16 @@ const REMINDER_POPOVER_WIDTH_PX: f32 = 360.0;
 const REMINDER_INPUT_WIDTH_PX: f32 = 140.0;
 const LARGE_ACCENT_WIDTH_PX: f32 = 2.0;
 const WHALE_ACCENT_WIDTH_PX: f32 = 3.0;
+const NORMAL_VOL_OPACITY_SCALE: f32 = 0.45;
+const LARGE_VOL_OPACITY_SCALE: f32 = 0.73;
 const DOMINANCE_BAR_HEIGHT_PX: f32 = 6.0;
 const DOMINANCE_GAP_PX: f32 = 1.5;
 const DOMINANCE_SPRING_STIFFNESS: f64 = 300.0;
-const HOVER_ROW_OPACITY: f32 = 0.036;
-const HOVER_EDGE_LINE_OPACITY: f32 = 0.45;
 const BANNER_ALLOWANCE_PX: f32 = 40.0;
+
+thread_local! {
+    static MOUNT_COMPACT: Cell<bool> = const { Cell::new(false) };
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ToolbarOverflowStage {
@@ -255,13 +265,11 @@ pub enum ViewAction {
     SetMinToastUsd(f64),
     ResetPopoverFilters,
     SelectSummaryWindow(SummaryWindow),
-    Scroll(f32),
-    SetScrollOffset(usize),
+    SetScrollPx(f32),
     JumpToLatest,
-    HoverMove(LogicalPoint),
-    HoverLeave,
-    ClickRow(LogicalPoint),
-    OpenRowContextMenu(LogicalPoint),
+    HoverRow(Option<(usize, u64)>),
+    ClickRow(usize, u64),
+    OpenRowContextMenu(usize, u64, LogicalPoint),
     ContextCopy(SmolStr),
     ContextOpenTx(WalletChain, SmolStr),
     ContextOpenToken(WalletChain, SmolStr),
@@ -277,101 +285,650 @@ pub enum ViewAction {
 #[derive(Clone, Copy, Debug)]
 pub struct SyncPoolParams {
     pub scroll_offset: usize,
+    pub scroll_y_override: Option<f32>,
     pub missed_live_count: usize,
-    pub cap: usize,
     pub tz_offset: UtcOffset,
     pub allow_flash: bool,
     pub force_styles: bool,
 }
 
-struct RowSlotDom {
-    volume_bar: NodeId,
-    flash_bar: NodeId,
-    tier_accent: NodeId,
+struct TransferRowBindCtx<'a> {
+    theme: &'a Theme,
+    lang: &'a LanguageState,
+    engine: &'a WalletEngine,
+    tz_offset: UtcOffset,
+    force_styles: bool,
+    bar_inset: f32,
+    range_start: usize,
+    flash_actions: &'a [SlotFlashAction],
+    eth_label: Option<SmolStr>,
+    sol_label: Option<SmolStr>,
+}
+
+struct TransferRowSlot {
+    volume_fill: RowFillHandle,
+    tier_accent: RowFillHandle,
+    flash: RowFlashHandle,
     row_node: NodeId,
     chain_badge_box: NodeId,
-    chain_badge_text: NodeId,
+    chain_badge_text: RetainedTextHandle,
     dir_badge_box: NodeId,
-    dir_badge_text: NodeId,
+    dir_badge_text: RetainedTextHandle,
     kind_badge_box: NodeId,
-    kind_badge_text: NodeId,
-    amount_node: NodeId,
-    usd_node: NodeId,
-    wide_parties_node: NodeId,
-    time_node: NodeId,
+    kind_badge_text: RetainedTextHandle,
+    amount: RetainedTextHandle,
+    usd: NumericCellHandle,
+    wide_parties: TextCellHandle,
+    time: NumericCellHandle,
     bottom_line: NodeId,
-    compact_parties_node: NodeId,
-    compact_kind_node: NodeId,
-    active: bool,
+    compact_parties: TextCellHandle,
+    compact_kind: RetainedTextHandle,
     bound_id: Option<u64>,
-    last_tier_mode: Option<ResponsiveTier>,
+    last_compact: Option<bool>,
     last_meta_rev: u64,
     last_chain: Option<WalletChain>,
     last_dir: Option<TransferDirection>,
     last_tx_kind: Option<WalletTxKind>,
     last_tier: TransferTier,
-    last_amount_text: SmolStr,
-    last_usd_text: SmolStr,
-    last_parties_text: SmolStr,
     last_kind_text: SmolStr,
-    last_compact_kind_text: SmolStr,
     last_ts: Option<i64>,
     last_tz_secs: i32,
     last_bar_tone: Option<FlashTone>,
     last_bar_tier: TransferTier,
-    last_flash_tone: Option<FlashTone>,
+    accent_visible: bool,
     flash_active: bool,
-    accent_width: f32,
-    bar_initialized: bool,
-    has_translate_y: bool,
-    last_translate_y: f32,
-    last_y: f32,
-    last_h: f32,
-    last_flash_x: f32,
-    last_flash_w: f32,
-    last_flash_y: f32,
-    last_flash_h: f32,
-    last_accent_x: f32,
-    last_accent_y: f32,
-    last_accent_h: f32,
-    last_bar_x: f32,
-    last_bar_w: f32,
     a11y_dirty: bool,
 }
 
-struct HoverOverlayPair {
-    row_veil: NodeId,
-    edge_line: NodeId,
-    visible: bool,
-    last_tone: Option<FlashTone>,
-}
+impl RowSlot for TransferRowSlot {
+    type Item<'a> = TransferMeta;
+    type Context<'a> = TransferRowBindCtx<'a>;
 
-struct JumpPillDom {
-    button: NodeId,
-    label: NodeId,
-    visible: bool,
-    last_text: SmolStr,
-}
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let theme = ctx.theme.clone();
+        let p = theme.palette;
+        let pos_col = theme.market_color(true);
+        let bar_inset = row_inset_logical(ctx.window);
+        let init_compact = MOUNT_COMPACT.with(Cell::get);
+        let init_tier = if init_compact {
+            ResponsiveTier::Compact
+        } else {
+            ResponsiveTier::Wide
+        };
 
-struct StreamPool {
-    slot: NodeId,
-    bars_layer: NodeId,
-    hover: HoverOverlayPair,
-    hover_slot: Option<usize>,
-    rows_layer: NodeId,
-    jump_pill: JumpPillDom,
-    scrollbar: OverlayScrollbarHandle,
-    row_h_cell: Rc<Cell<f32>>,
-    rows: Vec<RowSlotDom>,
-    keyed: KeyedSlotPool<u64>,
-    keyed_cap: usize,
-    visible_count: usize,
-    last_rect: LogicalRect,
-    last_tier: ResponsiveTier,
-    last_eff_row_h: f32,
-    prev_ids_scratch: Vec<Option<u64>>,
-    visible_scratch: Vec<TransferMeta>,
-    flash_scratch: Vec<SlotFlashAction>,
+        let volume_fill = RowFill::new(pos_col.with_opacity(NORMAL_VOL_OPACITY_SCALE))
+            .anchor(RowFillAnchor::Trailing)
+            .inset_y(px(bar_inset))
+            .min_width(2.0)
+            .gradient(true)
+            .gradient_opacities(Some((0.14, 0.30)))
+            .mount(ctx, host.backdrop_slot.fill_host);
+
+        let tier_accent = RowFill::new(pos_col)
+            .anchor(RowFillAnchor::Leading)
+            .inset_y(px(bar_inset))
+            .min_width(0.0)
+            .mount(ctx, host.backdrop_slot.fill_host);
+        ctx.window
+            .set_motion_scalar(tier_accent.node(), PropertyKind::Opacity, 0.0);
+
+        let flash = RowFlashHandle::mount_overlay(ctx, host.backdrop_slot.flash_host, pos_col);
+
+        ctx.set_a11y(
+            host.row_node,
+            accesskit::Role::Row,
+            SmolStr::new_static(""),
+            None,
+        );
+
+        let content_box = ctx.mount_box(
+            host.row_node,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .padding(LogicalEdges::xy(px(8.0), px(2.0)))
+                .justify_center()
+                .gap(px(0.0), px(2.0)),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(content_box, true);
+        ctx.set_a11y_hidden(content_box, true);
+
+        let top_line = ctx.mount_box(
+            content_box,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(22.0))
+                .align_center()
+                .gap(theme.spacing.xs, px(0.0))
+                .min_width(px(0.0)),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(top_line, true);
+
+        let chain_badge_box = ctx.mount_box(
+            top_line,
+            LayoutStyle::default()
+                .row()
+                .width(px(28.0))
+                .height(px(16.0))
+                .align_center()
+                .justify_center()
+                .flex_shrink(0.0),
+            VisualStyle::default()
+                .with_background(p.info_soft)
+                .with_radius(theme.radius.base),
+        );
+        ctx.window.set_pointer_transparent(chain_badge_box, true);
+        let chain_badge_text =
+            RetainedText::new(RetainedTextMode::FixedBox, TextRole::CompactLabel, p.info)
+                .align(TextAlign::Center)
+                .wrap(TextWrap::NoWrap)
+                .overflow(TextOverflow::Clip)
+                .pointer_transparent(true)
+                .layout(LayoutStyle::default().width_percent(1.0).flex_shrink(0.0))
+                .mount(ctx, chain_badge_box, "");
+
+        let dir_badge_box = ctx.mount_box(
+            top_line,
+            LayoutStyle::default()
+                .row()
+                .width(px(34.0))
+                .height(px(16.0))
+                .align_center()
+                .justify_center()
+                .flex_shrink(0.0),
+            VisualStyle::default()
+                .with_background(p.control)
+                .with_radius(theme.radius.base),
+        );
+        ctx.window.set_pointer_transparent(dir_badge_box, true);
+        let dir_badge_text = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::CompactLabel,
+            p.text_secondary,
+        )
+        .align(TextAlign::Center)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .pointer_transparent(true)
+        .layout(LayoutStyle::default().width_percent(1.0).flex_shrink(0.0))
+        .mount(ctx, dir_badge_box, "");
+
+        let kind_badge_box = ctx.mount_box(
+            top_line,
+            LayoutStyle::default()
+                .row()
+                .height(px(16.0))
+                .padding(LogicalEdges::xy(px(4.0), px(0.0)))
+                .align_center()
+                .justify_center()
+                .flex_shrink(0.0),
+            VisualStyle::default()
+                .with_background(p.control)
+                .with_radius(theme.radius.base),
+        );
+        ctx.window.set_pointer_transparent(kind_badge_box, true);
+        let kind_badge_text = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::CompactLabel,
+            p.text_secondary,
+        )
+        .align(TextAlign::Center)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .pointer_transparent(true)
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ctx, kind_badge_box, "");
+
+        let amount = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::Numeric,
+            p.text_primary,
+        )
+        .font_weight(600)
+        .align(TextAlign::Start)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_basis(px(0.0))
+                .min_width(px(0.0)),
+        )
+        .mount(ctx, top_line, "");
+
+        let usd = NumericCell::new(p.text_primary)
+            .role(TextRole::Numeric)
+            .align(TextAlign::End)
+            .layout(LayoutStyle::default().width(px(68.0)).flex_shrink(0.0))
+            .mount(ctx, top_line, "");
+
+        let wide_parties = TextCell::new(TextRole::Code, p.text_secondary)
+            .align(TextAlign::Start)
+            .layout(wide_parties_layout(init_tier))
+            .mount(ctx, top_line, "");
+
+        let time = NumericCell::new(p.text_muted)
+            .role(TextRole::NumericCompact)
+            .align(TextAlign::End)
+            .layout(LayoutStyle::default().width(px(58.0)).flex_shrink(0.0))
+            .mount(ctx, top_line, "");
+
+        let bottom_line = ctx.mount_box(
+            content_box,
+            compact_bottom_line_layout(init_tier),
+            VisualStyle::default(),
+        );
+        ctx.window.set_pointer_transparent(bottom_line, true);
+
+        let compact_parties = TextCell::new(TextRole::Code, p.text_secondary)
+            .align(TextAlign::Start)
+            .layout(
+                LayoutStyle::default()
+                    .flex_grow(1.0)
+                    .flex_basis(px(0.0))
+                    .min_width(px(0.0)),
+            )
+            .mount(ctx, bottom_line, "");
+
+        let compact_kind = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::Meta,
+            p.text_muted,
+        )
+        .align(TextAlign::End)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ctx, bottom_line, "");
+
+        Self {
+            volume_fill,
+            tier_accent,
+            flash,
+            row_node: host.row_node,
+            chain_badge_box,
+            chain_badge_text,
+            dir_badge_box,
+            dir_badge_text,
+            kind_badge_box,
+            kind_badge_text,
+            amount,
+            usd,
+            wide_parties,
+            time,
+            bottom_line,
+            compact_parties,
+            compact_kind,
+            bound_id: None,
+            last_compact: Some(init_compact),
+            last_meta_rev: u64::MAX,
+            last_chain: None,
+            last_dir: None,
+            last_tx_kind: None,
+            last_tier: TransferTier::Normal,
+            last_kind_text: SmolStr::new_static(""),
+            last_ts: None,
+            last_tz_secs: i32::MIN,
+            last_bar_tone: None,
+            last_bar_tier: TransferTier::Normal,
+            accent_visible: false,
+            flash_active: false,
+            a11y_dirty: false,
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        row: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        let theme = user.theme;
+        let p = theme.palette;
+        let tier_mode = if meta.compact {
+            ResponsiveTier::Compact
+        } else {
+            ResponsiveTier::Wide
+        };
+        let compact_changed = self.last_compact != Some(meta.compact);
+        if compact_changed {
+            let _ = ctx
+                .window
+                .set_layout_style(self.wide_parties.node(), wide_parties_layout(tier_mode));
+            let _ = ctx
+                .window
+                .set_layout_style(self.bottom_line, compact_bottom_line_layout(tier_mode));
+        }
+
+        let flash_tone = FlashTone::from_direction(row.direction());
+        let tone_col = tone_color(theme, flash_tone);
+        let tier = row.tier();
+        let vol_ratio = user.engine.format_volume_ratio(&row);
+        let tz_secs = user.tz_offset.whole_seconds();
+        let meta_rev = user.engine.meta_rev();
+
+        let content_changed = !meta.slot_reused
+            || user.force_styles
+            || self.bound_id != Some(row.id)
+            || compact_changed
+            || self.last_meta_rev != meta_rev;
+        let tz_changed = self.last_tz_secs != tz_secs;
+
+        if content_changed {
+            let chain = row.chain();
+            if user.force_styles || self.last_chain != Some(chain) {
+                self.last_chain = Some(chain);
+                let (c_lbl, c_fg, c_bg) = match chain {
+                    WalletChain::Ethereum => (
+                        user.eth_label
+                            .get_or_insert_with(|| {
+                                user.lang.text("widget.crypto_wallets.chain_eth")
+                            })
+                            .clone(),
+                        p.info,
+                        p.info_soft,
+                    ),
+                    WalletChain::Solana => (
+                        user.sol_label
+                            .get_or_insert_with(|| {
+                                user.lang.text("widget.crypto_wallets.chain_sol")
+                            })
+                            .clone(),
+                        p.accent,
+                        p.accent_soft,
+                    ),
+                };
+                let _ = ctx.window.set_visual_style(
+                    self.chain_badge_box,
+                    VisualStyle::default()
+                        .with_background(c_bg)
+                        .with_radius(theme.radius.base),
+                );
+                let _ = self
+                    .chain_badge_text
+                    .set_text_and_color(ctx.window, c_lbl.as_str(), c_fg);
+            }
+
+            let dir = row.direction();
+            if user.force_styles || self.last_dir != Some(dir) {
+                self.last_dir = Some(dir);
+                let (d_fg, d_bg) = direction_badge_colors(theme, dir);
+                let _ = ctx.window.set_visual_style(
+                    self.dir_badge_box,
+                    VisualStyle::default()
+                        .with_background(d_bg)
+                        .with_radius(theme.radius.base),
+                );
+                let _ = self
+                    .dir_badge_text
+                    .set_text_and_color(ctx.window, dir.badge_label(), d_fg);
+            }
+
+            let tx_kind = row.tx_kind();
+            if user.force_styles || self.last_tx_kind != Some(tx_kind) {
+                self.last_tx_kind = Some(tx_kind);
+                let kind_text = user.lang.text(tx_kind_label_key(tx_kind));
+                self.last_kind_text = kind_text.clone();
+                let _ = self
+                    .kind_badge_text
+                    .set_text(ctx.window, kind_text.as_str());
+            }
+
+            if meta.compact {
+                let asset_kind = row.asset_kind();
+                let full_kind = format_smolstr!(
+                    "{} · {}",
+                    user.lang.text(asset_kind_label_key(asset_kind)),
+                    self.last_kind_text
+                );
+                let _ = self.compact_kind.set_text(ctx.window, full_kind.as_str());
+            }
+
+            let sym = user
+                .engine
+                .tokens()
+                .get(row.token_id)
+                .map_or("", |t| t.symbol.as_str());
+            let amt = user
+                .engine
+                .payload(&row)
+                .map_or("--", |pl| pl.amount_display.as_str());
+            let amt_text = format_smolstr!("{amt} {sym}");
+            let _ = self.amount.set_text(ctx.window, amt_text.as_str());
+
+            let usd_text = if row.has_usd() {
+                format_compact_usd(row.usd_value)
+            } else {
+                SmolStr::new_static("--")
+            };
+            let usd_col = match tier {
+                TransferTier::Normal => p.text_primary,
+                TransferTier::Large | TransferTier::Whale => tone_col,
+            };
+            if user.force_styles || self.last_tier != tier {
+                let _ = self
+                    .usd
+                    .set_text_and_color(ctx.window, usd_text.as_str(), usd_col);
+            } else {
+                let _ = self.usd.set_text(ctx.window, usd_text.as_str());
+            }
+
+            let from_disp = user.engine.addresses().display_name(row.from_addr);
+            let to_disp = user.engine.addresses().display_name(row.to_addr);
+            let parties_text = format_smolstr!("{from_disp} → {to_disp}");
+            if meta.compact {
+                let _ = self
+                    .compact_parties
+                    .set_text(ctx.window, parties_text.as_str());
+            } else {
+                let _ = self
+                    .wide_parties
+                    .set_text(ctx.window, parties_text.as_str());
+            }
+
+            self.last_compact = Some(meta.compact);
+            self.last_meta_rev = meta_rev;
+            self.bound_id = Some(row.id);
+            self.last_tier = tier;
+            self.a11y_dirty = true;
+        }
+
+        let ts_changed = user.force_styles || self.last_ts != Some(row.timestamp_ms) || tz_changed;
+        let need_a11y = ctx.window.is_a11y_active()
+            && (content_changed || self.a11y_dirty || !meta.slot_reused);
+        if ts_changed || need_a11y {
+            let time_text = format_time_hms(row.timestamp_ms, user.tz_offset);
+            if need_a11y {
+                let sym = user
+                    .engine
+                    .tokens()
+                    .get(row.token_id)
+                    .map_or("", |t| t.symbol.as_str());
+                let amt = user
+                    .engine
+                    .payload(&row)
+                    .map_or("--", |pl| pl.amount_display.as_str());
+                let a11y = format_transfer_a11y(user.lang, amt, sym, time_text.as_str());
+                ctx.window
+                    .set_a11y(self.row_node, accesskit::Role::Row, a11y, None);
+                self.a11y_dirty = false;
+            }
+            if ts_changed {
+                let _ = self.time.set_text(ctx.window, time_text.as_str());
+                self.last_ts = Some(row.timestamp_ms);
+                self.last_tz_secs = tz_secs;
+            }
+        }
+
+        let rw = meta.row_rect[2];
+        let rh = meta.row_rect[3];
+        if rw.is_finite() && rw > 1.0 && rh.is_finite() && rh > 1.0 {
+            if user.force_styles
+                || self.last_bar_tone != Some(flash_tone)
+                || self.last_bar_tier != tier
+            {
+                let vol_col = match tier {
+                    TransferTier::Normal => tone_col.with_opacity(NORMAL_VOL_OPACITY_SCALE),
+                    TransferTier::Large => tone_col.with_opacity(LARGE_VOL_OPACITY_SCALE),
+                    TransferTier::Whale => tone_col,
+                };
+                self.volume_fill.set_color(ctx.window, vol_col);
+                self.tier_accent.set_color(ctx.window, tone_col);
+                self.last_bar_tone = Some(flash_tone);
+                self.last_bar_tier = tier;
+            }
+
+            self.volume_fill.set_inset_y(user.bar_inset);
+            let clamped_ratio = if vol_ratio.is_finite() && vol_ratio > 0.002 {
+                clamp_f32(vol_ratio, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            if clamped_ratio > 0.002 {
+                self.volume_fill
+                    .sync_geometry(ctx.window, meta.row_rect, clamped_ratio, false);
+            } else {
+                self.volume_fill.hide(ctx.window);
+            }
+
+            let want_accent_w = match tier {
+                TransferTier::Normal => 0.0,
+                TransferTier::Large => LARGE_ACCENT_WIDTH_PX,
+                TransferTier::Whale => WHALE_ACCENT_WIDTH_PX,
+            };
+            if want_accent_w > 0.0 {
+                self.tier_accent.set_inset_y(user.bar_inset);
+                let accent_ratio = clamp_f32(want_accent_w / rw, 0.0011, 1.0);
+                self.tier_accent
+                    .sync_geometry(ctx.window, meta.row_rect, accent_ratio, false);
+                if !self.accent_visible {
+                    ctx.window.set_motion_scalar(
+                        self.tier_accent.node(),
+                        PropertyKind::Opacity,
+                        1.0,
+                    );
+                    self.accent_visible = true;
+                }
+            } else {
+                self.tier_accent.hide(ctx.window);
+                if self.accent_visible {
+                    ctx.window.set_motion_scalar(
+                        self.tier_accent.node(),
+                        PropertyKind::Opacity,
+                        0.0,
+                    );
+                    self.accent_visible = false;
+                }
+            }
+
+            let flash_idx = meta.row_index.saturating_sub(user.range_start);
+            let flash_action = user
+                .flash_actions
+                .get(flash_idx)
+                .copied()
+                .unwrap_or(SlotFlashAction::EnsureOff);
+            match flash_action {
+                SlotFlashAction::TriggerFresh {
+                    tone,
+                    peak_opacity,
+                    duration_s,
+                } => {
+                    let col = tone_color(theme, tone);
+                    self.flash.trigger(
+                        ctx.window,
+                        Some(col),
+                        RowFlashSpec {
+                            peak_opacity,
+                            rest_opacity: 0.0,
+                            duration_s,
+                        },
+                    );
+                    self.flash_active = true;
+                }
+                SlotFlashAction::KeepRunning => {
+                    self.flash_active = true;
+                }
+                SlotFlashAction::TransferRemaining {
+                    tone,
+                    from_opacity,
+                    remaining_s,
+                } => {
+                    if from_opacity > 0.004 && remaining_s > 0.01 {
+                        let col = tone_color(theme, tone);
+                        self.flash.trigger(
+                            ctx.window,
+                            Some(col),
+                            RowFlashSpec {
+                                peak_opacity: from_opacity,
+                                rest_opacity: 0.0,
+                                duration_s: remaining_s,
+                            },
+                        );
+                        self.flash_active = true;
+                    } else if self.flash_active {
+                        self.flash.reset(ctx.window, 0.0);
+                        self.flash_active = false;
+                    }
+                }
+                SlotFlashAction::EnsureOff => {
+                    if self.flash_active {
+                        self.flash.reset(ctx.window, 0.0);
+                        self.flash_active = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        self.volume_fill.hide(window);
+        self.tier_accent.hide(window);
+        if self.accent_visible {
+            window.set_motion_scalar(self.tier_accent.node(), PropertyKind::Opacity, 0.0);
+            self.accent_visible = false;
+        }
+        if self.flash_active {
+            self.flash.reset(window, 0.0);
+            self.flash_active = false;
+        }
+        self.bound_id = None;
+        self.a11y_dirty = false;
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let p = theme.palette;
+        let _ = window.set_visual_style(
+            self.kind_badge_box,
+            VisualStyle::default()
+                .with_background(p.control)
+                .with_radius(theme.radius.base),
+        );
+        self.chain_badge_text.sync_theme(window, theme, p.info);
+        self.dir_badge_text
+            .sync_theme(window, theme, p.text_secondary);
+        self.kind_badge_text
+            .sync_theme(window, theme, p.text_secondary);
+        self.amount.sync_theme(window, theme, p.text_primary);
+        self.usd.sync_theme(window, theme, p.text_primary);
+        self.wide_parties
+            .sync_theme(window, theme, p.text_secondary);
+        self.time.sync_theme(window, theme, p.text_muted);
+        self.compact_parties
+            .sync_theme(window, theme, p.text_secondary);
+        self.compact_kind.sync_theme(window, theme, p.text_muted);
+        self.last_chain = None;
+        self.last_dir = None;
+        self.last_bar_tone = None;
+    }
 }
 
 struct FilterPopoverDom {
@@ -564,78 +1121,6 @@ impl ToolbarOverflowState {
 
 type ToolbarOverflowController = Rc<RefCell<ToolbarOverflowState>>;
 
-struct SummaryTextSlot {
-    last_text: SmolStr,
-    capacity_text: SmolStr,
-    capacity_w: f32,
-    pending_clock_s: f64,
-    needs_measure_w: bool,
-}
-
-impl SummaryTextSlot {
-    fn new(initial: &'static str) -> Self {
-        let text = SmolStr::new_static(initial);
-        Self {
-            last_text: text.clone(),
-            capacity_text: text,
-            capacity_w: f32::NAN,
-            pending_clock_s: f64::NAN,
-            needs_measure_w: true,
-        }
-    }
-
-    fn sync(
-        &mut self,
-        window: &mut Window,
-        node: NodeId,
-        text: SmolStr,
-        make_style: impl FnOnce() -> TextStyle,
-        force: bool,
-        now_s: f64,
-    ) {
-        if !force && self.last_text == text {
-            return;
-        }
-        let style = make_style();
-        if self.last_text == text {
-            window.set_text_content_paint_only(node, TextContent::styled(text, style));
-            return;
-        }
-        let cur_w = window.node_screen_rect(node).size.width.0;
-        let cur_valid = cur_w.is_finite() && cur_w > 0.5;
-        if self.needs_measure_w
-            && cur_valid
-            && (!self.pending_clock_s.is_finite() || now_s != self.pending_clock_s)
-        {
-            self.capacity_w = cur_w;
-            self.needs_measure_w = false;
-        }
-        let paint_only = if !self.needs_measure_w && cur_valid {
-            if self.capacity_w.is_finite() && (cur_w - self.capacity_w).abs() <= 0.5 {
-                !self.capacity_text.is_empty()
-                    && fits_tabular_width_shape(text.as_str(), self.capacity_text.as_str())
-            } else {
-                self.capacity_text = self.last_text.clone();
-                self.capacity_w = cur_w;
-                !self.capacity_text.is_empty()
-                    && fits_tabular_width_shape(text.as_str(), self.capacity_text.as_str())
-            }
-        } else {
-            false
-        };
-        self.last_text = text.clone();
-        if paint_only {
-            window.set_text_content_paint_only(node, TextContent::styled(text, style));
-        } else {
-            self.capacity_text = text.clone();
-            self.capacity_w = f32::NAN;
-            self.pending_clock_s = now_s;
-            self.needs_measure_w = true;
-            window.set_text_content(node, TextContent::styled(text, style));
-        }
-    }
-}
-
 pub struct CryptoWalletsView {
     header_slot: NodeId,
     body_root: NodeId,
@@ -652,7 +1137,14 @@ pub struct CryptoWalletsView {
     overflow: ToolbarOverflowController,
     partial_banner_wrap: NodeId,
     partial_banner: Option<ui::controls::feedback::AlertBannerHandle>,
-    pool: StreamPool,
+    table: TableHandle<u64, TransferRowSlot>,
+    jump_pill: FloatingNoticeHandle,
+    last_table_rect: LogicalRect,
+    last_eff_row_h: f32,
+    keys_scratch: Vec<u64>,
+    prev_ids_scratch: Vec<Option<u64>>,
+    visible_scratch: Vec<TransferMeta>,
+    flash_scratch: Vec<SlotFlashAction>,
     empty_notice_wrap: NodeId,
     empty_notice_text: NodeId,
     empty_notice_visible: bool,
@@ -660,20 +1152,16 @@ pub struct CryptoWalletsView {
     summary_bar: NodeId,
     window_select_slot: NodeId,
     window_select: SelectHandle,
-    in_metric_node: NodeId,
+    in_metric: RetainedTextHandle,
     dominance_track: NodeId,
     dominance_in_bar: NodeId,
     dominance_out_bar: NodeId,
-    out_metric_node: NodeId,
-    net_metric_node: NodeId,
-    counts_metric_node: NodeId,
+    out_metric: RetainedTextHandle,
+    net_metric: RetainedTextHandle,
+    counts_metric: RetainedTextHandle,
     responsive_tier: ResponsiveTier,
     alerts_active: bool,
     last_filter_count: usize,
-    in_text_slot: SummaryTextSlot,
-    out_text_slot: SummaryTextSlot,
-    net_text_slot: SummaryTextSlot,
-    counts_text_slot: SummaryTextSlot,
     last_dominance_rect: LogicalRect,
     dominance_initialized: bool,
     dominance_in_w: f32,
@@ -874,7 +1362,59 @@ impl CryptoWalletsView {
             VisualStyle::default(),
         );
 
-        let pool = mount_stream_pool(ui, body_stage, responsive_tier, lang, Rc::clone(&actions));
+        let act_scroll = Rc::clone(&actions);
+        let act_hover = Rc::clone(&actions);
+        let act_click = Rc::clone(&actions);
+        let act_ctx = Rc::clone(&actions);
+        let table = Table::<u64, TransferRowSlot>::mount(
+            ui,
+            body_stage,
+            TableConfig::<u64>::new(lang.text("widget.names.crypto_wallets"), Vec::new())
+                .show_header(false)
+                .row_height(WIDE_ROW_HEIGHT_PX)
+                .breakpoints(TableBreakpoints {
+                    compact_below: Some(WIDE_BREAKPOINT_PX),
+                    compact_row_height: Some(COMPACT_ROW_HEIGHT_PX),
+                })
+                .overscan(0)
+                .hover_overlay(HoverOverlay::SingleRow)
+                .on_scroll(move |scroll_y| {
+                    act_scroll
+                        .borrow_mut()
+                        .push(ViewAction::SetScrollPx(scroll_y));
+                })
+                .on_hover(move |hovered| {
+                    let target = hovered.map(|(&id, idx, _rect)| (idx, id));
+                    act_hover.borrow_mut().push(ViewAction::HoverRow(target));
+                })
+                .on_click(move |&id, idx, kind| {
+                    if matches!(kind, RowClickKind::Primary) {
+                        act_click.borrow_mut().push(ViewAction::ClickRow(idx, id));
+                    }
+                })
+                .on_context_menu(move |&id, idx, pos| {
+                    act_ctx
+                        .borrow_mut()
+                        .push(ViewAction::OpenRowContextMenu(idx, id, pos));
+                }),
+        );
+        ui.set_focusable(table.list_root(), FocusPolicy::None);
+
+        let jump_default = t!(
+            lang.translate(),
+            "widget.crypto_wallets.jump_to_latest",
+            count = 0
+        );
+        let act_jump = Rc::clone(&actions);
+        let jump_pill = FloatingNotice::new(jump_default)
+            .anchor(FloatingNoticeAnchor::TopCenter)
+            .margin(px(6.0))
+            .leading_icon(IconName::ArrowLineUp)
+            .visible(false)
+            .mount_with(ui, body_stage, move || {
+                act_jump.borrow_mut().push(ViewAction::JumpToLatest);
+            });
+        let init_eff_row_h = effective_row_height(ui.window, responsive_tier);
 
         let empty_notice_wrap = ui.mount_box(
             body_stage,
@@ -922,12 +1462,17 @@ impl CryptoWalletsView {
             Rc::clone(&actions),
         );
 
-        let in_metric_node = ui.mount_text_styled(
-            summary_left,
-            SmolStr::new_static("IN $0"),
-            summary_text_style(&ui.theme, ui.theme.market_color(true), TextAlign::Start),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
+        let in_metric = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::NumericCompact,
+            ui.theme.market_color(true),
+        )
+        .align(TextAlign::Start)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ui, summary_left, "IN $0");
 
         let dominance_track = ui.mount_box(
             summary_left,
@@ -959,24 +1504,41 @@ impl CryptoWalletsView {
                 .with_radius(ui.theme.radius.base),
         );
 
-        let out_metric_node = ui.mount_text_styled(
-            summary_right,
-            SmolStr::new_static("OUT $0"),
-            summary_text_style(&ui.theme, ui.theme.market_color(false), TextAlign::End),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
-        let net_metric_node = ui.mount_text_styled(
-            summary_right,
-            SmolStr::new_static("NET $0"),
-            summary_text_style(&ui.theme, p.text_secondary, TextAlign::End),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
-        let counts_metric_node = ui.mount_text_styled(
-            summary_right,
-            SmolStr::new_static("0 txs"),
-            summary_text_style(&ui.theme, p.text_muted, TextAlign::End),
-            summary_counts_layout(responsive_tier),
-        );
+        let out_metric = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::NumericCompact,
+            ui.theme.market_color(false),
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ui, summary_right, "OUT $0");
+
+        let net_metric = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::NumericCompact,
+            p.text_secondary,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ui, summary_right, "NET $0");
+
+        let counts_metric = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::NumericCompact,
+            p.text_muted,
+        )
+        .align(TextAlign::End)
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .layout(summary_counts_layout(responsive_tier))
+        .mount(ui, summary_right, "0 txs");
 
         let q_key = Rc::clone(&actions);
         ui.window
@@ -1007,7 +1569,14 @@ impl CryptoWalletsView {
             overflow,
             partial_banner_wrap,
             partial_banner: None,
-            pool,
+            table,
+            jump_pill,
+            last_table_rect: LogicalRect::ZERO,
+            last_eff_row_h: init_eff_row_h,
+            keys_scratch: Vec::with_capacity(256),
+            prev_ids_scratch: Vec::with_capacity(64),
+            visible_scratch: Vec::with_capacity(64),
+            flash_scratch: Vec::with_capacity(64),
             empty_notice_wrap,
             empty_notice_text,
             empty_notice_visible: false,
@@ -1015,20 +1584,16 @@ impl CryptoWalletsView {
             summary_bar,
             window_select_slot,
             window_select,
-            in_metric_node,
+            in_metric,
             dominance_track,
             dominance_in_bar,
             dominance_out_bar,
-            out_metric_node,
-            net_metric_node,
-            counts_metric_node,
+            out_metric,
+            net_metric,
+            counts_metric,
             responsive_tier,
             alerts_active,
             last_filter_count: init_filter_count,
-            in_text_slot: SummaryTextSlot::new("IN $0"),
-            out_text_slot: SummaryTextSlot::new("OUT $0"),
-            net_text_slot: SummaryTextSlot::new("NET $0"),
-            counts_text_slot: SummaryTextSlot::new("0 txs"),
             last_dominance_rect: LogicalRect::ZERO,
             dominance_initialized: false,
             dominance_in_w: 0.0,
@@ -1117,31 +1682,53 @@ impl CryptoWalletsView {
     }
 
     pub const fn stream_slot_node(&self) -> NodeId {
-        self.pool.slot
+        self.table.list_root()
+    }
+
+    pub const fn rows_layer_node(&self) -> NodeId {
+        self.table.rows_layer()
     }
 
     pub const fn jump_pill_node(&self) -> NodeId {
-        self.pool.jump_pill.button
+        self.jump_pill.root()
     }
 
-    pub fn scrollbar(&self) -> &OverlayScrollbarHandle {
-        &self.pool.scrollbar
+    pub fn is_scrollbar_visible(&self) -> bool {
+        self.table.is_vertical_scrollbar_visible()
     }
 
-    pub fn row_node(&self, slot: usize) -> Option<NodeId> {
-        self.pool.rows.get(slot).map(|r| r.row_node)
+    pub fn scroll_y(&self) -> f32 {
+        self.table.scroll_y()
     }
 
-    pub fn row_tier_accent_node(&self, slot: usize) -> Option<NodeId> {
-        self.pool.rows.get(slot).map(|r| r.tier_accent)
+    pub fn visible_range(&self) -> std::ops::Range<usize> {
+        self.table.visible_range()
     }
 
-    pub fn row_flash_node(&self, slot: usize) -> Option<NodeId> {
-        self.pool.rows.get(slot).map(|r| r.flash_bar)
+    pub fn row_node(&self, visible_slot: usize) -> Option<NodeId> {
+        self.table.row_node_for_visible(visible_slot)
     }
 
-    pub fn row_volume_bar_node(&self, slot: usize) -> Option<NodeId> {
-        self.pool.rows.get(slot).map(|r| r.volume_bar)
+    pub fn row_node_for_key(&self, id: u64) -> Option<NodeId> {
+        self.table.row_node_for_key(&id)
+    }
+
+    pub fn row_tier_accent_node(&self, visible_slot: usize) -> Option<NodeId> {
+        self.table
+            .slot_for_visible(visible_slot)
+            .map(|r| r.tier_accent.node())
+    }
+
+    pub fn row_flash_node(&self, visible_slot: usize) -> Option<NodeId> {
+        self.table
+            .slot_for_visible(visible_slot)
+            .map(|r| r.flash.node())
+    }
+
+    pub fn row_volume_bar_node(&self, visible_slot: usize) -> Option<NodeId> {
+        self.table
+            .slot_for_visible(visible_slot)
+            .map(|r| r.volume_fill.node())
     }
 
     pub const fn dominance_bars(&self) -> (NodeId, NodeId) {
@@ -1402,7 +1989,7 @@ impl CryptoWalletsView {
 
     pub fn sync_responsive_layout(&mut self, window: &mut Window, _theme: &Theme) -> bool {
         let w = window.node_screen_rect(self.body_root).size.width.value();
-        let eff_w = if w > 1.0 {
+        let eff_w = if w.is_finite() && w > 1.0 {
             w
         } else {
             window.viewport().width.value()
@@ -1412,17 +1999,8 @@ impl CryptoWalletsView {
             return false;
         }
         self.responsive_tier = next_tier;
-        self.pool.last_tier = next_tier;
-
-        let row_lay = data_row_layout(next_tier);
-        let wide_parties_lay = wide_parties_layout(next_tier);
-        let bottom_lay = compact_bottom_line_layout(next_tier);
-        for slot in &self.pool.rows {
-            let _ = window.set_layout_style(slot.row_node, row_lay.clone());
-            let _ = window.set_layout_style(slot.wide_parties_node, wide_parties_lay.clone());
-            let _ = window.set_layout_style(slot.bottom_line, bottom_lay.clone());
-        }
-        let _ = window.set_layout_style(self.counts_metric_node, summary_counts_layout(next_tier));
+        let _ =
+            window.set_layout_style(self.counts_metric.node(), summary_counts_layout(next_tier));
         true
     }
 
@@ -1431,8 +2009,8 @@ impl CryptoWalletsView {
         let dpr = window.scale().value().max(1.0);
         let row_phys_h = scale_logical_length(logical_h, dpr).max(1.0);
         let eff_row_h = row_phys_h / dpr;
-        let slot_h = window.node_screen_rect(self.pool.slot).size.height.value();
-        if slot_h > 1.0 {
+        let slot_h = self.table.viewport_rect(window).size.height.value();
+        if slot_h.is_finite() && slot_h > 1.0 {
             let phys_h = (slot_h * dpr).round();
             return ((phys_h / row_phys_h).floor() as usize).max(1);
         }
@@ -1446,11 +2024,53 @@ impl CryptoWalletsView {
 
     pub fn geometry_changed(&self, window: &Window) -> bool {
         let eff_row_h = effective_row_height(window, self.responsive_tier);
-        let rect = window.node_screen_rect(self.pool.slot);
+        let rect = self.table.viewport_rect(window);
         let dom_rect = window.node_screen_rect(self.dominance_track);
-        !rects_close(rect, self.pool.last_rect)
-            || (eff_row_h - self.pool.last_eff_row_h).abs() > 0.05
+        !rects_close(rect, self.last_table_rect)
+            || (eff_row_h - self.last_eff_row_h).abs() > 0.05
             || !rects_close(dom_rect, self.last_dominance_rect)
+    }
+
+    pub fn can_rebind_width_only(&self, window: &Window, total_rows: usize) -> bool {
+        let eff_row_h = effective_row_height(window, self.responsive_tier);
+        let rect = self.table.viewport_rect(window);
+        total_rows > 0
+            && self.table.row_count() == total_rows
+            && !self.table.visible_range().is_empty()
+            && (eff_row_h - self.last_eff_row_h).abs() <= 0.05
+            && (rect.size.height.value() - self.last_table_rect.size.height.value()).abs() <= 0.25
+    }
+
+    pub fn rebind_visible_width_only(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &WalletEngine,
+        tz_offset: UtcOffset,
+    ) {
+        let theme = Arc::clone(&ui.theme);
+        let eff_row_h = effective_row_height(ui.window, self.responsive_tier);
+        let bar_inset = row_inset_logical(ui.window);
+        let range_start = self.table.visible_range().start;
+        let mut bind_ctx = TransferRowBindCtx {
+            theme: &theme,
+            lang,
+            engine,
+            tz_offset,
+            force_styles: false,
+            bar_inset,
+            range_start,
+            flash_actions: &[],
+            eth_label: None,
+            sol_label: None,
+        };
+        self.table.rebind_visible(
+            ui,
+            |idx| *engine.filtered_meta(idx).expect("filtered transfer meta"),
+            &mut bind_ctx,
+        );
+        self.last_table_rect = self.table.viewport_rect(ui.window);
+        self.last_eff_row_h = eff_row_h;
     }
 
     pub fn sync_stream(
@@ -1464,491 +2084,143 @@ impl CryptoWalletsView {
     ) {
         let SyncPoolParams {
             scroll_offset,
+            scroll_y_override,
             missed_live_count,
-            cap,
             tz_offset,
             allow_flash,
             force_styles,
         } = params;
 
-        let theme = ui.theme.clone();
+        let theme = Arc::clone(&ui.theme);
         let now_s = ui.window.clock_s();
         let reduce_motion = theme.config.reduce_motion || ui.window.reduce_motion();
         let tier_mode = self.responsive_tier;
-        let logical_h = tier_mode.row_height();
         let eff_row_h = effective_row_height(ui.window, tier_mode);
         let bar_inset = row_inset_logical(ui.window);
 
-        self.pool.row_h_cell.set(eff_row_h);
-        ensure_pool_capacity(ui, &theme, &mut self.pool, cap, tier_mode);
+        if let Some(target_y) = scroll_y_override {
+            let _ = self.table.set_scroll_y(ui.window, target_y);
+        }
 
-        let slot_rect = ui.window.node_screen_rect(self.pool.slot);
-        self.pool.last_rect = slot_rect;
-        self.pool.last_eff_row_h = eff_row_h;
-
+        let vp_rect = self.table.viewport_rect(ui.window);
+        let measured_h = vp_rect.size.height.value();
+        let vp_h = if measured_h.is_finite() && measured_h > 0.5 {
+            measured_h
+        } else {
+            let fallback = ui.window.viewport().height.value();
+            if fallback.is_finite() && fallback > 0.5 {
+                fallback
+            } else {
+                0.0
+            }
+        };
         let total_rows = engine.filtered_len();
-        let visible_end = scroll_offset.saturating_add(cap).min(total_rows);
-        self.pool.visible_scratch.clear();
-        for f_idx in scroll_offset..visible_end {
-            if let Some(&meta) = engine.filtered_meta(f_idx) {
-                self.pool.visible_scratch.push(meta);
+        let total_h = (total_rows as f32 * eff_row_h).max(0.0);
+        let max_scroll = (total_h - vp_h).max(0.0);
+        let effective_scroll_y = clamp_f32(
+            scroll_y_override.unwrap_or_else(|| self.table.scroll_y()),
+            0.0,
+            max_scroll,
+        );
+        let (range_start, range_end) = if total_rows == 0 || !(vp_h.is_finite() && vp_h > 0.0) {
+            (0, 0)
+        } else {
+            let h = eff_row_h.max(1.0);
+            let first = (effective_scroll_y / h).floor().max(0.0) as usize;
+            let last = ((effective_scroll_y + vp_h) / h).ceil().max(0.0) as usize;
+            (first.min(total_rows), last.min(total_rows))
+        };
+
+        self.keys_scratch.clear();
+        self.keys_scratch.reserve(total_rows);
+        for idx in 0..total_rows {
+            if let Some(meta) = engine.filtered_meta(idx) {
+                self.keys_scratch.push(meta.id);
             }
         }
 
-        self.pool
-            .keyed
-            .reconcile(self.pool.visible_scratch.iter().map(|m| m.id));
-        for &vac_slot in self.pool.keyed.vacated() {
-            deactivate_row_slot(ui.window, &mut self.pool.rows[vac_slot]);
-        }
-
-        self.pool.prev_ids_scratch.clear();
-        for binding in self.pool.keyed.bindings() {
-            self.pool
-                .prev_ids_scratch
-                .push(self.pool.rows[binding.slot].bound_id);
+        self.visible_scratch.clear();
+        self.prev_ids_scratch.clear();
+        for idx in range_start..range_end {
+            if let Some(&meta) = engine.filtered_meta(idx) {
+                self.visible_scratch.push(meta);
+                let reused = self.table.slot_for_key(&meta.id).is_some();
+                self.prev_ids_scratch
+                    .push(if reused { Some(meta.id) } else { None });
+            }
         }
 
         flash.reconcile(
-            &self.pool.visible_scratch,
-            &self.pool.prev_ids_scratch,
+            &self.visible_scratch,
+            &self.prev_ids_scratch,
             candidates,
             FlashReconcileFlags {
                 now_s,
                 allow_trigger: allow_flash && scroll_offset == 0,
                 reduce_motion,
             },
-            &mut self.pool.flash_scratch,
+            &mut self.flash_scratch,
         );
 
-        let has_rect = slot_rect.size.width.value() > 1.0 && slot_rect.size.height.value() > 1.0;
-        let left_edge = slot_rect.origin.x.value();
-        let slot_w = slot_rect.size.width.value();
-        let right_edge = left_edge + slot_w;
-        let tz_secs = tz_offset.whole_seconds();
-        let a11y_active = ui.window.is_a11y_active();
-        let meta_rev = engine.meta_rev();
-        let p = theme.palette;
-
-        let mut eth_lbl_cache: Option<SmolStr> = None;
-        let mut sol_lbl_cache: Option<SmolStr> = None;
-        let kind_badge_ts = badge_text_style(&theme, p.text_secondary);
-        let compact_kind_ts = single_line_meta_style(&theme, p.text_muted, TextAlign::End);
-        let amount_ts = amount_text_style(&theme, p.text_primary);
-        let usd_normal_ts = numeric_text_style(&theme, p.text_primary, TextAlign::End);
-        let parties_ts = parties_text_style(&theme, p.text_secondary);
-        let time_ts = summary_text_style(&theme, p.text_muted, TextAlign::End);
-
-        self.pool.visible_count = self.pool.visible_scratch.len();
-        for &binding in self.pool.keyed.bindings() {
-            let vis_idx = binding.visible_index;
-            let slot_idx = binding.slot;
-            let meta = &self.pool.visible_scratch[vis_idx];
-            let slot = &mut self.pool.rows[slot_idx];
-            let flash_tone = FlashTone::from_direction(meta.direction());
-            let tone_col = tone_color(&theme, flash_tone);
-            let tier = meta.tier();
-            let vol_ratio = engine.format_volume_ratio(meta);
-
-            let content_changed = !binding.reused
-                || force_styles
-                || slot.bound_id != Some(meta.id)
-                || slot.last_tier_mode != Some(tier_mode)
-                || slot.last_meta_rev != meta_rev;
-            let tz_changed = slot.last_tz_secs != tz_secs;
-
-            if !slot.active {
-                slot.active = true;
-                let _ = ui
-                    .window
-                    .set_visual_style(slot.row_node, VisualStyle::default());
-                ui.window.set_a11y_hidden(slot.row_node, false);
-            }
-
-            if content_changed {
-                let chain = meta.chain();
-                if force_styles || slot.last_chain != Some(chain) {
-                    slot.last_chain = Some(chain);
-                    let (c_lbl, c_fg, c_bg) = match chain {
-                        WalletChain::Ethereum => (
-                            eth_lbl_cache
-                                .get_or_insert_with(|| lang.text("widget.crypto_wallets.chain_eth"))
-                                .clone(),
-                            p.info,
-                            p.info_soft,
-                        ),
-                        WalletChain::Solana => (
-                            sol_lbl_cache
-                                .get_or_insert_with(|| lang.text("widget.crypto_wallets.chain_sol"))
-                                .clone(),
-                            p.accent,
-                            p.accent_soft,
-                        ),
-                    };
-                    let _ = ui.window.set_visual_style(
-                        slot.chain_badge_box,
-                        VisualStyle::default()
-                            .with_background(c_bg)
-                            .with_radius(theme.radius.base),
-                    );
-                    ui.window.set_text_content_paint_only(
-                        slot.chain_badge_text,
-                        TextContent::styled(c_lbl, badge_text_style(&theme, c_fg)),
-                    );
-                }
-
-                let dir = meta.direction();
-                if force_styles || slot.last_dir != Some(dir) {
-                    slot.last_dir = Some(dir);
-                    let (d_fg, d_bg) = direction_badge_colors(&theme, dir);
-                    let _ = ui.window.set_visual_style(
-                        slot.dir_badge_box,
-                        VisualStyle::default()
-                            .with_background(d_bg)
-                            .with_radius(theme.radius.base),
-                    );
-                    ui.window.set_text_content_paint_only(
-                        slot.dir_badge_text,
-                        TextContent::styled(
-                            SmolStr::new_static(dir.badge_label()),
-                            badge_text_style(&theme, d_fg),
-                        ),
-                    );
-                }
-
-                let tx_kind = meta.tx_kind();
-                if force_styles || slot.last_tx_kind != Some(tx_kind) {
-                    slot.last_tx_kind = Some(tx_kind);
-                    let kind_text = lang.text(tx_kind_label_key(tx_kind));
-                    if force_styles || slot.last_kind_text != kind_text {
-                        let same_shape = !slot.last_kind_text.is_empty()
-                            && same_tabular_width_shape(
-                                slot.last_kind_text.as_str(),
-                                kind_text.as_str(),
-                            );
-                        slot.last_kind_text = kind_text.clone();
-                        set_text_content_checked(
-                            ui.window,
-                            slot.kind_badge_text,
-                            TextContent::styled(kind_text, kind_badge_ts.clone()),
-                            same_shape,
-                        );
-                    }
-                }
-
-                if tier_mode == ResponsiveTier::Compact {
-                    let asset_kind = meta.asset_kind();
-                    let full_kind = format_smolstr!(
-                        "{} · {}",
-                        lang.text(asset_kind_label_key(asset_kind)),
-                        slot.last_kind_text
-                    );
-                    if force_styles
-                        || slot.last_tier_mode != Some(tier_mode)
-                        || slot.last_compact_kind_text != full_kind
-                    {
-                        let same_shape = !slot.last_compact_kind_text.is_empty()
-                            && same_tabular_width_shape(
-                                slot.last_compact_kind_text.as_str(),
-                                full_kind.as_str(),
-                            );
-                        slot.last_compact_kind_text = full_kind.clone();
-                        set_text_content_checked(
-                            ui.window,
-                            slot.compact_kind_node,
-                            TextContent::styled(full_kind, compact_kind_ts.clone()),
-                            same_shape,
-                        );
-                    }
-                }
-
-                let sym = engine
-                    .tokens()
-                    .get(meta.token_id)
-                    .map_or("", |t| t.symbol.as_str());
-                let amt = engine
-                    .payload(meta)
-                    .map_or("--", |pl| pl.amount_display.as_str());
-                let amt_text = format_smolstr!("{amt} {sym}");
-                if force_styles || slot.last_amount_text != amt_text {
-                    slot.last_amount_text = amt_text.clone();
-                    ui.window.set_text_content_paint_only(
-                        slot.amount_node,
-                        TextContent::styled(amt_text, amount_ts.clone()),
-                    );
-                }
-
-                let usd_text = if meta.has_usd() {
-                    format_compact_usd(meta.usd_value)
-                } else {
-                    SmolStr::new_static("--")
-                };
-                if force_styles || slot.last_usd_text != usd_text || slot.last_tier != tier {
-                    slot.last_usd_text = usd_text.clone();
-                    let usd_ts = match tier {
-                        TransferTier::Normal => usd_normal_ts.clone(),
-                        TransferTier::Large | TransferTier::Whale => {
-                            numeric_text_style(&theme, tone_col, TextAlign::End)
-                        }
-                    };
-                    ui.window.set_text_content_paint_only(
-                        slot.usd_node,
-                        TextContent::styled(usd_text, usd_ts),
-                    );
-                }
-
-                let from_disp = engine.addresses().display_name(meta.from_addr);
-                let to_disp = engine.addresses().display_name(meta.to_addr);
-                let parties_text = format_smolstr!("{from_disp} → {to_disp}");
-                if force_styles
-                    || slot.last_tier_mode != Some(tier_mode)
-                    || slot.last_parties_text != parties_text
-                {
-                    slot.last_parties_text = parties_text.clone();
-                    match tier_mode {
-                        ResponsiveTier::Wide => {
-                            ui.window.set_text_content_paint_only(
-                                slot.wide_parties_node,
-                                TextContent::styled(parties_text, parties_ts.clone()),
-                            );
-                        }
-                        ResponsiveTier::Compact => {
-                            ui.window.set_text_content_paint_only(
-                                slot.compact_parties_node,
-                                TextContent::styled(parties_text, parties_ts.clone()),
-                            );
-                        }
-                    }
-                }
-
-                slot.last_tier_mode = Some(tier_mode);
-                slot.last_meta_rev = meta_rev;
-                slot.bound_id = Some(meta.id);
-                slot.last_tier = tier;
-                slot.a11y_dirty = true;
-            }
-
-            let ts_changed = force_styles || slot.last_ts != Some(meta.timestamp_ms) || tz_changed;
-            let need_a11y = a11y_active && (content_changed || slot.a11y_dirty);
-            if ts_changed || need_a11y {
-                let time_text = format_time_hms(meta.timestamp_ms, tz_offset);
-                if need_a11y {
-                    let sym = engine
-                        .tokens()
-                        .get(meta.token_id)
-                        .map_or("", |t| t.symbol.as_str());
-                    let amt = engine
-                        .payload(meta)
-                        .map_or("--", |pl| pl.amount_display.as_str());
-                    let a11y = format_transfer_a11y(lang, amt, sym, time_text.as_str());
-                    ui.window
-                        .set_a11y(slot.row_node, accesskit::Role::Row, a11y, None);
-                    slot.a11y_dirty = false;
-                }
-                if ts_changed {
-                    ui.window.set_text_content_paint_only(
-                        slot.time_node,
-                        TextContent::styled(time_text, time_ts.clone()),
-                    );
-                    slot.last_ts = Some(meta.timestamp_ms);
-                    slot.last_tz_secs = tz_secs;
-                }
-            }
-
-            if has_rect {
-                let (base_y, row_actual_h) = row_node_vertical_span(
-                    ui.window,
-                    Some(slot.row_node),
-                    slot_rect,
-                    eff_row_h,
-                    slot_idx,
-                );
-                let target_y = slot_rect.origin.y.value() + (vis_idx as f32) * eff_row_h;
-                let translate_y = target_y - base_y;
-                if !slot.bar_initialized || (slot.last_translate_y - translate_y).abs() > 0.05 {
-                    if translate_y.abs() <= 0.05 {
-                        slot.last_translate_y = 0.0;
-                        if slot.has_translate_y {
-                            slot.has_translate_y = false;
-                            ui.window
-                                .clear_motion_property(slot.row_node, PropertyKind::TranslateY);
-                        }
-                    } else {
-                        slot.last_translate_y = translate_y;
-                        slot.has_translate_y = true;
-                        ui.window.set_motion_scalar(
-                            slot.row_node,
-                            PropertyKind::TranslateY,
-                            translate_y,
-                        );
-                    }
-                }
-
-                let bar_y = target_y + bar_inset;
-                let bar_h = (row_actual_h - bar_inset * 2.0).max(2.0);
-                let target_w = if vol_ratio > 0.002 {
-                    (slot_w * clamp_f32(vol_ratio, 0.0, 1.0)).max(2.0)
-                } else {
-                    0.0
-                };
-                let target_x = right_edge - target_w;
-
-                if force_styles
-                    || slot.last_bar_tone != Some(flash_tone)
-                    || slot.last_bar_tier != tier
-                {
-                    let _ = ui
-                        .window
-                        .set_visual_style(slot.volume_bar, volume_bar_visual(tone_col, tier));
-                    let _ = ui.window.set_visual_style(
-                        slot.tier_accent,
-                        VisualStyle::default().with_background(tone_col),
-                    );
-                    slot.last_bar_tone = Some(flash_tone);
-                    slot.last_bar_tier = tier;
-                }
-
-                if target_w > 0.0 {
-                    if (slot.last_y - bar_y).abs() > 0.05 || !slot.bar_initialized {
-                        ui.window
-                            .set_motion_scalar(slot.volume_bar, PropertyKind::RectY, bar_y);
-                        slot.last_y = bar_y;
-                    }
-                    if (slot.last_h - bar_h).abs() > 0.05 || !slot.bar_initialized {
-                        ui.window
-                            .set_motion_scalar(slot.volume_bar, PropertyKind::RectH, bar_h);
-                        slot.last_h = bar_h;
-                    }
-                }
-
-                if !slot.bar_initialized
-                    || (slot.last_bar_x - target_x).abs() > 0.25
-                    || (slot.last_bar_w - target_w).abs() > 0.25
-                {
-                    ui.window
-                        .set_motion_scalar(slot.volume_bar, PropertyKind::RectX, target_x);
-                    ui.window
-                        .set_motion_scalar(slot.volume_bar, PropertyKind::RectW, target_w);
-                    ui.window.set_motion_scalar(
-                        slot.volume_bar,
-                        PropertyKind::Opacity,
-                        if target_w > 0.0 { 1.0 } else { 0.0 },
-                    );
-                    slot.last_bar_x = target_x;
-                    slot.last_bar_w = target_w;
-                }
-
-                let want_accent_w = match tier {
-                    TransferTier::Normal => 0.0,
-                    TransferTier::Large => LARGE_ACCENT_WIDTH_PX,
-                    TransferTier::Whale => WHALE_ACCENT_WIDTH_PX,
-                };
-                if want_accent_w > 0.0 {
-                    if !slot.last_accent_y.is_finite() || (slot.last_accent_y - bar_y).abs() > 0.05
-                    {
-                        ui.window
-                            .set_motion_scalar(slot.tier_accent, PropertyKind::RectY, bar_y);
-                        slot.last_accent_y = bar_y;
-                    }
-                    if !slot.last_accent_h.is_finite() || (slot.last_accent_h - bar_h).abs() > 0.05
-                    {
-                        ui.window
-                            .set_motion_scalar(slot.tier_accent, PropertyKind::RectH, bar_h);
-                        slot.last_accent_h = bar_h;
-                    }
-                    let accent_x_changed = !slot.last_accent_x.is_finite()
-                        || (slot.last_accent_x - left_edge).abs() > 0.25;
-                    if accent_x_changed
-                        || (slot.accent_width - want_accent_w).abs() > 0.05
-                        || !slot.bar_initialized
-                    {
-                        ui.window.set_motion_scalar(
-                            slot.tier_accent,
-                            PropertyKind::RectX,
-                            left_edge,
-                        );
-                        ui.window.set_motion_scalar(
-                            slot.tier_accent,
-                            PropertyKind::RectW,
-                            want_accent_w,
-                        );
-                        ui.window
-                            .set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 1.0);
-                        slot.last_accent_x = left_edge;
-                        slot.accent_width = want_accent_w;
-                    }
-                } else if slot.accent_width > 0.0 || !slot.bar_initialized {
-                    ui.window
-                        .set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 0.0);
-                    ui.window
-                        .set_motion_scalar(slot.tier_accent, PropertyKind::RectW, 0.0);
-                    slot.accent_width = 0.0;
-                }
-
-                let flash_action = self
-                    .pool
-                    .flash_scratch
-                    .get(vis_idx)
-                    .copied()
-                    .unwrap_or(SlotFlashAction::EnsureOff);
-                let flash_visible =
-                    !matches!(flash_action, SlotFlashAction::EnsureOff) || slot.flash_active;
-                if flash_visible {
-                    if !slot.last_flash_y.is_finite() || (slot.last_flash_y - bar_y).abs() > 0.05 {
-                        ui.window
-                            .set_motion_scalar(slot.flash_bar, PropertyKind::RectY, bar_y);
-                        slot.last_flash_y = bar_y;
-                    }
-                    if !slot.last_flash_h.is_finite() || (slot.last_flash_h - bar_h).abs() > 0.05 {
-                        ui.window
-                            .set_motion_scalar(slot.flash_bar, PropertyKind::RectH, bar_h);
-                        slot.last_flash_h = bar_h;
-                    }
-                    if !slot.last_flash_x.is_finite()
-                        || !slot.last_flash_w.is_finite()
-                        || (slot.last_flash_x - left_edge).abs() > 0.25
-                        || (slot.last_flash_w - slot_w).abs() > 0.25
-                    {
-                        ui.window
-                            .set_motion_scalar(slot.flash_bar, PropertyKind::RectX, left_edge);
-                        ui.window
-                            .set_motion_scalar(slot.flash_bar, PropertyKind::RectW, slot_w);
-                        slot.last_flash_x = left_edge;
-                        slot.last_flash_w = slot_w;
-                    }
-                }
-                apply_slot_flash(ui.window, &theme, slot, flash_action, force_styles);
-                slot.bar_initialized = true;
-            }
-        }
-
-        sync_jump_pill(
-            ui.window,
-            &theme,
+        MOUNT_COMPACT.with(|c| c.set(tier_mode == ResponsiveTier::Compact));
+        let mut bind_ctx = TransferRowBindCtx {
+            theme: &theme,
             lang,
-            &mut self.pool.jump_pill,
-            scroll_offset > 0 && total_rows > 0,
-            missed_live_count,
+            engine,
+            tz_offset,
             force_styles,
+            bar_inset,
+            range_start,
+            flash_actions: &self.flash_scratch,
+            eth_label: None,
+            sol_label: None,
+        };
+        self.table.sync_rows(
+            ui,
+            &self.keys_scratch,
+            |idx| *engine.filtered_meta(idx).expect("filtered transfer meta"),
+            &mut bind_ctx,
         );
 
-        let slot_h = slot_rect.size.height.value();
-        if slot_h <= 0.5 {
-            self.pool.scrollbar.sync(ui.window, 0.0, 0.0, 0.0);
-        } else {
-            let effective_vp_len = if cap > 0 {
-                cap as f32 * eff_row_h
-            } else {
-                slot_h
+        if let Some(target_y) = scroll_y_override
+            && (self.table.scroll_y() - target_y).abs() > 0.5
+            && self.table.set_scroll_y(ui.window, target_y)
+        {
+            let final_start = self.table.visible_range().start;
+            let mut resync_ctx = TransferRowBindCtx {
+                theme: &theme,
+                lang,
+                engine,
+                tz_offset,
+                force_styles,
+                bar_inset,
+                range_start: final_start,
+                flash_actions: &[],
+                eth_label: None,
+                sol_label: None,
             };
-            self.pool.scrollbar.sync(
-                ui.window,
-                effective_vp_len,
-                total_rows as f32 * eff_row_h,
-                scroll_offset as f32 * eff_row_h,
+            self.table.sync_rows(
+                ui,
+                &self.keys_scratch,
+                |idx| *engine.filtered_meta(idx).expect("filtered transfer meta"),
+                &mut resync_ctx,
             );
         }
-        let _ = logical_h;
+
+        let should_show_jump = scroll_offset > 0 && total_rows > 0;
+        if should_show_jump {
+            let text = t!(
+                lang.translate(),
+                "widget.crypto_wallets.jump_to_latest",
+                count = missed_live_count
+            );
+            self.jump_pill.show(ui.window, text.as_str());
+        } else {
+            self.jump_pill.hide(ui.window);
+        }
+
+        self.last_table_rect = self.table.viewport_rect(ui.window);
+        self.last_eff_row_h = eff_row_h;
     }
 
     pub fn sync_summary_bar(
@@ -1994,24 +2266,6 @@ impl CryptoWalletsView {
             txs_s
         };
 
-        let now_s = window.clock_s();
-
-        self.in_text_slot.sync(
-            window,
-            self.in_metric_node,
-            in_text,
-            || summary_text_style(theme, theme.market_color(true), TextAlign::Start),
-            force,
-            now_s,
-        );
-        self.out_text_slot.sync(
-            window,
-            self.out_metric_node,
-            out_text,
-            || summary_text_style(theme, theme.market_color(false), TextAlign::End),
-            force,
-            now_s,
-        );
         let net_col = if summary.net_usd > 0.5 {
             theme.market_color(true)
         } else if summary.net_usd < -0.5 {
@@ -2019,29 +2273,31 @@ impl CryptoWalletsView {
         } else {
             theme.palette.text_secondary
         };
-        self.net_text_slot.sync(
-            window,
-            self.net_metric_node,
-            net_text,
-            || summary_text_style(theme, net_col, TextAlign::End),
-            force,
-            now_s,
-        );
-        self.counts_text_slot.sync(
-            window,
-            self.counts_metric_node,
-            counts_text,
-            || summary_text_style(theme, theme.palette.text_muted, TextAlign::End),
-            force,
-            now_s,
-        );
+
+        if force {
+            self.in_metric
+                .sync_theme(window, theme, theme.market_color(true));
+            self.out_metric
+                .sync_theme(window, theme, theme.market_color(false));
+            self.net_metric.sync_theme(window, theme, net_col);
+            self.counts_metric
+                .sync_theme(window, theme, theme.palette.text_muted);
+            let _ = self.net_metric.set_text(window, net_text.as_str());
+        } else {
+            let _ = self
+                .net_metric
+                .set_text_and_color(window, net_text.as_str(), net_col);
+        }
+        let _ = self.in_metric.set_text(window, in_text.as_str());
+        let _ = self.out_metric.set_text(window, out_text.as_str());
+        let _ = self.counts_metric.set_text(window, counts_text.as_str());
 
         let track_rect = window.node_screen_rect(self.dominance_track);
         let rect_changed = !rects_close(track_rect, self.last_dominance_rect);
         self.last_dominance_rect = track_rect;
         let tw = track_rect.size.width.value();
         let th = track_rect.size.height.value();
-        if tw <= 1.0 || th <= 1.0 {
+        if !(tw.is_finite() && tw > 1.0 && th.is_finite() && th > 1.0) {
             window.set_motion_scalar(self.dominance_in_bar, PropertyKind::Opacity, 0.0);
             window.set_motion_scalar(self.dominance_out_bar, PropertyKind::Opacity, 0.0);
             self.dominance_initialized = false;
@@ -2142,122 +2398,39 @@ impl CryptoWalletsView {
         }
     }
 
-    pub fn clear_content(&mut self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
-        self.pool.last_rect = window.node_screen_rect(self.pool.slot);
-        self.pool.last_eff_row_h = effective_row_height(window, self.responsive_tier);
-        self.pool.visible_count = 0;
-        self.pool.keyed.clear();
-        for slot in &mut self.pool.rows {
-            deactivate_row_slot(window, slot);
-        }
-        hide_overlay_pair(window, &mut self.pool.hover);
-        self.pool.hover_slot = None;
-        hide_jump_pill(window, theme, &mut self.pool.jump_pill);
-        self.pool.scrollbar.sync(window, 0.0, 0.0, 0.0);
-        self.sync_summary_bar(window, theme, lang, WindowSummary::default(), true, true);
-    }
-
-    pub fn hit_test_row(
-        &self,
-        window: &Window,
-        position: LogicalPoint,
-        scroll_offset: usize,
-        engine: &WalletEngine,
-    ) -> Option<HoverTarget> {
-        if self.pool.visible_count == 0 {
-            return None;
-        }
-        let rect = window.node_screen_rect(self.pool.slot);
-        if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-            return None;
-        }
-        let px_x = position.x.value();
-        let px_y = position.y.value();
-        if px_x < rect.origin.x.value()
-            || px_x > rect.origin.x.value() + rect.size.width.value()
-            || px_y < rect.origin.y.value()
-            || px_y > rect.origin.y.value() + rect.size.height.value()
-        {
-            return None;
-        }
-        let eff_row_h = effective_row_height(window, self.responsive_tier);
-        let slot_f = (px_y - rect.origin.y.value()) / eff_row_h;
-        if !(slot_f.is_finite() && slot_f >= 0.0) {
-            return None;
-        }
-        let visible_slot = slot_f.floor() as usize;
-        if visible_slot >= self.pool.visible_count {
-            return None;
-        }
-        let index = scroll_offset + visible_slot;
-        let meta = engine.filtered_meta(index)?;
-        Some(HoverTarget {
-            index,
-            visible_slot,
-            transfer_id: meta.id,
-        })
-    }
-
-    pub fn sync_hover_overlay(
+    pub fn clear_content(
         &mut self,
-        window: &mut Window,
-        theme: &Theme,
-        target: Option<(HoverTarget, TransferDirection)>,
+        ui: &mut UiContext<'_>,
+        lang: &LanguageState,
+        engine: &WalletEngine,
     ) {
-        let Some((t, dir)) = target else {
-            hide_overlay_pair(window, &mut self.pool.hover);
-            self.pool.hover_slot = None;
-            return;
+        let theme = Arc::clone(&ui.theme);
+        let _ = self.table.set_scroll_y(ui.window, 0.0);
+        let mut bind_ctx = TransferRowBindCtx {
+            theme: &theme,
+            lang,
+            engine,
+            tz_offset: UtcOffset::UTC,
+            force_styles: false,
+            bar_inset: row_inset_logical(ui.window),
+            range_start: 0,
+            flash_actions: &[],
+            eth_label: None,
+            sol_label: None,
         };
-        if self.pool.visible_count == 0 || t.visible_slot >= self.pool.visible_count {
-            hide_overlay_pair(window, &mut self.pool.hover);
-            self.pool.hover_slot = None;
-            return;
-        }
-        let rect = window.node_screen_rect(self.pool.slot);
-        if rect.size.width.value() <= 1.0 || rect.size.height.value() <= 1.0 {
-            hide_overlay_pair(window, &mut self.pool.hover);
-            self.pool.hover_slot = None;
-            return;
-        }
-        let eff_row_h = effective_row_height(window, self.responsive_tier);
-        let hairline = row_inset_logical(window);
-        let (row_y, row_h) = row_node_vertical_span(
-            window,
-            self.pool.rows.get(t.visible_slot).map(|s| s.row_node),
-            rect,
-            eff_row_h,
-            t.visible_slot,
+        self.table
+            .sync_rows(ui, &[], |_| unreachable!("empty table"), &mut bind_ctx);
+        self.last_table_rect = self.table.viewport_rect(ui.window);
+        self.last_eff_row_h = effective_row_height(ui.window, self.responsive_tier);
+        self.jump_pill.hide(ui.window);
+        self.sync_summary_bar(
+            ui.window,
+            &theme,
+            lang,
+            WindowSummary::default(),
+            true,
+            true,
         );
-        let tone = FlashTone::from_direction(dir);
-        if self.pool.hover.last_tone != Some(tone) {
-            let col = tone_color(theme, tone);
-            let _ = window.set_visual_style(
-                self.pool.hover.edge_line,
-                VisualStyle::default().with_background(col.with_opacity(HOVER_EDGE_LINE_OPACITY)),
-            );
-            self.pool.hover.last_tone = Some(tone);
-        }
-        set_motion_rect(
-            window,
-            self.pool.hover.row_veil,
-            rect.origin.x.value(),
-            row_y,
-            rect.size.width.value(),
-            row_h,
-        );
-        window.set_motion_scalar(self.pool.hover.row_veil, PropertyKind::Opacity, 1.0);
-        set_motion_rect(
-            window,
-            self.pool.hover.edge_line,
-            rect.origin.x.value(),
-            row_y + row_h - hairline,
-            rect.size.width.value(),
-            hairline,
-        );
-        window.set_motion_scalar(self.pool.hover.edge_line, PropertyKind::Opacity, 1.0);
-        self.pool.hover.visible = true;
-        self.pool.hover_slot = Some(t.visible_slot);
     }
 
     pub fn open_filter_popover(
@@ -3347,7 +3520,16 @@ impl CryptoWalletsView {
                 .with_radius(theme.radius.base),
         );
 
-        self.pool.scrollbar.sync_theme(ui.window, &theme);
+        self.table.sync_theme(ui.window, &theme);
+        self.jump_pill.sync_theme(ui.window, &theme);
+        if !self.jump_pill.is_visible() {
+            let default_jump = t!(
+                lang.translate(),
+                "widget.crypto_wallets.jump_to_latest",
+                count = 0
+            );
+            self.jump_pill.set_text(ui.window, default_jump.as_str());
+        }
         self.sync_toolbar_controls(ui.window, &theme, lang, config, signed_in, true);
     }
 
@@ -3767,668 +3949,6 @@ fn mount_window_select(
         })
 }
 
-fn mount_stream_pool(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    tier: ResponsiveTier,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> StreamPool {
-    let slot = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .column()
-            .width_percent(1.0)
-            .flex_grow(1.0)
-            .flex_basis(px(0.0))
-            .min_height(px(0.0))
-            .relative()
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.set_a11y(
-        slot,
-        accesskit::Role::List,
-        lang.text("widget.names.crypto_wallets"),
-        None,
-    );
-
-    let act_target = Rc::clone(&actions);
-    ui.window
-        .on_event(slot, EventPhase::Target, move |ev, _| match ev.event {
-            RoutedEvent::PointerMove { position, .. }
-            | RoutedEvent::PointerEnter { position, .. } => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::HoverMove(position));
-                Propagation::Continue
-            }
-            RoutedEvent::PointerLeave => {
-                act_target.borrow_mut().push(ViewAction::HoverLeave);
-                Propagation::Continue
-            }
-            RoutedEvent::PointerDown {
-                position,
-                button: PointerButton::Primary,
-                ..
-            } => {
-                act_target.borrow_mut().push(ViewAction::ClickRow(position));
-                Propagation::Continue
-            }
-            RoutedEvent::PointerDown {
-                position,
-                button: PointerButton::Secondary,
-                ..
-            } => {
-                act_target
-                    .borrow_mut()
-                    .push(ViewAction::OpenRowContextMenu(position));
-                Propagation::Stop
-            }
-            RoutedEvent::Scroll { delta_y, .. } if delta_y.is_finite() && delta_y != 0.0 => {
-                act_target.borrow_mut().push(ViewAction::Scroll(delta_y));
-                Propagation::Stop
-            }
-            _ => Propagation::Continue,
-        });
-
-    let act_bubble = Rc::clone(&actions);
-    ui.window.on_event(slot, EventPhase::Bubble, move |ev, _| {
-        if let RoutedEvent::Scroll { delta_y, .. } = ev.event
-            && delta_y.is_finite()
-            && delta_y != 0.0
-        {
-            act_bubble.borrow_mut().push(ViewAction::Scroll(delta_y));
-            return Propagation::Stop;
-        }
-        Propagation::Continue
-    });
-
-    let bars_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(bars_layer, true);
-    ui.set_a11y_hidden(bars_layer, true);
-
-    let overlay_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(overlay_layer, true);
-    ui.set_a11y_hidden(overlay_layer, true);
-
-    let hover = HoverOverlayPair {
-        row_veil: mount_motion_quad(
-            ui,
-            overlay_layer,
-            VisualStyle::default().with_background(Color::WHITE.with_opacity(HOVER_ROW_OPACITY)),
-        ),
-        edge_line: mount_motion_quad(
-            ui,
-            overlay_layer,
-            VisualStyle::default().with_background(
-                ui.theme
-                    .market_color(true)
-                    .with_opacity(HOVER_EDGE_LINE_OPACITY),
-            ),
-        ),
-        visible: false,
-        last_tone: None,
-    };
-
-    let rows_layer = ui.mount_box(
-        slot,
-        LayoutStyle::default()
-            .column()
-            .fill()
-            .min_size(px(0.0), px(0.0))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.window.set_pointer_transparent(rows_layer, true);
-
-    let jump_pill = mount_jump_pill(ui, slot, lang, Rc::clone(&actions));
-
-    let eff_row_h = effective_row_height(ui.window, tier);
-    let row_h_cell = Rc::new(Cell::new(eff_row_h));
-    let row_h_cb = Rc::clone(&row_h_cell);
-    let act_scroll = actions;
-    let scrollbar = OverlayScrollbar::vertical().mount(ui, slot, move |next_off| {
-        let row_h = row_h_cb.get().max(1.0);
-        let row_idx = (next_off / row_h).round().max(0.0) as usize;
-        act_scroll
-            .borrow_mut()
-            .push(ViewAction::SetScrollOffset(row_idx));
-    });
-
-    StreamPool {
-        slot,
-        bars_layer,
-        hover,
-        hover_slot: None,
-        rows_layer,
-        jump_pill,
-        scrollbar,
-        row_h_cell,
-        rows: Vec::with_capacity(32),
-        keyed: KeyedSlotPool::with_capacity(0),
-        keyed_cap: 0,
-        visible_count: 0,
-        last_rect: LogicalRect::ZERO,
-        last_tier: tier,
-        last_eff_row_h: eff_row_h,
-        prev_ids_scratch: Vec::with_capacity(32),
-        visible_scratch: Vec::with_capacity(32),
-        flash_scratch: Vec::with_capacity(32),
-    }
-}
-
-fn ensure_pool_capacity(
-    ui: &mut UiContext<'_>,
-    theme: &Theme,
-    pool: &mut StreamPool,
-    required: usize,
-    tier: ResponsiveTier,
-) {
-    if required > pool.keyed_cap {
-        pool.keyed.ensure_capacity(required);
-        pool.keyed_cap = required;
-    }
-    if pool.rows.len() >= required {
-        return;
-    }
-    let p = theme.palette;
-    let pos_col = theme.market_color(true);
-    let bar_vis = volume_bar_visual(pos_col, TransferTier::Normal);
-    let flash_vis = VisualStyle::default().with_background(pos_col);
-    let accent_vis = VisualStyle::default().with_background(pos_col);
-    let row_lay = data_row_layout(tier);
-    let wide_parties_lay = wide_parties_layout(tier);
-    let bottom_lay = compact_bottom_line_layout(tier);
-
-    while pool.rows.len() < required {
-        let volume_bar = mount_motion_quad(ui, pool.bars_layer, bar_vis.clone());
-        let flash_bar = mount_motion_quad(ui, pool.bars_layer, flash_vis.clone());
-        let tier_accent = mount_motion_quad(ui, pool.bars_layer, accent_vis.clone());
-
-        let row_node = ui.mount_box(
-            pool.rows_layer,
-            row_lay.clone(),
-            VisualStyle::default().with_opacity(0.0),
-        );
-        ui.window.set_pointer_transparent(row_node, true);
-        ui.set_a11y_hidden(row_node, true);
-
-        let top_line = ui.mount_box(
-            row_node,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(22.0))
-                .align_center()
-                .gap(theme.spacing.xs, px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ui.window.set_pointer_transparent(top_line, true);
-
-        let chain_badge_box = ui.mount_box(
-            top_line,
-            LayoutStyle::default()
-                .row()
-                .width(px(28.0))
-                .height(px(16.0))
-                .align_center()
-                .justify_center()
-                .flex_shrink(0.0),
-            VisualStyle::default()
-                .with_background(p.info_soft)
-                .with_radius(theme.radius.base),
-        );
-        ui.window.set_pointer_transparent(chain_badge_box, true);
-        let chain_badge_text = ui.mount_text_styled(
-            chain_badge_box,
-            SmolStr::new_static(""),
-            badge_text_style(theme, p.info),
-            LayoutStyle::default().width_percent(1.0).flex_shrink(0.0),
-        );
-        ui.window.set_pointer_transparent(chain_badge_text, true);
-
-        let dir_badge_box = ui.mount_box(
-            top_line,
-            LayoutStyle::default()
-                .row()
-                .width(px(34.0))
-                .height(px(16.0))
-                .align_center()
-                .justify_center()
-                .flex_shrink(0.0),
-            VisualStyle::default()
-                .with_background(p.control)
-                .with_radius(theme.radius.base),
-        );
-        ui.window.set_pointer_transparent(dir_badge_box, true);
-        let dir_badge_text = ui.mount_text_styled(
-            dir_badge_box,
-            SmolStr::new_static(""),
-            badge_text_style(theme, p.text_secondary),
-            LayoutStyle::default().width_percent(1.0).flex_shrink(0.0),
-        );
-        ui.window.set_pointer_transparent(dir_badge_text, true);
-
-        let kind_badge_box = ui.mount_box(
-            top_line,
-            LayoutStyle::default()
-                .row()
-                .height(px(16.0))
-                .padding(LogicalEdges::xy(px(4.0), px(0.0)))
-                .align_center()
-                .justify_center()
-                .flex_shrink(0.0),
-            VisualStyle::default()
-                .with_background(p.control)
-                .with_radius(theme.radius.base),
-        );
-        ui.window.set_pointer_transparent(kind_badge_box, true);
-        let kind_badge_text = ui.mount_text_styled(
-            kind_badge_box,
-            SmolStr::new_static(""),
-            badge_text_style(theme, p.text_secondary),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
-        ui.window.set_pointer_transparent(kind_badge_text, true);
-
-        let amount_node = ui.mount_text_styled(
-            top_line,
-            SmolStr::new_static(""),
-            amount_text_style(theme, p.text_primary),
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(amount_node, true);
-
-        let usd_node = ui.mount_text_styled(
-            top_line,
-            SmolStr::new_static(""),
-            numeric_text_style(theme, p.text_primary, TextAlign::End),
-            LayoutStyle::default()
-                .width(px(68.0))
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(usd_node, true);
-
-        let wide_parties_node = ui.mount_text_styled(
-            top_line,
-            SmolStr::new_static(""),
-            parties_text_style(theme, p.text_secondary),
-            wide_parties_lay.clone(),
-        );
-        ui.window.set_pointer_transparent(wide_parties_node, true);
-
-        let time_node = ui.mount_text_styled(
-            top_line,
-            SmolStr::new_static(""),
-            summary_text_style(theme, p.text_muted, TextAlign::End),
-            LayoutStyle::default()
-                .width(px(58.0))
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(time_node, true);
-
-        let bottom_line = ui.mount_box(row_node, bottom_lay.clone(), VisualStyle::default());
-        ui.window.set_pointer_transparent(bottom_line, true);
-
-        let compact_parties_node = ui.mount_text_styled(
-            bottom_line,
-            SmolStr::new_static(""),
-            parties_text_style(theme, p.text_secondary),
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_basis(px(0.0))
-                .min_width(px(0.0))
-                .overflow_hidden(),
-        );
-        ui.window
-            .set_pointer_transparent(compact_parties_node, true);
-
-        let compact_kind_node = ui.mount_text_styled(
-            bottom_line,
-            SmolStr::new_static(""),
-            single_line_meta_style(theme, p.text_muted, TextAlign::End),
-            LayoutStyle::default().flex_shrink(0.0).overflow_hidden(),
-        );
-        ui.window.set_pointer_transparent(compact_kind_node, true);
-
-        pool.rows.push(RowSlotDom {
-            volume_bar,
-            flash_bar,
-            tier_accent,
-            row_node,
-            chain_badge_box,
-            chain_badge_text,
-            dir_badge_box,
-            dir_badge_text,
-            kind_badge_box,
-            kind_badge_text,
-            amount_node,
-            usd_node,
-            wide_parties_node,
-            time_node,
-            bottom_line,
-            compact_parties_node,
-            compact_kind_node,
-            active: false,
-            bound_id: None,
-            last_tier_mode: None,
-            last_meta_rev: u64::MAX,
-            last_chain: None,
-            last_dir: None,
-            last_tx_kind: None,
-            last_tier: TransferTier::Normal,
-            last_amount_text: SmolStr::new_static(""),
-            last_usd_text: SmolStr::new_static(""),
-            last_parties_text: SmolStr::new_static(""),
-            last_kind_text: SmolStr::new_static(""),
-            last_compact_kind_text: SmolStr::new_static(""),
-            last_ts: None,
-            last_tz_secs: i32::MIN,
-            last_bar_tone: None,
-            last_bar_tier: TransferTier::Normal,
-            last_flash_tone: None,
-            flash_active: false,
-            accent_width: 0.0,
-            bar_initialized: false,
-            has_translate_y: false,
-            last_translate_y: 0.0,
-            last_y: f32::NAN,
-            last_h: f32::NAN,
-            last_flash_x: f32::NAN,
-            last_flash_w: f32::NAN,
-            last_flash_y: f32::NAN,
-            last_flash_h: f32::NAN,
-            last_accent_x: f32::NAN,
-            last_accent_y: f32::NAN,
-            last_accent_h: f32::NAN,
-            last_bar_x: 0.0,
-            last_bar_w: 0.0,
-            a11y_dirty: false,
-        });
-    }
-    let _ = kind_badge_box_unused_check(&pool.rows);
-}
-
-fn kind_badge_box_unused_check(rows: &[RowSlotDom]) -> Option<NodeId> {
-    rows.first().map(|r| r.kind_badge_box)
-}
-
-fn mount_jump_pill(
-    ui: &mut UiContext<'_>,
-    parent: NodeId,
-    lang: &LanguageState,
-    actions: Rc<RefCell<Vec<ViewAction>>>,
-) -> JumpPillDom {
-    let wrap = ui.mount_box(
-        parent,
-        LayoutStyle::default()
-            .absolute()
-            .inset_all(px(0.0))
-            .column()
-            .align_center()
-            .padding(LogicalEdges::xy(px(0.0), px(6.0)))
-            .overflow_hidden(),
-        VisualStyle::default(),
-    );
-    ui.set_local_layer(wrap, LocalLayer::Hud);
-    ui.window.set_pointer_transparent(wrap, true);
-    ui.set_a11y_hidden(wrap, true);
-
-    let button = ui.mount_box(
-        wrap,
-        LayoutStyle::default()
-            .row()
-            .width(px(124.0))
-            .height(px(22.0))
-            .flex_shrink(0.0)
-            .align_center()
-            .justify_center()
-            .gap(px(4.0), px(0.0))
-            .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-            .overflow_hidden(),
-        jump_pill_visual(&ui.theme, false),
-    );
-    ui.set_local_layer(button, LocalLayer::Hud);
-    ui.set_cursor(button, Cursor::Pointer);
-    ui.set_focusable(button, FocusPolicy::TabStop);
-    ui.window.set_pointer_transparent(button, true);
-    ui.set_a11y(
-        button,
-        accesskit::Role::Button,
-        t!(
-            lang.translate(),
-            "widget.crypto_wallets.jump_to_latest",
-            count = 0
-        ),
-        None,
-    );
-    ui.set_a11y_hidden(button, true);
-    wire_click_handler(ui, button, false, move || {
-        actions.borrow_mut().push(ViewAction::JumpToLatest);
-    });
-
-    let icon = Icon::new(IconName::ArrowLineUp)
-        .size(px(11.0))
-        .color(ui.theme.palette.accent)
-        .mount(ui, button);
-    ui.window.set_pointer_transparent(icon, true);
-    ui.set_a11y_hidden(icon, true);
-
-    let label = ui.mount_text_styled(
-        button,
-        SmolStr::new_static(""),
-        single_line_meta_style(&ui.theme, ui.theme.palette.text_primary, TextAlign::Center),
-        LayoutStyle::default()
-            .flex_grow(1.0)
-            .flex_basis(px(0.0))
-            .min_width(px(0.0))
-            .overflow_hidden(),
-    );
-    ui.window.set_pointer_transparent(label, true);
-    ui.set_a11y_hidden(label, true);
-
-    let _ = icon;
-    JumpPillDom {
-        button,
-        label,
-        visible: false,
-        last_text: SmolStr::new_static(""),
-    }
-}
-
-fn sync_jump_pill(
-    window: &mut Window,
-    theme: &Theme,
-    lang: &LanguageState,
-    pill: &mut JumpPillDom,
-    visible: bool,
-    missed_live_count: usize,
-    force: bool,
-) {
-    if !visible {
-        hide_jump_pill(window, theme, pill);
-        return;
-    }
-    let text = t!(
-        lang.translate(),
-        "widget.crypto_wallets.jump_to_latest",
-        count = missed_live_count
-    );
-    if !pill.visible || force {
-        pill.visible = true;
-        let _ = window.set_visual_style(pill.button, jump_pill_visual(theme, true));
-        window.set_pointer_transparent(pill.button, false);
-        window.set_a11y_hidden(pill.button, false);
-    }
-    if force || pill.last_text != text {
-        pill.last_text = text.clone();
-        window.set_text_content_paint_only(
-            pill.label,
-            TextContent::styled(
-                text.clone(),
-                single_line_meta_style(theme, theme.palette.text_primary, TextAlign::Center),
-            ),
-        );
-        window.set_a11y(pill.button, accesskit::Role::Button, text, None);
-    }
-}
-
-fn hide_jump_pill(window: &mut Window, theme: &Theme, pill: &mut JumpPillDom) {
-    if !pill.visible {
-        return;
-    }
-    pill.visible = false;
-    let _ = window.set_visual_style(pill.button, jump_pill_visual(theme, false));
-    window.set_pointer_transparent(pill.button, true);
-    window.set_a11y_hidden(pill.button, true);
-}
-
-fn apply_slot_flash(
-    window: &mut Window,
-    theme: &Theme,
-    slot: &mut RowSlotDom,
-    action: SlotFlashAction,
-    force_styles: bool,
-) {
-    match action {
-        SlotFlashAction::TriggerFresh {
-            tone,
-            peak_opacity,
-            duration_s,
-        } => {
-            if force_styles || slot.last_flash_tone != Some(tone) {
-                let col = tone_color(theme, tone);
-                let _ = window
-                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
-                slot.last_flash_tone = Some(tone);
-            }
-            window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
-            window.animate_scalar(
-                Some(slot.flash_bar),
-                PropertyKind::Opacity,
-                peak_opacity,
-                0.0,
-                TransitionCurve::Timed {
-                    duration_s,
-                    easing: Easing::EaseOut,
-                    repeat: RepeatMode::Once,
-                },
-                0.0,
-            );
-            slot.flash_active = true;
-        }
-        SlotFlashAction::KeepRunning => {}
-        SlotFlashAction::TransferRemaining {
-            tone,
-            from_opacity,
-            remaining_s,
-        } => {
-            if force_styles || slot.last_flash_tone != Some(tone) {
-                let col = tone_color(theme, tone);
-                let _ = window
-                    .set_visual_style(slot.flash_bar, VisualStyle::default().with_background(col));
-                slot.last_flash_tone = Some(tone);
-            }
-            if from_opacity > 0.004 && remaining_s > 0.01 {
-                window.clear_motion_property(slot.flash_bar, PropertyKind::Opacity);
-                window.animate_scalar(
-                    Some(slot.flash_bar),
-                    PropertyKind::Opacity,
-                    from_opacity,
-                    0.0,
-                    TransitionCurve::Timed {
-                        duration_s: remaining_s,
-                        easing: Easing::EaseOut,
-                        repeat: RepeatMode::Once,
-                    },
-                    0.0,
-                );
-                slot.flash_active = true;
-            } else if slot.flash_active {
-                window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-                slot.flash_active = false;
-            }
-        }
-        SlotFlashAction::EnsureOff => {
-            if slot.flash_active || !slot.bar_initialized {
-                window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-                slot.flash_active = false;
-            }
-        }
-    }
-}
-
-fn deactivate_row_slot(window: &mut Window, slot: &mut RowSlotDom) {
-    if slot.active {
-        slot.active = false;
-        let _ = window.set_visual_style(slot.row_node, VisualStyle::default().with_opacity(0.0));
-        window.set_a11y_hidden(slot.row_node, true);
-    }
-    if slot.has_translate_y {
-        window.clear_motion_property(slot.row_node, PropertyKind::TranslateY);
-        slot.has_translate_y = false;
-    }
-    slot.last_translate_y = 0.0;
-    if slot.bar_initialized || slot.last_bar_w > 0.0 || slot.flash_active || slot.accent_width > 0.0
-    {
-        window.set_motion_scalar(slot.volume_bar, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(slot.volume_bar, PropertyKind::RectW, 0.0);
-        window.set_motion_scalar(slot.flash_bar, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(slot.tier_accent, PropertyKind::Opacity, 0.0);
-        window.set_motion_scalar(slot.tier_accent, PropertyKind::RectW, 0.0);
-        slot.last_bar_w = 0.0;
-        slot.last_y = f32::NAN;
-        slot.last_h = f32::NAN;
-        slot.last_flash_x = f32::NAN;
-        slot.last_flash_w = f32::NAN;
-        slot.last_flash_y = f32::NAN;
-        slot.last_flash_h = f32::NAN;
-        slot.last_accent_x = f32::NAN;
-        slot.last_accent_y = f32::NAN;
-        slot.last_accent_h = f32::NAN;
-        slot.flash_active = false;
-        slot.accent_width = 0.0;
-        slot.bar_initialized = false;
-    }
-    slot.bound_id = None;
-    slot.last_tier_mode = None;
-    slot.a11y_dirty = false;
-}
-
-fn hide_overlay_pair(window: &mut Window, pair: &mut HoverOverlayPair) {
-    if !pair.visible {
-        return;
-    }
-    pair.visible = false;
-    window.set_motion_scalar(pair.row_veil, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(pair.row_veil, PropertyKind::RectW, 0.0);
-    window.set_motion_scalar(pair.edge_line, PropertyKind::Opacity, 0.0);
-    window.set_motion_scalar(pair.edge_line, PropertyKind::RectW, 0.0);
-}
-
 fn mount_motion_quad(ui: &mut UiContext<'_>, parent: NodeId, vis: VisualStyle) -> NodeId {
     let node = ui.mount_box(
         parent,
@@ -4440,17 +3960,10 @@ fn mount_motion_quad(ui: &mut UiContext<'_>, parent: NodeId, vis: VisualStyle) -
     );
     ui.window.set_pointer_transparent(node, true);
     ui.set_a11y_hidden(node, true);
-    set_motion_rect(ui.window, node, 0.0, 0.0, 0.0, 0.0);
+    ui.window.set_motion_rect(node, [0.0; 4]);
     ui.window
         .set_motion_scalar(node, PropertyKind::Opacity, 0.0);
     node
-}
-
-fn set_motion_rect(window: &mut Window, node: NodeId, x: f32, y: f32, w: f32, h: f32) {
-    window.set_motion_scalar(node, PropertyKind::RectX, x);
-    window.set_motion_scalar(node, PropertyKind::RectY, y);
-    window.set_motion_scalar(node, PropertyKind::RectW, w);
-    window.set_motion_scalar(node, PropertyKind::RectH, h);
 }
 
 fn mount_divider(ui: &mut UiContext<'_>, parent: NodeId, color: Color) -> NodeId {
@@ -4519,18 +4032,6 @@ fn pixel_spring(stiffness: f64) -> TransitionCurve {
     TransitionCurve::Spring(cfg)
 }
 
-fn data_row_layout(tier: ResponsiveTier) -> LayoutStyle {
-    LayoutStyle::default()
-        .column()
-        .width_percent(1.0)
-        .height(px(tier.row_height()))
-        .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(8.0), px(2.0)))
-        .justify_center()
-        .gap(px(0.0), px(2.0))
-        .overflow_hidden()
-}
-
 fn wide_parties_layout(tier: ResponsiveTier) -> LayoutStyle {
     let base = LayoutStyle::default()
         .flex_grow(1.1)
@@ -4564,28 +4065,6 @@ fn summary_counts_layout(tier: ResponsiveTier) -> LayoutStyle {
         ResponsiveTier::Wide => base,
         ResponsiveTier::Compact => base.display_none(),
     }
-}
-
-fn jump_pill_visual(theme: &Theme, visible: bool) -> VisualStyle {
-    let p = theme.palette;
-    VisualStyle::default()
-        .with_background(blend_over(p.glass_floating, p.canvas))
-        .with_radius(theme.radius.base)
-        .with_shadow(p.shadow_floating)
-        .with_opacity(if visible { 1.0 } else { 0.0 })
-}
-
-fn volume_bar_visual(col: Color, tier: TransferTier) -> VisualStyle {
-    let (a0, a1) = match tier {
-        TransferTier::Normal => (0.04, 0.14),
-        TransferTier::Large => (0.09, 0.22),
-        TransferTier::Whale => (0.14, 0.30),
-    };
-    VisualStyle::default().with_gradient(GradientStyle {
-        kind: GradientKind::Horizontal,
-        start: col.with_opacity(a0),
-        end: col.with_opacity(a1),
-    })
 }
 
 fn tone_color(theme: &Theme, tone: FlashTone) -> Color {
@@ -4622,106 +4101,6 @@ fn filter_button_a11y_text(lang: &LanguageState, count: usize) -> SmolStr {
     } else {
         lang.text("widget.crypto_wallets.filter_button")
     }
-}
-
-fn badge_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::CompactLabel, color);
-    ts.align = TextAlign::Center;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
-    ts
-}
-
-fn fits_tabular_width_shape(candidate: &str, capacity: &str) -> bool {
-    if candidate.len() > capacity.len() {
-        return false;
-    }
-    let mut cap_chars = capacity.chars();
-    for ca in candidate.chars() {
-        let found = cap_chars.by_ref().any(|cb| match (ca, cb) {
-            ('0'..='9', '0'..='9') => true,
-            ('+' | '-', '+' | '-') => true,
-            _ => ca == cb,
-        });
-        if !found {
-            return false;
-        }
-    }
-    true
-}
-
-fn same_tabular_width_shape(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut ia = a.chars();
-    let mut ib = b.chars();
-    loop {
-        match (ia.next(), ib.next()) {
-            (Some(ca), Some(cb)) => {
-                let matches = match (ca, cb) {
-                    ('0'..='9', '0'..='9') => true,
-                    ('+' | '-', '+' | '-') => true,
-                    _ => ca == cb,
-                };
-                if !matches {
-                    return false;
-                }
-            }
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
-}
-
-fn set_text_content_checked(
-    window: &mut Window,
-    node: NodeId,
-    content: TextContent,
-    paint_only: bool,
-) {
-    if paint_only {
-        window.set_text_content_paint_only(node, content);
-    } else {
-        window.set_text_content(node, content);
-    }
-}
-
-fn amount_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Numeric, color).with_weight(600);
-    ts.align = TextAlign::Start;
-    ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn numeric_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Numeric, color);
-    ts.align = align;
-    ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
-    ts
-}
-
-fn parties_text_style(theme: &Theme, color: Color) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::Code, color);
-    ts.align = TextAlign::Start;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Ellipsis;
-    ts.max_lines = Some(1);
-    ts
-}
-
-fn summary_text_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
-    let mut ts = theme.text_style(TextRole::NumericCompact, color);
-    ts.align = align;
-    ts.tabular_nums = true;
-    ts.wrap = TextWrap::NoWrap;
-    ts.overflow = TextOverflow::Clip;
-    ts
 }
 
 fn single_line_meta_style(theme: &Theme, color: Color, align: TextAlign) -> TextStyle {
@@ -4765,25 +4144,6 @@ fn row_inset_logical(window: &Window) -> f32 {
     snap_hairline_px(1.0, dpr) / dpr
 }
 
-fn row_node_vertical_span(
-    window: &Window,
-    row_node: Option<NodeId>,
-    slot_rect: LogicalRect,
-    eff_row_h: f32,
-    idx: usize,
-) -> (f32, f32) {
-    if let Some(node) = row_node {
-        let r = window.node_screen_rect(node);
-        if r.size.height.value() > 1.0 {
-            return (r.origin.y.value(), r.size.height.value());
-        }
-    }
-    (
-        slot_rect.origin.y.value() + (idx as f32) * eff_row_h,
-        eff_row_h,
-    )
-}
-
 fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
     (a.origin.x.value() - b.origin.x.value()).abs() <= 0.25
         && (a.origin.y.value() - b.origin.y.value()).abs() <= 0.25
@@ -4815,9 +4175,4 @@ const fn summary_window_index(window: SummaryWindow) -> usize {
         SummaryWindow::H4 => 2,
         SummaryWindow::H24 => 3,
     }
-}
-
-pub fn unused_symbol_suppression_check() -> (Option<TextSpan>, Option<fn()>) {
-    let _ = attach_button_motion as fn(&mut UiContext<'_>, NodeId, Color, Option<Color>, bool);
-    (None, None)
 }

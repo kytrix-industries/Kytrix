@@ -4,28 +4,25 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonStyle, ButtonTintColors, ButtonTone,
             button_tint_state_style,
         },
+        icon::{Icon, IconName},
+        list_item::ListItem,
         menu::{DropdownMenu, MenuEntry, MenuItem},
         overlay::Popover,
         pane::PaneHeader,
+        surface::{EmptyState, GlassPanel},
     },
     event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        interactive::{attach_row_motion, wire_click_handler},
-        surface::{EmptyState, GlassPanel},
-    },
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
     style::{Cursor, LayoutStyle, NodeStateStyle, VisualStyle},
-    text::shaper::TextWrap,
     theme::{ControlSize, IconSize, SurfaceRole, TextRole, Theme, blend_over},
-    tree::{FocusPolicy, NodeId},
+    tree::NodeId,
 };
 
 use crate::{
@@ -440,7 +437,7 @@ impl PaneChrome {
     pub fn set_floating_drag_surface(&self, ctx: &mut UiContext<'_>, floating: bool) {
         let visual = if floating {
             let p = ctx.theme.palette;
-            let solid_glass = blend_over(p.glass_panel, p.canvas);
+            let solid_glass = blend_over(p.glass_panel, p.window_backdrop);
             VisualStyle::default()
                 .with_background(solid_glass)
                 .with_border(px(1.0), p.accent_border)
@@ -455,7 +452,7 @@ impl PaneChrome {
     pub fn set_transition_surface(&self, ctx: &mut UiContext<'_>, transitioning: bool) {
         let visual = if transitioning {
             let p = ctx.theme.palette;
-            let solid_glass = blend_over(p.glass_panel, p.canvas);
+            let solid_glass = blend_over(p.glass_panel, p.window_backdrop);
             ctx.theme
                 .surface_visual(SurfaceRole::GlassPanel)
                 .with_background(solid_glass)
@@ -812,68 +809,23 @@ pub fn mount_follow_picker_popover(
                     LayoutStyle::default(),
                 );
 
-                let none_active = current.is_none();
-                let none_bg = if none_active {
-                    ctx.theme.palette.accent_soft
-                } else {
-                    Color::TRANSPARENT
-                };
-                let none_vis = VisualStyle::default()
-                    .with_background(none_bg)
-                    .with_radius(ctx.theme.radius.base);
-                let none_row = ctx.mount_box(
-                    overlay,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .height(ctx.theme.chrome.compact_row_height)
-                        .padding(LogicalEdges::xy(ctx.theme.spacing.sm, px(0.0)))
-                        .align_center()
-                        .gap(ctx.theme.spacing.xs, px(0.0)),
-                    none_vis,
-                );
-                ctx.set_cursor(none_row, Cursor::Pointer);
-                ctx.set_focusable(none_row, FocusPolicy::TabStop);
-                ctx.set_a11y(
-                    none_row,
-                    accesskit::Role::MenuItem,
-                    lang.text("window.pane.follow_none"),
-                    None,
-                );
-                attach_row_motion(ctx, none_row, none_bg, false);
-                let none_icon = Icon::new(IconName::SquareLogo)
-                    .size(IconSize::Sm.px())
-                    .color(if none_active {
-                        ctx.theme.palette.accent
-                    } else {
-                        ctx.theme.palette.text_muted
-                    })
-                    .mount(ctx, none_row);
-                ctx.window.set_pointer_transparent(none_icon, true);
-                let mut none_ts = ctx.theme.text_style(
-                    TextRole::ControlLabel,
-                    if none_active {
-                        ctx.theme.palette.accent
-                    } else {
-                        ctx.theme.palette.text_primary
-                    },
-                );
-                none_ts.wrap = TextWrap::NoWrap;
-                let none_txt = ctx.mount_text_styled(
-                    none_row,
-                    lang.text("window.pane.follow_none"),
-                    none_ts,
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
-                ctx.window.set_pointer_transparent(none_txt, true);
                 let q_none = Rc::clone(&actions);
                 let pid_none = pane_id.clone();
-                wire_click_handler(ctx, none_row, false, move || {
-                    q_none.borrow_mut().push(ChromeAction::SetFollowGroup {
-                        pane_id: pid_none.clone(),
-                        group: None,
+                ListItem::new(lang.text("window.pane.follow_none"))
+                    .leading_icon(IconName::SquareLogo)
+                    .icon_size(IconSize::Sm)
+                    .height(ctx.theme.chrome.compact_row_height)
+                    .padding(LogicalEdges::xy(ctx.theme.spacing.sm, px(0.0)))
+                    .gap(ctx.theme.spacing.xs)
+                    .label_role(TextRole::ControlLabel)
+                    .selected(current.is_none())
+                    .a11y_role(accesskit::Role::MenuItem)
+                    .mount_with(ctx, overlay, move || {
+                        q_none.borrow_mut().push(ChromeAction::SetFollowGroup {
+                            pane_id: pid_none.clone(),
+                            group: None,
+                        });
                     });
-                });
 
                 for chunk in FollowGroup::ALL.chunks(3) {
                     let row = ctx.mount_box(
@@ -888,47 +840,31 @@ pub fn mount_follow_picker_popover(
                     for &group in chunk {
                         let colors = follow_group_colors(&ctx.theme, group);
                         let active = current == Some(group);
-                        let rest_bg = if active {
-                            colors.dot.with_opacity(0.22)
-                        } else {
-                            Color::TRANSPARENT
-                        };
-                        let vis = VisualStyle::default()
-                            .with_background(rest_bg)
-                            .with_radius(ctx.theme.radius.base);
-                        let tile = ctx.mount_box(
-                            row,
+                        let a11y_label = follow_a11y_label(lang, Some(group));
+                        let q = Rc::clone(&actions);
+                        let pid = pane_id.clone();
+                        let tile = Button::icon(follow_group_icon(Some(group)), a11y_label.clone())
+                            .tone(ButtonTone::Ghost)
+                            .size(ControlSize::Sm)
+                            .icon_size(IconSize::Sm.px())
+                            .icon_color(colors.foreground)
+                            .active(active)
+                            .mount_with(ctx, row, move || {
+                                q.borrow_mut().push(ChromeAction::SetFollowGroup {
+                                    pane_id: pid.clone(),
+                                    group: Some(group),
+                                });
+                            });
+                        ctx.set_layout_style(
+                            tile.root(),
                             LayoutStyle::default()
                                 .row()
                                 .flex_grow(1.0)
                                 .height(ctx.theme.chrome.row_height)
                                 .align_center()
                                 .justify_center(),
-                            vis,
                         );
-                        ctx.set_cursor(tile, Cursor::Pointer);
-                        ctx.set_focusable(tile, FocusPolicy::TabStop);
-                        ctx.set_a11y(
-                            tile,
-                            accesskit::Role::MenuItem,
-                            follow_a11y_label(lang, Some(group)),
-                            None,
-                        );
-                        attach_row_motion(ctx, tile, rest_bg, false);
-                        let tile_icon = Icon::new(follow_group_icon(Some(group)))
-                            .size(IconSize::Sm.px())
-                            .color(colors.foreground)
-                            .mount(ctx, tile);
-                        ctx.window.set_pointer_transparent(tile_icon, true);
-
-                        let q = Rc::clone(&actions);
-                        let pid = pane_id.clone();
-                        wire_click_handler(ctx, tile, false, move || {
-                            q.borrow_mut().push(ChromeAction::SetFollowGroup {
-                                pane_id: pid.clone(),
-                                group: Some(group),
-                            });
-                        });
+                        ctx.set_a11y(tile.root(), accesskit::Role::MenuItem, a11y_label, None);
                     }
                 }
             },

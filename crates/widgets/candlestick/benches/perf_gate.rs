@@ -430,10 +430,6 @@ fn main() {
     );
     let sel = InstrumentSelection::new(listing);
 
-    let mut registry = WidgetRegistry::new();
-    registry
-        .register_widget::<CandlestickWidget>()
-        .expect("register candlestick");
     let pane_id = PaneId::generate();
     let tabs_cfg = InstrumentTabsConfig::single_with_config(Some(sel), tab_cfg.clone());
     let pane = widget::persistence::PaneSpec {
@@ -456,9 +452,13 @@ fn main() {
         widget_defaults: Default::default(),
     };
     let hub_setup = Arc::clone(&hub);
-    let mut harness = WidgetHarness::for_workspace(
+    let mut harness = WidgetHarness::for_workspace_with_registry(
         i18n_locales::catalog::embedded(),
-        registry,
+        |cap| {
+            let mut registry = WidgetRegistry::new();
+            registry.register_canvas_widget::<CandlestickWidget>(cap)?;
+            Ok(registry)
+        },
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::Auto,

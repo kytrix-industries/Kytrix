@@ -13,9 +13,10 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    context::{UiContext, WindowBackdropRoot},
+    controls::icon::IconName,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -422,7 +423,7 @@ fn widget_engine_structural_perf_invariants() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let p_strip = PaneId::new_static("p-strip");
@@ -1246,7 +1247,7 @@ fn widget_engine_structural_perf_invariants() {
         let mut surface = {
             let th = host.current_theme(headless.reactive());
             let mut ui = UiContext::new(headless.window_mut(ws_win).expect("ws win"), th);
-            let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+            let root = WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column().fill());
             let mut s = WidgetSurface::mount(&mut ui, root);
             s.update(&mut ui, &host.language, WidgetStatusState::Loading, false);
             s

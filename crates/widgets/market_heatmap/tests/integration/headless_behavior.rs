@@ -10,9 +10,10 @@ use market_model::{
 use smol_str::SmolStr;
 use ui::{
     app::Window,
+    context::{UiContext, WindowBackdropRoot},
+    controls::icon::IconName,
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::LayoutStyle,
@@ -1339,7 +1340,7 @@ fn us_stocks_sp500_rvol_sector_mode_all_fitted_tiles_have_unclipped_titles() {
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
         let theme = theme_sig.get_untracked(reactive);
         let mut ui = UiContext::new(window, theme);
-        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        let root = WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column().fill());
         mount_body(&mut ui, root, &cfg, &[], &[], &actions, &dispatcher, &lang)
     };
     let _ = headless.step_window(win, 16.6).expect("init step");
@@ -2247,7 +2248,7 @@ fn merged_toolbar_refresh_countdown_button_position_states_tooltips_and_zero_lay
         let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
         let theme = theme_sig.get_untracked(reactive);
         let mut ui = UiContext::new(window, theme);
-        let root = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+        let root = WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column().fill());
         mount_body(
             &mut ui,
             root,

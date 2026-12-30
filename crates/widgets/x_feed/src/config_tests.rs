@@ -1,6 +1,6 @@
 use market_model::venue::{BINANCE_SPOT, HYPERLIQUID_CORE_SPOT, OKX_SPOT, VenueId};
 use smol_str::SmolStr;
-use ui::kit::icon::IconName;
+use ui::controls::icon::IconName;
 use widget::persistence::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion};
 
 use crate::config::{

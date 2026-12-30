@@ -1,12 +1,15 @@
 use smol_str::SmolStr;
 use time::Date;
 use ui::{
-    chart::{
-        ActiveBarGlow, ActiveBarGlowShape, BarInstance, ChartContent, ColoredMesh, DiscInstance,
+    canvas::{
+        ActiveBarGlow, ActiveBarGlowShape, BarInstance, CanvasContent, ColoredMesh, DiscInstance,
         PolylineLayer,
     },
     color::Color,
-    finance::plot_frame::{NiceScale, PlotRect, compute_nice_scale, push_horizontal_grid},
+    controls::plot::{
+        scale::{AxisScale, NiceScale, PlotRect, compute_nice_scale},
+        series::{LayerPool, push_horizontal_grid},
+    },
     math::{LogicalPoint, clamp_f32, px},
     theme::Theme,
 };
@@ -34,6 +37,7 @@ pub struct EtfSceneScratch {
     pub bars: Vec<BarInstance>,
     pub discs: Vec<DiscInstance>,
     pub grid_ys: Vec<f32>,
+    pub layer_pool: LayerPool,
 }
 
 impl EtfSceneScratch {
@@ -110,7 +114,7 @@ pub struct YAxisGeometry {
 
 #[derive(Clone, Debug)]
 pub struct FlowBaseScene {
-    pub content: ChartContent,
+    pub content: CanvasContent,
     pub left_axis: Option<YAxisGeometry>,
     pub right_axis: Option<YAxisGeometry>,
     pub x_ticks: Vec<XTick>,
@@ -132,7 +136,7 @@ pub struct FlowHoverFrame {
     pub cursor_x: f32,
     pub cursor_y: f32,
     pub show_crosshair: bool,
-    pub hover_content: ChartContent,
+    pub hover_content: CanvasContent,
     pub left_pill: Option<(f32, SmolStr, Color)>,
     pub right_pill: Option<(f32, SmolStr, Color)>,
     pub x_pill: (f32, SmolStr),
@@ -150,7 +154,7 @@ pub struct CachedIssuersCurve {
 
 #[derive(Clone, Debug)]
 pub struct IssuersBaseScene {
-    pub static_layers: ChartContent,
+    pub static_layers: CanvasContent,
     pub curves: Vec<CachedIssuersCurve>,
     pub beacon_width: f32,
     pub beacon_alpha: f32,
@@ -165,7 +169,7 @@ pub struct IssuersBaseScene {
 }
 
 impl IssuersBaseScene {
-    pub fn compose_content(&self, hovered_ticker: Option<usize>) -> ChartContent {
+    pub fn compose_content(&self, hovered_ticker: Option<usize>) -> CanvasContent {
         let mut content = self.static_layers.clone();
         let active_hover =
             hovered_ticker.filter(|&h| self.curves.iter().any(|c| usize::from(c.ticker_idx) == h));
@@ -218,7 +222,7 @@ pub struct IssuersHoverFrame {
     pub crosshair_y: f32,
     pub cursor_x: f32,
     pub cursor_y: f32,
-    pub hover_content: ChartContent,
+    pub hover_content: CanvasContent,
     pub right_pill: (f32, SmolStr, Color),
     pub x_pill: (f32, SmolStr),
     pub card: IssuersHoverCardData,
@@ -282,7 +286,7 @@ pub fn compute_padded_scale(
     max_ticks: usize,
 ) -> NiceScale {
     if !min_v.is_finite() || !max_v.is_finite() {
-        return compute_nice_scale(0.0, 1.0, max_ticks);
+        return compute_nice_scale(0.0, 1.0, max_ticks, AxisScale::Linear);
     }
     let lo_raw = min_v.min(max_v);
     let hi_raw = min_v.max(max_v);
@@ -302,7 +306,7 @@ pub fn compute_padded_scale(
         lo_raw - pad
     };
     let hi = hi_raw + pad;
-    compute_nice_scale(lo, hi, max_ticks)
+    compute_nice_scale(lo, hi, max_ticks, AxisScale::Linear)
 }
 
 pub fn scale_ticks(
@@ -370,7 +374,7 @@ pub fn build_flow_base_scene(
 
     if len == 0 || visible.end <= visible.start {
         return FlowBaseScene {
-            content: ChartContent::new(),
+            content: CanvasContent::new(),
             left_axis: None,
             right_axis: None,
             x_ticks: Vec::new(),
@@ -448,7 +452,7 @@ pub fn build_flow_base_scene(
     }
 
     let left_scale = if flow_lo == 0.0 && flow_hi == 0.0 {
-        compute_nice_scale(-1.0, 1.0, 5)
+        compute_nice_scale(-1.0, 1.0, 5, AxisScale::Linear)
     } else {
         let span = (flow_hi - flow_lo).max(1e-6);
         let lo = if flow_lo < 0.0 {
@@ -461,7 +465,7 @@ pub fn build_flow_base_scene(
         } else {
             0.0
         };
-        compute_nice_scale(lo, hi, 5)
+        compute_nice_scale(lo, hi, 5, AxisScale::Linear)
     };
 
     let right_scale = if input.show_cumulative && cum_lo.is_finite() && cum_hi.is_finite() {
@@ -469,10 +473,10 @@ pub fn build_flow_base_scene(
     } else {
         input
             .show_cumulative
-            .then(|| compute_nice_scale(0.0, 1.0, 5))
+            .then(|| compute_nice_scale(0.0, 1.0, 5, AxisScale::Linear))
     };
 
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
 
     for &tick_v in &left_scale.ticks {
         scratch.grid_ys.push(value_to_y_band(
@@ -485,6 +489,7 @@ pub fn build_flow_base_scene(
     }
     push_horizontal_grid(
         &mut content,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         palette.grid_line,
@@ -831,7 +836,7 @@ pub fn evaluate_flow_hover_with_cached_breakdown(
     );
     let crosshair_y = local_y.map_or(flow_y, |ly| clamp_f32(ly, draw_top, draw_bottom));
 
-    let mut hover_content = ChartContent::new();
+    let mut hover_content = CanvasContent::new();
     let bar_w = (base.proj.step_px as f32 * 0.66).clamp(2.0, 18.0);
     if base.bar_mode == EtfBarMode::Net {
         if bar.has_any_present {
@@ -1176,12 +1181,12 @@ pub fn build_issuers_base_scene(
 
     if day_count == 0 || input.compare_set.is_empty() {
         return IssuersBaseScene {
-            static_layers: ChartContent::new(),
+            static_layers: CanvasContent::new(),
             curves: Vec::new(),
             beacon_width: glow.beacon_width,
             beacon_alpha: glow.beacon_alpha,
             right_axis: YAxisGeometry {
-                scale: compute_nice_scale(0.0, 1.0, 5),
+                scale: compute_nice_scale(0.0, 1.0, 5, AxisScale::Linear),
                 ticks: Vec::new(),
                 accent_color: palette.text_secondary,
             },
@@ -1242,7 +1247,7 @@ pub fn build_issuers_base_scene(
     let right_scale = if min_v.is_finite() && max_v.is_finite() {
         compute_padded_scale(min_v, max_v, false, 5)
     } else {
-        compute_nice_scale(0.0, 1.0, 5)
+        compute_nice_scale(0.0, 1.0, 5, AxisScale::Linear)
     };
 
     let draw_top = plot.y;
@@ -1251,7 +1256,7 @@ pub fn build_issuers_base_scene(
     let right_max = right_scale.max;
     let right_step = right_scale.step;
 
-    let mut static_layers = ChartContent::new();
+    let mut static_layers = CanvasContent::new();
     for &tick_v in &right_scale.ticks {
         scratch.grid_ys.push(value_to_y_band(
             tick_v,
@@ -1264,6 +1269,7 @@ pub fn build_issuers_base_scene(
     static_layers.layers.reserve(scratch.grid_ys.len() + 1);
     push_horizontal_grid(
         &mut static_layers,
+        &mut scratch.layer_pool,
         plot,
         &scratch.grid_ys,
         palette.grid_line,
@@ -1400,7 +1406,7 @@ pub fn evaluate_issuers_hover(input: IssuersHoverInput<'_>) -> Option<IssuersHov
     let scale = &base.right_axis.scale;
 
     let (cursor_x, cursor_y) = clamp_plot_cursor(plot, input.local_x, input.local_y);
-    let mut hover_content = ChartContent::new();
+    let mut hover_content = CanvasContent::new();
     let mut beacons = Vec::with_capacity(base.curves.len());
     let mut card = IssuersHoverCardData::default();
     for curve in &base.curves {
@@ -1516,7 +1522,7 @@ fn clamp_bar_span(val_y: f32, zero_y: f32, flow: f64) -> (f32, f32) {
 }
 
 fn flush_line_segment(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     pts: &mut Vec<LogicalPoint>,
     discs: &mut Vec<DiscInstance>,
     color: Color,

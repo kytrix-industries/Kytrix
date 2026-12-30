@@ -5,20 +5,22 @@ use kytrix_model::domains::CnnIndicatorKind;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
             SegmentedOption,
         },
         forms::SettingRow,
+        icon::IconName,
         overlay::PopoverHandle,
         pane::PaneToolbar,
         select::{Select, SelectHandle, SelectOption},
+        surface::Separator,
         tabs::{TabBar, TabBarHandle, TabItem},
         toggle::{RadioGroup, RadioGroupHandle, RadioOption, Switch, SwitchHandle},
     },
     interaction::{PopupAlign, PopupDismissHandler, PopupSide},
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, LogicalPoint, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},

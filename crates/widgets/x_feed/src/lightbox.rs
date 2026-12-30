@@ -8,17 +8,15 @@ use i18n::{t, translate::Translate};
 use smol_str::SmolStr;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle, ButtonTone},
         feedback::Spinner,
+        icon::{Icon, IconName},
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
     event::KeyCode,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-    },
     math::{LogicalEdges, clamp_f32, px},
     resources::{ImageContent, ImageFit, ResourceId},
     style::{LayoutStyle, VisualStyle},

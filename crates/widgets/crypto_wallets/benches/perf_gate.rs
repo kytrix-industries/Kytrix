@@ -452,9 +452,9 @@ fn main() {
     let mut sc_step = 0usize;
     suite.measure_us("wallet_frame_scroll_step_us", 3, 21, 2_000.0, || {
         let dy = if (sc_step / 6).is_multiple_of(2) {
-            -280.0
-        } else {
             280.0
+        } else {
+            -280.0
         };
         sc_step += 1;
         harness.headless.inject_input(

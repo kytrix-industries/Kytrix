@@ -5,15 +5,15 @@ use platform_desktop_render::packet::AtlasSource;
 use crate::{
     animation::{AnimationTimeline, MotionTable, PropertyKind},
     app::{App, DamageState, clamp_damage, quantize_damage_px},
-    chart::{GpuChartGlow, GpuChartVertex, TessellatedChart},
+    canvas::{GpuCanvasGlow, GpuCanvasVertex, TessellatedCanvas},
     color::Color,
     error::RenderError,
     event::{InputKind, Modifiers},
     headless::{HeadlessApp, HeadlessBackend, HeadlessRenderer, RenderStats, RgbaImage},
     math::{Affine2D, LogicalPoint, LogicalSize, ScaleFactor, Vec2, px},
     render::types::{BackendMode, RenderDamage, RendererBackend},
-    scene::{BackdropBlurItem, ChartDrawItem, DisplayList, EffectQuad, TexQuad, TexSource},
-    style::{Clip, FocusRingStyle, LayoutStyle, ShadowStyle, VisualStyle},
+    scene::{BackdropBlurItem, CanvasDrawItem, DisplayList, EffectQuad, TexQuad, TexSource},
+    style::{Clip, FocusRingStyle, LayoutStyle, NodeStateStyle, ShadowStyle, VisualStyle},
     text::{
         atlas::{AtlasKind, GlyphAtlas},
         edit::TextEditor,
@@ -489,34 +489,39 @@ fn motion_table_damage_expands_for_focus_ring_shadow_chart_glow_and_backdrop() {
         },
         TexSource::Atlas(0),
     );
-    dl.emit_chart(ChartDrawItem {
+    dl.emit_canvas(CanvasDrawItem {
         clip_id: 0,
         motion_id: i_parent,
-        tess: Arc::new(TessellatedChart {
+        bounds: [45.0, 95.0, 105.0, 15.0],
+        tess: Arc::new(TessellatedCanvas {
             vertices: vec![
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [45.0, 95.0],
                     color: [1.0; 4],
                     aa_coord: 0.0,
                     aa_feather: 1.0,
+                    meta_idx: 0,
                 },
-                GpuChartVertex {
+                GpuCanvasVertex {
                     pos: [150.0, 110.0],
                     color: [1.0; 4],
                     aa_coord: 0.0,
                     aa_feather: 1.0,
+                    meta_idx: 0,
                 },
             ],
             indices: vec![0, 1, 0],
             glows: Vec::new(),
+            bounds: [45.0, 95.0, 105.0, 15.0],
         }),
     });
-    dl.emit_chart(ChartDrawItem {
+    dl.emit_canvas(CanvasDrawItem {
         clip_id: 0,
         motion_id: i_parent,
-        tess: Arc::new(TessellatedChart::default()),
+        bounds: [0.0; 4],
+        tess: Arc::new(TessellatedCanvas::default()),
     });
-    dl.emit_chart_glow(GpuChartGlow {
+    dl.emit_canvas_glow(GpuCanvasGlow {
         bounds: [145.0, 105.0, 165.0, 125.0],
         motion_id: i_parent,
         max_r: 12.0,
@@ -1131,4 +1136,43 @@ fn remove_node_and_unclipped_clear_children_purge_rect_override_and_transformed_
     let after_clr = headless.readback(win).expect("rb after clear");
     assert_eq!(after_clr.pixel_at(270, 142), clear_px);
     assert_eq!(after_clr.pixel_at(365, 182), clear_px);
+}
+
+#[test]
+fn focus_ring_only_state_style_avoids_motion_slot_when_idle() {
+    let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let win = headless
+        .create_window(
+            "focus-ring-no-motion-slot",
+            LogicalSize::new(px(240.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let node = {
+        let w = headless.window_mut(win).expect("w");
+        let r = w.root();
+        let n = w
+            .create_box(
+                r,
+                LayoutStyle::default().size(px(80.0), px(32.0)),
+                VisualStyle::default().with_background(Color::hex(0x1E293B)),
+            )
+            .expect("node");
+        w.set_focus_policy(n, FocusPolicy::TabStop);
+        w.set_state_style(
+            n,
+            NodeStateStyle::default().with_focus_ring(FocusRingStyle::default()),
+        );
+        n
+    };
+    let _ = headless.step_window(win, 16.0).expect("idle");
+    assert!(!headless.window(win).expect("w").motion().has_slot(node));
+
+    {
+        let w = headless.window_mut(win).expect("w");
+        assert!(w.focus_node(node, true));
+    }
+    let out = headless.step_window(win, 16.0).expect("focused");
+    assert!(out.did_paint);
+    assert!(!headless.window(win).expect("w").motion().has_slot(node));
 }

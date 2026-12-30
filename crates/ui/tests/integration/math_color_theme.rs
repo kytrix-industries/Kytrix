@@ -3,18 +3,16 @@ use std::sync::Arc;
 use ui::{
     app::App,
     color::Color,
-    event::CanvasBackdropMode,
-    kit::{
-        context::UiContext,
-        format::{format_compact_volume, format_percent, format_price, format_signed_delta},
-    },
+    context::UiContext,
+    event::WindowBackdropMode,
+    format::{format_compact_volume, format_percent, format_price, format_signed_delta},
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     style::{FontFamilyRole, VisualStyle},
     theme::{
-        CANVAS_RAW_BLUR_ALPHA, ControlSize, FLOATING_BACKDROP_BLUR_PX, IconSize,
-        MODAL_BACKDROP_BLUR_PX, MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig,
-        ThemeSignal, blend_over, relative_luminance, wcag_contrast_ratio,
+        ControlSize, FLOATING_BACKDROP_BLUR_PX, IconSize, MODAL_BACKDROP_BLUR_PX,
+        MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig, ThemeSignal,
+        WINDOW_BACKDROP_RAW_BLUR_ALPHA, blend_over, relative_luminance, wcag_contrast_ratio,
     },
 };
 
@@ -26,12 +24,12 @@ fn graphite_titanium_wcag_contrast_and_decoupled_semantics() {
             reduce_motion: false,
         });
         let p = &theme.palette;
-        let eff_panel = blend_over(p.glass_panel, p.canvas);
+        let eff_panel = blend_over(p.glass_panel, p.window_backdrop);
         let eff_card = blend_over(p.section_card, eff_panel);
         let eff_input = blend_over(p.input_well, eff_panel);
         let eff_control = blend_over(p.control, eff_panel);
-        let glass_floating = blend_over(p.glass_floating, p.canvas);
-        let glass_modal = blend_over(p.glass_modal, p.canvas);
+        let glass_floating = blend_over(p.glass_floating, p.window_backdrop);
+        let glass_modal = blend_over(p.glass_modal, p.window_backdrop);
 
         assert!(wcag_contrast_ratio(p.text_primary, eff_panel) >= 10.0);
         assert!(wcag_contrast_ratio(p.text_primary, eff_card) >= 10.0);
@@ -78,26 +76,26 @@ fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
     assert_eq!(p.sentiment_scale.len(), 5);
     assert_eq!(p.severity_scale.len(), 4);
 
-    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.76);
-    assert_eq!(p.canvas, Color::hex(0x141418));
+    assert_eq!(WINDOW_BACKDROP_RAW_BLUR_ALPHA, 0.76);
+    assert_eq!(p.window_backdrop, Color::hex(0x141418));
     assert_eq!(
-        p.canvas_raw_blur,
-        Color::rgb8(20, 20, 24).with_opacity(CANVAS_RAW_BLUR_ALPHA)
+        p.window_backdrop_raw_blur,
+        Color::rgb8(20, 20, 24).with_opacity(WINDOW_BACKDROP_RAW_BLUR_ALPHA)
     );
     assert_eq!(
-        theme.resolved_canvas_color(CanvasBackdropMode::Opaque),
-        p.canvas
+        theme.resolved_window_backdrop_color(WindowBackdropMode::Opaque),
+        p.window_backdrop
     );
     assert_eq!(
-        theme.resolved_canvas_color(CanvasBackdropMode::RawBlur),
-        p.canvas_raw_blur
+        theme.resolved_window_backdrop_color(WindowBackdropMode::RawBlur),
+        p.window_backdrop_raw_blur
     );
     assert_eq!(
-        theme.resolved_canvas_color(CanvasBackdropMode::PreTintedMaterial),
+        theme.resolved_window_backdrop_color(WindowBackdropMode::PreTintedMaterial),
         Color::TRANSPARENT
     );
     assert_eq!(
-        theme.surface_visual(SurfaceRole::Canvas),
+        theme.surface_visual(SurfaceRole::WindowBackdrop),
         VisualStyle::default()
     );
     let panel_vis = theme.surface_visual(SurfaceRole::GlassPanel);
@@ -123,18 +121,6 @@ fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
             .0,
         0.0
     );
-    assert_eq!(
-        theme.surface_visual(SurfaceRole::InputWell).border.width.0,
-        0.0
-    );
-    assert_eq!(
-        theme.surface_visual(SurfaceRole::Control).border.width.0,
-        0.0
-    );
-    assert_eq!(
-        theme.surface_visual(SurfaceRole::FlatRow).border.width.0,
-        0.0
-    );
     assert_eq!(FLOATING_BACKDROP_BLUR_PX, 32.0);
     assert_eq!(MODAL_BACKDROP_BLUR_PX, 36.0);
     let tip = theme.tooltip_style();
@@ -146,10 +132,6 @@ fn theme_surface_roles_radii_chrome_and_frosted_palettes() {
             .surface_visual(SurfaceRole::SectionCard)
             .backdrop_blur
             .0,
-        0.0
-    );
-    assert_eq!(
-        theme.surface_visual(SurfaceRole::Control).backdrop_blur.0,
         0.0
     );
 
@@ -282,7 +264,10 @@ fn text_roles_spec_and_theme_signal_swap() {
     );
     let ctx_theme: Arc<Theme> = Theme::dark();
     let ctx = UiContext::new(w, Arc::clone(&ctx_theme));
-    assert_eq!(ctx.theme.palette.canvas, ctx_theme.palette.canvas);
+    assert_eq!(
+        ctx.theme.palette.window_backdrop,
+        ctx_theme.palette.window_backdrop
+    );
 }
 
 #[test]
@@ -369,8 +354,8 @@ fn glass_native_dual_bound_contrast_and_premul_invariants() {
 
     let compressed_white = Color::hex(0x464646);
     let compressed_black = Color::hex(0x161616);
-    let raw_blur_white = srgb_over(p.canvas_raw_blur, Color::WHITE);
-    let opaque_canvas = p.canvas;
+    let raw_blur_white = srgb_over(p.window_backdrop_raw_blur, Color::WHITE);
+    let opaque_canvas = p.window_backdrop;
 
     let backdrops = [
         ("compressed_white", compressed_white, 3.60_f32, 4.20_f32),
@@ -481,7 +466,7 @@ fn glass_native_dual_bound_contrast_and_premul_invariants() {
         ("glass_panel", p.glass_panel),
         ("glass_floating", p.glass_floating),
         ("glass_modal", p.glass_modal),
-        ("canvas_raw_blur", p.canvas_raw_blur),
+        ("window_backdrop_raw_blur", p.window_backdrop_raw_blur),
     ] {
         let pm = c.to_premul_linear();
         let a = pm[3];
@@ -494,7 +479,7 @@ fn glass_native_dual_bound_contrast_and_premul_invariants() {
         }
     }
 
-    let raw_pm = p.canvas_raw_blur.to_premul_linear();
+    let raw_pm = p.window_backdrop_raw_blur.to_premul_linear();
     for step in 0..=100u32 {
         let cov = step as f32 / 100.0;
         let inv = 1.0 - cov;

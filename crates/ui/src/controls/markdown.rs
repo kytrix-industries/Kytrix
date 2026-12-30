@@ -3,14 +3,13 @@ use std::fmt::Write;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::{
-    kit::{
-        context::{UiContext, col_g, col_w, ls, row_w},
-        surface::Separator,
-    },
+    context::UiContext,
+    controls::surface::Separator,
+    internal::layout_helpers::{col_g, col_w, ls, row_w},
     math::{LogicalEdges, px},
     style::{FontSlant, VisualStyle},
     text::shaper::TextSpan,
-    theme::{SurfaceRole, TextRole},
+    theme::{ControlSurfaceRole, SurfaceRole, TextRole},
     tree::NodeId,
 };
 
@@ -164,9 +163,9 @@ impl MarkdownView<'_> {
                     }
                     TagEnd::CodeBlock => {
                         md.in_code_block = false;
-                        let code_box = ctx.mount_surface(
+                        let code_box = ctx.mount_control_surface(
                             cur,
-                            SurfaceRole::InputWell,
+                            ControlSurfaceRole::InputWell,
                             col_w(0.0).padding(LogicalEdges::xy(sp.sm, sp.xs)),
                         );
                         let code = std::mem::take(&mut md.text_buf);

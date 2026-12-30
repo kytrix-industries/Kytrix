@@ -4,9 +4,9 @@ use i18n::{locale::Locale, translate::Translate};
 use smol_str::SmolStr;
 use ui::{
     color::Color,
+    controls::icon::IconName,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
     theme::{SurfaceRole, Theme, ThemeConfig},

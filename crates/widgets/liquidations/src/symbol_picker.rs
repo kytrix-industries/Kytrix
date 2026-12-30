@@ -12,27 +12,30 @@ use nucleo::{
 };
 use smol_str::SmolStr;
 use ui::{
-    app::Window,
+    animation::PropertyKind,
+    app::{LocalLayer, Window},
     color::Color,
+    context::UiContext,
     controls::{
-        button::{Button, ButtonHandle, ButtonStyle, ButtonTintColors, ButtonTone},
+        button::{Button, ButtonHandle, ButtonTone},
         feedback::{Badge, BadgeHandle, BadgeTone},
+        icon::{Icon, IconName},
         input::{SearchInput, SearchInputHandle},
-        navigation::{ScrollArea, ScrollAreaHandle},
         overlay::{ModalHandle, ModalPreset, ModalShell},
+        surface::{EmptyState, Separator},
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
+        virtual_list::{
+            HoverOverlay, RowBindMeta, RowClickKind, RowExtent, RowSlot, RowSlotHost,
+            StackDirection, VirtualList, VirtualListConfig, VirtualListHandle,
+        },
     },
     event::KeyCode,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::{EmptyState, Separator},
-    },
-    math::{LogicalEdges, LogicalPoint, LogicalPx, px},
-    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
+    math::{LogicalEdges, clamp_f32, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, IconSize, TextRole, Theme, blend_over},
-    tree::{FocusPolicy, NodeId},
+    theme::{ControlSize, IconSize, TextRole, Theme},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -41,7 +44,7 @@ const MODAL_MIN_HEIGHT_PX: f32 = 300.0;
 const MODAL_MAX_HEIGHT_PX: f32 = 520.0;
 const MODAL_VIEWPORT_MARGIN_PX: f32 = 24.0;
 const ROW_GAP_PX: f32 = 2.0;
-const POOL_OVERSCAN: usize = 2;
+const POOL_OVERSCAN: usize = 1;
 const MAX_POOL_SLOTS: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -484,175 +487,256 @@ fn normalize_available(symbols: &mut Vec<SmolStr>) {
     symbols.dedup();
 }
 
-fn is_activate(ev: &RoutedEvent) -> bool {
-    matches!(
-        ev,
-        RoutedEvent::Click { .. }
-            | RoutedEvent::KeyDown {
-                key: KeyCode::Enter | KeyCode::Space,
-                repeat: false,
-                ..
-            }
-    )
+struct PickerRowItem<'a> {
+    symbol: &'a str,
+    offline: bool,
+    highlighted: bool,
 }
 
-fn total_height_for(total_items: usize, row_h: f32) -> f32 {
-    if total_items == 0 {
-        0.0
-    } else {
-        total_items as f32 * row_h + (total_items - 1) as f32 * ROW_GAP_PX
-    }
+struct PickerRowContext<'a> {
+    theme: &'a Theme,
+    offline_label: &'a str,
 }
 
-fn slot_row_layout(top_px: f32, row_h: f32, pad_x: LogicalPx) -> LayoutStyle {
-    LayoutStyle::default()
-        .row()
-        .absolute()
-        .inset_xy(px(0.0), px(top_px))
-        .width_percent(1.0)
-        .height(px(row_h))
-        .padding(LogicalEdges::xy(pad_x, px(0.0)))
-        .align_center()
-        .gap(px(6.0), px(0.0))
-        .overflow_hidden()
-}
-
-fn row_state_style(theme: &Theme, rest_bg: Color) -> NodeStateStyle {
-    let (p, m) = (theme.palette, theme.motion);
-    let hover_bg = if rest_bg.is_transparent() {
-        p.hover_veil
-    } else {
-        blend_over(p.hover_veil, rest_bg)
-    };
-    let press_bg = if rest_bg.is_transparent() {
-        p.active_veil
-    } else {
-        blend_over(p.active_veil, rest_bg)
-    };
-    NodeStateStyle::default()
-        .with_rest(StateStyleTarget {
-            fill: Some(rest_bg),
-            ..Default::default()
-        })
-        .with_hover(StateStyleTarget {
-            fill: Some(hover_bg),
-            ..Default::default()
-        })
-        .with_pressed(StateStyleTarget {
-            fill: Some(press_bg),
-            ..Default::default()
-        })
-        .with_focus_ring(theme.focus_ring())
-        .with_durations(m.hover_duration_s, m.press_duration_s)
-}
-
-fn ensure_row_visible(
-    window: &mut Window,
-    vp: NodeId,
-    vis_idx: usize,
-    row_h: f32,
-    fallback_vp_h: f32,
-    total_h: f32,
-) {
-    let stride = row_h + ROW_GAP_PX;
-    let row_top = vis_idx as f32 * stride;
-    let row_bot = row_top + row_h;
-    let cur_y = window.scroll_offset(vp).y.0;
-    let real_vp_h = window.scroll_viewport(vp).height.0;
-    let has_layout = real_vp_h > 0.0;
-    let vp_h = if has_layout {
-        real_vp_h
-    } else {
-        fallback_vp_h.min(total_h)
-    };
-    let max_y = (total_h - vp_h).max(0.0);
-    let next_y = if row_top < cur_y {
-        row_top
-    } else if row_bot > cur_y + vp_h {
-        row_bot - vp_h
-    } else {
-        cur_y
-    }
-    .clamp(0.0, max_y);
-    if (next_y - cur_y).abs() > 0.25 {
-        let max_known_y = (window.scroll_content_size(vp).height.0 - real_vp_h).max(0.0);
-        if has_layout && next_y <= max_known_y {
-            let _ = window.set_scroll_offset(vp, LogicalPoint::new(px(0.0), px(next_y)));
-        } else {
-            window.restore_scroll_offset(vp, LogicalPoint::new(px(0.0), px(next_y)));
-        }
-    }
-}
-
-fn reset_scroll_top(window: &mut Window, vp: NodeId) {
-    if window.scroll_offset(vp).y.0 > 0.0 {
-        if window.scroll_viewport(vp).height.0 > 0.0 {
-            let _ = window.set_scroll_offset(vp, LogicalPoint::ZERO);
-        } else {
-            window.restore_scroll_offset(vp, LogicalPoint::ZERO);
-        }
-    }
-}
-
-fn clamp_scroll_to_total(window: &mut Window, vp: NodeId, fallback_vp_h: f32, total_h: f32) {
-    let cur_y = window.scroll_offset(vp).y.0;
-    let real_vp_h = window.scroll_viewport(vp).height.0;
-    let has_layout = real_vp_h > 0.0;
-    let vp_h = if has_layout {
-        real_vp_h
-    } else {
-        fallback_vp_h.min(total_h)
-    };
-    let max_y = (total_h - vp_h).max(0.0);
-    if cur_y > max_y + 0.25 {
-        if has_layout && max_y <= (window.scroll_content_size(vp).height.0 - real_vp_h).max(0.0) {
-            let _ = window.set_scroll_offset(vp, LogicalPoint::new(px(0.0), px(max_y)));
-        } else {
-            window.restore_scroll_offset(vp, LogicalPoint::new(px(0.0), px(max_y)));
-        }
-    }
-}
-
-struct PickerRowSlot {
-    row: NodeId,
-    label: NodeId,
+struct PickerRowSlot<const IS_SELECTED: bool> {
+    row_node: NodeId,
+    inner_row: NodeId,
+    label: RetainedTextHandle,
     offline_badge: Option<(BadgeHandle, LayoutStyle)>,
-    remove_btn: Option<NodeId>,
-    bound_vis_idx: Rc<Cell<Option<usize>>>,
-    bound_entry_id: Cell<Option<usize>>,
-    vis_visible: Cell<bool>,
-    vis_highlighted: Cell<bool>,
-    vis_offline: Cell<bool>,
+    trailing_icon: NodeId,
+    last_symbol: SmolStr,
+    last_highlighted: bool,
+    last_offline: bool,
+    last_offline_label: SmolStr,
 }
 
-struct VirtualSymbolPane {
+impl<const IS_SELECTED: bool> RowSlot for PickerRowSlot<IS_SELECTED> {
+    type Item<'a> = Option<PickerRowItem<'a>>;
+    type Context<'a> = PickerRowContext<'a>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let p = ctx.theme.palette;
+        let sp = ctx.theme.spacing;
+        let row_h = ctx.theme.chrome.row_height.0;
+
+        ctx.set_a11y(
+            host.row_node,
+            accesskit::Role::ListBoxOption,
+            SmolStr::new_static(""),
+            None,
+        );
+        ctx.set_cursor(host.row_node, Cursor::Pointer);
+
+        let inner_row = ctx.mount_box(
+            host.row_node,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(row_h))
+                .padding(LogicalEdges::xy(sp.sm, px(0.0)))
+                .align_center()
+                .gap(px(6.0), px(0.0)),
+            VisualStyle::default()
+                .with_background(Color::TRANSPARENT)
+                .with_radius(ctx.theme.radius.base),
+        );
+        ctx.window.set_pointer_transparent(inner_row, true);
+        ctx.set_a11y_hidden(inner_row, true);
+
+        let label = RetainedText::new(
+            RetainedTextMode::FixedBox,
+            TextRole::ControlLabel,
+            p.text_primary,
+        )
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Ellipsis)
+        .max_lines(Some(1))
+        .pointer_transparent(true)
+        .layout(
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0)),
+        )
+        .mount(ctx, inner_row, " ");
+
+        let offline_badge = None;
+
+        let icon_name = if IS_SELECTED {
+            IconName::Close
+        } else {
+            IconName::Plus
+        };
+        let trailing_icon = Icon::new(icon_name)
+            .icon_size(IconSize::Xs)
+            .color(p.text_muted)
+            .mount(ctx, inner_row);
+        ctx.window.set_pointer_transparent(trailing_icon, true);
+        ctx.set_a11y_hidden(trailing_icon, true);
+
+        Self {
+            row_node: host.row_node,
+            inner_row,
+            label,
+            offline_badge,
+            trailing_icon,
+            last_symbol: SmolStr::new_static(""),
+            last_highlighted: false,
+            last_offline: false,
+            last_offline_label: SmolStr::new_static(""),
+        }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        meta: &RowBindMeta,
+        item: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        let Some(item) = item else {
+            return;
+        };
+
+        if !meta.slot_reused || self.last_symbol.as_str() != item.symbol {
+            self.last_symbol = SmolStr::new(item.symbol);
+            ctx.window
+                .set_a11y_label(self.row_node, self.last_symbol.clone());
+            let _ = self.label.set_text(ctx.window, item.symbol);
+        }
+
+        if IS_SELECTED {
+            if item.offline {
+                if self.offline_badge.is_none() {
+                    let badge = Badge::new(user.offline_label)
+                        .tone(BadgeTone::Warning)
+                        .mount(ctx, self.inner_row);
+                    let badge_lay = ctx
+                        .window
+                        .layout_style(badge.root())
+                        .expect("offline badge layout");
+                    ctx.window.set_pointer_transparent(badge.root(), true);
+                    ctx.set_a11y_hidden(badge.root(), true);
+                    self.last_offline_label = SmolStr::new(user.offline_label);
+                    self.last_offline = true;
+                    self.offline_badge = Some((badge, badge_lay));
+                } else if let Some((badge, badge_lay)) = &mut self.offline_badge {
+                    if self.last_offline_label.as_str() != user.offline_label {
+                        self.last_offline_label = SmolStr::new(user.offline_label);
+                        badge.set_content(
+                            ctx.window,
+                            self.last_offline_label.clone(),
+                            BadgeTone::Warning,
+                            user.theme,
+                        );
+                    }
+                    if !self.last_offline {
+                        self.last_offline = true;
+                        let _ = ctx.window.set_layout_style(badge.root(), badge_lay.clone());
+                    }
+                }
+            } else if self.last_offline
+                && let Some((badge, _)) = &self.offline_badge
+            {
+                self.last_offline = false;
+                let _ = ctx
+                    .window
+                    .set_layout_style(badge.root(), LayoutStyle::default().display_none());
+            }
+        }
+
+        if self.last_highlighted != item.highlighted {
+            self.last_highlighted = item.highlighted;
+            let bg = if item.highlighted {
+                user.theme.palette.accent_soft
+            } else {
+                Color::TRANSPARENT
+            };
+            let _ = ctx.window.set_visual_style(
+                self.inner_row,
+                VisualStyle::default()
+                    .with_background(bg)
+                    .with_radius(user.theme.radius.base),
+            );
+        }
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        if self.last_highlighted {
+            self.last_highlighted = false;
+            let _ = window.set_visual_style(
+                self.inner_row,
+                VisualStyle::default().with_background(Color::TRANSPARENT),
+            );
+        }
+        if let Some((badge, _)) = &self.offline_badge
+            && self.last_offline
+        {
+            self.last_offline = false;
+            let _ = window.set_layout_style(badge.root(), LayoutStyle::default().display_none());
+        }
+        self.last_symbol = SmolStr::new_static("");
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        let p = theme.palette;
+        self.label.sync_theme(window, theme, p.text_primary);
+        let icon_name = if IS_SELECTED {
+            IconName::Close
+        } else {
+            IconName::Plus
+        };
+        Icon::new(icon_name)
+            .icon_size(IconSize::Xs)
+            .color(p.text_muted)
+            .update_node(window, self.trailing_icon, p.text_muted);
+        if let Some((badge, _)) = &mut self.offline_badge {
+            badge.set_content(
+                window,
+                self.last_offline_label.clone(),
+                BadgeTone::Warning,
+                theme,
+            );
+        }
+        let bg = if self.last_highlighted {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        };
+        let _ = window.set_visual_style(
+            self.inner_row,
+            VisualStyle::default()
+                .with_background(bg)
+                .with_radius(theme.radius.base),
+        );
+    }
+}
+
+struct VirtualSymbolPane<const IS_SELECTED: bool> {
     header_title: NodeId,
     header_action_btn: ButtonHandle,
     header_action_layout: LayoutStyle,
     header_action_visible: bool,
     last_header_count: usize,
     search: SearchInputHandle,
-    _scroll_area: ScrollAreaHandle,
-    vp: NodeId,
-    items_col: NodeId,
-    empty_node: NodeId,
-    empty_layout: LayoutStyle,
-    slots: Vec<PickerRowSlot>,
-    row_h: f32,
-    list_h: f32,
-    pad_x: LogicalPx,
-    vis_col_height: Option<f32>,
-    vis_empty_visible: bool,
+    list: VirtualListHandle<usize, PickerRowSlot<IS_SELECTED>>,
+    empty_wrap: NodeId,
+    empty_visible: bool,
+    max_slots: usize,
 }
 
 struct PickerModalInner {
     model: SymbolPickerModel,
-    left: VirtualSymbolPane,
-    right: VirtualSymbolPane,
+    left: VirtualSymbolPane<true>,
+    right: VirtualSymbolPane<false>,
     left_query_dirty: bool,
     right_query_dirty: bool,
+    left_scroll_dirty: bool,
+    right_scroll_dirty: bool,
+    panes_dirty: bool,
     theme: Arc<Theme>,
     tr: Translate,
+    offline_label: SmolStr,
     closed: bool,
     actions: Vec<SymbolPickerAction>,
 }
@@ -681,9 +765,12 @@ impl SymbolPickerModal {
     ) -> Self {
         let model = SymbolPickerModel::new(available_sorted, initial_selected);
         let vp_size = ctx.window.viewport();
-        let modal_h = if vp_size.height.0 > 0.0 {
-            (vp_size.height.0 - MODAL_VIEWPORT_MARGIN_PX)
-                .clamp(MODAL_MIN_HEIGHT_PX, MODAL_MAX_HEIGHT_PX)
+        let modal_h = if vp_size.height.0.is_finite() && vp_size.height.0 > 0.0 {
+            clamp_f32(
+                vp_size.height.0 - MODAL_VIEWPORT_MARGIN_PX,
+                MODAL_MIN_HEIGHT_PX,
+                MODAL_MAX_HEIGHT_PX,
+            )
         } else {
             MODAL_MAX_HEIGHT_PX
         };
@@ -740,24 +827,27 @@ impl SymbolPickerModal {
         let body = modal.body();
         let footer = modal.footer().expect("symbol picker footer");
 
-        let left_pane = mount_pane(
+        let shared_slot: Rc<RefCell<Option<Rc<RefCell<PickerModalInner>>>>> =
+            Rc::new(RefCell::new(None));
+
+        let left_pane = mount_pane::<true>(
             ctx,
             body,
             lang,
-            SymbolPickerSide::Selected,
             model.total_selected_count(),
             list_h,
             false,
+            Rc::clone(&shared_slot),
         );
         Separator::vertical().mount(ctx, body);
-        let right_pane = mount_pane(
+        let right_pane = mount_pane::<false>(
             ctx,
             body,
             lang,
-            SymbolPickerSide::Available,
             model.total_available_count(),
             list_h,
             true,
+            Rc::clone(&shared_slot),
         );
 
         let cancel_flag = Rc::new(Cell::new(false));
@@ -782,10 +872,10 @@ impl SymbolPickerModal {
         let right_search_node = right_pane.search.text_node();
         let left_search_clear = left_pane.search.clear_button();
         let right_search_clear = right_pane.search.clear_button();
-        let left_items_col = left_pane.items_col;
-        let right_items_col = right_pane.items_col;
-        let left_viewport = left_pane.vp;
-        let right_viewport = right_pane.vp;
+        let left_items_col = left_pane.list.rows_layer();
+        let right_items_col = right_pane.list.rows_layer();
+        let left_viewport = left_pane.list.root();
+        let right_viewport = right_pane.list.root();
         let clear_btn_node = left_pane.header_action_btn.root();
         let add_matches_btn_node = right_pane.header_action_btn.root();
         let cancel_btn_node = cancel_btn.root();
@@ -797,12 +887,17 @@ impl SymbolPickerModal {
             right: right_pane,
             left_query_dirty: false,
             right_query_dirty: false,
+            left_scroll_dirty: false,
+            right_scroll_dirty: false,
+            panes_dirty: false,
             theme: Arc::clone(&ctx.theme),
             tr: lang.translate().clone(),
+            offline_label: lang.text("widget.liquidations.symbol_offline"),
             closed: false,
             actions: Vec::with_capacity(4),
         }));
         inner_cell.set(Some(Rc::clone(&inner)));
+        *shared_slot.borrow_mut() = Some(Rc::clone(&inner));
 
         wire_pane_interactions(
             ctx,
@@ -811,7 +906,6 @@ impl SymbolPickerModal {
             left_viewport,
             left_search_node,
             left_search_clear,
-            clear_btn_node,
         );
         wire_pane_interactions(
             ctx,
@@ -820,13 +914,12 @@ impl SymbolPickerModal {
             right_viewport,
             right_search_node,
             right_search_clear,
-            add_matches_btn_node,
         );
 
         let inner_panel = Rc::clone(&inner);
         ctx.window
             .on_event(modal.panel(), EventPhase::Bubble, move |_, win| {
-                sync_pending_queries(&inner_panel, win);
+                sync_pending_inner(&inner_panel, win);
                 Propagation::Continue
             });
 
@@ -968,7 +1061,7 @@ impl SymbolPickerModal {
     }
 
     pub fn sync_pending(&mut self, window: &mut Window) {
-        sync_pending_queries(&self.inner, window);
+        sync_pending_inner(&self.inner, window);
     }
 
     pub fn take_actions(&mut self) -> Vec<SymbolPickerAction> {
@@ -982,42 +1075,15 @@ impl SymbolPickerModal {
         lang: &LanguageState,
         next_available_sorted: Vec<SmolStr>,
     ) -> bool {
-        sync_pending_queries(&self.inner, window);
-        let (changed, left_vp, left_list_h, left_total_h, right_vp, right_list_h, right_total_h) = {
+        sync_pending_inner(&self.inner, window);
+        let changed = {
             let mut guard = self.inner.borrow_mut();
             guard.theme = Arc::new(theme.clone());
             guard.tr = lang.translate().clone();
-            let changed = guard.model.reconcile_available(next_available_sorted);
-            if !changed {
-                return false;
-            }
-            for slot in &guard.left.slots {
-                slot.bound_entry_id.set(None);
-            }
-            for slot in &guard.right.slots {
-                slot.bound_entry_id.set(None);
-            }
-            let lt = total_height_for(
-                guard.model.visible_ids(SymbolPickerSide::Selected).len(),
-                guard.left.row_h,
-            );
-            let rt = total_height_for(
-                guard.model.visible_ids(SymbolPickerSide::Available).len(),
-                guard.right.row_h,
-            );
-            (
-                true,
-                guard.left.vp,
-                guard.left.list_h,
-                lt,
-                guard.right.vp,
-                guard.right.list_h,
-                rt,
-            )
+            guard.offline_label = lang.text("widget.liquidations.symbol_offline");
+            guard.model.reconcile_available(next_available_sorted)
         };
         if changed {
-            clamp_scroll_to_total(window, left_vp, left_list_h, left_total_h);
-            clamp_scroll_to_total(window, right_vp, right_list_h, right_total_h);
             sync_both_panes(&self.inner, window);
         }
         changed
@@ -1033,15 +1099,15 @@ impl SymbolPickerModal {
     }
 }
 
-fn mount_pane(
+fn mount_pane<const IS_SELECTED: bool>(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
     lang: &LanguageState,
-    side: SymbolPickerSide,
     initial_count: usize,
     list_h: f32,
     focus_search: bool,
-) -> VirtualSymbolPane {
+    shared_slot: Rc<RefCell<Option<Rc<RefCell<PickerModalInner>>>>>,
+) -> VirtualSymbolPane<IS_SELECTED> {
     let p = ctx.theme.palette;
     let sp = ctx.theme.spacing;
     let pane = ctx.mount_box(
@@ -1070,17 +1136,18 @@ fn mount_pane(
             .flex_shrink(0.0),
         VisualStyle::default(),
     );
-    let title_text = match side {
-        SymbolPickerSide::Selected => t!(
+    let title_text = if IS_SELECTED {
+        t!(
             lang.translate(),
             "widget.liquidations.symbol_picker_selected",
             count = initial_count
-        ),
-        SymbolPickerSide::Available => t!(
+        )
+    } else {
+        t!(
             lang.translate(),
             "widget.liquidations.symbol_picker_available",
             count = initial_count
-        ),
+        )
     };
     let mut title_style = ctx
         .theme
@@ -1093,7 +1160,7 @@ fn mount_pane(
     ) = (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
     let header_title = ctx.mount_text_styled(
         header_row,
-        title_text,
+        title_text.clone(),
         title_style,
         LayoutStyle::default()
             .flex_grow(1.0)
@@ -1102,22 +1169,34 @@ fn mount_pane(
             .overflow_hidden(),
     );
 
-    let action_label = match side {
-        SymbolPickerSide::Selected => lang.text("widget.liquidations.symbol_picker_clear"),
-        SymbolPickerSide::Available => lang.text("widget.liquidations.symbol_picker_add_matches"),
+    let action_label = if IS_SELECTED {
+        lang.text("widget.liquidations.symbol_picker_clear")
+    } else {
+        lang.text("widget.liquidations.symbol_picker_add_matches")
     };
+    let hdr_slot = Rc::clone(&shared_slot);
     let header_action_btn = Button::new(action_label)
         .tone(ButtonTone::Ghost)
         .size(ControlSize::Xs)
-        .mount(ctx, header_row);
+        .mount_with(ctx, header_row, move || {
+            let maybe = hdr_slot.borrow().clone();
+            if let Some(rc) = maybe {
+                let mut guard = rc.borrow_mut();
+                let changed = if IS_SELECTED {
+                    guard.model.clear_selected()
+                } else {
+                    guard.model.add_all_right_matches()
+                };
+                if changed {
+                    guard.panes_dirty = true;
+                }
+            }
+        });
     let header_action_layout = ctx
         .window
         .layout_style(header_action_btn.root())
         .expect("header action button layout");
-    let header_action_visible = match side {
-        SymbolPickerSide::Selected => initial_count > 0,
-        SymbolPickerSide::Available => false,
-    };
+    let header_action_visible = IS_SELECTED && initial_count > 0;
     if !header_action_visible {
         ctx.set_layout_style(
             header_action_btn.root(),
@@ -1125,13 +1204,10 @@ fn mount_pane(
         );
     }
 
-    let placeholder = match side {
-        SymbolPickerSide::Selected => {
-            lang.text("widget.liquidations.symbol_picker_search_selected")
-        }
-        SymbolPickerSide::Available => {
-            lang.text("widget.liquidations.symbol_picker_search_available")
-        }
+    let placeholder = if IS_SELECTED {
+        lang.text("widget.liquidations.symbol_picker_search_selected")
+    } else {
+        lang.text("widget.liquidations.symbol_picker_search_available")
     };
     let search = SearchInput::new("")
         .placeholder(placeholder.clone())
@@ -1140,135 +1216,96 @@ fn mount_pane(
         .a11y_label(placeholder)
         .mount(ctx, pane);
 
-    let scroll_area = ScrollArea::new()
-        .layout(
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .flex_grow(1.0)
-                .min_size(px(0.0), px(0.0)),
-        )
-        .mount(ctx, pane);
-    let vp = scroll_area.viewport();
-
-    let items_col = ctx.mount_box(
-        vp,
+    let list_host = ctx.mount_box(
+        pane,
         LayoutStyle::default()
-            .relative()
+            .column()
             .width_percent(1.0)
-            .height(px(0.0))
-            .flex_shrink(0.0),
+            .flex_grow(1.0)
+            .min_size(px(0.0), px(0.0))
+            .relative()
+            .overflow_hidden(),
         VisualStyle::default(),
     );
 
-    let empty_title = match side {
-        SymbolPickerSide::Selected => lang.text("widget.liquidations.symbol_picker_empty_selected"),
-        SymbolPickerSide::Available => {
-            lang.text("widget.liquidations.symbol_picker_empty_available")
-        }
+    let row_h = ctx.theme.chrome.row_height.0;
+    let stride = row_h + ROW_GAP_PX;
+    let max_slots =
+        ((list_h / stride).ceil().max(1.0) as usize + 1 + 2 * POOL_OVERSCAN).min(MAX_POOL_SLOTS);
+
+    let click_slot = Rc::clone(&shared_slot);
+    let scroll_slot = shared_slot;
+    let mut list = VirtualList::<usize, PickerRowSlot<IS_SELECTED>>::mount(
+        ctx,
+        list_host,
+        VirtualListConfig::new(title_text)
+            .direction(StackDirection::TopDown)
+            .extent(RowExtent::Uniform(stride))
+            .overscan(POOL_OVERSCAN)
+            .hover_overlay(HoverOverlay::SingleRow)
+            .on_click(move |_key, vis_idx, kind| {
+                if !matches!(kind, RowClickKind::Primary | RowClickKind::DoubleClick) {
+                    return;
+                }
+                let maybe = click_slot.borrow().clone();
+                if let Some(rc) = maybe {
+                    let mut guard = rc.borrow_mut();
+                    let changed = if IS_SELECTED {
+                        guard.model.remove_left_visible(vis_idx)
+                    } else {
+                        guard.model.add_right_visible(vis_idx)
+                    };
+                    if changed {
+                        guard.panes_dirty = true;
+                    }
+                }
+            })
+            .on_scroll(move |_| {
+                let maybe = scroll_slot.borrow().clone();
+                if let Some(rc) = maybe {
+                    let mut guard = rc.borrow_mut();
+                    if IS_SELECTED {
+                        guard.left_scroll_dirty = true;
+                    } else {
+                        guard.right_scroll_dirty = true;
+                    }
+                }
+            }),
+    );
+
+    let empty_wrap = ctx.mount_box(
+        list_host,
+        LayoutStyle::default()
+            .absolute()
+            .inset_all(px(0.0))
+            .column()
+            .align_center()
+            .justify_center()
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    ctx.set_local_layer(empty_wrap, LocalLayer::Overlay);
+    ctx.window.set_pointer_transparent(empty_wrap, true);
+    ctx.set_a11y_hidden(empty_wrap, true);
+    ctx.window
+        .set_motion_scalar(empty_wrap, PropertyKind::Opacity, 0.0);
+
+    let empty_title = if IS_SELECTED {
+        lang.text("widget.liquidations.symbol_picker_empty_selected")
+    } else {
+        lang.text("widget.liquidations.symbol_picker_empty_available")
     };
-    let empty_icon = match side {
-        SymbolPickerSide::Selected => IconName::Info,
-        SymbolPickerSide::Available => IconName::Search,
+    let empty_icon = if IS_SELECTED {
+        IconName::Info
+    } else {
+        IconName::Search
     };
     let empty_node = EmptyState::new(empty_title)
         .icon(Some(empty_icon))
-        .mount(ctx, vp);
-    let empty_layout = ctx
-        .window
-        .layout_style(empty_node)
-        .expect("empty state layout");
-    ctx.set_layout_style(empty_node, LayoutStyle::default().display_none());
+        .mount(ctx, empty_wrap);
+    ctx.window.set_pointer_transparent(empty_node, true);
 
-    let row_h = ctx.theme.chrome.row_height.0;
-    let stride = row_h + ROW_GAP_PX;
-    let pool_len =
-        ((list_h / stride).ceil().max(1.0) as usize + 2 * POOL_OVERSCAN).min(MAX_POOL_SLOTS);
-    let mut slots = Vec::with_capacity(pool_len);
-    for _ in 0..pool_len {
-        let row = ctx.mount_box(
-            items_col,
-            LayoutStyle::default().display_none(),
-            VisualStyle::default()
-                .with_background(Color::TRANSPARENT)
-                .with_radius(ctx.theme.radius.base),
-        );
-        ctx.set_a11y(
-            row,
-            accesskit::Role::ListBoxOption,
-            SmolStr::new_static(""),
-            None,
-        );
-        ctx.set_focusable(row, FocusPolicy::PointerOnly);
-        ctx.set_cursor(row, Cursor::Pointer);
-        ctx.window
-            .set_state_style(row, row_state_style(&ctx.theme, Color::TRANSPARENT));
-
-        let mut lbl_style = ctx.theme.text_style(TextRole::ControlLabel, p.text_primary);
-        (lbl_style.wrap, lbl_style.overflow, lbl_style.max_lines) =
-            (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
-        let label = ctx.mount_text_styled(
-            row,
-            SmolStr::new_static(""),
-            lbl_style,
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(0.0)),
-        );
-        ctx.window.set_pointer_transparent(label, true);
-
-        let offline_badge = match side {
-            SymbolPickerSide::Selected => {
-                let badge = Badge::new(lang.text("widget.liquidations.symbol_offline"))
-                    .tone(BadgeTone::Warning)
-                    .mount(ctx, row);
-                let badge_lay = ctx
-                    .window
-                    .layout_style(badge.root())
-                    .expect("offline badge layout");
-                ctx.set_layout_style(badge.root(), LayoutStyle::default().display_none());
-                ctx.window.set_pointer_transparent(badge.root(), true);
-                ctx.set_a11y_hidden(badge.root(), true);
-                let remove_btn = Button::icon(
-                    IconName::Close,
-                    lang.text("widget.liquidations.symbol_picker_clear"),
-                )
-                .size(ControlSize::Xs)
-                .style(ButtonStyle::TintOnly)
-                .icon_size(IconSize::Xs.px())
-                .tint_colors(ButtonTintColors::muted(&ctx.theme))
-                .mount(ctx, row);
-                ctx.set_focusable(remove_btn.root(), FocusPolicy::None);
-                Some((badge, badge_lay, remove_btn.root()))
-            }
-            SymbolPickerSide::Available => {
-                let plus_ic = Icon::new(IconName::Plus)
-                    .icon_size(IconSize::Xs)
-                    .color(p.text_muted)
-                    .mount(ctx, row);
-                ctx.window.set_pointer_transparent(plus_ic, true);
-                None
-            }
-        };
-
-        let bound_vis_idx = Rc::new(Cell::new(None));
-        let (offline_pair, remove_btn) = match offline_badge {
-            Some((b, l, r)) => (Some((b, l)), Some(r)),
-            None => (None, None),
-        };
-        slots.push(PickerRowSlot {
-            row,
-            label,
-            offline_badge: offline_pair,
-            remove_btn,
-            bound_vis_idx,
-            bound_entry_id: Cell::new(None),
-            vis_visible: Cell::new(false),
-            vis_highlighted: Cell::new(false),
-            vis_offline: Cell::new(false),
-        });
-    }
+    list.prewarm_slots(ctx, max_slots, stride);
 
     VirtualSymbolPane {
         header_title,
@@ -1277,17 +1314,10 @@ fn mount_pane(
         header_action_visible,
         last_header_count: initial_count,
         search,
-        _scroll_area: scroll_area,
-        vp,
-        items_col,
-        empty_node,
-        empty_layout,
-        slots,
-        row_h,
-        list_h,
-        pad_x: sp.sm,
-        vis_col_height: None,
-        vis_empty_visible: false,
+        list,
+        empty_wrap,
+        empty_visible: false,
+        max_slots,
     }
 }
 
@@ -1298,19 +1328,15 @@ fn wire_pane_interactions(
     vp: NodeId,
     search_text_node: NodeId,
     search_clear_btn: NodeId,
-    header_action_btn: NodeId,
 ) {
-    let inner_scroll = Rc::clone(inner);
-    ctx.window.on_scroll_change(vp, move |state, win| {
-        let sy = state.offset.y.0;
-        let vp_h = state.viewport.height.0;
-        let mut guard = inner_scroll.borrow_mut();
-        sync_pane_inner(&mut guard, win, side, Some((sy, vp_h)));
-    });
-
     let inner_lay = Rc::clone(inner);
-    ctx.window.on_layout_change(vp, move |_, win| {
-        sync_pane(&inner_lay, win, side);
+    let last_vp_h = Cell::new(-1.0_f32);
+    ctx.window.on_layout_change(vp, move |geom, win| {
+        let next_h = geom.local_rect.size.height.0;
+        if (last_vp_h.get() - next_h).abs() > 0.5 {
+            last_vp_h.set(next_h);
+            sync_pane(&inner_lay, win, side);
+        }
     });
 
     let inner_ed = Rc::clone(inner);
@@ -1327,202 +1353,95 @@ fn wire_pane_interactions(
     let inner_clear = Rc::clone(inner);
     ctx.window
         .on_event(search_clear_btn, EventPhase::Target, move |_, win| {
-            sync_query_if_dirty(&inner_clear, win, side);
+            sync_pending_inner(&inner_clear, win);
             Propagation::Continue
         });
 
     let inner_key = Rc::clone(inner);
     ctx.window
         .on_event(search_text_node, EventPhase::Target, move |ev, win| {
-            sync_query_if_dirty(&inner_key, win, side);
+            sync_pending_inner(&inner_key, win);
             let RoutedEvent::KeyDown { key, repeat, .. } = ev.event else {
                 return Propagation::Continue;
             };
             match key {
                 KeyCode::ArrowDown => {
-                    let nav = {
+                    {
                         let mut guard = inner_key.borrow_mut();
-                        let next = guard.model.move_highlight(side, 1);
-                        let pane = pane_ref(&guard, side);
-                        let total_h =
-                            total_height_for(guard.model.visible_ids(side).len(), pane.row_h);
-                        next.map(|hi| (pane.vp, hi, pane.row_h, pane.list_h, total_h))
-                    };
-                    if let Some((vp_id, hi, row_h, list_h, total_h)) = nav {
-                        ensure_row_visible(win, vp_id, hi, row_h, list_h, total_h);
+                        if let Some(hi) = guard.model.move_highlight(side, 1) {
+                            match side {
+                                SymbolPickerSide::Selected => {
+                                    let _ = guard.left.list.scroll_to_index(win, hi);
+                                }
+                                SymbolPickerSide::Available => {
+                                    let _ = guard.right.list.scroll_to_index(win, hi);
+                                }
+                            }
+                        }
                     }
                     sync_pane(&inner_key, win, side);
                     Propagation::Stop
                 }
                 KeyCode::ArrowUp => {
-                    let nav = {
+                    {
                         let mut guard = inner_key.borrow_mut();
-                        let next = guard.model.move_highlight(side, -1);
-                        let pane = pane_ref(&guard, side);
-                        let total_h =
-                            total_height_for(guard.model.visible_ids(side).len(), pane.row_h);
-                        next.map(|hi| (pane.vp, hi, pane.row_h, pane.list_h, total_h))
-                    };
-                    if let Some((vp_id, hi, row_h, list_h, total_h)) = nav {
-                        ensure_row_visible(win, vp_id, hi, row_h, list_h, total_h);
+                        if let Some(hi) = guard.model.move_highlight(side, -1) {
+                            match side {
+                                SymbolPickerSide::Selected => {
+                                    let _ = guard.left.list.scroll_to_index(win, hi);
+                                }
+                                SymbolPickerSide::Available => {
+                                    let _ = guard.right.list.scroll_to_index(win, hi);
+                                }
+                            }
+                        }
                     }
                     sync_pane(&inner_key, win, side);
                     Propagation::Stop
                 }
                 KeyCode::Enter if !repeat => {
-                    let activated = {
-                        let mut guard = inner_key.borrow_mut();
-                        guard.model.activate_highlighted(side)
-                    };
+                    let activated = inner_key.borrow_mut().model.activate_highlighted(side);
                     if activated {
-                        clamp_and_sync_both(&inner_key, win);
+                        sync_both_panes(&inner_key, win);
                     }
                     Propagation::Stop
                 }
                 _ => Propagation::Continue,
             }
         });
-
-    let inner_hdr = Rc::clone(inner);
-    ctx.window
-        .on_event(header_action_btn, EventPhase::Target, move |ev, win| {
-            if !is_activate(&ev.event) {
-                return Propagation::Continue;
-            }
-            let changed = {
-                let mut guard = inner_hdr.borrow_mut();
-                match side {
-                    SymbolPickerSide::Selected => guard.model.clear_selected(),
-                    SymbolPickerSide::Available => guard.model.add_all_right_matches(),
-                }
-            };
-            if changed {
-                clamp_and_sync_both(&inner_hdr, win);
-            }
-            Propagation::Stop
-        });
-
-    struct SlotBinding {
-        row: NodeId,
-        remove_btn: Option<NodeId>,
-        vis_idx: Rc<Cell<Option<usize>>>,
-    }
-
-    let slot_bindings: Vec<SlotBinding> = {
-        let guard = inner.borrow();
-        let pane = pane_ref(&guard, side);
-        pane.slots
-            .iter()
-            .map(|s| SlotBinding {
-                row: s.row,
-                remove_btn: s.remove_btn,
-                vis_idx: Rc::clone(&s.bound_vis_idx),
-            })
-            .collect()
-    };
-
-    for binding in slot_bindings {
-        let (row_node, remove_node, vis_cell) = (binding.row, binding.remove_btn, binding.vis_idx);
-        let inner_row = Rc::clone(inner);
-        let cell_row = Rc::clone(&vis_cell);
-        ctx.window
-            .on_event(row_node, EventPhase::Target, move |ev, win| {
-                if !is_activate(&ev.event) {
-                    return Propagation::Continue;
-                }
-                let Some(vis_idx) = cell_row.get() else {
-                    return Propagation::Continue;
-                };
-                let changed = {
-                    let mut guard = inner_row.borrow_mut();
-                    match side {
-                        SymbolPickerSide::Selected => guard.model.remove_left_visible(vis_idx),
-                        SymbolPickerSide::Available => guard.model.add_right_visible(vis_idx),
-                    }
-                };
-                if changed {
-                    clamp_and_sync_both(&inner_row, win);
-                }
-                Propagation::Stop
-            });
-
-        if let Some(rm_node) = remove_node {
-            let inner_rm = Rc::clone(inner);
-            let cell_rm = Rc::clone(&vis_cell);
-            ctx.window
-                .on_event(rm_node, EventPhase::Target, move |ev, win| {
-                    if !is_activate(&ev.event) {
-                        return Propagation::Continue;
-                    }
-                    if let Some(vis_idx) = cell_rm.get() {
-                        let changed = inner_rm.borrow_mut().model.remove_left_visible(vis_idx);
-                        if changed {
-                            clamp_and_sync_both(&inner_rm, win);
-                        }
-                    }
-                    Propagation::Stop
-                });
-        }
-    }
 }
 
-fn pane_ref(inner: &PickerModalInner, side: SymbolPickerSide) -> &VirtualSymbolPane {
-    match side {
-        SymbolPickerSide::Selected => &inner.left,
-        SymbolPickerSide::Available => &inner.right,
-    }
-}
-
-fn sync_pending_queries(inner: &Rc<RefCell<PickerModalInner>>, window: &mut Window) {
-    sync_query_if_dirty(inner, window, SymbolPickerSide::Selected);
-    sync_query_if_dirty(inner, window, SymbolPickerSide::Available);
-}
-
-fn sync_query_if_dirty(
-    inner: &Rc<RefCell<PickerModalInner>>,
-    window: &mut Window,
-    side: SymbolPickerSide,
-) {
-    let reset_vp = {
+fn sync_pending_inner(inner: &Rc<RefCell<PickerModalInner>>, window: &mut Window) {
+    let (panes_dirty, left_q, right_q, left_s, right_s) = {
         let mut guard = inner.borrow_mut();
-        let dirty = match side {
-            SymbolPickerSide::Selected => &mut guard.left_query_dirty,
-            SymbolPickerSide::Available => &mut guard.right_query_dirty,
-        };
-        if !*dirty {
-            None
-        } else {
-            *dirty = false;
-            Some(pane_ref(&guard, side).vp)
+        let pd = guard.panes_dirty;
+        let lq = guard.left_query_dirty;
+        let rq = guard.right_query_dirty;
+        let ls = guard.left_scroll_dirty;
+        let rs = guard.right_scroll_dirty;
+        guard.panes_dirty = false;
+        guard.left_query_dirty = false;
+        guard.right_query_dirty = false;
+        guard.left_scroll_dirty = false;
+        guard.right_scroll_dirty = false;
+        if lq {
+            let _ = guard.left.list.set_scroll_y(window, 0.0);
         }
+        if rq {
+            let _ = guard.right.list.set_scroll_y(window, 0.0);
+        }
+        (pd, lq, rq, ls, rs)
     };
-    if let Some(vp) = reset_vp {
-        reset_scroll_top(window, vp);
-        sync_pane(inner, window, side);
+    if panes_dirty {
+        sync_both_panes(inner, window);
+    } else {
+        if left_q || left_s {
+            sync_pane(inner, window, SymbolPickerSide::Selected);
+        }
+        if right_q || right_s {
+            sync_pane(inner, window, SymbolPickerSide::Available);
+        }
     }
-}
-
-fn clamp_and_sync_both(inner: &Rc<RefCell<PickerModalInner>>, window: &mut Window) {
-    let (left_vp, left_list_h, left_total_h, right_vp, right_list_h, right_total_h) = {
-        let guard = inner.borrow();
-        (
-            guard.left.vp,
-            guard.left.list_h,
-            total_height_for(
-                guard.model.visible_ids(SymbolPickerSide::Selected).len(),
-                guard.left.row_h,
-            ),
-            guard.right.vp,
-            guard.right.list_h,
-            total_height_for(
-                guard.model.visible_ids(SymbolPickerSide::Available).len(),
-                guard.right.row_h,
-            ),
-        )
-    };
-    clamp_scroll_to_total(window, left_vp, left_list_h, left_total_h);
-    clamp_scroll_to_total(window, right_vp, right_list_h, right_total_h);
-    sync_both_panes(inner, window);
 }
 
 fn sync_both_panes(inner: &Rc<RefCell<PickerModalInner>>, window: &mut Window) {
@@ -1532,18 +1451,9 @@ fn sync_both_panes(inner: &Rc<RefCell<PickerModalInner>>, window: &mut Window) {
 
 fn sync_pane(inner: &Rc<RefCell<PickerModalInner>>, window: &mut Window, side: SymbolPickerSide) {
     let mut guard = inner.borrow_mut();
-    sync_pane_inner(&mut guard, window, side, None);
-}
-
-fn sync_pane_inner(
-    guard: &mut PickerModalInner,
-    window: &mut Window,
-    side: SymbolPickerSide,
-    scroll_override: Option<(f32, f32)>,
-) {
     let theme = Arc::clone(&guard.theme);
     let tr = guard.tr.clone();
-    let p = theme.palette;
+    let offline_label = guard.offline_label.clone();
     let total_count = match side {
         SymbolPickerSide::Selected => guard.model.total_selected_count(),
         SymbolPickerSide::Available => guard.model.total_available_count(),
@@ -1553,26 +1463,66 @@ fn sync_pane_inner(
         SymbolPickerSide::Available => guard.model.can_add_right_matches(),
     };
     let highlighted = guard.model.highlighted(side);
-    let can_split_borrow = &mut *guard;
-    let model = &can_split_borrow.model;
-    let pane = match side {
-        SymbolPickerSide::Selected => &mut can_split_borrow.left,
-        SymbolPickerSide::Available => &mut can_split_borrow.right,
+    let split = &mut *guard;
+    let spec = PaneSyncSpec {
+        model: &split.model,
+        theme: &theme,
+        tr: &tr,
+        offline_label: offline_label.as_str(),
+        total_count,
+        action_should_show,
+        highlighted,
+    };
+    match side {
+        SymbolPickerSide::Selected => sync_typed_pane(&mut split.left, window, spec),
+        SymbolPickerSide::Available => sync_typed_pane(&mut split.right, window, spec),
+    }
+}
+
+struct PaneSyncSpec<'a> {
+    model: &'a SymbolPickerModel,
+    theme: &'a Arc<Theme>,
+    tr: &'a Translate,
+    offline_label: &'a str,
+    total_count: usize,
+    action_should_show: bool,
+    highlighted: Option<usize>,
+}
+
+fn sync_typed_pane<const IS_SELECTED: bool>(
+    pane: &mut VirtualSymbolPane<IS_SELECTED>,
+    window: &mut Window,
+    spec: PaneSyncSpec<'_>,
+) {
+    let PaneSyncSpec {
+        model,
+        theme,
+        tr,
+        offline_label,
+        total_count,
+        action_should_show,
+        highlighted,
+    } = spec;
+    let side = if IS_SELECTED {
+        SymbolPickerSide::Selected
+    } else {
+        SymbolPickerSide::Available
     };
 
     if pane.last_header_count != total_count {
         pane.last_header_count = total_count;
-        let next_title = match side {
-            SymbolPickerSide::Selected => t!(
-                &tr,
+        let next_title = if IS_SELECTED {
+            t!(
+                tr,
                 "widget.liquidations.symbol_picker_selected",
                 count = total_count
-            ),
-            SymbolPickerSide::Available => t!(
-                &tr,
+            )
+        } else {
+            t!(
+                tr,
                 "widget.liquidations.symbol_picker_available",
                 count = total_count
-            ),
+            )
         };
         let _ = window.set_text_paint_only(pane.header_title, next_title);
     }
@@ -1590,127 +1540,45 @@ fn sync_pane_inner(
     let visible = model.visible_ids(side);
     let total_items = visible.len();
 
-    if total_items == 0 {
-        if pane.vis_col_height.take().is_some() {
-            let _ = window.set_layout_style(pane.items_col, LayoutStyle::default().display_none());
-        }
-        if !pane.vis_empty_visible {
-            let _ = window.set_layout_style(pane.empty_node, pane.empty_layout.clone());
-            pane.vis_empty_visible = true;
-        }
-        for slot in &pane.slots {
-            if slot.vis_visible.get() {
-                let _ = window.set_layout_style(slot.row, LayoutStyle::default().display_none());
-                slot.vis_visible.set(false);
-                slot.bound_vis_idx.set(None);
-                slot.bound_entry_id.set(None);
-            }
-        }
+    let show_empty = total_items == 0;
+    if pane.empty_visible != show_empty {
+        pane.empty_visible = show_empty;
+        window.set_motion_scalar(
+            pane.empty_wrap,
+            PropertyKind::Opacity,
+            if show_empty { 1.0 } else { 0.0 },
+        );
+        window.set_a11y_hidden(pane.empty_wrap, !show_empty);
+    }
+
+    if show_empty {
+        pane.list.clear_content(window);
         return;
     }
 
-    if pane.vis_empty_visible {
-        let _ = window.set_layout_style(pane.empty_node, LayoutStyle::default().display_none());
-        pane.vis_empty_visible = false;
-    }
-
-    let total_h = total_height_for(total_items, pane.row_h);
-    if pane.vis_col_height != Some(total_h) {
-        let _ = window.set_layout_style(
-            pane.items_col,
-            LayoutStyle::default()
-                .relative()
-                .width_percent(1.0)
-                .height(px(total_h))
-                .flex_shrink(0.0),
-        );
-        pane.vis_col_height = Some(total_h);
-    }
-
-    let (scroll_y, raw_vp_h) = match scroll_override {
-        Some(pair) => pair,
-        None => (
-            window.scroll_offset(pane.vp).y.0,
-            window.scroll_viewport(pane.vp).height.0,
-        ),
-    };
-    let eff_vp_h = if raw_vp_h > 0.0 {
-        raw_vp_h
+    let measured_h = window.node_screen_rect(pane.list.root()).size.height.0;
+    let eff_len = if measured_h.is_finite() && measured_h > 0.5 {
+        total_items
     } else {
-        total_h.min(pane.list_h)
+        total_items.min(pane.max_slots)
     };
-    let max_scroll = (total_h - eff_vp_h).max(0.0);
-    let sy = scroll_y.clamp(0.0, max_scroll);
-    let stride = pane.row_h + ROW_GAP_PX;
-    let first = ((sy / stride).floor().max(0.0) as usize).min(total_items - 1);
-    let last = (((sy + eff_vp_h) / stride).floor().max(0.0) as usize)
-        .min(total_items - 1)
-        .max(first);
-    let pool_len = pane.slots.len();
-    let start = first.saturating_sub(POOL_OVERSCAN);
-    let end = (last + 1 + POOL_OVERSCAN)
-        .min(total_items)
-        .min(start + pool_len);
-    let start_mod = start % pool_len;
-
-    for (slot_idx, slot) in pane.slots.iter().enumerate() {
-        let offset = (slot_idx + pool_len - start_mod) % pool_len;
-        let vis_idx = start + offset;
-        if vis_idx >= end {
-            if slot.vis_visible.get() {
-                let _ = window.set_layout_style(slot.row, LayoutStyle::default().display_none());
-                slot.vis_visible.set(false);
-                slot.bound_vis_idx.set(None);
-                slot.bound_entry_id.set(None);
-            }
-            continue;
-        }
-
-        let entry_id = visible[vis_idx];
-        let entry = model.entry(entry_id).expect("valid picker entry id");
-        let is_hi = highlighted == Some(vis_idx);
-        let is_offline = !entry.available;
-
-        if !slot.vis_visible.get() || slot.bound_vis_idx.get() != Some(vis_idx) {
-            let top_px = vis_idx as f32 * stride;
-            let _ =
-                window.set_layout_style(slot.row, slot_row_layout(top_px, pane.row_h, pane.pad_x));
-            slot.vis_visible.set(true);
-            slot.bound_vis_idx.set(Some(vis_idx));
-        }
-
-        if slot.bound_entry_id.get() != Some(entry_id) {
-            slot.bound_entry_id.set(Some(entry_id));
-            window.set_a11y_label(slot.row, entry.symbol.clone());
-            let _ = window.set_text_paint_only(slot.label, entry.symbol.clone());
-        }
-
-        if let Some((badge, badge_lay)) = &slot.offline_badge
-            && slot.vis_offline.get() != is_offline
-        {
-            slot.vis_offline.set(is_offline);
-            let lay = if is_offline {
-                badge_lay.clone()
-            } else {
-                LayoutStyle::default().display_none()
-            };
-            let _ = window.set_layout_style(badge.root(), lay);
-        }
-
-        if slot.vis_highlighted.get() != is_hi {
-            slot.vis_highlighted.set(is_hi);
-            let bg = if is_hi {
-                p.accent_soft
-            } else {
-                Color::TRANSPARENT
-            };
-            let _ = window.set_visual_style(
-                slot.row,
-                VisualStyle::default()
-                    .with_background(bg)
-                    .with_radius(theme.radius.base),
-            );
-            window.set_state_style(slot.row, row_state_style(&theme, bg));
-        }
-    }
+    let mut ui = UiContext::new(window, Arc::clone(theme));
+    let mut row_ctx = PickerRowContext {
+        theme,
+        offline_label,
+    };
+    pane.list.sync_uniform(
+        &mut ui,
+        &visible[..eff_len],
+        |vis_idx| {
+            let entry_id = visible[vis_idx];
+            let entry = model.entry(entry_id)?;
+            Some(PickerRowItem {
+                symbol: entry.symbol.as_str(),
+                offline: !entry.available,
+                highlighted: highlighted == Some(vis_idx),
+            })
+        },
+        &mut row_ctx,
+    );
 }

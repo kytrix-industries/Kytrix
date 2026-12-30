@@ -8,6 +8,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonTone, SegmentedControl, SegmentedControlHandle,
@@ -15,21 +16,19 @@ use ui::{
         },
         feedback::{AlertBanner, AlertTone, RatioBar, RatioBarHandle},
         forms::SettingRow,
+        icon::{Icon, IconName},
         input::{SearchInput, SearchInputHandle},
         overlay::{Popover, PopoverHandle},
         pane::{PaneFooter, PaneToolbar},
         select::{Select, SelectHandle, SelectOption},
+        surface::Separator,
         tabs::{TabBar, TabBarHandle, TabItem},
+        text::{RetainedText, RetainedTextHandle, RetainedTextMode},
         toggle::{Switch, SwitchHandle},
     },
     event::{KeyCode, PointerButton},
     interaction::{
         EventPhase, PopupAlign, PopupDismissHandler, PopupSide, Propagation, RoutedEvent,
-    },
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::Separator,
     },
     math::{LogicalEdges, px},
     runtime::types::Dispatcher,
@@ -45,10 +44,7 @@ use crate::{
     engine::{DirectionFilter, MarketIndicesEngine, StatusFilter},
     format::format_compare_value,
     model::TopicIdx,
-    view::{
-        actions::{ActionSink, ViewAction, push_action},
-        text_sync::set_text_content_shape_aware,
-    },
+    view::actions::{ActionSink, ViewAction, push_action},
 };
 
 const WIDE_TOOLBAR_BREAKPOINT_PX: f32 = 740.0;
@@ -114,11 +110,11 @@ pub struct ChromeDom {
     content_host: NodeId,
     footer_root: NodeId,
     up_icon: NodeId,
-    up_lbl: NodeId,
+    up_lbl: RetainedTextHandle,
     flat_icon: NodeId,
-    flat_lbl: NodeId,
+    flat_lbl: RetainedTextHandle,
     down_icon: NodeId,
-    down_lbl: NodeId,
+    down_lbl: RetainedTextHandle,
     ratio_bar: RatioBarHandle,
     top_gainer_pill: NodeId,
     top_gainer_lbl: NodeId,
@@ -136,9 +132,6 @@ pub struct ChromeDom {
     last_overflow_visible: bool,
     last_quota_overflow: usize,
     last_quota_limit: u32,
-    last_up_txt: SmolStr,
-    last_flat_txt: SmolStr,
-    last_down_txt: SmolStr,
     last_up_count: usize,
     last_flat_count: usize,
     last_down_count: usize,
@@ -492,12 +485,17 @@ impl ChromeDom {
             .mount(ctx, up_group);
         ctx.window.set_pointer_transparent(up_icon, true);
         ctx.set_a11y_hidden(up_icon, true);
-        let up_lbl = ctx.mount_text_styled(
-            up_group,
-            SmolStr::new_static("0"),
-            footer_meta_style(&ctx.theme, p.market_up),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
+        let up_lbl = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::Meta,
+            p.market_up,
+        )
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ctx, up_group, "0");
 
         let flat_group = ctx.mount_box(footer_left, group_lay.clone(), VisualStyle::default());
         let flat_icon = Icon::new(IconName::Minus)
@@ -506,12 +504,17 @@ impl ChromeDom {
             .mount(ctx, flat_group);
         ctx.window.set_pointer_transparent(flat_icon, true);
         ctx.set_a11y_hidden(flat_icon, true);
-        let flat_lbl = ctx.mount_text_styled(
-            flat_group,
-            SmolStr::new_static("0"),
-            footer_meta_style(&ctx.theme, p.text_muted),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
+        let flat_lbl = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::Meta,
+            p.text_muted,
+        )
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ctx, flat_group, "0");
 
         let down_group = ctx.mount_box(footer_left, group_lay, VisualStyle::default());
         let down_icon = Icon::new(IconName::ArrowDown)
@@ -520,12 +523,17 @@ impl ChromeDom {
             .mount(ctx, down_group);
         ctx.window.set_pointer_transparent(down_icon, true);
         ctx.set_a11y_hidden(down_icon, true);
-        let down_lbl = ctx.mount_text_styled(
-            down_group,
-            SmolStr::new_static("0"),
-            footer_meta_style(&ctx.theme, p.market_down),
-            LayoutStyle::default().flex_shrink(0.0),
-        );
+        let down_lbl = RetainedText::new(
+            RetainedTextMode::IntrinsicTabularSans,
+            TextRole::Meta,
+            p.market_down,
+        )
+        .tabular(true)
+        .wrap(TextWrap::NoWrap)
+        .overflow(TextOverflow::Clip)
+        .max_lines(Some(1))
+        .layout(LayoutStyle::default().flex_shrink(0.0))
+        .mount(ctx, down_group, "0");
 
         let ratio_wrap = ctx.mount_box(
             footer_left,
@@ -539,6 +547,7 @@ impl ChromeDom {
         );
         let ratio_bar = RatioBar::new(0.5)
             .height(px(RATIO_BAR_H_PX))
+            .colors(p.market_up, p.market_down)
             .mount(ctx, ratio_wrap);
 
         let top_gainer_topic: Rc<Cell<Option<TopicIdx>>> = Rc::new(Cell::new(None));
@@ -622,9 +631,6 @@ impl ChromeDom {
             last_overflow_visible: false,
             last_quota_overflow: 0,
             last_quota_limit: u32::MAX,
-            last_up_txt: SmolStr::new_static("0"),
-            last_flat_txt: SmolStr::new_static("0"),
-            last_down_txt: SmolStr::new_static("0"),
             last_up_count: usize::MAX,
             last_flat_count: usize::MAX,
             last_down_count: usize::MAX,
@@ -959,46 +965,24 @@ impl ChromeDom {
         body_w: f32,
     ) {
         let breadth = engine.breadth();
-        let p = theme.palette;
         let locale = lang.current();
 
         if self.last_up_count != breadth.up {
             self.last_up_count = breadth.up;
             let up_txt = format_smolstr!("{}", breadth.up);
-            set_text_content_shape_aware(
-                window,
-                self.up_lbl,
-                &mut self.last_up_txt,
-                up_txt,
-                footer_meta_style(theme, p.market_up),
-                false,
-            );
+            let _ = self.up_lbl.set_text(window, up_txt.as_str());
         }
 
         if self.last_flat_count != breadth.flat {
             self.last_flat_count = breadth.flat;
             let flat_txt = format_smolstr!("{}", breadth.flat);
-            set_text_content_shape_aware(
-                window,
-                self.flat_lbl,
-                &mut self.last_flat_txt,
-                flat_txt,
-                footer_meta_style(theme, p.text_muted),
-                false,
-            );
+            let _ = self.flat_lbl.set_text(window, flat_txt.as_str());
         }
 
         if self.last_down_count != breadth.down {
             self.last_down_count = breadth.down;
             let down_txt = format_smolstr!("{}", breadth.down);
-            set_text_content_shape_aware(
-                window,
-                self.down_lbl,
-                &mut self.last_down_txt,
-                down_txt,
-                footer_meta_style(theme, p.market_down),
-                false,
-            );
+            let _ = self.down_lbl.set_text(window, down_txt.as_str());
         }
 
         if (breadth.up_ratio - self.last_ratio).abs() > 1e-5 {
@@ -1430,16 +1414,8 @@ impl ChromeDom {
             .set_tooltip(self.overflow_btn.root(), Some(filters_lbl));
 
         let p = ctx.theme.palette;
-        let ratio_children = ctx.window.children(self.ratio_bar.root());
-        if let (Some(&up_bar), Some(&down_bar)) = (ratio_children.first(), ratio_children.get(1)) {
-            let _ = ctx
-                .window
-                .set_visual_style(up_bar, VisualStyle::default().with_background(p.market_up));
-            let _ = ctx.window.set_visual_style(
-                down_bar,
-                VisualStyle::default().with_background(p.market_down),
-            );
-        }
+        self.ratio_bar
+            .set_colors(ctx.window, p.market_up, p.market_down);
 
         Icon::new(IconName::ArrowUp)
             .icon_size(IconSize::Xs)
@@ -1454,27 +1430,11 @@ impl ChromeDom {
             .color(p.market_down)
             .update_node(ctx.window, self.down_icon, p.market_down);
 
-        ctx.window.set_text_content(
-            self.up_lbl,
-            TextContent::styled(
-                self.last_up_txt.clone(),
-                footer_meta_style(&ctx.theme, p.market_up),
-            ),
-        );
-        ctx.window.set_text_content(
-            self.flat_lbl,
-            TextContent::styled(
-                self.last_flat_txt.clone(),
-                footer_meta_style(&ctx.theme, p.text_muted),
-            ),
-        );
-        ctx.window.set_text_content(
-            self.down_lbl,
-            TextContent::styled(
-                self.last_down_txt.clone(),
-                footer_meta_style(&ctx.theme, p.market_down),
-            ),
-        );
+        self.up_lbl.sync_theme(ctx.window, &ctx.theme, p.market_up);
+        self.flat_lbl
+            .sync_theme(ctx.window, &ctx.theme, p.text_muted);
+        self.down_lbl
+            .sync_theme(ctx.window, &ctx.theme, p.market_down);
 
         let r = ctx.theme.radius.base;
         let _ = ctx.window.set_visual_style(
@@ -1511,9 +1471,6 @@ impl ChromeDom {
             ),
         );
 
-        self.last_up_txt = SmolStr::new_static("");
-        self.last_flat_txt = SmolStr::new_static("");
-        self.last_down_txt = SmolStr::new_static("");
         self.last_up_count = usize::MAX;
         self.last_flat_count = usize::MAX;
         self.last_down_count = usize::MAX;

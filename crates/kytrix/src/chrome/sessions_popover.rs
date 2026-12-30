@@ -18,14 +18,16 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle},
         feedback::{Badge, BadgeHandle, BadgeTone},
-        navigation::{ScrollArea, ScrollAreaHandle},
+        icon::IconName,
         overlay::{Popover, PopoverHandle},
+        scroll_area::{ScrollArea, ScrollAreaHandle},
+        surface::Separator,
     },
     interaction::{PopupAlign, PopupPlacement, PopupSide},
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
@@ -504,9 +506,8 @@ fn patch_row_pin_button(
         return false;
     }
     let (icon, tip) = tips.spec(pinned, pin_disabled, tr);
-    row.pin_btn.set_icon(window, icon, theme);
-    row.pin_btn.set_active(window, pinned, theme);
-    row.pin_btn.set_disabled(window, pin_disabled, theme);
+    row.pin_btn
+        .set_icon_active_disabled(window, icon, pinned, pin_disabled, theme);
     window.set_tooltip(row.pin_btn.root(), Some(tip.clone()));
     window.set_a11y_label(row.pin_btn.root(), tip);
     row.last_pinned = pinned;

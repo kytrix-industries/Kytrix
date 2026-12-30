@@ -4,38 +4,53 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::{App, Window},
-    chart::{
-        BarInstance, ChartContent, ChartLayer, PolylineLayer, TessellatedChart,
-        build_tessellated_chart,
+    canvas::{
+        BarInstance, CanvasContent, CanvasLayer, DiscInstance, PolylineLayer, TessellatedCanvas,
+        build_tessellated_canvas,
     },
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         feedback::BrandLoader,
+        gauge::ArcGauge,
         input::SearchInput,
-        navigation::ScrollArea,
+        key_value::KeyValueRow,
         overlay::{HoverCard, Popover},
-        scrollbar::OverlayScrollbar,
+        plot::{
+            frame::{PlotFrame, PlotFrameConfig, PlotFrameSync},
+            hover_card::PlotHoverCardHandle,
+            hud::{PlotBucketReadout, PlotHudHandle, PlotPointerInput, PlotSnapDot},
+            scale::{AxisScale, compute_nice_scale},
+            series::{LayerPool, SeriesData, build_series_canvas, push_horizontal_grid},
+            viewport::PlotViewport,
+        },
+        row_fill::{RowFill, RowFillAnchor, RowFillHandle},
+        row_flash::{RowFlashHandle, RowFlashSpec},
+        scroll_area::ScrollArea,
         select::{MultiCombobox, SelectOption},
         slider::Slider,
-    },
-    event::{
-        CanvasBackdropMode, InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase,
-    },
-    finance::{
-        data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
-        gauge::ArcGauge,
-        numeric::NumericText,
+        sparkline::{SparklineData, SparklineStyle},
+        surface::GlassPanel,
+        table::{
+            action_cells::{RangeBarCell, RangeBarCellHandle, SparklineCell, SparklineCellHandle},
+            grid::{Table, TableConfig},
+            spec::{ColumnAlign, ColumnSpec},
+            text_cells::{NumericCell, NumericCellHandle, TextCell, TextCellHandle},
+        },
         treemap::{
-            TREEMAP_GUTTER, TreemapColor, TreemapItem, compute_treemap_layout, fit_treemap_top_k,
+            TREEMAP_GUTTER, TreemapColorValue, TreemapItem, compute_treemap_layout,
+            fit_treemap_top_k,
+        },
+        virtual_list::{
+            RowBindMeta, RowExtent, RowSlot, RowSlotHost, VirtualList, VirtualListConfig,
         },
     },
+    event::{
+        InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase, WindowBackdropMode,
+    },
+    format::format_price,
     headless::{HeadlessApp, HeadlessBackend},
     interaction::{PopupAlign, PopupSide},
-    kit::{
-        context::UiContext,
-        format::format_price,
-        surface::{CanvasRoot, GlassPanel},
-    },
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     perf::PerfSuite,
     reactive::ReactiveRuntime,
@@ -44,7 +59,7 @@ use ui::{
         atlas::{GlyphAtlas, GlyphKey},
         shaper::{TextShaper, TextStyle},
     },
-    theme::{MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig},
+    theme::{MarketColorScheme, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
 
@@ -52,6 +67,7 @@ fn main() {
     PerfSuite::spin_warmup_cpu();
 
     let mut headless = HeadlessApp::new(HeadlessBackend::Auto);
+    let canvas_cap = headless.canvas_capability();
     let win = headless
         .create_window(
             "perf-gate-dashboard",
@@ -63,7 +79,7 @@ fn main() {
     let (anim_node, leaf_text, a11y_target) = {
         let w = headless.window_mut(win).expect("win");
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let mut first_cell = root;
         let mut last_btn = root;
         for r in 0..80 {
@@ -209,7 +225,7 @@ fn main() {
             let w = headless.window_mut(cwin).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
             let root = ctx.root();
-            let mut content = ChartContent::default();
+            let mut content = CanvasContent::default();
             let mut bars = Vec::with_capacity(2000);
             let mut pts = Vec::with_capacity(1000);
             for i in 0..2000 {
@@ -236,16 +252,19 @@ fn main() {
                     ));
                 }
             }
-            content.layers.push(ChartLayer::Bars(bars));
-            content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-                pts,
-                px(1.5),
-                Color::hex(0x58A6FF),
-            )));
-            ctx.mount_chart(
+            content.layers.push(CanvasLayer::Bars(bars));
+            content
+                .layers
+                .push(CanvasLayer::Polyline(PolylineLayer::new(
+                    pts,
+                    px(1.5),
+                    Color::hex(0x58A6FF),
+                )));
+            ctx.mount_canvas(
                 root,
                 content,
                 LayoutStyle::default().width(px(1200.0)).height(px(640.0)),
+                canvas_cap,
             );
         }
         let _ = headless.step_window(cwin, 16.0).expect("chart init");
@@ -253,7 +272,7 @@ fn main() {
             headless.window_mut(cwin).expect("w").mark_scene_dirty();
             let o = headless.step_window(cwin, 16.0).expect("chart step");
             assert!(o.did_paint);
-            black_box(o.render_stats.chart_triangles);
+            black_box(o.render_stats.canvas_triangles);
         });
     }
 
@@ -277,9 +296,9 @@ fn main() {
                 detail: SmolStr::new_static(""),
                 weight: 1_000_000.0 / ((i as f64) + 1.0).powf(1.35),
                 color: match i % 3 {
-                    0 => TreemapColor::up(1.0),
-                    1 => TreemapColor::down(1.0),
-                    _ => TreemapColor::Neutral,
+                    0 => TreemapColorValue::positive(1.0),
+                    1 => TreemapColorValue::negative(1.0),
+                    _ => TreemapColorValue::Neutral,
                 },
                 highlighted: false,
                 dimmed: false,
@@ -317,108 +336,115 @@ fn main() {
                 ScaleFactor::ONE,
             )
             .expect("grid win");
+        struct BenchGridRow {
+            sym: TextCellHandle,
+            vals: [NumericCellHandle; 5],
+        }
+        impl RowSlot for BenchGridRow {
+            type Item<'a> = usize;
+            type Context<'a> = ();
+
+            fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+                let p = ctx.theme.palette;
+                let inner = ctx.mount_box(
+                    host.row_node,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height_percent(1.0)
+                        .align_center(),
+                    VisualStyle::default(),
+                );
+                let sym = TextCell::new(TextRole::ControlLabel, p.text_primary)
+                    .layout(LayoutStyle::default().flex_grow(1.2).flex_basis(px(0.0)))
+                    .mount(ctx, inner, "");
+                let vals = std::array::from_fn(|_| {
+                    NumericCell::new(p.text_primary)
+                        .layout(LayoutStyle::default().flex_grow(1.0).flex_basis(px(0.0)))
+                        .mount(ctx, inner, "")
+                });
+                Self { sym, vals }
+            }
+
+            fn bind_slot(
+                &mut self,
+                ctx: &mut UiContext<'_>,
+                _meta: &RowBindMeta,
+                item: Self::Item<'_>,
+                _user: &mut Self::Context<'_>,
+            ) {
+                let _ = self.sym.set_text(ctx.window, "BTC-USDT");
+                let txt = format_price(98_000.0 + (item % 500) as f64 * 0.25, 2);
+                let main_c = ctx.theme.palette.text_primary;
+                let dim_c = ctx.theme.palette.text_muted;
+                for cell in &mut self.vals {
+                    let _ = cell.set_dimmed_decimal(ctx.window, txt.as_str(), main_c, dim_c);
+                }
+            }
+
+            fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+            fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+                self.sym
+                    .sync_theme(window, theme, theme.palette.text_primary);
+                for cell in &mut self.vals {
+                    cell.sync_theme(window, theme, theme.palette.text_primary);
+                }
+            }
+        }
+
         let theme = Theme::dark();
         let cols = vec![
-            GridColumn::new("c0", "Sym", 1.2),
-            GridColumn::new("c1", "Last", 1.0).numeric(),
-            GridColumn::new("c2", "Chg", 1.0).numeric(),
-            GridColumn::new("c3", "High", 1.0).numeric(),
-            GridColumn::new("c4", "Low", 1.0).numeric(),
-            GridColumn::new("c5", "Vol", 1.1).numeric(),
+            ColumnSpec::flex("c0", "Sym", 1.2),
+            ColumnSpec::flex("c1", "Last", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("c2", "Chg", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("c3", "High", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("c4", "Low", 1.0).align(ColumnAlign::End),
+            ColumnSpec::flex("c5", "Vol", 1.1).align(ColumnAlign::End),
         ];
-        let mut model = DataGridModel::uniform(50_000, theme.chrome.row_height, px(840.0));
-        model.scroll_to(px(500_000.0));
+        let keys: Vec<usize> = (0..50_000).collect();
+        let row_h = theme.chrome.row_height.0.max(1.0);
         suite.measure_us("virtual_grid_50k_mount_us", 2, 15, 800.0, || {
             let w = headless.window_mut(gwin).expect("w");
             let root = w.root();
             w.clear_children(root);
             let mut ctx = UiContext::new(w, Arc::clone(&theme));
-            let grid = DataGrid::new(cols.clone()).mount(&mut ctx, root);
-            let (range, rows) = grid.sync_rows(
+            let mut grid = Table::<usize, BenchGridRow>::mount(
                 &mut ctx,
-                &model,
-                |_| DataGridRowKind::Cells,
-                |ctx, cell, r, c, _| {
-                    if c == 0 {
-                        ctx.mount_text(
-                            cell,
-                            "BTC-USDT",
-                            TextRole::ControlLabel,
-                            ctx.theme.palette.text_primary,
-                            LayoutStyle::default(),
-                        );
-                    } else {
-                        NumericText::raw(format_price(98_000.0 + (r % 500) as f64 * 0.25, 2))
-                            .dim_trailing_zeros(true)
-                            .mount(ctx, cell, LayoutStyle::default().width_percent(1.0));
-                    }
-                },
+                root,
+                TableConfig::new("bench-grid", cols.clone()).row_height(row_h),
             );
-            black_box((range, rows.len()));
+            let _ = grid.set_scroll_y(ctx.window, 500_000.0);
+            grid.sync_rows(&mut ctx, &keys, |idx| idx, &mut ());
+            black_box(grid.visible_range());
         });
 
-        let scroll_grid = {
+        let mut scroll_grid = {
             let w = headless.window_mut(gwin).expect("w");
             let root = w.root();
             w.clear_children(root);
             let mut ctx = UiContext::new(w, Arc::clone(&theme));
-            let grid = DataGrid::new(cols).mount(&mut ctx, root);
-            model.scroll_to(px(0.0));
-            let _ = grid.sync_rows(
+            let mut grid = Table::<usize, BenchGridRow>::mount(
                 &mut ctx,
-                &model,
-                |_| DataGridRowKind::Cells,
-                |ctx, cell, r, c, _| {
-                    if c == 0 {
-                        ctx.mount_text(
-                            cell,
-                            "BTC-USDT",
-                            TextRole::ControlLabel,
-                            ctx.theme.palette.text_primary,
-                            LayoutStyle::default(),
-                        );
-                    } else {
-                        NumericText::raw(format_price(98_000.0 + (r % 500) as f64 * 0.25, 2))
-                            .dim_trailing_zeros(true)
-                            .mount(ctx, cell, LayoutStyle::default().width_percent(1.0));
-                    }
-                },
+                root,
+                TableConfig::new("bench-scroll", cols).row_height(row_h),
             );
+            grid.sync_rows(&mut ctx, &keys, |idx| idx, &mut ());
             grid
         };
         let _ = headless.step_window(gwin, 16.0).expect("grid scroll init");
         let _ = headless
             .step_window(gwin, 16.0)
             .expect("grid scroll settle");
-        let row_h = theme.chrome.row_height.0.max(1.0);
         let mut scroll_row = 0usize;
         suite.measure_us("virtual_grid_50k_scroll_frame_us", 3, 25, 1_000.0, || {
             scroll_row = (scroll_row + 5) % 49_000;
-            model.scroll_to(px(scroll_row as f32 * row_h + 7.0));
             {
                 let w = headless.window_mut(gwin).expect("w");
                 let mut ctx = UiContext::new(w, Arc::clone(&theme));
-                let (range, rows) = scroll_grid.sync_rows(
-                    &mut ctx,
-                    &model,
-                    |_| DataGridRowKind::Cells,
-                    |ctx, cell, r, c, _| {
-                        if c == 0 {
-                            ctx.mount_text(
-                                cell,
-                                "BTC-USDT",
-                                TextRole::ControlLabel,
-                                ctx.theme.palette.text_primary,
-                                LayoutStyle::default(),
-                            );
-                        } else {
-                            NumericText::raw(format_price(98_000.0 + (r % 500) as f64 * 0.25, 2))
-                                .dim_trailing_zeros(true)
-                                .mount(ctx, cell, LayoutStyle::default().width_percent(1.0));
-                        }
-                    },
-                );
-                black_box((range.start, rows.len()));
+                let _ = scroll_grid.set_scroll_y(ctx.window, scroll_row as f32 * row_h + 7.0);
+                scroll_grid.sync_rows(&mut ctx, &keys, |idx| idx, &mut ());
+                black_box(scroll_grid.visible_range().start);
             }
             let o = headless.step_window(gwin, 16.0).expect("grid scroll frame");
             assert!(
@@ -443,7 +469,7 @@ fn main() {
         let quote_node = {
             let w = headless.window_mut(win1080).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let header = ctx.mount_box(
                 root,
                 LayoutStyle::default()
@@ -519,10 +545,10 @@ fn main() {
                 ScaleFactor::ONE,
             )
             .expect("scrollbar win");
-        let (sa, manual_sb) = {
+        let sa = {
             let w = headless.window_mut(swin).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(
+            let root = WindowBackdropRoot::mount(
                 &mut ctx,
                 LayoutStyle::default().row().gap(px(16.0), px(0.0)),
             );
@@ -538,23 +564,9 @@ fn main() {
                     .flex_shrink(0.0),
                 VisualStyle::default(),
             );
-            let manual_host = ctx.mount_box(
-                root,
-                LayoutStyle::default()
-                    .size(px(240.0), px(200.0))
-                    .relative()
-                    .overflow_hidden(),
-                VisualStyle::default(),
-            );
-            let manual_sb = OverlayScrollbar::vertical().mount(&mut ctx, manual_host, |_| {});
-            (sa, manual_sb)
+            sa
         };
         let _ = headless.step_window(swin, 16.0).expect("sb init");
-        {
-            let w = headless.window_mut(swin).expect("w");
-            manual_sb.sync(w, 200.0, 1000.0, 0.0);
-        }
-        let _ = headless.step_window(swin, 16.0).expect("manual sb init");
 
         let host_r = headless
             .window(swin)
@@ -574,16 +586,11 @@ fn main() {
         );
         let _ = headless.step_window(swin, 16.0).expect("wheel");
 
-        suite.measure_batched_us("scrollbar_sync_noop_us", 10, 40, 2.0, || {
-            let w = headless.window_mut(swin).expect("w");
-            manual_sb.sync(w, 200.0, 1000.0, 0.0);
+        suite.measure_probe_us("scrollbar_sync_noop_us", 2.0, || {
+            ui::perf::bench_scrollbar_sync_noop_us(40)
         });
-        let mut sb_scroll_seq = 0u64;
-        suite.measure_batched_us("scrollbar_sync_scroll_us", 10, 40, 2.0, || {
-            sb_scroll_seq += 1;
-            let off = ((sb_scroll_seq * 13) % 800) as f32;
-            let w = headless.window_mut(swin).expect("w");
-            manual_sb.sync(w, 200.0, 1000.0, off);
+        suite.measure_probe_us("scrollbar_sync_scroll_us", 2.0, || {
+            ui::perf::bench_scrollbar_sync_scroll_us(40)
         });
 
         let (sb_warm, sb_iters) = if cfg!(debug_assertions) {
@@ -658,7 +665,7 @@ fn main() {
         let mut mc = {
             let w = headless.window_mut(ms_win).expect("w");
             let mut ctx = UiContext::new(w, Arc::clone(&ms_theme));
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             for i in 0..200 {
                 let b = ctx.mount_box(
                     root,
@@ -797,7 +804,7 @@ fn main() {
         {
             let w = headless.window_mut(bl_win).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let holder = ctx.mount_box(
                 root,
                 LayoutStyle::default().column().gap(px(0.0), px(12.0)),
@@ -835,7 +842,7 @@ fn main() {
         let slider = {
             let w = headless.window_mut(sl_win).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             Slider::new(0.0, 100.0, 25.0)
                 .step(1.0)
                 .width(px(280.0))
@@ -1011,11 +1018,13 @@ fn main() {
             .expect("frosted workspace win");
         let quote_node = {
             let w = headless.window_mut(fwin).expect("w");
-            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+            w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
             let mut ctx = UiContext::new(w, Theme::dark());
             assert_eq!(ctx.window.clear_color(), Color::TRANSPARENT);
-            let root =
-                CanvasRoot::mount(&mut ctx, LayoutStyle::default().row().gap(px(8.0), px(8.0)));
+            let root = WindowBackdropRoot::mount(
+                &mut ctx,
+                LayoutStyle::default().row().gap(px(8.0), px(8.0)),
+            );
             let mut quote = root;
             for p_idx in 0..4 {
                 let panel = GlassPanel::new()
@@ -1098,10 +1107,10 @@ fn main() {
             .expect("frosted overlay win");
         {
             let w = headless.window_mut(owin).expect("w");
-            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+            w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
             let theme = Theme::dark();
             let mut ctx = UiContext::new(w, Arc::clone(&theme));
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let panel = GlassPanel::new()
                 .layout(
                     LayoutStyle::default()
@@ -1110,7 +1119,7 @@ fn main() {
                         .height(px(640.0)),
                 )
                 .mount(&mut ctx, root);
-            let mut content = ChartContent::default();
+            let mut content = CanvasContent::default();
             let mut bars = Vec::with_capacity(800);
             let mut pts = Vec::with_capacity(400);
             for i in 0..800 {
@@ -1132,21 +1141,24 @@ fn main() {
                     ));
                 }
             }
-            content.layers.push(ChartLayer::Bars(bars));
-            content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-                pts,
-                px(1.5),
-                theme.series_color(1),
-            )));
+            content.layers.push(CanvasLayer::Bars(bars));
+            content
+                .layers
+                .push(CanvasLayer::Polyline(PolylineLayer::new(
+                    pts,
+                    px(1.5),
+                    theme.series_color(1),
+                )));
             let anchor = ctx.mount_box(
                 panel,
                 LayoutStyle::default().size(px(120.0), px(28.0)),
                 VisualStyle::default(),
             );
-            ctx.mount_chart(
+            ctx.mount_canvas(
                 panel,
                 content,
                 LayoutStyle::default().width(px(1160.0)).height(px(540.0)),
+                canvas_cap,
             );
             let _ = Popover::new()
                 .width(px(360.0))
@@ -1234,10 +1246,10 @@ fn main() {
             .expect("rim 1080p win");
         let rim_search = {
             let w = headless.window_mut(rwin).expect("w");
-            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+            w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
             let theme = Theme::dark();
             let mut ctx = UiContext::new(w, Arc::clone(&theme));
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let top = ctx.mount_box(
                 root,
                 LayoutStyle::default()
@@ -1277,7 +1289,7 @@ fn main() {
                         LayoutStyle::default().width(px(460.0)).height(px(420.0)),
                         VisualStyle::default(),
                     );
-                    let mut content = ChartContent::default();
+                    let mut content = CanvasContent::default();
                     let mut bars = Vec::with_capacity(120);
                     for i in 0..120 {
                         let x = (i as f32) * 3.6;
@@ -1292,11 +1304,12 @@ fn main() {
                             theme.market_color(i % 2 == 0),
                         ));
                     }
-                    content.layers.push(ChartLayer::Bars(bars));
-                    ctx.mount_chart(
+                    content.layers.push(CanvasLayer::Bars(bars));
+                    ctx.mount_canvas(
                         plot,
                         content,
                         LayoutStyle::default().width(px(460.0)).height(px(420.0)),
+                        canvas_cap,
                     );
                 }
                 for r in 0..12 {
@@ -1364,29 +1377,8 @@ fn main() {
             .trim_idle_resources(rwin)
             .expect("trim rim 1080p win");
 
-        let resolve_theme = Theme::dark();
-        let modes = [
-            CanvasBackdropMode::Opaque,
-            CanvasBackdropMode::RawBlur,
-            CanvasBackdropMode::PreTintedMaterial,
-        ];
-        let roles = [
-            SurfaceRole::Canvas,
-            SurfaceRole::GlassPanel,
-            SurfaceRole::SectionCard,
-            SurfaceRole::InputWell,
-            SurfaceRole::Control,
-            SurfaceRole::FlatRow,
-            SurfaceRole::ChromeWell,
-        ];
-        suite.measure_us("ui_theme_backdrop_resolve_1000_us", 5, 50, 12.0, || {
-            let mut acc = 0.0_f32;
-            for i in 0..1000usize {
-                let c = resolve_theme.resolved_canvas_color(modes[i % modes.len()]);
-                let v = resolve_theme.surface_visual(roles[i % roles.len()]);
-                acc += c.alpha() + v.background.alpha() + v.border.width.0;
-            }
-            black_box(acc);
+        suite.measure_probe_us("ui_theme_backdrop_resolve_1000_us", 12.0, || {
+            ui::perf::bench_theme_backdrop_resolve_1000_us(50)
         });
     }
 
@@ -1415,7 +1407,7 @@ fn main() {
         let motion_card = {
             let w = headless.window_mut(cards_win).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let mut first = root;
             for r in 0..40 {
                 let row = ctx.mount_box(
@@ -1493,7 +1485,7 @@ fn main() {
         let bd_bg = {
             let w = headless.window_mut(bd_win).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let bg = ctx.mount_box(
                 root,
                 LayoutStyle::default()
@@ -1546,7 +1538,7 @@ fn main() {
             let w = headless.window_mut(dense_win).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
             let root = ctx.root();
-            let mut content = ChartContent::default();
+            let mut content = CanvasContent::default();
             let mut bars = Vec::with_capacity(2500);
             let mut pts = Vec::with_capacity(1500);
             for i in 0..2500 {
@@ -1573,14 +1565,14 @@ fn main() {
                     ));
                 }
             }
-            content.layers.push(ChartLayer::Bars(bars));
-            content.layers.push(ChartLayer::Polyline(
+            content.layers.push(CanvasLayer::Bars(bars));
+            content.layers.push(CanvasLayer::Polyline(
                 PolylineLayer::new(pts, px(1.5), Color::hex(0x58A6FF)).with_glow(6.0, 0.35),
             ));
             content
                 .layers
-                .push(ChartLayer::ActiveGlow(ui::chart::ActiveBarGlow {
-                    shape: ui::chart::ActiveBarGlowShape::SolidCandle {
+                .push(CanvasLayer::ActiveGlow(ui::canvas::ActiveBarGlow {
+                    shape: ui::canvas::ActiveBarGlowShape::SolidCandle {
                         x_center: 1200.0,
                         body_width: 4.0,
                         open_y: 260.0,
@@ -1595,14 +1587,15 @@ fn main() {
                     inner_alpha: 0.45,
                     outer_alpha: 0.25,
                 }));
-            ctx.mount_chart(
+            ctx.mount_canvas(
                 root,
                 content,
                 LayoutStyle::default().width(px(1200.0)).height(px(640.0)),
+                canvas_cap,
             );
         }
         let init_dense = headless.step_window(dense_win, 16.0).expect("dense init");
-        assert!(init_dense.render_stats.chart_triangles >= 5_000);
+        assert!(init_dense.render_stats.canvas_triangles >= 5_000);
         suite.measure_us("chart_dense_metal_frame_us", 2, 15, 12_000.0, || {
             headless
                 .window_mut(dense_win)
@@ -1610,7 +1603,7 @@ fn main() {
                 .mark_scene_dirty();
             let o = headless.step_window(dense_win, 16.0).expect("dense step");
             assert!(o.did_paint);
-            black_box(o.render_stats.chart_triangles);
+            black_box(o.render_stats.canvas_triangles);
         });
         headless.trim_idle_resources(dense_win).expect("trim dense");
     }
@@ -1638,7 +1631,7 @@ fn main() {
         let ov_node = {
             let w = headless.window_mut(wake_win).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             for _r in 0..80 {
                 let row = ctx.mount_box(
                     root,
@@ -1747,9 +1740,9 @@ fn main() {
         let theme = Theme::dark();
         let mut hover_card = {
             let w = headless.window_mut(hwin).expect("w");
-            w.set_canvas_backdrop_mode(CanvasBackdropMode::PreTintedMaterial);
+            w.set_window_backdrop_mode(WindowBackdropMode::PreTintedMaterial);
             let mut ctx = UiContext::new(w, Arc::clone(&theme));
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
             let panel = GlassPanel::new()
                 .layout(
                     LayoutStyle::default()
@@ -1846,24 +1839,25 @@ fn main() {
         let arc_content = {
             let w = headless.window_mut(gwin).expect("w");
             let mut ctx = UiContext::new(w, Theme::dark());
-            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
-            let gauge = ArcGauge::new(72.0, "Greed", px(240.0), px(160.0))
-                .yesterday_score(Some(64.0))
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let gauge = ArcGauge::new(72.0, "Greed")
+                .size(px(240.0), px(160.0))
+                .reference_value(Some(64.0))
                 .mount(&mut ctx, root);
             ctx.window
-                .chart_content(gauge.arc_node())
+                .canvas_content(gauge.arc_node())
                 .expect("arc content")
                 .clone()
         };
-        let mut tess = TessellatedChart::default();
-        build_tessellated_chart(
+        let mut tess = TessellatedCanvas::default();
+        build_tessellated_canvas(
             &mut tess,
             &arc_content,
             LogicalPoint::ZERO,
             ScaleFactor::new(2.0),
         );
         suite.measure_batched_us("ui_arc_gauge_annular_tessellate_us", 5, 40, 150.0, || {
-            build_tessellated_chart(
+            build_tessellated_canvas(
                 &mut tess,
                 &arc_content,
                 LogicalPoint::ZERO,
@@ -1871,6 +1865,652 @@ fn main() {
             );
             black_box(tess.indices.len());
         });
+    }
+
+    {
+        struct VarRow {
+            title: TextCellHandle,
+            meta: NumericCellHandle,
+        }
+        impl RowSlot for VarRow {
+            type Item<'a> = usize;
+            type Context<'a> = ();
+
+            fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+                let p = ctx.theme.palette;
+                let row = ctx.mount_box(
+                    host.row_node,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height_percent(1.0)
+                        .align_center()
+                        .justify_between(),
+                    VisualStyle::default(),
+                );
+                let title = TextCell::new(TextRole::ControlLabel, p.text_primary)
+                    .layout(LayoutStyle::default().width(px(220.0)).flex_shrink(0.0))
+                    .mount(ctx, row, "");
+                let meta = NumericCell::new(p.text_muted)
+                    .layout(LayoutStyle::default().width(px(100.0)).flex_shrink(0.0))
+                    .mount(ctx, row, "");
+                Self { title, meta }
+            }
+
+            fn bind_slot(
+                &mut self,
+                ctx: &mut UiContext<'_>,
+                _meta: &RowBindMeta,
+                item: Self::Item<'_>,
+                _user: &mut Self::Context<'_>,
+            ) {
+                let _ = self
+                    .title
+                    .set_text(ctx.window, &format_smolstr!("Feed #{item:05}"));
+                let _ = self
+                    .meta
+                    .set_text(ctx.window, &format_smolstr!("{}.25", item % 999));
+            }
+
+            fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+            fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+                self.title
+                    .sync_theme(window, theme, theme.palette.text_primary);
+                self.meta
+                    .sync_theme(window, theme, theme.palette.text_muted);
+            }
+        }
+
+        let vwin = headless
+            .create_window(
+                "perf-vlist-var-50k",
+                LogicalSize::new(px(480.0), px(520.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("vlist win");
+        let theme = Theme::dark();
+        let keys: Vec<usize> = (0..50_000).collect();
+        let heights: Vec<f32> = (0..50_000)
+            .map(|i| match i % 4 {
+                0 => 28.0,
+                1 => 44.0,
+                2 => 64.0,
+                _ => 36.0,
+            })
+            .collect();
+        let mut list = {
+            let w = headless.window_mut(vwin).expect("w");
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let mut l = VirtualList::<usize, VarRow>::mount(
+                &mut ctx,
+                root,
+                VirtualListConfig::new("var-50k").extent(RowExtent::Variable),
+            );
+            l.sync_variable(&mut ctx, &keys, &heights, &[], |i| i, &mut ());
+            l
+        };
+        let _ = headless.step_window(vwin, 16.0).expect("vlist init");
+        let mut offset = 0.0f32;
+        suite.measure_us(
+            "virtual_list_variable_50k_scroll_frame_us",
+            3,
+            25,
+            250.0,
+            || {
+                offset = (offset + 200.0) % 1_800_000.0;
+                {
+                    let w = headless.window_mut(vwin).expect("w");
+                    let mut ctx = UiContext::new(w, Arc::clone(&theme));
+                    let _ = list.set_scroll_y(ctx.window, offset);
+                    let _ = list.sync_scroll(&mut ctx, &[], |i| i, &mut ());
+                }
+                let o = headless.step_window(vwin, 16.0).expect("vlist scroll");
+                assert!(o.did_paint || o.motion_only_update);
+                black_box(o.render_stats.draw_calls);
+            },
+        );
+        headless.trim_idle_resources(vwin).expect("trim vlist win");
+    }
+
+    {
+        struct TickRow {
+            fill: RowFillHandle,
+            flash: RowFlashHandle,
+            sym: TextCellHandle,
+            px: NumericCellHandle,
+            chg: NumericCellHandle,
+            spark: SparklineCellHandle,
+            range: RangeBarCellHandle,
+        }
+        impl RowSlot for TickRow {
+            type Item<'a> = (usize, u64, &'a [f64]);
+            type Context<'a> = ();
+
+            fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+                let p = ctx.theme.palette;
+                let fill = RowFill::new(p.market_up.with_opacity(0.08))
+                    .anchor(RowFillAnchor::Trailing)
+                    .mount(ctx, host.backdrop_slot.fill_host);
+                let flash = RowFlashHandle::bind_existing(fill.node());
+                let row = ctx.mount_box(
+                    host.row_node,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height_percent(1.0)
+                        .align_center()
+                        .gap(px(6.0), px(0.0)),
+                    VisualStyle::default(),
+                );
+                let sym = TextCell::new(TextRole::ControlLabel, p.text_primary)
+                    .layout(LayoutStyle::default().width(px(88.0)).flex_shrink(0.0))
+                    .mount(ctx, row, "");
+                let px_c = NumericCell::new(p.text_primary)
+                    .layout(LayoutStyle::default().width(px(96.0)).flex_shrink(0.0))
+                    .mount(ctx, row, "");
+                let chg = NumericCell::new(p.market_up)
+                    .layout(LayoutStyle::default().width(px(72.0)).flex_shrink(0.0))
+                    .mount(ctx, row, "");
+                let spark = SparklineCell::new(px(76.0), px(16.0), p.market_up)
+                    .layout(LayoutStyle::default().width(px(84.0)).flex_shrink(0.0))
+                    .mount(ctx, row, SparklineData::new(&[]));
+                let range = RangeBarCell::new(px(64.0), px(6.0), p.accent)
+                    .layout(LayoutStyle::default().width(px(72.0)).flex_shrink(0.0))
+                    .mount(ctx, row, 0.5);
+                Self {
+                    fill,
+                    flash,
+                    sym,
+                    px: px_c,
+                    chg,
+                    spark,
+                    range,
+                }
+            }
+
+            fn bind_slot(
+                &mut self,
+                ctx: &mut UiContext<'_>,
+                meta: &RowBindMeta,
+                item: Self::Item<'_>,
+                _user: &mut Self::Context<'_>,
+            ) {
+                let (idx, seq, pts) = item;
+                let p = ctx.theme.palette;
+                self.fill.sync_geometry(
+                    ctx.window,
+                    meta.row_rect,
+                    ((idx % 9) + 1) as f32 * 0.08,
+                    false,
+                );
+                let _ = self
+                    .sym
+                    .set_text(ctx.window, &format_smolstr!("SYM{idx:02}"));
+                let price_val = 98_000.0 + idx as f64 * 12.5 + (seq % 17) as f64 * 0.05;
+                let _ = self.px.set_text(ctx.window, &format_price(price_val, 2));
+                let _ = self.chg.set_text(
+                    ctx.window,
+                    &format_smolstr!("+{:.2}%", 0.15 + ((idx + seq as usize) % 50) as f64 * 0.05),
+                );
+                let col = if idx % 2 == 0 {
+                    p.market_up
+                } else {
+                    p.market_down
+                };
+                self.spark.update(
+                    ctx.window,
+                    SparklineData::new(pts),
+                    SparklineStyle::line(col),
+                );
+                let _ = self.range.set_value(
+                    ctx.window,
+                    ((idx + seq as usize) % 10) as f32 * 0.1,
+                    col,
+                    p.text_primary,
+                );
+            }
+
+            fn deactivate_slot(&mut self, window: &mut Window) {
+                self.fill.hide(window);
+                self.flash.reset(window, 0.0);
+            }
+
+            fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+                self.sym
+                    .sync_theme(window, theme, theme.palette.text_primary);
+                self.px
+                    .sync_theme(window, theme, theme.palette.text_primary);
+                self.chg.sync_theme(window, theme, theme.palette.market_up);
+                self.range.sync_theme(window, theme);
+            }
+        }
+
+        let twin = headless
+            .create_window(
+                "perf-table-60hz-30rows",
+                LogicalSize::new(px(480.0), px(760.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("table tick win");
+        let theme = Theme::dark();
+        let keys: Vec<usize> = (0..120).collect();
+        let sparks: Vec<Vec<f64>> = (0..120)
+            .map(|r| {
+                (0..12)
+                    .map(|i| 50.0 + ((i + r) as f64 * 0.4).sin() * 8.0)
+                    .collect()
+            })
+            .collect();
+        let cols = vec![
+            ColumnSpec::fixed("s", "Sym", 88.0),
+            ColumnSpec::fixed("p", "Last", 96.0).align(ColumnAlign::End),
+            ColumnSpec::fixed("c", "Chg", 72.0).align(ColumnAlign::End),
+            ColumnSpec::fixed("sp", "7D", 84.0).align(ColumnAlign::End),
+            ColumnSpec::fixed("rg", "Pos", 72.0).align(ColumnAlign::End),
+        ];
+        let mut tbl = {
+            let w = headless.window_mut(twin).expect("w");
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let mut t = Table::<usize, TickRow>::mount(
+                &mut ctx,
+                root,
+                TableConfig::new("tick-30", cols).row_height(24.0),
+            );
+            t.sync_rows(
+                &mut ctx,
+                &keys,
+                |i| (i, 0u64, sparks[i].as_slice()),
+                &mut (),
+            );
+            t
+        };
+        let _ = headless.step_window(twin, 16.0).expect("tick init");
+        let mut tick_seq = 0u64;
+        suite.measure_us("table_60hz_inplace_tick_30rows_us", 3, 25, 350.0, || {
+            tick_seq += 1;
+            {
+                let w = headless.window_mut(twin).expect("w");
+                for idx in 0..3 {
+                    let row_k = ((tick_seq as usize) + idx) % 30;
+                    if let Some(slot) = tbl.slot_for_key_mut(&row_k) {
+                        let _ = slot
+                            .px
+                            .set_text(w, &format_price(98_000.0 + (tick_seq % 97) as f64 * 0.1, 2));
+                        slot.flash.trigger(
+                            w,
+                            Some(theme.palette.market_up),
+                            RowFlashSpec::default(),
+                        );
+                    }
+                }
+            }
+            let o = headless.step_window(twin, 16.0).expect("tick frame");
+            assert!(o.did_paint || o.motion_only_update);
+            black_box(o.render_stats.draw_calls);
+        });
+
+        let mut spark_scroll = 0.0f32;
+        suite.measure_us(
+            "sparkline_canvas_batch_30rows_scroll_us",
+            3,
+            25,
+            250.0,
+            || {
+                spark_scroll = (spark_scroll + 24.0) % 1_800.0;
+                {
+                    let w = headless.window_mut(twin).expect("w");
+                    let mut ctx = UiContext::new(w, Arc::clone(&theme));
+                    let _ = tbl.set_scroll_y(ctx.window, spark_scroll);
+                    tbl.sync_rows(
+                        &mut ctx,
+                        &keys,
+                        |i| (i, tick_seq, sparks[i].as_slice()),
+                        &mut (),
+                    );
+                }
+                let o = headless.step_window(twin, 16.0).expect("spark scroll");
+                assert!(o.did_paint || o.motion_only_update);
+                black_box(o.render_stats.draw_calls);
+            },
+        );
+        headless.trim_idle_resources(twin).expect("trim tick win");
+    }
+
+    {
+        struct FrozenRow {
+            f0: TextCellHandle,
+            f1: NumericCellHandle,
+            cells: Vec<NumericCellHandle>,
+        }
+        impl RowSlot for FrozenRow {
+            type Item<'a> = usize;
+            type Context<'a> = ();
+
+            fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+                let p = ctx.theme.palette;
+                let f_host = host.frozen_node.expect("frozen host");
+                let f0 = TextCell::new(TextRole::ControlLabel, p.text_primary)
+                    .layout(LayoutStyle::default().width(px(84.0)).flex_shrink(0.0))
+                    .mount(ctx, f_host, "");
+                let f1 = NumericCell::new(p.text_primary)
+                    .layout(LayoutStyle::default().width(px(72.0)).flex_shrink(0.0))
+                    .mount(ctx, f_host, "");
+                let cells = (0..10)
+                    .map(|_| {
+                        NumericCell::new(p.text_secondary)
+                            .layout(LayoutStyle::default().width(px(88.0)).flex_shrink(0.0))
+                            .mount(ctx, host.row_node, "")
+                    })
+                    .collect();
+                Self { f0, f1, cells }
+            }
+
+            fn bind_slot(
+                &mut self,
+                ctx: &mut UiContext<'_>,
+                meta: &RowBindMeta,
+                item: Self::Item<'_>,
+                _user: &mut Self::Context<'_>,
+            ) {
+                let _ = self
+                    .f0
+                    .set_text(ctx.window, &format_smolstr!("2026-{:03}", item % 365));
+                let _ = self.f1.set_text(ctx.window, &format_smolstr!("{item}.0"));
+                for (si, cell) in self.cells.iter_mut().enumerate() {
+                    if si < meta.visible_cols.count {
+                        let ci = meta.visible_cols.start + si;
+                        let _ = cell.set_text(ctx.window, &format_smolstr!("{}.{}", item % 99, ci));
+                    } else {
+                        let _ = cell.set_text(ctx.window, "");
+                    }
+                }
+            }
+
+            fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+            fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+                self.f0
+                    .sync_theme(window, theme, theme.palette.text_primary);
+                self.f1
+                    .sync_theme(window, theme, theme.palette.text_primary);
+                for c in &mut self.cells {
+                    c.sync_theme(window, theme, theme.palette.text_secondary);
+                }
+            }
+        }
+
+        let fwin = headless
+            .create_window(
+                "perf-table-frozen-2d",
+                LogicalSize::new(px(640.0), px(420.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("frozen 2d win");
+        let theme = Theme::dark();
+        let keys: Vec<usize> = (0..200).collect();
+        const FROZEN_SCROLL_IDS: [&str; 24] = [
+            "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13",
+            "c14", "c15", "c16", "c17", "c18", "c19", "c20", "c21", "c22", "c23",
+        ];
+        let mut cols = vec![
+            ColumnSpec::fixed("f0", "Date", 84.0),
+            ColumnSpec::fixed("f1", "Net", 72.0).align(ColumnAlign::End),
+        ];
+        for (i, &id) in FROZEN_SCROLL_IDS.iter().enumerate() {
+            cols.push(ColumnSpec::fixed(id, format_smolstr!("E{i}"), 88.0));
+        }
+        let mut tbl = {
+            let w = headless.window_mut(fwin).expect("w");
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let mut t = Table::<usize, FrozenRow>::mount(
+                &mut ctx,
+                root,
+                TableConfig::new("frozen-2d-bench", cols)
+                    .frozen_leading_cols(2)
+                    .row_height(24.0),
+            );
+            t.sync_rows(&mut ctx, &keys, |i| i, &mut ());
+            t
+        };
+        let _ = headless.step_window(fwin, 16.0).expect("frozen init");
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        suite.measure_us("table_frozen_2d_scroll_frame_us", 3, 25, 300.0, || {
+            sx = (sx + 18.0) % 1_200.0;
+            sy = (sy + 24.0) % 3_600.0;
+            {
+                let w = headless.window_mut(fwin).expect("w");
+                let mut ctx = UiContext::new(w, Arc::clone(&theme));
+                let _ = tbl.set_scroll_x(ctx.window, sx);
+                let _ = tbl.set_scroll_y(ctx.window, sy);
+                tbl.sync_rows(&mut ctx, &keys, |i| i, &mut ());
+            }
+            let o = headless.step_window(fwin, 16.0).expect("frozen 2d scroll");
+            assert!(o.did_paint || o.motion_only_update);
+            black_box(o.render_stats.draw_calls);
+        });
+        headless.trim_idle_resources(fwin).expect("trim frozen win");
+    }
+
+    {
+        let pwin = headless
+            .create_window(
+                "perf-plot-hover",
+                LogicalSize::new(px(640.0), px(360.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("plot win");
+        let theme = Theme::dark();
+        let xs: Vec<f64> = (0..180).map(|i| i as f64).collect();
+        let ys: Vec<f64> = (0..180)
+            .map(|i| 100.0 + (i as f64 * 0.11).sin() * 20.0 + (i as f64) * 0.04)
+            .collect();
+        let vp = PlotViewport::new(0.0, 179.0);
+        let y_scale = compute_nice_scale(75.0, 130.0, 5, AxisScale::Linear);
+        let mut pool = LayerPool::new();
+
+        let (mut frame, mut hud, mut card) = {
+            let w = headless.window_mut(pwin).expect("w");
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let frame = PlotFrame::mount(&mut ctx, root, PlotFrameConfig::new("bench-plot"));
+            let hud = PlotHudHandle::mount(
+                &mut ctx,
+                frame.plot_host(),
+                frame.left_axis_node(),
+                frame.right_axis_node(),
+                frame.x_axis_node(),
+                2,
+            );
+            let card = PlotHoverCardHandle::mount(&mut ctx, frame.plot_host(), px(180.0), 3);
+            (frame, hud, card)
+        };
+        let _ = headless.step_window(pwin, 16.0).expect("plot init");
+        let rect = frame.plot_rect(headless.window(pwin).expect("w"));
+        {
+            let mut base = build_series_canvas(
+                &mut pool,
+                rect,
+                vp,
+                y_scale.clone(),
+                &[SeriesData::line(&xs, &ys, theme.palette.accent)],
+            );
+            let grid_ys: Vec<f32> = y_scale
+                .ticks
+                .iter()
+                .map(|&v| rect.value_to_y(v, y_scale.min, y_scale.max, AxisScale::Linear))
+                .collect();
+            push_horizontal_grid(
+                &mut base,
+                &mut pool,
+                rect,
+                &grid_ys,
+                theme.palette.grid_line,
+                true,
+            );
+            let w = headless.window_mut(pwin).expect("w");
+            frame.sync_data(
+                w,
+                PlotFrameSync {
+                    base_canvas: Some(base),
+                    ..Default::default()
+                },
+            );
+        }
+        let _ = headless.step_window(pwin, 16.0).expect("plot base");
+
+        let b_idx = 60usize;
+        let bx = vp.x_to_px(xs[b_idx], rect);
+        let by = rect.value_to_y(ys[b_idx], y_scale.min, y_scale.max, AxisScale::Linear);
+        let fixed_rows = [
+            KeyValueRow::new("Bucket", "60"),
+            KeyValueRow::new("Value", "108.45"),
+        ];
+        {
+            let mut hover = CanvasContent::new();
+            hover.push_discs(vec![DiscInstance::new(
+                LogicalPoint::new(px(bx), px(by)),
+                4.5,
+                theme.palette.accent,
+            )]);
+            let w = headless.window_mut(pwin).expect("w");
+            frame.set_hover_canvas(w, hover);
+            hud.update_bucket_text(
+                w,
+                PlotBucketReadout {
+                    x_label: Some("T+60"),
+                    right_label: Some("108.45"),
+                    ..Default::default()
+                },
+            );
+            hud.update_pointer_motion(
+                w,
+                PlotPointerInput {
+                    plot_rect: rect,
+                    x_px: bx,
+                    y_px: Some(by),
+                    dots: &[PlotSnapDot {
+                        x_px: bx,
+                        y_px: by,
+                        color: theme.palette.accent,
+                    }],
+                    x_pill_x_px: Some(bx),
+                    left_pill_y_px: None,
+                    right_pill_y_px: Some(by),
+                },
+            );
+            card.present(
+                w,
+                LogicalPoint::new(px(bx + 12.0), px(by)),
+                &fixed_rows,
+                None,
+            );
+        }
+        let _ = headless.step_window(pwin, 16.0).expect("plot hover prime");
+
+        let mut intra_seq = 0usize;
+        suite.measure_us(
+            "plot_hover_intrabucket_motion_frame_us",
+            3,
+            25,
+            120.0,
+            || {
+                intra_seq = intra_seq.wrapping_add(1);
+                let dy = ((intra_seq % 20) as f32) * 2.0 - 20.0;
+                {
+                    let w = headless.window_mut(pwin).expect("w");
+                    hud.update_pointer_motion(
+                        w,
+                        PlotPointerInput {
+                            plot_rect: rect,
+                            x_px: bx + 0.5,
+                            y_px: Some(by + dy),
+                            dots: &[PlotSnapDot {
+                                x_px: bx,
+                                y_px: by,
+                                color: theme.palette.accent,
+                            }],
+                            x_pill_x_px: Some(bx),
+                            left_pill_y_px: None,
+                            right_pill_y_px: Some(by + dy),
+                        },
+                    );
+                    card.present(
+                        w,
+                        LogicalPoint::new(px(bx + 12.0), px(by + dy)),
+                        &fixed_rows,
+                        None,
+                    );
+                }
+                let o = headless.step_window(pwin, 16.0).expect("intrabucket step");
+                assert!(o.motion_only_update && !o.did_layout && !o.did_paint);
+                black_box(o.render_stats.draw_calls);
+            },
+        );
+
+        let mut cross_seq = 0usize;
+        suite.measure_us(
+            "plot_hover_crossbucket_paint_frame_us",
+            3,
+            25,
+            400.0,
+            || {
+                cross_seq = cross_seq.wrapping_add(1);
+                let idx = 20 + (cross_seq % 120);
+                let cx = vp.x_to_px(xs[idx], rect);
+                let cy = rect.value_to_y(ys[idx], y_scale.min, y_scale.max, AxisScale::Linear);
+                let idx_str = format_smolstr!("{idx}");
+                let val_str = format_smolstr!("{:.2}", ys[idx]);
+                let x_str = format_smolstr!("T+{idx}");
+                let rows = [
+                    KeyValueRow::new("Bucket", idx_str.as_str()),
+                    KeyValueRow::new("Value", val_str.as_str()),
+                ];
+                {
+                    let mut hover = CanvasContent::new();
+                    hover.push_discs(vec![DiscInstance::new(
+                        LogicalPoint::new(px(cx), px(cy)),
+                        4.5,
+                        theme.palette.accent,
+                    )]);
+                    let w = headless.window_mut(pwin).expect("w");
+                    frame.set_hover_canvas(w, hover);
+                    hud.update_bucket_text(
+                        w,
+                        PlotBucketReadout {
+                            x_label: Some(x_str.as_str()),
+                            right_label: Some(val_str.as_str()),
+                            ..Default::default()
+                        },
+                    );
+                    hud.update_pointer_motion(
+                        w,
+                        PlotPointerInput {
+                            plot_rect: rect,
+                            x_px: cx,
+                            y_px: Some(cy),
+                            dots: &[PlotSnapDot {
+                                x_px: cx,
+                                y_px: cy,
+                                color: theme.palette.accent,
+                            }],
+                            x_pill_x_px: Some(cx),
+                            left_pill_y_px: None,
+                            right_pill_y_px: Some(cy),
+                        },
+                    );
+                    card.present(w, LogicalPoint::new(px(cx + 12.0), px(cy)), &rows, None);
+                }
+                let o = headless.step_window(pwin, 16.0).expect("crossbucket step");
+                assert!(o.did_paint && !o.did_layout);
+                black_box(o.render_stats.draw_calls);
+            },
+        );
+        headless.trim_idle_resources(pwin).expect("trim plot win");
     }
 
     suite.finish();

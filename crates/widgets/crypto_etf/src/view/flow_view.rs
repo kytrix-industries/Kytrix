@@ -4,15 +4,16 @@ use smol_str::SmolStr;
 use ui::{
     animation::PropertyKind,
     app::{LocalLayer, Window},
-    chart::ChartContent,
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
+        icon::IconName,
         overlay::{HoverCard, PersistentHoverCardHandle},
+        plot::frame::{PlotFrame, PlotFrameConfig, PlotFrameHandle},
     },
     event::PointerButton,
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
     math::{LogicalEdges, LogicalPoint, LogicalSize, clamp_f32, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
@@ -111,10 +112,7 @@ pub struct FlowView {
     hover_left_shown: bool,
     last_hover_left: SmolStr,
 
-    plot_canvas_box: NodeId,
-    base_chart_node: NodeId,
-    hover_chart_node: NodeId,
-    hover_chart_non_empty: bool,
+    plot_frame: PlotFrameHandle,
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     crosshair_shown: bool,
@@ -251,8 +249,18 @@ impl FlowView {
             VisualStyle::default().with_background(p.divider),
         );
 
-        let plot_canvas_box = ctx.mount_box(
+        let plot_frame = PlotFrame::mount(
+            ctx,
             plot_row,
+            PlotFrameConfig::new(lang.text("widget.crypto_etf.chart"))
+                .left_axis_width(None)
+                .right_axis_width(None)
+                .x_axis_height(0.0)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false),
+        );
+        ctx.set_layout_style(
+            plot_frame.root(),
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
@@ -260,31 +268,8 @@ impl FlowView {
                 .min_size(px(0.0), px(0.0))
                 .relative()
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
-        ctx.set_cursor(plot_canvas_box, Cursor::Crosshair);
-        ctx.set_a11y(
-            plot_canvas_box,
-            accesskit::Role::Canvas,
-            lang.text("widget.crypto_etf.chart"),
-            None,
-        );
-
-        let base_chart_node = ctx.mount_chart(
-            plot_canvas_box,
-            ChartContent::default(),
-            LayoutStyle::default().fill(),
-        );
-        ctx.set_local_layer(base_chart_node, LocalLayer::Base);
-        ctx.window.set_pointer_transparent(base_chart_node, true);
-
-        let hover_chart_node = ctx.mount_chart(
-            plot_canvas_box,
-            ChartContent::default(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)),
-        );
-        ctx.set_local_layer(hover_chart_node, LocalLayer::Overlay);
-        ctx.window.set_pointer_transparent(hover_chart_node, true);
+        let plot_canvas_box = plot_frame.plot_host();
 
         let ch_vis = VisualStyle::default().with_background(p.text_muted.with_opacity(0.45));
         let crosshair_v = ctx.mount_box(
@@ -693,10 +678,7 @@ impl FlowView {
             hover_left_text,
             hover_left_shown: false,
             last_hover_left: SmolStr::new_static(""),
-            plot_canvas_box,
-            base_chart_node,
-            hover_chart_node,
-            hover_chart_non_empty: false,
+            plot_frame,
             crosshair_v,
             crosshair_h,
             crosshair_shown: false,
@@ -758,15 +740,15 @@ impl FlowView {
     }
 
     pub const fn plot_canvas_box(&self) -> NodeId {
-        self.plot_canvas_box
+        self.plot_frame.plot_host()
     }
 
     pub const fn base_chart_node(&self) -> NodeId {
-        self.base_chart_node
+        self.plot_frame.base_canvas_node()
     }
 
     pub const fn hover_chart_node(&self) -> NodeId {
-        self.hover_chart_node
+        self.plot_frame.hover_canvas_node()
     }
 
     pub const fn x_axis_row(&self) -> NodeId {
@@ -805,7 +787,7 @@ impl FlowView {
     }
 
     pub fn measure_plot_size(&self, window: &Window) -> Option<LogicalSize> {
-        let geom = window.node_geometry(self.plot_canvas_box)?;
+        let geom = window.node_geometry(self.plot_frame.plot_host())?;
         let w = geom.world_rect.size.width.value();
         let h = geom.world_rect.size.height.value();
         (w > 10.0 && h > 10.0).then_some(geom.world_rect.size)
@@ -825,7 +807,7 @@ impl FlowView {
     }
 
     pub fn to_canvas_local(&self, window: &Window, screen: LogicalPoint) -> Option<(f32, f32)> {
-        let geom = window.node_geometry(self.plot_canvas_box)?;
+        let geom = window.node_geometry(self.plot_frame.plot_host())?;
         let rect = geom.world_rect;
         if rect.size.width.value() <= 10.0 || rect.size.height.value() <= 10.0 {
             return None;
@@ -907,6 +889,7 @@ impl FlowView {
             window.set_text_color(row.ticker, p.text_primary);
         }
 
+        self.plot_frame.sync_theme(window, theme);
         if locale_changed {
             let net_lbl = lang.text("widget.crypto_etf.mode_net");
             self.card_net_row.last_label = net_lbl.clone();
@@ -922,7 +905,10 @@ impl FlowView {
             let jump_label = lang.text("widget.crypto_etf.jump_to_latest");
             self.jump_latest_btn.set_label(window, jump_label.clone());
             window.set_tooltip(self.jump_latest_btn.root(), Some(jump_label));
-            window.set_a11y_label(self.plot_canvas_box, lang.text("widget.crypto_etf.chart"));
+            window.set_a11y_label(
+                self.plot_frame.plot_host(),
+                lang.text("widget.crypto_etf.chart"),
+            );
         } else {
             self.jump_latest_btn
                 .set_tone(window, ButtonTone::Default, theme);
@@ -936,11 +922,8 @@ impl FlowView {
     }
 
     pub fn clear_surface(&mut self, window: &mut Window, theme: &Theme) {
-        window.set_chart(self.base_chart_node, ChartContent::default());
-        if self.hover_chart_non_empty {
-            self.hover_chart_non_empty = false;
-            window.set_chart(self.hover_chart_node, ChartContent::default());
-        }
+        self.plot_frame.clear_base_canvas(window);
+        self.plot_frame.clear_hover_canvas(window);
         self.set_left_axis_visible(window, false);
         self.set_right_axis_visible(window, false);
         self.hide_crosshair_and_pills(window);
@@ -961,7 +944,7 @@ impl FlowView {
         show_jump_latest: bool,
     ) {
         let content = std::mem::take(&mut scene.content);
-        window.set_chart(self.base_chart_node, content);
+        self.plot_frame.set_base_canvas(window, content);
 
         self.set_left_axis_visible(window, scene.left_axis.is_some());
         if let Some(left) = &scene.left_axis {
@@ -999,10 +982,7 @@ impl FlowView {
         args: FlowHoverSyncArgs<'_>,
     ) {
         let Some(frame) = args.hover else {
-            if self.hover_chart_non_empty {
-                self.hover_chart_non_empty = false;
-                window.set_chart(self.hover_chart_node, ChartContent::default());
-            }
+            self.plot_frame.clear_hover_canvas(window);
             self.hide_crosshair_and_pills(window);
             self.hover_card.hide(window, theme);
             return;
@@ -1027,8 +1007,8 @@ impl FlowView {
             self.hover_card.hide(window, theme);
         }
 
-        self.hover_chart_non_empty = true;
-        window.set_chart(self.hover_chart_node, frame.hover_content);
+        self.plot_frame
+            .set_hover_canvas(window, frame.hover_content);
         let dpr = window.scale().value().max(1.0);
         let vx = snap_physical(frame.snapped_x, dpr);
         let cy = snap_physical(frame.crosshair_y, dpr);
@@ -1084,7 +1064,7 @@ impl FlowView {
         right_pill: Option<&(f32, SmolStr, Color)>,
         canvas_h: f32,
     ) {
-        let rect = window.node_screen_rect(self.plot_canvas_box);
+        let rect = window.node_screen_rect(self.plot_frame.plot_host());
         let screen_pt = LogicalPoint::new(
             px(rect.origin.x.value() + cursor_x),
             px(rect.origin.y.value() + crosshair_y),
@@ -1375,7 +1355,7 @@ impl FlowView {
             window.set_text_paint_only(self.hover_card_unreported, "");
         }
 
-        let rect = window.node_screen_rect(self.plot_canvas_box);
+        let rect = window.node_screen_rect(self.plot_frame.plot_host());
         let screen_pt = LogicalPoint::new(
             px(rect.origin.x.value() + args.local_x),
             px(rect.origin.y.value() + args.local_y),
@@ -2148,7 +2128,7 @@ fn legend_label_style(theme: &Theme, color: Color) -> TextStyle {
 fn jump_panel_visual(theme: &Theme) -> VisualStyle {
     let p = theme.palette;
     VisualStyle::default()
-        .with_background(blend_over(p.glass_floating, p.canvas))
+        .with_background(blend_over(p.glass_floating, p.window_backdrop))
         .with_radius(theme.radius.base)
         .with_shadow(p.shadow_tooltip)
 }

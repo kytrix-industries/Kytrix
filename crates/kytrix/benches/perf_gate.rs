@@ -109,8 +109,8 @@ use transport::{
     rtt::{RttFilter, WsRttAction, WsRttConfig, WsRttProber},
 };
 use ui::{
+    context::UiContext,
     headless::{HeadlessApp, HeadlessBackend},
-    kit::context::UiContext,
     math::{LogicalSize, px},
     perf::PerfSuite,
     runtime::types::Dispatcher,
@@ -889,11 +889,19 @@ impl BenchShell {
             )
             .expect("win");
         let dispatcher = Dispatcher::new();
+        let canvas_cap = headless.canvas_capability();
         let shell = {
             let (win, reactive) = headless
                 .window_and_reactive_mut(win_id)
                 .expect("window + reactive");
-            ShellApp::mount(win, reactive, services.clone(), dispatcher, None)
+            ShellApp::mount(
+                win,
+                reactive,
+                services.clone(),
+                dispatcher,
+                None,
+                canvas_cap,
+            )
         };
 
         Self {

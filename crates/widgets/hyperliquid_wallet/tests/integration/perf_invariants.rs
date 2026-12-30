@@ -13,7 +13,7 @@ use ui::{
     theme::MarketColorScheme,
 };
 use widget::{
-    headless::assertions::{assert_no_zero_size_charts, assert_not_blank},
+    headless::assertions::{assert_no_zero_size_canvases, assert_not_blank},
     persistence::{
         PaneContentSpec, PaneId, PaneSpec, VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION,
         WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
@@ -1261,7 +1261,7 @@ fn inv_23_3_tier_resize_storm_and_dpr_zero_overlap() {
         env.harness.pump_until_idle(35);
         assert_not_blank(&env.harness.readback());
         env.harness.assert_rendered_text_integrity();
-        assert_no_zero_size_charts(env.harness.window());
+        assert_no_zero_size_canvases(env.harness.window());
     }
     assert!(
         env.harness.dom_nodes().len() <= nodes0 + 32,

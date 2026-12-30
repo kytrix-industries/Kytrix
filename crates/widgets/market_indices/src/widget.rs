@@ -8,8 +8,10 @@ use kytrix_model::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    controls::feedback::{ToastItem, ToastTone},
-    kit::icon::IconName,
+    controls::{
+        feedback::{ToastItem, ToastTone},
+        icon::IconName,
+    },
     tree::NodeId,
 };
 use widget::{
@@ -28,7 +30,6 @@ use crate::{
     flash::TickFlashTracker,
     format::format_quote_summary,
     model::{MarketIndicesWarm, TopicIdx},
-    scene::SparklineCache,
     service::{MarketIndicesService, ServiceError, ServiceEvent},
     view::{
         actions::{DragSurfaceKind, ViewAction},
@@ -59,7 +60,6 @@ pub struct MarketIndicesWidget {
     calendar_source: Option<Arc<dyn MarketCalendarSource>>,
     service: MarketIndicesService,
     engine: MarketIndicesEngine,
-    scene: SparklineCache,
     flash: TickFlashTracker,
     root: MarketIndicesRootView,
     account_id: Option<SmolStr>,
@@ -96,10 +96,6 @@ impl MarketIndicesWidget {
 
     pub const fn service(&self) -> &MarketIndicesService {
         &self.service
-    }
-
-    pub const fn scene(&self) -> &SparklineCache {
-        &self.scene
     }
 
     pub const fn flash(&self) -> &TickFlashTracker {
@@ -226,7 +222,6 @@ impl MarketIndicesWidget {
 
     fn clear_for_account_switch(&mut self, ctx: &mut WidgetContext<'_>) {
         self.service.stop_all();
-        self.scene.clear();
         self.flash.clear();
         self.catalog_error = None;
         self.quotes_error = None;
@@ -506,7 +501,6 @@ impl Widget for MarketIndicesWidget {
             &engine,
             ctx.host.dispatcher.clone(),
         );
-        let mut scene = SparklineCache::new();
         let mut flash = TickFlashTracker::new();
         let now_s = ctx.ui.window.clock_s();
         let reduce_motion = ctx.ui.theme.config.reduce_motion || ctx.ui.window.reduce_motion();
@@ -515,7 +509,6 @@ impl Widget for MarketIndicesWidget {
             &mut ctx.ui,
             &ctx.host.language,
             &mut engine,
-            &mut scene,
             &mut flash,
             InspectorPresentation::Closed,
             None,
@@ -540,7 +533,6 @@ impl Widget for MarketIndicesWidget {
             calendar_source,
             service,
             engine,
-            scene,
             flash,
             root,
             account_id,
@@ -622,7 +614,6 @@ impl Widget for MarketIndicesWidget {
                 &mut ctx.ui,
                 &ctx.host.language,
                 &mut self.engine,
-                &mut self.scene,
                 &mut self.flash,
                 inspected,
                 self.selector_draft.as_ref(),
@@ -1473,7 +1464,6 @@ impl Widget for MarketIndicesWidget {
                 &mut ctx.ui,
                 &ctx.host.language,
                 &mut self.engine,
-                &mut self.scene,
                 &mut self.flash,
                 inspected,
                 self.selector_draft.as_ref(),
@@ -1488,7 +1478,6 @@ impl Widget for MarketIndicesWidget {
                     &mut ctx.ui,
                     &ctx.host.language,
                     &mut self.engine,
-                    &mut self.scene,
                     &mut self.flash,
                     current_tz,
                     now_s,
@@ -1593,7 +1582,6 @@ impl Widget for MarketIndicesWidget {
                         &mut ctx.ui,
                         &ctx.host.language,
                         &mut self.engine,
-                        &mut self.scene,
                         &mut self.flash,
                         inspected,
                         self.selector_draft.as_ref(),
@@ -1628,7 +1616,6 @@ impl Widget for MarketIndicesWidget {
             &mut ctx.ui,
             &ctx.host.language,
             &mut self.engine,
-            &mut self.scene,
             &mut self.flash,
             inspected,
             self.selector_draft.as_ref(),

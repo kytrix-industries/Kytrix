@@ -192,6 +192,16 @@ fn boundary_json_escaping_rounds_clamping_ci_trimming_and_non_finite_xtask_mode(
     suite_non_finite.finish_with(true, true);
 }
 
+#[test]
+fn ui_internal_perf_probes_return_finite_samples() {
+    let noop_us = crate::perf::bench_scrollbar_sync_noop_us(3);
+    let scroll_us = crate::perf::bench_scrollbar_sync_scroll_us(3);
+    let theme_us = crate::perf::bench_theme_backdrop_resolve_1000_us(3);
+    assert!(noop_us.is_finite() && noop_us >= 0.0);
+    assert!(scroll_us.is_finite() && scroll_us >= 0.0);
+    assert!(theme_us.is_finite() && theme_us >= 0.0);
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_perf_probes_return_positive_samples() {

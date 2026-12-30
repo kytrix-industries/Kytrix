@@ -2,8 +2,10 @@ use std::{cell::Cell, rc::Rc};
 
 use ui::{
     color::Color,
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         button::{Button, ButtonTone},
+        icon::{Icon, IconName},
         input::{NumberInput, SearchInput, SecretInput, TextInput},
         markdown::MarkdownView,
     },
@@ -12,11 +14,6 @@ use ui::{
         PointerButton,
     },
     headless::{HeadlessApp, HeadlessBackend, RgbaImage},
-    kit::{
-        context::UiContext,
-        icon::{Icon, IconName},
-        surface::CanvasRoot,
-    },
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     style::{LayoutStyle, VisualStyle},
     text::{
@@ -173,7 +170,7 @@ fn text_input_secret_search_number_setters_events_and_markdown() {
     let (mut ti, mut si, mut srch, mut ni, disabled_ti) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -484,7 +481,7 @@ fn button_and_nav_row_optical_centering_across_dpr() {
                 let w = app.window_mut(wid).expect("w");
                 let _ = w.set_locale(Some("zh-CN"));
                 let mut ctx = UiContext::new(w, std::sync::Arc::clone(&theme));
-                let root = CanvasRoot::mount(
+                let root = WindowBackdropRoot::mount(
                     &mut ctx,
                     LayoutStyle::default()
                         .column()
@@ -600,7 +597,7 @@ fn window_set_locale_propagation_and_dirtying() {
         assert_eq!(w.locale(), Some("zh-CN"));
         assert!(!w.set_locale(Some("zh-CN")));
         let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         ctx.mount_text(
             root,
             "外观 / 服务器管理",

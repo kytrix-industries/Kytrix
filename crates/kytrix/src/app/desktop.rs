@@ -46,6 +46,7 @@ impl WindowDelegate for KytrixDelegate {
             services,
             ctx.dispatcher().clone(),
             macos_inset,
+            ctx.canvas_capability(),
         );
         self.shell = Some(shell);
         self.initial_tick_done = true;

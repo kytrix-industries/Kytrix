@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{Date, Month, OffsetDateTime, UtcOffset};
-use ui::kit::icon::IconName;
+use ui::controls::icon::IconName;
 use widget::{
     services::LanguageState,
     status::{FailureSpec, LocalizedText, NoticeSpec},

@@ -5,13 +5,15 @@ use market_model::prediction::PredictionMarket;
 use smol_str::SmolStr;
 use ui::{
     app::{LocalLayer, Window},
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonStyle},
+        icon::IconName,
+        surface::Separator,
         tabs::{TabBar, TabBarHandle, TabItem},
     },
     event::PointerButton,
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName, surface::Separator},
     math::{LogicalEdges, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},

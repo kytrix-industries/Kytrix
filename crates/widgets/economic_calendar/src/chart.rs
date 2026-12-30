@@ -4,12 +4,13 @@ use ahash::AHasher;
 use kytrix_model::domains::{CalendarDate, CalendarHistoryPoint, CalendarPolarity};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    chart::{
-        ActiveBarGlow, ActiveBarGlowShape, BarInstance, ChartContent, DiscInstance, PolylineLayer,
+    canvas::{
+        ActiveBarGlow, ActiveBarGlowShape, BarInstance, CanvasContent, DiscInstance, PolylineLayer,
     },
     color::Color,
-    finance::plot_frame::{
-        PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair,
+    controls::plot::{
+        scale::{AxisScale, PlotRect, compute_nice_scale},
+        series::{LayerPool, push_horizontal_grid, push_vertical_crosshair},
     },
     math::{LogicalPoint, clamp_f32, px},
     theme::{MarketColorScheme, Theme},
@@ -61,12 +62,13 @@ struct ChartCacheKey {
 #[derive(Clone, Debug)]
 pub struct CachedChartGeometry {
     key: Option<ChartCacheKey>,
+    pool: LayerPool,
     pub width: f32,
     pub height: f32,
     pub main_plot: PlotRect,
     pub surprise_plot: PlotRect,
     pub surprise_zero_y: f32,
-    pub base_content: ChartContent,
+    pub base_content: CanvasContent,
     pub points: Vec<ChartPointGeom>,
     pub left_y_ticks: Vec<(f32, SmolStr)>,
     pub right_y_ticks: Vec<(f32, SmolStr)>,
@@ -84,12 +86,13 @@ impl CachedChartGeometry {
     pub fn new() -> Self {
         Self {
             key: None,
+            pool: LayerPool::new(),
             width: 0.0,
             height: 0.0,
             main_plot: PlotRect::new(0.0, 0.0, 0.0, 0.0),
             surprise_plot: PlotRect::new(0.0, 0.0, 0.0, 0.0),
             surprise_zero_y: 0.0,
-            base_content: ChartContent::default(),
+            base_content: CanvasContent::default(),
             points: Vec::new(),
             left_y_ticks: Vec::new(),
             right_y_ticks: Vec::new(),
@@ -104,7 +107,7 @@ impl CachedChartGeometry {
 
     pub fn clear(&mut self) {
         self.key = None;
-        self.base_content = ChartContent::default();
+        self.base_content = CanvasContent::default();
         self.points.clear();
         self.left_y_ticks.clear();
         self.right_y_ticks.clear();
@@ -115,7 +118,7 @@ impl CachedChartGeometry {
         self.points.is_empty()
     }
 
-    pub fn take_base_content(&mut self) -> ChartContent {
+    pub fn take_base_content(&mut self) -> CanvasContent {
         std::mem::take(&mut self.base_content)
     }
 
@@ -180,7 +183,8 @@ impl CachedChartGeometry {
         height: f32,
         theme: &Theme,
     ) {
-        self.base_content = ChartContent::default();
+        let prev = std::mem::take(&mut self.base_content);
+        self.pool.recycle(prev);
         self.points.clear();
         self.left_y_ticks.clear();
         self.right_y_ticks.clear();
@@ -237,12 +241,12 @@ impl CachedChartGeometry {
             main_min = 0.0;
             main_max = 1.0;
         }
-        let main_scale = compute_nice_scale(main_min, main_max, 3);
+        let main_scale = compute_nice_scale(main_min, main_max, 3, AxisScale::Linear);
         let selected_main = select_up_to_three_ticks(&main_scale.ticks);
         let mut main_tick_ys = Vec::with_capacity(selected_main.len());
         for val in selected_main {
             let y = clamp_f32(
-                main_plot.value_to_y(val, main_scale.min, main_scale.max),
+                main_plot.value_to_y_linear(val, main_scale.min, main_scale.max),
                 main_plot.y,
                 main_plot.y + main_plot.height,
             );
@@ -256,9 +260,9 @@ impl CachedChartGeometry {
             surprise_min = -1.0;
             surprise_max = 1.0;
         }
-        let surprise_scale = compute_nice_scale(surprise_min, surprise_max, 3);
+        let surprise_scale = compute_nice_scale(surprise_min, surprise_max, 3, AxisScale::Linear);
         let surprise_zero_y = clamp_f32(
-            surprise_plot.value_to_y(0.0, surprise_scale.min, surprise_scale.max),
+            surprise_plot.value_to_y_linear(0.0, surprise_scale.min, surprise_scale.max),
             surprise_plot.y,
             surprise_plot.y + surprise_plot.height,
         );
@@ -267,7 +271,7 @@ impl CachedChartGeometry {
         let mut surprise_tick_ys = Vec::with_capacity(selected_surprise.len());
         for val in selected_surprise {
             let y = clamp_f32(
-                surprise_plot.value_to_y(val, surprise_scale.min, surprise_scale.max),
+                surprise_plot.value_to_y_linear(val, surprise_scale.min, surprise_scale.max),
                 surprise_plot.y,
                 surprise_plot.y + surprise_plot.height,
             );
@@ -278,10 +282,18 @@ impl CachedChartGeometry {
         }
 
         let p = theme.palette;
-        let mut content = ChartContent::new();
-        push_horizontal_grid(&mut content, main_plot, &main_tick_ys, p.grid_line, true);
+        let mut content = CanvasContent::new();
         push_horizontal_grid(
             &mut content,
+            &mut self.pool,
+            main_plot,
+            &main_tick_ys,
+            p.grid_line,
+            true,
+        );
+        push_horizontal_grid(
+            &mut content,
+            &mut self.pool,
             surprise_plot,
             &surprise_tick_ys,
             p.grid_line,
@@ -289,6 +301,7 @@ impl CachedChartGeometry {
         );
         push_horizontal_grid(
             &mut content,
+            &mut self.pool,
             surprise_plot,
             &[surprise_zero_y],
             p.divider,
@@ -311,15 +324,15 @@ impl CachedChartGeometry {
                 .actual
                 .as_ref()
                 .and_then(|v| v.numeric.get())
-                .map(|v| main_plot.value_to_y(v, main_scale.min, main_scale.max));
+                .map(|v| main_plot.value_to_y_linear(v, main_scale.min, main_scale.max));
             let forecast_y = pt
                 .forecast
                 .as_ref()
                 .and_then(|v| v.numeric.get())
-                .map(|v| main_plot.value_to_y(v, main_scale.min, main_scale.max));
-            let surprise_y = sup_delta
-                .filter(|v| v.is_finite())
-                .map(|v| surprise_plot.value_to_y(v, surprise_scale.min, surprise_scale.max));
+                .map(|v| main_plot.value_to_y_linear(v, main_scale.min, main_scale.max));
+            let surprise_y = sup_delta.filter(|v| v.is_finite()).map(|v| {
+                surprise_plot.value_to_y_linear(v, surprise_scale.min, surprise_scale.max)
+            });
 
             if let Some(fy) = forecast_y {
                 let lp = LogicalPoint::new(px(x), px(fy));
@@ -445,15 +458,22 @@ impl CachedChartGeometry {
         self.main_plot.x_to_index(local_x, self.points.len())
     }
 
-    pub fn build_crosshair_overlay(&self, index: usize, theme: &Theme) -> ChartContent {
-        let mut overlay = ChartContent::new();
+    pub fn build_crosshair_overlay(&self, index: usize, theme: &Theme) -> CanvasContent {
+        let mut overlay = CanvasContent::new();
         let Some(pt) = self.points.get(index) else {
             return overlay;
         };
         let p = theme.palette;
         let line_color = p.text_muted.with_opacity(0.65);
-        push_vertical_crosshair(&mut overlay, self.main_plot, pt.x, line_color);
-        push_vertical_crosshair(&mut overlay, self.surprise_plot, pt.x, line_color);
+        let mut pool = LayerPool::new();
+        push_vertical_crosshair(&mut overlay, &mut pool, self.main_plot, pt.x, line_color);
+        push_vertical_crosshair(
+            &mut overlay,
+            &mut pool,
+            self.surprise_plot,
+            pt.x,
+            line_color,
+        );
 
         let mut discs = Vec::with_capacity(2);
         if let Some(fy) = pt.forecast_y {

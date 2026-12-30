@@ -11,9 +11,9 @@ use market_model::{
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
-    controls::button::ButtonTone,
+    context::{UiContext, WindowBackdropRoot},
+    controls::{button::ButtonTone, icon::IconName},
     headless::{HeadlessApp, HeadlessBackend},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::LayoutStyle,
@@ -688,7 +688,7 @@ fn workspace_manager_active_referenced_venues_tracks_splits_and_switches() {
     let canvas = {
         let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
-        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+        WindowBackdropRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let cfg_ws1_a = InstrumentTabsConfig::<DefaultTabConfig>::from_tabs(

@@ -6,7 +6,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSUserDefaults, ns_string};
 use smallvec::SmallVec;
 
-use crate::types::{CanvasBackdropMode, ChromeLayout, PointF, SizeF};
+use crate::types::{ChromeLayout, PointF, SizeF, WindowBackdropMode};
 
 pub const MACOS_TRAFFIC_LIGHT_INSET_LEFT: f32 = 72.0;
 pub const MACOS_TITLEBAR_HEIGHT: f32 = 36.0;
@@ -511,7 +511,7 @@ pub(crate) fn perform_titlebar_double_click(window: &NSWindow, resizable: bool) 
     }
 }
 
-pub(crate) fn canvas_background_rgb(dark_mode: bool) -> (f64, f64, f64) {
+pub(crate) fn window_backdrop_background_rgb(dark_mode: bool) -> (f64, f64, f64) {
     if dark_mode {
         (
             f64::from(0x14) / 255.0,
@@ -530,25 +530,25 @@ pub(crate) fn canvas_background_rgb(dark_mode: bool) -> (f64, f64, f64) {
 pub(crate) fn resolve_macos_backdrop_mode(
     requested: bool,
     reduce_transparency: bool,
-) -> CanvasBackdropMode {
+) -> WindowBackdropMode {
     if requested && !reduce_transparency {
-        CanvasBackdropMode::PreTintedMaterial
+        WindowBackdropMode::PreTintedMaterial
     } else {
-        CanvasBackdropMode::Opaque
+        WindowBackdropMode::Opaque
     }
 }
 
 pub(crate) fn update_window_background(
     window: &NSWindow,
     dark_mode: bool,
-    mode: CanvasBackdropMode,
+    mode: WindowBackdropMode,
 ) {
     if mode.is_translucent() {
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
     } else {
         window.setOpaque(true);
-        let (r, g, b) = canvas_background_rgb(dark_mode);
+        let (r, g, b) = window_backdrop_background_rgb(dark_mode);
         let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0);
         window.setBackgroundColor(Some(&color));
     }
@@ -559,7 +559,7 @@ pub(crate) fn configure_window_chrome(
     borderless_chrome: bool,
     resizable: bool,
     dark_mode: bool,
-    mode: CanvasBackdropMode,
+    mode: WindowBackdropMode,
 ) {
     if borderless_chrome {
         window.setTitlebarAppearsTransparent(true);

@@ -10,21 +10,22 @@ use kytrix_model::domains::NewsKind;
 use smol_str::SmolStr;
 use ui::{
     app::Window,
+    context::UiContext,
     controls::{
         button::{
             Button, ButtonHandle, ButtonStyle, ButtonTone, SegmentedControl,
             SegmentedControlHandle, SegmentedOption,
         },
         forms::SettingRow,
+        icon::IconName,
         input::{SearchInput, SearchInputHandle},
-        navigation::ScrollArea,
         overlay::{Popover, PopoverHandle},
         pane::PaneToolbar,
+        scroll_area::ScrollArea,
         toggle::{Switch, SwitchHandle},
     },
     event::KeyCode,
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
     math::px,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextContent, TextOverflow, TextWrap},

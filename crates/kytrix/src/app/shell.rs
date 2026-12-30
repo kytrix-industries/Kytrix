@@ -27,13 +27,14 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use ui::{
     app::{LocalLayer, Window},
+    canvas::CanvasCapability,
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
         feedback::{ToastHost, ToastItem, ToastTone},
         overlay::{ModalHandle, ModalPreset, ModalShell},
     },
     event::{InputKind, KeyCode, KeyState, Modifiers},
-    kit::context::UiContext,
     math::{LogicalEdges, px},
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
@@ -125,7 +126,7 @@ pub struct ShellApp {
     toast_host: ToastHost,
     recovery_modal: Option<ModalHandle>,
     recovery_dismiss_requested: Rc<Cell<bool>>,
-    canvas_node: NodeId,
+    backdrop_node: NodeId,
     workspace_slot_node: NodeId,
     pending_pickers: PendingPickerQueue,
     pending_commands: PendingCommandQueue,
@@ -166,6 +167,7 @@ impl ShellApp {
         services: ShellServices,
         dispatcher: Dispatcher,
         macos_traffic_light_inset: Option<u16>,
+        canvas_cap: CanvasCapability,
     ) -> Self {
         let i18n_store = i18n_locales::catalog::embedded();
         let initial_cfg = services.config.current();
@@ -266,7 +268,8 @@ impl ShellApp {
             venue_q.borrow_mut().push(request);
         });
 
-        let registry = widget_registry::catalogue::build_registry().expect("widget registry");
+        let registry =
+            widget_registry::catalogue::build_registry(canvas_cap).expect("widget registry");
         let mut sound_cues = Vec::new();
         for reg in registry.iter() {
             for cue in reg.descriptor().sound_cues {
@@ -328,17 +331,17 @@ impl ShellApp {
         let initial_doc: WorkspacesDocument = workspace_store.current();
 
         let theme = host.current_theme(reactive);
-        let (canvas_node, titlebar, workspace_slot_node, statusbar, toast_host) = {
+        let (backdrop_node, titlebar, workspace_slot_node, statusbar, toast_host) = {
             let mut ui = UiContext::new(window, Arc::clone(&theme));
             let root = ui.root();
             ui.set_layout_style(root, LayoutStyle::default().fill());
-            let canvas = ui.mount_box(
+            let backdrop = ui.mount_box(
                 root,
                 LayoutStyle::default().column().fill(),
                 VisualStyle::default(),
             );
             let title_slot = ui.mount_box(
-                canvas,
+                backdrop,
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
@@ -347,7 +350,7 @@ impl ShellApp {
                 VisualStyle::default(),
             );
             let workspace_slot = ui.mount_box(
-                canvas,
+                backdrop,
                 LayoutStyle::default()
                     .column()
                     .width_percent(1.0)
@@ -357,7 +360,7 @@ impl ShellApp {
                 VisualStyle::default(),
             );
             let status_slot = ui.mount_box(
-                canvas,
+                backdrop,
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
@@ -386,7 +389,7 @@ impl ShellApp {
                     clock: Arc::clone(&services.clock),
                 },
             );
-            (canvas, tb, workspace_slot, sb, toasts)
+            (backdrop, tb, workspace_slot, sb, toasts)
         };
 
         let mut manager = WorkspaceManager::mount(
@@ -549,7 +552,7 @@ impl ShellApp {
             toast_host,
             recovery_modal: None,
             recovery_dismiss_requested: Rc::new(Cell::new(false)),
-            canvas_node,
+            backdrop_node,
             workspace_slot_node,
             pending_pickers,
             pending_commands,
@@ -783,9 +786,9 @@ impl ShellApp {
                     .cancel_active_drag(window, reactive, &self.host);
                 self.last_cursor = ui::style::Cursor::Default;
             }
-            InputKind::CanvasBackdropModeChanged(_) => {
+            InputKind::WindowBackdropModeChanged(_) => {
                 let theme = self.host.current_theme(reactive);
-                window.apply_canvas_theme(&theme);
+                window.apply_window_backdrop_theme(&theme);
             }
             _ => {}
         }
@@ -1578,8 +1581,8 @@ impl ShellApp {
             .set_time_zone(reactive, cfg.data_time_zone.utc_offset());
 
         let theme = self.host.current_theme(reactive);
-        let _ = window.set_visual_style(self.canvas_node, VisualStyle::default());
-        window.apply_canvas_theme(&theme);
+        let _ = window.set_visual_style(self.backdrop_node, VisualStyle::default());
+        window.apply_window_backdrop_theme(&theme);
         self.manager
             .refresh_theme_or_locale(window, reactive, &self.host);
     }

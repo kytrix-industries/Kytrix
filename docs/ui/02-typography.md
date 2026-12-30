@@ -36,7 +36,7 @@ Previously, `mono_ts` coupled `tabular_nums = true` directly to `font_family = "
 
 ## 3. Complete 12-Token `TextRole` Scale
 
-Every text node in `crates/ui`, `crates/widget`, `crates/widgets/*`, and `crates/kytrix` must resolve its `TextStyle` through `Theme::text_style(role: TextRole, color: Color)` (or `ctx.mount_text(...)` / `TextStyle::from_inherited`; `UiContext::text` is `pub(crate)` inside `crates/ui` and unavailable to upper crates). Direct construction of `TextStyle::default()`, `.with_size(...)`, `.font_size = ...`, or `.font_family = ...` in upper crates is forbidden by `cargo xtask audit`.
+Every text node in `crates/ui`, `crates/widget`, `crates/widgets/*`, and `crates/kytrix` must resolve its `TextStyle` through `Theme::text_style(role: TextRole, color: Color)`, `ctx.mount_text(...)`, `ui::controls::text::RetainedText` (3 update modes: `FixedBox`, `IntrinsicMono`, `IntrinsicTabularSans` backed by `ui::text::shaper::{same_mono_width_shape, same_tabular_width_shape}`), or `TextStyle::from_inherited` (`UiContext::text` is `pub(crate)` inside `crates/ui` and unavailable to upper crates). Direct construction of `TextStyle::default()`, `.with_size(...)`, `.font_size = ...`, or `.font_family = ...` in upper crates is forbidden by `cargo xtask audit`.
 
 | `TextRole` | Size | Weight | `FontFamilyRole` | `tabular_nums` | Line Height | Canonical Usage |
 | --- | --- | --- | --- | --- | --- | --- |

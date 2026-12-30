@@ -7,11 +7,13 @@ use market_model::{
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
+    context::UiContext,
     controls::{
         button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, BrandLoader},
+        icon::IconName,
+        surface::EmptyState,
     },
-    kit::{context::UiContext, icon::IconName, surface::EmptyState},
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},

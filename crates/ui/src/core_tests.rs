@@ -11,23 +11,22 @@ use crate::{
         NodeMotionSnapshot, PropertyKind, RepeatMode, SpringConfig, TransitionCurve,
     },
     app::Window,
-    chart::{
-        ActiveBarGlow, ActiveBarGlowShape, ArcLayer, BarInstance, BarStyle, ChartContent,
-        ChartLayer, ChartStore, ColoredMesh, DiscInstance, GpuChartGlow, PolylineLayer,
-        TessellatedChart, build_tessellated_chart,
+    canvas::{
+        ActiveBarGlow, ActiveBarGlowShape, ArcLayer, BarInstance, BarStyle, CanvasContent,
+        CanvasLayer, CanvasStore, ColoredMesh, DiscInstance, GpuCanvasGlow, PolylineLayer,
+        TessellatedCanvas, build_tessellated_canvas,
     },
     color::{Color, nth_root, pow_u32},
-    event::{
-        CanvasBackdropMode, ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode,
-        Modifiers,
-    },
-    finance::treemap::compute_treemap_layout,
-    headless::{HeadlessRenderer, node_text_style},
-    kit::{
-        context::UiContext,
+    context::{UiContext, WindowBackdropRoot},
+    controls::{
         icon::{Icon, IconName, IconRasterCache},
-        interactive::wire_click_handler,
+        treemap::compute_treemap_layout,
     },
+    event::{
+        ImeClause, ImeClauseKind, ImeEvent, ImePreedit, InputKind, KeyCode, Modifiers,
+        WindowBackdropMode,
+    },
+    headless::{HeadlessRenderer, node_text_style},
     layout::{LayoutStore, scale_taffy_style, snap_centered_icon_px},
     math::{
         Affine2D, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, ScaleFactor, Vec2, clamp_f32,
@@ -36,7 +35,7 @@ use crate::{
     reactive::{EffectId, GenSlab, ReactiveRuntime},
     render::types::BackendMode,
     resources::{DecodedImage, ParsedSvg, ResourceId, ResourceManager, decode_image_bytes},
-    scene::{BatchPlan, ChartDrawItem, DisplayList, EffectQuad, RenderBatch, TexQuad, TexSource},
+    scene::{BatchPlan, CanvasDrawItem, DisplayList, EffectQuad, RenderBatch, TexQuad, TexSource},
     style::{
         Clip, Cursor, FontFamilyRole, InheritValue, InheritedPatch, InheritedStyle, LayoutStyle,
         VisualStyle, resolve_dirty_subtrees,
@@ -50,7 +49,10 @@ use crate::{
             compute_box_metrics, resolve_cap_height,
         },
     },
-    theme::{CANVAS_RAW_BLUR_ALPHA, TextRole, Theme, ThemeConfig, blend_over, wcag_contrast_ratio},
+    theme::{
+        TextRole, Theme, ThemeConfig, WINDOW_BACKDROP_RAW_BLUR_ALPHA, blend_over,
+        wcag_contrast_ratio,
+    },
     tooltip::{
         TooltipContent, TooltipSource, TruncateTooltip, apply_visible_tooltip_content,
         dismiss_tooltip, mount_tooltip_nodes, refresh_active_tooltip, resolve_tooltip_content,
@@ -58,7 +60,7 @@ use crate::{
     },
     tree::{
         DirtyFlags, DomTree, Hitbox, HitboxList, ImageNodeId, LayoutGeometry, NodeId, NodeKind,
-        ScrollAxes, ScrollStore, TextNodeId, VirtualListState, WindowId,
+        ScrollAxes, ScrollStore, TextNodeId, WindowId,
     },
 };
 
@@ -137,27 +139,27 @@ fn color_math_and_theme_frosted_and_contrast() {
     assert_eq!(nth_root(0.0, 5), 0.0);
     assert!((nth_root(32.0, 5) - 2.0).abs() < 1e-4);
 
-    assert_eq!(CANVAS_RAW_BLUR_ALPHA, 0.76);
+    assert_eq!(WINDOW_BACKDROP_RAW_BLUR_ALPHA, 0.76);
     let theme = Theme::from_config(ThemeConfig::default());
-    assert_eq!(theme.palette.canvas, Color::hex(0x141418));
+    assert_eq!(theme.palette.window_backdrop, Color::hex(0x141418));
     assert_eq!(
-        theme.palette.canvas_raw_blur,
-        Color::rgb8(20, 20, 24).with_opacity(CANVAS_RAW_BLUR_ALPHA)
+        theme.palette.window_backdrop_raw_blur,
+        Color::rgb8(20, 20, 24).with_opacity(WINDOW_BACKDROP_RAW_BLUR_ALPHA)
     );
     assert_eq!(
-        theme.resolved_canvas_color(CanvasBackdropMode::Opaque),
-        theme.palette.canvas
+        theme.resolved_window_backdrop_color(WindowBackdropMode::Opaque),
+        theme.palette.window_backdrop
     );
     assert_eq!(
-        theme.resolved_canvas_color(CanvasBackdropMode::RawBlur),
-        theme.palette.canvas_raw_blur
+        theme.resolved_window_backdrop_color(WindowBackdropMode::RawBlur),
+        theme.palette.window_backdrop_raw_blur
     );
     assert_eq!(
-        theme.resolved_canvas_color(CanvasBackdropMode::PreTintedMaterial),
+        theme.resolved_window_backdrop_color(WindowBackdropMode::PreTintedMaterial),
         Color::TRANSPARENT
     );
     assert_eq!(
-        theme.surface_visual(crate::theme::SurfaceRole::Canvas),
+        theme.surface_visual(crate::theme::SurfaceRole::WindowBackdrop),
         VisualStyle::default()
     );
     let gp = theme.surface_visual(crate::theme::SurfaceRole::GlassPanel);
@@ -391,7 +393,7 @@ fn animation_timeline_and_motion_table_damage() {
 #[test]
 fn chart_store_tessellation_and_degenerate_inputs() {
     let n1 = NodeId::new(1, 1, 0);
-    let mut store = ChartStore::default();
+    let mut store = CanvasStore::default();
     assert!(store.get(n1).is_none());
     assert!(
         store
@@ -399,39 +401,47 @@ fn chart_store_tessellation_and_degenerate_inputs() {
             .is_none()
     );
 
-    let mut content = ChartContent::default();
-    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(0.0), px(10.0)),
-            LogicalPoint::new(px(40.0), px(10.0)),
-        ],
-        px(1.0),
-        Color::WHITE,
-    )));
-    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(20.0), px(20.0)),
-            LogicalPoint::new(px(10.0), px(20.0)),
-        ],
-        px(1.0),
-        Color::WHITE,
-    )));
-    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(15.0), px(0.0)),
-            LogicalPoint::new(px(15.0), px(40.0)),
-        ],
-        px(1.0),
-        Color::WHITE,
-    )));
-    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(10.0), px(10.0)),
-            LogicalPoint::new(px(10.0), px(10.0)),
-        ],
-        px(1.0),
-        Color::WHITE,
-    )));
+    let mut content = CanvasContent::default();
+    content
+        .layers
+        .push(CanvasLayer::Polyline(PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(0.0), px(10.0)),
+                LogicalPoint::new(px(40.0), px(10.0)),
+            ],
+            px(1.0),
+            Color::WHITE,
+        )));
+    content
+        .layers
+        .push(CanvasLayer::Polyline(PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(20.0), px(20.0)),
+                LogicalPoint::new(px(10.0), px(20.0)),
+            ],
+            px(1.0),
+            Color::WHITE,
+        )));
+    content
+        .layers
+        .push(CanvasLayer::Polyline(PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(15.0), px(0.0)),
+                LogicalPoint::new(px(15.0), px(40.0)),
+            ],
+            px(1.0),
+            Color::WHITE,
+        )));
+    content
+        .layers
+        .push(CanvasLayer::Polyline(PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(10.0), px(10.0)),
+                LogicalPoint::new(px(10.0), px(10.0)),
+            ],
+            px(1.0),
+            Color::WHITE,
+        )));
     let mut poly = PolylineLayer::new(
         vec![
             LogicalPoint::new(px(0.0), px(0.0)),
@@ -445,7 +455,7 @@ fn chart_store_tessellation_and_degenerate_inputs() {
     .with_dash(-1.0, 2.0)
     .with_dash(4.0, 2.0);
     poly.closed = true;
-    content.layers.push(ChartLayer::Polyline(poly));
+    content.layers.push(CanvasLayer::Polyline(poly));
 
     let mut solid_closed = PolylineLayer::new(
         vec![
@@ -458,8 +468,8 @@ fn chart_store_tessellation_and_degenerate_inputs() {
         Color::WHITE,
     );
     solid_closed.closed = true;
-    content.layers.push(ChartLayer::Polyline(solid_closed));
-    content.layers.push(ChartLayer::Polyline(
+    content.layers.push(CanvasLayer::Polyline(solid_closed));
+    content.layers.push(CanvasLayer::Polyline(
         PolylineLayer::new(
             vec![
                 LogicalPoint::new(px(0.0), px(0.0)),
@@ -470,20 +480,24 @@ fn chart_store_tessellation_and_degenerate_inputs() {
         )
         .with_dash(3.0, 2.0),
     ));
-    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![LogicalPoint::ZERO],
-        px(1.5),
-        Color::WHITE,
-    )));
-    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(f32::NAN), px(0.0)),
-            LogicalPoint::new(px(f32::NAN), px(1.0)),
-        ],
-        px(1.5),
-        Color::WHITE,
-    )));
-    content.layers.push(ChartLayer::Polyline(
+    content
+        .layers
+        .push(CanvasLayer::Polyline(PolylineLayer::new(
+            vec![LogicalPoint::ZERO],
+            px(1.5),
+            Color::WHITE,
+        )));
+    content
+        .layers
+        .push(CanvasLayer::Polyline(PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(f32::NAN), px(0.0)),
+                LogicalPoint::new(px(f32::NAN), px(1.0)),
+            ],
+            px(1.5),
+            Color::WHITE,
+        )));
+    content.layers.push(CanvasLayer::Polyline(
         PolylineLayer::new(
             vec![
                 LogicalPoint::new(px(0.0), px(0.0)),
@@ -496,7 +510,7 @@ fn chart_store_tessellation_and_degenerate_inputs() {
         )
         .with_dash(1.0, 1.0),
     ));
-    content.layers.push(ChartLayer::Bars(vec![
+    content.layers.push(CanvasLayer::Bars(vec![
         BarInstance {
             x_center: f32::NAN,
             body_width: 4.0,
@@ -540,7 +554,7 @@ fn chart_store_tessellation_and_degenerate_inputs() {
             glow: Some((1.0, f32::NAN)),
         },
     ]));
-    content.layers.push(ChartLayer::Discs(vec![DiscInstance {
+    content.layers.push(CanvasLayer::Discs(vec![DiscInstance {
         center: LogicalPoint::new(px(f32::NAN), px(0.0)),
         radius: 4.0,
         color: Color::WHITE,
@@ -599,7 +613,7 @@ fn chart_store_tessellation_and_degenerate_inputs() {
             seg2_start: Some(LogicalPoint::new(px(9.0), px(9.0))),
         },
     ] {
-        content.layers.push(ChartLayer::ActiveGlow(ActiveBarGlow {
+        content.layers.push(CanvasLayer::ActiveGlow(ActiveBarGlow {
             shape,
             color: Color::WHITE,
             inner_sigma: 1.0,
@@ -620,11 +634,12 @@ fn chart_store_tessellation_and_degenerate_inputs() {
             .get_or_tessellate(n1, LogicalPoint::ZERO, ScaleFactor::new(2.0))
             .is_some()
     );
-    let tess = TessellatedChart::default();
+    let tess = TessellatedCanvas::default();
     assert!(tess.is_empty());
-    let draw = ChartDrawItem {
+    let draw = CanvasDrawItem {
         clip_id: 0,
         motion_id: 0,
+        bounds: [0.0; 4],
         tess: Arc::new(tess),
     };
     assert!(draw.tess.is_empty());
@@ -634,7 +649,7 @@ fn chart_store_tessellation_and_degenerate_inputs() {
 fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
     use std::f32::consts::{PI, TAU};
 
-    let mut tess = TessellatedChart::default();
+    let mut tess = TessellatedCanvas::default();
     let c = LogicalPoint::new(px(100.0), px(100.0));
     let degenerate_cases = [
         ArcLayer::new(
@@ -655,9 +670,9 @@ fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
         ArcLayer::new(c, 40.0, 8.0, 1.0, 1.0 + 1e-6, Color::WHITE),
     ];
     for arc in degenerate_cases {
-        let mut content = ChartContent::new();
+        let mut content = CanvasContent::new();
         content.push_arc(arc);
-        build_tessellated_chart(&mut tess, &content, LogicalPoint::ZERO, ScaleFactor::ONE);
+        build_tessellated_canvas(&mut tess, &content, LogicalPoint::ZERO, ScaleFactor::ONE);
         assert!(
             tess.vertices.is_empty() && tess.indices.is_empty(),
             "degenerate arc {arc:?} must emit zero geometry"
@@ -665,7 +680,7 @@ fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
     }
 
     let check_mesh_watertight_and_area =
-        |tess: &TessellatedChart,
+        |tess: &TessellatedCanvas,
          r: f32,
          band_hw: f32,
          span: f32,
@@ -745,30 +760,30 @@ fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
         };
 
     for (rs, re) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut content = ChartContent::new();
+        let mut content = CanvasContent::new();
         content
             .push_arc(ArcLayer::new(c, 60.0, 8.0, PI, PI * 1.65, Color::WHITE).round_caps(rs, re));
-        build_tessellated_chart(&mut tess, &content, LogicalPoint::ZERO, ScaleFactor::ONE);
+        build_tessellated_canvas(&mut tess, &content, LogicalPoint::ZERO, ScaleFactor::ONE);
         assert!(tess.vertices.capacity() <= 288 || tess.vertices.len() <= 288);
         assert!(tess.indices.capacity() <= 900 || tess.indices.len() <= 900);
         check_mesh_watertight_and_area(&tess, 60.0, 4.75, PI * 0.65, rs, re);
     }
 
-    let mut rev_content = ChartContent::new();
+    let mut rev_content = CanvasContent::new();
     rev_content
         .push_arc(ArcLayer::new(c, 50.0, 8.0, PI, 0.0, Color::WHITE).round_caps(true, false));
-    let mut rev_tess = TessellatedChart::default();
-    build_tessellated_chart(
+    let mut rev_tess = TessellatedCanvas::default();
+    build_tessellated_canvas(
         &mut rev_tess,
         &rev_content,
         LogicalPoint::ZERO,
         ScaleFactor::ONE,
     );
-    let mut fwd_content = ChartContent::new();
+    let mut fwd_content = CanvasContent::new();
     fwd_content
         .push_arc(ArcLayer::new(c, 50.0, 8.0, 0.0, PI, Color::WHITE).round_caps(false, true));
-    let mut fwd_tess = TessellatedChart::default();
-    build_tessellated_chart(
+    let mut fwd_tess = TessellatedCanvas::default();
+    build_tessellated_canvas(
         &mut fwd_tess,
         &fwd_content,
         LogicalPoint::ZERO,
@@ -778,11 +793,11 @@ fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
     assert_eq!(rev_tess.indices.len(), fwd_tess.indices.len());
     check_mesh_watertight_and_area(&rev_tess, 50.0, 4.75, PI, false, true);
 
-    let mut full_content = ChartContent::new();
+    let mut full_content = CanvasContent::new();
     full_content.push_arc(
         ArcLayer::new(c, 40.0, 8.0, 0.2, 0.2 + TAU + 0.5, Color::WHITE).round_caps(true, true),
     );
-    build_tessellated_chart(
+    build_tessellated_canvas(
         &mut tess,
         &full_content,
         LogicalPoint::ZERO,
@@ -792,9 +807,9 @@ fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
     assert_eq!(tess.vertices.len(), (segs_full + 1) * 2);
     assert_eq!(tess.indices.len(), segs_full * 6);
 
-    let mut small_r = ChartContent::new();
+    let mut small_r = CanvasContent::new();
     small_r.push_arc(ArcLayer::new(c, 2.0, 10.0, 0.0, PI, Color::WHITE).round_caps(true, true));
-    build_tessellated_chart(&mut tess, &small_r, LogicalPoint::ZERO, ScaleFactor::ONE);
+    build_tessellated_canvas(&mut tess, &small_r, LogicalPoint::ZERO, ScaleFactor::ONE);
     let expected_inner_aa = -(2.0f32 / 5.75).min(1.0);
     assert!((tess.vertices[1].aa_coord - expected_inner_aa).abs() < 1e-6);
     let i0_pos = tess.vertices[1].pos;
@@ -809,14 +824,14 @@ fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
     }
     check_mesh_watertight_and_area(&tess, 2.0, 5.75, PI, true, true);
 
-    let mut glow_content = ChartContent::new();
+    let mut glow_content = CanvasContent::new();
     glow_content.push_arc(
         ArcLayer::new(c, 60.0, 8.0, PI, PI * 1.5, Color::WHITE)
             .round_caps(true, true)
             .with_glow(4.0, 0.5),
     );
-    let mut glow_tess = TessellatedChart::default();
-    build_tessellated_chart(
+    let mut glow_tess = TessellatedCanvas::default();
+    build_tessellated_canvas(
         &mut glow_tess,
         &glow_content,
         LogicalPoint::ZERO,
@@ -837,9 +852,9 @@ fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
             (48.0, 8.0, 0.1, 0.1 + TAU - 2e-4, false, false),
             (48.0, 8.0, 0.1, 0.1 + TAU - 5e-5, true, true),
         ] {
-            let mut probe = ChartContent::new();
+            let mut probe = CanvasContent::new();
             probe.push_arc(ArcLayer::new(c, r, thick, start, end, Color::WHITE).round_caps(rs, re));
-            build_tessellated_chart(&mut tess, &probe, LogicalPoint::ZERO, scale);
+            build_tessellated_canvas(&mut tess, &probe, LogicalPoint::ZERO, scale);
             let phys_r = r * dpr;
             let phys_hw = (thick * dpr * 0.5).max(0.5) + 0.75;
             let span = end - start;
@@ -857,9 +872,9 @@ fn arc_layer_tessellation_zero_overlap_watertight_and_degenerate_inputs() {
             );
         }
 
-        let mut tiny_span = ChartContent::new();
+        let mut tiny_span = CanvasContent::new();
         tiny_span.push_arc(ArcLayer::new(c, 40.0, 8.0, 1.0, 1.0 + 5e-6, Color::WHITE));
-        build_tessellated_chart(&mut tess, &tiny_span, LogicalPoint::ZERO, scale);
+        build_tessellated_canvas(&mut tess, &tiny_span, LogicalPoint::ZERO, scale);
         assert!(tess.vertices.is_empty() && tess.indices.is_empty());
     }
 }
@@ -1268,12 +1283,6 @@ fn scroll_store_virtual_list_and_hitbox_edge_cases() {
     st.offset = LogicalPoint::new(px(f32::NAN), px(f32::NAN));
     let _ = st.clamp();
     st.offset = LogicalPoint::new(px(5.0), px(5.0));
-
-    let vl_empty = VirtualListState::uniform(0, px(10.0), 0);
-    assert_eq!(vl_empty.index_at(px(0.0)), 0);
-    let vl_big = VirtualListState::uniform(10, px(10.0), 0);
-    let range_big = vl_big.compute_visible_range(px(f32::MAX), px(f32::MAX));
-    assert!(range_big.start <= range_big.end);
 
     let mut hb = HitboxList::default();
     hb.push(Hitbox {
@@ -1869,10 +1878,11 @@ fn layout_store_clipping_overflow_hoisting_and_percent_slots() {
 fn display_list_and_batch_plan_filtering_and_motion() {
     let mut dl = DisplayList::new();
     dl.reset([128, 128], Color::BLACK);
-    dl.emit_chart(ChartDrawItem {
+    dl.emit_canvas(CanvasDrawItem {
         clip_id: 0,
         motion_id: 0,
-        tess: Arc::new(TessellatedChart::default()),
+        bounds: [0.0; 4],
+        tess: Arc::new(TessellatedCanvas::default()),
     });
     dl.push_clip([0.0, 0.0, 100.0, 100.0], [0.0; 4], 0);
     dl.pop_clip();
@@ -1920,7 +1930,7 @@ fn display_list_and_batch_plan_filtering_and_motion() {
         0,
         1,
     ));
-    let glow = GpuChartGlow {
+    let glow = GpuCanvasGlow {
         bounds: [10.0, 10.0, 20.0, 20.0],
         color: [1.0; 4],
         geom_a: [10.0, 10.0, 30.0, 30.0],
@@ -1932,8 +1942,8 @@ fn display_list_and_batch_plan_filtering_and_motion() {
         motion_id: 1,
         max_r: 4.0,
     };
-    dl.emit_chart_glow(glow);
-    dl.emit_chart_glow(glow);
+    dl.emit_canvas_glow(glow);
+    dl.emit_canvas_glow(glow);
 
     let mut mt = MotionTable::default();
     let mut tl = AnimationTimeline::new();
@@ -2533,9 +2543,6 @@ fn tooltip_lifecycle_dynamic_and_visible_content_updates() {
             b1,
             TooltipContent::rich("tip2", vec![span.clone()]).with_tabular_nums(true),
         );
-        let noop_cb = || {};
-        noop_cb();
-        wire_click_handler(&mut ctx, b1, true, noop_cb);
         (b1, b2)
     };
     assert!(resolve_tooltip_content(&win, win.root()).is_none());
@@ -2770,7 +2777,7 @@ fn animation_chart_and_scene_remaining_branches() {
 
     let red = Color::hex(0xFF0000);
     let green = Color::hex(0x00FF00);
-    let mut chart = ChartContent::new();
+    let mut chart = CanvasContent::new();
     chart.push_bars(vec![
         BarInstance::hollow_candle(10.0, 8.0, 20.0, 12.0, 5.0, 30.0, 2.0, Color::WHITE),
         BarInstance::ohlc_bar(24.0, 8.0, 15.0, 22.0, 8.0, 28.0, 2.0, red),
@@ -2841,8 +2848,8 @@ fn animation_chart_and_scene_remaining_branches() {
     let empty_mesh = ColoredMesh::area_strip(&[], 10.0, Color::WHITE, Color::TRANSPARENT);
     assert!(empty_mesh.vertices.is_empty());
     chart.push_mesh(empty_mesh);
-    let mut tess_out = TessellatedChart::default();
-    build_tessellated_chart(&mut tess_out, &chart, LogicalPoint::ZERO, ScaleFactor::ONE);
+    let mut tess_out = TessellatedCanvas::default();
+    build_tessellated_canvas(&mut tess_out, &chart, LogicalPoint::ZERO, ScaleFactor::ONE);
     assert!(!tess_out.is_empty());
     assert_eq!(tess_out.glows.len(), 4);
 }
@@ -3364,7 +3371,7 @@ fn window_set_locale_and_single_line_row_optical_centering() {
             let win = headless.window_mut(hw).expect("w");
             let _ = win.set_locale(Some("zh-CN"));
             let mut ctx = UiContext::new(win, Theme::dark());
-            let root = crate::kit::surface::CanvasRoot::mount(
+            let root = WindowBackdropRoot::mount(
                 &mut ctx,
                 LayoutStyle::default().column().gap(px(0.0), px(8.0)),
             );
@@ -3410,7 +3417,7 @@ fn window_set_locale_and_single_line_row_optical_centering() {
     {
         let win = headless_edge.window_mut(edge_w).expect("w");
         let mut ctx = UiContext::new(win, Theme::dark());
-        let root = crate::kit::surface::CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(6.0)),
         );
@@ -4175,11 +4182,11 @@ fn animation_timeline_prune_unbound_dirty_log_and_motion_caret_refresh() {
 
 #[test]
 fn chart_store_spare_pool_distinct_arc_and_dashed_glow_polyline() {
-    let mut store = ChartStore::default();
+    let mut store = CanvasStore::default();
     let cid = NodeId::new(42, 1, 0);
     let make_content = |offset: f32| {
-        let mut c = ChartContent::new();
-        c.layers.push(ChartLayer::Polyline(
+        let mut c = CanvasContent::new();
+        c.layers.push(CanvasLayer::Polyline(
             PolylineLayer::new(
                 vec![
                     LogicalPoint::new(px(offset), px(10.0)),
@@ -4192,7 +4199,7 @@ fn chart_store_spare_pool_distinct_arc_and_dashed_glow_polyline() {
             .with_dash(6.0, 4.0)
             .with_glow(6.0, 0.4),
         ));
-        c.layers.push(ChartLayer::Bars(vec![
+        c.layers.push(CanvasLayer::Bars(vec![
             BarInstance::hollow_candle(20.0, 8.0, 40.0, 20.0, 10.0, 50.0, 1.5, Color::WHITE),
             BarInstance::ohlc_bar(36.0, 8.0, 30.0, 25.0, 15.0, 45.0, 1.5, Color::WHITE),
         ]));

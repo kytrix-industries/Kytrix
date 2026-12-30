@@ -38,13 +38,14 @@ use platform_audio::api::NullAudioBackend;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    chart::ChartContent,
+    canvas::CanvasContent,
+    controls::sparkline::{SparklineData, SparklineStyle, build_sparkline_canvas_into},
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
-    math::{LogicalPoint, LogicalSize, px},
+    math::{LogicalPoint, LogicalSize, clamp_f32, px},
     perf::PerfSuite,
     resources::decode_image_bytes,
-    theme::{MarketColorScheme, Theme},
+    theme::Theme,
     tree::NodeId,
 };
 use widget::{
@@ -64,7 +65,7 @@ use widget_x_feed::{
     market::{CANDLE_BAR_DURATION_MS, SparklinePoint, SparklineSeries, SpotQuote},
     media::{AVATAR_MAX_DIM_PX, downscale_center_crop_square},
     sound::X_FEED_SOUND_CUES,
-    sparkline::{SparklineCache, SparklineSlot},
+    text::{SPARKLINE_CHART_H_PX, SPARKLINE_CHART_W_PX},
     translation::XFeedTranslationController,
     ui_types::{InspectorPresentation, ToolbarPopoverKind},
     widget::XFeedWidget,
@@ -520,8 +521,6 @@ fn visible_row_points(h: &WidgetHarness, pane_id: &PaneId) -> Vec<LogicalPoint> 
     let vp = h.rect_of(view.rows_viewport());
     let vp_top = vp.origin.y.value();
     let vp_bottom = vp_top + vp.size.height.value();
-    let clip_ty = h.window().node_motion(view.rows_clip_host()).translate.y;
-    let layer_ty = h.window().node_motion(view.rows_layer()).translate.y;
     let mut pts = Vec::new();
     for idx in 0..view.row_slot_count() {
         if view.row_slot_post_id(idx).is_none() {
@@ -530,9 +529,8 @@ fn visible_row_points(h: &WidgetHarness, pane_id: &PaneId) -> Vec<LogicalPoint> 
         let Some(root) = view.row_slot_root(idx) else {
             continue;
         };
-        let slot_ty = h.window().node_motion(root).translate.y;
-        let r = h.rect_of(root);
-        let top = r.origin.y.value() + clip_ty + layer_ty + slot_ty;
+        let r = h.visual_rect_of(root);
+        let top = r.origin.y.value();
         let cy = top + 16.0;
         if top > vp_top + 28.0 && cy < vp_bottom - 8.0 {
             pts.push(LogicalPoint::new(
@@ -669,7 +667,7 @@ fn main() {
         let end_ms = now_ms.as_i64();
         let mut series_map: ahash::AHashMap<ListingKey, SparklineSeries> = ahash::AHashMap::new();
         let mut quote_map: ahash::AHashMap<ListingKey, SpotQuote> = ahash::AHashMap::new();
-        let mut slots = Vec::with_capacity(16);
+        let mut keys = Vec::with_capacity(16);
         let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
         for i in 0..16usize {
             let key = ListingKey::new(route.clone(), format_smolstr!("SYM{i}/USDT"));
@@ -700,25 +698,49 @@ fn main() {
                     version: 1,
                 },
             );
-            slots.push(SparklineSlot {
-                listing_key: key,
-                post_timestamp_ms: start_ms + 43_200_000,
-                chart_origin: LogicalPoint::new(px(800.0), px(20.0 + (i as f32) * 80.0)),
-                chart_size: LogicalSize::new(px(96.0), px(28.0)),
-            });
+            keys.push((key, start_ms + 43_200_000));
         }
-        let mut spk_cache = SparklineCache::new();
-        let mut chart = ChartContent::new();
+        let mut values_buf = Vec::with_capacity(48);
+        let mut canvas_buf = CanvasContent::new();
         suite.measure_batched_us("x_feed_sparkline_batch_16_us", 3, 21, 150.0, || {
-            spk_cache.build_viewport_batch_into(
-                black_box(&slots),
-                |k| series_map.get(k),
-                |k| quote_map.get(k),
-                &theme.palette,
-                MarketColorScheme::International,
-                &mut chart,
-            );
-            black_box(chart.layers.len());
+            let mut total_layers = 0usize;
+            for (key, post_ts_ms) in black_box(&keys) {
+                let Some(series) = series_map.get(key) else {
+                    continue;
+                };
+                let quote = quote_map.get(key);
+                values_buf.clear();
+                values_buf.extend(series.points.iter().map(|pt| pt.price));
+                let span = (series.window_end_ms - series.window_start_ms).max(1) as f64;
+                let frac = clamp_f32(
+                    ((*post_ts_ms - series.window_start_ms) as f64 / span) as f32,
+                    0.0,
+                    1.0,
+                );
+                let stroke_color = match quote.map(|q| q.change_pct) {
+                    Some(v) if v.is_finite() && v > 0.005 => theme.palette.market_up,
+                    Some(v) if v.is_finite() && v < -0.005 => theme.palette.market_down,
+                    _ => theme.palette.text_muted,
+                };
+                build_sparkline_canvas_into(
+                    SPARKLINE_CHART_W_PX,
+                    SPARKLINE_CHART_H_PX,
+                    SparklineData::new(&values_buf)
+                        .reference(Some(series.open_ref))
+                        .marker_fraction(Some(frac)),
+                    SparklineStyle {
+                        stroke_color,
+                        stroke_width: 1.35,
+                        area_top_alpha: 0.16,
+                        baseline_color: Some(theme.palette.text_dim.with_opacity(0.45)),
+                        show_end_dot: true,
+                        marker_color: Some(theme.palette.accent),
+                    },
+                    &mut canvas_buf,
+                );
+                total_layers += canvas_buf.layers.len();
+            }
+            black_box(total_layers);
         });
 
         let raw_avatar_png = make_png_bytes(256, 256, 7);
@@ -845,11 +867,15 @@ fn main() {
         samples[samples.len() / 2]
     });
 
-    let jump_btn = widget_ref(&harness, &pane_id)
+    let jump_visible = widget_ref(&harness, &pane_id)
         .view()
         .expect("view")
-        .jump_pill_node();
-    if harness.rect_of(jump_btn).size.width.value() > 0.0 {
+        .is_jump_pill_visible();
+    if jump_visible {
+        let jump_btn = widget_ref(&harness, &pane_id)
+            .view()
+            .expect("view")
+            .jump_pill_node();
         harness.click_node(jump_btn);
         harness.pump_until_idle(60);
     }

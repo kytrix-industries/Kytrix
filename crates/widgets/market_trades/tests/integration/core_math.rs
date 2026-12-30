@@ -48,7 +48,7 @@ fn descriptor_config_roundtrip_and_legacy_fallback() {
     assert_eq!(desc.id.as_str(), "kytrix.market_trades");
     assert_eq!(desc.display_name_key, "widget.names.market_trades");
     assert_eq!(desc.category, WidgetCategory::Market);
-    assert_eq!(desc.icon, ui::kit::icon::IconName::Activity);
+    assert_eq!(desc.icon, ui::controls::icon::IconName::Activity);
     assert_eq!(desc.config_schema_version, WidgetConfigSchemaVersion::V1);
     assert_eq!(desc.min_size.width.value(), 260.0);
     assert_eq!(desc.min_size.height.value(), 220.0);

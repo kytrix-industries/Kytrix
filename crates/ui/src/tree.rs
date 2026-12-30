@@ -1,4 +1,4 @@
-use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
 use bitflags::bitflags;
@@ -9,8 +9,8 @@ use crate::{
     animation::MotionTable,
     error::NodeError,
     math::{
-        Affine2D, CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize,
-        nn_f32, px, sd_rounded_rect,
+        Affine2D, CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, nn_f32, px,
+        sd_rounded_rect,
     },
     reactive::GenSlab,
     style::{Cursor, InheritedPatch, InheritedStyle, LayoutStyle, VisualStyle},
@@ -71,7 +71,7 @@ pub struct TextNodeId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageNodeId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ChartNodeId(pub u32);
+pub struct CanvasNodeId(pub u32);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum NodeKind {
@@ -79,7 +79,7 @@ pub enum NodeKind {
     Box,
     Text(TextNodeId),
     Image(ImageNodeId),
-    Chart(ChartNodeId),
+    Canvas(CanvasNodeId),
     BrandLoader,
 }
 
@@ -420,57 +420,6 @@ impl ScrollState {
         );
         self.offset = LogicalPoint::new(px(nx), px(ny));
         LogicalPoint::new(px(nx - cx), px(ny - cy))
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct VirtualListState {
-    pub item_count: usize,
-    pub item_height: LogicalPx,
-    pub overscan: usize,
-}
-
-impl VirtualListState {
-    pub const fn uniform(item_count: usize, item_height: LogicalPx, overscan: usize) -> Self {
-        Self {
-            item_count,
-            item_height,
-            overscan,
-        }
-    }
-    pub fn index_at(&self, offset: LogicalPx) -> usize {
-        let s = nn_f32(self.item_height.0);
-        if self.item_count == 0 || s <= 0.0 {
-            0
-        } else {
-            ((f64::from(nn_f32(offset.0)) / f64::from(s))
-                .floor()
-                .max(0.0) as usize)
-                .min(self.item_count - 1)
-        }
-    }
-    pub fn compute_visible_range(&self, scroll_y: LogicalPx, vp_h: LogicalPx) -> Range<usize> {
-        if self.item_count == 0 || !vp_h.0.is_finite() || vp_h.0 <= 0.0 {
-            return 0..0;
-        }
-        let sy = nn_f32(scroll_y.0);
-        let first = self.index_at(px(sy));
-        let last = self
-            .index_at(px(if (sy + vp_h.0).is_finite() {
-                sy + vp_h.0
-            } else {
-                f32::MAX
-            }))
-            .max(first);
-        let start = first.saturating_sub(self.overscan);
-        let end = last
-            .saturating_add(1)
-            .saturating_add(self.overscan)
-            .min(self.item_count);
-        start..end.max(start)
-    }
-    pub fn total_height(&self) -> LogicalPx {
-        px(nn_f32(self.item_height.0) * self.item_count as f32)
     }
 }
 
@@ -1069,6 +1018,25 @@ impl DomTree {
             }
             _ => {}
         }
+        self.mark_dirty(id, DirtyFlags::PAINT);
+        Ok(true)
+    }
+
+    pub(crate) fn set_node_opacity_paint_only(
+        &mut self,
+        id: NodeId,
+        opacity: f32,
+    ) -> Result<bool, NodeError> {
+        let next = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let c = self.slot_checked(id)?;
+        if (c.visual_style.opacity - next).abs() <= 1e-5 {
+            return Ok(false);
+        }
+        Arc::make_mut(&mut c.visual_style).opacity = next;
         self.mark_dirty(id, DirtyFlags::PAINT);
         Ok(true)
     }

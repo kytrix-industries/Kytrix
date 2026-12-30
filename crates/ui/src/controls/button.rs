@@ -10,21 +10,26 @@ use crate::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
     color::Color,
-    controls::feedback::Spinner,
-    interaction::{EventPhase, Propagation},
-    kit::{
-        context::{UiContext, bg_vis, ls, row_c},
+    context::UiContext,
+    controls::{
+        feedback::Spinner,
         icon::{Icon, IconName},
+    },
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    internal::{
         interactive::{
             attach_button_motion, build_button_state_style, is_activate, wire_roving_keys,
         },
+        layout_helpers::{bg_vis, ls, row_c},
+        motion_rect_sync::ancestor_scroll_nodes,
     },
     math::{LogicalEdges, LogicalPx, px},
     style::{
         Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget,
         VisualStyle,
     },
-    theme::{ControlSize, SurfaceRole, Theme},
+    text::shaper::same_tabular_width_shape,
+    theme::{ControlSize, ControlSurfaceRole, Theme},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -112,6 +117,21 @@ impl ButtonTintColors {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ButtonSlotCtx {
+    root: NodeId,
+}
+
+impl ButtonSlotCtx {
+    pub const fn root(&self) -> NodeId {
+        self.root
+    }
+
+    pub fn tint_state_style(&self, colors: ButtonTintColors, theme: &Theme) -> NodeStateStyle {
+        button_tint_state_style(theme, self.root, colors)
+    }
+}
+
 pub fn button_tint_state_style(
     theme: &Theme,
     source: NodeId,
@@ -166,7 +186,10 @@ fn resolve_visual(theme: &Theme, tone: ButtonTone, active: bool) -> (VisualStyle
     match tone {
         ButtonTone::Primary => (bg_vis(p.accent, r), p.on_accent),
         ButtonTone::Default | ButtonTone::Ghost if active => (bg_vis(p.accent_soft, r), p.accent),
-        ButtonTone::Default => (theme.surface_visual(SurfaceRole::Control), p.text_primary),
+        ButtonTone::Default => (
+            theme.control_surface_visual(ControlSurfaceRole::Control),
+            p.text_primary,
+        ),
         ButtonTone::Ghost => (bg_vis(Color::TRANSPARENT, r), p.text_secondary),
         ButtonTone::Buy => (bg_vis(p.market_up_soft, r), p.market_up),
         ButtonTone::Sell => (bg_vis(p.market_down_soft, r), p.market_down),
@@ -181,31 +204,40 @@ fn button_root_layout(
     style: ButtonStyle,
     icon_only: bool,
     full_width: bool,
+    overrides: Option<&ButtonOverrides>,
 ) -> LayoutStyle {
-    if icon_only {
-        return Button::square_layout(size.height());
-    }
-    let pad_x = match style {
-        ButtonStyle::Surface => size.pad_x(),
-        ButtonStyle::TintOnly => theme.spacing.xs,
+    let mut layout = if icon_only {
+        Button::square_layout(size.height())
+    } else {
+        let pad_x = overrides
+            .and_then(|o| o.padding_x_px)
+            .map(px)
+            .unwrap_or_else(|| match style {
+                ButtonStyle::Surface => size.pad_x(),
+                ButtonStyle::TintOnly => theme.spacing.xs,
+            });
+        let mut l = row_c(theme.spacing.xs.0)
+            .height(size.height())
+            .padding(LogicalEdges::xy(pad_x, px(0.0)))
+            .justify_center();
+        if full_width {
+            l = l.width_percent(1.0);
+        }
+        l
     };
-    let mut layout = row_c(theme.spacing.xs.0)
-        .height(size.height())
-        .padding(LogicalEdges::xy(pad_x, px(0.0)))
-        .justify_center();
-    if full_width {
-        layout = layout.width_percent(1.0);
+    if let Some(ov) = overrides {
+        if let Some(w) = ov.width_px {
+            layout = layout.width(px(w)).flex_shrink(0.0);
+        }
+        if let Some(h) = ov.height_px {
+            layout = layout.height(px(h)).flex_shrink(0.0);
+        }
+        if let Some(mw) = ov.max_width_px {
+            let mh = ov.height_px.unwrap_or(size.height().0);
+            layout = layout.max_size(px(mw), px(mh)).overflow_hidden();
+        }
     }
     layout
-}
-
-fn same_tabular_width_shape(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.is_ascii()
-        && b.is_ascii()
-        && a.bytes()
-            .zip(b.bytes())
-            .all(|(x, y)| (x.is_ascii_digit() && y.is_ascii_digit()) || x == y)
 }
 
 fn rest_border_of(vis: &VisualStyle) -> Option<Color> {
@@ -230,6 +262,42 @@ fn button_text_style(
         ts = ts.tabular();
     }
     ts
+}
+
+fn wire_stop_pointer_down(ctx: &mut UiContext<'_>, node: NodeId) {
+    for phase in [EventPhase::Target, EventPhase::Bubble] {
+        ctx.window.on_event(node, phase, move |ev, _| {
+            if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
+                Propagation::Stop
+            } else {
+                Propagation::Continue
+            }
+        });
+    }
+}
+
+fn wire_gated_click_window(
+    ctx: &mut UiContext<'_>,
+    node: NodeId,
+    blocked: Rc<Cell<bool>>,
+    on_click: Box<dyn FnMut(&mut Window)>,
+) {
+    let cb: Rc<RefCell<dyn FnMut(&mut Window)>> = Rc::new(RefCell::new(on_click));
+    for phase in [EventPhase::Target, EventPhase::Bubble] {
+        let cb = Rc::clone(&cb);
+        let blocked = Rc::clone(&blocked);
+        ctx.window.on_event(node, phase, move |ev, win| {
+            if is_activate(&ev.event) {
+                if blocked.get() {
+                    return Propagation::Stop;
+                }
+                (cb.borrow_mut())(win);
+                Propagation::Stop
+            } else {
+                Propagation::Continue
+            }
+        });
+    }
 }
 
 fn wire_gated_click(
@@ -265,6 +333,7 @@ fn apply_button_interactivity(
     vis: VisualStyle,
     disabled: bool,
     cursor: Cursor,
+    update_policy: bool,
 ) {
     let vis = if disabled {
         vis.with_opacity(0.50)
@@ -272,23 +341,25 @@ fn apply_button_interactivity(
         vis
     };
     let _ = window.set_visual_style(node, vis);
-    window.set_focus_policy(
-        node,
-        if disabled {
-            FocusPolicy::None
-        } else {
-            FocusPolicy::TabStop
-        },
-    );
-    let _ = window.merge_inherited_patch(
-        node,
-        InheritedPatch {
-            cursor: InheritValue::Value(if disabled { Cursor::NotAllowed } else { cursor }),
-            enabled: InheritValue::Value(!disabled),
-            pointer_events: InheritValue::Value(!disabled),
-            ..Default::default()
-        },
-    );
+    if update_policy {
+        window.set_focus_policy(
+            node,
+            if disabled {
+                FocusPolicy::None
+            } else {
+                FocusPolicy::TabStop
+            },
+        );
+        let _ = window.merge_inherited_patch(
+            node,
+            InheritedPatch {
+                cursor: InheritValue::Value(if disabled { Cursor::NotAllowed } else { cursor }),
+                enabled: InheritValue::Value(!disabled),
+                pointer_events: InheritValue::Value(!disabled),
+                ..Default::default()
+            },
+        );
+    }
     if disabled {
         window.set_state_style(node, NodeStateStyle::default());
     } else {
@@ -296,33 +367,41 @@ fn apply_button_interactivity(
     }
 }
 
-fn apply_tint_only_root(window: &mut Window, theme: &Theme, node: NodeId, disabled: bool) {
+fn apply_tint_only_root(
+    window: &mut Window,
+    theme: &Theme,
+    node: NodeId,
+    disabled: bool,
+    update_policy: bool,
+) {
     let mut vis = VisualStyle::default().with_radius(theme.radius.base);
     if disabled {
         vis = vis.with_opacity(0.50);
     }
     let _ = window.set_visual_style(node, vis);
-    window.set_focus_policy(
-        node,
-        if disabled {
-            FocusPolicy::None
-        } else {
-            FocusPolicy::TabStop
-        },
-    );
-    let _ = window.merge_inherited_patch(
-        node,
-        InheritedPatch {
-            cursor: InheritValue::Value(if disabled {
-                Cursor::NotAllowed
+    if update_policy {
+        window.set_focus_policy(
+            node,
+            if disabled {
+                FocusPolicy::None
             } else {
-                Cursor::Pointer
-            }),
-            enabled: InheritValue::Value(!disabled),
-            pointer_events: InheritValue::Value(!disabled),
-            ..Default::default()
-        },
-    );
+                FocusPolicy::TabStop
+            },
+        );
+        let _ = window.merge_inherited_patch(
+            node,
+            InheritedPatch {
+                cursor: InheritValue::Value(if disabled {
+                    Cursor::NotAllowed
+                } else {
+                    Cursor::Pointer
+                }),
+                enabled: InheritValue::Value(!disabled),
+                pointer_events: InheritValue::Value(!disabled),
+                ..Default::default()
+            },
+        );
+    }
     let m = theme.motion;
     window.set_state_style(
         node,
@@ -360,6 +439,10 @@ struct ButtonOverrides {
     icon_size: Option<LogicalPx>,
     icon_color: Option<Color>,
     tint_colors: Option<ButtonTintColors>,
+    width_px: Option<f32>,
+    height_px: Option<f32>,
+    max_width_px: Option<f32>,
+    padding_x_px: Option<f32>,
 }
 
 impl ButtonOverrides {
@@ -367,14 +450,29 @@ impl ButtonOverrides {
         icon_size: Option<LogicalPx>,
         icon_color: Option<Color>,
         tint_colors: Option<ButtonTintColors>,
+        width_px: Option<f32>,
+        height_px: Option<f32>,
+        max_width_px: Option<f32>,
+        padding_x_px: Option<f32>,
     ) -> Option<Box<Self>> {
-        if icon_size.is_none() && icon_color.is_none() && tint_colors.is_none() {
+        if icon_size.is_none()
+            && icon_color.is_none()
+            && tint_colors.is_none()
+            && width_px.is_none()
+            && height_px.is_none()
+            && max_width_px.is_none()
+            && padding_x_px.is_none()
+        {
             None
         } else {
             Some(Box::new(Self {
                 icon_size,
                 icon_color,
                 tint_colors,
+                width_px,
+                height_px,
+                max_width_px,
+                padding_x_px,
             }))
         }
     }
@@ -457,6 +555,7 @@ impl ButtonHandle {
             self.style,
             self.icon_only,
             self.full_width,
+            self.overrides.as_deref(),
         );
         if self.dynamic_inline_label && !self.full_width {
             layout = layout.flex_shrink(0.0);
@@ -502,7 +601,7 @@ impl ButtonHandle {
             return false;
         }
         self.disabled = disabled;
-        self.sync_visuals(window, theme);
+        self.sync_visuals_inner(window, theme, true, false);
         true
     }
 
@@ -545,7 +644,7 @@ impl ButtonHandle {
                 },
             );
         }
-        self.sync_visuals(window, theme);
+        self.sync_visuals(window, theme, true);
         true
     }
 
@@ -624,7 +723,7 @@ impl ButtonHandle {
             return;
         }
         let _ = window.set_layout_style(self.root, self.root_layout(theme));
-        self.sync_visuals(window, theme);
+        self.sync_visuals(window, theme, true);
     }
 
     pub fn set_tone(&mut self, window: &mut Window, tone: ButtonTone, theme: &Theme) -> bool {
@@ -632,7 +731,13 @@ impl ButtonHandle {
             return false;
         }
         self.tone = tone;
-        self.sync_visuals(window, theme);
+        if self.style == ButtonStyle::TintOnly {
+            if self.tint_colors().is_none() && self.icon_color().is_none() {
+                self.sync_tint_children(window, theme);
+            }
+        } else {
+            self.sync_visuals(window, theme, false);
+        }
         true
     }
 
@@ -644,7 +749,7 @@ impl ButtonHandle {
         if !self.icon_only {
             let _ = window.set_layout_style(self.root, self.root_layout(theme));
         }
-        self.sync_visuals(window, theme);
+        self.sync_visuals(window, theme, false);
         true
     }
 
@@ -657,9 +762,30 @@ impl ButtonHandle {
         if self.tint_colors() == tint_colors || !window.is_alive(self.root) {
             return false;
         }
-        self.overrides =
-            ButtonOverrides::from_parts(self.icon_size(), self.icon_color(), tint_colors);
-        self.sync_visuals(window, theme);
+        match self.overrides.as_deref_mut() {
+            Some(ov) => {
+                ov.tint_colors = tint_colors;
+                if ov.icon_size.is_none()
+                    && ov.icon_color.is_none()
+                    && ov.tint_colors.is_none()
+                    && ov.width_px.is_none()
+                    && ov.height_px.is_none()
+                    && ov.max_width_px.is_none()
+                    && ov.padding_x_px.is_none()
+                {
+                    self.overrides = None;
+                }
+            }
+            None => {
+                self.overrides = Some(Box::new(ButtonOverrides {
+                    tint_colors,
+                    ..Default::default()
+                }));
+            }
+        }
+        if self.style == ButtonStyle::TintOnly {
+            self.sync_tint_children(window, theme);
+        }
         true
     }
 
@@ -668,7 +794,13 @@ impl ButtonHandle {
             return false;
         }
         self.active = active;
-        self.sync_visuals(window, theme);
+        if self.style == ButtonStyle::TintOnly {
+            if self.tint_colors().is_none() && self.icon_color().is_none() {
+                self.sync_tint_children(window, theme);
+            }
+        } else {
+            self.sync_visuals(window, theme, false);
+        }
         true
     }
 
@@ -676,15 +808,178 @@ impl ButtonHandle {
         if !window.is_alive(self.root) {
             return false;
         }
-        if self.leading_icon_node.is_none() || self.leading_icon == Some(icon) {
+        let Some(node) = self.leading_icon_node else {
+            return false;
+        };
+        if self.leading_icon == Some(icon) {
             return false;
         }
         self.leading_icon = Some(icon);
-        self.sync_visuals(window, theme);
+        let icon_sz = self.resolved_icon_px();
+        let color = match self.style {
+            ButtonStyle::Surface => self
+                .icon_color()
+                .unwrap_or_else(|| resolve_visual(theme, self.tone, self.active).1),
+            ButtonStyle::TintOnly => {
+                resolve_tint_colors(
+                    theme,
+                    self.tone,
+                    self.active,
+                    self.tint_colors(),
+                    self.icon_color(),
+                )
+                .rest
+            }
+        };
+        Icon::new(icon)
+            .size(icon_sz)
+            .color(color)
+            .update_node(window, node, color);
         true
     }
 
-    fn sync_visuals(&self, window: &mut Window, theme: &Theme) {
+    pub fn set_icon_active_disabled(
+        &mut self,
+        window: &mut Window,
+        icon: IconName,
+        active: bool,
+        disabled: bool,
+        theme: &Theme,
+    ) -> bool {
+        if !window.is_alive(self.root) {
+            return false;
+        }
+        let icon_changed = self.leading_icon_node.is_some() && self.leading_icon != Some(icon);
+        let active_changed = self.active != active;
+        let disabled_changed = self.disabled != disabled;
+        if !icon_changed && !active_changed && !disabled_changed {
+            return false;
+        }
+        if icon_changed {
+            self.leading_icon = Some(icon);
+        }
+        self.active = active;
+        self.disabled = disabled;
+        if disabled_changed {
+            self.sync_visuals_inner(window, theme, true, icon_changed || active_changed);
+        } else if active_changed {
+            if self.style == ButtonStyle::TintOnly {
+                if self.tint_colors().is_none() && self.icon_color().is_none() {
+                    self.sync_tint_children_inner(window, theme, true);
+                } else if icon_changed && let Some(node) = self.leading_icon_node {
+                    let color = resolve_tint_colors(
+                        theme,
+                        self.tone,
+                        self.active,
+                        self.tint_colors(),
+                        self.icon_color(),
+                    )
+                    .rest;
+                    Icon::new(icon)
+                        .size(self.resolved_icon_px())
+                        .color(color)
+                        .update_node(window, node, color);
+                }
+            } else {
+                self.sync_visuals(window, theme, false);
+            }
+        } else if icon_changed && let Some(node) = self.leading_icon_node {
+            let color = match self.style {
+                ButtonStyle::Surface => self
+                    .icon_color()
+                    .unwrap_or_else(|| resolve_visual(theme, self.tone, self.active).1),
+                ButtonStyle::TintOnly => {
+                    resolve_tint_colors(
+                        theme,
+                        self.tone,
+                        self.active,
+                        self.tint_colors(),
+                        self.icon_color(),
+                    )
+                    .rest
+                }
+            };
+            Icon::new(icon)
+                .size(self.resolved_icon_px())
+                .color(color)
+                .update_node(window, node, color);
+        }
+        true
+    }
+
+    fn sync_tint_children(&self, window: &mut Window, theme: &Theme) -> Color {
+        self.sync_tint_children_inner(window, theme, true)
+    }
+
+    fn sync_tint_children_inner(
+        &self,
+        window: &mut Window,
+        theme: &Theme,
+        update_content: bool,
+    ) -> Color {
+        let is_blocked = self.disabled || (self.loading && !self.allow_click_while_loading);
+        let icon_sz = self.resolved_icon_px();
+        let colors = resolve_tint_colors(
+            theme,
+            self.tone,
+            self.active,
+            self.tint_colors(),
+            self.icon_color(),
+        );
+        let fg_state = if is_blocked {
+            NodeStateStyle::default().with_state_source(self.root)
+        } else {
+            button_tint_state_style(theme, self.root, colors)
+        };
+        if let Some(lbl) = self.label_node {
+            if update_content && let Some(mut c) = window.text_content(lbl).cloned() {
+                c.style_override = Some(button_text_style(
+                    theme,
+                    self.size,
+                    self.tone,
+                    colors.rest,
+                    self.tabular,
+                ));
+                c.version = c.version.wrapping_add(1);
+                window.set_text_content_paint_only(lbl, c);
+            }
+            window.set_state_style(lbl, fg_state.clone());
+        }
+        for (node, icon) in [
+            self.leading_icon_node.zip(self.leading_icon),
+            self.trailing_icon_node.zip(self.trailing_icon),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if update_content {
+                Icon::new(icon)
+                    .size(icon_sz)
+                    .color(colors.rest)
+                    .update_node(window, node, colors.rest);
+            }
+            window.set_state_style(node, fg_state.clone());
+        }
+        if update_content
+            && self.loading
+            && let Some(slot) = self.spinner_slot
+        {
+            mount_spinner_in_slot(window, theme, slot, icon_sz, colors.rest);
+        }
+        colors.rest
+    }
+
+    fn sync_visuals(&self, window: &mut Window, theme: &Theme, update_policy: bool) {
+        self.sync_visuals_inner(window, theme, update_policy, true);
+    }
+
+    fn sync_visuals_inner(
+        &self,
+        window: &mut Window,
+        theme: &Theme,
+        update_policy: bool,
+        update_content: bool,
+    ) {
         let is_blocked = self.disabled || (self.loading && !self.allow_click_while_loading);
         self.blocked.set(is_blocked);
         let icon_sz = self.resolved_icon_px();
@@ -701,83 +996,53 @@ impl ButtonHandle {
                     vis,
                     is_blocked,
                     Cursor::Pointer,
+                    update_policy,
                 );
-                if let Some(lbl) = self.label_node {
-                    clear_state_style_if_set(window, lbl);
-                    if let Some(mut c) = window.text_content(lbl).cloned() {
-                        c.style_override = Some(button_text_style(
-                            theme,
-                            self.size,
-                            self.tone,
-                            fg,
-                            self.tabular,
-                        ));
-                        c.version = c.version.wrapping_add(1);
-                        window.set_text_content_paint_only(lbl, c);
+                if update_content {
+                    if let Some(lbl) = self.label_node {
+                        clear_state_style_if_set(window, lbl);
+                        if let Some(mut c) = window.text_content(lbl).cloned() {
+                            c.style_override = Some(button_text_style(
+                                theme,
+                                self.size,
+                                self.tone,
+                                fg,
+                                self.tabular,
+                            ));
+                            c.version = c.version.wrapping_add(1);
+                            window.set_text_content_paint_only(lbl, c);
+                        }
                     }
+                    let lead_color = self.icon_color().unwrap_or(fg);
+                    if let (Some(node), Some(icon)) = (self.leading_icon_node, self.leading_icon) {
+                        clear_state_style_if_set(window, node);
+                        Icon::new(icon)
+                            .size(icon_sz)
+                            .color(lead_color)
+                            .update_node(window, node, lead_color);
+                    }
+                    if let (Some(node), Some(icon)) = (self.trailing_icon_node, self.trailing_icon)
+                    {
+                        clear_state_style_if_set(window, node);
+                        Icon::new(icon)
+                            .size(icon_sz)
+                            .color(fg)
+                            .update_node(window, node, fg);
+                    }
+                    if self.icon_only { lead_color } else { fg }
+                } else {
+                    fg
                 }
-                let lead_color = self.icon_color().unwrap_or(fg);
-                if let (Some(node), Some(icon)) = (self.leading_icon_node, self.leading_icon) {
-                    clear_state_style_if_set(window, node);
-                    Icon::new(icon)
-                        .size(icon_sz)
-                        .color(lead_color)
-                        .update_node(window, node, lead_color);
-                }
-                if let (Some(node), Some(icon)) = (self.trailing_icon_node, self.trailing_icon) {
-                    clear_state_style_if_set(window, node);
-                    Icon::new(icon)
-                        .size(icon_sz)
-                        .color(fg)
-                        .update_node(window, node, fg);
-                }
-                if self.icon_only { lead_color } else { fg }
             }
             ButtonStyle::TintOnly => {
-                apply_tint_only_root(window, theme, self.root, is_blocked);
-                let colors = resolve_tint_colors(
-                    theme,
-                    self.tone,
-                    self.active,
-                    self.tint_colors(),
-                    self.icon_color(),
-                );
-                let fg_state = if is_blocked {
-                    NodeStateStyle::default().with_state_source(self.root)
-                } else {
-                    button_tint_state_style(theme, self.root, colors)
+                apply_tint_only_root(window, theme, self.root, is_blocked, update_policy);
+                return {
+                    let _ = self.sync_tint_children_inner(window, theme, update_content);
                 };
-                if let Some(lbl) = self.label_node {
-                    if let Some(mut c) = window.text_content(lbl).cloned() {
-                        c.style_override = Some(button_text_style(
-                            theme,
-                            self.size,
-                            self.tone,
-                            colors.rest,
-                            self.tabular,
-                        ));
-                        c.version = c.version.wrapping_add(1);
-                        window.set_text_content_paint_only(lbl, c);
-                    }
-                    window.set_state_style(lbl, fg_state.clone());
-                }
-                for (node, icon) in [
-                    self.leading_icon_node.zip(self.leading_icon),
-                    self.trailing_icon_node.zip(self.trailing_icon),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    Icon::new(icon)
-                        .size(icon_sz)
-                        .color(colors.rest)
-                        .update_node(window, node, colors.rest);
-                    window.set_state_style(node, fg_state.clone());
-                }
-                colors.rest
             }
         };
-        if self.loading
+        if update_content
+            && self.loading
             && let Some(slot) = self.spinner_slot
         {
             mount_spinner_in_slot(window, theme, slot, icon_sz, spinner_color);
@@ -799,6 +1064,11 @@ widget_struct! {
         icon_size: Option<LogicalPx> = None,
         icon_color: Option<Color> = None,
         tint_colors: Option<ButtonTintColors> = None,
+        width_px: Option<f32> = None,
+        height_px: Option<f32> = None,
+        max_width_px: Option<f32> = None,
+        padding_x_px: Option<f32> = None,
+        stop_pointer_down_propagation: bool = false,
         active: bool = false,
         disabled: bool = false,
         loading: bool = false,
@@ -817,6 +1087,11 @@ widget_struct! {
         const_some icon_size: LogicalPx;
         const_some icon_color: Color;
         const_some tint_colors: ButtonTintColors;
+        const_some width_px: f32;
+        const_some height_px: f32;
+        const_some max_width_px: f32;
+        const_some padding_x_px: f32;
+        const stop_pointer_down_propagation: bool;
         const active: bool;
         const disabled: bool;
         const loading: bool;
@@ -852,6 +1127,136 @@ impl Button {
         self.icon_size.unwrap_or_else(|| self.size.icon_size().px())
     }
 
+    fn build_overrides(&self) -> Option<Box<ButtonOverrides>> {
+        ButtonOverrides::from_parts(
+            self.icon_size,
+            self.icon_color,
+            self.tint_colors,
+            self.width_px,
+            self.height_px,
+            self.max_width_px,
+            self.padding_x_px,
+        )
+    }
+
+    pub fn mount_custom<T>(
+        self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        build: impl FnOnce(&mut UiContext<'_>, ButtonSlotCtx) -> T,
+    ) -> (ButtonHandle, T) {
+        self.mount_custom_inner(ctx, parent, build, None)
+    }
+
+    pub fn mount_custom_with<T>(
+        self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        build: impl FnOnce(&mut UiContext<'_>, ButtonSlotCtx) -> T,
+        on_click: impl FnMut(&mut Window) + 'static,
+    ) -> (ButtonHandle, T) {
+        self.mount_custom_inner(ctx, parent, build, Some(Box::new(on_click)))
+    }
+
+    fn mount_custom_inner<T>(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        build: impl FnOnce(&mut UiContext<'_>, ButtonSlotCtx) -> T,
+        on_click: Option<Box<dyn FnMut(&mut Window)>>,
+    ) -> (ButtonHandle, T) {
+        let overrides = self.build_overrides();
+        let layout = button_root_layout(
+            &ctx.theme,
+            self.size,
+            self.style,
+            self.icon_only,
+            self.full_width,
+            overrides.as_deref(),
+        );
+        let is_blocked = self.disabled || (self.loading && !self.allow_click_while_loading);
+        let blocked = Rc::new(Cell::new(is_blocked));
+        let node = match self.style {
+            ButtonStyle::Surface => {
+                let (mut vis, _) = resolve_visual(&ctx.theme, self.tone, self.active);
+                let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
+                if is_blocked {
+                    vis = vis.with_opacity(0.50);
+                }
+                let node = ctx.mount_box(parent, layout, vis);
+                ctx.configure_interactive(
+                    node,
+                    accesskit::Role::Button,
+                    self.label.clone(),
+                    None,
+                    is_blocked,
+                    Cursor::Pointer,
+                );
+                attach_button_motion(ctx, node, rest_bg, rest_b, is_blocked);
+                node
+            }
+            ButtonStyle::TintOnly => {
+                let mut vis = VisualStyle::default().with_radius(ctx.theme.radius.base);
+                if is_blocked {
+                    vis = vis.with_opacity(0.50);
+                }
+                let node = ctx.mount_box(parent, layout, vis);
+                ctx.configure_interactive(
+                    node,
+                    accesskit::Role::Button,
+                    self.label.clone(),
+                    None,
+                    is_blocked,
+                    Cursor::Pointer,
+                );
+                if !is_blocked {
+                    let m = ctx.theme.motion;
+                    ctx.window.set_state_style(
+                        node,
+                        NodeStateStyle::default()
+                            .with_focus_ring(ctx.theme.focus_ring())
+                            .with_durations(m.hover_duration_s, m.press_duration_s),
+                    );
+                }
+                node
+            }
+        };
+        if self.stop_pointer_down_propagation {
+            wire_stop_pointer_down(ctx, node);
+        }
+        if let Some(cb) = on_click {
+            wire_gated_click_window(ctx, node, Rc::clone(&blocked), cb);
+        }
+        if let Some(tip) = &self.tooltip {
+            ctx.window.set_tooltip(node, Some(tip.clone()));
+        }
+        let custom_out = build(ctx, ButtonSlotCtx { root: node });
+        let handle = ButtonHandle {
+            root: node,
+            label_node: None,
+            spinner_slot: None,
+            leading_icon_node: None,
+            trailing_icon_node: None,
+            blocked,
+            overrides,
+            leading_icon: None,
+            trailing_icon: None,
+            inline_label: None,
+            size: self.size,
+            tone: self.tone,
+            style: self.style,
+            icon_only: self.icon_only,
+            dynamic_inline_label: false,
+            full_width: self.full_width,
+            active: self.active,
+            disabled: self.disabled,
+            loading: self.loading,
+            allow_click_while_loading: self.allow_click_while_loading,
+            tabular: self.tabular,
+        };
+        (handle, custom_out)
+    }
+
     fn mount_boxed(
         &self,
         ctx: &mut UiContext<'_>,
@@ -859,12 +1264,14 @@ impl Button {
         on_click: Option<Box<dyn FnMut()>>,
     ) -> ButtonHandle {
         let effective_icon_only = self.icon_only && self.inline_label_text.is_none();
+        let overrides = self.build_overrides();
         let mut layout = button_root_layout(
             &ctx.theme,
             self.size,
             self.style,
             effective_icon_only,
             self.full_width,
+            overrides.as_deref(),
         );
         if self.inline_label_slot && !self.full_width {
             layout = layout.flex_shrink(0.0);
@@ -924,6 +1331,9 @@ impl Button {
                 (node, colors.rest, Some(colors))
             }
         };
+        if self.stop_pointer_down_propagation {
+            wire_stop_pointer_down(ctx, node);
+        }
         if let Some(cb) = on_click {
             wire_gated_click(ctx, node, Rc::clone(&blocked), cb);
         }
@@ -1010,11 +1420,7 @@ impl Button {
             leading_icon_node: leading_icon_node.map(|(n, _)| n),
             trailing_icon_node: trailing_icon_node.map(|(n, _)| n),
             blocked,
-            overrides: ButtonOverrides::from_parts(
-                self.icon_size,
-                self.icon_color,
-                self.tint_colors,
-            ),
+            overrides,
             leading_icon: self.leading_icon,
             trailing_icon: self.trailing_icon,
             inline_label: if dynamic_inline_label {
@@ -1221,6 +1627,7 @@ fn apply_segment_button(
         vis,
         disabled,
         Cursor::Pointer,
+        true,
     );
     match slot {
         SegmentSlot::Label(label) => {
@@ -1360,7 +1767,10 @@ impl SegmentedControlHandle {
         if !window.is_alive(self.root) {
             return;
         }
-        let _ = window.set_visual_style(self.root, theme.surface_visual(SurfaceRole::InputWell));
+        let _ = window.set_visual_style(
+            self.root,
+            theme.control_surface_visual(ControlSurfaceRole::InputWell),
+        );
         let dis = self.disabled.get();
         let _ = window.set_visual_style(self.capsule, segment_capsule_visual(theme, dis));
         let cur = self.selected.get();
@@ -1428,9 +1838,9 @@ impl SegmentedControl {
         parent: NodeId,
     ) -> (NodeId, NodeId, usize, LogicalPx) {
         let sp = ctx.theme.spacing;
-        let track = ctx.mount_surface(
+        let track = ctx.mount_control_surface(
             parent,
-            SurfaceRole::InputWell,
+            ControlSurfaceRole::InputWell,
             row_c(sp.xxs.0)
                 .height(self.size.height())
                 .flex_shrink(0.0)
@@ -1491,11 +1901,7 @@ impl SegmentedControl {
             });
         }
         if !buttons.is_empty() {
-            let scroll_ancs: Vec<NodeId> =
-                std::iter::successors(ctx.window.parent(track), |&n| ctx.window.parent(n))
-                    .filter(|&n| ctx.window.scroll().get(n).is_some())
-                    .collect();
-            for anc in scroll_ancs {
+            for anc in ancestor_scroll_nodes(ctx.window, track) {
                 let sel_sc = Rc::clone(&selected);
                 let btns = buttons.clone();
                 ctx.window

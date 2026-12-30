@@ -399,7 +399,7 @@ pub fn wait_for_items(h: &mut WidgetHarness, min_items: usize) {
     h.pump_until(Duration::from_secs(3), |harness| {
         widget_ref(harness).engine().items.len() >= min_items
     });
-    h.pump_until_idle(60);
+    h.pump_until_idle(140);
 }
 
 pub fn is_descendant(window: &Window, mut node: NodeId, ancestor: NodeId) -> bool {
@@ -579,12 +579,10 @@ pub fn first_visible_item_slot(h: &WidgetHarness) -> usize {
 pub fn slot_visual_rect(h: &WidgetHarness, slot_idx: usize) -> (f32, f32, f32, f32) {
     let view = widget_ref(h).view().expect("view");
     let root = view.row_slot_root(slot_idx).expect("slot root");
-    let layer_ty = h.window().node_motion(view.rows_layer()).translate.y;
-    let slot_ty = h.window().node_motion(root).translate.y;
-    let r = h.rect_of(root);
+    let r = h.visual_rect_of(root);
     (
         r.origin.x.value(),
-        r.origin.y.value() + layer_ty + slot_ty,
+        r.origin.y.value(),
         r.size.width.value(),
         r.size.height.value(),
     )

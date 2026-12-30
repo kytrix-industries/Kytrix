@@ -9,9 +9,9 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui::kit::{
+use ui::{
+    controls::icon::IconName,
     format::{format_compact_volume, format_percent, format_price, format_signed_delta},
-    icon::IconName,
 };
 use widget::services::LanguageState;
 

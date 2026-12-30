@@ -21,10 +21,9 @@ use parking_lot::Mutex;
 use platform_audio::api::{AudioOutputBackend, MemoryAudioBackend};
 use smol_str::SmolStr;
 use ui::{
-    controls::feedback::ToastItem,
+    controls::{feedback::ToastItem, icon::IconName},
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::HeadlessBackend,
-    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme,
     tree::FocusPolicy,
@@ -553,7 +552,7 @@ fn manage_dialog_batch_add_alias_filters_and_explorer_urls() {
     assert_not_contains_text(h.window(), "%{explorer}");
 
     let row0 = widget_ref(&h).view().row_node(0).expect("row0");
-    let row0_rect = h.rect_of(row0);
+    let row0_rect = h.visual_rect_of(row0);
     let mid = LogicalPoint::new(
         px(row0_rect.origin.x.value() + row0_rect.size.width.value() * 0.5),
         px(row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5),
@@ -592,7 +591,7 @@ fn manage_dialog_batch_add_alias_filters_and_explorer_urls() {
     );
 
     let row1 = widget_ref(&h).view().row_node(1).expect("row1");
-    let row1_rect = h.rect_of(row1);
+    let row1_rect = h.visual_rect_of(row1);
     let mid1 = LogicalPoint::new(
         px(row1_rect.origin.x.value() + row1_rect.size.width.value() * 0.5),
         px(row1_rect.origin.y.value() + row1_rect.size.height.value() * 0.5),
@@ -664,7 +663,7 @@ fn manage_dialog_batch_add_alias_filters_and_explorer_urls() {
     assert_contains_text(h.window(), "1");
 
     let row0_after_filter = widget_ref(&h).view().row_node(0).expect("filtered row0");
-    let row0_after_rect = h.rect_of(row0_after_filter);
+    let row0_after_rect = h.visual_rect_of(row0_after_filter);
     let mid_filtered = LogicalPoint::new(
         px(row0_after_rect.origin.x.value() + row0_after_rect.size.width.value() * 0.5),
         px(row0_after_rect.origin.y.value() + row0_after_rect.size.height.value() * 0.5),
@@ -976,7 +975,7 @@ fn headless_stress_500_burst_scroll_filter_search_resize_dialog_esc_unmount() {
             h.win,
             InputKind::Scroll {
                 position: mid,
-                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(-120.0))),
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(120.0))),
                 phase: ScrollPhase::Update,
                 modifiers: Modifiers::empty(),
             },
@@ -1323,7 +1322,7 @@ fn dual_chain_out_of_order_burst_preserves_scroll_anchor_and_missed_count() {
             h.win,
             InputKind::Scroll {
                 position: mid,
-                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(-120.0))),
+                delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(120.0))),
                 phase: ScrollPhase::Update,
                 modifiers: Modifiers::empty(),
             },
@@ -1840,7 +1839,7 @@ fn reminder_popover_dual_switches_icon_state_disabled_coupling_and_mutual_exclus
     h.pump_until_idle(60);
     assert!(widget_ref(&h).view().is_reminder_popup_open());
 
-    let r0 = h.rect_of(widget_ref(&h).view().row_node(0).expect("row0"));
+    let r0 = h.visual_rect_of(widget_ref(&h).view().row_node(0).expect("row0"));
     let r0_pos = LogicalPoint::new(
         px(r0.origin.x.value() + r0.size.width.value() * 0.5),
         px(r0.origin.y.value() + r0.size.height.value() * 0.5),

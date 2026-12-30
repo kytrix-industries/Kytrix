@@ -7,24 +7,154 @@ use std::{
 use smol_str::SmolStr;
 
 use crate::{
-    animation::PropertyKind,
+    animation::{AnimationHandle, PropertyKind, TransitionCurve},
     app::{PORTAL_LAYER_STRIDE, Window},
-    controls::button::{Button, ButtonStyle, ButtonTone},
+    context::UiContext,
+    controls::{
+        button::{Button, ButtonStyle, ButtonTone},
+        icon::IconName,
+        surface::Separator,
+    },
     interaction::{
         EventPhase, OverlayLayer, PopupAlign, PopupDismissHandler, PopupId, PopupKind,
         PopupPlacement, PopupSide, Propagation, RoutedEvent,
     },
-    kit::{
-        context::{UiContext, col_w, ls, row_c, row_w},
-        icon::IconName,
-        interactive::{OverlayDirection, OverlayTransition},
-        surface::Separator,
-    },
+    internal::layout_helpers::{col_w, ls, row_c, row_w},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, fin_f32, px},
     style::LayoutStyle,
     theme::{ControlSize, OverlaySurfaceRole, TextRole, Theme},
     tree::NodeId,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayDirection {
+    #[default]
+    Center,
+    FromTop,
+    FromBottom,
+    FromLeft,
+    FromRight,
+}
+
+impl OverlayDirection {
+    fn offset(self, d: f32) -> (f32, f32) {
+        match self {
+            Self::Center | Self::FromBottom => (0.0, d),
+            Self::FromTop => (0.0, -d),
+            Self::FromLeft => (-d, 0.0),
+            Self::FromRight => (d, 0.0),
+        }
+    }
+}
+
+pub struct OverlayTransition;
+
+fn animate_panel(
+    w: &mut Window,
+    n: NodeId,
+    sf: (f32, f32),
+    st: f32,
+    tx: (f32, f32),
+    ty: (f32, f32),
+    c: TransitionCurve,
+) {
+    for (p, a, b, always) in [
+        (PropertyKind::ScaleX, sf.0, st, true),
+        (PropertyKind::ScaleY, sf.1, st, true),
+        (PropertyKind::TranslateX, tx.0, tx.1, false),
+        (PropertyKind::TranslateY, ty.0, ty.1, false),
+    ] {
+        if always || (a - b).abs() > 0.01 {
+            w.animate_scalar(Some(n), p, a, b, c, 0.0);
+        }
+    }
+}
+
+impl OverlayTransition {
+    pub fn animate_enter(
+        ctx: &mut UiContext<'_>,
+        node: NodeId,
+        direction: OverlayDirection,
+    ) -> AnimationHandle {
+        let m = ctx.theme.motion;
+        let (dx, dy) = direction.offset(m.overlay_enter_offset_px);
+        let h = Self::animate_scrim_enter(ctx, node);
+        animate_panel(
+            ctx.window,
+            node,
+            (m.overlay_scale_from, m.overlay_scale_from),
+            1.0,
+            (dx, 0.0),
+            (dy, 0.0),
+            m.overlay_curve,
+        );
+        h
+    }
+
+    pub fn animate_scrim_enter(ctx: &mut UiContext<'_>, scrim: NodeId) -> AnimationHandle {
+        let h = ctx.window.animate_scalar(
+            Some(scrim),
+            PropertyKind::Opacity,
+            0.0,
+            1.0,
+            ctx.theme.motion.overlay_curve,
+            0.0,
+        );
+        ctx.window.mark_scene_dirty();
+        h
+    }
+
+    pub fn animate_exit_and_remove(
+        window: &mut Window,
+        node: NodeId,
+        theme: &Theme,
+        direction: OverlayDirection,
+    ) {
+        Self::animate_scrim_exit_and_remove(window, node, Some(node), theme, direction);
+    }
+
+    pub fn animate_scrim_exit_and_remove(
+        window: &mut Window,
+        root: NodeId,
+        panel: Option<NodeId>,
+        theme: &Theme,
+        direction: OverlayDirection,
+    ) {
+        if !window.is_alive(root) {
+            return;
+        }
+        if theme.config.reduce_motion || window.reduce_motion() {
+            window.remove_node(root);
+            return;
+        }
+        let m = theme.motion;
+        let op = window.node_motion(root).opacity.unwrap_or(1.0);
+        let h = window.animate_scalar(
+            Some(root),
+            PropertyKind::Opacity,
+            op,
+            0.0,
+            m.overlay_exit_curve,
+            0.0,
+        );
+        if let Some(p) = panel
+            && window.is_alive(p)
+        {
+            let snap = window.node_motion(p);
+            let (dx, dy) = direction.offset(m.overlay_exit_offset_px);
+            animate_panel(
+                window,
+                p,
+                (snap.scale.x, snap.scale.y),
+                m.overlay_scale_from,
+                (snap.translate.x, dx),
+                (snap.translate.y, dy),
+                m.overlay_exit_curve,
+            );
+        }
+        window.schedule_exit_removal(root, h);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct PopoverHandle {
@@ -100,8 +230,7 @@ impl Popover {
         }
         let vis = ctx
             .theme
-            .overlay_surface_visual(OverlaySurfaceRole::GlassFloating)
-            .with_opacity(0.0);
+            .overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
         let layer = ctx.window.portal_layer_for_overlay(OverlayLayer::HoverCard);
         let root = ctx.mount_in_portal(layer, lay, vis);
         ctx.window.set_pointer_transparent(root, true);
@@ -325,10 +454,6 @@ impl PersistentHoverCardHandle {
             self.last_origin = Some(snapped);
         }
         if !self.visible {
-            let _ = window.set_visual_style(
-                self.root,
-                theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating),
-            );
             if self.animate_enter && !theme.config.reduce_motion && !window.reduce_motion() {
                 let from = window.node_motion(self.root).opacity.unwrap_or(0.0);
                 window.animate_scalar(
@@ -350,7 +475,7 @@ impl PersistentHoverCardHandle {
         if !window.is_alive(self.root) || !window.is_alive(anchor) {
             return;
         }
-        let anchor_rect = window.node_screen_rect(anchor);
+        let anchor_rect = window.node_visual_rect(anchor);
         let card_size = self.default_card_size(window);
         self.present_with_anchor(window, anchor_rect, card_size, theme);
     }
@@ -396,21 +521,12 @@ impl PersistentHoverCardHandle {
             );
         } else {
             window.set_motion_scalar(self.root, PropertyKind::Opacity, 0.0);
-            let _ = window.set_visual_style(
-                self.root,
-                theme
-                    .overlay_surface_visual(OverlaySurfaceRole::GlassFloating)
-                    .with_opacity(0.0),
-            );
         }
     }
 
     pub fn apply_theme(&self, window: &mut Window, theme: &Theme) {
         if window.is_alive(self.root) {
-            let mut vis = theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
-            if !self.visible {
-                vis = vis.with_opacity(0.0);
-            }
+            let vis = theme.overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
             let _ = window.set_visual_style(self.root, vis);
         }
     }
@@ -472,8 +588,7 @@ impl HoverCard {
         }
         let vis = ctx
             .theme
-            .overlay_surface_visual(OverlaySurfaceRole::GlassFloating)
-            .with_opacity(0.0);
+            .overlay_surface_visual(OverlaySurfaceRole::GlassFloating);
         let layer = ctx.window.portal_layer_for_overlay(OverlayLayer::HoverCard);
         let root = ctx.mount_in_portal(layer, lay, vis);
         ctx.window.set_pointer_transparent(root, true);

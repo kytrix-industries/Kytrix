@@ -11,7 +11,6 @@ pub mod market;
 pub mod media;
 pub mod service;
 pub mod sound;
-pub mod sparkline;
 pub mod text;
 pub mod toolbar;
 pub mod translation;
@@ -39,8 +38,6 @@ mod media_tests;
 mod service_tests;
 #[cfg(test)]
 mod sound_tests;
-#[cfg(test)]
-mod sparkline_tests;
 #[cfg(test)]
 mod text_tests;
 #[cfg(test)]

@@ -2,8 +2,8 @@ use market_model::market::TimeFrame;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
-    chart::{
-        ActiveBarGlow, ActiveBarGlowShape, BarInstance, ChartContent, DiscInstance, PolylineLayer,
+    canvas::{
+        ActiveBarGlow, ActiveBarGlowShape, BarInstance, CanvasContent, DiscInstance, PolylineLayer,
     },
     color::Color,
     math::{LogicalPoint, clamp_f32, px},
@@ -125,7 +125,7 @@ pub struct MainBaseCache {
 
 #[derive(Clone, Debug)]
 pub struct MainLiveFastOutput {
-    pub live_content: ChartContent,
+    pub live_content: CanvasContent,
     pub last_price_marker: Option<LastPriceMarker>,
 }
 
@@ -158,15 +158,15 @@ pub struct SubBaseCache {
 
 #[derive(Clone, Debug)]
 pub struct SubLiveFastOutput {
-    pub live_content: ChartContent,
+    pub live_content: CanvasContent,
     pub sub_value_badges: Vec<PaneValueBadge>,
 }
 
 #[derive(Clone, Debug)]
 pub struct PaneSceneOutput {
     pub pane: PaneId,
-    pub content: ChartContent,
-    pub live_content: Option<ChartContent>,
+    pub content: CanvasContent,
+    pub live_content: Option<CanvasContent>,
     pub transform: YTransform,
     pub y_ticks: Vec<PaneYTick>,
     pub last_price_marker: Option<LastPriceMarker>,
@@ -317,8 +317,8 @@ pub fn build_chart_panes_scene(
             };
             pane_scenes[slot] = Some(PaneSceneOutput {
                 pane: rect.pane,
-                content: ChartContent::new(),
-                live_content: rect.pane.is_main().then(ChartContent::new),
+                content: CanvasContent::new(),
+                live_content: rect.pane.is_main().then(CanvasContent::new),
                 transform: YTransform::new(
                     mode,
                     0.0,
@@ -835,7 +835,7 @@ pub fn evaluate_crosshair(
 }
 
 fn push_nice_grid_and_ticks(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     transform: &YTransform,
     pane: PaneId,
     pane_h: f32,
@@ -969,7 +969,7 @@ fn build_main_pane_scene(
     live_visual_opt: Option<LiveBarVisual>,
     scratch: &mut SceneScratch,
 ) -> (PaneSceneOutput, MainBaseCache) {
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
     let len = store.len();
     let last_idx = len - 1;
     let is_historical_anchor = store.historical_anchor().is_some();
@@ -1329,7 +1329,7 @@ fn build_main_pane_scene(
                 is_up,
             }
         });
-        (ChartContent::new(), marker)
+        (CanvasContent::new(), marker)
     } else {
         build_main_live_content(
             store,
@@ -1439,7 +1439,7 @@ fn build_styled_bar(
 }
 
 fn push_direct_line_or_step(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     style: ChartStyle,
     render_start: usize,
     proj: XProjection,
@@ -1495,7 +1495,7 @@ fn push_direct_line_or_step(
 }
 
 fn push_lod_base_series(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     style: ChartStyle,
     lod_bars: &[LodBar],
     close_raw: &[f64],
@@ -1607,8 +1607,8 @@ fn build_main_live_content(
     live_visual: LiveBarVisual,
     price_decimals: usize,
     theme: &Theme,
-) -> (ChartContent, Option<LastPriceMarker>) {
-    let mut live = ChartContent::new();
+) -> (CanvasContent, Option<LastPriceMarker>) {
+    let mut live = CanvasContent::new();
     let len = store.len();
     if len == 0 {
         return (live, None);
@@ -1946,7 +1946,7 @@ fn build_main_live_content(
 }
 
 fn push_indicator_tail_segment(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     values: &[f64],
     last_idx: usize,
     x_prev: f32,
@@ -1995,7 +1995,7 @@ fn sub_base_last_index(render_start: usize, base_end: usize, stride: usize) -> O
 }
 
 fn push_sub_tail_segment(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     values: &[f64],
     prev_idx: usize,
     last_idx: usize,
@@ -2027,7 +2027,7 @@ fn build_vol_live_output(
     store: &CandleStore,
     theme: &Theme,
 ) -> SubLiveFastOutput {
-    let mut live = ChartContent::new();
+    let mut live = CanvasContent::new();
     let tr = cache.transform;
     let base_y = tr.domain_to_y(0.0);
     let up_col = theme.market_color(true).with_opacity(0.45);
@@ -2102,7 +2102,7 @@ fn build_macd_live_output(
     price_decimals: usize,
     theme: &Theme,
 ) -> SubLiveFastOutput {
-    let mut live = ChartContent::new();
+    let mut live = CanvasContent::new();
     let tr = cache.transform;
     let last_idx = cache.last_idx;
     let visible = last_idx >= cache.vis.render_start && last_idx < cache.vis.render_end;
@@ -2203,7 +2203,7 @@ fn build_rsi_live_output(
     indicators: &IndicatorEngine,
     theme: &Theme,
 ) -> SubLiveFastOutput {
-    let mut live = ChartContent::new();
+    let mut live = CanvasContent::new();
     let tr = cache.transform;
     let last_idx = cache.last_idx;
     let visible = last_idx >= cache.vis.render_start && last_idx < cache.vis.render_end;
@@ -2253,7 +2253,7 @@ fn build_kdj_live_output(
     config: &CandlestickTabConfig,
     theme: &Theme,
 ) -> SubLiveFastOutput {
-    let mut live = ChartContent::new();
+    let mut live = CanvasContent::new();
     let tr = cache.transform;
     let last_idx = cache.last_idx;
     let visible = last_idx >= cache.vis.render_start && last_idx < cache.vis.render_end;
@@ -2339,7 +2339,7 @@ fn build_vol_pane_scene(
     theme: &Theme,
     lod_bars: &[LodBar],
 ) -> (PaneSceneOutput, Option<SubBaseCache>) {
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
     let len = store.len();
     let last_idx = len - 1;
     let is_historical_anchor = store.historical_anchor().is_some();
@@ -2519,7 +2519,7 @@ fn build_vol_pane_scene(
             });
         }
         (
-            Some(ChartContent::new()),
+            Some(CanvasContent::new()),
             resolve_subplot_badges(&candidates, rect.height),
         )
     } else {
@@ -2558,7 +2558,7 @@ fn build_macd_pane_scene(
     theme: &Theme,
     scratch_y: &mut Vec<f32>,
 ) -> (PaneSceneOutput, Option<SubBaseCache>) {
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
     let Some(macd) = &indicators.macd else {
         let tr = YTransform::new(
             PriceScaleMode::Linear,
@@ -2573,7 +2573,7 @@ fn build_macd_pane_scene(
             PaneSceneOutput {
                 pane: PaneId::Macd,
                 content,
-                live_content: Some(ChartContent::new()),
+                live_content: Some(CanvasContent::new()),
                 transform: tr,
                 y_ticks: Vec::new(),
                 last_price_marker: None,
@@ -2794,7 +2794,7 @@ fn build_macd_pane_scene(
             });
         }
         (
-            Some(ChartContent::new()),
+            Some(CanvasContent::new()),
             resolve_subplot_badges(&candidates, rect.height),
         )
     } else {
@@ -2831,7 +2831,7 @@ fn build_rsi_pane_scene(
     theme: &Theme,
     scratch_y: &mut Vec<f32>,
 ) -> (PaneSceneOutput, Option<SubBaseCache>) {
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
     let tr = if let Some((lo, hi)) = viewport.y_manual_for(PaneId::Rsi) {
         YTransform::new(
             PriceScaleMode::Linear,
@@ -2943,7 +2943,7 @@ fn build_rsi_pane_scene(
             }
         }
         (
-            Some(ChartContent::new()),
+            Some(CanvasContent::new()),
             resolve_subplot_badges(&candidates, rect.height),
         )
     } else {
@@ -2981,7 +2981,7 @@ fn build_kdj_pane_scene(
     theme: &Theme,
     scratch_y: &mut Vec<f32>,
 ) -> (PaneSceneOutput, Option<SubBaseCache>) {
-    let mut content = ChartContent::new();
+    let mut content = CanvasContent::new();
     let Some(kdj) = &indicators.kdj else {
         let tr = YTransform::new(
             PriceScaleMode::Linear,
@@ -2996,7 +2996,7 @@ fn build_kdj_pane_scene(
             PaneSceneOutput {
                 pane: PaneId::Kdj,
                 content,
-                live_content: Some(ChartContent::new()),
+                live_content: Some(CanvasContent::new()),
                 transform: tr,
                 y_ticks: Vec::new(),
                 last_price_marker: None,
@@ -3196,7 +3196,7 @@ fn build_kdj_pane_scene(
             });
         }
         (
-            Some(ChartContent::new()),
+            Some(CanvasContent::new()),
             resolve_subplot_badges(&candidates, rect.height),
         )
     } else {
@@ -3238,7 +3238,7 @@ fn extend_domain(dmin: &mut f64, dmax: &mut f64, lo: f64, hi: f64, mode: PriceSc
 
 #[allow(clippy::too_many_arguments)]
 fn push_main_line_series(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     values: &[f64],
     vis_start: usize,
     vis_end: usize,
@@ -3317,7 +3317,7 @@ fn push_main_line_series(
 
 #[allow(clippy::too_many_arguments)]
 fn push_sub_line_series(
-    content: &mut ChartContent,
+    content: &mut CanvasContent,
     values: &[f64],
     vis_start: usize,
     vis_end: usize,

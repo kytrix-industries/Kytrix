@@ -483,7 +483,7 @@ fn icon_rs_svg_prefixes_allow_regular_fill_chart_branding_and_reject_disallowed(
     let dir = minimal_clean_workspace();
     write_file(
         dir.path(),
-        "crates/ui/src/kit/icon.rs",
+        "crates/ui/src/controls/icon.rs",
         concat!(
             "macro_rules! define_icons {\n",
             "    ($p:literal, $f:literal, $c:literal, $b:literal) => {\n",
@@ -500,7 +500,7 @@ fn icon_rs_svg_prefixes_allow_regular_fill_chart_branding_and_reject_disallowed(
 
     write_file(
         dir.path(),
-        "crates/ui/src/kit/icon.rs",
+        "crates/ui/src/controls/icon.rs",
         concat!(
             "pub const BAD_PREFIX: &str = include_str!(\"../../assets/phosphor-icons/assets/bold/star-bold.svg\");\n",
             "pub const BAD_TRAVERSAL: &str = include_str!(\"../../assets/phosphor-icons/assets/fill/../bold/star-bold.svg\");\n",
@@ -1340,7 +1340,7 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
         dir.path(),
         "crates/ui/src/theme.rs",
         concat!(
-            "pub enum SurfaceRole { Canvas = 0, GlassPanel = 1, SectionCard = 2, InputWell = 3, Control = 4, FlatRow = 5, ChromeWell = 6 }\n",
+            "pub enum SurfaceRole { WindowBackdrop = 0, GlassPanel = 1, SectionCard = 2, InputWell = 3, Control = 4, FlatRow = 5, ChromeWell = 6 }\n",
             "fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 7] {\n",
             "    [\n",
             "        Arc::new(VisualStyle::default()),\n",
@@ -1392,7 +1392,7 @@ fn frosted_backdrop_invariants_forbid_ambient_symbols_and_enforce_platform_and_t
         dir.path(),
         "crates/ui/src/theme.rs",
         concat!(
-            "pub enum SurfaceRole { Canvas = 0, GlassPanel = 1, SectionCard = 2, FlatRow = 5 }\n",
+            "pub enum SurfaceRole { WindowBackdrop = 0, GlassPanel = 1, SectionCard = 2, FlatRow = 5 }\n",
             "fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 4] {\n",
             "    [\n",
             "        Arc::new(VisualStyle::default()),\n",
@@ -1584,8 +1584,185 @@ fn foundation_data_hygiene_invariants_allows_parking_lot_tokio_sync_and_rejects_
 }
 
 #[test]
-fn live_workspace_passes_all_twenty_audit_checks() {
+fn ban_legacy_canvas_backdrop_rejects_legacy_symbols_in_prod_and_tests() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/ui/src/theme.rs",
+        "pub fn ok() { let _ = (SurfaceRole::WindowBackdrop, WindowBackdropMode::Opaque, WindowBackdropRoot, WINDOW_BACKDROP_RAW_BLUR_ALPHA); }\n",
+    );
+    audit::run(dir.path()).expect("WindowBackdrop symbols pass ban-legacy-canvas-backdrop");
+
+    write_file(
+        dir.path(),
+        "crates/ui/src/theme.rs",
+        concat!(
+            "pub fn bad_prod() {\n",
+            "    let _ = (SurfaceRole::Canvas, CanvasBackdropMode::Opaque, CanvasBackdropModeChanged);\n",
+            "    let _ = (CanvasRoot, resolved_canvas_color, CANVAS_RAW_BLUR_ALPHA, canvas_raw_blur);\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/tests/integration.rs",
+        concat!(
+            "#[test]\n",
+            "fn bad_test() {\n",
+            "    let _ = (apply_canvas_theme, canvas_backdrop_mode, set_canvas_backdrop_mode, canvas_background_rgb);\n",
+            "}\n",
+        ),
+    );
+    let err = audit::run(dir.path()).expect_err("legacy canvas backdrop symbols must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 11 }));
+}
+
+#[test]
+fn macos_metal_entry_parity_validates_pso_specs_against_metal_shaders() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/macos/pipeline.rs",
+        "const PSO_SPECS: [(&str, &str); 1] = [(\"vs_canvas\", \"fs_canvas\")];\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/macos/shaders/canvas.metal",
+        concat!(
+            "vertex CanvasVsOut vs_canvas(uint vi [[vertex_id]]) { return CanvasVsOut{}; }\n",
+            "fragment float4 fs_canvas(CanvasVsOut input [[stage_in]]) { return float4(1.0); }\n",
+        ),
+    );
+    audit::run(dir.path()).expect("matching Metal PSO entries pass");
+
+    write_file(
+        dir.path(),
+        "crates/platform/desktop_render/src/macos/pipeline.rs",
+        "const PSO_SPECS: [(&str, &str); 1] = [(\"vs_missing\", \"fs_missing\")];\n",
+    );
+    let err = audit::run(dir.path()).expect_err("mismatched Metal PSO entries must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 2 }));
+}
+
+#[test]
+fn ban_ui_kit_and_control_surfaces_invariants_reject_violations() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/ui/src/theme.rs",
+        concat!(
+            "fn build_surfaces() -> [VisualStyle; 2] {\n",
+            "    [v().with_background(p.glass_panel).with_border(px(1.0), p.rim), v().with_background(p.section_card)]\n",
+            "}\n",
+            "fn build_control_surfaces() -> [VisualStyle; 2] {\n",
+            "    [v().with_background(p.input_well), v().with_background(p.control)]\n",
+            "}\n",
+        ),
+    );
+    audit::run(dir.path()).expect("clean control surfaces and absent ui::kit pass");
+
+    write_file(
+        dir.path(),
+        "crates/ui/src/theme.rs",
+        concat!(
+            "fn build_control_surfaces() -> [VisualStyle; 2] {\n",
+            "    [v().with_backdrop_blur(px(8.0)).with_border(px(1.0), p.rim), v()]\n",
+            "}\n",
+        ),
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/kit/mod.rs",
+        "pub mod interactive;\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/ui/src/finance/mod.rs",
+        "pub mod gauge;\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/lib.rs",
+        "use ui::kit::interactive::wire_click_handler;\nuse ui::finance::gauge::ArcGauge;\n",
+    );
+    let err = audit::run(dir.path())
+        .expect_err("ui::kit, ui::finance, and bordered/blurred control surfaces must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 6 }));
+}
+
+#[test]
+fn ban_upper_duplicated_primitives_enforces_capability_and_primitive_boundaries() {
+    let dir = minimal_clean_workspace();
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/app/desktop.rs",
+        "pub fn ok(ctx: &Ctx) { let _ = ctx.canvas_capability(); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widget/src/headless/harness.rs",
+        "pub fn ok(h: &H, r: &mut R) { let c = h.canvas_capability(); r.register_canvas_widget(c); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widget/src/registry.rs",
+        "pub fn register_canvas_widget() {}\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widget_registry/src/catalogue.rs",
+        "pub fn build(r: &mut R, c: Cap) { r.register_canvas_widget(c); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/candlestick/src/overlay.rs",
+        "pub fn ok(ctx: &mut Ctx, c: Cap) { let _ = ctx.mount_canvas(CanvasContent::default(), c); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/tests/integration/main.rs",
+        "pub fn ok_test(h: &H) { let _ = (h.canvas_capability(), FixedBoxText, PARK_OFFSCREEN_Y, mount_user_silhouette, CanvasContent); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/app/shell_tests.rs",
+        "pub fn ok_unit(h: &H) { let _ = (h.canvas_capability(), mount_canvas, CanvasContent); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/news/src/view.rs",
+        "pub fn ok() {}\n#[cfg(test)]\nfn cfg_test_exempt() { let _ = (FixedBoxText, PARK_OFFSCREEN_Y, mount_user_silhouette, canvas_capability(), register_canvas_widget); }\n",
+    );
+    audit::run(dir.path()).expect("authorized capability sites and test scopes pass");
+
+    write_file(
+        dir.path(),
+        "crates/widgets/watchlist/src/view.rs",
+        "pub fn bad() { let _ = (FixedBoxText, PARK_OFFSCREEN_Y, mount_user_silhouette); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/app/shell.rs",
+        "pub fn bad(h: &H, r: &mut R) { let c = h.canvas_capability(); r.register_canvas_widget(c); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/widgets/news/src/view.rs",
+        "pub fn bad(h: &H, r: &mut R) { let c = h.canvas_capability(); r.register_canvas_widget(c); }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/kytrix/src/chrome/kytrix_popover.rs",
+        "pub fn bad() { let _ = (mount_canvas, create_canvas, set_canvas, CanvasContent); }\n",
+    );
+    let err = audit::run(dir.path())
+        .expect_err("duplicated primitives and unauthorized canvas capability usage must fail");
+    assert!(matches!(err, AuditError::Violations { violations: 11 }));
+}
+
+#[test]
+fn live_workspace_passes_all_audit_checks() {
     let xtask_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = xtask_dir.parent().expect("workspace root");
-    audit::run(root).expect("live repository passes all 20 audit checks");
+    audit::run(root).expect("live repository passes all 24 audit checks");
 }

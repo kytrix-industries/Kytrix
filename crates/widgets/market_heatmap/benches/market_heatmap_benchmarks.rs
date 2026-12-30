@@ -13,7 +13,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    finance::treemap::{
+    controls::treemap::{
         TREEMAP_GUTTER, TreemapFittedGroup, TreemapFittedTile, TreemapGroup, TreemapItem,
         TreemapLayoutRect, fit_grouped_treemap, fit_treemap_top_k,
     },

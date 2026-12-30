@@ -8,24 +8,24 @@ use smol_str::{SmolStr, format_smolstr};
 use ui::{
     animation::{Easing, PropertyKind, RepeatMode},
     app::{LocalLayer, Window},
-    chart::{ChartContent, DiscInstance},
+    canvas::{CanvasContent, DiscInstance},
     color::Color,
+    context::UiContext,
     controls::{
         button::{Button, ButtonHandle, ButtonTone},
         feedback::BrandLoader,
+        icon::IconName,
         overlay::{HoverCard, PersistentHoverCardHandle},
+        plot::frame::{PlotFrame, PlotFrameConfig, PlotFrameHandle},
+        surface::{EmptyState, Separator},
+        text::{RetainedTextHandle, RetainedTextMode, RetainedTextUpdate},
     },
     event::{KeyCode, Modifiers, PointerButton},
     interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
-    kit::{
-        context::UiContext,
-        icon::IconName,
-        surface::{EmptyState, Separator},
-    },
     math::{LogicalEdges, LogicalPoint, LogicalPx, clamp_f32, px},
     runtime::types::Dispatcher,
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme, blend_over},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
@@ -36,10 +36,7 @@ use crate::{
     math::format_duration_span,
     scene::{BaseScene, DistributionScene, HoverEval, RangeRulerEval},
     store::MAX_VISIBLE_SERIES,
-    view::{
-        actions::{ActionSink, ChartSurfaceId, ViewAction, push_action},
-        text_sync::{FixedBoxText, IntrinsicText, TextSyncOutcome},
-    },
+    view::actions::{ActionSink, ChartSurfaceId, ViewAction, push_action},
 };
 
 const RIGHT_AXIS_W_PX: f32 = 54.0;
@@ -81,8 +78,8 @@ pub struct LegendChipInfo {
 struct LegendChipSlot {
     root: NodeId,
     dot: NodeId,
-    label_text: IntrinsicText,
-    value_text: FixedBoxText,
+    label_text: RetainedTextHandle,
+    value_text: RetainedTextHandle,
     bound_leg: Rc<RefCell<Option<PredictionLegRef>>>,
     active: bool,
     last_bg: Option<Color>,
@@ -94,7 +91,7 @@ struct LegendChipSlot {
 
 struct EndPillSlot {
     root: NodeId,
-    text: FixedBoxText,
+    text: RetainedTextHandle,
     shown: bool,
     last_y: f32,
     last_color: Option<Color>,
@@ -103,18 +100,18 @@ struct EndPillSlot {
 struct HoverCardRowSlot {
     row: NodeId,
     dot: NodeId,
-    label: FixedBoxText,
-    value: FixedBoxText,
+    label: RetainedTextHandle,
+    value: RetainedTextHandle,
     shown: bool,
     last_dot_col: Option<Color>,
 }
 
 struct ChartHoverCardState {
     handle: PersistentHoverCardHandle,
-    time_text: FixedBoxText,
+    time_text: RetainedTextHandle,
     rows: Vec<HoverCardRowSlot>,
     ruler_row: NodeId,
-    ruler_text: FixedBoxText,
+    ruler_text: RetainedTextHandle,
     ruler_shown: bool,
 }
 
@@ -128,13 +125,10 @@ pub struct ChartSurface {
     legend_chips: Vec<LegendChipSlot>,
     left_axis_col: NodeId,
     left_axis_visible: bool,
-    left_y_ticks: [FixedBoxText; MAX_Y_TICKS],
+    left_y_ticks: [RetainedTextHandle; MAX_Y_TICKS],
     left_y_shown: [bool; MAX_Y_TICKS],
     left_y_last_y: [f32; MAX_Y_TICKS],
-    plot_host: NodeId,
-    base_chart_node: NodeId,
-    hover_chart_node: NodeId,
-    hover_chart_non_empty: bool,
+    plot_frame: PlotFrameHandle,
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     crosshair_shown: bool,
@@ -144,7 +138,7 @@ pub struct ChartSurface {
     ruler_start: NodeId,
     ruler_end: NodeId,
     ruler_pill: NodeId,
-    ruler_pill_text: FixedBoxText,
+    ruler_pill_text: RetainedTextHandle,
     ruler_shown: bool,
     last_ruler_up: Option<bool>,
     last_ruler_pill_pos: (f32, f32),
@@ -154,7 +148,7 @@ pub struct ChartSurface {
     back_latest_btn: ButtonHandle,
     back_latest_visible: bool,
     dist_kpi_wrap: NodeId,
-    dist_kpi_text: FixedBoxText,
+    dist_kpi_text: RetainedTextHandle,
     dist_kpi_visible: bool,
     overlay_slot: NodeId,
     rendered_overlay: Option<ChartOverlayState>,
@@ -164,21 +158,21 @@ pub struct ChartSurface {
     xaxis_dragging: Rc<Cell<bool>>,
     right_axis_divider: NodeId,
     right_axis_col: NodeId,
-    right_y_ticks: [FixedBoxText; MAX_Y_TICKS],
+    right_y_ticks: [RetainedTextHandle; MAX_Y_TICKS],
     right_y_shown: [bool; MAX_Y_TICKS],
     right_y_last_y: [f32; MAX_Y_TICKS],
     end_pills: Vec<EndPillSlot>,
     hover_y_pill: NodeId,
-    hover_y_text: FixedBoxText,
+    hover_y_text: RetainedTextHandle,
     hover_y_shown: bool,
     x_axis_divider: NodeId,
     x_bar: NodeId,
     x_axis_row: NodeId,
-    x_ticks: [FixedBoxText; MAX_X_TICKS],
+    x_ticks: [RetainedTextHandle; MAX_X_TICKS],
     x_tick_shown: [bool; MAX_X_TICKS],
     x_tick_last_x: [f32; MAX_X_TICKS],
     hover_x_pill: NodeId,
-    hover_x_text: FixedBoxText,
+    hover_x_text: RetainedTextHandle,
     hover_x_shown: bool,
     hover_card: ChartHoverCardState,
     ruler_mode_flag: Rc<Cell<bool>>,
@@ -357,8 +351,20 @@ impl ChartSurface {
             legend_chips.push(LegendChipSlot {
                 root: chip_root,
                 dot,
-                label_text: IntrinsicText::new(lbl_n, SmolStr::new_static(""), &chip_lbl_ts),
-                value_text: FixedBoxText::new(val_n, SmolStr::new_static(""), &chip_val_ts),
+                label_text: RetainedTextHandle::adopt(
+                    lbl_n,
+                    RetainedTextMode::IntrinsicTabularSans,
+                    TextRole::CompactLabel,
+                    SmolStr::new_static(""),
+                    chip_lbl_ts.clone(),
+                ),
+                value_text: RetainedTextHandle::adopt(
+                    val_n,
+                    RetainedTextMode::FixedBox,
+                    TextRole::NumericCompact,
+                    SmolStr::new_static(""),
+                    chip_val_ts.clone(),
+                ),
                 bound_leg,
                 active: false,
                 last_bg: None,
@@ -399,11 +405,27 @@ impl ChartSurface {
             );
             ui.window.set_pointer_transparent(n, true);
             ui.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
-            FixedBoxText::new(n, SmolStr::new_static(""), &left_y_ts)
+            RetainedTextHandle::adopt(
+                n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                left_y_ts.clone(),
+            )
         });
 
-        let plot_host = ui.mount_box(
+        let plot_frame = PlotFrame::mount(
+            ui,
             plot_row,
+            PlotFrameConfig::new(lang.text("widget.names.prediction_market"))
+                .left_axis_width(None)
+                .right_axis_width(None)
+                .x_axis_height(0.0)
+                .enable_zoom_pan(false)
+                .show_back_to_latest(false),
+        );
+        ui.set_layout_style(
+            plot_frame.root(),
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
@@ -411,32 +433,9 @@ impl ChartSurface {
                 .min_size(px(0.0), px(0.0))
                 .relative()
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
-        ui.set_cursor(plot_host, Cursor::Crosshair);
+        let plot_host = plot_frame.plot_host();
         ui.set_focusable(plot_host, FocusPolicy::PointerOnly);
-        ui.set_a11y(
-            plot_host,
-            accesskit::Role::Canvas,
-            lang.text("widget.names.prediction_market"),
-            None,
-        );
-
-        let base_chart_node = ui.mount_chart(
-            plot_host,
-            ChartContent::default(),
-            LayoutStyle::default().fill(),
-        );
-        ui.set_local_layer(base_chart_node, LocalLayer::Base);
-        ui.window.set_pointer_transparent(base_chart_node, true);
-
-        let hover_chart_node = ui.mount_chart(
-            plot_host,
-            ChartContent::default(),
-            LayoutStyle::default().absolute().inset_all(px(0.0)),
-        );
-        ui.set_local_layer(hover_chart_node, LocalLayer::Overlay);
-        ui.window.set_pointer_transparent(hover_chart_node, true);
 
         let ch_vis = VisualStyle::default().with_background(p.text_muted.with_opacity(0.45));
         let crosshair_v = ui.mount_box(
@@ -499,7 +498,7 @@ impl ChartSurface {
         );
 
         let pill_vis = VisualStyle::default()
-            .with_background(blend_over(p.glass_floating, p.canvas))
+            .with_background(blend_over(p.glass_floating, p.window_backdrop))
             .with_radius(theme.radius.base);
 
         let ruler_pill = ui.mount_box(
@@ -602,7 +601,13 @@ impl ChartSurface {
             );
             ui.window.set_pointer_transparent(n, true);
             ui.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
-            FixedBoxText::new(n, SmolStr::new_static(""), &right_y_ts)
+            RetainedTextHandle::adopt(
+                n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                right_y_ts.clone(),
+            )
         });
 
         let mut end_pills = Vec::with_capacity(MAX_VISIBLE_SERIES);
@@ -636,7 +641,13 @@ impl ChartSurface {
             ui.window.set_pointer_transparent(txt_n, true);
             end_pills.push(EndPillSlot {
                 root: ep_root,
-                text: FixedBoxText::new(txt_n, SmolStr::new_static(""), &ep_ts),
+                text: RetainedTextHandle::adopt(
+                    txt_n,
+                    RetainedTextMode::FixedBox,
+                    TextRole::NumericCompact,
+                    SmolStr::new_static(""),
+                    ep_ts.clone(),
+                ),
                 shown: false,
                 last_y: f32::NAN,
                 last_color: None,
@@ -704,7 +715,13 @@ impl ChartSurface {
             );
             ui.window.set_pointer_transparent(n, true);
             ui.window.set_motion_scalar(n, PropertyKind::Opacity, 0.0);
-            FixedBoxText::new(n, SmolStr::new_static(""), &x_ts)
+            RetainedTextHandle::adopt(
+                n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                x_ts.clone(),
+            )
         });
 
         let hover_x_pill = ui.mount_box(
@@ -780,10 +797,7 @@ impl ChartSurface {
             left_y_ticks,
             left_y_shown: [false; MAX_Y_TICKS],
             left_y_last_y: [f32::NAN; MAX_Y_TICKS],
-            plot_host,
-            base_chart_node,
-            hover_chart_node,
-            hover_chart_non_empty: false,
+            plot_frame,
             crosshair_v,
             crosshair_h,
             crosshair_shown: false,
@@ -793,7 +807,13 @@ impl ChartSurface {
             ruler_start,
             ruler_end,
             ruler_pill,
-            ruler_pill_text: FixedBoxText::new(rp_txt_n, SmolStr::new_static(""), &rp_ts),
+            ruler_pill_text: RetainedTextHandle::adopt(
+                rp_txt_n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                rp_ts,
+            ),
             ruler_shown: false,
             last_ruler_up: None,
             last_ruler_pill_pos: (f32::NAN, f32::NAN),
@@ -803,7 +823,13 @@ impl ChartSurface {
             back_latest_btn,
             back_latest_visible: false,
             dist_kpi_wrap,
-            dist_kpi_text: FixedBoxText::new(dk_txt_n, SmolStr::new_static(""), &dk_ts),
+            dist_kpi_text: RetainedTextHandle::adopt(
+                dk_txt_n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                dk_ts,
+            ),
             dist_kpi_visible: false,
             overlay_slot,
             rendered_overlay: None,
@@ -818,7 +844,13 @@ impl ChartSurface {
             right_y_last_y: [f32::NAN; MAX_Y_TICKS],
             end_pills,
             hover_y_pill,
-            hover_y_text: FixedBoxText::new(hy_txt_n, SmolStr::new_static(""), &hy_ts),
+            hover_y_text: RetainedTextHandle::adopt(
+                hy_txt_n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                hy_ts,
+            ),
             hover_y_shown: false,
             x_axis_divider,
             x_bar,
@@ -827,7 +859,13 @@ impl ChartSurface {
             x_tick_shown: [false; MAX_X_TICKS],
             x_tick_last_x: [f32::NAN; MAX_X_TICKS],
             hover_x_pill,
-            hover_x_text: FixedBoxText::new(hx_txt_n, SmolStr::new_static(""), &hx_ts),
+            hover_x_text: RetainedTextHandle::adopt(
+                hx_txt_n,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                hx_ts,
+            ),
             hover_x_shown: false,
             hover_card,
             ruler_mode_flag,
@@ -844,15 +882,15 @@ impl ChartSurface {
     }
 
     pub const fn plot_host(&self) -> NodeId {
-        self.plot_host
+        self.plot_frame.plot_host()
     }
 
     pub const fn base_chart_node(&self) -> NodeId {
-        self.base_chart_node
+        self.plot_frame.base_canvas_node()
     }
 
     pub const fn hover_chart_node(&self) -> NodeId {
-        self.hover_chart_node
+        self.plot_frame.hover_canvas_node()
     }
 
     pub const fn crosshair_v(&self) -> NodeId {
@@ -921,7 +959,7 @@ impl ChartSurface {
 
     pub fn plot_size(&self, window: &Window) -> (f32, f32) {
         window
-            .node_geometry(self.plot_host)
+            .node_geometry(self.plot_frame.plot_host())
             .map_or((0.0, 0.0), |g| {
                 (
                     g.local_rect.size.width.0.max(0.0),
@@ -1021,10 +1059,10 @@ impl ChartSurface {
                 self.set_dist_kpi_visible(ui.window, false);
                 self.plot_drag_mode.set(0);
                 self.xaxis_dragging.set(false);
-                ui.window.release_pointer(self.plot_host);
+                ui.window.release_pointer(self.plot_frame.plot_host());
                 ui.window.release_pointer(self.x_axis_row);
                 let _ = ui.window.merge_inherited_patch(
-                    self.plot_host,
+                    self.plot_frame.plot_host(),
                     InheritedPatch {
                         cursor: InheritValue::Value(Cursor::Default),
                         ..Default::default()
@@ -1047,7 +1085,7 @@ impl ChartSurface {
                     .set_layout_style(self.x_axis_divider, x_axis_divider_layout());
                 let _ = ui.window.set_layout_style(self.x_bar, x_bar_layout());
                 let _ = ui.window.merge_inherited_patch(
-                    self.plot_host,
+                    self.plot_frame.plot_host(),
                     InheritedPatch {
                         cursor: InheritValue::Value(Cursor::Crosshair),
                         ..Default::default()
@@ -1170,20 +1208,21 @@ impl ChartSurface {
                         .with_radius(theme.radius.pill),
                 );
             }
-            let lbl_outcome = slot.label_text.sync_styled(
+            let lbl_outcome = slot.label_text.set_text_content(
                 window,
-                info.label.clone(),
-                legend_label_ts(theme, lbl_col),
+                TextContent::styled(info.label.clone(), legend_label_ts(theme, lbl_col)),
             );
-            if newly_activated || lbl_outcome != TextSyncOutcome::Unchanged {
+            if newly_activated || lbl_outcome != RetainedTextUpdate::Unchanged {
                 window.set_tooltip_when_truncated(
                     slot.root,
                     slot.label_text.node(),
                     Some(info.label.clone()),
                 );
             }
-            slot.value_text
-                .sync_styled(window, info.value.clone(), legend_val_ts(theme, val_col));
+            slot.value_text.set_text_content(
+                window,
+                TextContent::styled(info.value.clone(), legend_val_ts(theme, val_col)),
+            );
             if slot.last_a11y_label != info.label || slot.last_a11y_val != info.value {
                 slot.last_a11y_label = info.label.clone();
                 slot.last_a11y_val = info.value.clone();
@@ -1219,7 +1258,7 @@ impl ChartSurface {
         self.set_left_axis_visible(window, false);
         self.set_dist_kpi_visible(window, false);
         let content = std::mem::take(&mut scene.content);
-        window.set_chart(self.base_chart_node, content);
+        self.plot_frame.set_base_canvas(window, content);
 
         let right_ts = axis_tick_ts(theme, theme.palette.text_secondary, TextAlign::Start);
         let max_y = (canvas_h - Y_TICK_H_PX).max(0.0);
@@ -1235,7 +1274,10 @@ impl ChartSurface {
                 }
             });
             if let Some((tick, ty)) = show_tick {
-                self.right_y_ticks[i].sync_styled(window, tick.label.clone(), right_ts.clone());
+                self.right_y_ticks[i].set_text_content(
+                    window,
+                    TextContent::styled(tick.label.clone(), right_ts.clone()),
+                );
                 if !self.right_y_shown[i] || (self.right_y_last_y[i] - ty).abs() > 0.25 {
                     self.right_y_last_y[i] = ty;
                     window.set_motion_scalar(
@@ -1282,8 +1324,10 @@ impl ChartSurface {
                             .with_radius(theme.radius.base),
                     );
                 }
-                slot.text
-                    .sync_styled(window, pill.value_label.clone(), ep_ts.clone());
+                slot.text.set_text_content(
+                    window,
+                    TextContent::styled(pill.value_label.clone(), ep_ts.clone()),
+                );
                 if !slot.shown || (slot.last_y - py).abs() > 0.25 {
                     window.set_motion_scalar(slot.root, PropertyKind::TranslateY, py);
                     slot.last_y = py;
@@ -1324,7 +1368,7 @@ impl ChartSurface {
         }
 
         let content = std::mem::take(&mut scene.content);
-        window.set_chart(self.base_chart_node, content);
+        self.plot_frame.set_base_canvas(window, content);
 
         self.set_left_axis_visible(window, !scene.is_empty);
         let max_y = (canvas_h - Y_TICK_H_PX).max(0.0);
@@ -1342,7 +1386,10 @@ impl ChartSurface {
                 }
             });
             if let Some((tick, ty)) = show_tick {
-                self.left_y_ticks[i].sync_styled(window, tick.label.clone(), left_ts.clone());
+                self.left_y_ticks[i].set_text_content(
+                    window,
+                    TextContent::styled(tick.label.clone(), left_ts.clone()),
+                );
                 if !self.left_y_shown[i] || (self.left_y_last_y[i] - ty).abs() > 0.25 {
                     self.left_y_last_y[i] = ty;
                     window.set_motion_scalar(
@@ -1379,7 +1426,10 @@ impl ChartSurface {
                 }
             });
             if let Some((tick, ty)) = show_tick {
-                self.right_y_ticks[i].sync_styled(window, tick.label.clone(), right_ts.clone());
+                self.right_y_ticks[i].set_text_content(
+                    window,
+                    TextContent::styled(tick.label.clone(), right_ts.clone()),
+                );
                 if !self.right_y_shown[i] || (self.right_y_last_y[i] - ty).abs() > 0.25 {
                     self.right_y_last_y[i] = ty;
                     window.set_motion_scalar(
@@ -1413,10 +1463,12 @@ impl ChartSurface {
             let ev_lbl = lang.text("widget.prediction_market.chart.dist_ev_short");
             let p50_lbl = lang.text("widget.prediction_market.chart.dist_p50");
             let text = format_smolstr!("{ev_lbl} {ev} · {p50_lbl} {p50} · P25 {p25} · P75 {p75}");
-            self.dist_kpi_text.sync_styled(
+            self.dist_kpi_text.set_text_content(
                 window,
-                text,
-                axis_tick_ts(theme, theme.palette.text_primary, TextAlign::Start),
+                TextContent::styled(
+                    text,
+                    axis_tick_ts(theme, theme.palette.text_primary, TextAlign::Start),
+                ),
             );
             self.set_dist_kpi_visible(window, true);
         } else {
@@ -1438,12 +1490,9 @@ impl ChartSurface {
         canvas_h: f32,
     ) {
         if eval.series_values.is_empty() {
-            if self.hover_chart_non_empty {
-                self.hover_chart_non_empty = false;
-                window.set_chart(self.hover_chart_node, ChartContent::default());
-            }
+            self.plot_frame.clear_hover_canvas(window);
         } else {
-            let mut hover_discs = ChartContent::new();
+            let mut hover_discs = CanvasContent::new();
             let discs: Vec<DiscInstance> = eval
                 .series_values
                 .iter()
@@ -1456,8 +1505,7 @@ impl ChartSurface {
                 })
                 .collect();
             hover_discs.push_discs(discs);
-            self.hover_chart_non_empty = true;
-            window.set_chart(self.hover_chart_node, hover_discs);
+            self.plot_frame.set_hover_canvas(window, hover_discs);
         }
 
         let dpr = window.scale().value().max(1.0);
@@ -1474,7 +1522,7 @@ impl ChartSurface {
             window.set_motion_scalar(self.crosshair_h, PropertyKind::Opacity, 1.0);
         }
 
-        let plot_screen = window.node_screen_rect(self.plot_host);
+        let plot_screen = window.node_screen_rect(self.plot_frame.plot_host());
         if future_dimming && plot_screen.size.width.0 > 1.0 && plot_screen.size.height.0 > 1.0 {
             let mask_x = plot_screen.origin.x.0 + eval.snapped_x;
             let mask_w = (plot_screen.size.width.0 - eval.snapped_x).max(0.0);
@@ -1503,10 +1551,12 @@ impl ChartSurface {
                 (canvas_h - PILL_H_PX).max(0.0),
                 dpr,
             );
-            self.hover_y_text.sync_styled(
+            self.hover_y_text.set_text_content(
                 window,
-                first.formatted_value.clone(),
-                axis_tick_ts(theme, theme.palette.text_primary, TextAlign::Start),
+                TextContent::styled(
+                    first.formatted_value.clone(),
+                    axis_tick_ts(theme, theme.palette.text_primary, TextAlign::Start),
+                ),
             );
             window.set_motion_scalar(self.hover_y_pill, PropertyKind::TranslateY, hy);
             if !self.hover_y_shown {
@@ -1523,10 +1573,12 @@ impl ChartSurface {
             (canvas_w - HOVER_X_PILL_W_PX).max(0.0),
             dpr,
         );
-        self.hover_x_text.sync_styled(
+        self.hover_x_text.set_text_content(
             window,
-            eval.x_pill_label.clone(),
-            axis_tick_ts(theme, theme.palette.text_primary, TextAlign::Center),
+            TextContent::styled(
+                eval.x_pill_label.clone(),
+                axis_tick_ts(theme, theme.palette.text_primary, TextAlign::Center),
+            ),
         );
         window.set_motion_scalar(self.hover_x_pill, PropertyKind::TranslateX, hx);
         if !self.hover_x_shown {
@@ -1561,7 +1613,7 @@ impl ChartSurface {
         window.set_motion_scalar(self.crosshair_h, PropertyKind::TranslateY, cy);
 
         if self.hover_card.handle.is_visible() {
-            let plot_screen = window.node_screen_rect(self.plot_host);
+            let plot_screen = window.node_screen_rect(self.plot_frame.plot_host());
             let target_pt = LogicalPoint::new(
                 px(plot_screen.origin.x.0 + cx),
                 px(plot_screen.origin.y.0 + cy),
@@ -1585,7 +1637,7 @@ impl ChartSurface {
             self.clear_ruler(window);
             return;
         };
-        let plot_screen = window.node_screen_rect(self.plot_host);
+        let plot_screen = window.node_screen_rect(self.plot_frame.plot_host());
         if !(plot_screen.size.width.0 > 1.0 && plot_screen.size.height.0 > 1.0) {
             return;
         }
@@ -1661,13 +1713,15 @@ impl ChartSurface {
         let dur_str = format_duration_span(r.duration_ms);
         let pill_txt = format_smolstr!("Δ {delta_str} · {dur_str}");
         if color_changed {
-            self.ruler_pill_text.sync_styled(
+            self.ruler_pill_text.set_text_content(
                 window,
-                pill_txt,
-                axis_tick_ts(theme, col, TextAlign::Center).with_weight(600),
+                TextContent::styled(
+                    pill_txt,
+                    axis_tick_ts(theme, col, TextAlign::Center).with_weight(600),
+                ),
             );
         } else {
-            self.ruler_pill_text.sync_text(window, pill_txt);
+            self.ruler_pill_text.set_text(window, pill_txt.as_str());
         }
         let mid_x = 0.5 * (x0 + x1);
         let px_pos = clamp_f32(
@@ -1713,7 +1767,7 @@ impl ChartSurface {
     pub fn sync_book_projection_line(&mut self, window: &mut Window, proj_y: Option<f32>) {
         match proj_y {
             Some(y) if y.is_finite() => {
-                let r = window.node_screen_rect(self.plot_host);
+                let r = window.node_screen_rect(self.plot_frame.plot_host());
                 if r.size.width.0 > 1.0 && r.size.height.0 > 1.0 {
                     let cy = clamp_f32(y, 0.0, r.size.height.0);
                     window.set_motion_rect(
@@ -1738,10 +1792,7 @@ impl ChartSurface {
 
     pub fn clear_hover(&mut self, window: &mut Window, theme: &Theme) {
         self.last_hover_cursor_px = None;
-        if self.hover_chart_non_empty {
-            self.hover_chart_non_empty = false;
-            window.set_chart(self.hover_chart_node, ChartContent::default());
-        }
+        self.plot_frame.clear_hover_canvas(window);
         if self.crosshair_shown {
             self.crosshair_shown = false;
             window.set_motion_scalar(self.crosshair_v, PropertyKind::Opacity, 0.0);
@@ -1766,6 +1817,7 @@ impl ChartSurface {
     pub fn apply_theme_or_locale(&mut self, ui: &mut UiContext<'_>, lang: &LanguageState) {
         let theme = ui.theme.clone();
         let p = theme.palette;
+        self.plot_frame.sync_theme(ui.window, &theme);
         self.hover_card.handle.apply_theme(ui.window, &theme);
         self.back_latest_btn.sync_theme(ui.window, &theme);
         let bl_lbl = lang.text("widget.prediction_market.back_to_latest");
@@ -1773,7 +1825,7 @@ impl ChartSurface {
         ui.window
             .set_tooltip(self.back_latest_btn.root(), Some(bl_lbl));
         let pill_vis = VisualStyle::default()
-            .with_background(blend_over(p.glass_floating, p.canvas))
+            .with_background(blend_over(p.glass_floating, p.window_backdrop))
             .with_radius(theme.radius.base);
         let _ = ui
             .window
@@ -1830,7 +1882,7 @@ impl ChartSurface {
         self.suspend_loading(window);
         self.plot_drag_mode.set(0);
         self.xaxis_dragging.set(false);
-        window.release_pointer(self.plot_host);
+        window.release_pointer(self.plot_frame.plot_host());
         window.release_pointer(self.x_axis_row);
         self.hover_card.handle.unmount(window);
     }
@@ -1849,10 +1901,12 @@ impl ChartSurface {
             self.hover_card.handle.hide(window, theme);
             return;
         }
-        self.hover_card.time_text.sync_styled(
+        self.hover_card.time_text.set_text_content(
             window,
-            eval.x_pill_label.clone(),
-            axis_tick_ts(theme, theme.palette.text_muted, TextAlign::Start),
+            TextContent::styled(
+                eval.x_pill_label.clone(),
+                axis_tick_ts(theme, theme.palette.text_muted, TextAlign::Start),
+            ),
         );
 
         let lbl_ts = legend_label_ts(theme, theme.palette.text_secondary);
@@ -1881,10 +1935,14 @@ impl ChartSurface {
                             .with_radius(theme.radius.pill),
                     );
                 }
-                slot.label
-                    .sync_styled(window, sample.label.clone(), lbl_ts.clone());
-                slot.value
-                    .sync_styled(window, sample.formatted_value.clone(), val_ts.clone());
+                slot.label.set_text_content(
+                    window,
+                    TextContent::styled(sample.label.clone(), lbl_ts.clone()),
+                );
+                slot.value.set_text_content(
+                    window,
+                    TextContent::styled(sample.formatted_value.clone(), val_ts.clone()),
+                );
             } else if slot.shown {
                 slot.shown = false;
                 let _ = window.set_layout_style(slot.row, LayoutStyle::default().display_none());
@@ -1899,13 +1957,15 @@ impl ChartSurface {
                     "Δ {delta_s} · {dur_s} ({})",
                     lang.text("widget.prediction_market.chart.ruler_esc_hint")
                 );
-                self.hover_card.ruler_text.sync_styled(
+                self.hover_card.ruler_text.set_text_content(
                     window,
-                    txt,
-                    axis_tick_ts(
-                        theme,
-                        theme.market_color(r.delta_pp >= 0.0),
-                        TextAlign::Start,
+                    TextContent::styled(
+                        txt,
+                        axis_tick_ts(
+                            theme,
+                            theme.market_color(r.delta_pp >= 0.0),
+                            TextAlign::Start,
+                        ),
                     ),
                 );
                 if !self.hover_card.ruler_shown {
@@ -1931,7 +1991,7 @@ impl ChartSurface {
             }
         }
 
-        let plot_screen = window.node_screen_rect(self.plot_host);
+        let plot_screen = window.node_screen_rect(self.plot_frame.plot_host());
         let pt = LogicalPoint::new(
             px(plot_screen.origin.x.0 + cursor_x),
             px(plot_screen.origin.y.0 + cursor_y),
@@ -1961,7 +2021,10 @@ impl ChartSurface {
                 continue;
             }
             last_right = tx + X_TICK_W_PX;
-            self.x_ticks[used].sync_styled(window, tick.label.clone(), x_ts.clone());
+            self.x_ticks[used].set_text_content(
+                window,
+                TextContent::styled(tick.label.clone(), x_ts.clone()),
+            );
             if !self.x_tick_shown[used] || (self.x_tick_last_x[used] - tx).abs() > 0.25 {
                 self.x_tick_last_x[used] = tx;
                 window.set_motion_scalar(self.x_ticks[used].node(), PropertyKind::TranslateX, tx);
@@ -2422,7 +2485,13 @@ fn mount_chart_hover_card(ui: &mut UiContext<'_>) -> ChartHoverCardState {
                 LayoutStyle::default().width_percent(1.0).height(px(16.0)),
             );
             ctx.window.set_pointer_transparent(tn, true);
-            time_slot = Some(FixedBoxText::new(tn, SmolStr::new_static(""), &time_ts));
+            time_slot = Some(RetainedTextHandle::adopt(
+                tn,
+                RetainedTextMode::FixedBox,
+                TextRole::NumericCompact,
+                SmolStr::new_static(""),
+                time_ts.clone(),
+            ));
 
             for _ in 0..MAX_VISIBLE_SERIES {
                 let row = ctx.mount_box(
@@ -2473,8 +2542,20 @@ fn mount_chart_hover_card(ui: &mut UiContext<'_>) -> ChartHoverCardState {
                 rows.push(HoverCardRowSlot {
                     row,
                     dot,
-                    label: FixedBoxText::new(ln, SmolStr::new_static(""), &lbl_ts),
-                    value: FixedBoxText::new(vn, SmolStr::new_static(""), &val_ts),
+                    label: RetainedTextHandle::adopt(
+                        ln,
+                        RetainedTextMode::FixedBox,
+                        TextRole::CompactLabel,
+                        SmolStr::new_static(""),
+                        lbl_ts.clone(),
+                    ),
+                    value: RetainedTextHandle::adopt(
+                        vn,
+                        RetainedTextMode::FixedBox,
+                        TextRole::NumericCompact,
+                        SmolStr::new_static(""),
+                        val_ts.clone(),
+                    ),
                     shown: false,
                     last_dot_col: None,
                 });
@@ -2495,7 +2576,13 @@ fn mount_chart_hover_card(ui: &mut UiContext<'_>) -> ChartHoverCardState {
             ctx.window.set_pointer_transparent(rn, true);
             ruler_pair = Some((
                 ruler_row,
-                FixedBoxText::new(rn, SmolStr::new_static(""), &time_ts),
+                RetainedTextHandle::adopt(
+                    rn,
+                    RetainedTextMode::FixedBox,
+                    TextRole::NumericCompact,
+                    SmolStr::new_static(""),
+                    time_ts.clone(),
+                ),
             ));
         });
 

@@ -11,9 +11,9 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui::{
-    chart::ChartLayer,
+    canvas::CanvasLayer,
+    controls::icon::IconName,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
-    kit::icon::IconName,
     math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
     text::shaper::{TextAlign, TextOverflow},
     theme::MarketColorScheme,
@@ -114,19 +114,13 @@ fn is_descendant(window: &ui::app::Window, mut node: NodeId, ancestor: NodeId) -
     }
 }
 
-fn drag_fo_scrollbar(
-    harness: &mut WidgetHarness,
-    sb: &ui::controls::scrollbar::OverlayScrollbarHandle,
-    dy: f32,
-) {
-    let dpr = harness.window().scale().value().max(1.0);
-    let hit_ov = harness
-        .window()
-        .node_motion(sb.hit_target())
-        .rect_override()
-        .expect("hit target rect");
-    let cx = (hit_ov[0] + hit_ov[2] * 0.5) / dpr;
-    let cy = (hit_ov[1] + hit_ov[3] * 0.5) / dpr;
+fn drag_lane_scrollbar(harness: &mut WidgetHarness, viewport_node: NodeId, dy: f32) {
+    let vp_rect = harness.rect_of(viewport_node);
+    let cx = vp_rect.origin.x.value() + vp_rect.size.width.value()
+        - ui::controls::scroll_area::ScrollbarMetrics::HIT_TARGET_THICKNESS_PX * 0.5;
+    let cy = vp_rect.origin.y.value()
+        + ui::controls::scroll_area::ScrollbarMetrics::EDGE_INSET_PX
+        + 10.0;
     let start = LogicalPoint::new(px(cx), px(cy));
     let end = LogicalPoint::new(px(cx), px(cy + dy));
     harness.headless.inject_input(
@@ -623,11 +617,12 @@ fn toolbar_funnel_button_and_narrow_320_always_visible() {
         h.rect_of(split_glyph).size,
         LogicalSize::new(px(16.0), px(16.0))
     );
-    let ChartLayer::Bars(split_bars) = &h.window().chart_content(split_glyph).unwrap().layers[0]
+    let CanvasLayer::Bars(split_bars) = &h.window().canvas_content(split_glyph).unwrap().layers[0]
     else {
         panic!("expected Bars layer for split glyph");
     };
-    let ChartLayer::Bars(uni_bars) = &h.window().chart_content(uni_glyph).unwrap().layers[0] else {
+    let CanvasLayer::Bars(uni_bars) = &h.window().canvas_content(uni_glyph).unwrap().layers[0]
+    else {
         panic!("expected Bars layer for unified glyph");
     };
     assert_eq!(split_bars.len(), 8);
@@ -1444,7 +1439,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
         h.host.current_theme(reactive)
     };
     let jump_vis = h.window().visual_style(jump_pill).expect("jump pill vis");
-    assert_eq!(jump_vis.border.width, px(0.0));
+    assert_eq!(jump_vis.border.width, px(1.0));
     assert_eq!(
         jump_vis.corner_radius,
         CornerRadii::all(jump_theme.radius.base)
@@ -1490,7 +1485,7 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     );
     assert_eq!(
         h.window().node_motion(edge_node).opacity.unwrap_or(0.0),
-        1.0
+        0.0
     );
 
     h.hover(cx, slot_rect.origin.y.value() + 90.0);
@@ -2301,20 +2296,19 @@ fn floating_scrollbar_drag_split_hiding_and_last_row_reachability() {
     });
     h.pump_until_idle(60);
 
-    let (primary_sb, split_short_sb, split_long_sb, split_btn) = {
+    let (primary_vp, split_short_vp, split_btn) = {
         let w = widget_ref(&h);
+        assert!(w.is_lane_scrollbar_visible(StreamLane::Primary));
+        assert!(!w.is_lane_scrollbar_visible(StreamLane::SplitShort));
+        assert!(!w.is_lane_scrollbar_visible(StreamLane::SplitLong));
         (
-            w.lane_scrollbar(StreamLane::Primary).clone(),
-            w.lane_scrollbar(StreamLane::SplitShort).clone(),
-            w.lane_scrollbar(StreamLane::SplitLong).clone(),
+            w.lane_viewport_node(StreamLane::Primary),
+            w.lane_viewport_node(StreamLane::SplitShort),
             w.mode_button_node(LiquidationsDisplayMode::Split),
         )
     };
-    assert!(primary_sb.is_visible());
-    assert!(!split_short_sb.is_visible());
-    assert!(!split_long_sb.is_visible());
 
-    drag_fo_scrollbar(&mut h, &primary_sb, 500.0);
+    drag_lane_scrollbar(&mut h, primary_vp, 500.0);
     assert!(widget_ref(&h).scroll_state(StreamLane::Primary).offset > 0);
     assert_contains_text(h.window(), "60000.0");
 
@@ -2325,11 +2319,11 @@ fn floating_scrollbar_drag_split_hiding_and_last_row_reachability() {
 
     h.click_node(split_btn);
     h.pump_until_idle(60);
-    assert!(!primary_sb.is_visible());
-    assert!(split_short_sb.is_visible());
-    assert!(split_long_sb.is_visible());
+    assert!(!widget_ref(&h).is_lane_scrollbar_visible(StreamLane::Primary));
+    assert!(widget_ref(&h).is_lane_scrollbar_visible(StreamLane::SplitShort));
+    assert!(widget_ref(&h).is_lane_scrollbar_visible(StreamLane::SplitLong));
 
-    drag_fo_scrollbar(&mut h, &split_short_sb, 500.0);
+    drag_lane_scrollbar(&mut h, split_short_vp, 500.0);
     assert!(widget_ref(&h).scroll_state(StreamLane::SplitShort).offset > 0);
     assert_eq!(widget_ref(&h).scroll_state(StreamLane::SplitLong).offset, 0);
 }
@@ -2692,7 +2686,7 @@ fn hover_card_layout_long_symbol_badges_venue_row_and_locale_parity() {
         let row_node = widget_ref(harness)
             .lane_row_node(StreamLane::Primary, slot)
             .expect("lane row node");
-        let r = harness.rect_of(row_node);
+        let r = harness.visual_rect_of(row_node);
         harness.hover(
             r.origin.x.value() + r.size.width.value() * 0.5,
             r.origin.y.value() + r.size.height.value() * 0.5,
@@ -3171,7 +3165,7 @@ fn first_hover_full_row_damage_and_pixel_readback_1x_and_1_5x() {
         );
 
         let slot_r = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::Primary));
-        let row3_r = h.rect_of(
+        let row3_r = h.visual_rect_of(
             widget_ref(&h)
                 .lane_row_node(StreamLane::Primary, 3)
                 .expect("row 3"),
@@ -3419,7 +3413,7 @@ fn hover_between_rows_then_leave_push_and_reenter_1_25x() {
 
     let slot_r = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::Primary));
     let row_center = |harness: &WidgetHarness, slot_idx: usize| -> LogicalPoint {
-        let rr = harness.rect_of(
+        let rr = harness.visual_rect_of(
             widget_ref(harness)
                 .lane_row_node(StreamLane::Primary, slot_idx)
                 .expect("row"),
@@ -3470,7 +3464,7 @@ fn hover_between_rows_then_leave_push_and_reenter_1_25x() {
     );
 
     let dpr = h.window().scale().value();
-    let row3_r = h.rect_of(
+    let row3_r = h.visual_rect_of(
         widget_ref(&h)
             .lane_row_node(StreamLane::Primary, 3)
             .expect("row 3"),

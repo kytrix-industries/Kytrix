@@ -5,18 +5,19 @@ use std::{
 };
 
 use ui::{
+    context::{UiContext, WindowBackdropRoot},
     controls::{
         button::ButtonTone,
         feedback::{ToastHost, ToastItem, ToastTone},
+        icon::IconName,
         menu::{ContextMenu, DropdownMenu, MenuEntry, MenuItem},
         overlay::{ConfirmDialog, HoverCard, ModalPreset, ModalShell, Popover},
         select::{Combobox, MultiCombobox, MultiSelect, Select, SelectOption},
         tooltip::Tooltip,
     },
     event::{InputKind, KeyCode, Modifiers, PointerButton},
-    headless::{HeadlessApp, HeadlessBackend},
+    headless::{HeadlessApp, HeadlessBackend, dump_dom_nodes},
     interaction::{PopupAlign, PopupSide},
-    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
     theme::{ControlSize, MarketColorScheme, Theme, ThemeConfig},
@@ -40,7 +41,7 @@ fn portal_survival_modal_confirm_dialog_and_toast_lifecycle() {
     let (mut toasts, t1_id, modal, non_dism_dlg, dlg) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let _root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let _root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let mut toasts = ToastHost::mount(&mut ctx);
         assert!(toasts.is_empty());
         let t1_id = toasts.push(
@@ -224,7 +225,7 @@ fn select_combobox_multiselect_and_multicombobox_exhaustive() {
     let (mut sel, icon_sel, mut cb, mut ms, mut mc) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().row().gap(px(12.0), px(0.0)),
         );
@@ -448,7 +449,7 @@ fn dropdown_context_menu_popover_hover_card_and_tooltip_lifecycle() {
     let (anchor, ctx_target, dd, ctx_menu, pop_once, mut pop, mut hc) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().column().gap(px(0.0), px(8.0)),
         );
@@ -685,7 +686,7 @@ fn select_dynamic_trigger_icon_shows_hides_and_tints() {
     let (mut venue_sel, mut ghost_lead_sel, mut icon_only_sel, mut plain_sel) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default()
                 .row()
@@ -918,7 +919,7 @@ fn select_fill_width_expands_and_ellipsizes_narrow() {
     let (bar, right_sib, mut fill_sel, mut bare_fill_sel) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default()
                 .column()
@@ -1070,7 +1071,7 @@ fn modal_shell_flush_body_removes_body_padding() {
     let (default_modal, default_child) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let _root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let _root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
         let modal = ModalShell::new("Default")
             .preset(ModalPreset::Form)
             .animate_enter(false)
@@ -1149,7 +1150,7 @@ fn combobox_clearable_placeholder_sync_theme_and_zero_churn() {
     let (mut cb, cb_legacy) = {
         let w = app.window_mut(wid).expect("w");
         let mut ctx = UiContext::new(w, Arc::clone(&theme));
-        let root = CanvasRoot::mount(
+        let root = WindowBackdropRoot::mount(
             &mut ctx,
             LayoutStyle::default().row().gap(px(12.0), px(0.0)),
         );
@@ -1266,4 +1267,85 @@ fn combobox_clearable_placeholder_sync_theme_and_zero_churn() {
         assert!(!cb.set_placeholder(w, "dead"));
         cb.sync_theme(w, &asia_theme);
     }
+}
+
+#[test]
+fn persistent_hover_card_hidden_has_zero_backdrop_blurs_and_accurate_dom_visibility() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "persistent-hc-blur",
+            LogicalSize::new(px(480.0), px(320.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    let mut hc = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let _root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        HoverCard::new()
+            .width(px(180.0))
+            .animate_enter(false)
+            .mount_persistent(&mut ctx, |c, root| {
+                c.mount_box(
+                    root,
+                    LayoutStyle::default().size(px(160.0), px(48.0)),
+                    Default::default(),
+                );
+            })
+    };
+    let _ = app.step_window(wid, 16.0).expect("init hidden");
+    assert_eq!(app.inspect_scene(wid).expect("snap").backdrop_blur_count, 0);
+    let dom_hidden = dump_dom_nodes(app.window(wid).expect("w"));
+    assert!(
+        !dom_hidden
+            .iter()
+            .find(|n| n.id == hc.root())
+            .expect("hc")
+            .visible
+    );
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        hc.show_at_point(w, LogicalPoint::new(px(100.0), px(100.0)), None, &theme);
+    }
+    let show_out = app.step_window(wid, 16.0).expect("show");
+    assert!(!show_out.did_layout);
+    assert_eq!(app.inspect_scene(wid).expect("snap").backdrop_blur_count, 1);
+    let dom_shown = dump_dom_nodes(app.window(wid).expect("w"));
+    assert!(
+        dom_shown
+            .iter()
+            .find(|n| n.id == hc.root())
+            .expect("hc")
+            .visible
+    );
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        hc.show_at_point(w, LogicalPoint::new(px(140.0), px(120.0)), None, &theme);
+    }
+    let move_out = app.step_window(wid, 16.0).expect("move while visible");
+    assert!(move_out.motion_only_update);
+    assert!(!move_out.did_layout && !move_out.did_paint);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        hc.hide(w, &theme);
+    }
+    let hide_out = app.step_window(wid, 16.0).expect("hide");
+    assert!(!hide_out.did_layout);
+    assert_eq!(app.inspect_scene(wid).expect("snap").backdrop_blur_count, 0);
+    let dom_after_hide = dump_dom_nodes(app.window(wid).expect("w"));
+    assert!(
+        !dom_after_hide
+            .iter()
+            .find(|n| n.id == hc.root())
+            .expect("hc")
+            .visible
+    );
 }

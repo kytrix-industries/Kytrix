@@ -1904,7 +1904,7 @@ impl MotionTable {
                     union_phys_rect(self.meta[own as usize].extra_rect, r);
             }
         }
-        for c in &dl.charts {
+        for c in &dl.canvases {
             let own = self.own_slot_for(c.motion_id);
             if own != 0 && !c.tess.vertices.is_empty() {
                 let (mut x0, mut y0, mut x1, mut y1) = (
@@ -1929,7 +1929,7 @@ impl MotionTable {
                     union_phys_rect(self.meta[own as usize].extra_rect, r);
             }
         }
-        for g in &dl.chart_glows {
+        for g in &dl.canvas_glows {
             let own = self.own_slot_for(g.motion_id);
             if own != 0 {
                 let raw = [

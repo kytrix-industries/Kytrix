@@ -7,9 +7,9 @@ use smallvec::SmallVec;
 use crate::{
     animation::{MotionTable, NodeMotionSnapshot},
     app::Window,
-    chart::GpuChartGlow,
+    canvas::GpuCanvasGlow,
     color::Color,
-    kit::icon::{IconName, rasterize_icon},
+    controls::icon::{IconName, rasterize_icon},
     math::{Affine2D, CornerRadii, LogicalRect, Vec2, fin_f32, nn_f32, px, snap_hairline_px},
     resources::{DecodedImage, ImageFit, ResourceId},
     style::{Clip, GradientKind, NodeStateStyle, ShadowStyle, VisualStyle},
@@ -26,7 +26,7 @@ pub type BackdropBlurItem = platform_desktop_render::packet::BackdropBlurItem;
 pub type TexQuad = platform_desktop_render::packet::TexQuad;
 pub type GpuBrandLoader = platform_desktop_render::packet::GpuBrandLoader;
 pub type TexSource = platform_desktop_render::packet::TexSource;
-pub type ChartDrawItem = platform_desktop_render::packet::ChartDrawItem;
+pub type CanvasDrawItem = platform_desktop_render::packet::CanvasDrawItem;
 pub type RenderBatch = platform_desktop_render::packet::RenderBatch;
 #[cfg(test)]
 pub type BatchPlan = platform_desktop_render::packet::BatchPlan;
@@ -39,8 +39,8 @@ pub struct DisplayList {
     pub clips: Vec<GpuClipEntry>,
     pub quads: Vec<EffectQuad>,
     pub tex_quads: Vec<TexQuad>,
-    pub charts: Vec<ChartDrawItem>,
-    pub chart_glows: Vec<GpuChartGlow>,
+    pub canvases: Vec<CanvasDrawItem>,
+    pub canvas_glows: Vec<GpuCanvasGlow>,
     pub images: Vec<(ResourceId, Arc<DecodedImage>)>,
     pub backdrop_blurs: Vec<BackdropBlurItem>,
     pub brand_loaders: Vec<GpuBrandLoader>,
@@ -63,8 +63,8 @@ impl DisplayList {
         self.clips.clear();
         self.quads.clear();
         self.tex_quads.clear();
-        self.charts.clear();
-        self.chart_glows.clear();
+        self.canvases.clear();
+        self.canvas_glows.clear();
         self.images.clear();
         self.image_index.clear();
         self.backdrop_blurs.clear();
@@ -171,24 +171,24 @@ impl DisplayList {
             });
         }
     }
-    pub fn emit_chart(&mut self, mut c: ChartDrawItem) {
+    pub fn emit_canvas(&mut self, mut c: CanvasDrawItem) {
         if !c.tess.is_empty() {
             c.clip_id = self.current_clip();
             self.items
-                .push(RenderBatch::Chart(self.charts.len() as u32));
-            self.charts.push(c);
+                .push(RenderBatch::Canvas(self.canvases.len() as u32));
+            self.canvases.push(c);
         }
     }
-    pub fn emit_chart_glow(&mut self, mut g: GpuChartGlow) {
+    pub fn emit_canvas_glow(&mut self, mut g: GpuCanvasGlow) {
         g.clip_id = self.current_clip();
-        let idx = self.chart_glows.len() as u32;
-        self.chart_glows.push(g);
-        if let Some(RenderBatch::ChartGlows { start, count }) = self.items.last_mut()
+        let idx = self.canvas_glows.len() as u32;
+        self.canvas_glows.push(g);
+        if let Some(RenderBatch::CanvasGlows { start, count }) = self.items.last_mut()
             && *start + *count == idx
         {
             *count += 1;
         } else {
-            self.items.push(RenderBatch::ChartGlows {
+            self.items.push(RenderBatch::CanvasGlows {
                 start: idx,
                 count: 1,
             });
@@ -245,8 +245,8 @@ impl DisplayList {
             clips: &self.clips,
             quads: &self.quads,
             tex_quads: &self.tex_quads,
-            charts: &self.charts,
-            chart_glows: &self.chart_glows,
+            canvases: &self.canvases,
+            canvas_glows: &self.canvas_glows,
             images: &self.images,
             backdrop_blurs: &self.backdrop_blurs,
             brand_loaders: &self.brand_loaders,
@@ -368,7 +368,7 @@ impl Painter<'_> {
             has_vis_out,
             vis_focus_ring,
             radii,
-            vis_opt,
+            has_box_paint,
             kind,
             child_cnt,
             editor_descendants,
@@ -412,7 +412,6 @@ impl Painter<'_> {
                 || vs.gradient.is_some()
                 || (vs.border.width.0 > 0.0 && !vs.border.color.is_transparent())
                 || vs.shadow.is_some();
-            let vis_opt = has_box_paint.then(|| Arc::clone(&c.visual_style));
             (
                 c.layout_style.clip,
                 c.geometry,
@@ -422,7 +421,7 @@ impl Painter<'_> {
                 has_vis_out,
                 vs.focus_ring,
                 vs.corner_radius,
-                vis_opt,
+                has_box_paint,
                 c.kind,
                 c.children.len(),
                 c.editor_descendants,
@@ -435,6 +434,11 @@ impl Painter<'_> {
                 align_self,
             )
         };
+        let (snap, has_binding, active_opacity, affine_anim) =
+            self.w.timeline().node_paint_motion(node);
+        if has_binding && snap.opacity.is_some_and(|o| o <= 0.0) && !active_opacity {
+            return;
+        }
         let dr = [
             geom.physical_rect[0] - (w.scroll.x * dpr).round(),
             geom.physical_rect[1] - (w.scroll.y * dpr).round(),
@@ -452,11 +456,6 @@ impl Painter<'_> {
         };
         let static_tf = vis_transform.to_affine(lr);
         let has_static_tf = !static_tf.is_identity();
-        let (snap, has_binding, active_opacity, affine_anim) =
-            self.w.timeline().node_paint_motion(node);
-        if has_binding && snap.opacity.is_some_and(|o| o <= 0.0) && !active_opacity {
-            return;
-        }
         let has_out = has_vis_out || st.has_out;
         if clip != Clip::None
             && editor_descendants == 0
@@ -471,10 +470,12 @@ impl Painter<'_> {
             self.w.record_culled_clip_root(node);
             return;
         }
+        let vis_opt = has_box_paint
+            .then(|| Arc::clone(&self.w.tree().slot(node).expect("live node").visual_style));
         let anim_layer = snap.opacity.is_some_and(|o| o < 0.999) || active_opacity;
         let layer = !has_bd && child_cnt > 0 && (node_op < 0.999 || anim_layer);
         let need_slot =
-            has_binding || st.present || has_static_tf || (layer && w.inherit_slot != 0);
+            has_binding || st.has_targets || has_static_tf || (layer && w.inherit_slot != 0);
         let (own_slot, inherit_slot, layer_slot) = if need_slot {
             let static_phys = if has_static_tf {
                 Affine2D {
@@ -556,7 +557,7 @@ impl Painter<'_> {
         let is_fg_tinted = matches!(kind, NodeKind::Image(_) | NodeKind::Text(_));
         let needs_box_visual = vis_opt.is_some()
             || (!is_fg_tinted
-                && (st.present || snap.fill.is_some() || snap.border_color.is_some()));
+                && (st.has_targets || snap.fill.is_some() || snap.border_color.is_some()));
         if needs_box_visual && (on_screen || has_out || has_bd) {
             let active_shadow = (!is_fg_tinted)
                 .then(|| self.w.resolved_state_shadow(node))
@@ -662,14 +663,14 @@ impl Painter<'_> {
                     inherit_slot,
                 );
             }
-            NodeKind::Image(_) if on_screen && (eff_op > 0.0 || has_binding || st.present) => {
+            NodeKind::Image(_) if on_screen && (eff_op > 0.0 || has_binding || st.has_targets) => {
                 self.emit_image(node, dr, dev_r, eff_op, own_slot)
             }
-            NodeKind::Chart(_) if on_screen => {
+            NodeKind::Canvas(_) if on_screen => {
                 let scale = self.w.scale();
                 if let Some(tess) = self
                     .w
-                    .charts_mut()
+                    .canvases_mut()
                     .get_or_tessellate(node, lr.origin, scale)
                     && tess.has_content()
                 {
@@ -677,13 +678,15 @@ impl Painter<'_> {
                     if !tess.glows.is_empty() {
                         for &(mut glow) in &tess.glows {
                             glow.motion_id = inherit_slot;
-                            self.w.display_list_mut().emit_chart_glow(glow);
+                            self.w.display_list_mut().emit_canvas_glow(glow);
                         }
                     }
                     if !tess.is_empty() {
-                        self.w.display_list_mut().emit_chart(ChartDrawItem {
+                        let bounds = tess.bounds;
+                        self.w.display_list_mut().emit_canvas(CanvasDrawItem {
                             clip_id,
                             motion_id: inherit_slot,
+                            bounds,
                             tess,
                         });
                     }
@@ -1378,7 +1381,7 @@ fn emit_glyphs_into(
 
 #[derive(Clone, Copy, Default)]
 struct PaintStateMeta {
-    present: bool,
+    has_targets: bool,
     has_out: bool,
     animates_fill: bool,
     animates_border: bool,
@@ -1389,11 +1392,32 @@ struct PaintStateMeta {
 impl PaintStateMeta {
     #[inline]
     fn from_style(style: &NodeStateStyle) -> Self {
+        let mut has_targets = false;
+        let mut has_shadow = false;
+        let mut animates_fill = false;
+        let mut animates_border = false;
+        for t in style.targets() {
+            if t.fill.is_some() {
+                has_targets = true;
+                animates_fill = true;
+            }
+            if t.border_color.is_some() {
+                has_targets = true;
+                animates_border = true;
+            }
+            if t.shadow.is_some() {
+                has_targets = true;
+                has_shadow = true;
+            }
+            if t.scale.is_some() || t.translate_y.is_some() || t.opacity.is_some() {
+                has_targets = true;
+            }
+        }
         Self {
-            present: true,
-            has_out: style.focus_ring.is_some() || style.targets().any(|t| t.shadow.is_some()),
-            animates_fill: style.animates_fill(),
-            animates_border: style.animates_border(),
+            has_targets,
+            has_out: style.focus_ring.is_some() || has_shadow,
+            animates_fill,
+            animates_border,
             match_focus_within: style.match_focus_within,
             focus_ring: style.focus_ring,
         }
