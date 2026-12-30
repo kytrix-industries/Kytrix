@@ -2693,6 +2693,7 @@ fn probe_row_hover_rc_cell_sync_countdown_tall_short_same_xy_scroll_rehover() {
 
     h.wheel_px(re_follow_x, tall_cursor_y, 0.0, 20.0, Modifiers::empty());
     assert!(widget_ref(&h).view().row_hover_card_root().is_none());
+    h.pump_frames(20, 16.6);
     assert_eq!(
         h.window().node_motion(card_root).opacity.unwrap_or(1.0),
         0.0

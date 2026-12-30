@@ -1341,7 +1341,6 @@ struct TableSharedInteraction {
     active_drag: bool,
     drag_info: Option<ActiveTableDrag>,
     dragging_flag: Rc<Cell<bool>>,
-    last_pointer_pos: Option<LogicalPoint>,
 }
 
 impl Default for TableSharedInteraction {
@@ -1361,7 +1360,6 @@ impl Default for TableSharedInteraction {
             active_drag: false,
             drag_info: None,
             dragging_flag: Rc::new(Cell::new(false)),
-            last_pointer_pos: None,
         }
     }
 }
@@ -1510,13 +1508,13 @@ impl TableViewDom {
             }
         })
         .on_hover(move |hit| {
-            let (next_row, next_topic, pt) = {
+            let (next_topic, pt) = {
                 let mut st = sh_hov.borrow_mut();
                 if st.active_drag {
                     return;
                 }
-                let next_row = hit.map(|(_, idx, _)| idx);
-                let next_topic = hit.and_then(|(k, _, _)| match *k {
+                let next_row = hit.map(|ev| ev.row_index);
+                let next_topic = hit.and_then(|ev| match *ev.key {
                     TableRowKey::Item(topic) => Some(topic),
                     TableRowKey::Category(_) => None,
                 });
@@ -1526,29 +1524,38 @@ impl TableViewDom {
                 if changed {
                     st.hover_dirty = true;
                 }
-                let point = next_topic.and_then(|_| {
-                    st.last_pointer_pos.or_else(|| {
-                        hit.map(|(_, _, r)| {
-                            LogicalPoint::new(
-                                px(r.origin.x.0 + r.size.width.0 * 0.5),
-                                px(r.origin.y.0 + r.size.height.0 * 0.5),
-                            )
-                        })
-                    })
-                });
-                (next_row, next_topic, point)
+                let point = next_topic.and_then(|_| hit.map(|ev| ev.cursor));
+                (next_topic, point)
             };
-            let _ = next_row;
             push_action(
                 &a_hov,
                 &d_hov,
                 ViewAction::HoverTopic {
                     topic: next_topic,
-                    anchor: None,
                     point: pt,
                     enable_preview: true,
                 },
             );
+        })
+        .on_hover_move({
+            let sh_hm = Rc::clone(&shared);
+            let a_hm = Rc::clone(actions);
+            let d_hm = dispatcher.clone();
+            move |ev| {
+                if sh_hm.borrow().active_drag {
+                    return;
+                }
+                if let TableRowKey::Item(topic) = *ev.key {
+                    push_action(
+                        &a_hm,
+                        &d_hm,
+                        ViewAction::HoverMove {
+                            topic,
+                            point: ev.cursor,
+                        },
+                    );
+                }
+            }
         })
         .on_scroll(move |next_px| {
             sh_sc.borrow_mut().scroll_px = next_px;
@@ -1610,7 +1617,6 @@ impl TableViewDom {
 
         wire_drag_and_pointer_events(
             ctx,
-            list_root,
             hover_drag_handle,
             drag_indicator,
             Rc::clone(&shared),
@@ -2442,44 +2448,12 @@ fn target_vis_pos_in_band(
 
 fn wire_drag_and_pointer_events(
     ctx: &mut UiContext<'_>,
-    list_root: NodeId,
     hover_drag_handle: NodeId,
     drag_indicator: NodeId,
     shared: Rc<RefCell<TableSharedInteraction>>,
     actions: &ActionSink,
     dispatcher: &Dispatcher,
 ) {
-    let sh_cap = Rc::clone(&shared);
-    let a_cap = Rc::clone(actions);
-    let d_cap = dispatcher.clone();
-    ctx.window
-        .on_event(list_root, EventPhase::Capture, move |ev, _| {
-            if let RoutedEvent::PointerMove { position, .. } = ev.event {
-                let re_hover = {
-                    let mut st = sh_cap.borrow_mut();
-                    st.last_pointer_pos = Some(position);
-                    if st.active_drag {
-                        None
-                    } else {
-                        st.hovered_topic
-                    }
-                };
-                if let Some(topic) = re_hover {
-                    push_action(
-                        &a_cap,
-                        &d_cap,
-                        ViewAction::HoverTopic {
-                            topic: Some(topic),
-                            anchor: None,
-                            point: Some(position),
-                            enable_preview: true,
-                        },
-                    );
-                }
-            }
-            Propagation::Continue
-        });
-
     let sh_dh = Rc::clone(&shared);
     let a_dh = Rc::clone(actions);
     let d_dh = dispatcher.clone();

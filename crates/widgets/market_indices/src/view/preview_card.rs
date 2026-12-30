@@ -19,7 +19,6 @@ use ui::{
         surface::Separator,
         text::{RetainedText, RetainedTextHandle, RetainedTextMode},
     },
-    interaction::{PopupAlign, PopupSide},
     math::{LogicalPoint, px},
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -60,7 +59,6 @@ pub struct PreviewCardDom {
     countdown_val: RetainedTextHandle,
     kv_rows: [KvRowDom; KV_COUNT],
     pending_topic: Option<TopicIdx>,
-    pending_anchor: Option<NodeId>,
     pending_point: Option<LogicalPoint>,
     hover_entered_at_s: Option<f64>,
     active_topic: Option<TopicIdx>,
@@ -75,13 +73,8 @@ impl PreviewCardDom {
         let sp = ctx.theme.spacing;
 
         let mut built = None;
-        let handle = HoverCard::new()
-            .side(PopupSide::Right)
-            .align(PopupAlign::Start)
-            .offset(12.0)
-            .margin(8.0)
+        let handle = HoverCard::cursor_follow()
             .width(px(CARD_WIDTH_PX))
-            .animate_enter(false)
             .mount_persistent(ctx, |c, root| {
                 let hdr = c.mount_box(
                     root,
@@ -318,7 +311,6 @@ impl PreviewCardDom {
             countdown_val,
             kv_rows,
             pending_topic: None,
-            pending_anchor: None,
             pending_point: None,
             hover_entered_at_s: None,
             active_topic: None,
@@ -359,6 +351,14 @@ impl PreviewCardDom {
             })
     }
 
+    pub fn move_to(&mut self, window: &mut Window, cursor: LogicalPoint, theme: &Theme) {
+        if !(cursor.x.0.is_finite() && cursor.y.0.is_finite()) {
+            return;
+        }
+        self.pending_point = Some(cursor);
+        self.handle.move_to(window, cursor, theme);
+    }
+
     pub fn set_hover(
         &mut self,
         window: &mut Window,
@@ -368,7 +368,6 @@ impl PreviewCardDom {
         offset: UtcOffset,
         now_sec: i64,
         topic: Option<TopicIdx>,
-        anchor: Option<NodeId>,
         point: Option<LogicalPoint>,
         enable_preview: bool,
         suppressed: bool,
@@ -386,14 +385,15 @@ impl PreviewCardDom {
 
         if self.handle.is_visible() && self.active_topic == Some(t) {
             self.pending_topic = Some(t);
-            self.pending_anchor = anchor;
-            self.pending_point = point;
-            self.reposition(window, theme);
+            if let Some(pt) = point {
+                self.move_to(window, pt, theme);
+            } else {
+                self.reposition(window, theme);
+            }
             return;
         }
 
         if self.pending_topic == Some(t) {
-            self.pending_anchor = anchor;
             self.pending_point = point;
             if self
                 .hover_entered_at_s
@@ -410,7 +410,6 @@ impl PreviewCardDom {
         }
 
         self.pending_topic = Some(t);
-        self.pending_anchor = anchor;
         self.pending_point = point;
         self.hover_entered_at_s = Some(window.clock_s());
 
@@ -527,7 +526,6 @@ impl PreviewCardDom {
 
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
         self.pending_topic = None;
-        self.pending_anchor = None;
         self.pending_point = None;
         self.hover_entered_at_s = None;
         self.active_topic = None;
@@ -598,17 +596,14 @@ impl PreviewCardDom {
     }
 
     fn reposition(&mut self, window: &mut Window, theme: &Theme) {
-        if let Some(pt) = self.pending_point {
-            self.handle.show_at_point(window, pt, None, theme);
-        } else if let Some(anchor) = self.pending_anchor
-            && window.is_alive(anchor)
-        {
-            self.handle.show_anchored(window, anchor, theme);
-        } else {
-            let vp = window.viewport();
-            let center = LogicalPoint::new(px(vp.width.0 * 0.5), px(vp.height.0 * 0.5));
-            self.handle.show_at_point(window, center, None, theme);
-        }
+        let point = self
+            .pending_point
+            .filter(|p| p.x.0.is_finite() && p.y.0.is_finite())
+            .unwrap_or_else(|| {
+                let vp = window.viewport();
+                LogicalPoint::new(px(vp.width.0 * 0.5), px(vp.height.0 * 0.5))
+            });
+        self.handle.show_at_point(window, point, None, theme);
     }
 
     fn sync_content(

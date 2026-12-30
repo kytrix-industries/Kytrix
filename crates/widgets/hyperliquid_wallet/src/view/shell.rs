@@ -3075,8 +3075,10 @@ impl ShellDom {
             && !self.sidebar_keys.is_empty()
         {
             self.sidebar_warmed_h = measured_h;
-            self.sidebar_list
-                .set_row_extent(RowExtent::Uniform(SIDEBAR_WARM_EXTENT_PX));
+            self.sidebar_list.set_row_extent(
+                RowExtent::Uniform(SIDEBAR_WARM_EXTENT_PX),
+                ui_ctx.window.scale().value(),
+            );
             self.sidebar_list.sync_uniform(
                 &mut ui_ctx,
                 &self.sidebar_keys,

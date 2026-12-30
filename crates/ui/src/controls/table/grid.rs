@@ -18,9 +18,9 @@ use crate::{
         },
         virtual_list::{
             HoverOverlay, ListOverlayState, RowActivateCallback, RowClickCallback,
-            RowContextMenuCallback, RowExtent, RowHoverCallback, RowSlot, RowSyncOptions,
-            ScrollOffsetCallback, StackDirection, VirtualList, VirtualListConfig,
-            VirtualListHandle, VirtualListStats, VisibleCols,
+            RowContextMenuCallback, RowExtent, RowHoverCallback, RowHoverEvent,
+            RowHoverMoveCallback, RowSlot, RowSyncOptions, ScrollOffsetCallback, StackDirection,
+            VirtualList, VirtualListConfig, VirtualListHandle, VirtualListStats, VisibleCols,
         },
     },
     event::Modifiers,
@@ -84,6 +84,7 @@ pub struct TableConfig<K> {
     pub on_click: Option<RowClickCallback<K>>,
     pub on_context_menu: Option<RowContextMenuCallback<K>>,
     pub on_hover: Option<RowHoverCallback<K>>,
+    pub on_hover_move: Option<RowHoverMoveCallback<K>>,
     pub on_scroll: Option<ScrollOffsetCallback>,
     pub on_scroll_x: Option<ScrollOffsetCallback>,
     pub on_activate: Option<RowActivateCallback<K>>,
@@ -114,6 +115,7 @@ impl<K> TableConfig<K> {
             on_click: None,
             on_context_menu: None,
             on_hover: None,
+            on_hover_move: None,
             on_scroll: None,
             on_scroll_x: None,
             on_activate: None,
@@ -227,8 +229,13 @@ impl<K> TableConfig<K> {
         self
     }
 
-    pub fn on_hover(mut self, cb: impl FnMut(Option<(&K, usize, LogicalRect)>) + 'static) -> Self {
+    pub fn on_hover(mut self, cb: impl FnMut(Option<RowHoverEvent<'_, K>>) + 'static) -> Self {
         self.on_hover = Some(Rc::new(RefCell::new(cb)));
+        self
+    }
+
+    pub fn on_hover_move(mut self, cb: impl FnMut(RowHoverEvent<'_, K>) + 'static) -> Self {
+        self.on_hover_move = Some(Rc::new(RefCell::new(cb)));
         self
     }
 
@@ -469,6 +476,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static, S: PinnedSummarySlot 
         list_cfg.on_click = config.on_click;
         list_cfg.on_context_menu = config.on_context_menu;
         list_cfg.on_hover = config.on_hover;
+        list_cfg.on_hover_move = config.on_hover_move;
         list_cfg.on_scroll = config.on_scroll;
         list_cfg.on_activate = config.on_activate;
 

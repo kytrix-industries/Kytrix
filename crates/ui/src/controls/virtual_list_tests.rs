@@ -4,8 +4,11 @@ use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
     app::Window,
+    color::Color,
     context::{UiContext, WindowBackdropRoot},
     controls::{
+        button::{Button, ButtonHandle},
+        overlay::HoverCard,
         row_fill::{RowFill, RowFillAnchor, RowFillHandle},
         row_flash::{RowFlashHandle, RowFlashSpec},
         text::{RetainedText, RetainedTextHandle, RetainedTextMode},
@@ -16,11 +19,11 @@ use crate::{
         },
     },
     event::{InputKind, KeyCode, Modifiers, PointerButton},
-    headless::{HeadlessApp, HeadlessBackend},
+    headless::{HeadlessApp, HeadlessBackend, RgbaImage},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
-    style::LayoutStyle,
-    theme::{TextRole, Theme},
-    tree::FocusPolicy,
+    style::{Clip, LayoutStyle},
+    theme::{ControlSize, TextRole, Theme},
+    tree::{FocusPolicy, NodeId},
 };
 
 struct DemoRowSlot {
@@ -192,7 +195,7 @@ fn virtual_list_uniform_scroll_hover_clicks_keyboard_overlays_and_parked_visibil
             .hover_overlay(HoverOverlay::SingleRow)
             .on_click(move |k, idx, kind| c1.borrow_mut().push((*k, idx, kind)))
             .on_context_menu(move |k, idx, _| c2.borrow_mut().push((*k, idx)))
-            .on_hover(move |ev| c3.borrow_mut().push(ev.map(|(k, _, _)| *k)))
+            .on_hover(move |ev| c3.borrow_mut().push(ev.map(|e| *e.key)))
             .on_activate(move |k, idx| c4.borrow_mut().push((*k, idx)))
             .on_scroll(move |y| c5.borrow_mut().push(y));
         VirtualList::<u32, DemoRowSlot>::mount(&mut ctx, root, cfg)
@@ -561,8 +564,8 @@ fn virtual_list_variable_sticky_and_bottom_up_cumulative_hover() {
         assert!(w.is_alive(rv) && w.is_alive(row_v) && w.is_alive(edge_l));
         assert!(bot_list.slot_for_visible(0).is_some());
         assert!(bot_list.row_node_for_visible(0).is_some());
-        bot_list.set_row_extent(RowExtent::Uniform(26.0));
-        bot_list.set_row_extent(RowExtent::Variable);
+        bot_list.set_row_extent(RowExtent::Uniform(26.0), 1.0);
+        bot_list.set_row_extent(RowExtent::Variable, 1.0);
         bot_list.clear_content(w);
         assert!(bot_list.slot_for_visible(0).is_none());
     }
@@ -841,4 +844,798 @@ fn virtual_list_rebind_visible_pool_fast_path_and_variable_unchanged_heights() {
         assert!(binds > v_binds);
     }
     let _ = app.step_window(wid, 16.0).expect("rebound");
+}
+
+fn count_band_ink(img: &RgbaImage, bg: [u8; 4], x0: f32, y0: f32, x1: f32, y1: f32) -> usize {
+    let min_x = (x0.floor().max(0.0) as u32).min(img.width);
+    let max_x = (x1.ceil().max(0.0) as u32).min(img.width);
+    let min_y = (y0.floor().max(0.0) as u32).min(img.height);
+    let max_y = (y1.ceil().max(0.0) as u32).min(img.height);
+    let mut hits = 0usize;
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let p = img.pixel_at(x, y);
+            let dr = (i32::from(p[0]) - i32::from(bg[0])).abs();
+            let dg = (i32::from(p[1]) - i32::from(bg[1])).abs();
+            let db = (i32::from(p[2]) - i32::from(bg[2])).abs();
+            if dr.max(dg).max(db) >= 32 {
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
+fn count_green_ink(img: &RgbaImage, x0: f32, y0: f32, x1: f32, y1: f32) -> usize {
+    let min_x = (x0.floor().max(0.0) as u32).min(img.width);
+    let max_x = (x1.ceil().max(0.0) as u32).min(img.width);
+    let min_y = (y0.floor().max(0.0) as u32).min(img.height);
+    let max_y = (y1.ceil().max(0.0) as u32).min(img.height);
+    let mut hits = 0usize;
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let p = img.pixel_at(x, y);
+            if p[1] >= 80 && i32::from(p[1]) - i32::from(p[0]) >= 30 {
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
+fn assert_no_clip_for_motion_layer(w: &Window, layer: NodeId, stationary_clip_node: NodeId) {
+    let own_slot = w.motion().slot_of(layer);
+    let inh_slot = w.motion().inherit_slot_of(layer);
+    assert!(own_slot != 0 && inh_slot != 0);
+    let clips = &w.display_list().clips;
+    assert!(
+        !clips
+            .iter()
+            .any(|c| c.motion_id == own_slot || c.motion_id == inh_slot),
+        "translated layer {:?} must not push GPU clip entries (own={own_slot}, inh={inh_slot})",
+        layer
+    );
+    let stat_r = w.node_screen_rect(stationary_clip_node);
+    let dpr = w.scale().value().max(1.0);
+    let has_stationary = clips.iter().any(|c| {
+        c.motion_id == 0
+            && (c.rect[0] - stat_r.origin.x.0 * dpr).abs() <= 1.5
+            && (c.rect[1] - stat_r.origin.y.0 * dpr).abs() <= 1.5
+            && (c.rect[2] - stat_r.size.width.0 * dpr).abs() <= 1.5
+            && (c.rect[3] - stat_r.size.height.0 * dpr).abs() <= 1.5
+    });
+    assert!(
+        has_stationary,
+        "stationary clip node {:?} must emit a motion_id=0 GPU clip",
+        stationary_clip_node
+    );
+}
+
+struct InkRowSlot {
+    text: RetainedTextHandle,
+    color: Color,
+}
+
+impl RowSlot for InkRowSlot {
+    type Item<'a> = &'a str;
+    type Context<'a> = Color;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let color = ctx.theme.palette.text_primary;
+        let text = RetainedText::new(RetainedTextMode::FixedBox, TextRole::Numeric, color)
+            .pointer_transparent(true)
+            .layout(
+                LayoutStyle::default()
+                    .flex_grow(1.0)
+                    .height_percent(1.0)
+                    .overflow_hidden(),
+            )
+            .mount(ctx, host.row_node, "");
+        Self { text, color }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        _meta: &RowBindMeta,
+        item: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if self.color != *user {
+            self.color = *user;
+            let _ = self.text.set_color(ctx.window, *user);
+        }
+        let _ = self.text.set_text(ctx.window, item);
+    }
+
+    fn deactivate_slot(&mut self, window: &mut Window) {
+        let _ = self.text.set_text(window, "");
+    }
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        self.text.sync_theme(window, theme, self.color);
+    }
+}
+
+fn assert_three_band_ink(img: &RgbaImage, bg: [u8; 4], x0: f32, y0: f32, x1: f32, y1: f32) {
+    let h = y1 - y0;
+    let band_h = (h / 3.0).floor().max(1.0);
+    let top = count_band_ink(img, bg, x0, y0 + 2.0, x1, y0 + band_h);
+    let mid = count_band_ink(img, bg, x0, y0 + band_h, x1, y0 + band_h * 2.0);
+    let bot = count_band_ink(img, bg, x0, y0 + band_h * 2.0, x1, y1 - 2.0);
+    assert!(
+        top > 20 && mid > 20 && bot > 20,
+        "expected foreground text ink across all 3 bands (top={top}, mid={mid}, bot={bot})"
+    );
+}
+
+#[test]
+fn virtual_list_readback_scrolled_top_down_bottom_up_and_variable_no_moving_clip() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "vl-readback-scroll",
+            LogicalSize::new(px(400.0), px(160.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let keys: Vec<u32> = (0..80).collect();
+    let labels: Vec<SmolStr> = keys
+        .iter()
+        .map(|i| format_smolstr!("ROW-{i:03} 88888.88 12345.67"))
+        .collect();
+    let mut fg = theme.palette.text_primary;
+
+    for direction in [StackDirection::TopDown, StackDirection::BottomUp] {
+        let mut list = {
+            let w = app.window_mut(wid).expect("w");
+            w.clear_children(w.root());
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+            VirtualList::<u32, InkRowSlot>::mount(
+                &mut ctx,
+                root,
+                VirtualListConfig::new("dir-list")
+                    .direction(direction)
+                    .extent(RowExtent::Uniform(24.0))
+                    .overscan(1),
+            )
+        };
+        let _ = app.step_window(wid, 16.0).expect("layout");
+        assert_eq!(list.sticky_clip_host(), None);
+        assert_eq!(
+            app.window(wid)
+                .expect("w")
+                .layout_style(list.rows_layer())
+                .map(|ls| ls.clip),
+            Some(Clip::None)
+        );
+
+        {
+            let w = app.window_mut(wid).expect("w");
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            list.sync_uniform(&mut ctx, &keys, |i| labels[i].as_str(), &mut fg);
+        }
+        let _ = app.step_window(wid, 16.0).expect("initial");
+
+        let vp_r = list.viewport_rect(app.window(wid).expect("w"));
+        let vp_h = vp_r.size.height.0;
+        for frac in [0.5_f32, 1.5_f32] {
+            let target_y = vp_h * frac;
+            {
+                let w = app.window_mut(wid).expect("w");
+                assert!(list.set_scroll_y(w, target_y));
+                let mut ctx = UiContext::new(w, Arc::clone(&theme));
+                list.sync_uniform(&mut ctx, &keys, |i| labels[i].as_str(), &mut fg);
+            }
+            let _ = app.step_window(wid, 16.0).expect("scrolled");
+            {
+                let w = app.window(wid).expect("w");
+                assert_no_clip_for_motion_layer(w, list.rows_layer(), list.root());
+            }
+            let img = app.readback(wid).expect("readback");
+            let bg = img.pixel_at(img.width - 12, 2);
+            assert_three_band_ink(
+                &img,
+                bg,
+                vp_r.origin.x.0 + 4.0,
+                vp_r.origin.y.0,
+                vp_r.origin.x.0 + 220.0,
+                vp_r.origin.y.0 + vp_h,
+            );
+        }
+    }
+
+    let heights: Vec<f32> = keys
+        .iter()
+        .map(|&i| if i % 2 == 0 { 26.0 } else { 22.0 })
+        .collect();
+    let mut var_list = {
+        let w = app.window_mut(wid).expect("w");
+        w.clear_children(w.root());
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        VirtualList::<u32, InkRowSlot>::mount(
+            &mut ctx,
+            root,
+            VirtualListConfig::new("var-readback")
+                .extent(RowExtent::Variable)
+                .overscan(4),
+        )
+    };
+    let _ = app.step_window(wid, 16.0).expect("var layout");
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        var_list.sync_variable(
+            &mut ctx,
+            &keys,
+            &heights,
+            &[],
+            |i| labels[i].as_str(),
+            &mut fg,
+        );
+    }
+    let _ = app.step_window(wid, 16.0).expect("var initial");
+
+    let vp_r = var_list.viewport_rect(app.window(wid).expect("w"));
+    let vp_h = vp_r.size.height.0;
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(var_list.set_scroll_y(w, 12.0));
+        assert!(var_list.sync_scroll_motion_only(w, &[]));
+    }
+    let mot_out = app.step_window(wid, 16.0).expect("var motion only");
+    assert!(mot_out.motion_only_update);
+    let img_m = app.readback(wid).expect("var motion rb");
+    let bg_m = img_m.pixel_at(img_m.width - 12, 2);
+    assert_three_band_ink(
+        &img_m,
+        bg_m,
+        vp_r.origin.x.0 + 4.0,
+        vp_r.origin.y.0,
+        vp_r.origin.x.0 + 220.0,
+        vp_r.origin.y.0 + vp_h,
+    );
+
+    for target_y in [vp_h * 0.5, vp_h * 1.5] {
+        {
+            let w = app.window_mut(wid).expect("w");
+            assert!(var_list.set_scroll_y(w, target_y));
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let _ = var_list.sync_scroll(&mut ctx, &[], |i| labels[i].as_str(), &mut fg);
+        }
+        let _ = app.step_window(wid, 16.0).expect("var sync_scroll");
+        {
+            let w = app.window(wid).expect("w");
+            assert_no_clip_for_motion_layer(w, var_list.rows_layer(), var_list.root());
+        }
+        let img = app.readback(wid).expect("var scrolled rb");
+        let bg = img.pixel_at(img.width - 12, 2);
+        assert_three_band_ink(
+            &img,
+            bg,
+            vp_r.origin.x.0 + 4.0,
+            vp_r.origin.y.0,
+            vp_r.origin.x.0 + 220.0,
+            vp_r.origin.y.0 + vp_h,
+        );
+    }
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(var_list.set_scroll_y(w, vp_h * 1.5 + 6.0));
+        assert!(var_list.sync_scroll_motion_only(w, &[]));
+    }
+    let mot2 = app.step_window(wid, 16.0).expect("var motion2");
+    assert!(mot2.motion_only_update);
+    let img_m2 = app.readback(wid).expect("var motion2 rb");
+    let bg_m2 = img_m2.pixel_at(img_m2.width - 12, 2);
+    assert_three_band_ink(
+        &img_m2,
+        bg_m2,
+        vp_r.origin.x.0 + 4.0,
+        vp_r.origin.y.0,
+        vp_r.origin.x.0 + 220.0,
+        vp_r.origin.y.0 + vp_h,
+    );
+}
+
+#[test]
+fn virtual_list_sticky_header_clips_row_bleed_and_renders_below_header() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "vl-sticky-clip",
+            LogicalSize::new(px(400.0), px(180.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let sticky_h = 24.0_f32;
+    let mut list = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        VirtualList::<u32, InkRowSlot>::mount(
+            &mut ctx,
+            root,
+            VirtualListConfig::new("sticky-feed")
+                .extent(RowExtent::Variable)
+                .overscan(3)
+                .sticky_header_height(sticky_h),
+        )
+    };
+    let _ = app.step_window(wid, 16.0).expect("layout");
+    let clip_host = list.sticky_clip_host().expect("sticky_clip_host");
+    {
+        let w = app.window(wid).expect("w");
+        assert_eq!(w.parent(list.rows_layer()), Some(clip_host));
+        assert_eq!(
+            w.layout_style(clip_host).map(|ls| ls.clip),
+            Some(Clip::Bounds)
+        );
+        assert_eq!(
+            w.layout_style(list.rows_layer()).map(|ls| ls.clip),
+            Some(Clip::None)
+        );
+    }
+
+    let keys: Vec<u32> = (0..60).collect();
+    let heights: Vec<f32> = vec![24.0; 60];
+    let labels: Vec<SmolStr> = keys
+        .iter()
+        .map(|i| format_smolstr!("GREEN-ROW-{i:03} 99999.99"))
+        .collect();
+    let groups = [
+        StickyGroupSpan {
+            start_row: 0,
+            label: SmolStr::new_static("G0"),
+        },
+        StickyGroupSpan {
+            start_row: 16,
+            label: SmolStr::new_static("G1"),
+        },
+        StickyGroupSpan {
+            start_row: 30,
+            label: SmolStr::new_static("G2"),
+        },
+    ];
+    let mut green = Color::srgb(0.15, 0.95, 0.45, 1.0);
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        list.sync_variable(
+            &mut ctx,
+            &keys,
+            &heights,
+            &groups,
+            |i| labels[i].as_str(),
+            &mut green,
+        );
+    }
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let vp_r = list.viewport_rect(app.window(wid).expect("w"));
+    let vp_h = vp_r.size.height.0;
+    for frac in [0.5_f32, 1.5_f32] {
+        let target_y = vp_h * frac;
+        {
+            let w = app.window_mut(wid).expect("w");
+            assert!(list.set_scroll_y(w, target_y));
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            list.sync_variable(
+                &mut ctx,
+                &keys,
+                &heights,
+                &groups,
+                |i| labels[i].as_str(),
+                &mut green,
+            );
+        }
+        let _ = app.step_window(wid, 16.0).expect("sticky scrolled");
+        {
+            let w = app.window(wid).expect("w");
+            assert_no_clip_for_motion_layer(w, list.rows_layer(), list.root());
+            let ch_ty = w.node_motion(clip_host).translate.y;
+            let rl_ty = w.node_motion(list.rows_layer()).translate.y;
+            assert!((ch_ty - sticky_h).abs() < 0.05);
+            let expected_delta = -(list.scroll_y() - list.baked_scroll_y());
+            assert!((ch_ty + rl_ty - expected_delta).abs() < 0.05);
+        }
+        let img = app.readback(wid).expect("sticky rb");
+        let bleed = count_green_ink(
+            &img,
+            vp_r.origin.x.0,
+            vp_r.origin.y.0,
+            vp_r.origin.x.0 + 260.0,
+            vp_r.origin.y.0 + sticky_h - 1.0,
+        );
+        assert_eq!(
+            bleed, 0,
+            "zero row ink may bleed behind translucent sticky header (frac={frac}, bleed={bleed})"
+        );
+        let below_y0 = vp_r.origin.y.0 + sticky_h + 2.0;
+        let below_h = (vp_r.origin.y.0 + vp_h - below_y0).max(3.0);
+        let band = (below_h / 3.0).floor().max(1.0);
+        let top = count_green_ink(
+            &img,
+            vp_r.origin.x.0 + 4.0,
+            below_y0,
+            vp_r.origin.x.0 + 240.0,
+            below_y0 + band,
+        );
+        let mid = count_green_ink(
+            &img,
+            vp_r.origin.x.0 + 4.0,
+            below_y0 + band,
+            vp_r.origin.x.0 + 240.0,
+            below_y0 + band * 2.0,
+        );
+        let bot = count_green_ink(
+            &img,
+            vp_r.origin.x.0 + 4.0,
+            below_y0 + band * 2.0,
+            vp_r.origin.x.0 + 240.0,
+            vp_r.origin.y.0 + vp_h - 2.0,
+        );
+        assert!(
+            top > 20 && mid > 20 && bot > 20,
+            "expected green row ink below sticky header (frac={frac}, top={top}, mid={mid}, bot={bot})"
+        );
+    }
+
+    let push_scroll = 16.0 * 24.0 - 10.0;
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(list.set_scroll_y(w, push_scroll));
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let _ = list.sync_scroll(&mut ctx, &groups, |i| labels[i].as_str(), &mut green);
+    }
+    let _ = app.step_window(wid, 16.0).expect("sticky push");
+    let ch_ty_push = app
+        .window(wid)
+        .expect("w")
+        .node_motion(clip_host)
+        .translate
+        .y;
+    assert!((ch_ty_push - 10.0).abs() < 0.1);
+    let img_push = app.readback(wid).expect("sticky push rb");
+    let push_bleed = count_green_ink(
+        &img_push,
+        vp_r.origin.x.0,
+        vp_r.origin.y.0,
+        vp_r.origin.x.0 + 260.0,
+        vp_r.origin.y.0 + 9.0,
+    );
+    assert_eq!(push_bleed, 0);
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        let win_root = w.root();
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let dual_sticky = VirtualList::<u32, InkRowSlot>::mount_internal(
+            &mut ctx,
+            win_root,
+            VirtualListConfig::new("dual-sticky")
+                .extent(RowExtent::Uniform(24.0))
+                .sticky_header_height(20.0),
+            Some(80.0),
+        );
+        assert!(dual_sticky.sticky_clip_host().is_some());
+    }
+}
+
+struct ClickableRowSlot {
+    btn: ButtonHandle,
+    bound_key: Rc<RefCell<u32>>,
+}
+
+impl RowSlot for ClickableRowSlot {
+    type Item<'a> = u32;
+    type Context<'a> = Rc<RefCell<Vec<u32>>>;
+
+    fn mount_slot(ctx: &mut UiContext<'_>, host: RowSlotHost) -> Self {
+        let bound_key = Rc::new(RefCell::new(u32::MAX));
+        let btn = Button::new("Act")
+            .size(ControlSize::Xs)
+            .mount_with(ctx, host.row_node, || {});
+        Self { btn, bound_key }
+    }
+
+    fn bind_slot(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        _meta: &RowBindMeta,
+        item: Self::Item<'_>,
+        user: &mut Self::Context<'_>,
+    ) {
+        if *self.bound_key.borrow() == u32::MAX {
+            let log = Rc::clone(user);
+            let key_ref = Rc::clone(&self.bound_key);
+            ctx.window.on_event(
+                self.btn.root(),
+                crate::interaction::EventPhase::Target,
+                move |ev, _| {
+                    if matches!(
+                        ev.event,
+                        crate::interaction::RoutedEvent::Click {
+                            button: PointerButton::Primary,
+                            ..
+                        }
+                    ) {
+                        log.borrow_mut().push(*key_ref.borrow());
+                        return crate::interaction::Propagation::Stop;
+                    }
+                    crate::interaction::Propagation::Continue
+                },
+            );
+        }
+        *self.bound_key.borrow_mut() = item;
+        let _ = self
+            .btn
+            .set_label(ctx.window, format_smolstr!("Act {item}"));
+    }
+
+    fn deactivate_slot(&mut self, _window: &mut Window) {}
+
+    fn sync_theme(&mut self, window: &mut Window, theme: &Theme) {
+        self.btn.sync_theme(window, theme);
+    }
+}
+
+#[test]
+fn virtual_list_child_button_click_hit_testing_after_deep_scroll() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "vl-child-hit",
+            LogicalSize::new(px(360.0), px(160.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let mut list = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        VirtualList::<u32, ClickableRowSlot>::mount(
+            &mut ctx,
+            root,
+            VirtualListConfig::new("clickable-rows")
+                .extent(RowExtent::Uniform(28.0))
+                .overscan(1),
+        )
+    };
+    let _ = app.step_window(wid, 16.0).expect("layout");
+    let keys: Vec<u32> = (0..50).collect();
+    let mut clicked = Rc::new(RefCell::new(Vec::<u32>::new()));
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        list.sync_uniform(&mut ctx, &keys, |i| keys[i], &mut clicked);
+    }
+    let _ = app.step_window(wid, 16.0).expect("init");
+
+    let vp_h = list
+        .viewport_rect(app.window(wid).expect("w"))
+        .size
+        .height
+        .0;
+    let deep_scroll = vp_h * 1.4;
+    {
+        let w = app.window_mut(wid).expect("w");
+        assert!(list.set_scroll_y(w, deep_scroll));
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        list.sync_uniform(&mut ctx, &keys, |i| keys[i], &mut clicked);
+    }
+    let _ = app.step_window(wid, 16.0).expect("scrolled");
+
+    let target_key = ((deep_scroll / 28.0).ceil() as u32) + 1;
+    let btn_rect = {
+        let w = app.window(wid).expect("w");
+        let slot = list
+            .slot_for_key(&target_key)
+            .expect("visible scrolled slot");
+        w.node_visual_rect(slot.btn.root())
+    };
+    app.click(wid, btn_rect.center().x.0, btn_rect.center().y.0);
+    let _ = app.step_window(wid, 16.0).expect("clicked");
+    assert_eq!(clicked.borrow().as_slice(), &[target_key]);
+}
+
+#[test]
+fn virtual_list_set_row_extent_respects_dpi_scale() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "vl-dpi-extent",
+            LogicalSize::new(px(320.0), px(160.0)),
+            ScaleFactor::new(1.25),
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let mut list = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        VirtualList::<u32, InkRowSlot>::mount(
+            &mut ctx,
+            root,
+            VirtualListConfig::new("dpi-list").extent(RowExtent::Uniform(22.0)),
+        )
+    };
+    list.set_row_extent(RowExtent::Uniform(22.0), 1.25);
+    assert!((list.effective_row_height() - 22.4).abs() < 1e-4);
+    list.set_row_extent(RowExtent::Uniform(22.0), 1.0);
+    assert!((list.effective_row_height() - 22.0).abs() < 1e-4);
+    list.set_row_extent(RowExtent::Uniform(22.0), f32::NAN);
+    assert!((list.effective_row_height() - 22.0).abs() < 1e-4);
+    list.set_row_extent(RowExtent::Variable, 1.25);
+}
+
+#[test]
+fn virtual_list_hover_move_scrollbar_suppression_and_cursor_follow_hover_card() {
+    let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+    let wid = app
+        .create_window(
+            "vl-hover-follow",
+            LogicalSize::new(px(480.0), px(220.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let hover_events = Rc::new(RefCell::new(
+        Vec::<Option<(u32, usize, LogicalPoint)>>::new(),
+    ));
+    let move_events = Rc::new(RefCell::new(Vec::<(u32, usize, LogicalPoint)>::new()));
+
+    let (mut list, mut card) = {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+        let he = Rc::clone(&hover_events);
+        let me = Rc::clone(&move_events);
+        let cfg = VirtualListConfig::<u32>::new("follow-list")
+            .extent(RowExtent::Uniform(28.0))
+            .hover_overlay(HoverOverlay::SingleRow)
+            .on_hover(move |ev| {
+                he.borrow_mut()
+                    .push(ev.map(|e| (*e.key, e.row_index, e.cursor)));
+            })
+            .on_hover_move(move |ev| {
+                me.borrow_mut().push((*ev.key, ev.row_index, ev.cursor));
+            });
+        let list = VirtualList::<u32, DemoRowSlot>::mount(&mut ctx, root, cfg);
+        let card = HoverCard::cursor_follow()
+            .width(px(140.0))
+            .mount_persistent(&mut ctx, |c, p| {
+                let _ = c.mount_box_plain(p, LayoutStyle::default().size(px(124.0), px(48.0)));
+            });
+        (list, card)
+    };
+    let _ = app.step_window(wid, 16.0).expect("init");
+    let keys: Vec<u32> = (0..40).collect();
+    let labels: Vec<SmolStr> = keys.iter().map(|k| format_smolstr!("Row {k}")).collect();
+    let mut binds = 0usize;
+    {
+        let w = app.window_mut(wid).expect("w");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        list.sync_uniform(&mut ctx, &keys, |i| (labels[i].as_str(), 0.1), &mut binds);
+        card.move_to(w, LogicalPoint::new(px(40.0), px(40.0)), &theme);
+        assert!(!card.is_visible());
+    }
+    let _ = app.step_window(wid, 16.0).expect("painted");
+
+    let list_rect = list.viewport_rect(app.window(wid).expect("w"));
+    let p1 = LogicalPoint::new(
+        px(list_rect.origin.x.0 + 40.0),
+        px(list_rect.origin.y.0 + 14.0),
+    );
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: p1,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(hover_events.borrow().len(), 1);
+    assert_eq!(hover_events.borrow()[0], Some((0, 0, p1)));
+    assert!(move_events.borrow().is_empty());
+
+    {
+        let w = app.window_mut(wid).expect("w");
+        card.show_at_point(w, p1, None, &theme);
+    }
+    for _ in 0..20 {
+        let _ = app.step_window(wid, 16.0).expect("fade-in");
+    }
+    let r1 = card.screen_rect(app.window(wid).expect("w"));
+    assert!(r1.origin.x.0 >= p1.x.0 + 11.0);
+    assert!((r1.origin.y.0 - p1.y.0).abs() <= 1.0);
+
+    let p1_sub = LogicalPoint::new(px(p1.x.0 + 0.002), px(p1.y.0));
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: p1_sub,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(move_events.borrow().is_empty());
+
+    let p2 = LogicalPoint::new(
+        px(list_rect.origin.x.0 + 120.0),
+        px(list_rect.origin.y.0 + 14.0),
+    );
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: p2,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(hover_events.borrow().len(), 1);
+    assert_eq!(move_events.borrow().as_slice(), &[(0, 0, p2)]);
+    {
+        let w = app.window_mut(wid).expect("w");
+        card.move_to(w, p2, &theme);
+    }
+    let follow_out = app.step_window(wid, 16.0).expect("follow");
+    assert!(follow_out.motion_only_update);
+    assert!(!follow_out.did_layout && !follow_out.did_paint);
+    let r2 = card.screen_rect(app.window(wid).expect("w"));
+    assert!(r2.origin.x.0 > r1.origin.x.0 + 60.0);
+
+    let p_right = LogicalPoint::new(
+        px(list_rect.origin.x.0 + list_rect.size.width.0 - 30.0),
+        px(list_rect.origin.y.0 + 14.0),
+    );
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: p_right,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    {
+        let w = app.window_mut(wid).expect("w");
+        card.move_to(w, p_right, &theme);
+    }
+    let _ = app.step_window(wid, 16.0).expect("flip");
+    let r_flip = card.screen_rect(app.window(wid).expect("w"));
+    assert!(r_flip.origin.x.0 + r_flip.size.width.0 <= p_right.x.0);
+
+    let p_sb = LogicalPoint::new(
+        px(list_rect.origin.x.0 + list_rect.size.width.0 - 4.0),
+        px(list_rect.origin.y.0 + 14.0),
+    );
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: p_sb,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(hover_events.borrow().last().copied(), Some(None));
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: p1,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(
+        hover_events.borrow().last().copied(),
+        Some(Some((0, 0, p1)))
+    );
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(f32::NAN), px(14.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(hover_events.borrow().last().copied(), Some(None));
 }

@@ -11,7 +11,10 @@ use kytrix_model::{
     ports::KytrixDataSource,
 };
 use smol_str::SmolStr;
-use ui::controls::{feedback::AlertTone, icon::IconName};
+use ui::{
+    controls::{feedback::AlertTone, icon::IconName},
+    math::LogicalPoint,
+};
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
     descriptor::{WidgetCategory, WidgetDescriptor},
@@ -90,7 +93,8 @@ pub struct CryptoWalletsWidget {
     quick_address_filter: Option<WalletKey>,
     search_query: SmolStr,
     hovered_target: Option<HoverTarget>,
-    hover_card_shown_for: Option<(u64, usize)>,
+    hover_cursor: Option<LogicalPoint>,
+    hover_card_shown_for: Option<u64>,
     batch_tally: Option<BatchAddTally>,
     dialog_notice_override: Option<(AlertTone, SmolStr, Option<SmolStr>)>,
     pending_scroll_anchor: Option<usize>,
@@ -167,6 +171,7 @@ impl Widget for CryptoWalletsWidget {
             quick_address_filter: None,
             search_query: SmolStr::new_static(""),
             hovered_target: None,
+            hover_cursor: None,
             hover_card_shown_for: None,
             batch_tally: None,
             dialog_notice_override: None,
@@ -1056,23 +1061,74 @@ impl CryptoWalletsWidget {
                         || self.view.is_context_menu_open()
                         || self.dialog.is_open()
                     {
-                        if self.hovered_target.is_some() {
+                        if self.hovered_target.is_some() || self.hover_cursor.is_some() {
                             self.hovered_target = None;
                             self.hide_hover_card(ctx);
                         }
                     } else {
-                        let visible_start = self.view.visible_range().start;
-                        let target = hovered.and_then(|(idx, id)| {
+                        let resolved = hovered.and_then(|(idx, id, cursor)| {
                             let meta = self.engine.filtered_meta(idx)?;
+                            (meta.id == id).then_some((
+                                HoverTarget {
+                                    index: idx,
+                                    transfer_id: id,
+                                },
+                                cursor,
+                            ))
+                        });
+                        match resolved {
+                            Some((target, cursor)) => {
+                                let same_row = self.hovered_target == Some(target);
+                                self.hovered_target = Some(target);
+                                self.hover_cursor = Some(cursor);
+                                if same_row && self.hover_card.is_visible() {
+                                    self.hover_card
+                                        .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
+                                } else {
+                                    self.sync_hover_card(ctx, Some(target), Some(cursor));
+                                }
+                            }
+                            None => {
+                                if self.hovered_target.is_some() || self.hover_cursor.is_some() {
+                                    self.hovered_target = None;
+                                    self.hide_hover_card(ctx);
+                                }
+                            }
+                        }
+                    }
+                }
+                ViewAction::HoverMove(idx, id, cursor) => {
+                    if self.view.is_filter_popup_open()
+                        || self.view.is_reminder_popup_open()
+                        || self.view.is_context_menu_open()
+                        || self.dialog.is_open()
+                    {
+                        if self.hovered_target.is_some() || self.hover_cursor.is_some() {
+                            self.hovered_target = None;
+                            self.hide_hover_card(ctx);
+                        }
+                    } else if let Some(target) = self.hovered_target
+                        && target.index == idx
+                        && target.transfer_id == id
+                        && self.hover_card.is_visible()
+                    {
+                        self.hover_cursor = Some(cursor);
+                        self.hover_card
+                            .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
+                    } else {
+                        let target = self.engine.filtered_meta(idx).and_then(|meta| {
                             (meta.id == id).then_some(HoverTarget {
                                 index: idx,
-                                visible_slot: idx.saturating_sub(visible_start),
                                 transfer_id: id,
                             })
                         });
-                        if target != self.hovered_target {
-                            self.hovered_target = target;
-                            self.sync_hover_card(ctx, target);
+                        if let Some(target) = target {
+                            self.hovered_target = Some(target);
+                            self.hover_cursor = Some(cursor);
+                            self.sync_hover_card(ctx, Some(target), Some(cursor));
+                        } else if self.hovered_target.is_some() || self.hover_cursor.is_some() {
+                            self.hovered_target = None;
+                            self.hide_hover_card(ctx);
                         }
                     }
                 }
@@ -1765,16 +1821,13 @@ impl CryptoWalletsWidget {
         self.dialog.sync_ui(&mut ctx.ui, &input);
     }
 
-    fn sync_hover_card(&mut self, ctx: &mut WidgetContext<'_>, target: Option<HoverTarget>) {
-        let Some(t) = target else {
-            self.hide_hover_card(ctx);
-            return;
-        };
-        let Some(anchor) = self
-            .view
-            .row_node_for_key(t.transfer_id)
-            .or_else(|| self.view.row_node(t.visible_slot))
-        else {
+    fn sync_hover_card(
+        &mut self,
+        ctx: &mut WidgetContext<'_>,
+        target: Option<HoverTarget>,
+        cursor: Option<LogicalPoint>,
+    ) {
+        let (Some(t), Some(cursor)) = (target, cursor) else {
             self.hide_hover_card(ctx);
             return;
         };
@@ -1782,19 +1835,24 @@ impl CryptoWalletsWidget {
             self.hide_hover_card(ctx);
             return;
         };
-        if self.hover_card.is_visible()
-            && self.hover_card_shown_for == Some((meta.id, t.visible_slot))
-        {
+        if meta.id != t.transfer_id {
+            self.hide_hover_card(ctx);
+            return;
+        }
+        if self.hover_card.is_visible() && self.hover_card_shown_for == Some(meta.id) {
+            self.hover_card
+                .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
             return;
         }
         let tz_offset = ctx.host.current_time_zone(ctx.reactive);
         let payload = self.build_hover_payload(ctx, meta, tz_offset);
         self.hover_card
-            .show(&mut ctx.ui, &ctx.host.language, anchor, payload);
-        self.hover_card_shown_for = Some((meta.id, t.visible_slot));
+            .show(&mut ctx.ui, &ctx.host.language, cursor, payload);
+        self.hover_card_shown_for = Some(meta.id);
     }
 
     fn hide_hover_card(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.hover_cursor = None;
         if self.hover_card.is_visible() || self.hover_card_shown_for.is_some() {
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             self.hover_card_shown_for = None;
@@ -1905,7 +1963,7 @@ impl CryptoWalletsWidget {
 
     fn build_context_menu_params(
         &self,
-        position: ui::math::LogicalPoint,
+        position: LogicalPoint,
         meta: &TransferMeta,
     ) -> RowContextMenuParams {
         let from_entry = self.engine.addresses().get(meta.from_addr);

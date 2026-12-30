@@ -67,6 +67,10 @@ Additional in-place helpers on `RetainedTextHandle`:
    - On **scroll-only frames** (especially 50k variable-height lists): call `set_scroll_y(window, y)` followed by `sync_scroll(&mut ctx, &groups, item_at, user)`. This runs an `O(1)` GPU `TranslateY` motion-only path inside the overscan band and reuses the existing `O(log N)` prefix-sum table when crossing overscan—never rebuilding 50k prefix sums per frame.
 3. **Orderbooks & Bottom-Up Feeds**:
    - Configure `VirtualListConfig::new(label).direction(StackDirection::BottomUp).hover_overlay(HoverOverlay::CumulativeFromEdge)` for ask ladders; pair `RowFill` with `RowFlashHandle::bind_existing(fill.node())` so flashes modulate the existing fill quad without adding overlapping quads.
+4. **Cursor-Following Row `HoverCard` (Zero-Glue Hot Path)**:
+   - Mount row preview cards with `HoverCard::cursor_follow()` (`PopupSide::Right`, `PopupAlign::Start`, `offset(12.0)`, `margin(8.0)`, `animate_enter(true)`).
+   - Wire both `VirtualListConfig`/`TableConfig` `.on_hover(Option<RowHoverEvent<'_, K>>)` (row enter/switch/leave with `{ key, row_index, row_rect, cursor }`) and `.on_hover_move(RowHoverEvent<'_, K>)` (opt-in intra-row pointer move, zero overhead when unregistered). `VirtualList` automatically suppresses hover over the visible vertical scrollbar hover zone (`HOVER_ZONE_PX`) and sticky headers.
+   - On `on_hover(Some(ev))`: update payload text and call `show_at_point(window, ev.cursor, None, theme)`. On `on_hover_move(ev)`: call ONLY `move_to(window, ev.cursor, theme)`—bypassing payload formatting and row reconciliation for pure GPU `motion_only_update` (`!did_layout && !did_paint`).
 
 ---
 

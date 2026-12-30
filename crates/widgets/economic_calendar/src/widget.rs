@@ -1088,10 +1088,24 @@ impl EconomicCalendarWidget {
                     self.scroll_dirty = true;
                 }
             }
-            ViewAction::HoverMove(pos) => {
+            ViewAction::HoverRow { row_idx, pos } => {
                 let was_hovering = self.view.row_hover_card_root().is_some();
                 self.last_hover_pos = Some(pos);
-                self.sync_row_hover(ctx, pos);
+                self.show_row_hover_for(ctx, row_idx, pos);
+                if was_hovering != self.view.row_hover_card_root().is_some() {
+                    self.wake_schedule_dirty = true;
+                }
+            }
+            ViewAction::HoverMove { row_idx, pos } => {
+                let was_hovering = self.view.row_hover_card_root().is_some();
+                self.last_hover_pos = Some(pos);
+                if self.view.active_popup_root().is_some() || self.modal_inspector.is_some() {
+                    self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
+                } else if self.view.is_row_hover_visible_for(row_idx) {
+                    self.view.move_row_hover(ctx.ui.window, &ctx.ui.theme, pos);
+                } else {
+                    self.show_row_hover_for(ctx, row_idx, pos);
+                }
                 if was_hovering != self.view.row_hover_card_root().is_some() {
                     self.wake_schedule_dirty = true;
                 }
@@ -1113,13 +1127,7 @@ impl EconomicCalendarWidget {
                     self.open_inspector_for_selected(ctx);
                 }
             }
-            ViewAction::OpenRowContextMenu(pos) => {
-                let Some(row_idx) =
-                    self.view
-                        .hit_test_row(ctx.ui.window, &self.engine, self.scroll_y, pos)
-                else {
-                    return;
-                };
+            ViewAction::OpenRowContextMenu { row_idx, pos } => {
                 let Some(ev) = self.engine.row_event(row_idx).cloned() else {
                     return;
                 };
@@ -1391,18 +1399,16 @@ impl EconomicCalendarWidget {
         }
     }
 
-    fn sync_row_hover(&mut self, ctx: &mut WidgetContext<'_>, pos: LogicalPoint) {
+    fn show_row_hover_for(
+        &mut self,
+        ctx: &mut WidgetContext<'_>,
+        row_idx: usize,
+        pos: LogicalPoint,
+    ) {
         if self.view.active_popup_root().is_some() || self.modal_inspector.is_some() {
             self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
             return;
         }
-        let Some(row_idx) = self
-            .view
-            .hit_test_row(ctx.ui.window, &self.engine, self.scroll_y, pos)
-        else {
-            self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
-            return;
-        };
         let Some(ev) = self.engine.row_event(row_idx) else {
             self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
             return;
@@ -1418,6 +1424,21 @@ impl EconomicCalendarWidget {
             now_ms,
             pos,
         );
+    }
+
+    fn sync_row_hover(&mut self, ctx: &mut WidgetContext<'_>, pos: LogicalPoint) {
+        if self.view.active_popup_root().is_some() || self.modal_inspector.is_some() {
+            self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
+            return;
+        }
+        let Some(row_idx) = self
+            .view
+            .hit_test_row(ctx.ui.window, &self.engine, self.scroll_y, pos)
+        else {
+            self.view.hide_row_hover(ctx.ui.window, &ctx.ui.theme);
+            return;
+        };
+        self.show_row_hover_for(ctx, row_idx, pos);
     }
 
     fn flush_ui(&mut self, ctx: &mut WidgetContext<'_>) {

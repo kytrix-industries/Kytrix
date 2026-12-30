@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use smol_str::SmolStr;
-use ui::{interaction::PopupId, math::LogicalPoint, runtime::types::Dispatcher, tree::NodeId};
+use ui::{interaction::PopupId, math::LogicalPoint, runtime::types::Dispatcher};
 
 use crate::{
     config::{CompareAxis, HeatmapSizing, MarketIndicesView, SortColumn},
@@ -56,9 +56,12 @@ pub enum ViewAction {
     ScrollMoversPx(f32),
     HoverTopic {
         topic: Option<TopicIdx>,
-        anchor: Option<NodeId>,
         point: Option<LogicalPoint>,
         enable_preview: bool,
+    },
+    HoverMove {
+        topic: TopicIdx,
+        point: LogicalPoint,
     },
     OpenContextMenu {
         topic: TopicIdx,

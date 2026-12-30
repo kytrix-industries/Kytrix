@@ -1289,3 +1289,76 @@ fn inv_24_reduce_motion_zero_flash_spring_tail() {
         "reduce_motion tick must settle to idle on the very next frame, got {out2:?}"
     );
 }
+
+#[test]
+fn inv_25_table_row_hover_same_row_cursor_follow_motion_only_zero_churn() {
+    let mut env = spawn_50_wallet_env(
+        HyperliquidWalletConfig {
+            scope: ActiveScope::Wallet {
+                address: addr(1),
+                sub_account: None,
+                merge_sub_accounts: false,
+            },
+            active_tab: DomainTab::Positions,
+            ..HyperliquidWalletConfig::default()
+        },
+        16,
+    );
+    env.harness.pump_until_idle(30);
+    let table_host = hl_widget(&env.harness, &env.harness.primary_pane)
+        .shell()
+        .table_host();
+    let row0 = descendants_of(env.harness.window(), table_host)
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.a11y_role == Some(accesskit::Role::Row)
+                && effective_opacity(env.harness.window(), n.id) > 0.5
+        })
+        .expect("row0");
+    let r0 = node_effective_screen_rect(env.harness.window(), row0.id).expect("r0");
+    let start_x = r0.origin.x.0 + 60.0;
+    let cy = r0.origin.y.0 + r0.size.height.0 * 0.5;
+    env.harness.hover(start_x, cy);
+    env.harness.pump_until_idle(40);
+
+    let card_root = env
+        .harness
+        .dom_nodes()
+        .into_iter()
+        .find(|n| {
+            n.visible
+                && n.parent == Some(env.harness.window().portal_root())
+                && effective_opacity(env.harness.window(), n.id) > 0.5
+        })
+        .expect("table hover card visible in portal")
+        .id;
+
+    let base_nodes = env.harness.dom_nodes().len();
+    let batch0 = env.harness.headless.batch_rebuilds(env.harness.win);
+    let mut prev_rect = env.harness.visual_rect_of(card_root);
+
+    for step in 1..=8usize {
+        let px_x = start_x + (step as f32) * 24.0;
+        let px_y = cy + ((step % 3) as f32 - 1.0) * 2.0;
+        env.harness.headless.inject_input(
+            env.harness.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = env.harness.pump_frame(16.6);
+        assert!(
+            out.motion_only_update && !out.did_layout && !out.did_paint,
+            "table same-row follow step {step} expected motion_only_update, got {out:?}"
+        );
+        let next_rect = env.harness.visual_rect_of(card_root);
+        assert!((next_rect.origin.x.0 - (px_x + 12.0)).abs() <= 1.0);
+        assert_ne!(next_rect.origin.x, prev_rect.origin.x);
+        prev_rect = next_rect;
+    }
+
+    assert_eq!(env.harness.dom_nodes().len(), base_nodes);
+    assert_eq!(env.harness.headless.batch_rebuilds(env.harness.win), batch0);
+}

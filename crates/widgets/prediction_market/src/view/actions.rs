@@ -302,9 +302,19 @@ pub(crate) enum ViewAction {
     SelectBookGrouping(u32),
     BookHover {
         is_ask: bool,
-        position: LogicalPoint,
+        row_index: usize,
+        price_bits: u64,
+        cursor: LogicalPoint,
     },
-    BookHoverLeave,
+    BookHoverMove {
+        is_ask: bool,
+        row_index: usize,
+        price_bits: u64,
+        cursor: LogicalPoint,
+    },
+    BookHoverLeave {
+        is_ask: bool,
+    },
     BookRetry,
     DepthHoverMove {
         x: f32,

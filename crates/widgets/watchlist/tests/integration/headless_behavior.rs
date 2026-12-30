@@ -1628,24 +1628,83 @@ fn pro_telemetry_hover_card_sparkline_range_bar_and_breadth_footer() {
             .expect("wl");
         harness.visual_rect_of(wl.row_node(0).expect("row 0"))
     };
-    harness.hover(
-        row0_rect.origin.x.value() + 80.0,
-        row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5,
-    );
-    harness.pump_frames(3, 16.6);
+    let hover_x = row0_rect.origin.x.value() + 80.0;
+    let hover_y = row0_rect.origin.y.value() + row0_rect.size.height.value() * 0.5;
+    harness.hover(hover_x, hover_y);
+    harness.pump_until_idle(30);
+    let card_node = {
+        let wl = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
+            .expect("wl");
+        assert!(wl.hover_card_visible());
+        wl.hover_card_node().expect("hover card node")
+    };
+    let card_rect = harness.visual_rect_of(card_node);
     assert!(
-        harness
+        (card_rect.origin.x.value() - (hover_x + 12.0)).abs() <= 1.0,
+        "watchlist hover card must follow cursor to the right (+12px): card={card_rect:?} cursor_x={hover_x}"
+    );
+    assert!(
+        (card_rect.origin.y.value() - hover_y).abs() <= 1.0,
+        "watchlist hover card top must align with cursor_y: card={card_rect:?} cursor_y={hover_y}"
+    );
+    assert_contains_text(harness.window(), "64,410.00");
+    assert_contains_text(harness.window(), "64,390.00");
+    assert_contains_text(harness.window(), "13.79%");
+    assert_contains_text(harness.window(), "Live");
+
+    let moved_x = hover_x + 100.0;
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(moved_x), px(hover_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let move_out = harness.pump_frame(16.6);
+    assert!(
+        move_out.motion_only_update && !move_out.did_layout && !move_out.did_paint,
+        "watchlist same-row pointer move must be pure motion_only_update: {move_out:?}"
+    );
+    let moved_rect = harness.visual_rect_of(card_node);
+    assert!(
+        (moved_rect.origin.x.value() - (moved_x + 12.0)).abs() <= 1.0,
+        "watchlist hover card must move with cursor: moved={moved_rect:?} cursor_x={moved_x}"
+    );
+
+    let right_edge_x = row0_rect.origin.x.value() + row0_rect.size.width.value() - 36.0;
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(right_edge_x), px(hover_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let flip_out = harness.pump_frame(16.6);
+    assert!(
+        flip_out.motion_only_update && !flip_out.did_layout && !flip_out.did_paint,
+        "watchlist right-edge flip must remain motion_only_update: {flip_out:?}"
+    );
+    let flipped_rect = harness.visual_rect_of(card_node);
+    assert!(
+        flipped_rect.origin.x.value() + flipped_rect.size.width.value()
+            <= right_edge_x - 12.0 + 1.0,
+        "watchlist hover card must auto-flip left near right viewport edge: card={flipped_rect:?} cursor_x={right_edge_x}"
+    );
+    assert_not_blank(&harness.readback());
+
+    harness.hover(4.0, 4.0);
+    harness.pump_until_idle(30);
+    assert!(
+        !harness
             .manager
             .stage()
             .pane_widget_ref::<WatchlistWidget>(&harness.primary_pane)
             .expect("wl")
             .hover_card_visible()
     );
-    assert_contains_text(harness.window(), "64,410.00");
-    assert_contains_text(harness.window(), "64,390.00");
-    assert_contains_text(harness.window(), "13.79%");
-    assert_contains_text(harness.window(), "Live");
-    assert_not_blank(&harness.readback());
 }
 
 #[test]

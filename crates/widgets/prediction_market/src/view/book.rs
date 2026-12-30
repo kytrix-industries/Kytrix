@@ -241,10 +241,28 @@ struct BookSideList<const IS_ASK: bool> {
     last_rect: LogicalRect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BookHoverInput {
+    pub is_ask: bool,
+    pub row_index: usize,
+    pub price_bits: u64,
+    pub cursor: LogicalPoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveBookHover {
+    is_ask: bool,
+    rank: usize,
+    price_bits: u64,
+}
+
 struct BookHoverCardState {
     handle: PersistentHoverCardHandle,
     labels: [RetainedTextHandle; 4],
     values: [RetainedTextHandle; 4],
+    active: Option<ActiveBookHover>,
+    last_snapshot_version: u64,
+    last_unit: Option<OddsUnit>,
 }
 
 pub struct BookView {
@@ -712,6 +730,9 @@ impl BookView {
             let _ = window.set_layout_style(self.mid_divider_top, divider_layout(show_asks));
             if !show_asks {
                 self.asks.list.clear_content(window);
+                if self.hover_card.active.is_some_and(|a| a.is_ask) {
+                    self.hide_hover(window, theme);
+                }
             }
         }
         if self.bids.shown != show_bids {
@@ -720,6 +741,9 @@ impl BookView {
             let _ = window.set_layout_style(self.mid_divider_bottom, divider_layout(show_bids));
             if !show_bids {
                 self.bids.list.clear_content(window);
+                if self.hover_card.active.is_some_and(|a| !a.is_ask) {
+                    self.hide_hover(window, theme);
+                }
             }
         }
         self.last_version = u64::MAX;
@@ -914,6 +938,7 @@ impl BookView {
             self.hover_card.labels[i].set_text(ui.window, lang.text(key).as_str());
             self.hover_card.values[i].sync_theme(ui.window, &theme, theme.palette.text_primary);
         }
+        self.hover_card.last_unit = None;
         let grp_sel = BOOK_GROUPING_MULTIPLIERS
             .iter()
             .position(|&m| m == config.book_grouping_mult)
@@ -1137,110 +1162,122 @@ impl BookView {
         theme: &Theme,
         snapshot: &GroupedBookSnapshot,
         unit: OddsUnit,
-        is_ask: bool,
-        position: LogicalPoint,
+        input: BookHoverInput,
     ) -> Option<f64> {
-        let (shown, rect, scroll_y, eff_h, row_count, hovered_idx, range) = if is_ask {
-            (
-                self.asks.shown,
-                window.node_screen_rect(self.asks.slot),
-                self.asks.list.scroll_y(),
-                self.asks.list.effective_row_height().max(1.0),
-                self.asks.list.row_count(),
-                self.asks.list.hovered_index(),
-                self.asks.list.visible_range(),
-            )
+        let shown = if input.is_ask {
+            self.asks.shown
         } else {
-            (
-                self.bids.shown,
-                window.node_screen_rect(self.bids.slot),
-                self.bids.list.scroll_y(),
-                self.bids.list.effective_row_height().max(1.0),
-                self.bids.list.row_count(),
-                self.bids.list.hovered_index(),
-                self.bids.list.visible_range(),
-            )
+            self.bids.shown
         };
-        if !shown
-            || row_count == 0
-            || !(rect.size.width.0.is_finite()
-                && rect.size.width.0 > 1.0
-                && rect.size.height.0.is_finite()
-                && rect.size.height.0 > 1.0)
-        {
-            self.hide_hover(window, theme);
-            return None;
-        }
-        let rank = if let Some(h_idx) = hovered_idx
-            && h_idx < row_count
-        {
-            h_idx
-        } else {
-            let local_y = position.y.0 - rect.origin.y.0;
-            if !(local_y.is_finite() && local_y >= 0.0 && local_y <= rect.size.height.0) {
-                self.hide_hover(window, theme);
-                return None;
-            }
-            let content_y = if is_ask {
-                scroll_y + (rect.size.height.0 - local_y)
-            } else {
-                scroll_y + local_y
-            };
-            if !(content_y.is_finite() && content_y >= 0.0) {
-                self.hide_hover(window, theme);
-                return None;
-            }
-            let idx = (content_y / eff_h).floor() as usize;
-            if idx >= row_count {
-                self.hide_hover(window, theme);
-                return None;
-            }
-            idx
-        };
-
-        let summary = snapshot.hover_summary(is_ask, rank)?;
-        let levels = if is_ask {
+        let levels = if input.is_ask {
             &snapshot.asks
         } else {
             &snapshot.bids
         };
-        let level_price = levels.get(rank).map(|l| l.price_f64);
-
-        let side_col = theme.market_color(!is_ask);
-        let vwap_txt = format_odds(summary.vwap, unit);
-        self.hover_card.values[0].set_color(window, side_col);
-        self.hover_card.values[0].set_text(window, vwap_txt.as_str());
-        let qty_txt = format_compact_qty(summary.cum_qty);
-        self.hover_card.values[1].set_text(window, qty_txt.as_str());
-        let not_txt = format_compact_usd(summary.cum_notional);
-        self.hover_card.values[2].set_text(window, not_txt.as_str());
-        let slip_txt = match summary.slippage_pp {
-            Some(pp) => format_smolstr!("{pp:+.2}pp"),
-            None => SmolStr::new_static("--"),
-        };
-        self.hover_card.values[3].set_text(window, slip_txt.as_str());
-
-        let vis_idx = rank.checked_sub(range.start);
-        let anchor_row = vis_idx.and_then(|vi| {
-            if is_ask {
-                self.asks.list.row_node_for_visible(vi)
-            } else {
-                self.bids.list.row_node_for_visible(vi)
-            }
-        });
-        if let Some(anchor) = anchor_row {
-            self.hover_card.handle.show_anchored(window, anchor, theme);
+        if !shown || !input.cursor.is_finite() {
+            self.hide_hover(window, theme);
+            return None;
         }
-        level_price
+        let Some(level) = levels.get(input.row_index) else {
+            self.hide_hover(window, theme);
+            return None;
+        };
+        let Some(summary) = snapshot.hover_summary(input.is_ask, input.row_index) else {
+            self.hide_hover(window, theme);
+            return None;
+        };
+
+        let next_active = ActiveBookHover {
+            is_ask: input.is_ask,
+            rank: input.row_index,
+            price_bits: input.price_bits,
+        };
+        let same_content = self.hover_card.active == Some(next_active)
+            && self.hover_card.last_snapshot_version == snapshot.version
+            && self.hover_card.last_unit == Some(unit);
+
+        if !same_content {
+            let side_col = theme.market_color(!input.is_ask);
+            let vwap_txt = format_odds(summary.vwap, unit);
+            self.hover_card.values[0].set_color(window, side_col);
+            self.hover_card.values[0].set_text(window, vwap_txt.as_str());
+            let qty_txt = format_compact_qty(summary.cum_qty);
+            self.hover_card.values[1].set_text(window, qty_txt.as_str());
+            let not_txt = format_compact_usd(summary.cum_notional);
+            self.hover_card.values[2].set_text(window, not_txt.as_str());
+            let slip_txt = match summary.slippage_pp {
+                Some(pp) => format_smolstr!("{pp:+.2}pp"),
+                None => SmolStr::new_static("--"),
+            };
+            self.hover_card.values[3].set_text(window, slip_txt.as_str());
+            self.hover_card.active = Some(next_active);
+            self.hover_card.last_snapshot_version = snapshot.version;
+            self.hover_card.last_unit = Some(unit);
+        }
+
+        self.hover_card
+            .handle
+            .show_at_point(window, input.cursor, None, theme);
+        Some(level.price_f64)
+    }
+
+    pub fn handle_hover_move(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        snapshot: &GroupedBookSnapshot,
+        unit: OddsUnit,
+        input: BookHoverInput,
+    ) -> bool {
+        if !input.cursor.is_finite() {
+            return false;
+        }
+        let expected = ActiveBookHover {
+            is_ask: input.is_ask,
+            rank: input.row_index,
+            price_bits: input.price_bits,
+        };
+        if self.hover_card.handle.is_visible()
+            && self.hover_card.active == Some(expected)
+            && self.hover_card.last_snapshot_version == snapshot.version
+            && self.hover_card.last_unit == Some(unit)
+        {
+            self.hover_card.handle.move_to(window, input.cursor, theme);
+            return true;
+        }
+        false
+    }
+
+    pub fn hide_hover_for_side(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        is_ask: bool,
+    ) -> bool {
+        let other_hovered = if is_ask {
+            self.bids.list.hovered_index().is_some()
+        } else {
+            self.asks.list.hovered_index().is_some()
+        };
+        if other_hovered {
+            return false;
+        }
+        if self.hover_card.active.is_some_and(|a| a.is_ask != is_ask) {
+            return false;
+        }
+        self.hide_hover(window, theme);
+        true
     }
 
     pub fn hide_hover(&mut self, window: &mut Window, theme: &Theme) {
+        self.hover_card.active = None;
         self.hover_card.handle.hide(window, theme);
     }
 
     pub fn unmount(&mut self, window: &mut Window) {
         self.suspend_loading(window);
         let _ = self.grouping_select.close(window);
+        self.hover_card.active = None;
         self.hover_card.handle.unmount(window);
     }
 }
@@ -1282,6 +1319,8 @@ fn mount_side_list<const IS_ASK: bool>(
 
     let a_hv = Rc::clone(actions);
     let d_hv = dispatcher.clone();
+    let a_hm = Rc::clone(actions);
+    let d_hm = dispatcher.clone();
 
     let direction = if IS_ASK {
         StackDirection::BottomUp
@@ -1301,23 +1340,33 @@ fn mount_side_list<const IS_ASK: bool>(
                 push_action(&a_sc, &d_sc, ViewAction::BookListResized);
             })
             .on_hover(move |hovered| match hovered {
-                Some((_, _, row_rect)) => {
-                    let pos = LogicalPoint::new(
-                        px(row_rect.origin.x.0 + row_rect.size.width.0 * 0.5),
-                        px(row_rect.origin.y.0 + row_rect.size.height.0 * 0.5),
-                    );
+                Some(ev) => {
                     push_action(
                         &a_hv,
                         &d_hv,
                         ViewAction::BookHover {
                             is_ask: IS_ASK,
-                            position: pos,
+                            row_index: ev.row_index,
+                            price_bits: *ev.key,
+                            cursor: ev.cursor,
                         },
                     );
                 }
                 None => {
-                    push_action(&a_hv, &d_hv, ViewAction::BookHoverLeave);
+                    push_action(&a_hv, &d_hv, ViewAction::BookHoverLeave { is_ask: IS_ASK });
                 }
+            })
+            .on_hover_move(move |ev| {
+                push_action(
+                    &a_hm,
+                    &d_hm,
+                    ViewAction::BookHoverMove {
+                        is_ask: IS_ASK,
+                        row_index: ev.row_index,
+                        price_bits: *ev.key,
+                        cursor: ev.cursor,
+                    },
+                );
             }),
     );
 
@@ -1463,11 +1512,7 @@ fn mount_book_hover_card(ui: &mut UiContext<'_>, lang: &LanguageState) -> BookHo
     ];
     let mut built_labels = Vec::with_capacity(4);
     let mut built_values = Vec::with_capacity(4);
-    let handle = HoverCard::new()
-        .side(PopupSide::Left)
-        .align(PopupAlign::Center)
-        .offset(8.0)
-        .margin(6.0)
+    let handle = HoverCard::cursor_follow()
         .width(px(BOOK_HOVER_CARD_W_PX))
         .padding(LogicalEdges::xy(sp.md, sp.xs))
         .mount_persistent(ui, |ctx, root| {
@@ -1521,6 +1566,9 @@ fn mount_book_hover_card(ui: &mut UiContext<'_>, lang: &LanguageState) -> BookHo
         handle,
         labels,
         values,
+        active: None,
+        last_snapshot_version: u64::MAX,
+        last_unit: None,
     }
 }
 

@@ -152,7 +152,6 @@ impl HeatmapViewDom {
                 &d_hov,
                 ViewAction::HoverTopic {
                     topic,
-                    anchor: None,
                     point: pt,
                     enable_preview: true,
                 },
@@ -206,7 +205,6 @@ impl HeatmapViewDom {
                             &d_lv,
                             ViewAction::HoverTopic {
                                 topic: None,
-                                anchor: None,
                                 point: None,
                                 enable_preview: true,
                             },
@@ -238,7 +236,6 @@ impl HeatmapViewDom {
                             &d_mv,
                             ViewAction::HoverTopic {
                                 topic,
-                                anchor: None,
                                 point: Some(position),
                                 enable_preview: true,
                             },

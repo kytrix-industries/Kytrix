@@ -1707,3 +1707,53 @@ fn inv_43_no_stale_table_column_readback_symbol() {
         }
     }
 }
+
+#[test]
+fn inv_44_table_row_hover_same_row_cursor_follow_motion_only_zero_churn() {
+    let (mut h, pane_id, _, _) = build_64_harness(MarketIndicesView::Table, (1100.0, 720.0));
+    let slot_r = h.rect_of(widget_ref(&h, &pane_id).root_view().table().table_slot());
+    let start_x = slot_r.origin.x.value() + 120.0;
+    let cy = slot_r.origin.y.value() + 36.0;
+    h.hover(start_x, cy);
+    h.pump_frames(15, 16.6);
+    assert!(
+        widget_ref(&h, &pane_id)
+            .root_view()
+            .preview_card()
+            .is_visible()
+    );
+    h.pump_until_idle(40);
+    let card_root = widget_ref(&h, &pane_id)
+        .root_view()
+        .preview_card()
+        .root()
+        .expect("preview card root");
+
+    let base_nodes = h.dom_nodes().len();
+    let batch0 = h.headless.batch_rebuilds(h.win);
+    let mut prev_rect = h.visual_rect_of(card_root);
+
+    for step in 1..=8usize {
+        let px_x = start_x + (step as f32) * 24.0;
+        let px_y = cy + ((step % 3) as f32 - 1.0) * 2.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            out.motion_only_update && !out.did_layout && !out.did_paint,
+            "table preview card same-row follow step {step} expected motion_only_update, got {out:?}"
+        );
+        let next_rect = h.visual_rect_of(card_root);
+        assert!((next_rect.origin.x.value() - (px_x + 12.0)).abs() <= 1.0);
+        assert_ne!(next_rect.origin.x, prev_rect.origin.x);
+        prev_rect = next_rect;
+    }
+
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+    assert_eq!(h.headless.batch_rebuilds(h.win), batch0);
+}

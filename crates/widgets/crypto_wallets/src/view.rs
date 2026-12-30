@@ -224,7 +224,6 @@ impl ResponsiveTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoverTarget {
     pub index: usize,
-    pub visible_slot: usize,
     pub transfer_id: u64,
 }
 
@@ -267,7 +266,8 @@ pub enum ViewAction {
     SelectSummaryWindow(SummaryWindow),
     SetScrollPx(f32),
     JumpToLatest,
-    HoverRow(Option<(usize, u64)>),
+    HoverRow(Option<(usize, u64, LogicalPoint)>),
+    HoverMove(usize, u64, LogicalPoint),
     ClickRow(usize, u64),
     OpenRowContextMenu(usize, u64, LogicalPoint),
     ContextCopy(SmolStr),
@@ -1364,6 +1364,7 @@ impl CryptoWalletsView {
 
         let act_scroll = Rc::clone(&actions);
         let act_hover = Rc::clone(&actions);
+        let act_hover_move = Rc::clone(&actions);
         let act_click = Rc::clone(&actions);
         let act_ctx = Rc::clone(&actions);
         let table = Table::<u64, TransferRowSlot>::mount(
@@ -1384,8 +1385,15 @@ impl CryptoWalletsView {
                         .push(ViewAction::SetScrollPx(scroll_y));
                 })
                 .on_hover(move |hovered| {
-                    let target = hovered.map(|(&id, idx, _rect)| (idx, id));
+                    let target = hovered.map(|ev| (ev.row_index, *ev.key, ev.cursor));
                     act_hover.borrow_mut().push(ViewAction::HoverRow(target));
+                })
+                .on_hover_move(move |ev| {
+                    act_hover_move.borrow_mut().push(ViewAction::HoverMove(
+                        ev.row_index,
+                        *ev.key,
+                        ev.cursor,
+                    ));
                 })
                 .on_click(move |&id, idx, kind| {
                     if matches!(kind, RowClickKind::Primary) {
@@ -1707,10 +1715,6 @@ impl CryptoWalletsView {
 
     pub fn row_node(&self, visible_slot: usize) -> Option<NodeId> {
         self.table.row_node_for_visible(visible_slot)
-    }
-
-    pub fn row_node_for_key(&self, id: u64) -> Option<NodeId> {
-        self.table.row_node_for_key(&id)
     }
 
     pub fn row_tier_accent_node(&self, visible_slot: usize) -> Option<NodeId> {
@@ -3583,11 +3587,7 @@ impl WalletHoverCard {
         ];
         let sp = ui.theme.spacing;
 
-        let handle = HoverCard::new()
-            .side(PopupSide::Left)
-            .align(PopupAlign::Center)
-            .offset(8.0)
-            .margin(6.0)
+        let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
             .padding(LogicalEdges::all(sp.sm))
             .mount_persistent(ui, move |c, root| {
@@ -3715,7 +3715,7 @@ impl WalletHoverCard {
         &mut self,
         ui: &mut UiContext<'_>,
         lang: &LanguageState,
-        anchor: NodeId,
+        cursor: LogicalPoint,
         payload: WalletHoverPayload,
     ) {
         let theme = ui.theme.clone();
@@ -3726,7 +3726,11 @@ impl WalletHoverCard {
             self.handle.apply_theme(ui.window, &theme);
         }
         self.apply_payload(ui.window, &theme, lang, payload);
-        self.handle.show_anchored(ui.window, anchor, &theme);
+        self.handle.show_at_point(ui.window, cursor, None, &theme);
+    }
+
+    pub fn move_to(&mut self, window: &mut Window, cursor: LogicalPoint, theme: &Theme) {
+        self.handle.move_to(window, cursor, theme);
     }
 
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
@@ -3745,6 +3749,9 @@ impl WalletHoverCard {
     }
 
     pub fn apply_locale(&self, window: &mut Window, theme: &Theme, lang: &LanguageState) {
+        if self.surface_painted {
+            self.handle.apply_theme(window, theme);
+        }
         let keys = [
             "widget.crypto_wallets.tx_hash",
             "widget.crypto_wallets.from",

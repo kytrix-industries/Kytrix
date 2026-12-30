@@ -1031,7 +1031,6 @@ impl Widget for MarketIndicesWidget {
                 }
                 ViewAction::HoverTopic {
                     topic,
-                    anchor,
                     point,
                     enable_preview,
                 } => {
@@ -1063,13 +1062,45 @@ impl Widget for MarketIndicesWidget {
                         current_tz,
                         now_s_int,
                         topic,
-                        anchor,
                         point,
                         enable_preview,
                         suppressed,
                         &rt,
                         &disp,
                     );
+                }
+                ViewAction::HoverMove { topic, point } => {
+                    let suppressed = self.is_preview_suppressed(ctx);
+                    if suppressed {
+                        self.root
+                            .preview_card_mut()
+                            .hide(ctx.ui.window, &ctx.ui.theme);
+                    } else {
+                        let pc = self.root.preview_card_mut();
+                        if (pc.is_visible() && pc.active_topic() == Some(topic))
+                            || pc.pending_topic() == Some(topic)
+                        {
+                            pc.move_to(ctx.ui.window, point, &ctx.ui.theme);
+                        } else {
+                            let theme = ctx.ui.theme.clone();
+                            let rt = ctx.host.runtime.clone();
+                            let disp = ctx.host.dispatcher.clone();
+                            pc.set_hover(
+                                ctx.ui.window,
+                                &theme,
+                                &ctx.host.language,
+                                &self.engine,
+                                current_tz,
+                                now_s_int,
+                                Some(topic),
+                                Some(point),
+                                true,
+                                false,
+                                &rt,
+                                &disp,
+                            );
+                        }
+                    }
                 }
                 ViewAction::OpenContextMenu { topic, pos } => {
                     self.root.open_context_menu(

@@ -933,7 +933,7 @@ impl IssuersView {
                     .push(ViewAction::IssuersToggleCompare(ti));
             })
             .on_hover(move |hovered| {
-                let next = hovered.map(|(&ti, _, _)| ti);
+                let next = hovered.map(|ev| *ev.key);
                 let prev = last_table_hov.replace(next);
                 match next {
                     Some(ti) => {

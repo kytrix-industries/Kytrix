@@ -24,7 +24,6 @@ use ui::{
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
         pane::{PaneFooter, PaneToolbar},
         row_flash::{RowFlashHandle, RowFlashSpec},
-        scroll_area::ScrollbarMetrics,
         select::{
             MultiCombobox, MultiComboboxHandle, MultiSelect, MultiSelectHandle, Select,
             SelectHandle, SelectOption,
@@ -37,7 +36,7 @@ use ui::{
             StackDirection, StickyGroupSpan, VirtualList, VirtualListConfig, VirtualListHandle,
         },
     },
-    event::{KeyCode, PointerButton},
+    event::KeyCode,
     interaction::{EventPhase, PopupAlign, PopupId, PopupSide, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, clamp_f32, px},
     runtime::types::Dispatcher,
@@ -397,10 +396,11 @@ pub enum ViewAction {
     BackToThisWeek,
     ScrollBy(f32),
     ScrollToY(f32),
-    HoverMove(LogicalPoint),
+    HoverRow { row_idx: usize, pos: LogicalPoint },
+    HoverMove { row_idx: usize, pos: LogicalPoint },
     HoverLeave,
     ClickRow(usize),
-    OpenRowContextMenu(LogicalPoint),
+    OpenRowContextMenu { row_idx: usize, pos: LogicalPoint },
     ContextPin(SmolStr),
     ContextInspect(SmolStr),
     ContextCopy(SmolStr),
@@ -597,14 +597,9 @@ impl RowHoverCardDom {
         let p = ui.theme.palette;
         let mut captured: Option<([NodeId; 18], [NodeId; 3])> = None;
 
-        let handle = HoverCard::new()
-            .side(PopupSide::Right)
-            .align(PopupAlign::Start)
-            .offset(12.0)
-            .margin(8.0)
+        let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
             .padding(LogicalEdges::all(sp.sm))
-            .animate_enter(false)
             .mount_persistent(ui, |c, root| {
                 let mut title_ts = c.theme.text_style(TextRole::SectionTitle, p.text_primary);
                 title_ts.wrap = TextWrap::Word;
@@ -855,6 +850,33 @@ impl RowHoverCardDom {
         }
     }
 
+    fn is_visible_for_row(&self, row_idx: usize) -> bool {
+        self.is_visible.get() && self.last_hovered_row == Some(row_idx)
+    }
+
+    fn move_to(&mut self, window: &mut Window, theme: &Arc<Theme>, screen_pos: LogicalPoint) {
+        if !(screen_pos.x.0.is_finite() && screen_pos.y.0.is_finite()) {
+            self.hide(window, theme);
+            return;
+        }
+        {
+            let mut tr_ref = self.theme_ref.borrow_mut();
+            if !Arc::ptr_eq(&*tr_ref, theme) {
+                *tr_ref = Arc::clone(theme);
+            }
+        }
+        let moved = self.last_anchor_pos.get().is_none_or(|prev| {
+            (screen_pos.x.0 - prev.x.0).abs() >= 0.5 || (screen_pos.y.0 - prev.y.0).abs() >= 0.5
+        });
+        if !moved {
+            return;
+        }
+        self.last_anchor_pos.set(Some(screen_pos));
+        let mut h = self.handle.get();
+        h.move_to(window, screen_pos, theme);
+        self.handle.set(h);
+    }
+
     fn show_event(
         &mut self,
         window: &mut Window,
@@ -897,7 +919,7 @@ impl RowHoverCardDom {
             if moved {
                 self.last_anchor_pos.set(Some(screen_pos));
                 let mut h = self.handle.get();
-                h.show_at_point(window, screen_pos, None, theme);
+                h.move_to(window, screen_pos, theme);
                 self.handle.set(h);
             }
             return;
@@ -1188,7 +1210,6 @@ pub struct EconomicCalendarView {
     hdr_previous: NodeId,
     list_stage: NodeId,
     list: VirtualListHandle<u64, CalRowSlot>,
-    sticky_bottom_px: Rc<Cell<f32>>,
     jump_pill_wrap: NodeId,
     jump_pill_btn: NodeId,
     jump_pill_icon: NodeId,
@@ -1513,10 +1534,11 @@ impl EconomicCalendarView {
         );
         ui.set_focusable(list_stage, FocusPolicy::TabStop);
 
-        let sticky_bottom_px = Rc::new(Cell::new(0.0f32));
         let q_scroll_to = Rc::clone(&actions);
         let q_click_row = Rc::clone(&actions);
         let q_ctx_menu = Rc::clone(&actions);
+        let q_hover = Rc::clone(&actions);
+        let q_hover_move = Rc::clone(&actions);
         let list = VirtualList::<u64, CalRowSlot>::mount(
             ui,
             list_stage,
@@ -1536,11 +1558,30 @@ impl EconomicCalendarView {
                         q_click_row.borrow_mut().push(ViewAction::ClickRow(row_idx));
                     }
                 })
-                .on_context_menu(move |key, _row_idx, pos| {
+                .on_context_menu(move |key, row_idx, pos| {
                     if is_event_key(*key) {
                         q_ctx_menu
                             .borrow_mut()
-                            .push(ViewAction::OpenRowContextMenu(pos));
+                            .push(ViewAction::OpenRowContextMenu { row_idx, pos });
+                    }
+                })
+                .on_hover(move |ev| match ev {
+                    Some(hit) if is_event_key(*hit.key) => {
+                        q_hover.borrow_mut().push(ViewAction::HoverRow {
+                            row_idx: hit.row_index,
+                            pos: hit.cursor,
+                        });
+                    }
+                    _ => {
+                        q_hover.borrow_mut().push(ViewAction::HoverLeave);
+                    }
+                })
+                .on_hover_move(move |hit| {
+                    if is_event_key(*hit.key) {
+                        q_hover_move.borrow_mut().push(ViewAction::HoverMove {
+                            row_idx: hit.row_index,
+                            pos: hit.cursor,
+                        });
                     }
                 }),
         );
@@ -1641,56 +1682,6 @@ impl EconomicCalendarView {
             ls().width_percent(1.0),
         );
         ui.window.set_pointer_transparent(empty_notice_text, true);
-
-        let sb_cap = Rc::clone(&sticky_bottom_px);
-        let q_cap_leave = Rc::clone(&actions);
-        ui.window
-            .on_event(list_stage, EventPhase::Capture, move |ev, _| {
-                let pos = match ev.event {
-                    RoutedEvent::PointerMove { position, .. }
-                    | RoutedEvent::PointerDown { position, .. }
-                    | RoutedEvent::Click { position, .. } => Some(position),
-                    _ => None,
-                };
-                if let Some(position) = pos {
-                    let local_x = position.x.0 - ev.current_rect.origin.x.0;
-                    let local_y = position.y.0 - ev.current_rect.origin.y.0;
-                    let in_scrollbar =
-                        local_x >= ev.current_rect.size.width.0 - ScrollbarMetrics::HOVER_ZONE_PX;
-                    if !in_scrollbar && local_y >= 0.0 && local_y < sb_cap.get() {
-                        return match ev.event {
-                            RoutedEvent::PointerMove { .. } => {
-                                q_cap_leave.borrow_mut().push(ViewAction::HoverLeave);
-                                Propagation::Stop
-                            }
-                            RoutedEvent::Click { .. }
-                            | RoutedEvent::PointerDown {
-                                button: PointerButton::Primary | PointerButton::Secondary,
-                                ..
-                            } => Propagation::Stop,
-                            _ => Propagation::Continue,
-                        };
-                    }
-                }
-                Propagation::Continue
-            });
-
-        for phase in [EventPhase::Target, EventPhase::Bubble] {
-            let q_move = Rc::clone(&actions);
-            let q_leave = Rc::clone(&actions);
-            ui.window
-                .on_event(list_stage, phase, move |ev, _| match ev.event {
-                    RoutedEvent::PointerMove { position, .. } => {
-                        q_move.borrow_mut().push(ViewAction::HoverMove(position));
-                        Propagation::Continue
-                    }
-                    RoutedEvent::PointerLeave => {
-                        q_leave.borrow_mut().push(ViewAction::HoverLeave);
-                        Propagation::Continue
-                    }
-                    _ => Propagation::Continue,
-                });
-        }
 
         let q_key = Rc::clone(&actions);
         ui.window
@@ -1793,7 +1784,6 @@ impl EconomicCalendarView {
             hdr_previous,
             list_stage,
             list,
-            sticky_bottom_px,
             jump_pill_wrap,
             jump_pill_btn,
             jump_pill_icon,
@@ -2429,7 +2419,6 @@ impl EconomicCalendarView {
             self.cached_day_headers.clear();
             self.cached_sticky_sig = None;
             self.cached_list_sig = None;
-            self.sticky_bottom_px.set(0.0);
             self.list.clear_content(ui.window);
         } else {
             let list_sig = (engine.view_rebuild_count(), today, lang.current());
@@ -2580,11 +2569,6 @@ impl EconomicCalendarView {
                 bump_slot_pool_rebuild();
             }
 
-            let sticky = engine.sticky_day_header_at(self.list.scroll_y());
-            let sticky_bottom = sticky.map_or(0.0, |s| {
-                (STICKY_HEADER_HEIGHT_PX + s.push_up_offset_y).max(0.0)
-            });
-            self.sticky_bottom_px.set(sticky_bottom);
             flash.prune(now_s);
         }
 
@@ -2953,7 +2937,9 @@ impl EconomicCalendarView {
             return None;
         }
         let local_y = screen_pos.y.value() - rect.origin.y.value();
-        let sb = self.sticky_bottom_px.get();
+        let sb = engine.sticky_day_header_at(scroll_y).map_or(0.0, |s| {
+            (STICKY_HEADER_HEIGHT_PX + s.push_up_offset_y).max(0.0)
+        });
         if sb > 0.0 && local_y < sb {
             return None;
         }
@@ -2966,6 +2952,19 @@ impl EconomicCalendarView {
             .partition_point(|&off| off <= content_y)
             .saturating_sub(1);
         (idx < engine.rows.len()).then_some(idx)
+    }
+
+    pub fn is_row_hover_visible_for(&self, row_idx: usize) -> bool {
+        self.row_hover.is_visible_for_row(row_idx)
+    }
+
+    pub fn move_row_hover(
+        &mut self,
+        window: &mut Window,
+        theme: &Arc<Theme>,
+        screen_pos: LogicalPoint,
+    ) {
+        self.row_hover.move_to(window, theme, screen_pos);
     }
 
     pub fn show_row_hover(

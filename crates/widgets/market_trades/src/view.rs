@@ -34,7 +34,10 @@ use ui::{
         },
     },
     interaction::{PopupAlign, PopupSide},
-    math::{LogicalEdges, LogicalRect, clamp_f32, px, scale_logical_length, snap_hairline_px},
+    math::{
+        LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px, scale_logical_length,
+        snap_hairline_px,
+    },
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme},
@@ -101,7 +104,8 @@ pub enum ViewAction {
     SelectMinNotional(usize),
     SetScrollPx(StreamLane, f32),
     JumpToLatest(StreamLane),
-    HoverRow(StreamLane, Option<(usize, u64)>),
+    HoverRow(StreamLane, Option<(usize, u64, LogicalPoint)>),
+    HoverMove(StreamLane, LogicalPoint),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1111,14 +1115,6 @@ impl MarketTradesView {
         }
     }
 
-    pub fn lane_row_node_for_key(&self, lane: StreamLane, key: u64) -> Option<NodeId> {
-        match lane {
-            StreamLane::Primary => self.primary.list.row_node_for_key(&key),
-            StreamLane::SplitBuy => self.split_buy.list.row_node_for_key(&key),
-            StreamLane::SplitSell => self.split_sell.list.row_node_for_key(&key),
-        }
-    }
-
     pub fn lane_flash_node(&self, lane: StreamLane, slot: usize) -> Option<NodeId> {
         match lane {
             StreamLane::Primary => self
@@ -1897,6 +1893,7 @@ fn mount_trade_lane<const SPLIT: bool>(
 
     let act_scroll = Rc::clone(&actions);
     let act_hover = Rc::clone(&actions);
+    let act_hover_move = Rc::clone(&actions);
     let list = VirtualList::<u64, TradeRowSlot<SPLIT>>::mount(
         ui,
         slot,
@@ -1910,11 +1907,16 @@ fn mount_trade_lane<const SPLIT: bool>(
                     .borrow_mut()
                     .push(ViewAction::SetScrollPx(lane, scroll_y));
             })
-            .on_hover(move |hovered| {
-                let target = hovered.map(|(&key, idx, _rect)| (idx, key));
+            .on_hover(move |ev| {
+                let target = ev.map(|e| (e.row_index, *e.key, e.cursor));
                 act_hover
                     .borrow_mut()
                     .push(ViewAction::HoverRow(lane, target));
+            })
+            .on_hover_move(move |ev| {
+                act_hover_move
+                    .borrow_mut()
+                    .push(ViewAction::HoverMove(lane, ev.cursor));
             }),
     );
     ui.set_focusable(list.root(), FocusPolicy::None);
@@ -1964,7 +1966,8 @@ fn sync_trade_lane<const SPLIT: bool>(
     let logical_h = logical_row_height(theme);
     let eff_row_h = effective_row_height(ui.window, theme);
     let bar_inset = row_inset_logical(ui.window);
-    lane.list.set_row_extent(RowExtent::Uniform(logical_h));
+    lane.list
+        .set_row_extent(RowExtent::Uniform(logical_h), ui.window.scale().value());
     if let Some(target_y) = params.scroll_y_override {
         let _ = lane.list.set_scroll_y(ui.window, target_y);
     }
@@ -2535,11 +2538,7 @@ impl MarketTradesHoverCard {
         let mut label_nodes_out = None;
         let mut value_nodes_out = None;
 
-        let handle = HoverCard::new()
-            .side(PopupSide::Left)
-            .align(PopupAlign::Center)
-            .offset(8.0)
-            .margin(6.0)
+        let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
             .padding(LogicalEdges::xy(sp.md, sp.xs))
             .mount_persistent(ui, |c, root| {
@@ -2752,7 +2751,12 @@ impl MarketTradesHoverCard {
         );
     }
 
-    pub fn show(&mut self, ui: &mut UiContext<'_>, anchor: NodeId, payload: HoverCardPayload) {
+    pub fn show(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        cursor: LogicalPoint,
+        payload: HoverCardPayload,
+    ) {
         let theme = ui.theme.clone();
         let lbl_ts = hover_label_style(&theme);
         for (idx, node) in self.label_nodes.into_iter().enumerate() {
@@ -2811,7 +2815,11 @@ impl MarketTradesHoverCard {
             }
         }
 
-        self.handle.show_anchored(ui.window, anchor, &theme);
+        self.handle.show_at_point(ui.window, cursor, None, &theme);
+    }
+
+    pub fn move_to(&mut self, window: &mut Window, cursor: LogicalPoint, theme: &Theme) {
+        self.handle.move_to(window, cursor, theme);
     }
 
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {

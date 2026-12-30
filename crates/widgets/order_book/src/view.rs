@@ -23,7 +23,10 @@ use ui::{
         },
     },
     interaction::{PopupAlign, PopupSide},
-    math::{LogicalEdges, LogicalRect, clamp_f32, px, scale_logical_length, snap_hairline_px},
+    math::{
+        LogicalEdges, LogicalPoint, LogicalRect, clamp_f32, px, scale_logical_length,
+        snap_hairline_px,
+    },
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, IconSize, TextRole, Theme},
@@ -82,7 +85,8 @@ pub enum ViewAction {
     SelectPriceStep(Decimal),
     SelectWindowSize(usize),
     Scrolled(BookSide, f32),
-    HoverRow(BookSide, Option<usize>),
+    HoverRow(BookSide, Option<(usize, LogicalPoint)>),
+    HoverMove(BookSide, LogicalPoint),
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +127,7 @@ pub struct HoverTarget {
 
 struct OrderBookRowCtx<'a> {
     vp_rect: LogicalRect,
+    hide_partial_edges: bool,
     step_places: u32,
     qty_places: u32,
     bar_inset: f32,
@@ -260,7 +265,8 @@ impl<const IS_BID: bool> RowSlot for OrderBookRowSlot<IS_BID> {
         let vp_top = user.vp_rect.origin.y.0;
         let vp_bot = vp_top + user.vp_rect.size.height.0;
         let has_rect = user.vp_rect.size.width.0 > 1.0 && user.vp_rect.size.height.0 > 1.0;
-        let clipped = has_rect
+        let clipped = user.hide_partial_edges
+            && has_rect
             && (meta.row_rect[1] < vp_top - 0.5
                 || meta.row_rect[1] + meta.row_rect[3] > vp_bot + 0.5);
 
@@ -872,13 +878,6 @@ impl OrderBookView {
         }
     }
 
-    pub fn side_row_node_for_rank(&self, side: BookSide, key: &Decimal) -> Option<NodeId> {
-        match side {
-            BookSide::Ask => self.asks.list.row_node_for_key(key),
-            BookSide::Bid => self.bids.list.row_node_for_key(key),
-        }
-    }
-
     pub fn hover_nodes(&self, side: BookSide) -> (NodeId, NodeId, NodeId) {
         match side {
             BookSide::Ask => self.asks.list.hover_overlay_nodes(),
@@ -1184,12 +1183,17 @@ impl OrderBookView {
         self.mode_glyphs = mode_glyphs;
 
         let row_h = logical_row_height(&theme);
-        self.asks.list.set_row_extent(RowExtent::Uniform(row_h));
+        let scale = ui.window.scale().value();
+        self.asks
+            .list
+            .set_row_extent(RowExtent::Uniform(row_h), scale);
         self.asks.list.sync_theme(ui.window, &theme);
         self.asks
             .list
             .set_hover_color(ui.window, theme.market_color(false));
-        self.bids.list.set_row_extent(RowExtent::Uniform(row_h));
+        self.bids
+            .list
+            .set_row_extent(RowExtent::Uniform(row_h), scale);
         self.bids.list.sync_theme(ui.window, &theme);
         self.bids
             .list
@@ -1611,7 +1615,8 @@ fn mount_side_list<const IS_BID: bool>(
     let slot = ui.mount_box(parent, side_slot_layout(true), VisualStyle::default());
     let row_h = logical_row_height(&ui.theme);
     let act_scroll = Rc::clone(&actions);
-    let act_hover = actions;
+    let act_hover = Rc::clone(&actions);
+    let act_hover_move = actions;
     let config = VirtualListConfig::<Decimal>::new(if IS_BID { "Bids" } else { "Asks" })
         .direction(if IS_BID {
             StackDirection::TopDown
@@ -1624,9 +1629,16 @@ fn mount_side_list<const IS_BID: bool>(
         .on_scroll(move |y| {
             act_scroll.borrow_mut().push(ViewAction::Scrolled(side, y));
         })
-        .on_hover(move |info| {
-            let idx = info.map(|(_, row_index, _)| row_index);
-            act_hover.borrow_mut().push(ViewAction::HoverRow(side, idx));
+        .on_hover(move |ev| {
+            let target = ev.map(|e| (e.row_index, e.cursor));
+            act_hover
+                .borrow_mut()
+                .push(ViewAction::HoverRow(side, target));
+        })
+        .on_hover_move(move |ev| {
+            act_hover_move
+                .borrow_mut()
+                .push(ViewAction::HoverMove(side, ev.cursor));
         });
     let mut list = VirtualList::<Decimal, OrderBookRowSlot<IS_BID>>::mount(ui, slot, config);
     list.set_hover_color(ui.window, ui.theme.market_color(IS_BID));
@@ -1665,7 +1677,9 @@ fn sync_side_list<const IS_BID: bool>(
     side_list.last_eff_row_h = eff_row_h;
 
     if logical_h_changed {
-        side_list.list.set_row_extent(RowExtent::Uniform(logical_h));
+        side_list
+            .list
+            .set_row_extent(RowExtent::Uniform(logical_h), ui.window.scale().value());
     }
 
     side_list.keys_scratch.clear();
@@ -1674,7 +1688,9 @@ fn sync_side_list<const IS_BID: bool>(
         .extend(all_levels.iter().map(|l| l.price));
 
     let vp_h = slot_rect.size.height.0.max(0.0);
-    let scroll_y = side_list.list.scroll_y();
+    let max_scroll = (all_levels.len() as f32 * eff_row_h - vp_h).max(0.0);
+    let scroll_y = clamp_f32(side_list.list.scroll_y(), 0.0, max_scroll);
+    let hide_partial_edges = !(scroll_y.is_finite() && scroll_y > 0.5);
     let vis_start = if eff_row_h > 0.5 && vp_h > 0.5 {
         ((scroll_y / eff_row_h).floor().max(0.0) as usize).min(all_levels.len())
     } else {
@@ -1724,6 +1740,7 @@ fn sync_side_list<const IS_BID: bool>(
         || flags.reduce_motion;
     let mut row_ctx = OrderBookRowCtx {
         vp_rect: slot_rect,
+        hide_partial_edges,
         step_places: flags.step_places,
         qty_places: flags.qty_places,
         bar_inset,
@@ -2039,11 +2056,7 @@ impl OrderBookHoverCard {
         let mut built_nodes = None;
         let empty = SmolStr::new_static("");
 
-        let handle = HoverCard::new()
-            .side(PopupSide::Left)
-            .align(PopupAlign::Center)
-            .offset(8.0)
-            .margin(6.0)
+        let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
             .padding(LogicalEdges::xy(sp.md, sp.xs))
             .mount_persistent(ui, |c, root| {
@@ -2195,7 +2208,7 @@ impl OrderBookHoverCard {
     pub fn show(
         &mut self,
         ui: &mut UiContext<'_>,
-        anchor: NodeId,
+        cursor: LogicalPoint,
         side: BookSide,
         avg: SmolStr,
         sum: SmolStr,
@@ -2235,7 +2248,11 @@ impl OrderBookHoverCard {
             );
         }
 
-        self.handle.show_anchored(ui.window, anchor, &theme);
+        self.handle.show_at_point(ui.window, cursor, None, &theme);
+    }
+
+    pub fn move_to(&mut self, window: &mut Window, cursor: LogicalPoint, theme: &Theme) {
+        self.handle.move_to(window, cursor, theme);
     }
 
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {

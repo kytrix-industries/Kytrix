@@ -79,7 +79,7 @@ use crate::{
             telemetry_scanner_mounts, telemetry_series_clones, telemetry_snapshot,
             telemetry_subpanel_mounts, telemetry_toolbar_rebuilds,
         },
-        book::BookOverlayState,
+        book::{BookHoverInput, BookOverlayState},
         chart_surface::{ChartOverlayState, ChartSurface, LegendChipInfo},
         chrome::{ChartOptionsAvailability, ChromeView, SummaryStripData},
         outcomes::OutcomesOverlayState,
@@ -3129,7 +3129,18 @@ impl PredictionMarketBody {
                         ctx.mark_config_dirty();
                     }
                 }
-                ViewAction::BookHover { is_ask, position } => {
+                ViewAction::BookHover {
+                    is_ask,
+                    row_index,
+                    price_bits,
+                    cursor,
+                } => {
+                    let input = BookHoverInput {
+                        is_ask,
+                        row_index,
+                        price_bits,
+                        cursor,
+                    };
                     let proj = if let Some(sub) = &mut self.subpanel
                         && let Some(bv) = sub.book_mut()
                     {
@@ -3138,8 +3149,7 @@ impl PredictionMarketBody {
                             &ctx.ui.theme,
                             &self.book_snapshot,
                             tab.config.odds_unit,
-                            is_ask,
-                            position,
+                            input,
                         )
                     } else {
                         None
@@ -3147,14 +3157,61 @@ impl PredictionMarketBody {
                     self.projected_book_price = proj;
                     self.sync_book_projection_line(ctx);
                 }
-                ViewAction::BookHoverLeave => {
-                    if let Some(sub) = &mut self.subpanel
+                ViewAction::BookHoverMove {
+                    is_ask,
+                    row_index,
+                    price_bits,
+                    cursor,
+                } => {
+                    let input = BookHoverInput {
+                        is_ask,
+                        row_index,
+                        price_bits,
+                        cursor,
+                    };
+                    let moved_fast = if let Some(sub) = &mut self.subpanel
                         && let Some(bv) = sub.book_mut()
                     {
-                        bv.hide_hover(ctx.ui.window, &ctx.ui.theme);
+                        bv.handle_hover_move(
+                            ctx.ui.window,
+                            &ctx.ui.theme,
+                            &self.book_snapshot,
+                            tab.config.odds_unit,
+                            input,
+                        )
+                    } else {
+                        false
+                    };
+                    if !moved_fast {
+                        let proj = if let Some(sub) = &mut self.subpanel
+                            && let Some(bv) = sub.book_mut()
+                        {
+                            bv.handle_hover(
+                                ctx.ui.window,
+                                &ctx.ui.theme,
+                                &self.book_snapshot,
+                                tab.config.odds_unit,
+                                input,
+                            )
+                        } else {
+                            None
+                        };
+                        self.projected_book_price = proj;
+                        self.sync_book_projection_line(ctx);
                     }
-                    self.projected_book_price = None;
-                    self.sync_book_projection_line(ctx);
+                }
+                ViewAction::BookHoverLeave { is_ask } => {
+                    let cleared = if let Some(sub) = &mut self.subpanel
+                        && let Some(bv) = sub.book_mut()
+                    {
+                        bv.hide_hover_for_side(ctx.ui.window, &ctx.ui.theme, is_ask)
+                    } else {
+                        true
+                    };
+                    if cleared {
+                        self.projected_book_price = None;
+                        self.sync_book_projection_line(ctx);
+                    }
                 }
                 ViewAction::BookRetry => {
                     self.book_overlay = BookOverlayState::Loading;

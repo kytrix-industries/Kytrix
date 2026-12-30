@@ -501,6 +501,13 @@ impl PersistentHoverCardHandle {
         );
     }
 
+    pub fn move_to(&mut self, window: &mut Window, point: LogicalPoint, theme: &Theme) {
+        if !self.visible {
+            return;
+        }
+        self.show_at_point(window, point, None, theme);
+    }
+
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {
         if !self.visible || !window.is_alive(self.root) {
             return;
@@ -570,6 +577,18 @@ impl Default for HoverCard {
 }
 
 impl HoverCard {
+    pub const fn cursor_follow() -> Self {
+        Self {
+            side: PopupSide::Right,
+            align: PopupAlign::Start,
+            offset: 12.0,
+            margin: 8.0,
+            width: None,
+            padding: None,
+            animate_enter: true,
+        }
+    }
+
     pub fn mount_persistent(
         &self,
         ctx: &mut UiContext<'_>,

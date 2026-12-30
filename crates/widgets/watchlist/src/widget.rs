@@ -89,7 +89,7 @@ pub struct WatchlistWidget {
     scroll_offset_px: f32,
     scroll_row_offset: usize,
     scroll_y_override: Option<f32>,
-    pointer_pos: Option<LogicalPoint>,
+    hover_cursor: Option<LogicalPoint>,
     hover_target: Option<HoverRowTarget>,
     last_hover_card_key: Option<(UniverseId, usize, u64, UtcOffset)>,
     context_menu_row: Option<UniverseId>,
@@ -350,7 +350,7 @@ impl WatchlistWidget {
     }
 
     fn is_hover_frozen(&self) -> bool {
-        self.pointer_pos.is_some() || self.drag_state.is_some() || self.context_menu_row.is_some()
+        self.hover_cursor.is_some() || self.drag_state.is_some() || self.context_menu_row.is_some()
     }
 
     fn close_active_popup(&mut self, window: &mut ui::app::Window) {
@@ -490,9 +490,7 @@ impl WatchlistWidget {
     }
 
     fn refresh_hover_target(&mut self, ctx: &WidgetContext<'_>) {
-        let pos = self.view.last_pointer_pos();
-        self.pointer_pos = pos;
-        let Some(pos) = pos else {
+        let Some(pos) = self.hover_cursor else {
             self.hover_target = None;
             return;
         };
@@ -504,6 +502,7 @@ impl WatchlistWidget {
             projected.len(),
         ) else {
             self.hover_target = None;
+            self.hover_cursor = None;
             return;
         };
         let vis_range = self.view.visible_range();
@@ -549,15 +548,7 @@ impl WatchlistWidget {
             return;
         }
 
-        let Some(target) = self.hover_target else {
-            self.last_hover_card_key = None;
-            self.hover_card.hide(ctx.ui.window, &theme);
-            return;
-        };
-        let Some(_row_rect) =
-            self.view
-                .row_screen_rect(ctx.ui.window, &theme, target.projected_index)
-        else {
+        let (Some(target), Some(cursor)) = (self.hover_target, self.hover_cursor) else {
             self.last_hover_card_key = None;
             self.hover_card.hide(ctx.ui.window, &theme);
             return;
@@ -576,17 +567,13 @@ impl WatchlistWidget {
         );
         if !force_card && self.hover_card.is_visible() && self.last_hover_card_key == Some(next_key)
         {
+            self.hover_card.move_to(ctx.ui.window, cursor, &theme);
             return;
         }
         self.last_hover_card_key = Some(next_key);
 
-        let anchor = self
-            .view
-            .row_node_for_key(target.id)
-            .or_else(|| self.view.row_node(target.visible_slot))
-            .unwrap_or(self.body_slot);
         let payload = build_hover_payload(entry, &ctx.host.language, self.last_time_zone);
-        self.hover_card.show(&mut ctx.ui, anchor, payload);
+        self.hover_card.show(&mut ctx.ui, cursor, payload);
     }
 
     fn sync_header_tabs(&mut self, ctx: &mut WidgetContext<'_>, force: bool) {
@@ -1293,7 +1280,7 @@ impl Widget for WatchlistWidget {
             scroll_offset_px: warm_scroll.max(0.0),
             scroll_row_offset: 0,
             scroll_y_override: (warm_scroll > 0.0).then_some(warm_scroll.max(0.0)),
-            pointer_pos: None,
+            hover_cursor: None,
             hover_target: None,
             last_hover_card_key: None,
             context_menu_row: None,
@@ -1592,20 +1579,25 @@ impl Widget for WatchlistWidget {
                         );
                     }
                     ViewAction::HoverRow(hovered) => {
-                        self.pointer_pos = self.view.last_pointer_pos();
-                        if let Some((proj_idx, id)) = hovered {
+                        if let Some((proj_idx, id, cursor)) = hovered {
+                            self.hover_cursor = Some(cursor);
                             let vis_start = self.view.visible_range().start;
                             let next = (proj_idx >= vis_start).then_some(HoverRowTarget {
                                 visible_slot: proj_idx - vis_start,
                                 projected_index: proj_idx,
                                 id,
                             });
-                            if self.hover_target != next {
+                            if self.hover_target != next || !self.hover_card.is_visible() {
                                 self.hover_target = next;
                                 need_hover_sync = true;
+                            } else if self.drag_state.is_none()
+                                && self.view.active_popup_root().is_none()
+                            {
+                                self.hover_card
+                                    .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
                             }
                         } else {
-                            self.pointer_pos = None;
+                            self.hover_cursor = None;
                             if self.hover_target.take().is_some() {
                                 need_hover_sync = true;
                             }
@@ -1613,6 +1605,16 @@ impl Widget for WatchlistWidget {
                                 && self.engine.flush_pending_sort(now_s, false, true)
                             {
                                 need_live_sync = true;
+                            }
+                        }
+                    }
+                    ViewAction::HoverMove(cursor) => {
+                        if self.hover_target.is_some() {
+                            self.hover_cursor = Some(cursor);
+                            if self.drag_state.is_none() && self.view.active_popup_root().is_none()
+                            {
+                                self.hover_card
+                                    .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
                             }
                         }
                     }
@@ -1642,7 +1644,7 @@ impl Widget for WatchlistWidget {
                         if ctx.ui.window.focused_node().is_some() {
                             let _ = ctx.ui.window.blur_focus();
                         }
-                        self.pointer_pos = Some(pos);
+                        self.hover_cursor = Some(pos);
                         let vis_start = self.view.visible_range().start;
                         if proj_idx >= vis_start {
                             self.hover_target = Some(HoverRowTarget {
@@ -1678,12 +1680,13 @@ impl Widget for WatchlistWidget {
                         }
                     }
                     ViewAction::DragMove(pos) => {
-                        self.pointer_pos = Some(pos);
+                        self.hover_cursor = Some(pos);
                         if self.drag_state.is_some() {
                             self.handle_drag_move(pos, ctx);
                         }
                     }
                     ViewAction::FinishDrag(pos) => {
+                        self.hover_cursor = Some(pos);
                         if self.handle_drag_finish(pos, ctx) {
                             need_live_sync = true;
                         }

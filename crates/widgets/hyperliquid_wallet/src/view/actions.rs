@@ -161,10 +161,13 @@ pub enum ViewAction {
         width: f32,
         height: f32,
     },
-    TableHoverState {
+    TableHoverChange {
         key: Option<RowKey>,
         point: Option<LogicalPoint>,
-        inside_table: bool,
+    },
+    TableHoverMove {
+        key: RowKey,
+        point: LogicalPoint,
     },
     TableRowClick(RowKey),
     TableRowContextMenu {

@@ -39,9 +39,9 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
     canvas::CanvasLayer,
-    event::Modifiers,
+    event::{InputKind, Modifiers},
     headless::HeadlessBackend,
-    math::{LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     theme::MarketColorScheme,
 };
 use widget::{
@@ -1479,10 +1479,10 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
         .compact_row_height
         .value();
 
-    let hover_x = bids_list.x + bids_list.width * 0.5;
+    let hover_x = bids_list.x + 40.0;
     let hover_y_rank4 = bids_list.y + 4.5 * row_h;
     harness.hover(hover_x, hover_y_rank4);
-    harness.pump_frames(2, 16.6);
+    harness.pump_until_idle(30);
 
     let view = order_book_view(&harness);
     let active = view.active_hover().expect("active hover on bid rank 4");
@@ -1533,12 +1533,54 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
     assert!(harness.window().is_pointer_transparent(card_root));
     let card_rect = harness.visual_rect_of(card_root);
     assert!(
-        card_rect.origin.x.value() + card_rect.size.width.value() <= bids_list.x + 1.0,
-        "hover summary card must dock cleanly to left outside right-hand pane: card={card_rect:?} pane_x={}",
-        bids_list.x
+        (card_rect.origin.x.value() - (hover_x + 12.0)).abs() <= 1.0,
+        "hover summary card must follow cursor to the right (+12px): card={card_rect:?} cursor_x={hover_x}"
+    );
+    assert!(
+        (card_rect.origin.y.value() - hover_y_rank4).abs() <= 1.0,
+        "hover summary card top must align with cursor_y: card={card_rect:?} cursor_y={hover_y_rank4}"
     );
     assert_contains_text(harness.window(), "998");
     assert_contains_text(harness.window(), "4990.00");
+
+    let moved_x = hover_x + 48.0;
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(moved_x), px(hover_y_rank4)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let move_out = harness.pump_frame(16.6);
+    assert!(
+        move_out.motion_only_update && !move_out.did_layout && !move_out.did_paint,
+        "same-row pointer move must be pure motion_only_update: {move_out:?}"
+    );
+    let moved_rect = harness.visual_rect_of(card_root);
+    assert!(
+        (moved_rect.origin.x.value() - (moved_x + 12.0)).abs() <= 1.0,
+        "hover card must track cursor on same row: moved={moved_rect:?} cursor_x={moved_x}"
+    );
+
+    let right_edge_x = bids_list.x + bids_list.width - 36.0;
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(right_edge_x), px(hover_y_rank4)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let flip_out = harness.pump_frame(16.6);
+    assert!(
+        flip_out.motion_only_update && !flip_out.did_layout && !flip_out.did_paint,
+        "same-row right-edge flip must remain motion_only_update: {flip_out:?}"
+    );
+    let flipped_rect = harness.visual_rect_of(card_root);
+    assert!(
+        flipped_rect.origin.x.value() + flipped_rect.size.width.value()
+            <= right_edge_x - 12.0 + 1.0,
+        "hover summary card must auto-flip left of cursor near right viewport edge: card={flipped_rect:?} cursor_x={right_edge_x}"
+    );
 
     let nodes_before = harness.dom_nodes().len();
     for seq in 101u64..=112u64 {
@@ -4676,4 +4718,315 @@ fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_co
             .any(|t| t.contains("51001.00"))
     });
     assert_not_contains_text(h.window(), "Binance Disconnected");
+}
+
+fn count_cell_text_ink(
+    window: &ui::app::Window,
+    img: &ui::headless::RgbaImage,
+    cell: ui::tree::NodeId,
+    vp_rect: LogicalRect,
+) -> usize {
+    let Some(cell_r) = ui::headless::node_effective_screen_rect(window, cell) else {
+        return 0;
+    };
+    let ix0 = cell_r.origin.x.0.max(vp_rect.origin.x.0);
+    let iy0 = cell_r.origin.y.0.max(vp_rect.origin.y.0);
+    let ix1 = cell_r.right().0.min(vp_rect.right().0);
+    let iy1 = cell_r.bottom().0.min(vp_rect.bottom().0);
+    if !(ix1 - ix0 > 2.0 && iy1 - iy0 > 2.0) {
+        return 0;
+    }
+    let dpr = window.scale().value().max(1.0);
+    let x0 = (ix0 * dpr).floor().max(0.0) as u32;
+    let y0 = (iy0 * dpr).floor().max(0.0) as u32;
+    let x1 = ((ix1 * dpr).ceil().max(0.0) as u32).min(img.width);
+    let y1 = ((iy1 * dpr).ceil().max(0.0) as u32).min(img.height);
+    if x1 <= x0 || y1 <= y0 {
+        return 0;
+    }
+    let mut min_luma = f32::INFINITY;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.pixel_at(x, y);
+            let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+            if luma < min_luma {
+                min_luma = luma;
+            }
+        }
+    }
+    let mut ink = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.pixel_at(x, y);
+            let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+            let peak = p[0].max(p[1]).max(p[2]);
+            if luma > min_luma + 30.0 && peak > 105 {
+                ink += 1;
+            }
+        }
+    }
+    ink
+}
+
+fn collect_in_viewport_ob_rows(
+    harness: &WidgetHarness,
+    side: BookSide,
+    vp_rect: LogicalRect,
+) -> Vec<(usize, ui::tree::NodeId, ui::tree::NodeId, ui::tree::NodeId)> {
+    let window = harness.window();
+    let view = order_book_view(harness);
+    let mut out = Vec::new();
+    for slot in 0..64 {
+        let Some(row_node) = view.side_row_node(side, slot) else {
+            continue;
+        };
+        let Some(row_r) = ui::headless::node_effective_screen_rect(window, row_node) else {
+            continue;
+        };
+        if row_r.origin.y.0 >= vp_rect.origin.y.0 - 0.5
+            && row_r.bottom().0 <= vp_rect.bottom().0 + 0.5
+        {
+            let content = window.children(row_node)[0];
+            let cells = window.children(content);
+            if cells.len() >= 3 {
+                out.push((slot, row_node, cells[0], cells[1]));
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let ay =
+            ui::headless::node_effective_screen_rect(window, a.1).map_or(0.0, |r| r.origin.y.0);
+        let by =
+            ui::headless::node_effective_screen_rect(window, b.1).map_or(0.0, |r| r.origin.y.0);
+        ay.total_cmp(&by)
+    });
+    out
+}
+
+fn assert_ob_bands_have_text_ink(
+    harness: &mut WidgetHarness,
+    side: BookSide,
+    vp_rect: LogicalRect,
+    label: &str,
+) {
+    let img = harness.readback();
+    let rows = collect_in_viewport_ob_rows(harness, side, vp_rect);
+    assert!(
+        rows.len() >= 5,
+        "{label}: expected >= 5 full visible rows, got {}",
+        rows.len()
+    );
+    let indices = [0usize, rows.len() / 2, rows.len() - 1];
+    for (band_name, idx) in [
+        ("top", indices[0]),
+        ("mid", indices[1]),
+        ("bottom", indices[2]),
+    ] {
+        let (slot, _row, price_cell, amount_cell) = rows[idx];
+        let price_ink = count_cell_text_ink(harness.window(), &img, price_cell, vp_rect);
+        let amount_ink = count_cell_text_ink(harness.window(), &img, amount_cell, vp_rect);
+        assert!(
+            price_ink >= 12 && amount_ink >= 12,
+            "{label} {band_name} band (slot={slot}): expected rendered foreground text ink, got price_ink={price_ink} amount_ink={amount_ink}"
+        );
+    }
+}
+
+#[test]
+fn scrolled_asks_bottom_up_and_bids_top_down_readback_ink_and_fractional_scroll_hover() {
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.1", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    hub.set_order_book_depth(route, 5_000);
+    {
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
+        });
+    }
+    {
+        let key = btc_key;
+        hub.set_on_order_book(move |_listing, _depth| {
+            Ok(make_linear_snapshot(key.clone(), 1, 48_140.0, 0.1, 100, 1))
+        });
+    }
+
+    let cfg = OrderBookTabConfig {
+        window_size: Some(100),
+        ..OrderBookTabConfig::default()
+    };
+    let hub_setup = Arc::clone(&hub);
+    let mut harness = WidgetHarness::for_widget::<OrderBookWidget>(
+        i18n_locales::catalog::embedded(),
+        InstrumentTabsConfig::from_tabs(vec![tab_spec(Some(btc_sel), &cfg)], 0),
+        move |_rt, services, _host| register_hub(services, &hub_setup),
+    );
+    harness.resize(640.0, 620.0);
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("48140.1"))
+    });
+    harness.pump_until_idle(60);
+
+    let (asks_vp, bids_vp) = {
+        let view = order_book_view(&harness);
+        (
+            view.side_viewport_node(BookSide::Ask),
+            view.side_viewport_node(BookSide::Bid),
+        )
+    };
+    let asks_rect = harness.rect_of(asks_vp);
+    let bids_rect = harness.rect_of(bids_vp);
+    let asks_vp_h = asks_rect.size.height.0;
+    let bids_vp_h = bids_rect.size.height.0;
+    assert!(asks_vp_h > 120.0 && bids_vp_h > 120.0);
+
+    let row_h = ui::headless::node_effective_screen_rect(
+        harness.window(),
+        order_book_view(&harness)
+            .side_row_node(BookSide::Bid, 0)
+            .expect("bid slot 0"),
+    )
+    .expect("row rect")
+    .size
+    .height
+    .0;
+
+    harness.wheel_px(
+        asks_rect.origin.x.0 + asks_rect.size.width.0 * 0.5,
+        asks_rect.origin.y.0 + asks_vp_h * 0.5,
+        0.0,
+        -(asks_vp_h * 0.52),
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert!(order_book_view(&harness).side_scroll_offset(BookSide::Ask) >= 3);
+    assert_ob_bands_have_text_ink(&mut harness, BookSide::Ask, asks_rect, "asks ~0.5vp");
+
+    harness.wheel_px(
+        asks_rect.origin.x.0 + asks_rect.size.width.0 * 0.5,
+        asks_rect.origin.y.0 + asks_vp_h * 0.5,
+        0.0,
+        -(asks_vp_h * 0.85),
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert!(order_book_view(&harness).side_scroll_offset(BookSide::Ask) >= 10);
+    assert_ob_bands_have_text_ink(&mut harness, BookSide::Ask, asks_rect, "asks >1.3vp");
+
+    harness.wheel_px(
+        bids_rect.origin.x.0 + bids_rect.size.width.0 * 0.5,
+        bids_rect.origin.y.0 + bids_vp_h * 0.5,
+        0.0,
+        bids_vp_h * 0.52,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert!(order_book_view(&harness).side_scroll_offset(BookSide::Bid) >= 3);
+    assert_ob_bands_have_text_ink(&mut harness, BookSide::Bid, bids_rect, "bids ~0.5vp");
+
+    harness.wheel_px(
+        bids_rect.origin.x.0 + bids_rect.size.width.0 * 0.5,
+        bids_rect.origin.y.0 + bids_vp_h * 0.5,
+        0.0,
+        bids_vp_h * 0.85,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert!(order_book_view(&harness).side_scroll_offset(BookSide::Bid) >= 10);
+    assert_ob_bands_have_text_ink(&mut harness, BookSide::Bid, bids_rect, "bids >1.3vp");
+
+    harness.wheel_px(
+        bids_rect.origin.x.0 + bids_rect.size.width.0 * 0.5,
+        bids_rect.origin.y.0 + bids_vp_h * 0.5,
+        0.0,
+        -2000.0,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert_eq!(
+        order_book_view(&harness).side_scroll_offset(BookSide::Bid),
+        0
+    );
+
+    let frac_scroll = row_h * 2.65;
+    harness.wheel_px(
+        bids_rect.origin.x.0 + bids_rect.size.width.0 * 0.5,
+        bids_rect.origin.y.0 + bids_vp_h * 0.5,
+        0.0,
+        frac_scroll,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert_eq!(
+        order_book_view(&harness).side_scroll_offset(BookSide::Bid),
+        2,
+        "fractional scroll 2.65*row_h must floor to offset 2"
+    );
+
+    let leading_row = order_book_view(&harness)
+        .side_row_node(BookSide::Bid, 0)
+        .expect("leading partially clipped row must remain visible during scroll");
+    let leading_r =
+        ui::headless::node_effective_screen_rect(harness.window(), leading_row).expect("lead rect");
+    assert!(
+        leading_r.origin.y.0 < bids_rect.origin.y.0 - 0.5
+            && leading_r.bottom().0 > bids_rect.origin.y.0 + 1.0,
+        "expected partially clipped leading row across top edge, got {leading_r:?} vs {bids_rect:?}"
+    );
+    let leading_content = harness.window().children(leading_row)[0];
+    assert!(
+        harness
+            .window()
+            .node_motion(leading_content)
+            .opacity
+            .unwrap_or(1.0)
+            > 0.5,
+        "partially visible leading row must not be hidden during active scroll"
+    );
+
+    let mut trailing_partial = false;
+    for slot in 1..48 {
+        let Some(r_node) = order_book_view(&harness).side_row_node(BookSide::Bid, slot) else {
+            continue;
+        };
+        let Some(r) = ui::headless::node_effective_screen_rect(harness.window(), r_node) else {
+            continue;
+        };
+        if r.origin.y.0 < bids_rect.bottom().0 - 1.0 && r.bottom().0 > bids_rect.bottom().0 + 0.5 {
+            let content = harness.window().children(r_node)[0];
+            assert!(harness.window().node_motion(content).opacity.unwrap_or(1.0) > 0.5);
+            trailing_partial = true;
+            break;
+        }
+    }
+    assert!(
+        trailing_partial,
+        "expected partially clipped trailing row to stay visible during fractional scroll"
+    );
+
+    let hover_slot = 3usize;
+    let hover_row = order_book_view(&harness)
+        .side_row_node(BookSide::Bid, hover_slot)
+        .expect("hover target row");
+    let hover_r =
+        ui::headless::node_effective_screen_rect(harness.window(), hover_row).expect("hover rect");
+    harness.hover(
+        hover_r.origin.x.0 + hover_r.size.width.0 * 0.5,
+        hover_r.origin.y.0 + hover_r.size.height.0 * 0.5,
+    );
+    harness.pump_frames(3, 16.6);
+    let hover = order_book_view(&harness)
+        .active_hover()
+        .expect("active hover on fractional scroll");
+    assert_eq!(hover.side, BookSide::Bid);
+    assert_eq!(hover.rank, 2 + hover_slot);
+    assert_eq!(hover.visible_slot, hover_slot);
+    assert!(order_book_view(&harness).hover_card_node().is_some());
 }

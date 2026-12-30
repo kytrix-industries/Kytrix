@@ -19,6 +19,7 @@ use ui::{
         icon::IconName,
         select::{MultiSelectHandle, SelectHandle},
     },
+    math::LogicalPoint,
     tree::NodeId,
 };
 use widget::{
@@ -98,8 +99,9 @@ pub struct LiquidationsWidget {
     context_menu_target: Option<(StreamLane, u64)>,
     last_any_popup_open: bool,
     hovered_row: Option<(StreamLane, usize)>,
+    hover_cursor: Option<LogicalPoint>,
     active_hover: Option<HoverTarget>,
-    last_hover_rendered: Option<(HoverTarget, NodeId, u64, LiquidationTier, UtcOffset)>,
+    last_hover_rendered: Option<(HoverTarget, u64, LiquidationTier, UtcOffset)>,
     last_host_catalog_gen: u64,
     last_catalog_gen: Option<u64>,
     last_venue_tracker_gen: u64,
@@ -821,7 +823,7 @@ impl LiquidationsWidget {
             return;
         }
 
-        let Some((lane, index)) = self.hovered_row else {
+        let (Some((lane, index)), Some(cursor)) = (self.hovered_row, self.hover_cursor) else {
             self.active_hover = None;
             self.last_hover_rendered = None;
             self.view.clear_hover(ctx.ui.window);
@@ -853,16 +855,13 @@ impl LiquidationsWidget {
         self.active_hover = Some(target);
 
         let tier = self.engine.scale_metrics().tier_for(row.notional_f64);
-        let anchor = self
-            .view
-            .lane_row_node_for_key(target.lane, target.order_id)
-            .or_else(|| self.view.lane_row_node(target.lane, target.visible_slot))
-            .unwrap_or_else(|| self.view.lane_slot(target.lane));
-        let hover_sig = (target, anchor, row.id, tier, self.last_time_zone);
+        let hover_sig = (target, row.id, tier, self.last_time_zone);
         if !force_reposition
             && self.hover_card.is_visible()
             && self.last_hover_rendered == Some(hover_sig)
         {
+            self.hover_card
+                .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
             return;
         }
         self.last_hover_rendered = Some(hover_sig);
@@ -917,7 +916,7 @@ impl LiquidationsWidget {
             contracts: contracts_text,
             time: format_time_ms(row.timestamp, self.last_time_zone),
         };
-        self.hover_card.show(&mut ctx.ui, anchor, payload);
+        self.hover_card.show(&mut ctx.ui, cursor, payload);
     }
 
     fn row_at(&self, lane: StreamLane, index: usize) -> Option<RawOrder> {
@@ -1151,6 +1150,7 @@ impl Widget for LiquidationsWidget {
             context_menu_target: None,
             last_any_popup_open: false,
             hovered_row: None,
+            hover_cursor: None,
             active_hover: None,
             last_hover_rendered: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
@@ -1303,6 +1303,7 @@ impl Widget for LiquidationsWidget {
                         self.flash.clear_gates();
                         self.context_menu_target = None;
                         self.hovered_row = None;
+                        self.hover_cursor = None;
                         self.active_hover = None;
                         self.view.clear_hover(ctx.ui.window);
                         body_dirty = true;
@@ -1568,19 +1569,42 @@ impl Widget for LiquidationsWidget {
                     }
                 }
                 ViewAction::HoverRow(lane, target) => match target {
-                    Some((idx, _id)) => {
-                        if self.hovered_row != Some((lane, idx)) {
-                            self.hovered_row = Some((lane, idx));
+                    Some((idx, _id, cursor)) => {
+                        let next = Some((lane, idx));
+                        self.hover_cursor = Some(cursor);
+                        if self.hovered_row != next || !self.hover_card.is_visible() {
+                            self.hovered_row = next;
                             hover_dirty = true;
+                        } else if self.context_menu_target.is_none()
+                            && !ctx.ui.window.has_open_popups()
+                            && self.view.active_popup_root().is_none()
+                            && self.symbol_picker.is_none()
+                        {
+                            self.hover_card
+                                .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
                         }
                     }
                     None => {
                         if self.hovered_row.is_some_and(|(l, _)| l == lane) {
                             self.hovered_row = None;
+                            self.hover_cursor = None;
                             hover_dirty = true;
                         }
                     }
                 },
+                ViewAction::HoverMove(lane, cursor) => {
+                    if self.hovered_row.is_some_and(|(l, _)| l == lane) {
+                        self.hover_cursor = Some(cursor);
+                        if self.context_menu_target.is_none()
+                            && !ctx.ui.window.has_open_popups()
+                            && self.view.active_popup_root().is_none()
+                            && self.symbol_picker.is_none()
+                        {
+                            self.hover_card
+                                .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
+                        }
+                    }
+                }
                 ViewAction::OpenRowContextMenu(lane, idx, order_id, pos) => {
                     if let Some(row) = self.row_at(lane, idx)
                         && row.id == order_id

@@ -23,6 +23,7 @@ use ui::{
         overlay::{HoverCard, PersistentHoverCardHandle, Popover, PopoverHandle},
         pane::{PaneFooter, PaneToolbar},
         row_flash::{RowFlashHandle, RowFlashSpec},
+        scroll_area::ScrollbarMetrics,
         sparkline::{SparklineData, SparklineStyle},
         table::{
             action_cells::{RangeBarCell, RangeBarCellHandle, SparklineCell, SparklineCellHandle},
@@ -221,7 +222,8 @@ pub enum ViewAction {
     SetPolarity(FilterPolarity),
     ToggleSort(WatchlistSortColumn),
     HeaderHover(WatchColumn, bool),
-    HoverRow(Option<(usize, UniverseId)>),
+    HoverRow(Option<(usize, UniverseId, LogicalPoint)>),
+    HoverMove(LogicalPoint),
     ClickRow(usize, UniverseId),
     OpenRowContextMenu(usize, UniverseId, LogicalPoint),
     BeginDrag,
@@ -1089,7 +1091,6 @@ pub struct WatchlistView {
     active_popup: Option<ActivePopupDom>,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     dragging_active: Rc<Cell<bool>>,
-    last_pointer_pos: Rc<Cell<Option<LogicalPoint>>>,
     projected_keys_scratch: Vec<UniverseId>,
     prev_keys_scratch: Vec<Option<u16>>,
     visible_keys_scratch: Vec<u16>,
@@ -1158,13 +1159,14 @@ impl WatchlistView {
 
         let header_divider = mount_divider(ui, body_root, p.divider);
 
-        let last_pointer_pos = Rc::new(Cell::new(None));
         let act_scroll = Rc::clone(&actions);
         let act_hover = Rc::clone(&actions);
+        let act_hover_move = Rc::clone(&actions);
         let act_click = Rc::clone(&actions);
         let act_ctx = Rc::clone(&actions);
         let drag_click_guard = Rc::clone(&dragging_active);
         let drag_hover_guard = Rc::clone(&dragging_active);
+        let drag_hover_move_guard = Rc::clone(&dragging_active);
         let table = Table::<UniverseId, WatchRowSlot>::mount(
             ui,
             body_root,
@@ -1178,12 +1180,20 @@ impl WatchlistView {
                         .borrow_mut()
                         .push(ViewAction::SetScrollPx(next_px));
                 })
-                .on_hover(move |hovered| {
+                .on_hover(move |ev| {
                     if drag_hover_guard.get() {
                         return;
                     }
-                    let target = hovered.map(|(&id, idx, _rect)| (idx, id));
+                    let target = ev.map(|e| (e.row_index, *e.key, e.cursor));
                     act_hover.borrow_mut().push(ViewAction::HoverRow(target));
+                })
+                .on_hover_move(move |ev| {
+                    if drag_hover_move_guard.get() {
+                        return;
+                    }
+                    act_hover_move
+                        .borrow_mut()
+                        .push(ViewAction::HoverMove(ev.cursor));
                 })
                 .on_click(move |&id, idx, kind| {
                     if !drag_click_guard.get()
@@ -1206,7 +1216,6 @@ impl WatchlistView {
             table_slot,
             Rc::clone(&actions),
             Rc::clone(&dragging_active),
-            Rc::clone(&last_pointer_pos),
         );
 
         let backdrop_layer = ui.mount_box(
@@ -1411,7 +1420,6 @@ impl WatchlistView {
             active_popup: None,
             actions,
             dragging_active,
-            last_pointer_pos,
             projected_keys_scratch: Vec::with_capacity(MAX_WATCHLIST_ENTRIES),
             prev_keys_scratch: Vec::with_capacity(32),
             visible_keys_scratch: Vec::with_capacity(32),
@@ -1443,10 +1451,6 @@ impl WatchlistView {
 
     pub fn visible_range(&self) -> std::ops::Range<usize> {
         self.table.visible_range()
-    }
-
-    pub fn last_pointer_pos(&self) -> Option<LogicalPoint> {
-        self.last_pointer_pos.get()
     }
 
     pub const fn is_renaming(&self) -> bool {
@@ -1511,10 +1515,6 @@ impl WatchlistView {
 
     pub fn row_node(&self, slot: usize) -> Option<NodeId> {
         self.table.row_node_for_visible(slot)
-    }
-
-    pub fn row_node_for_key(&self, id: UniverseId) -> Option<NodeId> {
-        self.table.row_node_for_key(&id)
     }
 
     pub fn row_cell_node(&self, slot: usize, col: WatchColumn) -> Option<NodeId> {
@@ -1936,6 +1936,8 @@ impl WatchlistView {
             || rel_x >= rect.size.width.value()
             || rel_y < 0.0
             || rel_y >= rect.size.height.value()
+            || (self.is_scrollbar_visible()
+                && rel_x >= rect.size.width.value() - ScrollbarMetrics::HOVER_ZONE_PX)
         {
             return None;
         }
@@ -1946,30 +1948,6 @@ impl WatchlistView {
         }
         let idx = proj as usize;
         (idx < total_rows).then_some(idx)
-    }
-
-    pub fn row_screen_rect(
-        &self,
-        window: &Window,
-        theme: &Theme,
-        projected_index: usize,
-    ) -> Option<LogicalRect> {
-        let slot_rect = self.table.viewport_rect(window);
-        if !(slot_rect.size.width.value().is_finite()
-            && slot_rect.size.width.value() > 1.0
-            && slot_rect.size.height.value().is_finite()
-            && slot_rect.size.height.value() > 1.0)
-        {
-            return None;
-        }
-        let eff_h = effective_row_height(window, theme);
-        let local_y = (projected_index as f32) * eff_h - self.table.scroll_y();
-        Some(LogicalRect::new(
-            slot_rect.origin.x,
-            px(slot_rect.origin.y.value() + local_y),
-            slot_rect.size.width,
-            px(eff_h),
-        ))
     }
 
     pub fn sync_rows(
@@ -3244,23 +3222,16 @@ fn wire_table_drag_and_pointer(
     table_slot: NodeId,
     actions: Rc<RefCell<Vec<ViewAction>>>,
     dragging_active: Rc<Cell<bool>>,
-    last_pointer_pos: Rc<Cell<Option<LogicalPoint>>>,
 ) {
     for phase in [EventPhase::Target, EventPhase::Bubble] {
         let q = Rc::clone(&actions);
         let dragging = Rc::clone(&dragging_active);
-        let ptr_pos = Rc::clone(&last_pointer_pos);
         ui.window
             .on_event(table_slot, phase, move |ev, win| match ev.event {
                 RoutedEvent::PointerMove { position, .. } => {
-                    ptr_pos.set(Some(position));
                     if dragging.get() {
                         q.borrow_mut().push(ViewAction::DragMove(position));
                     }
-                    Propagation::Continue
-                }
-                RoutedEvent::PointerLeave if phase == EventPhase::Target => {
-                    ptr_pos.set(None);
                     Propagation::Continue
                 }
                 RoutedEvent::PointerDown {
@@ -3576,11 +3547,7 @@ impl WatchlistHoverCard {
         let mut range_dot_out = None;
         let mut range_na_out = None;
 
-        let handle = HoverCard::new()
-            .side(PopupSide::Left)
-            .align(PopupAlign::Center)
-            .offset(8.0)
-            .margin(6.0)
+        let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
             .padding(LogicalEdges::xy(sp.sm, sp.sm))
             .mount_persistent(ui, |c, root| {
@@ -3967,7 +3934,12 @@ impl WatchlistHoverCard {
         }
     }
 
-    pub fn show(&mut self, ui: &mut UiContext<'_>, anchor: NodeId, payload: HoverCardPayload) {
+    pub fn show(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        cursor: LogicalPoint,
+        payload: HoverCardPayload,
+    ) {
         let theme = ui.theme.clone();
         let lbl_ts = hc_meta_style(&theme, theme.palette.text_muted, TextAlign::Start);
         for (idx, node) in self.label_nodes.into_iter().enumerate() {
@@ -4079,7 +4051,11 @@ impl WatchlistHoverCard {
             self.apply_range_visuals(ui.window, &theme, payload.range_ratio);
         }
 
-        self.handle.show_anchored(ui.window, anchor, &theme);
+        self.handle.show_at_point(ui.window, cursor, None, &theme);
+    }
+
+    pub fn move_to(&mut self, window: &mut Window, cursor: LogicalPoint, theme: &Theme) {
+        self.handle.move_to(window, cursor, theme);
     }
 
     fn apply_range_visuals(&self, window: &mut Window, theme: &Theme, range_ratio: Option<f32>) {

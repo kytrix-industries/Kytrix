@@ -1018,11 +1018,8 @@ impl HyperliquidWalletWidget {
                 self.table.set_viewport(width, height);
                 self.dirty |= DirtyFlags::TABLE_LAYOUT | DirtyFlags::TABLE_VIEWPORT;
             }
-            ViewAction::TableHoverState {
-                key,
-                point,
-                inside_table,
-            } => {
+            ViewAction::TableHoverChange { key, point } => {
+                let inside_table = key.is_some();
                 if inside_table && !self.table_hover_frozen {
                     let keys = self.table.current_projected_keys();
                     self.scratch.set_hover_frozen(true, &keys);
@@ -1050,6 +1047,15 @@ impl HyperliquidWalletWidget {
                 }
                 self.table
                     .sync_hover_card(ctx.ui.window, &ctx.ui.theme, key, point);
+            }
+            ViewAction::TableHoverMove { key, point } => {
+                if !self.table_hover_frozen {
+                    let keys = self.table.current_projected_keys();
+                    self.scratch.set_hover_frozen(true, &keys);
+                    self.table_hover_frozen = true;
+                }
+                self.table
+                    .move_hover_card(ctx.ui.window, &ctx.ui.theme, key, point);
             }
             ViewAction::TableRowClick(key) => {
                 if let Some(row) = self.table.find_row(key)

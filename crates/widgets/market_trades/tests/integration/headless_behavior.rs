@@ -41,9 +41,9 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
     canvas::CanvasLayer,
-    event::Modifiers,
+    event::{InputKind, Modifiers},
     headless::HeadlessBackend,
-    math::{CornerRadii, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{CornerRadii, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     text::shaper::TextAlign,
     theme::MarketColorScheme,
 };
@@ -1533,22 +1533,27 @@ fn hover_detail_card_displays_exact_trade_fields_whale_and_fills() {
     });
     harness.pump_until_idle(30);
 
-    let buy_row0_rect = {
+    let (buy_row0_rect, sell_row0_rect) = {
         let host = harness
             .manager
             .stage()
             .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
             .expect("host");
-        let row0 = host
+        let buy_row0 = host
             .lane_row_node(StreamLane::SplitBuy, 0)
             .expect("buy row 0");
-        harness.visual_rect_of(row0)
+        let sell_row0 = host
+            .lane_row_node(StreamLane::SplitSell, 0)
+            .expect("sell row 0");
+        (
+            harness.visual_rect_of(buy_row0),
+            harness.visual_rect_of(sell_row0),
+        )
     };
-    harness.hover(
-        buy_row0_rect.origin.x.value() + buy_row0_rect.size.width.value() * 0.5,
-        buy_row0_rect.origin.y.value() + buy_row0_rect.size.height.value() * 0.5,
-    );
-    harness.pump_frames(2, 16.6);
+    let buy_x = buy_row0_rect.origin.x.value() + 40.0;
+    let buy_y = buy_row0_rect.origin.y.value() + buy_row0_rect.size.height.value() * 0.5;
+    harness.hover(buy_x, buy_y);
+    harness.pump_until_idle(30);
 
     let card_node = harness
         .manager
@@ -1564,12 +1569,51 @@ fn hover_detail_card_displays_exact_trade_fields_whale_and_fills() {
             .map_or(0.0, |v| v.opacity)
             > 0.5
     );
+    let card_rect = harness.visual_rect_of(card_node);
+    assert!(
+        (card_rect.origin.x.value() - (buy_x + 12.0)).abs() <= 1.0,
+        "market_trades hover card must follow cursor to the right (+12px): card={card_rect:?} cursor_x={buy_x}"
+    );
+    assert!(
+        (card_rect.origin.y.value() - buy_y).abs() <= 1.0,
+        "market_trades hover card top must align with cursor_y: card={card_rect:?} cursor_y={buy_y}"
+    );
     assert_contains_text(harness.window(), "Taker Buy");
     assert_contains_text(harness.window(), "Large");
     assert_contains_text(harness.window(), "1370000.00");
     assert_contains_text(harness.window(), "22:15:00.040");
     assert_contains_text(harness.window(), "4 fills");
     assert_no_visible_text_overlap(harness.window());
+
+    let moved_x = buy_x + 44.0;
+    harness.headless.inject_input(
+        harness.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(moved_x), px(buy_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let move_out = harness.pump_frame(16.6);
+    assert!(
+        move_out.motion_only_update && !move_out.did_layout && !move_out.did_paint,
+        "market_trades same-row pointer move must be pure motion_only_update: {move_out:?}"
+    );
+    let moved_rect = harness.visual_rect_of(card_node);
+    assert!(
+        (moved_rect.origin.x.value() - (moved_x + 12.0)).abs() <= 1.0,
+        "market_trades hover card must move with cursor: moved={moved_rect:?} cursor_x={moved_x}"
+    );
+
+    let sell_right_x = sell_row0_rect.origin.x.value() + sell_row0_rect.size.width.value() - 36.0;
+    let sell_y = sell_row0_rect.origin.y.value() + sell_row0_rect.size.height.value() * 0.5;
+    harness.hover(sell_right_x, sell_y);
+    harness.pump_until_idle(30);
+    let flipped_rect = harness.visual_rect_of(card_node);
+    assert!(
+        flipped_rect.origin.x.value() + flipped_rect.size.width.value()
+            <= sell_right_x - 12.0 + 1.0,
+        "market_trades hover card must auto-flip left near right viewport edge: card={flipped_rect:?} cursor_x={sell_right_x}"
+    );
 
     harness.hover(1.0, 1.0);
     harness.pump_frames(15, 16.6);
@@ -2574,4 +2618,277 @@ fn rapid_inmemory_connect_disconnect_credentials_reconnect_preserves_multitab_co
             .any(|t| t.contains("68999.50"))
     });
     assert_not_contains_text(h.window(), "Binance Disconnected");
+}
+
+fn count_trade_cell_text_ink(
+    window: &ui::app::Window,
+    img: &ui::headless::RgbaImage,
+    cell: ui::tree::NodeId,
+    vp_rect: LogicalRect,
+) -> usize {
+    let Some(cell_r) = ui::headless::node_effective_screen_rect(window, cell) else {
+        return 0;
+    };
+    let ix0 = cell_r.origin.x.0.max(vp_rect.origin.x.0);
+    let iy0 = cell_r.origin.y.0.max(vp_rect.origin.y.0);
+    let ix1 = cell_r.right().0.min(vp_rect.right().0);
+    let iy1 = cell_r.bottom().0.min(vp_rect.bottom().0);
+    if !(ix1 - ix0 > 2.0 && iy1 - iy0 > 2.0) {
+        return 0;
+    }
+    let dpr = window.scale().value().max(1.0);
+    let x0 = (ix0 * dpr).floor().max(0.0) as u32;
+    let y0 = (iy0 * dpr).floor().max(0.0) as u32;
+    let x1 = ((ix1 * dpr).ceil().max(0.0) as u32).min(img.width);
+    let y1 = ((iy1 * dpr).ceil().max(0.0) as u32).min(img.height);
+    if x1 <= x0 || y1 <= y0 {
+        return 0;
+    }
+    let mut min_luma = f32::INFINITY;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.pixel_at(x, y);
+            let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+            if luma < min_luma {
+                min_luma = luma;
+            }
+        }
+    }
+    let mut ink = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = img.pixel_at(x, y);
+            let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+            let peak = p[0].max(p[1]).max(p[2]);
+            if luma > min_luma + 30.0 && peak > 105 {
+                ink += 1;
+            }
+        }
+    }
+    ink
+}
+
+fn assert_trade_lane_bands_have_text_ink(
+    harness: &mut WidgetHarness,
+    lane: StreamLane,
+    vp_rect: LogicalRect,
+    top_skip_px: f32,
+    label: &str,
+) {
+    let img = harness.readback();
+    let window = harness.window();
+    let widget = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
+        .expect("mt");
+    let mut rows = Vec::new();
+    for slot in 0..64 {
+        let Some(row_node) = widget.lane_row_node(lane, slot) else {
+            continue;
+        };
+        let Some((price_cell, amount_cell, _time_cell)) = widget.lane_row_cells(lane, slot) else {
+            continue;
+        };
+        let Some(row_r) = ui::headless::node_effective_screen_rect(window, row_node) else {
+            continue;
+        };
+        if row_r.origin.y.0 >= vp_rect.origin.y.0 + top_skip_px
+            && row_r.bottom().0 <= vp_rect.bottom().0 - 0.5
+        {
+            rows.push((slot, row_r.origin.y.0, price_cell, amount_cell));
+        }
+    }
+    rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+    assert!(
+        rows.len() >= 5,
+        "{label}: expected >= 5 visible rows below top_skip={top_skip_px}, got {}",
+        rows.len()
+    );
+    let indices = [0usize, rows.len() / 2, rows.len() - 1];
+    for (band_name, idx) in [
+        ("top", indices[0]),
+        ("mid", indices[1]),
+        ("bottom", indices[2]),
+    ] {
+        let (slot, _y, price_cell, amount_cell) = rows[idx];
+        let price_ink = count_trade_cell_text_ink(window, &img, price_cell, vp_rect);
+        let amount_ink = count_trade_cell_text_ink(window, &img, amount_cell, vp_rect);
+        assert!(
+            price_ink >= 12 && amount_ink >= 12,
+            "{label} {band_name} band (slot={slot}): expected rendered foreground text ink, got price_ink={price_ink} amount_ink={amount_ink}"
+        );
+    }
+}
+
+#[test]
+fn scrolled_primary_and_split_sell_readback_foreground_text_ink() {
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.1", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
+
+    let live_tx_slot: Arc<Mutex<Option<StreamProducer<MarketTrade>>>> = Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    let sub_slot = Arc::clone(&live_tx_slot);
+    hub.set_on_subscribe_trades(move |_| {
+        let (prod, stream) = data_stream_channel(128);
+        *sub_slot.lock() = Some(prod);
+        Ok(stream)
+    });
+    hub.set_on_trades(|_, _| {
+        let mut hist = Vec::with_capacity(140);
+        for i in 1..=140_u64 {
+            let side = if i.is_multiple_of(2) {
+                TradeSide::Buy
+            } else {
+                TradeSide::Sell
+            };
+            let qty = if i % 7 == 0 { "4.250" } else { "0.420" };
+            hist.push(make_trade(
+                i,
+                &format!("{:.1}", 48_100.0 + i as f64 * 0.1),
+                qty,
+                side,
+                1_700_000_000_000 + i as i64 * 100,
+            ));
+        }
+        Ok(hist)
+    });
+
+    let mut harness = build_sized_harness(
+        &hub,
+        Some(btc_sel),
+        MarketTradesTabConfig::default(),
+        720.0,
+        440.0,
+    );
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("48114.0"))
+    });
+    harness.pump_until_idle(60);
+
+    let primary_vp = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
+        .expect("mt")
+        .lane_viewport_node(StreamLane::Primary);
+    let primary_rect = harness.rect_of(primary_vp);
+    let primary_h = primary_rect.size.height.0;
+    assert!(primary_h > 160.0);
+
+    harness.wheel_px(
+        primary_rect.origin.x.0 + primary_rect.size.width.0 * 0.5,
+        primary_rect.origin.y.0 + primary_h * 0.5,
+        0.0,
+        primary_h * 0.52,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert_trade_lane_bands_have_text_ink(
+        &mut harness,
+        StreamLane::Primary,
+        primary_rect,
+        36.0,
+        "primary ~0.5vp",
+    );
+
+    harness.wheel_px(
+        primary_rect.origin.x.0 + primary_rect.size.width.0 * 0.5,
+        primary_rect.origin.y.0 + primary_h * 0.5,
+        0.0,
+        primary_h * 0.90,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert_trade_lane_bands_have_text_ink(
+        &mut harness,
+        StreamLane::Primary,
+        primary_rect,
+        36.0,
+        "primary >1.3vp",
+    );
+
+    let split_btn = harness
+        .manager
+        .stage()
+        .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
+        .expect("mt")
+        .mode_button_node(MarketTradesDisplayMode::Split);
+    click_node_center(&mut harness, split_btn);
+    harness.pump_until_idle(40);
+
+    let (buy_vp, sell_vp) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<MarketTradesWidget>(&harness.primary_pane)
+            .expect("mt");
+        (
+            w.lane_viewport_node(StreamLane::SplitBuy),
+            w.lane_viewport_node(StreamLane::SplitSell),
+        )
+    };
+    let buy_rect = harness.rect_of(buy_vp);
+    let sell_rect = harness.rect_of(sell_vp);
+    let sell_h = sell_rect.size.height.0;
+    assert!(sell_h > 160.0);
+
+    harness.wheel_px(
+        sell_rect.origin.x.0 + sell_rect.size.width.0 * 0.5,
+        sell_rect.origin.y.0 + sell_h * 0.5,
+        0.0,
+        sell_h * 0.52,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("live producer");
+        for i in 1..=3_u64 {
+            let _ = prod.try_push(make_trade(
+                300 + i,
+                &format!("{:.1}", 48_145.0 + i as f64 * 0.1),
+                "1.500",
+                TradeSide::Sell,
+                1_700_000_300_000 + i as i64 * 100,
+            ));
+        }
+    }
+    harness.pump_until(Duration::from_secs(3), |h| {
+        h.visible_texts().iter().any(|t| t.contains("+3"))
+    });
+    harness.pump_frames(3, 16.6);
+    assert_trade_lane_bands_have_text_ink(
+        &mut harness,
+        StreamLane::SplitSell,
+        sell_rect,
+        40.0,
+        "split_sell ~0.5vp +3",
+    );
+
+    harness.wheel_px(
+        sell_rect.origin.x.0 + sell_rect.size.width.0 * 0.5,
+        sell_rect.origin.y.0 + sell_h * 0.5,
+        0.0,
+        sell_h * 0.90,
+        Modifiers::empty(),
+    );
+    harness.pump_frames(4, 16.6);
+    assert_trade_lane_bands_have_text_ink(
+        &mut harness,
+        StreamLane::SplitBuy,
+        buy_rect,
+        0.0,
+        "split_buy rest",
+    );
+    assert_trade_lane_bands_have_text_ink(
+        &mut harness,
+        StreamLane::SplitSell,
+        sell_rect,
+        40.0,
+        "split_sell >1.3vp +3",
+    );
 }

@@ -2192,7 +2192,6 @@ fn mount_card_slot(
                         &g.dispatcher,
                         ViewAction::HoverTopic {
                             topic: Some(topic),
-                            anchor: Some(root),
                             point: None,
                             enable_preview: false,
                         },
@@ -2209,7 +2208,6 @@ fn mount_card_slot(
                         &g.dispatcher,
                         ViewAction::HoverTopic {
                             topic: None,
-                            anchor: None,
                             point: None,
                             enable_preview: false,
                         },

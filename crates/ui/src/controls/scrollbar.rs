@@ -684,6 +684,11 @@ impl OverlayScrollbarHandle {
         self.rt.borrow().visible
     }
 
+    pub fn in_hover_zone(&self, host_rect: LogicalRect, pos: LogicalPoint) -> bool {
+        let rt = self.rt.borrow();
+        rt.visible && rt.in_hover_zone(host_rect, pos)
+    }
+
     #[cfg(test)]
     pub fn is_expanded(&self) -> bool {
         self.rt.borrow().expanded

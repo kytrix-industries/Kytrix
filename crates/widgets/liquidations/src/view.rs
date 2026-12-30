@@ -179,7 +179,8 @@ pub enum ViewAction {
     SelectStatsWindow(StatsTimeWindow),
     SetScrollPx(StreamLane, f32),
     JumpToLatest(StreamLane),
-    HoverRow(StreamLane, Option<(usize, u64)>),
+    HoverRow(StreamLane, Option<(usize, u64, LogicalPoint)>),
+    HoverMove(StreamLane, LogicalPoint),
     OpenRowContextMenu(StreamLane, usize, u64, LogicalPoint),
     ContextFilterSymbol(SmolStr),
     ContextFilterVenue(VenueId),
@@ -1741,14 +1742,6 @@ impl LiquidationsView {
             StreamLane::Primary => self.primary.list.row_node_for_visible(slot),
             StreamLane::SplitShort => self.split_short.list.row_node_for_visible(slot),
             StreamLane::SplitLong => self.split_long.list.row_node_for_visible(slot),
-        }
-    }
-
-    pub fn lane_row_node_for_key(&self, lane: StreamLane, order_id: u64) -> Option<NodeId> {
-        match lane {
-            StreamLane::Primary => self.primary.list.row_node_for_key(&order_id),
-            StreamLane::SplitShort => self.split_short.list.row_node_for_key(&order_id),
-            StreamLane::SplitLong => self.split_long.list.row_node_for_key(&order_id),
         }
     }
 
@@ -3659,6 +3652,7 @@ fn mount_liquidation_lane<const SPLIT: bool>(
 
     let act_scroll = Rc::clone(&actions);
     let act_hover = Rc::clone(&actions);
+    let act_hover_move = Rc::clone(&actions);
     let act_ctx = Rc::clone(&actions);
     let list = VirtualList::<u64, LiquidationRowSlot<SPLIT>>::mount(
         ui,
@@ -3673,11 +3667,16 @@ fn mount_liquidation_lane<const SPLIT: bool>(
                     .borrow_mut()
                     .push(ViewAction::SetScrollPx(lane, scroll_y));
             })
-            .on_hover(move |hovered| {
-                let target = hovered.map(|(&key, idx, _rect)| (idx, key));
+            .on_hover(move |ev| {
+                let target = ev.map(|e| (e.row_index, *e.key, e.cursor));
                 act_hover
                     .borrow_mut()
                     .push(ViewAction::HoverRow(lane, target));
+            })
+            .on_hover_move(move |ev| {
+                act_hover_move
+                    .borrow_mut()
+                    .push(ViewAction::HoverMove(lane, ev.cursor));
             })
             .on_context_menu(move |&order_id, idx, pos| {
                 act_ctx
@@ -3734,7 +3733,8 @@ fn sync_liquidation_lane<const SPLIT: bool>(
     let logical_h = logical_row_height(theme);
     let eff_row_h = effective_row_height(ui.window, theme);
     let bar_inset = row_inset_logical(ui.window);
-    lane.list.set_row_extent(RowExtent::Uniform(logical_h));
+    lane.list
+        .set_row_extent(RowExtent::Uniform(logical_h), ui.window.scale().value());
     if let Some(target_y) = params.scroll_y_override {
         let _ = lane.list.set_scroll_y(ui.window, target_y);
     }
@@ -4449,11 +4449,7 @@ impl LiquidationsHoverCard {
         let labels_init = labels.clone();
         let sp = ui.theme.spacing;
 
-        let handle = HoverCard::new()
-            .side(PopupSide::Left)
-            .align(PopupAlign::Center)
-            .offset(8.0)
-            .margin(6.0)
+        let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
             .padding(LogicalEdges::all(sp.sm))
             .mount_persistent(ui, move |c, root| {
@@ -4731,14 +4727,23 @@ impl LiquidationsHoverCard {
         }
     }
 
-    pub fn show(&mut self, ui: &mut UiContext<'_>, anchor: NodeId, payload: HoverCardPayload) {
+    pub fn show(
+        &mut self,
+        ui: &mut UiContext<'_>,
+        cursor: LogicalPoint,
+        payload: HoverCardPayload,
+    ) {
         let theme = ui.theme.clone();
         if !self.surface_painted && ui.window.is_alive(self.handle.root()) {
             self.surface_painted = true;
             self.handle.apply_theme(ui.window, &theme);
         }
         self.apply_payload(ui.window, &theme, payload);
-        self.handle.show_anchored(ui.window, anchor, &theme);
+        self.handle.show_at_point(ui.window, cursor, None, &theme);
+    }
+
+    pub fn move_to(&mut self, window: &mut Window, cursor: LogicalPoint, theme: &Theme) {
+        self.handle.move_to(window, cursor, theme);
     }
 
     pub fn hide(&mut self, window: &mut Window, theme: &Theme) {

@@ -1,9 +1,4 @@
-use std::{
-    cell::{Cell, RefCell},
-    collections::VecDeque,
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 
 use data_core::address::{EvmAddress, EvmTxHash};
 use market_model::instrument::ListingKey;
@@ -29,7 +24,6 @@ use ui::{
             HoverOverlay, RowBindMeta, RowClickKind, RowSlot, RowSlotHost, VisibleCols,
         },
     },
-    interaction::{EventPhase, PopupAlign, PopupSide, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, px},
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
@@ -784,10 +778,6 @@ impl TableView {
             &num_ts,
         );
 
-        let last_cursor: Rc<Cell<Option<LogicalPoint>>> = Rc::new(Cell::new(None));
-        let hovered_key: Rc<RefCell<Option<RowKey>>> = Rc::new(RefCell::new(None));
-        let inside_table: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-
         let a_sort = Rc::clone(&actions);
         let d_sort = dispatcher.clone();
         let a_click = Rc::clone(&actions);
@@ -802,9 +792,8 @@ impl TableView {
         let d_hsb = dispatcher.clone();
         let a_hov = Rc::clone(&actions);
         let d_hov = dispatcher.clone();
-        let lc_hov = Rc::clone(&last_cursor);
-        let hk_hov = Rc::clone(&hovered_key);
-        let it_hov = Rc::clone(&inside_table);
+        let a_hov_move = Rc::clone(&actions);
+        let d_hov_move = dispatcher.clone();
 
         let table_cfg =
             TableConfig::<RowKey>::new(lang.text("widget.names.hyperliquid_wallet"), Vec::new())
@@ -845,37 +834,37 @@ impl TableView {
                 .on_scroll_x(move |off| {
                     push_action(&a_hsb, &d_hsb, ViewAction::TableScrollXTo(off));
                 })
-                .on_hover(move |opt| match opt {
-                    Some((key, _idx, rect)) => {
-                        *hk_hov.borrow_mut() = Some(*key);
-                        let pt = lc_hov.get().unwrap_or_else(|| {
-                            LogicalPoint::new(
-                                px(rect.origin.x.0 + 40.0),
-                                px(rect.origin.y.0 + rect.size.height.0 * 0.5),
-                            )
-                        });
+                .on_hover(move |ev| match ev {
+                    Some(hit) => {
                         push_action(
                             &a_hov,
                             &d_hov,
-                            ViewAction::TableHoverState {
-                                key: Some(*key),
-                                point: Some(pt),
-                                inside_table: true,
+                            ViewAction::TableHoverChange {
+                                key: Some(*hit.key),
+                                point: Some(hit.cursor),
                             },
                         );
                     }
                     None => {
-                        *hk_hov.borrow_mut() = None;
                         push_action(
                             &a_hov,
                             &d_hov,
-                            ViewAction::TableHoverState {
+                            ViewAction::TableHoverChange {
                                 key: None,
                                 point: None,
-                                inside_table: it_hov.get(),
                             },
                         );
                     }
+                })
+                .on_hover_move(move |hit| {
+                    push_action(
+                        &a_hov_move,
+                        &d_hov_move,
+                        ViewAction::TableHoverMove {
+                            key: *hit.key,
+                            point: hit.cursor,
+                        },
+                    );
                 });
 
         let table = Table::<RowKey, MainTableRowSlot>::mount(ctx, parent, table_cfg);
@@ -891,7 +880,7 @@ impl TableView {
 
         let list_root = table.list_root();
         let a_vr = Rc::clone(&actions);
-        let d_vr = dispatcher.clone();
+        let d_vr = dispatcher;
         ctx.window.on_layout_change(list_root, move |geom, _| {
             let w = geom.world_rect.size.width.0;
             let h = geom.world_rect.size.height.0;
@@ -906,63 +895,6 @@ impl TableView {
                 );
             }
         });
-
-        for phase in [EventPhase::Target, EventPhase::Bubble] {
-            let a_pm = Rc::clone(&actions);
-            let d_pm = dispatcher.clone();
-            let lc_pm = Rc::clone(&last_cursor);
-            let hk_pm = Rc::clone(&hovered_key);
-            let it_pm = Rc::clone(&inside_table);
-            ctx.window.on_event(list_root, phase, move |ev, _| {
-                match ev.event {
-                    RoutedEvent::PointerEnter { position } if phase == EventPhase::Target => {
-                        lc_pm.set(Some(position));
-                        it_pm.set(true);
-                        let key = *hk_pm.borrow();
-                        push_action(
-                            &a_pm,
-                            &d_pm,
-                            ViewAction::TableHoverState {
-                                key,
-                                point: Some(position),
-                                inside_table: true,
-                            },
-                        );
-                    }
-                    RoutedEvent::PointerMove { position, .. } => {
-                        lc_pm.set(Some(position));
-                        it_pm.set(true);
-                        if let Some(key) = *hk_pm.borrow() {
-                            push_action(
-                                &a_pm,
-                                &d_pm,
-                                ViewAction::TableHoverState {
-                                    key: Some(key),
-                                    point: Some(position),
-                                    inside_table: true,
-                                },
-                            );
-                        }
-                    }
-                    RoutedEvent::PointerLeave if phase == EventPhase::Target => {
-                        lc_pm.set(None);
-                        it_pm.set(false);
-                        *hk_pm.borrow_mut() = None;
-                        push_action(
-                            &a_pm,
-                            &d_pm,
-                            ViewAction::TableHoverState {
-                                key: None,
-                                point: None,
-                                inside_table: false,
-                            },
-                        );
-                    }
-                    _ => {}
-                }
-                Propagation::Continue
-            });
-        }
 
         let empty_ts = single_line_ts(&theme, TextRole::Meta, p.text_muted, TextAlign::Center);
         let empty_n = ctx.mount_text_styled(
@@ -992,11 +924,8 @@ impl TableView {
             Rc::new(RefCell::new(None));
         let hct_ref = Rc::clone(&hc_title_cell);
         let hcf_ref = Rc::clone(&hc_fields_cell);
-        let hover_card = HoverCard::new()
-            .side(PopupSide::Right)
-            .align(PopupAlign::Start)
+        let hover_card = HoverCard::cursor_follow()
             .width(px(236.0))
-            .animate_enter(false)
             .mount_persistent(ctx, move |c, root| {
                 let t_ts = single_line_ts(
                     &c.theme,
@@ -1690,6 +1619,25 @@ impl TableView {
         });
     }
 
+    pub fn move_hover_card(
+        &mut self,
+        window: &mut Window,
+        theme: &Theme,
+        key: RowKey,
+        point: LogicalPoint,
+    ) {
+        if !(point.x.0.is_finite() && point.y.0.is_finite()) {
+            self.last_hovered_key = None;
+            self.hover_card.hide(window, theme);
+            return;
+        }
+        if self.last_hovered_key == Some(key) && self.hover_card.is_visible() {
+            self.hover_card.move_to(window, point, theme);
+            return;
+        }
+        self.sync_hover_card(window, theme, Some(key), Some(point));
+    }
+
     pub fn sync_hover_card(
         &mut self,
         window: &mut Window,
@@ -1702,11 +1650,15 @@ impl TableView {
             self.hover_card.hide(window, theme);
             return;
         };
-        let Some(pos) = point else {
+        let Some(pos) = point.filter(|p| p.x.0.is_finite() && p.y.0.is_finite()) else {
             self.last_hovered_key = None;
             self.hover_card.hide(window, theme);
             return;
         };
+        if self.last_hovered_key == Some(rk) && self.hover_card.is_visible() {
+            self.hover_card.move_to(window, pos, theme);
+            return;
+        }
         if self.last_hovered_key != Some(rk) {
             if let Some(row) = self.rows.iter().find(|r| r.key == rk) {
                 self.last_hovered_key = Some(rk);

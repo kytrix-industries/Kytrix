@@ -887,7 +887,7 @@ impl CompareViewDom {
             push_action(&a_ctx, &d_ctx, ViewAction::OpenContextMenu { topic, pos });
         })
         .on_hover(move |hit| {
-            let topic = hit.map(|(t, _, _)| *t);
+            let topic = hit.map(|ev| *ev.key);
             if hv_cell.get() != topic {
                 hv_cell.set(topic);
                 push_action(
@@ -895,7 +895,6 @@ impl CompareViewDom {
                     &d_mhov,
                     ViewAction::HoverTopic {
                         topic,
-                        anchor: None,
                         point: None,
                         enable_preview: false,
                     },

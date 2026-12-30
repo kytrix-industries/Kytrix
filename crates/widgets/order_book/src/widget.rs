@@ -74,18 +74,10 @@ struct OrderBookBody {
     last_asks_cap: usize,
     last_bids_cap: usize,
     hovered_row: Option<(BookSide, usize)>,
+    hover_cursor: Option<LogicalPoint>,
     active_hover: Option<HoverTarget>,
     last_hover_overlay_sig: Option<(HoverTarget, usize, usize, usize, usize)>,
-    last_hover_rendered: Option<(
-        HoverTarget,
-        NodeId,
-        Decimal,
-        Decimal,
-        Decimal,
-        u32,
-        u32,
-        u32,
-    )>,
+    last_hover_rendered: Option<(HoverTarget, Decimal, Decimal, Decimal, u32, u32, u32)>,
     seen_host_catalog_gen: u64,
     seen_reader_catalog_gen: u64,
     seen_venue_tracker_gen: u64,
@@ -395,6 +387,7 @@ impl OrderBookBody {
             last_asks_cap: 0,
             last_bids_cap: 0,
             hovered_row: None,
+            hover_cursor: None,
             active_hover: None,
             last_hover_overlay_sig: None,
             last_hover_rendered: None,
@@ -486,12 +479,18 @@ impl OrderBookBody {
             },
         );
         let eff_h = crate::view::effective_row_height(ctx.ui.window, &ctx.ui.theme).max(1.0);
-        self.asks_scroll_offset = (self.view.side_scroll_y(BookSide::Ask) / eff_h)
-            .round()
-            .max(0.0) as usize;
-        self.bids_scroll_offset = (self.view.side_scroll_y(BookSide::Bid) / eff_h)
-            .round()
-            .max(0.0) as usize;
+        let ask_y = self.view.side_scroll_y(BookSide::Ask);
+        self.asks_scroll_offset = if ask_y.is_finite() && ask_y > 0.0 {
+            (ask_y / eff_h).floor().max(0.0) as usize
+        } else {
+            0
+        };
+        let bid_y = self.view.side_scroll_y(BookSide::Bid);
+        self.bids_scroll_offset = if bid_y.is_finite() && bid_y > 0.0 {
+            (bid_y / eff_h).floor().max(0.0) as usize
+        } else {
+            0
+        };
     }
 
     fn sync_hover(
@@ -509,6 +508,16 @@ impl OrderBookBody {
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
             return;
         }
+
+        let Some(cursor) = self.hover_cursor else {
+            self.active_hover = None;
+            self.last_hover_overlay_sig = None;
+            self.last_hover_rendered = None;
+            self.view
+                .sync_hover_overlays(ctx.ui.window, None, &self.displayed);
+            self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
+            return;
+        };
 
         let target = self.hovered_row.and_then(|(side, rank)| {
             let levels = self.displayed.side_levels(side);
@@ -558,16 +567,8 @@ impl OrderBookBody {
             return;
         };
 
-        let anchor = self
-            .displayed
-            .side_levels(target.side)
-            .get(target.rank)
-            .and_then(|lvl| self.view.side_row_node_for_rank(target.side, &lvl.price))
-            .or_else(|| self.view.side_row_node(target.side, target.visible_slot))
-            .unwrap_or(self.view.body_root());
         let hover_sig = (
             target,
-            anchor,
             summary.avg_price,
             summary.sum_amount,
             summary.sum_notional,
@@ -579,6 +580,8 @@ impl OrderBookBody {
             && self.hover_card.is_visible()
             && self.last_hover_rendered == Some(hover_sig)
         {
+            self.hover_card
+                .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
             return;
         }
         self.last_hover_rendered = Some(hover_sig);
@@ -594,7 +597,7 @@ impl OrderBookBody {
 
         self.hover_card.show(
             &mut ctx.ui,
-            anchor,
+            cursor,
             target.side,
             avg_text,
             sum_text,
@@ -803,6 +806,7 @@ impl InstrumentTabBehavior for OrderBookBody {
         self.bids_scroll_offset = 0;
         self.view.reset_scroll(ctx.ui.window);
         self.hovered_row = None;
+        self.hover_cursor = None;
         self.active_hover = None;
         self.last_hover_overlay_sig = None;
         self.last_hover_rendered = None;
@@ -1001,6 +1005,7 @@ impl InstrumentTabBehavior for OrderBookBody {
         self.channel.advance_epoch();
         self.view.clear_actions();
         self.hovered_row = None;
+        self.hover_cursor = None;
         self.active_hover = None;
         self.last_hover_overlay_sig = None;
         self.last_hover_rendered = None;
@@ -1053,6 +1058,7 @@ impl InstrumentTabBehavior for OrderBookBody {
                         self.streams.stop_all();
                         self.channel.advance_epoch();
                         self.hovered_row = None;
+                        self.hover_cursor = None;
                         self.active_hover = None;
                         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
                         self.view
@@ -1092,6 +1098,7 @@ impl InstrumentTabBehavior for OrderBookBody {
                         self.bids_scroll_offset = 0;
                         self.view.reset_scroll(ctx.ui.window);
                         self.hovered_row = None;
+                        self.hover_cursor = None;
                         self.active_hover = None;
                         mode_dirty = true;
                         hover_dirty = true;
@@ -1129,7 +1136,11 @@ impl InstrumentTabBehavior for OrderBookBody {
                 }
                 ViewAction::Scrolled(side, next_y) => {
                     if active_tab.has_content && self.has_displayed {
-                        let row_idx = (next_y / row_h).round().max(0.0) as usize;
+                        let row_idx = if next_y.is_finite() && next_y > 0.0 {
+                            (next_y / row_h).floor().max(0.0) as usize
+                        } else {
+                            0
+                        };
                         match side {
                             BookSide::Ask => {
                                 self.asks_scroll_offset = row_idx;
@@ -1142,16 +1153,28 @@ impl InstrumentTabBehavior for OrderBookBody {
                         hover_dirty = true;
                     }
                 }
-                ViewAction::HoverRow(side, row_idx) => {
-                    let next = row_idx.map(|idx| (side, idx));
-                    if row_idx.is_some() {
-                        if self.hovered_row != next {
+                ViewAction::HoverRow(side, target) => {
+                    if let Some((idx, cursor)) = target {
+                        let next = Some((side, idx));
+                        self.hover_cursor = Some(cursor);
+                        if self.hovered_row != next || !self.hover_card.is_visible() {
                             self.hovered_row = next;
                             hover_dirty = true;
+                        } else {
+                            self.hover_card
+                                .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
                         }
                     } else if self.hovered_row.is_some_and(|(s, _)| s == side) {
                         self.hovered_row = None;
+                        self.hover_cursor = None;
                         hover_dirty = true;
+                    }
+                }
+                ViewAction::HoverMove(side, cursor) => {
+                    if self.hovered_row.is_some_and(|(s, _)| s == side) {
+                        self.hover_cursor = Some(cursor);
+                        self.hover_card
+                            .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
                     }
                 }
             }
@@ -1224,6 +1247,7 @@ impl InstrumentTabBehavior for OrderBookBody {
                     }
                     if !active_tab.has_content {
                         self.hovered_row = None;
+                        self.hover_cursor = None;
                         self.active_hover = None;
                         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
                     }
@@ -1296,6 +1320,7 @@ impl InstrumentTabBehavior for OrderBookBody {
                 if self.displayed.is_empty {
                     self.set_waiting(active_tab, WaitingKind::NoData, ctx);
                     self.hovered_row = None;
+                    self.hover_cursor = None;
                     self.active_hover = None;
                     self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
                 } else {

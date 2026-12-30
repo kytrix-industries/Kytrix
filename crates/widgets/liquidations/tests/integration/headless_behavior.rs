@@ -1383,17 +1383,69 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
     h.pump_until_idle(60);
 
     let slot_rect = h.rect_of(widget_ref(&h).lane_slot_node(StreamLane::Primary));
-    let cx = slot_rect.origin.x.value() + slot_rect.size.width.value() * 0.5;
+    let cx = slot_rect.origin.x.value() + 60.0;
     let cy = slot_rect.origin.y.value() + 14.0;
 
     h.hover(cx, cy);
     h.pump_until_idle(30);
     assert!(widget_ref(&h).hover_card_visible());
-    let card_rect = h.visual_rect_of(widget_ref(&h).hover_card_node().expect("hover card node"));
+    let card_node = widget_ref(&h).hover_card_node().expect("hover card node");
+    let card_rect = h.visual_rect_of(card_node);
     let vp = h.window().viewport();
     assert!(card_rect.origin.x.value() >= 0.0);
     assert!(card_rect.origin.y.value() >= 0.0);
     assert!(card_rect.origin.x.value() + card_rect.size.width.value() <= vp.width.value() + 1.0);
+    assert!(
+        (card_rect.origin.x.value() - (cx + 12.0)).abs() <= 1.0,
+        "liquidations hover card must follow cursor to the right (+12px): card={card_rect:?} cursor_x={cx}"
+    );
+    assert!(
+        (card_rect.origin.y.value() - cy).abs() <= 1.0,
+        "liquidations hover card top must align with cursor_y: card={card_rect:?} cursor_y={cy}"
+    );
+
+    let moved_x = cx + 60.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(moved_x), px(cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let move_out = h.pump_frame(16.6);
+    assert!(
+        move_out.motion_only_update && !move_out.did_layout && !move_out.did_paint,
+        "liquidations same-row pointer move must be pure motion_only_update: {move_out:?}"
+    );
+    let moved_rect = h.visual_rect_of(card_node);
+    assert!(
+        (moved_rect.origin.x.value() - (moved_x + 12.0)).abs() <= 1.0,
+        "liquidations hover card must track cursor on same row: moved={moved_rect:?} cursor_x={moved_x}"
+    );
+
+    let right_edge_x = slot_rect.origin.x.value() + slot_rect.size.width.value() - 36.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(right_edge_x), px(cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let flip_out = h.pump_frame(16.6);
+    assert!(
+        flip_out.motion_only_update && !flip_out.did_layout && !flip_out.did_paint,
+        "liquidations right-edge flip must remain motion_only_update: {flip_out:?}"
+    );
+    let flipped_rect = h.visual_rect_of(card_node);
+    assert!(
+        flipped_rect.origin.x.value() + flipped_rect.size.width.value()
+            <= right_edge_x - 12.0 + 1.0,
+        "liquidations hover card must auto-flip left near right viewport edge: card={flipped_rect:?} cursor_x={right_edge_x}"
+    );
+
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(30);
+    assert!(!widget_ref(&h).hover_card_visible());
 
     h.wheel_px(
         cx,

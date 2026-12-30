@@ -1797,19 +1797,33 @@ pub fn assert_no_feed_content_under_sticky_header(h: &WidgetHarness) {
     let window = h.window();
     let view = widget_ref(h).view().expect("view");
     let rows_viewport = view.rows_viewport();
+    let sticky_clip = view
+        .sticky_clip_host()
+        .expect("x_feed must mount sticky_clip_host");
     let rows_layer = view.rows_layer();
     let sticky_root = view.sticky_header_node();
 
     assert!(
-        is_descendant(window, rows_layer, rows_viewport),
-        "rows_layer must be inside rows_viewport subtree"
+        is_descendant(window, sticky_clip, rows_viewport),
+        "sticky_clip_host must be inside rows_viewport subtree"
+    );
+    assert!(
+        is_descendant(window, rows_layer, sticky_clip),
+        "rows_layer must sit under sticky_clip_host subtree"
+    );
+    assert!(
+        matches!(
+            window.layout_style(sticky_clip).map(|ls| ls.clip),
+            Some(Clip::Bounds)
+        ),
+        "sticky_clip_host must have Clip::Bounds"
     );
     assert!(
         matches!(
             window.layout_style(rows_layer).map(|ls| ls.clip),
-            Some(Clip::Bounds)
+            Some(Clip::None)
         ),
-        "rows_layer must have Clip::Bounds"
+        "rows_layer must have Clip::None"
     );
     for idx in 0..view.row_slot_count() {
         if let Some(canvas) = view.row_slot_sparkline_canvas(idx) {

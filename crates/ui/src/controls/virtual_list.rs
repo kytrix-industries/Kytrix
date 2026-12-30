@@ -342,9 +342,18 @@ pub trait RowSlot {
     fn sync_theme(&mut self, window: &mut Window, theme: &Theme);
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RowHoverEvent<'a, K> {
+    pub key: &'a K,
+    pub row_index: usize,
+    pub row_rect: LogicalRect,
+    pub cursor: LogicalPoint,
+}
+
 pub type RowClickCallback<K> = Rc<RefCell<dyn FnMut(&K, usize, RowClickKind)>>;
 pub type RowContextMenuCallback<K> = Rc<RefCell<dyn FnMut(&K, usize, LogicalPoint)>>;
-pub type RowHoverCallback<K> = Rc<RefCell<dyn FnMut(Option<(&K, usize, LogicalRect)>)>>;
+pub type RowHoverCallback<K> = Rc<RefCell<dyn FnMut(Option<RowHoverEvent<'_, K>>)>>;
+pub type RowHoverMoveCallback<K> = Rc<RefCell<dyn FnMut(RowHoverEvent<'_, K>)>>;
 pub type RowActivateCallback<K> = Rc<RefCell<dyn FnMut(&K, usize)>>;
 pub type ScrollOffsetCallback = Rc<RefCell<dyn FnMut(f32)>>;
 
@@ -359,6 +368,7 @@ pub struct VirtualListConfig<K> {
     pub on_click: Option<RowClickCallback<K>>,
     pub on_context_menu: Option<RowContextMenuCallback<K>>,
     pub on_hover: Option<RowHoverCallback<K>>,
+    pub on_hover_move: Option<RowHoverMoveCallback<K>>,
     pub on_scroll: Option<ScrollOffsetCallback>,
     pub on_activate: Option<RowActivateCallback<K>>,
 }
@@ -376,6 +386,7 @@ impl<K> VirtualListConfig<K> {
             on_click: None,
             on_context_menu: None,
             on_hover: None,
+            on_hover_move: None,
             on_scroll: None,
             on_activate: None,
         }
@@ -421,8 +432,13 @@ impl<K> VirtualListConfig<K> {
         self
     }
 
-    pub fn on_hover(mut self, cb: impl FnMut(Option<(&K, usize, LogicalRect)>) + 'static) -> Self {
+    pub fn on_hover(mut self, cb: impl FnMut(Option<RowHoverEvent<'_, K>>) + 'static) -> Self {
         self.on_hover = Some(Rc::new(RefCell::new(cb)));
+        self
+    }
+
+    pub fn on_hover_move(mut self, cb: impl FnMut(RowHoverEvent<'_, K>) + 'static) -> Self {
+        self.on_hover_move = Some(Rc::new(RefCell::new(cb)));
         self
     }
 
@@ -800,6 +816,10 @@ impl VirtualListCore {
     }
 }
 
+fn rows_layer_layout() -> LayoutStyle {
+    ls().column().width_percent(1.0).height(px(0.0)).relative()
+}
+
 fn slot_box_layout(top_px: f32, row_h: f32) -> LayoutStyle {
     let mut lay = ls().row().absolute().height(px(row_h));
     lay.taffy.inset.left = LengthPercentageAuto::length(0.0);
@@ -1054,6 +1074,7 @@ struct VirtualListShared<K> {
     keys: Vec<K>,
     active_key: Option<K>,
     hovered_index: Option<usize>,
+    last_hover_cursor: Option<LogicalPoint>,
     sticky_bottom: f32,
     hover_overlay: HoverOverlay,
     hover_nodes: Option<HoverOverlayNodes>,
@@ -1061,6 +1082,7 @@ struct VirtualListShared<K> {
     on_click: Option<RowClickCallback<K>>,
     on_context_menu: Option<RowContextMenuCallback<K>>,
     on_hover: Option<RowHoverCallback<K>>,
+    on_hover_move: Option<RowHoverMoveCallback<K>>,
     on_scroll: Option<ScrollOffsetCallback>,
     on_activate: Option<RowActivateCallback<K>>,
 }
@@ -1166,7 +1188,14 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static> VirtualList<K, R> {
 
         let has_sticky =
             config.sticky_header_height.is_finite() && config.sticky_header_height > 0.0;
-        let content_parent = root;
+        let sticky_clip_host = has_sticky.then(|| {
+            let clip_host = ctx.mount_box_plain(root, fill_col().relative());
+            ctx.set_pointer_transparent(clip_host);
+            ctx.window
+                .set_motion_scalar(clip_host, PropertyKind::TranslateY, 0.0);
+            clip_host
+        });
+        let content_parent = sticky_clip_host.unwrap_or(root);
 
         let (frozen_clip, frozen_divider, frozen_rows_layer, rows_parent, last_frozen_w) =
             if let Some(raw_w) = frozen_pane_width {
@@ -1192,7 +1221,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static> VirtualList<K, R> {
                 };
                 let fc = ctx.mount_box_plain(panes_row, fc_lay);
                 ctx.set_pointer_transparent(fc);
-                let frl = ctx.mount_box_plain(fc, fill_col().relative());
+                let frl = ctx.mount_box_plain(fc, rows_layer_layout());
                 ctx.set_pointer_transparent(frl);
                 ctx.window
                     .set_motion_scalar(frl, PropertyKind::TranslateY, 0.0);
@@ -1220,7 +1249,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static> VirtualList<K, R> {
                 (None, None, None, content_parent, 0.0)
             };
 
-        let rows_layer = ctx.mount_box_plain(rows_parent, fill_col().relative());
+        let rows_layer = ctx.mount_box_plain(rows_parent, rows_layer_layout());
         ctx.set_pointer_transparent(rows_layer);
         ctx.window
             .set_motion_scalar(rows_layer, PropertyKind::TranslateY, 0.0);
@@ -1269,6 +1298,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static> VirtualList<K, R> {
             keys: Vec::new(),
             active_key: None,
             hovered_index: None,
+            last_hover_cursor: None,
             sticky_bottom: 0.0,
             hover_overlay: config.hover_overlay,
             hover_nodes,
@@ -1276,6 +1306,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static> VirtualList<K, R> {
             on_click: config.on_click,
             on_context_menu: config.on_context_menu,
             on_hover: config.on_hover,
+            on_hover_move: config.on_hover_move,
             on_scroll: config.on_scroll,
             on_activate: config.on_activate,
         }));
@@ -1284,6 +1315,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static> VirtualList<K, R> {
         let sh_lay = Rc::clone(&shared);
         ctx.window.on_layout_change(root, move |geom, win| {
             let mut st = sh_lay.borrow_mut();
+            st.last_hover_cursor = None;
             let vp_h = geom.local_rect.size.height.0;
             if st.core.set_viewport_height(vp_h) {
                 st.sync_scrollbar(win);
@@ -1306,6 +1338,7 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot + 'static> VirtualList<K, R> {
             frozen_rows_layer,
             last_frozen_w,
             last_rows_tx: 0.0,
+            sticky_clip_host,
             sticky_header,
             sticky_header_height: config.sticky_header_height,
             last_sticky_clip_y: 0.0,
@@ -1344,6 +1377,7 @@ fn handle_viewport_event<K: Eq + Hash + Clone + 'static>(
             let (scrolled, cb_opt) = {
                 let mut st = shared.borrow_mut();
                 if st.core.scroll_by(delta_y) {
+                    st.last_hover_cursor = None;
                     st.sync_scrollbar(win);
                     (
                         true,
@@ -1363,20 +1397,37 @@ fn handle_viewport_event<K: Eq + Hash + Clone + 'static>(
             }
         }
         RoutedEvent::PointerMove { position, .. } => {
-            let hover_notify = {
+            enum HoverNotify<K> {
+                Change(
+                    RowHoverCallback<K>,
+                    Option<(K, usize, LogicalRect, LogicalPoint)>,
+                ),
+                Move(RowHoverMoveCallback<K>, K, usize, LogicalRect, LogicalPoint),
+            }
+            let notify = {
                 let mut guard = shared.borrow_mut();
                 let st = &mut *guard;
-                if st.hover_overlay == HoverOverlay::None && st.on_hover.is_none() {
+                if st.hover_overlay == HoverOverlay::None
+                    && st.on_hover.is_none()
+                    && st.on_hover_move.is_none()
+                {
                     return Propagation::Continue;
                 }
-                let local_y = position.y.0 - ev.current_rect.origin.y.0;
-                let next_idx = if st.sticky_bottom > 0.0 && local_y < st.sticky_bottom {
+                let next_idx = if !position.is_finite()
+                    || st.scrollbar.in_hover_zone(ev.current_rect, position)
+                {
                     None
                 } else {
-                    st.core.index_at_viewport_y(local_y)
+                    let local_y = position.y.0 - ev.current_rect.origin.y.0;
+                    if st.sticky_bottom > 0.0 && local_y < st.sticky_bottom {
+                        None
+                    } else {
+                        st.core.index_at_viewport_y(local_y)
+                    }
                 };
                 if st.hovered_index != next_idx {
                     st.hovered_index = next_idx;
+                    st.last_hover_cursor = next_idx.map(|_| position);
                     let mode = st.hover_overlay;
                     if let Some(nodes) = &mut st.hover_nodes {
                         nodes.sync(win, mode, ev.current_rect, &st.core, next_idx, 1.0);
@@ -1385,25 +1436,55 @@ fn handle_viewport_event<K: Eq + Hash + Clone + 'static>(
                         let payload = next_idx.and_then(|idx| {
                             let key = st.keys.get(idx)?.clone();
                             let rect = st.row_screen_rect(win, idx)?;
-                            Some((key, idx, rect))
+                            Some((key, idx, rect, position))
                         });
-                        (cb, payload)
+                        HoverNotify::Change(cb, payload)
+                    })
+                } else if let Some(idx) = next_idx
+                    && st.on_hover_move.is_some()
+                    && st.last_hover_cursor.is_none_or(|prev| {
+                        (prev.x.0 - position.x.0).abs() > 0.01
+                            || (prev.y.0 - position.y.0).abs() > 0.01
+                    })
+                {
+                    st.last_hover_cursor = Some(position);
+                    st.on_hover_move.clone().and_then(|cb| {
+                        let key = st.keys.get(idx)?.clone();
+                        let rect = st.row_screen_rect(win, idx)?;
+                        Some(HoverNotify::Move(cb, key, idx, rect, position))
                     })
                 } else {
                     None
                 }
             };
-            if let Some((cb, payload)) = hover_notify {
-                match payload {
-                    Some((key, idx, rect)) => (cb.borrow_mut())(Some((&key, idx, rect))),
-                    None => (cb.borrow_mut())(None),
+            match notify {
+                Some(HoverNotify::Change(cb, Some((key, row_index, row_rect, cursor)))) => {
+                    (cb.borrow_mut())(Some(RowHoverEvent {
+                        key: &key,
+                        row_index,
+                        row_rect,
+                        cursor,
+                    }));
                 }
+                Some(HoverNotify::Change(cb, None)) => {
+                    (cb.borrow_mut())(None);
+                }
+                Some(HoverNotify::Move(cb, key, row_index, row_rect, cursor)) => {
+                    (cb.borrow_mut())(RowHoverEvent {
+                        key: &key,
+                        row_index,
+                        row_rect,
+                        cursor,
+                    });
+                }
+                None => {}
             }
             Propagation::Continue
         }
         RoutedEvent::PointerLeave | RoutedEvent::PointerCancel => {
             let hover_notify = {
                 let mut st = shared.borrow_mut();
+                st.last_hover_cursor = None;
                 if st.hovered_index.take().is_some() {
                     if let Some(nodes) = &mut st.hover_nodes {
                         nodes.hide(win);
@@ -1468,6 +1549,7 @@ fn handle_viewport_event<K: Eq + Hash + Clone + 'static>(
             let local_y = position.y.0 - ev.current_rect.origin.y.0;
             let action = {
                 let mut st = shared.borrow_mut();
+                st.last_hover_cursor = None;
                 let idx = if st.sticky_bottom > 0.0 && local_y < st.sticky_bottom {
                     None
                 } else {
@@ -1587,6 +1669,7 @@ pub struct VirtualListHandle<K: Eq + Hash + Clone, R: RowSlot> {
     frozen_rows_layer: Option<NodeId>,
     last_frozen_w: f32,
     last_rows_tx: f32,
+    sticky_clip_host: Option<NodeId>,
     sticky_header: Option<StickyHeaderNodes>,
     sticky_header_height: f32,
     last_sticky_clip_y: f32,
@@ -1619,6 +1702,10 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot> VirtualListHandle<K, R> {
 
     pub fn sticky_header_node(&self) -> NodeId {
         self.sticky_header.as_ref().map_or(self.root, |s| s.host)
+    }
+
+    pub const fn sticky_clip_host(&self) -> Option<NodeId> {
+        self.sticky_clip_host
     }
 
     pub fn prewarm_slots(&mut self, ctx: &mut UiContext<'_>, count: usize, row_h: f32) {
@@ -1680,23 +1767,31 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot> VirtualListHandle<K, R> {
         } else {
             0.0
         };
-        if (self.last_sticky_clip_y - clean_clip).abs() > 0.01 {
+        if (self.last_sticky_clip_y - clean_clip).abs() > 0.005 {
             self.shared.borrow_mut().sticky_bottom = clean_clip;
+            if let Some(clip_host) = self.sticky_clip_host {
+                window.set_motion_scalar(clip_host, PropertyKind::TranslateY, clean_clip);
+            }
             self.last_sticky_clip_y = clean_clip;
         }
         let delta = match direction {
             StackDirection::TopDown => -(scroll_y - self.baked_scroll_y),
             StackDirection::BottomUp => scroll_y - self.baked_scroll_y,
         };
-        if (self.last_rows_ty - delta).abs() > 0.005 {
-            window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, delta);
-            self.last_rows_ty = delta;
+        let rows_ty = if self.sticky_clip_host.is_some() {
+            delta - self.last_sticky_clip_y
+        } else {
+            delta
+        };
+        if (self.last_rows_ty - rows_ty).abs() > 0.005 {
+            window.set_motion_scalar(self.rows_layer, PropertyKind::TranslateY, rows_ty);
+            self.last_rows_ty = rows_ty;
         }
         if let Some(layer) = self.frozen_rows_layer
-            && (self.last_frozen_ty - delta).abs() > 0.005
+            && (self.last_frozen_ty - rows_ty).abs() > 0.005
         {
-            window.set_motion_scalar(layer, PropertyKind::TranslateY, delta);
-            self.last_frozen_ty = delta;
+            window.set_motion_scalar(layer, PropertyKind::TranslateY, rows_ty);
+            self.last_frozen_ty = rows_ty;
         }
     }
 
@@ -1772,6 +1867,9 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot> VirtualListHandle<K, R> {
         let mut guard = self.shared.borrow_mut();
         let st = &mut *guard;
         st.hovered_index = index;
+        if index.is_none() {
+            st.last_hover_cursor = None;
+        }
         let mode = st.hover_overlay;
         if let Some(nodes) = &mut st.hover_nodes {
             nodes.sync(window, mode, vp_rect, &st.core, index, row_emphasis);
@@ -1795,14 +1893,14 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot> VirtualListHandle<K, R> {
         self.shared.borrow_mut().core.set_overscan(overscan);
     }
 
-    pub fn set_row_extent(&mut self, extent: RowExtent) {
+    pub fn set_row_extent(&mut self, extent: RowExtent, scale: f32) {
         let mut st = self.shared.borrow_mut();
         let count = st.core.row_count();
         match extent {
-            RowExtent::Uniform(h) => st.core.set_uniform(count, h, 1.0),
+            RowExtent::Uniform(h) => st.core.set_uniform(count, h, scale),
             RowExtent::Variable => {
                 if !matches!(st.core.extent(), RowExtent::Variable) {
-                    st.core.set_variable(&[], 1.0);
+                    st.core.set_variable(&[], scale);
                 }
             }
         }
@@ -1836,16 +1934,19 @@ impl<K: Eq + Hash + Clone + 'static, R: RowSlot> VirtualListHandle<K, R> {
         if let Some(sh) = &mut self.sticky_header {
             sh.sync(window, None);
         }
-        self.sync_sticky_clip(window, 0.0);
-        let mut st = self.shared.borrow_mut();
-        st.keys.clear();
-        let h = st.core.effective_uniform_height();
-        st.core.set_uniform(0, h, 1.0);
-        st.hovered_index = None;
-        if let Some(nodes) = &mut st.hover_nodes {
-            nodes.hide(window);
+        {
+            let mut st = self.shared.borrow_mut();
+            st.keys.clear();
+            let h = st.core.effective_uniform_height();
+            st.core.set_uniform(0, h, window.scale().value());
+            st.hovered_index = None;
+            st.last_hover_cursor = None;
+            if let Some(nodes) = &mut st.hover_nodes {
+                nodes.hide(window);
+            }
+            st.sync_scrollbar(window);
         }
-        st.sync_scrollbar(window);
+        self.sync_sticky_clip(window, 0.0);
     }
 
     pub fn for_each_visible_slot_mut(&mut self, mut f: impl FnMut(usize, &mut R)) {

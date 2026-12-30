@@ -3448,6 +3448,10 @@ impl XFeedViewDom {
         self.list.rows_layer()
     }
 
+    pub const fn sticky_clip_host(&self) -> Option<NodeId> {
+        self.list.sticky_clip_host()
+    }
+
     pub const fn sticky_header_node(&self) -> NodeId {
         self.sticky_host
     }

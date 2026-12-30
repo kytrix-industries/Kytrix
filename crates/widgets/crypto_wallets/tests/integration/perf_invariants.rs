@@ -1055,3 +1055,112 @@ fn inv_filter_reminder_popover_mutual_switch_zero_leak() {
         assert!(out.idle);
     }
 }
+
+#[test]
+fn inv_hover_card_cursor_follow_same_row_motion_only_and_edge_flip() {
+    let hub = setup_seeded_hub(60);
+    let mut h = make_harness(
+        Arc::clone(&hub),
+        CryptoWalletsConfig::default(),
+        (1100.0, 720.0),
+    );
+    h.pump_until_idle(60);
+    seed_2k_transfers(&mut h, &hub, 60);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        widget_ref(harness).engine().total_len() == 60
+    });
+    h.pump_until_idle(80);
+
+    let r0 = h.visual_rect_of(widget_ref(&h).view().row_node(0).expect("row0"));
+    let cy = r0.origin.y.value() + r0.size.height.value() * 0.5;
+    let start_x = r0.origin.x.value() + 100.0;
+
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(start_x), px(cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.pump_until_idle(40);
+    assert!(widget_ref(&h).hover_card().is_visible());
+    let hc_root = widget_ref(&h).hover_card().root().expect("hover card root");
+    let mut prev_rect = h.visual_rect_of(hc_root);
+    assert!(
+        (prev_rect.origin.x.value() - (start_x + 12.0)).abs() <= 1.0,
+        "initial card x={} expected {}",
+        prev_rect.origin.x.value(),
+        start_x + 12.0
+    );
+    assert!(
+        (prev_rect.origin.y.value() - cy).abs() <= 1.0,
+        "initial card y={} expected {}",
+        prev_rect.origin.y.value(),
+        cy
+    );
+
+    let base_nodes = h.dom_nodes().len();
+    let rebuilds_before = h.headless.batch_rebuilds(h.win);
+    let hover_nodes_before = *widget_ref(&h).hover_card().value_nodes();
+
+    for step in 1..=8usize {
+        let px_x = start_x + (step as f32) * 24.0;
+        let px_y = cy + (((step % 3) as f32) - 1.0) * 3.0;
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint && out.motion_only_update,
+            "same-row follow step {step} expected motion_only_update: did_layout={} did_paint={} motion_only={}",
+            out.did_layout,
+            out.did_paint,
+            out.motion_only_update
+        );
+        assert_eq!(h.headless.batch_rebuilds(h.win) - rebuilds_before, 0);
+        assert_eq!(h.dom_nodes().len(), base_nodes);
+        let next_rect = h.visual_rect_of(hc_root);
+        assert!((next_rect.origin.x.value() - (px_x + 12.0)).abs() <= 1.0);
+        assert!((next_rect.origin.y.value() - px_y).abs() <= 1.0);
+        assert_ne!(next_rect.origin.x, prev_rect.origin.x);
+        prev_rect = next_rect;
+    }
+    assert_eq!(
+        *widget_ref(&h).hover_card().value_nodes(),
+        hover_nodes_before
+    );
+
+    let near_right_x = r0.origin.x.value() + r0.size.width.value() - 40.0;
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(near_right_x), px(cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let flip_out = h.pump_frame(16.6);
+    assert!(
+        !flip_out.did_layout && !flip_out.did_paint && flip_out.motion_only_update,
+        "right-edge flip expected motion_only_update: did_layout={} did_paint={} motion_only={}",
+        flip_out.did_layout,
+        flip_out.did_paint,
+        flip_out.motion_only_update
+    );
+    let flipped_rect = h.visual_rect_of(hc_root);
+    assert!(
+        flipped_rect.origin.x.value() + flipped_rect.size.width.value() <= near_right_x - 10.0,
+        "expected left flip near right edge: card={flipped_rect:?} cursor_x={near_right_x}"
+    );
+    assert!(flipped_rect.origin.x.value() >= 8.0);
+    assert_eq!(h.headless.batch_rebuilds(h.win) - rebuilds_before, 0);
+    assert_eq!(h.dom_nodes().len(), base_nodes);
+
+    h.headless.inject_input(h.win, InputKind::PointerLeave);
+    h.pump_until_idle(30);
+    assert!(!widget_ref(&h).hover_card().is_visible());
+    assert!(widget_ref(&h).hover_card().root().is_none());
+}

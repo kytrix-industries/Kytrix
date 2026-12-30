@@ -91,10 +91,10 @@ struct MarketTradesBody {
     last_split_buy_cap: usize,
     last_split_sell_cap: usize,
     hovered_row: Option<(StreamLane, usize)>,
+    hover_cursor: Option<LogicalPoint>,
     active_hover: Option<HoverTarget>,
     last_hover_rendered: Option<(
         HoverTarget,
-        NodeId,
         u64,
         u32,
         data_core::decimal::Decimal,
@@ -428,6 +428,7 @@ impl MarketTradesBody {
             last_split_buy_cap: 0,
             last_split_sell_cap: 0,
             hovered_row: None,
+            hover_cursor: None,
             active_hover: None,
             last_hover_rendered: None,
             host_catalog_generation: ctx.host.catalog.generation(),
@@ -503,6 +504,7 @@ impl MarketTradesBody {
         let _ = self.channel.advance_epoch();
         self.view.clear_actions();
         self.hovered_row = None;
+        self.hover_cursor = None;
         self.active_hover = None;
         self.last_hover_rendered = None;
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
@@ -768,7 +770,7 @@ impl MarketTradesBody {
             return;
         }
 
-        let Some((lane, index)) = self.hovered_row else {
+        let (Some((lane, index)), Some(cursor)) = (self.hovered_row, self.hover_cursor) else {
             self.active_hover = None;
             self.last_hover_rendered = None;
             self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
@@ -806,14 +808,8 @@ impl MarketTradesBody {
         self.active_hover = Some(target);
 
         let is_whale = self.engine.scale_metrics().is_whale(row.qty_f64);
-        let anchor = self
-            .view
-            .lane_row_node_for_key(target.lane, target.row_key)
-            .or_else(|| self.view.lane_row_node(target.lane, target.visible_slot))
-            .unwrap_or(self.view.body_root());
         let hover_sig = (
             target,
-            anchor,
             row.key,
             row.fill_count,
             row.quantity,
@@ -824,6 +820,8 @@ impl MarketTradesBody {
             && self.hover_card.is_visible()
             && self.last_hover_rendered == Some(hover_sig)
         {
+            self.hover_card
+                .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
             return;
         }
         self.last_hover_rendered = Some(hover_sig);
@@ -850,7 +848,7 @@ impl MarketTradesBody {
             time: format_trade_time_ms(row.timestamp, self.last_time_zone),
             fills: fills_text,
         };
-        self.hover_card.show(&mut ctx.ui, anchor, payload);
+        self.hover_card.show(&mut ctx.ui, cursor, payload);
     }
 
     fn update_hover_card_labels(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -908,6 +906,7 @@ impl InstrumentTabBehavior for MarketTradesBody {
         let _ = self.channel.advance_epoch();
         self.view.clear_actions();
         self.hovered_row = None;
+        self.hover_cursor = None;
         self.active_hover = None;
         self.last_hover_rendered = None;
         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
@@ -985,6 +984,7 @@ impl InstrumentTabBehavior for MarketTradesBody {
                         self.streams.stop_all();
                         let _ = self.channel.advance_epoch();
                         self.hovered_row = None;
+                        self.hover_cursor = None;
                         self.active_hover = None;
                         self.hover_card.hide(ctx.ui.window, &ctx.ui.theme);
                         self.view.clear_hover(ctx.ui.window);
@@ -1033,6 +1033,7 @@ impl InstrumentTabBehavior for MarketTradesBody {
                         self.split_sell_scroll_override = Some(0.0);
                         self.flash.clear_gates();
                         self.hovered_row = None;
+                        self.hover_cursor = None;
                         self.active_hover = None;
                         self.view.clear_hover(ctx.ui.window);
                         mode_dirty = true;
@@ -1143,19 +1144,32 @@ impl InstrumentTabBehavior for MarketTradesBody {
                     }
                 }
                 ViewAction::HoverRow(lane, target) => match target {
-                    Some((idx, _key)) => {
-                        if self.hovered_row != Some((lane, idx)) {
-                            self.hovered_row = Some((lane, idx));
+                    Some((idx, _key, cursor)) => {
+                        let next = Some((lane, idx));
+                        self.hover_cursor = Some(cursor);
+                        if self.hovered_row != next || !self.hover_card.is_visible() {
+                            self.hovered_row = next;
                             hover_dirty = true;
+                        } else {
+                            self.hover_card
+                                .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
                         }
                     }
                     None => {
                         if self.hovered_row.is_some_and(|(l, _)| l == lane) {
                             self.hovered_row = None;
+                            self.hover_cursor = None;
                             hover_dirty = true;
                         }
                     }
                 },
+                ViewAction::HoverMove(lane, cursor) => {
+                    if self.hovered_row.is_some_and(|(l, _)| l == lane) {
+                        self.hover_cursor = Some(cursor);
+                        self.hover_card
+                            .move_to(ctx.ui.window, cursor, &ctx.ui.theme);
+                    }
+                }
             }
         }
         self.actions_scratch = actions;

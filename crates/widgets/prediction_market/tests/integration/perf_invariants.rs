@@ -3558,3 +3558,180 @@ fn inv_43_ai_translation_lazy_load_cancel_and_stale_generation_zero_churn() {
     }
     assert!(nodes_settled <= nodes_idle + 8);
 }
+
+#[test]
+fn inv_44_book_hover_cursor_follow_same_row_motion_only_side_switch_and_leave() {
+    let (hub, _, _, _, mut h) = spawn_dual_chart_monitor(
+        SubPanelDock::Right,
+        0.25,
+        LogicalSize::new(px(1400.0), px(760.0)),
+        Some(("m-00", DetailTab::Book)),
+    );
+    h.pump_until(Duration::from_secs(3), |harness| {
+        !pm_widget(harness, &harness.primary_pane)
+            .book_snapshot()
+            .asks
+            .is_empty()
+            && !pm_widget(harness, &harness.primary_pane)
+                .book_snapshot()
+                .bids
+                .is_empty()
+            && hub.active_book_streams() >= 1
+    });
+    h.pump_until_idle(25);
+
+    let (ask_r, bid_r) = {
+        let bv = pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .expect("book");
+        let (_, ask_row) = bv.side_bar_and_row(true, 1).expect("ask row 1");
+        let (_, bid_row) = bv.side_bar_and_row(false, 1).expect("bid row 1");
+        (h.visual_rect_of(ask_row), h.visual_rect_of(bid_row))
+    };
+
+    let vp_w = h.window().viewport().width.0;
+    let ask_cy = ask_r.origin.y.0 + ask_r.size.height.0 * 0.5;
+    let start_x = ask_r.origin.x.0 + 20.0;
+    h.hover(start_x, ask_cy);
+    h.pump_until_idle(30);
+
+    let hc_node = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.book())
+        .and_then(|b| b.hover_card_node())
+        .expect("book hover card visible");
+    let card_w = h.visual_rect_of(hc_node).size.width.0;
+    assert!(card_w > 100.0);
+
+    let expected_x = |cursor_x: f32| {
+        if cursor_x + 12.0 + card_w + 8.0 <= vp_w {
+            cursor_x + 12.0
+        } else {
+            (cursor_x - card_w - 12.0).max(8.0)
+        }
+    };
+
+    let init_rect = h.visual_rect_of(hc_node);
+    assert!(
+        (init_rect.origin.x.0 - expected_x(start_x)).abs() <= 1.0,
+        "initial book card x={} expected {}",
+        init_rect.origin.x.0,
+        expected_x(start_x)
+    );
+    assert!(
+        (init_rect.origin.y.0 - ask_cy).abs() <= 1.0,
+        "initial book card y={} expected {}",
+        init_rect.origin.y.0,
+        ask_cy
+    );
+
+    let nodes0 = h.dom_nodes().len();
+    let rebuilds0 = h.headless.batch_rebuilds(h.win);
+    let base0 = pm_widget(&h, &h.primary_pane).base_chart_builds();
+    let mut prev_rect = init_rect;
+    let mut right_side_seen = start_x + 12.0 + card_w + 8.0 <= vp_w;
+    let mut left_flip_seen = !right_side_seen;
+
+    let sweep_span = (ask_r.size.width.0 - 52.0).max(40.0);
+    for step in 1..=8usize {
+        let frac = (step as f32) / 8.0;
+        let px_x = start_x + sweep_span * frac;
+        let px_y = ask_cy + (((step % 3) as f32) - 1.0) * 2.0;
+        if px_x + 12.0 + card_w + 8.0 <= vp_w {
+            right_side_seen = true;
+        } else {
+            left_flip_seen = true;
+        }
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint && out.motion_only_update,
+            "ask same-row follow step {step} expected motion_only_update: did_layout={} did_paint={} motion_only={}",
+            out.did_layout,
+            out.did_paint,
+            out.motion_only_update
+        );
+        assert_eq!(h.headless.batch_rebuilds(h.win) - rebuilds0, 0);
+        assert_eq!(h.dom_nodes().len(), nodes0);
+        let next_rect = h.visual_rect_of(hc_node);
+        let exp_x = expected_x(px_x);
+        assert!(
+            (next_rect.origin.x.0 - exp_x).abs() <= 1.0,
+            "step {step} card x={} expected {exp_x}",
+            next_rect.origin.x.0
+        );
+        assert!((next_rect.origin.y.0 - px_y).abs() <= 1.0);
+        assert_ne!(next_rect.origin.x, prev_rect.origin.x);
+        prev_rect = next_rect;
+    }
+    assert!(
+        right_side_seen && left_flip_seen,
+        "expected both right-of-cursor placement and right-edge left flip during ask row sweep (ask_r={ask_r:?} card_w={card_w} vp_w={vp_w})"
+    );
+
+    let bid_cy = bid_r.origin.y.0 + bid_r.size.height.0 * 0.5;
+    let bid_start_x = bid_r.origin.x.0 + 24.0;
+    h.hover(bid_start_x, bid_cy);
+    h.pump_until_idle(30);
+    let bid_hc = pm_widget(&h, &h.primary_pane)
+        .subpanel()
+        .and_then(|s| s.book())
+        .and_then(|b| b.hover_card_node())
+        .expect("switching from ask to bid must keep book hover card visible");
+    assert_eq!(bid_hc, hc_node);
+    let proj = pm_widget(&h, &h.primary_pane)
+        .chart_surface()
+        .expect("chart")
+        .book_proj_line();
+    assert!(ui::headless::effective_opacity(h.window(), proj) > 0.5);
+
+    let bid_rebuilds0 = h.headless.batch_rebuilds(h.win);
+    for step in 1..=4usize {
+        let px_x = bid_start_x + (step as f32) * 20.0;
+        let px_y = bid_cy + (((step % 2) as f32) * 2.0 - 1.0);
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(px_x), px(px_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        let out = h.pump_frame(16.6);
+        assert!(
+            !out.did_layout && !out.did_paint && out.motion_only_update,
+            "bid same-row follow step {step} expected motion_only_update: did_layout={} did_paint={} motion_only={}",
+            out.did_layout,
+            out.did_paint,
+            out.motion_only_update
+        );
+        assert_eq!(h.headless.batch_rebuilds(h.win) - bid_rebuilds0, 0);
+        assert_eq!(h.dom_nodes().len(), nodes0);
+        let next_rect = h.visual_rect_of(hc_node);
+        assert!((next_rect.origin.x.0 - expected_x(px_x)).abs() <= 1.0);
+        assert!((next_rect.origin.y.0 - px_y).abs() <= 1.0);
+    }
+
+    assert_eq!(
+        pm_widget(&h, &h.primary_pane).base_chart_builds() - base0,
+        0
+    );
+
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(30);
+    assert!(
+        pm_widget(&h, &h.primary_pane)
+            .subpanel()
+            .and_then(|s| s.book())
+            .and_then(|b| b.hover_card_node())
+            .is_none(),
+        "book hover card must hide on leave"
+    );
+    assert!(ui::headless::effective_opacity(h.window(), proj) < 0.05);
+}

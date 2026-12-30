@@ -568,10 +568,12 @@ fn manage_dialog_batch_add_alias_filters_and_explorer_urls() {
     assert!(widget_ref(&h).hover_card().is_visible());
     let hc_root = widget_ref(&h).hover_card().root().expect("hover card root");
     let hc_rect = h.visual_rect_of(hc_root);
-    assert!(hc_rect.origin.x.value() >= 0.0);
-    assert!(hc_rect.origin.y.value() >= 0.0);
-    assert!(hc_rect.origin.x.value() + hc_rect.size.width.value() <= 1280.0);
-    assert!(hc_rect.origin.y.value() + hc_rect.size.height.value() <= 760.0);
+    assert!(hc_rect.origin.x.value() >= 8.0);
+    assert!(hc_rect.origin.y.value() >= 8.0);
+    assert!(hc_rect.origin.x.value() + hc_rect.size.width.value() <= 1280.0 - 8.0);
+    assert!(hc_rect.origin.y.value() + hc_rect.size.height.value() <= 760.0 - 8.0);
+    assert!((hc_rect.origin.x.value() - (mid.x.value() + 12.0)).abs() <= 1.0);
+    assert!((hc_rect.origin.y.value() - mid.y.value()).abs() <= 1.0);
     assert_contains_text(h.window(), "tx_eth_tx_1");
     assert_contains_text(h.window(), ETH_OTHER);
     assert_contains_text(h.window(), &eth_key.address);
