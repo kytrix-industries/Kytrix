@@ -552,7 +552,6 @@ fn mount_factor_card(
 
 fn build_factor_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> FactorHoverCardUi {
     let p = ctx.theme.palette;
-    let sp = ctx.theme.spacing;
     let mut date_node = None;
     let mut value_node = None;
     let mut ref_row = None;
@@ -567,7 +566,6 @@ fn build_factor_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> Fac
         .offset(12.0)
         .margin(8.0)
         .width(px(HOVER_CARD_WIDTH_PX))
-        .padding(LogicalEdges::all(sp.sm))
         .animate_enter(false)
         .mount_persistent(ctx, |c, root| {
             let mut date_ts = c
@@ -579,7 +577,7 @@ fn build_factor_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> Fac
                 root,
                 "",
                 date_ts,
-                LayoutStyle::default().width_percent(1.0).height(px(15.0)),
+                LayoutStyle::default().width_percent(1.0),
             ));
             let mut head_val_ts = c
                 .theme
@@ -590,7 +588,7 @@ fn build_factor_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> Fac
                 root,
                 "",
                 head_val_ts,
-                LayoutStyle::default().width_percent(1.0).height(px(20.0)),
+                LayoutStyle::default().width_percent(1.0),
             ));
 
             let mut lbl_ts = c.theme.text_style(TextRole::Meta, p.text_muted);

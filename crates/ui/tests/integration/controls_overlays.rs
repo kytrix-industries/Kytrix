@@ -1349,3 +1349,73 @@ fn persistent_hover_card_hidden_has_zero_backdrop_blurs_and_accurate_dom_visibil
             .visible
     );
 }
+
+#[test]
+fn hover_card_padding_locked_to_8px_all_sides_across_entry_points_and_dpi() {
+    let theme = Theme::from_config(ThemeConfig {
+        market_scheme: MarketColorScheme::International,
+        reduce_motion: true,
+    });
+    for scale in [ScaleFactor::ONE, ScaleFactor::new(1.5)] {
+        let mut app = HeadlessApp::new(HeadlessBackend::Auto);
+        let wid = app
+            .create_window("hc-pad-8px", LogicalSize::new(px(480.0), px(320.0)), scale)
+            .expect("win");
+        let (hc_persist, persist_child, hc_anchored, anchored_child) = {
+            let w = app.window_mut(wid).expect("w");
+            let mut ctx = UiContext::new(w, Arc::clone(&theme));
+            let root = WindowBackdropRoot::mount(&mut ctx, LayoutStyle::default().column());
+            let anchor = ctx.mount_box(
+                root,
+                LayoutStyle::default().size(px(40.0), px(20.0)),
+                Default::default(),
+            );
+            let mut p_child = None;
+            let hc_p = HoverCard::cursor_follow()
+                .animate_enter(false)
+                .mount_persistent(&mut ctx, |c, card_root| {
+                    p_child = Some(c.mount_box(
+                        card_root,
+                        LayoutStyle::default().size(px(120.0), px(40.0)),
+                        Default::default(),
+                    ));
+                });
+            let mut a_child = None;
+            let hc_a = HoverCard::new().animate_enter(false).open_anchored(
+                &mut ctx,
+                anchor,
+                |c, card_root| {
+                    a_child = Some(c.mount_box(
+                        card_root,
+                        LayoutStyle::default().size(px(100.0), px(32.0)),
+                        Default::default(),
+                    ));
+                },
+            );
+            (
+                hc_p,
+                p_child.expect("persist child"),
+                hc_a,
+                a_child.expect("anchored child"),
+            )
+        };
+        let _ = app.step_window(wid, 16.0).expect("layout");
+        let w = app.window(wid).expect("w");
+        let pad = theme.spacing.sm.0;
+        assert!((pad - 8.0).abs() < 1e-4);
+
+        let p_card_g = w.node_geometry(hc_persist.root()).expect("p card geom");
+        let p_child_g = w.node_geometry(persist_child).expect("p child geom");
+        assert!((p_child_g.local_rect.origin.x.0 - pad).abs() < 0.05);
+        assert!((p_child_g.local_rect.origin.y.0 - pad).abs() < 0.05);
+        assert!((p_card_g.local_rect.size.width.0 - (120.0 + pad * 2.0)).abs() < 0.05);
+        assert!((p_card_g.local_rect.size.height.0 - (40.0 + pad * 2.0)).abs() < 0.05);
+
+        let a_card_g = w.node_geometry(hc_anchored.root()).expect("a card geom");
+        let a_child_g = w.node_geometry(anchored_child).expect("a child geom");
+        assert!((a_child_g.local_rect.origin.x.0 - pad).abs() < 0.05);
+        assert!((a_child_g.local_rect.origin.y.0 - pad).abs() < 0.05);
+        assert!((a_card_g.local_rect.size.width.0 - (100.0 + pad * 2.0)).abs() < 0.05);
+        assert!((a_card_g.local_rect.size.height.0 - (32.0 + pad * 2.0)).abs() < 0.05);
+    }
+}

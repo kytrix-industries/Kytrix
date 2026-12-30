@@ -166,7 +166,6 @@ impl ChartHoverCardDom {
             .offset(12.0)
             .margin(8.0)
             .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::all(sp.sm))
             .animate_enter(false)
             .mount_persistent(ui, |c, root| {
                 let title = c.mount_text_styled(

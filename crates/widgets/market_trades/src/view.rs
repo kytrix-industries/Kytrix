@@ -2467,7 +2467,6 @@ fn mount_hover_metric_row(
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .height(px(18.0))
             .flex_shrink(0.0)
             .align_center()
             .justify_between()
@@ -2540,14 +2539,12 @@ impl MarketTradesHoverCard {
 
         let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::xy(sp.md, sp.xs))
             .mount_persistent(ui, |c, root| {
                 let head = c.mount_box(
                     root,
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
-                        .height(px(20.0))
                         .flex_shrink(0.0)
                         .align_center()
                         .justify_between()

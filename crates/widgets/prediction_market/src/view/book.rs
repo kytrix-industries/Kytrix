@@ -1514,7 +1514,6 @@ fn mount_book_hover_card(ui: &mut UiContext<'_>, lang: &LanguageState) -> BookHo
     let mut built_values = Vec::with_capacity(4);
     let handle = HoverCard::cursor_follow()
         .width(px(BOOK_HOVER_CARD_W_PX))
-        .padding(LogicalEdges::xy(sp.md, sp.xs))
         .mount_persistent(ui, |ctx, root| {
             for &key in &keys {
                 let row = ctx.mount_box(
@@ -1522,7 +1521,6 @@ fn mount_book_hover_card(ui: &mut UiContext<'_>, lang: &LanguageState) -> BookHo
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
-                        .height(px(18.0))
                         .align_center()
                         .justify_between()
                         .gap(sp.xs, px(0.0)),

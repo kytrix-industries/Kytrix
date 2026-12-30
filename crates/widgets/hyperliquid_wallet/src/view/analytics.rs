@@ -878,7 +878,7 @@ impl AnalyticsView {
                     root,
                     SmolStr::new_static(" "),
                     t_ts.clone(),
-                    LayoutStyle::default().width(px(204.0)).height(px(16.0)),
+                    LayoutStyle::default().width_percent(1.0),
                 );
                 c.window.set_pointer_transparent(tn, true);
                 *ht_ref.borrow_mut() = Some(RetainedTextHandle::adopt(
@@ -906,7 +906,6 @@ impl AnalyticsView {
                         LayoutStyle::default()
                             .row()
                             .width_percent(1.0)
-                            .height(px(16.0))
                             .align_center()
                             .justify_between()
                             .gap(c.theme.spacing.xs, px(0.0)),
@@ -917,10 +916,7 @@ impl AnalyticsView {
                         r,
                         SmolStr::new_static(" "),
                         l_ts.clone(),
-                        LayoutStyle::default()
-                            .width(px(108.0))
-                            .height(px(15.0))
-                            .flex_shrink(0.0),
+                        LayoutStyle::default().flex_shrink(0.0),
                     );
                     c.window.set_pointer_transparent(ln, true);
                     let vn = c.mount_text_styled(
@@ -928,9 +924,9 @@ impl AnalyticsView {
                         SmolStr::new_static(" "),
                         v_ts.clone(),
                         LayoutStyle::default()
-                            .width(px(92.0))
-                            .height(px(15.0))
-                            .flex_shrink(0.0),
+                            .flex_grow(1.0)
+                            .flex_basis(px(0.0))
+                            .min_width(px(0.0)),
                     );
                     c.window.set_pointer_transparent(vn, true);
                     AnalyticsHoverRow {

@@ -1115,7 +1115,6 @@ fn build_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> OverviewHo
         .offset(12.0)
         .margin(8.0)
         .width(px(HOVER_CARD_WIDTH_PX))
-        .padding(LogicalEdges::all(sp.sm))
         .animate_enter(false)
         .mount_persistent(ctx, |c, root| {
             let mut date_ts = c
@@ -1127,7 +1126,7 @@ fn build_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> OverviewHo
                 root,
                 "",
                 date_ts,
-                LayoutStyle::default().width_percent(1.0).height(px(15.0)),
+                LayoutStyle::default().width_percent(1.0),
             ));
 
             let head_row = c.mount_box(
@@ -1135,7 +1134,6 @@ fn build_hover_card(ctx: &mut UiContext<'_>, lang: &LanguageState) -> OverviewHo
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
-                    .height(px(20.0))
                     .align_center()
                     .justify_between()
                     .gap(sp.xs, px(0.0)),

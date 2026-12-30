@@ -1403,6 +1403,36 @@ fn scroll_anchor_jump_pill_hover_card_context_menu_and_clipboard() {
         (card_rect.origin.y.value() - cy).abs() <= 1.0,
         "liquidations hover card top must align with cursor_y: card={card_rect:?} cursor_y={cy}"
     );
+    {
+        let win = h.window();
+        let card_g = win.node_geometry(card_node).expect("liq card geom");
+        let rows: Vec<_> = win
+            .children(card_node)
+            .into_iter()
+            .filter_map(|id| {
+                win.node_geometry(id)
+                    .filter(|g| g.local_rect.size.height.0 > 0.0)
+            })
+            .collect();
+        assert!(rows.len() >= 8);
+        let first = rows.first().expect("first row");
+        let last = rows.last().expect("last row");
+        assert!((first.local_rect.origin.x.0 - 8.0).abs() <= 0.5);
+        assert!((first.local_rect.origin.y.0 - 8.0).abs() <= 0.5);
+        let bottom_inset = card_g.local_rect.size.height.0
+            - (last.local_rect.origin.y.0 + last.local_rect.size.height.0);
+        assert!((bottom_inset - 8.0).abs() <= 0.5);
+        for r in &rows {
+            let right_inset = card_g.local_rect.size.width.0
+                - (r.local_rect.origin.x.0 + r.local_rect.size.width.0);
+            assert!((right_inset - 8.0).abs() <= 0.5);
+            assert!(
+                r.local_rect.size.height.0 <= 16.5,
+                "liquidations hover row must not inflate beyond intrinsic/badge height, got {}",
+                r.local_rect.size.height.0
+            );
+        }
+    }
 
     let moved_x = cx + 60.0;
     h.headless.inject_input(

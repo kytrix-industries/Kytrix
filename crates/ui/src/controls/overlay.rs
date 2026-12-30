@@ -555,7 +555,6 @@ widget_struct! {
         offset: f32 = 6.0,
         margin: f32 = 8.0,
         width: Option<LogicalPx> = None,
-        padding: Option<LogicalEdges> = None,
         animate_enter: bool = true,
     }
     new()
@@ -565,7 +564,6 @@ widget_struct! {
         const offset: f32;
         const margin: f32;
         const_some width: LogicalPx;
-        const_some padding: LogicalEdges;
         const animate_enter: bool;
     }
 }
@@ -584,7 +582,6 @@ impl HoverCard {
             offset: 12.0,
             margin: 8.0,
             width: None,
-            padding: None,
             animate_enter: true,
         }
     }
@@ -595,12 +592,11 @@ impl HoverCard {
         build_content: impl FnOnce(&mut UiContext<'_>, NodeId),
     ) -> PersistentHoverCardHandle {
         let sp = ctx.theme.spacing;
-        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.sm));
         let mut lay = ls()
             .column()
             .absolute()
             .inset_xy(px(0.0), px(0.0))
-            .padding(pad)
+            .padding(LogicalEdges::all(sp.sm))
             .gap(px(0.0), sp.xs);
         if let Some(w) = self.width {
             lay = lay.width(w);
@@ -650,12 +646,11 @@ impl HoverCard {
         };
         let origin =
             placement.compute_origin(crate::math::LogicalSize::new(px(est_w), px(120.0)), vp);
-        let pad = self.padding.unwrap_or_else(|| LogicalEdges::all(sp.sm));
         let mut lay = ls()
             .column()
             .absolute()
             .inset_xy(origin.x, origin.y)
-            .padding(pad)
+            .padding(LogicalEdges::all(sp.sm))
             .gap(px(0.0), sp.xs);
         if let Some(w) = self.width {
             lay = lay.width(w);

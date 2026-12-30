@@ -1540,6 +1540,36 @@ fn range_mirror_hover_stability_under_live_deltas_scroll_rank_and_floating_card(
         (card_rect.origin.y.value() - hover_y_rank4).abs() <= 1.0,
         "hover summary card top must align with cursor_y: card={card_rect:?} cursor_y={hover_y_rank4}"
     );
+    {
+        let win = harness.window();
+        let card_g = win.node_geometry(card_root).expect("order book card geom");
+        let rows: Vec<_> = win
+            .children(card_root)
+            .into_iter()
+            .filter_map(|id| {
+                win.node_geometry(id)
+                    .filter(|g| g.local_rect.size.height.0 > 0.0)
+            })
+            .collect();
+        assert_eq!(rows.len(), 3);
+        let first = rows.first().expect("first row");
+        let last = rows.last().expect("last row");
+        assert!((first.local_rect.origin.x.0 - 8.0).abs() <= 0.5);
+        assert!((first.local_rect.origin.y.0 - 8.0).abs() <= 0.5);
+        let bottom_inset = card_g.local_rect.size.height.0
+            - (last.local_rect.origin.y.0 + last.local_rect.size.height.0);
+        assert!((bottom_inset - 8.0).abs() <= 0.5);
+        for r in &rows {
+            let right_inset = card_g.local_rect.size.width.0
+                - (r.local_rect.origin.x.0 + r.local_rect.size.width.0);
+            assert!((right_inset - 8.0).abs() <= 0.5);
+            assert!(
+                r.local_rect.size.height.0 <= 16.0,
+                "order_book hover row must use intrinsic single-line height, got {}",
+                r.local_rect.size.height.0
+            );
+        }
+    }
     assert_contains_text(harness.window(), "998");
     assert_contains_text(harness.window(), "4990.00");
 

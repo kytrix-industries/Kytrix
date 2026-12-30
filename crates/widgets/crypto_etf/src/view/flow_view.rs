@@ -523,7 +523,6 @@ impl FlowView {
             [const { None }; HOVER_CARD_ROWS];
         let mut hover_card_unreported: Option<NodeId> = None;
 
-        let sp = theme.spacing;
         let net_default_lbl = lang.text("widget.crypto_etf.mode_net");
         let cum_default_lbl = lang.text("widget.crypto_etf.col_cumulative");
         let hover_card = HoverCard::new()
@@ -532,7 +531,6 @@ impl FlowView {
             .offset(12.0)
             .margin(8.0)
             .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::all(sp.sm))
             .animate_enter(false)
             .mount_persistent(ctx, |c, card_root| {
                 let mut title_ts = theme.text_style(TextRole::CompactLabel, p.text_secondary);

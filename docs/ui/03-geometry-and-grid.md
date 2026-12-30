@@ -70,6 +70,16 @@ pub struct ThemeConfig {
 | `xxs` | `2px` | `md` | `12px` | `xxl` | `24px` |
 | `xs` | `4px` | `lg` | `16px` | `xxxl` | `32px` |
 
+Standard container padding defaults:
+
+| Container | Padding | Child Gap | Enforcement |
+| --- | --- | --- | --- |
+| `HoverCard` (`mount_persistent`, `open_anchored`, `attach`) | `sp.sm` (`8px` all sides) | `sp.xs` (`4px` vertical) | Compile-time locked (`HoverCard::padding` deleted); zero child outer margins/wrapper paddings; single-line rows use intrinsic `TextRole` height |
+| `DropdownMenu` / `ContextMenu` | `sp.xs` (`4px` all sides) | `0px` | Built into `ui::controls::menu` |
+| `Popover` | `sp.sm` (`8px` default) | `sp.sm` (`8px`) | Interactive floating panel default |
+| `SectionCard` | `sp.md` (`12px` default) | `sp.sm` (`8px`) | Standard section card |
+| `ModalShell` / `ConfirmDialog` | `sp.md` (`12px` body & header/footer horizontal) | `sp.sm` (`8px`) | Built into `ModalShell` |
+
 ### 3.4 Switch, Checkbox & Radio Exact Geometry (`ControlGeometryTokens` on `theme.control_geom`)
 
 `theme.control_geom` exposes `{ check_size: 16px, check_size_xs: 12px, switch_width: 32px, switch_width_xs: 28px, switch_height: 16px, switch_thumb: 12px, switch_inset: 2px }`:

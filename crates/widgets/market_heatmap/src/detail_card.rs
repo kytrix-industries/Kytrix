@@ -24,13 +24,13 @@ use crate::model::{
 };
 
 const CARD_WIDTH_PX: f32 = 264.0;
-const HEADER_HEIGHT_PX: f32 = 20.0;
-const SUBTITLE_HEIGHT_PX: f32 = 16.0;
+const HEADER_HEIGHT_PX: f32 = 15.0;
+const SUBTITLE_HEIGHT_PX: f32 = 14.3;
 const HEADER_BADGE_WIDTH_PX: f32 = 84.0;
-const SUMMARY_ROW_HEIGHT_PX: f32 = 16.0;
+const SUMMARY_ROW_HEIGHT_PX: f32 = 15.0;
 const SUMMARY_LABEL_WIDTH_PX: f32 = 108.0;
-const VENUE_HEADER_HEIGHT_PX: f32 = 18.0;
-const QUOTE_ROW_HEIGHT_PX: f32 = 16.0;
+const VENUE_HEADER_HEIGHT_PX: f32 = 14.0;
+const QUOTE_ROW_HEIGHT_PX: f32 = 14.3;
 const QUOTE_LABEL_WIDTH_PX: f32 = 64.0;
 const SECTION_GAP_PX: f32 = 2.0;
 const SECTION_HEIGHT_PX: f32 = 1.0
@@ -97,7 +97,6 @@ fn summary_row_layout(visible: bool, gap_x: f32) -> LayoutStyle {
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .height(px(SUMMARY_ROW_HEIGHT_PX))
             .flex_shrink(0.0)
             .align_center()
             .justify_between()
@@ -113,7 +112,6 @@ fn subtitle_layout(visible: bool) -> LayoutStyle {
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .height(px(SUBTITLE_HEIGHT_PX))
             .flex_shrink(0.0)
             .align_center()
             .overflow_hidden()
@@ -246,7 +244,6 @@ fn mount_detail_row(ctx: &mut UiContext<'_>, parent: NodeId) -> DetailRowNodes {
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .height(px(QUOTE_ROW_HEIGHT_PX))
             .flex_shrink(0.0)
             .align_center()
             .justify_between()
@@ -276,7 +273,6 @@ fn mount_detail_row(ctx: &mut UiContext<'_>, parent: NodeId) -> DetailRowNodes {
             .flex_grow(1.0)
             .flex_basis(px(0.0))
             .min_width(px(0.0))
-            .height(px(QUOTE_ROW_HEIGHT_PX))
             .relative()
             .align_center()
             .justify_end()
@@ -341,7 +337,6 @@ fn mount_venue_section(ctx: &mut UiContext<'_>, parent: NodeId) -> VenueSectionN
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .height(px(VENUE_HEADER_HEIGHT_PX))
             .flex_shrink(0.0)
             .align_center()
             .gap(sp.xs, px(0.0))
@@ -463,7 +458,6 @@ impl HeatmapDetailCard {
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
-                        .height(px(HEADER_HEIGHT_PX))
                         .flex_shrink(0.0)
                         .align_center()
                         .justify_between()

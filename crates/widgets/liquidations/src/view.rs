@@ -4127,7 +4127,8 @@ fn rects_close(a: LogicalRect, b: LogicalRect) -> bool {
 }
 
 pub const HOVER_CARD_WIDTH_PX: f32 = 264.0;
-const HOVER_CARD_ROW_HEIGHT_PX: f32 = 18.0;
+const HOVER_CARD_BADGE_ROW_HEIGHT_PX: f32 = 16.0;
+const HOVER_CARD_VENUE_SLOT_HEIGHT_PX: f32 = 15.0;
 const HOVER_CARD_LABEL_COUNT: usize = 6;
 const HOVER_CARD_VALUE_COUNT: usize = 5;
 
@@ -4220,7 +4221,6 @@ fn hover_card_kv_row_layout(theme: &Theme) -> LayoutStyle {
     LayoutStyle::default()
         .row()
         .width_percent(1.0)
-        .height(px(HOVER_CARD_ROW_HEIGHT_PX))
         .flex_shrink(0.0)
         .align_center()
         .justify_between()
@@ -4447,11 +4447,8 @@ impl LiquidationsHoverCard {
         let captured = Rc::new(Cell::new(None));
         let captured_out = Rc::clone(&captured);
         let labels_init = labels.clone();
-        let sp = ui.theme.spacing;
-
         let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::all(sp.sm))
             .mount_persistent(ui, move |c, root| {
                 let theme = c.theme.clone();
                 let p = theme.palette;
@@ -4462,7 +4459,6 @@ impl LiquidationsHoverCard {
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
-                        .height(px(HOVER_CARD_ROW_HEIGHT_PX))
                         .flex_shrink(0.0)
                         .align_center()
                         .overflow_hidden(),
@@ -4489,7 +4485,7 @@ impl LiquidationsHoverCard {
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
-                        .height(px(HOVER_CARD_ROW_HEIGHT_PX))
+                        .height(px(HOVER_CARD_BADGE_ROW_HEIGHT_PX))
                         .flex_shrink(0.0)
                         .relative()
                         .align_center()
@@ -4533,7 +4529,7 @@ impl LiquidationsHoverCard {
                         .flex_grow(1.0)
                         .flex_basis(px(0.0))
                         .min_width(px(0.0))
-                        .height_percent(1.0)
+                        .height(px(HOVER_CARD_VENUE_SLOT_HEIGHT_PX))
                         .relative()
                         .align_center()
                         .overflow_hidden(),

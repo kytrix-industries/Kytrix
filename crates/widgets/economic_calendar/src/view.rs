@@ -599,7 +599,6 @@ impl RowHoverCardDom {
 
         let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::all(sp.sm))
             .mount_persistent(ui, |c, root| {
                 let mut title_ts = c.theme.text_style(TextRole::SectionTitle, p.text_primary);
                 title_ts.wrap = TextWrap::Word;

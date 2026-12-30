@@ -3585,11 +3585,8 @@ impl WalletHoverCard {
             lang.text("widget.crypto_wallets.asset_kind_label"),
             lang.text("common.time"),
         ];
-        let sp = ui.theme.spacing;
-
         let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::all(sp.sm))
             .mount_persistent(ui, move |c, root| {
                 let theme = c.theme.clone();
                 let p = theme.palette;
@@ -3599,7 +3596,6 @@ impl WalletHoverCard {
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
-                        .height(px(20.0))
                         .align_center()
                         .justify_between()
                         .gap(theme.spacing.xs, px(0.0))
@@ -3638,7 +3634,6 @@ impl WalletHoverCard {
                         LayoutStyle::default()
                             .row()
                             .width_percent(1.0)
-                            .height(px(18.0))
                             .align_center()
                             .justify_between()
                             .gap(theme.spacing.sm, px(0.0))

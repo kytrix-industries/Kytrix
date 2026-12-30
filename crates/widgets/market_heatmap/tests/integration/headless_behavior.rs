@@ -1185,6 +1185,52 @@ fn hover_card_summary_labels_never_clip_after_tab_switch_zh_cn() {
         checked_detail_labels += 1;
     }
     assert!(checked_detail_labels >= 2);
+    {
+        let win = harness.window();
+        let card_g = win.node_geometry(card_root).expect("heatmap card geom");
+        let children: Vec<_> = win
+            .children(card_root)
+            .into_iter()
+            .filter_map(|id| {
+                win.node_geometry(id)
+                    .filter(|g| g.local_rect.size.height.0 > 0.0)
+                    .map(|g| (id, g))
+            })
+            .collect();
+        assert!(children.len() >= 2);
+        let (_, first_g) = children.first().expect("first child");
+        let (last_id, last_g) = children.last().expect("last child");
+        assert!((first_g.local_rect.origin.x.0 - 8.0).abs() <= 0.5);
+        assert!((first_g.local_rect.origin.y.0 - 8.0).abs() <= 0.5);
+        assert!(
+            first_g.local_rect.size.height.0 <= 16.5,
+            "heatmap hover header must use intrinsic height, got {}",
+            first_g.local_rect.size.height.0
+        );
+        let bottom_inset = card_g.local_rect.size.height.0
+            - (last_g.local_rect.origin.y.0 + last_g.local_rect.size.height.0);
+        assert!((bottom_inset - 8.0).abs() <= 0.5);
+        for (_, g) in &children {
+            let right_inset = card_g.local_rect.size.width.0
+                - (g.local_rect.origin.x.0 + g.local_rect.size.width.0);
+            assert!((right_inset - 8.0).abs() <= 0.5);
+        }
+        if let Some(last_leaf) = win
+            .children(*last_id)
+            .into_iter()
+            .filter_map(|id| {
+                win.node_geometry(id)
+                    .filter(|g| g.local_rect.size.height.0 > 0.0)
+            })
+            .last()
+        {
+            assert!(
+                last_leaf.local_rect.size.height.0 <= 16.0,
+                "heatmap hover last detail row must use intrinsic height, got {}",
+                last_leaf.local_rect.size.height.0
+            );
+        }
+    }
     assert_no_visible_text_overlap(harness.window());
 
     let mut hover_move_layout_passes = 0u64;

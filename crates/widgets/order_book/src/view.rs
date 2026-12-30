@@ -1999,7 +1999,6 @@ fn mount_hover_metric_row(
         LayoutStyle::default()
             .row()
             .width_percent(1.0)
-            .height(px(20.0))
             .flex_shrink(0.0)
             .align_center()
             .justify_between()
@@ -2050,7 +2049,6 @@ pub struct OrderBookHoverCard {
 impl OrderBookHoverCard {
     pub fn mount(ui: &mut UiContext<'_>) -> Self {
         let theme = ui.theme.clone();
-        let sp = theme.spacing;
         let lbl_ts = hover_card_label_style(&theme);
         let prim_ts = hover_card_value_style(&theme, theme.palette.text_primary);
         let mut built_nodes = None;
@@ -2058,7 +2056,6 @@ impl OrderBookHoverCard {
 
         let handle = HoverCard::cursor_follow()
             .width(px(HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::xy(sp.md, sp.xs))
             .mount_persistent(ui, |c, root| {
                 let (l0, v0) = mount_hover_metric_row(
                     c,

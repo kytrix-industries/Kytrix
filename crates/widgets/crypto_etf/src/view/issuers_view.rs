@@ -628,7 +628,6 @@ impl IssuersView {
     ) -> Self {
         let theme = ctx.theme.clone();
         let p = theme.palette;
-        let sp = theme.spacing;
 
         let root = ctx.mount_box(
             parent,
@@ -995,7 +994,6 @@ impl IssuersView {
             .offset(12.0)
             .margin(8.0)
             .width(px(ISSUERS_HOVER_CARD_WIDTH_PX))
-            .padding(LogicalEdges::all(sp.sm))
             .animate_enter(false)
             .mount_persistent(ctx, |c, card_root| {
                 let hdr = c.mount_box(

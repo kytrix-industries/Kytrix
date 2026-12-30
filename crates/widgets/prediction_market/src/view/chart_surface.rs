@@ -2462,7 +2462,6 @@ fn wire_xaxis_events(
 fn mount_chart_hover_card(ui: &mut UiContext<'_>) -> ChartHoverCardState {
     let theme = ui.theme.clone();
     let p = theme.palette;
-    let sp = theme.spacing;
     let time_ts = axis_tick_ts(&theme, p.text_muted, TextAlign::Start);
     let lbl_ts = legend_label_ts(&theme, p.text_secondary);
     let val_ts = legend_val_ts(&theme, p.text_primary);
@@ -2476,13 +2475,12 @@ fn mount_chart_hover_card(ui: &mut UiContext<'_>) -> ChartHoverCardState {
         .offset(10.0)
         .margin(8.0)
         .width(px(HOVER_CARD_W_PX))
-        .padding(LogicalEdges::xy(sp.sm, sp.xs))
         .mount_persistent(ui, |ctx, root| {
             let tn = ctx.mount_text_styled(
                 root,
                 SmolStr::new_static(""),
                 time_ts.clone(),
-                LayoutStyle::default().width_percent(1.0).height(px(16.0)),
+                LayoutStyle::default().width_percent(1.0),
             );
             ctx.window.set_pointer_transparent(tn, true);
             time_slot = Some(RetainedTextHandle::adopt(
