@@ -1986,6 +1986,44 @@ fn capacity_limit_at_100_entries_virtual_scroll_and_duplicate_guard() {
         harness.window(),
         "The instrument is already in the watchlist",
     );
+    let wl_alert = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Alert,
+        "The instrument is already in the watchlist",
+    )
+    .expect("watchlist warning banner");
+    let wl_grid = find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Grid,
+        "Followed instruments",
+    )
+    .expect("watchlist grid");
+    let wl_add_btn = find_node_by_a11y(harness.window(), accesskit::Role::Button, "Add instrument")
+        .expect("add instrument button");
+    assert!(
+        ((wl_alert.y - wl_grid.y) - 4.0).abs() <= 0.5,
+        "expected 4px top margin on watchlist banner, got {}",
+        wl_alert.y - wl_grid.y
+    );
+    assert!(
+        ((wl_alert.x - wl_grid.x) - 4.0).abs() <= 0.5,
+        "expected 4px left margin on watchlist banner, got {}",
+        wl_alert.x - wl_grid.x
+    );
+    assert!(
+        (((wl_grid.x + wl_grid.width) - (wl_alert.x + wl_alert.width)) - 4.0).abs() <= 0.5,
+        "expected 4px right margin on watchlist banner, got {}",
+        (wl_grid.x + wl_grid.width) - (wl_alert.x + wl_alert.width)
+    );
+    assert!(
+        ((wl_add_btn.y - (wl_alert.y + wl_alert.height)) - 4.0).abs() <= 0.5,
+        "expected 4px visual bottom gap to watchlist toolbar controls, got {}",
+        wl_add_btn.y - (wl_alert.y + wl_alert.height)
+    );
+    assert!(
+        ((wl_alert.x + wl_alert.width) - (wl_add_btn.x + wl_add_btn.width)).abs() <= 0.5,
+        "expected watchlist banner right edge to align with toolbar add button"
+    );
 
     harness
         .spy

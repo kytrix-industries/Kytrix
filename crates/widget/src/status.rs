@@ -425,12 +425,13 @@ impl WidgetSurface {
         let show_banner = self.has_content && self.state.is_failed();
         let show_overlay = !self.has_content;
 
+        let sp = ctx.theme.spacing;
         let banner_layout = if show_banner {
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
                 .flex_shrink(0.0)
-                .padding(LogicalEdges::xy(px(6.0), px(4.0)))
+                .padding(LogicalEdges::new(sp.xs, sp.xs, sp.xs, sp.zero))
         } else {
             LayoutStyle::default()
                 .column()

@@ -6,7 +6,7 @@ use smol_str::SmolStr;
 use ui::event::{KeyCode, Modifiers};
 use widget::{
     contract::Widget,
-    headless::assertions::{assert_contains_text, assert_not_contains_text},
+    headless::assertions::{assert_contains_text, assert_not_contains_text, find_node_by_a11y},
 };
 use widget_market_indices::{clock::ManualMarketIndicesClock, config::MarketIndicesConfig};
 
@@ -172,6 +172,40 @@ fn selector_over_quota_downgrade_and_zero_selection_commit() {
     wait_catalog_ready(&mut h, &pane_id);
 
     assert_contains_text(h.window(), "2 indices exceed your plan limit (2)");
+    let quota_alert = find_node_by_a11y(
+        h.window(),
+        accesskit::Role::Alert,
+        "2 indices exceed your plan limit (2)",
+    )
+    .expect("quota alert banner");
+    let (body_rect, toolbar_rect, content_rect) = {
+        let chrome = widget_ref(&h, &pane_id).root_view().chrome();
+        (
+            h.rect_of(chrome.body_root()),
+            h.rect_of(chrome.toolbar_root()),
+            h.rect_of(chrome.content_host()),
+        )
+    };
+    assert!(
+        ((quota_alert.x - body_rect.origin.x.value()) - 4.0).abs() <= 0.5,
+        "expected 4px left margin on quota banner, got {}",
+        quota_alert.x - body_rect.origin.x.value()
+    );
+    assert!(
+        ((body_rect.right().value() - (quota_alert.x + quota_alert.width)) - 4.0).abs() <= 0.5,
+        "expected 4px right margin on quota banner, got {}",
+        body_rect.right().value() - (quota_alert.x + quota_alert.width)
+    );
+    assert!(
+        ((quota_alert.y - toolbar_rect.bottom().value()) - 4.0).abs() <= 0.5,
+        "expected 4px top margin on quota banner, got {}",
+        quota_alert.y - toolbar_rect.bottom().value()
+    );
+    assert!(
+        ((content_rect.origin.y.value() - (quota_alert.y + quota_alert.height)) - 4.0).abs() <= 0.5,
+        "expected 4px bottom margin on quota banner, got {}",
+        content_rect.origin.y.value() - (quota_alert.y + quota_alert.height)
+    );
 
     let choose_btn = widget_ref(&h, &pane_id)
         .root_view()

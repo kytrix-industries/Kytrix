@@ -1120,8 +1120,11 @@ impl WatchlistView {
             None,
         );
 
-        let banner_slot =
-            ui.mount_box(body_root, banner_slot_layout(false), VisualStyle::default());
+        let banner_slot = ui.mount_box(
+            body_root,
+            banner_slot_layout(&ui.theme, false),
+            VisualStyle::default(),
+        );
 
         let (_, toolbar) = PaneToolbar::new()
             .justify_between(true)
@@ -1606,7 +1609,7 @@ impl WatchlistView {
                 self.banner_shown = true;
                 let _ = ui
                     .window
-                    .set_layout_style(self.banner_slot, banner_slot_layout(true));
+                    .set_layout_style(self.banner_slot, banner_slot_layout(&ui.theme, true));
                 let banner_root = AlertBanner::new(msg.clone(), AlertTone::Warning)
                     .mount(ui, self.banner_slot)
                     .root();
@@ -1622,7 +1625,7 @@ impl WatchlistView {
                 self.banner_shown = false;
                 let _ = ui
                     .window
-                    .set_layout_style(self.banner_slot, banner_slot_layout(false));
+                    .set_layout_style(self.banner_slot, banner_slot_layout(&ui.theme, false));
             }
         }
     }
@@ -2770,12 +2773,13 @@ fn mount_motion_rect_node(ui: &mut UiContext<'_>, parent: NodeId, visual: Visual
     node
 }
 
-fn banner_slot_layout(shown: bool) -> LayoutStyle {
+fn banner_slot_layout(theme: &Theme, shown: bool) -> LayoutStyle {
+    let sp = theme.spacing;
     let base = LayoutStyle::default()
         .column()
         .width_percent(1.0)
         .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(6.0), px(4.0)));
+        .padding(LogicalEdges::new(sp.xs, sp.xs, sp.xs, sp.zero));
     if shown { base } else { base.display_none() }
 }
 

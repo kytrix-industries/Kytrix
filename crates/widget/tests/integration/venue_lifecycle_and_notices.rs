@@ -12,12 +12,17 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
     context::{UiContext, WindowBackdropRoot},
-    controls::{button::ButtonTone, icon::IconName},
+    controls::{
+        button::{Button, ButtonTone},
+        icon::IconName,
+        pane::PaneToolbar,
+    },
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::LayoutStyle,
-    theme::{ThemeConfig, ThemeSignal},
+    theme::{ControlSize, ThemeConfig, ThemeSignal},
+    tree::NodeId,
 };
 use widget::{
     contract::{Widget, WidgetContext, WidgetInit},
@@ -42,8 +47,8 @@ use widget::{
     services::{LanguageState, VenueHostRequest, VenueStateTracker, WidgetHost},
     status::{
         ACTION_CONFIGURE_CREDENTIALS, ACTION_OPEN_CONNECTION_CENTER, ACTION_SELECT_INSTRUMENT,
-        LocalizedText, NoticeSpec, WidgetStatusState, action_connect_venue, decode_connect_venue,
-        no_venue_connected_notice, venue_waiting_notice,
+        FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState, action_connect_venue,
+        decode_connect_venue, no_venue_connected_notice, venue_waiting_notice,
     },
 };
 
@@ -860,5 +865,129 @@ fn workspace_manager_active_referenced_venues_tracks_splits_and_switches() {
         VenueMask::single(VenueId::Binance)
             | VenueMask::single(VenueId::Okx)
             | VenueMask::single(VenueId::Polymarket)
+    );
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct BannerGeometryCfg;
+
+impl WidgetConfig for BannerGeometryCfg {
+    const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
+}
+
+struct BannerGeometryWidget {
+    left_btn: NodeId,
+    right_btn: NodeId,
+}
+
+impl Widget for BannerGeometryWidget {
+    type Config = BannerGeometryCfg;
+    type Warm = ();
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("test.banner_geometry"),
+        "widget.names.candlestick",
+        WidgetCategory::Market,
+        IconName::Activity,
+        WidgetConfigSchemaVersion::V1,
+    );
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let (_, toolbar_row) = PaneToolbar::new()
+            .justify_between(true)
+            .mount(&mut ctx.ui, init.body_slot);
+        let left_btn = Button::new("Left")
+            .size(ControlSize::Xs)
+            .mount(&mut ctx.ui, toolbar_row)
+            .root();
+        let right_btn = Button::new("Right")
+            .size(ControlSize::Xs)
+            .mount(&mut ctx.ui, toolbar_row)
+            .root();
+        ctx.set_status(
+            WidgetStatusState::Failed(FailureSpec::new(
+                "timeout",
+                LocalizedText::literal(SmolStr::new_static("Request timed out")),
+            )),
+            true,
+        );
+        Self {
+            left_btn,
+            right_btn,
+        }
+    }
+
+    fn config(&self) -> Self::Config {
+        BannerGeometryCfg
+    }
+}
+
+#[test]
+fn widget_surface_error_banner_has_uniform_4px_visual_margins_and_aligns_with_toolbar() {
+    let catalog = i18n_locales::catalog::embedded();
+    let mut harness =
+        WidgetHarness::for_widget::<BannerGeometryWidget>(catalog, BannerGeometryCfg, |_, _, _| {});
+    harness.pump_until_idle(10);
+    harness.run_standard_ui_gates();
+
+    let (left_btn, right_btn) = {
+        let w = harness
+            .manager
+            .stage()
+            .pane_widget_ref::<BannerGeometryWidget>(&harness.primary_pane)
+            .expect("banner widget");
+        (w.left_btn, w.right_btn)
+    };
+    let alert = assertions::find_node_by_a11y(
+        harness.window(),
+        accesskit::Role::Alert,
+        "Request timed out",
+    )
+    .expect("error alert banner");
+    let slot_id = alert.parent.expect("banner slot parent");
+    let slot = assertions::dom_nodes(harness.window())
+        .into_iter()
+        .find(|n| n.id == slot_id)
+        .expect("banner slot node");
+    let left_rect = harness.rect_of(left_btn);
+    let right_rect = harness.rect_of(right_btn);
+
+    let top_gap = alert.y - slot.y;
+    let left_gap = alert.x - slot.x;
+    let right_gap = (slot.x + slot.width) - (alert.x + alert.width);
+    let slot_bottom_pad = (slot.y + slot.height) - (alert.y + alert.height);
+    let bottom_visual_gap = left_rect.origin.y.value() - (alert.y + alert.height);
+
+    assert!(
+        (top_gap - 4.0).abs() <= 0.5,
+        "expected 4px top gap, got {top_gap}"
+    );
+    assert!(
+        (left_gap - 4.0).abs() <= 0.5,
+        "expected 4px left gap, got {left_gap}"
+    );
+    assert!(
+        (right_gap - 4.0).abs() <= 0.5,
+        "expected 4px right gap, got {right_gap}"
+    );
+    assert!(
+        slot_bottom_pad.abs() <= 0.5,
+        "expected 0px banner slot bottom padding, got {slot_bottom_pad}"
+    );
+    assert!(
+        (bottom_visual_gap - 4.0).abs() <= 0.5,
+        "expected 4px visual gap to PaneToolbar controls, got {bottom_visual_gap}"
+    );
+    assert!(
+        (alert.x - left_rect.origin.x.value()).abs() <= 0.5,
+        "expected banner left edge {} to align with toolbar control {}",
+        alert.x,
+        left_rect.origin.x.value()
+    );
+    assert!(
+        ((alert.x + alert.width) - right_rect.right().value()).abs() <= 0.5,
+        "expected banner right edge {} to align with toolbar control {}",
+        alert.x + alert.width,
+        right_rect.right().value()
     );
 }

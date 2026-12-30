@@ -433,7 +433,7 @@ impl ChromeDom {
 
         let quota_banner_slot = ctx.mount_box(
             body_root,
-            quota_banner_slot_layout(false),
+            quota_banner_slot_layout(&ctx.theme, false),
             VisualStyle::default(),
         );
 
@@ -1547,14 +1547,16 @@ impl ChromeDom {
         self.last_quota_limit = limit;
         ctx.clear_children(self.quota_banner_slot);
         if overflow == 0 {
-            let _ = ctx
-                .window
-                .set_layout_style(self.quota_banner_slot, quota_banner_slot_layout(false));
+            let _ = ctx.window.set_layout_style(
+                self.quota_banner_slot,
+                quota_banner_slot_layout(&ctx.theme, false),
+            );
             return;
         }
-        let _ = ctx
-            .window
-            .set_layout_style(self.quota_banner_slot, quota_banner_slot_layout(true));
+        let _ = ctx.window.set_layout_style(
+            self.quota_banner_slot,
+            quota_banner_slot_layout(&ctx.theme, true),
+        );
 
         let ov_s = format_smolstr!("{overflow}");
         let lim_s = format_smolstr!("{limit}");
@@ -1723,13 +1725,13 @@ fn slot_row_layout(visible: bool) -> LayoutStyle {
     }
 }
 
-fn quota_banner_slot_layout(visible: bool) -> LayoutStyle {
+fn quota_banner_slot_layout(theme: &Theme, visible: bool) -> LayoutStyle {
     if visible {
         LayoutStyle::default()
             .column()
             .width_percent(1.0)
             .flex_shrink(0.0)
-            .padding(LogicalEdges::xy(px(6.0), px(4.0)))
+            .padding(LogicalEdges::all(theme.spacing.xs))
     } else {
         LayoutStyle::default().display_none()
     }
